@@ -33,7 +33,8 @@ CLI (run inside the serving container, after READY):
 
     python3 -P /repo/tools/prismaquant_source_bootstrap.py \
         run-tool serve-fingerprint write \
-        --out /dqruns/<run>/exported/serve_manifest.json --image vllm-node:latest
+        --out /dqruns/<run>/serve_manifest.json --image vllm-node:latest \
+        --source-checkpoint /models/checkpoint --base-url http://127.0.0.1:8000
 
 Stdlib only by construction: it must not import torch or vllm into the serving
 container (an extra CUDA context on a 121 GiB unified pool is how boxes die),
@@ -70,7 +71,13 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
+from prismaquant.checkpoint_identity import (
+    CHECKPOINT_LOAD_ENV, FORBIDDEN_LOAD_ENV_VARS, LOCAL_EXECUTOR_FLAG,
+    check_load_environment, check_serve_flags, checkpoint_identity_from_snapshot,
+)
+from prismaquant.file_identity import descriptor_mount_id
 from prismaquant.loopback_http import open_direct_loopback
+from prismaquant.mount_facts import MOUNTINFO_PATH, find_mount
 
 MANIFEST_SCHEMA = "prismaquant.serve_manifest/1"
 MANIFEST_FILENAME = "serve_manifest.json"
@@ -2572,8 +2579,25 @@ def _listening_socket_inodes_for_port(port: int) -> set[str] | None:
         return None
 
 
-def live_listener_process_tree(listener, *, proc_root="/proc"):
+def require_unfiltered_procfs(proc_root="/proc", *, mountinfo_path=MOUNTINFO_PATH):
+    try:
+        fd = os.open(proc_root, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            mount = find_mount(proc_root, table=mountinfo_path, mount_id=descriptor_mount_id(fd))
+        finally:
+            os.close(fd)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot verify procfs mount at {proc_root}: {exc}") from exc
+    if (mount is None or mount.filesystem != "proc" or mount.root != "/"
+            or mount.point != os.path.abspath(proc_root)):
+        raise ValueError(f"cannot verify procfs mount at {proc_root}")
+    if "subset" in mount.options or mount.options.get("hidepid", "0") not in {"0", "off"}:
+        raise ValueError(f"procfs visibility is restricted at {proc_root}")
+
+
+def live_listener_process_tree(listener, *, proc_root="/proc", mountinfo_path=MOUNTINFO_PATH):
     """Discover listener owners and their descendants in the current PID namespace."""
+    require_unfiltered_procfs(proc_root, mountinfo_path=mountinfo_path)
     port = listener["launch_port"]
     rows = [row for row in _tcp_listen_rows() if row["port"] == port]
     census = _proc_pids(proc_root=proc_root, strict=True)
@@ -2723,6 +2747,94 @@ def listener_binding(
     }
 
 
+def require_process_filesystem_view(pids, *, proc_root="/proc"):
+    """Require every serving process to resolve paths in the validator's filesystem view."""
+    proc_root = Path(proc_root)
+    for field, label in (("ns/mnt", "mount namespace"), ("root", "filesystem root")):
+        try:
+            local = os.stat(proc_root / "self" / field)
+        except OSError as exc:
+            raise ValueError(f"cannot read local {label}: {exc}") from exc
+        for pid in pids:
+            try:
+                remote = os.stat(proc_root / str(pid) / field)
+            except OSError as exc:
+                raise ValueError(f"cannot read {label} for serving PID {pid}: {exc}") from exc
+            if not os.path.samestat(local, remote):
+                raise ValueError(f"{label} differs for serving PID {pid}")
+
+
+def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, checkpoint_snapshot):
+    """Read the pre-load binding from the processes that serve this endpoint."""
+    from prismaquant.shipcard import load_view_stat_sha256, open_checkpoint_snapshot
+
+    if not isinstance(manifest, Mapping) or manifest.get("schema") != MANIFEST_SCHEMA:
+        raise ValueError("invalid serve manifest")
+    if manifest.get("served_model_name") != model_name:
+        raise ValueError("serve manifest names a different served model")
+    session_error = verify_live_listener_session(manifest, base_url=base_url, require_complete_listener_set=True)
+    if session_error is not None:
+        raise ValueError(session_error)
+    listeners, owners, pids = live_listener_process_tree(manifest["listener_binding"])
+    if pids != sorted(row["pid"] for row in manifest["processes"]):
+        raise ValueError("live vLLM serving process set differs from the serve manifest")
+    require_process_filesystem_view(pids)
+    env = server_environment_snapshot(pids, names=(CHECKPOINT_LOAD_ENV, *FORBIDDEN_LOAD_ENV_VARS))
+    for process in env["processes"]:
+        check_load_environment(process["values"])
+    raw = (env["values"] or {}).get(CHECKPOINT_LOAD_ENV)
+    if not env["consistent"] or raw is None:
+        raise ValueError("serve has no engine-load checkpoint binding; use python -m prismaquant.serve_checkpoint")
+    binding = json.loads(raw)
+    if not isinstance(binding, dict) or not isinstance(binding.get("load_view_root"), str):
+        raise ValueError("serve has no verified load view")
+    identity = checkpoint_identity_from_snapshot(checkpoint_snapshot)
+    if (binding.get("checkpoint_identity") != identity
+            or binding.get("load_content_sha256") != checkpoint_snapshot["load_content_sha256"]
+            or binding.get("source_stat_sha256") != checkpoint_snapshot["load_stat_sha256"]()):
+        raise ValueError("live engine-load checkpoint identity or file stats differ from the artifact")
+    view_root = Path(binding["load_view_root"])
+    argv = binding.get("vllm_argv")
+    if (not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv)
+            or argv[:3] != ["vllm", "serve", str(view_root)]):
+        raise ValueError("engine-load binding has no verified vLLM serve argv")
+    if LOCAL_EXECUTOR_FLAG not in check_serve_flags(argv[3:]):
+        raise ValueError("engine-load binding has no explicit local executor backend")
+    commands = {pid: command for pid in pids if (command := vllm_serve_argv(_read_cmdline(pid))) is not None}
+    if list(commands.values()) != [argv]:
+        raise ValueError("live vLLM serve argv differs from the engine-load binding")
+    api_pid = next(iter(commands))
+    listener_binding(argv, listeners, base_url=base_url)
+    if not owners <= {api_pid, *descendant_process_pids(api_pid)}:
+        raise ValueError("live vLLM serve command differs from the listener process tree")
+    view_identity = binding.get("load_view_dir_identity")
+    view_stats = load_view_stat_sha256(view_root, view_identity)
+    if view_stats != binding.get("stat_sha256"):
+        raise ValueError("live load view file stats differ from the engine-load binding")
+    with open_checkpoint_snapshot(view_root, verify_weight_content=True) as live_view:
+        if (checkpoint_identity_from_snapshot(live_view) != identity
+                or live_view["load_content_sha256"] != checkpoint_snapshot["load_content_sha256"]):
+            raise ValueError("live load view content differs from the artifact")
+        live_view["load_stat_sha256"]()
+        if load_view_stat_sha256(view_root, view_identity) != view_stats:
+            raise ValueError("live load view file stats differ from the engine-load binding")
+    if "checkpoint_identity" in manifest and manifest["checkpoint_identity"] != identity:
+        raise ValueError("serve manifest checkpoint identity differs from the live engine-load binding")
+    live = query_models_endpoint_binding(base_url, expected_served_model=model_name)
+    live_identity = models_endpoint_binding_identity(live)
+    live_root = Path(live_identity["model"]["root"])
+    if live_root != view_root:
+        try:
+            if load_view_stat_sha256(live_root, view_identity) != view_stats:
+                raise ValueError("file stats differ")
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"live /v1/models root differs from the verified load view: {exc}") from exc
+    if live_identity != models_endpoint_binding_identity(manifest.get("models_endpoint_binding")):
+        raise ValueError("live /v1/models binding differs from the serve manifest")
+    require_process_filesystem_view(pids)
+    return identity
+
+
 # ---------------------------------------------------------------------------
 # Manifest
 # ---------------------------------------------------------------------------
@@ -2734,6 +2846,7 @@ def collect_manifest(
     source: str = "server",
     extra: Mapping[str, Any] | None = None,
     artifact_dir: str | os.PathLike | None = None,
+    source_checkpoint: str | os.PathLike | None = None,
     base_url: str | None = None,
     attestation_phase: str = "snapshot",
     server_environment_names: Sequence[str] = SERVER_ENV_ALLOWLIST,
@@ -2742,6 +2855,10 @@ def collect_manifest(
     """Build the manifest for a live serving (or measuring) process."""
     if attestation_phase not in {"snapshot", "pre", "post"}:
         raise ValueError("attestation_phase must be snapshot, pre, or post")
+    if source_checkpoint is not None and (artifact_dir is not None or base_url is None or source != "server"):
+        raise ValueError("--source-checkpoint requires a live server and --base-url")
+    if source == "server" and base_url is not None:
+        require_unfiltered_procfs()
     if pids is None:
         pids = find_server_pids()
     elif source == "server" and (
@@ -2762,7 +2879,7 @@ def collect_manifest(
         argv = None
         for pid in pids:
             candidate = _read_cmdline(pid)
-            if candidate and any("serve" == token for token in candidate):
+            if (vllm_serve_argv(candidate) if source_checkpoint is not None else "serve" in candidate):
                 argv = candidate
                 break
         if argv is None:
@@ -2853,7 +2970,21 @@ def collect_manifest(
     if vllm_compilation is not None:
         manifest["vllm_compilation_provenance"] = vllm_compilation
     manifest.update(gpu)
-    if artifact_dir is not None:
+    process_hashes = [row.get("identity_sha256") for row in processes]
+    manifest["serve_session_id"] = (
+        serve_session_fingerprint(manifest) if all(isinstance(value, str) for value in process_hashes) else None
+    )
+    if source_checkpoint is not None:
+        from prismaquant.shipcard import open_checkpoint_snapshot
+
+        with open_checkpoint_snapshot(source_checkpoint, verify_weight_content=True) as snapshot:
+            manifest["checkpoint_identity"] = verify_live_checkpoint_load(
+                manifest, base_url=base_url, model_name=expected_served,
+                model_dir=source_checkpoint, checkpoint_snapshot=snapshot,
+            )
+    elif artifact_dir is not None:
+        if source == "server" and base_url is not None:
+            require_process_filesystem_view(pids)
         resolved_artifact = Path(artifact_dir).resolve(strict=True)
         if not resolved_artifact.is_dir():
             raise ValueError(f"--artifact-dir is not a directory: {artifact_dir}")
@@ -2880,6 +3011,8 @@ def collect_manifest(
         if cid:
             manifest["checkpoint_identity"] = cid
     elif isinstance(launch_model, str) and launch_model and Path(launch_model).is_dir():
+        if source == "server" and base_url is not None:
+            require_process_filesystem_view(pids)
         try:
             cid = checkpoint_identity(launch_model)
         except ModuleNotFoundError:
@@ -2900,11 +3033,6 @@ def collect_manifest(
                 "extra annotations must use unique non-reserved public keys"
             )
         manifest.update(annotations)
-    process_hashes = [row.get("identity_sha256") for row in processes]
-    if any(not isinstance(value, str) for value in process_hashes):
-        manifest["serve_session_id"] = None
-    else:
-        manifest["serve_session_id"] = serve_session_fingerprint(manifest)
     manifest["performance_stack_fingerprint"] = performance_stack_fingerprint(
         manifest
     )
@@ -3058,17 +3186,29 @@ def _cmd_write(args: argparse.Namespace) -> int:
             raise ValueError(
                 "strict vLLM runtime pin is unreadable or invalid"
             ) from exc
+    out = Path(args.out)
+    if args.source_checkpoint is not None:
+        source = Path(args.source_checkpoint).resolve(strict=True)
+        if out.resolve().is_relative_to(source):
+            raise ValueError("--out must be outside the source checkpoint directory")
     manifest = collect_manifest(
         pids=None,
         image=args.image,
         artifact_dir=args.artifact_dir,
+        source_checkpoint=args.source_checkpoint,
         base_url=args.base_url,
         attestation_phase=args.attestation_phase,
         vllm_pin_attestation=vllm_pin_attestation,
     )
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(manifest, indent=2, default=str) + "\n")
+    payload = json.dumps(manifest, indent=2, default=str) + "\n"
+    if args.source_checkpoint is not None:
+        from prismaquant.cost_stage_checkpoint import publish_new_bytes
+
+        if not publish_new_bytes(out.absolute(), payload.encode(), nofollow=True):
+            raise ValueError(f"--out already exists: {out}")
+    else:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload)
     print(f"[serve-manifest] {out} fingerprint="
           f"{manifest['serve_fingerprint'][:16]} "
           f"extensions={manifest['resident_extensions']}")
@@ -3100,11 +3240,13 @@ def main(argv: list[str] | None = None) -> int:
     p_write.add_argument("--pid", type=int, default=None,
                          help="retained argument; refuses partial server attestation. "
                               "Omit to discover all server and engine processes")
-    p_write.add_argument(
+    checkpoint = p_write.add_mutually_exclusive_group()
+    checkpoint.add_argument(
         "--artifact-dir",
         default=None,
         help="exact mounted artifact served by this process",
     )
+    checkpoint.add_argument("--source-checkpoint", help="source checkpoint to verify against the live load view")
     p_write.add_argument(
         "--base-url",
         default=None,

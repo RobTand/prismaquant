@@ -184,6 +184,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/ci/gate_collect",
         "//:tools/ci/gate_run",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -1080,6 +1081,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tessera_legal_domain",
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:tools/ci/bazel_gate",
@@ -3419,6 +3421,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -5182,8 +5185,13 @@ pq_py_library(
     srcs = [
         "test_ship_gate_checkpoint_binding.py",
     ],
+    data = [
+        "//:scripts/lib/serve_manifest.sh",
+        "test_ship_gate_checkpoint_binding.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/file_identity",
         "//:prismaquant/serve_checkpoint",
         "//:prismaquant/shipcard",
         "//:prismaquant/validate_quantized_model",
@@ -5333,6 +5341,7 @@ pq_py_test(
         "//:prismaquant/probe_inventory",
         "//:prismaquant/production_weight_cache",
         "//:prismaquant/routed_experts",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/measure_vllm_full_kl",
@@ -6401,6 +6410,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/measure_served_gold",
         "//:tools/tessera_fleet/__init__",
@@ -7590,6 +7600,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -7655,6 +7666,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -7882,6 +7894,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
@@ -8480,6 +8493,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_launch",
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
@@ -8602,6 +8616,8 @@ pq_py_library(
         "test_serve_fingerprint_descendants.py",
     ],
     deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/file_identity",
         "//:tools/__init__",
         "//:tools/serve_fingerprint",
         "@pq_pip//pytest",
@@ -10250,6 +10266,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/measure_served_gold",
         "//:tools/tessera_fleet/__init__",
@@ -10514,6 +10531,7 @@ pq_py_test(
         "//:prismaquant/export_native_compressed",
         "//:prismaquant/model_profiles/deepseek_v4",
         "//:prismaquant/perturbed_x_cache",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_census_cache",
         "//:prismaquant/tessera_runtime_contract",
@@ -11009,6 +11027,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -11168,6 +11187,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -13420,6 +13440,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -13856,6 +13877,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tessera_glm_ownership",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/measure_served_gold",
@@ -13911,6 +13933,7 @@ pq_py_test(
         "//:prismaquant/joint_quanta_join",
         "//:prismaquant/native_receipt_table",
         "//:prismaquant/production_cache_stripes",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/shipcard",
         "//:prismaquant/stage_a_chain_split",
         "//:prismaquant/streamed_model_identity",
@@ -14564,6 +14587,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -15654,6 +15678,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -16399,6 +16424,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/pq_profile_child",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -17233,6 +17259,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -17444,6 +17471,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/lane_eligibility",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -17833,6 +17861,7 @@ pq_py_test(
         "//:prismaquant/model_profiles/deepseek_v4",
         "//:prismaquant/perturbed_x_cache",
         "//:prismaquant/runtime_shape_validators",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_census_cache",
         "//:prismaquant/tessera_export_lane",
@@ -18452,6 +18481,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/measure_vllm_full_kl",
@@ -19677,6 +19707,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -20347,6 +20378,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -21254,6 +21286,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -22984,6 +23017,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -23286,6 +23320,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
@@ -24267,6 +24302,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -24445,6 +24481,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -24474,6 +24511,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/prismaquant_runtime_snapshot",
@@ -25155,6 +25193,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -25922,6 +25961,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
         ":g3job/conftest",
@@ -26933,6 +26973,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -27825,6 +27866,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -28580,6 +28622,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -29352,6 +29395,7 @@ pq_py_test(
         "//:experiments/diagnose_exl3_grouped_down_replay",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/build_streamed_full_kl_teacher",
         "//:tools/dsv4_wikitext_inputs",
         "//:tools/full_kl_teacher_payload",
@@ -29435,6 +29479,7 @@ pq_py_test(
         "//:prismaquant/perturbed_x_cache",
         "//:prismaquant/production_recache",
         "//:prismaquant/runtime_provenance",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/streamed_model_identity",
         "//:prismaquant/streaming_model",
         "//:prismaquant/tessera_allocator",
@@ -30009,6 +30054,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
         ":g3job/conftest",
@@ -30449,6 +30495,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -31212,6 +31259,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/__init__",
         "//:tools/g3job/g3_launch",
         "//:tools/g3job/g3_progress_launch",
@@ -32610,6 +32658,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/serve_fingerprint",
@@ -33707,6 +33756,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/measurement_fidelity",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tokenizer_identity",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -34348,6 +34398,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -34730,6 +34781,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
@@ -34856,6 +34908,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -35205,6 +35258,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_launch",
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
@@ -36871,6 +36925,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -37166,6 +37221,7 @@ pq_py_test(
         "//:prismaquant/prepriced_cost",
         "//:prismaquant/production_recache",
         "//:prismaquant/select_validated_frontier",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/shipcard_cli",
         "//:prismaquant/tessera_campaign",
         "//:prismaquant/tessera_plan_writer",
@@ -38212,6 +38268,7 @@ pq_py_test(
         "//:prismaquant/export_native_compressed",
         "//:prismaquant/model_profiles/deepseek_v4",
         "//:prismaquant/perturbed_x_cache",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_census_cache",
         "//:prismaquant/tessera_runtime_contract",
@@ -39911,6 +39968,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -40075,6 +40133,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -40091,6 +40150,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/boundary_control",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/serve_fingerprint",
@@ -40157,6 +40217,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -41005,8 +41066,8 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/kl_ab",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -42266,6 +42327,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -43708,6 +43770,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
         ":g3job/conftest",
@@ -44621,6 +44684,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -45096,6 +45160,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:tools/ci/bazel_generated",
         "//:tools/ci/gate_select",
@@ -45302,6 +45367,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
         "//:tools/tessera_fleet/__init__",
@@ -45505,6 +45571,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
@@ -45729,6 +45796,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -45908,6 +45976,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -46710,6 +46779,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
         ":g3job/conftest",
@@ -47646,6 +47716,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
         "//:tools/tessera_fleet/__init__",
@@ -48065,6 +48136,7 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/serve_checkpoint",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
         ":g3job/conftest",
@@ -48099,6 +48171,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/lane_spec",
+        "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tessera_export_lane",
         "//:prismaquant/tessera_glm_ownership",
         "//:prismaquant/tessera_lane",

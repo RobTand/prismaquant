@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import PurePosixPath
 
@@ -15,6 +16,42 @@ FORBIDDEN_LOAD_ENV_VARS = (
     "VLLM_MODEL_REDIRECT_PATH", "VLLM_USE_MODELSCOPE", "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
     "VLLM_LORA_RESOLVER_CACHE_DIR", "VLLM_LORA_RESOLVER_HF_REPO_LIST", "VLLM_TEST_FORCE_LOAD_FORMAT",
 )
+
+
+CHECKPOINT_LOAD_ENV = "PQ_CHECKPOINT_LOAD"
+LOCAL_EXECUTOR_FLAG = "--distributed-executor-backend"
+_SERVE_VALUE_FLAGS = frozenset("""
+    --served-model-name --host --port --max-model-len --max-num-seqs --max-num-batched-tokens
+    --gpu-memory-utilization --swap-space --cpu-offload-gb --tensor-parallel-size -tp
+    --pipeline-parallel-size -pp --data-parallel-size -dp --dtype --kv-cache-dtype
+    --quantization -q --compilation-config --uvicorn-log-level --seed --distributed-executor-backend
+    --attention-backend --block-size --api-key --max-logprobs --limit-mm-per-prompt
+""".split())
+ALLOWED_SERVE_FLAGS = _SERVE_VALUE_FLAGS | frozenset("""
+    --enforce-eager --trust-remote-code --enable-expert-parallel --disable-log-requests
+    --disable-log-stats --enable-prefix-caching --no-enable-prefix-caching
+    --enable-chunked-prefill --no-enable-chunked-prefill --language-model-only
+""".split())
+
+
+def check_serve_flags(args):
+    tokens = iter(args)
+    seen = set()
+    for token in tokens:
+        flag, equals, value = token.partition("=")
+        if flag not in ALLOWED_SERVE_FLAGS or flag in seen:
+            raise ValueError("serve options must use unique allowlisted flags and one value per flag")
+        seen.add(flag)
+        if flag in _SERVE_VALUE_FLAGS:
+            value = value if equals else next(tokens, "")
+            if (not value or value.startswith("@") or (not equals and value.startswith("-")
+                                                       and re.fullmatch(r"-\d+(?:\.\d+)?", value) is None)):
+                raise ValueError(f"invalid value for serve option {flag}")
+            if flag == LOCAL_EXECUTOR_FLAG and value not in {"mp", "uni"}:
+                raise ValueError(f"{flag} requires a local backend (mp or uni)")
+        elif equals:
+            raise ValueError(f"serve option {flag} takes no value")
+    return seen
 
 
 def check_load_environment(environment):

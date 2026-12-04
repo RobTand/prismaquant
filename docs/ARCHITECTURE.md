@@ -79,10 +79,9 @@ grid, rung, covered logical data shapes, and dominance
 `_finite_float`. `uniform_control_detail` always synthesizes authoritative
 measured detail from KLs and integer bit counts, never returning unchecked
 producer `verdict.detail`. `scripts/lib/serve_manifest.sh` passes `--base-url`
-and `--artifact-dir`; `serve_fingerprint.collect_manifest` verifies
-`launch_model` resolves to `--artifact-dir` on all checkpoint types (running CB
-`artifact_binding` only when `quant_config.json` is present) and always stamps
-`checkpoint_identity`; `measure_served_gold` reads `serve_manifest.json` once,
+and `--source-checkpoint`. The collector checks the source against the live load
+view and writes a new manifest outside the source. `--artifact-dir` still names
+the directory in the serve command. `measure_served_gold` reads `serve_manifest.json` once,
 fails closed when `listener_binding`, `serve_session_id`,
 `models_endpoint_binding`, or `checkpoint_identity` is missing (a
 `model_sha`-only `artifact_binding` never stands in), compares every digest
@@ -97,9 +96,8 @@ reads) before and after scoring. **The live session check runs only in the
 server's boot and PID namespace**: a different boot ID or PID namespace, an
 unreadable `/proc/net/tcp`, or a listener binding with no socket inode is a
 refusal, never a pass. `serve_manifest.sh` writes the manifest inside the
-serving container, so `measure_served_gold dump`/`ppl` run there too
-(`docker exec <name> python3 /repo/tools/measure_served_gold.py ...`); a host
-run refuses and names this requirement. `kl_ab` imports the module only for
+serving container. Run `measure_served_gold dump` or `ppl` in the same container
+and pass the external manifest path with `--serve-manifest`. `kl_ab` imports the module only for
 offline receipt replay. In-process scorers (`measure_vllm_full_kl`,
 `measure_vllm_wikitext_ppl`, `experiments/measure_glm_tr3_vllm.py`) wrap engine
 load and scoring in `staged_checkpoint_view` (reflink, else a full copy; never
@@ -31423,9 +31421,11 @@ supported and copies the bytes otherwise. The files have mode `0400` and the
 directories have mode `0500` during the load. Set `PQ_LOAD_VIEW_DIR` to select
 a parent outside the checkpoint, on any filesystem. The path must use real
 directories with trusted owners. A writable ancestor needs the sticky bit and
-a trusted owner for its child. The launcher checks the read-only mount
-flag and the superblock options in Linux mountinfo. It uses the source
-directly only on a read-only superblock with no nested mounts. When a
+a trusted owner for its child. The launcher matches the open directory's
+`statx` mount ID to one Linux mountinfo row. It parses the table as bytes and
+decodes the kernel's path escapes. Direct load requires `squashfs`, `erofs`,
+`iso9660`, or `cramfs`, with read-only mount and superblock flags and no nested
+mounts. The launcher checks the root and its entries before and after load. When a
 read-only mount needs a private view, the default parent is the system
 temporary directory. The launcher checks the source for incomplete
 shipcard publication before staging. Ordinary `.shipcard.*` files remain
@@ -31446,12 +31446,14 @@ that vLLM 0.26 resolves to `mtp` and checks the requested token count.
 Native export writes the slot records after the shared view passes its
 final integrity check. Shipcard reads check for a regular file
 before reading, so a FIFO cannot block the graph smoke or slot updates.
-After the server is ready, write the live fingerprint outside the checkpoint
-directory. Run `python3 -P tools/prismaquant_source_bootstrap.py run-tool
-serve-fingerprint write` with `--base-url`.
-Run `python -m prismaquant.serve_checkpoint validate` in the server's PID namespace with
+After the server is ready, call `write_serve_manifest NAME MODEL OUT` in
+`scripts/lib/serve_manifest.sh`. Use a new output path outside the checkpoint.
+For direct invocation, pass `--source-checkpoint`, `--out`, and `--base-url` to
+the `serve-fingerprint write` tool. The source path and the live load view can
+refer to different directories.
+Run `python -m prismaquant.serve_checkpoint validate` inside the serving container with
 `--shipcard`, `--serve-manifest`, `--base-url`, and `--model-name`. Use
-`--artifact-dir` to give the checkpoint path inside the container.
+`--artifact-dir` to give the source checkpoint path inside the container.
 The validator checks the live listener and the model endpoint before and
 after the quality checks. The `/v1/models` root must be absolute and match the
 verified load view's device and inode. The validator compares the local
@@ -31461,9 +31463,13 @@ checks the live view against its launch-time directory and file stamps.
 Fingerprint and validation requests connect directly to loopback and
 refuse HTTP redirects. The validator reads both IPv4 and IPv6 TCP tables.
 It refuses a missing, unreadable, or incomplete table. It discovers the listener owners
-and their descendants in the current PID namespace. The manifest must
-match those owners and the complete process set. Unreadable descriptors
-or ancestry for a live PID invalidate the census. The validator checks the
+and their descendants in the current PID namespace. Procfs must expose its full
+process tree. The validator accepts an absent `hidepid`, `hidepid=0`, or
+`hidepid=off`, and requires `subset` to be absent. The manifest must match the
+listener owners and the complete process set. Unreadable descriptors or ancestry
+for a live PID invalidate the census. Before it hashes the live view, the
+validator compares its mount namespace and filesystem root with those of every
+serving process. An unreadable or different identity causes a refusal. The validator checks the
 live `vllm serve` command and each process's environment.
 If the fingerprint contains a checkpoint identity, it must match the launch
 identity. The load stats permit shipcard and census evidence updates. The
@@ -32063,9 +32069,9 @@ evidence either way and should be quoted as a range.
 
 **Mechanized (R15).** The rule is no longer prose an author has to remember.
 
-* **`serve_manifest.json`, written server-side.** Each `scripts/serve_*.sh`, once READY, calls
-  `write_serve_manifest` (`scripts/lib/serve_manifest.sh`), which `docker exec`s
-  `tools/serve_fingerprint.py write` **inside the container**: launch argv, image tag,
+* **`serve_manifest.json`, written server-side.** After READY, `write_serve_manifest`
+  (`scripts/lib/serve_manifest.sh`) runs `tools/serve_fingerprint.py write` inside
+  the serving container. The manifest records the launch argv, image tag,
   `vllm`/`torch`/driver versions (`importlib.metadata` + NVML only — the writer never imports
   torch or touches CUDA, so it cannot add a context to a 121 GiB pool), GPU name,
   `enforce_eager`, `--quantization`, `PRISMAQUANT_*` env, and the resident-extension basenames

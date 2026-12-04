@@ -5268,6 +5268,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/export_output_safety",
+        ":prismaquant/file_identity",
         ":prismaquant/lane_declarations",
         ":prismaquant/layer_config",
         ":prismaquant/mount_facts",
@@ -12837,7 +12838,11 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_identity",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/file_identity",
         ":prismaquant/loopback_http",
+        ":prismaquant/mount_facts",
         ":prismaquant/shipcard",
     ],
 )

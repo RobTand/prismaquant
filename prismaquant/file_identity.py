@@ -59,13 +59,17 @@ def descriptor_statx(fd, mask):
     return buf.raw
 
 
-def descriptor_mount(fd: int) -> tuple[tuple[int, int], bytes]:
-    """Get the superblock device and filesystem type of an open descriptor."""
+def descriptor_mount_id(fd: int) -> int:
     statx_mnt_id = 0x1000
     raw = descriptor_statx(fd, statx_mnt_id)
     if not int.from_bytes(raw[:4], sys.byteorder) & statx_mnt_id:
         raise ValueError("statx did not return a mount ID")
-    mount = str(int.from_bytes(raw[144:152], sys.byteorder)).encode("ascii")
+    return int.from_bytes(raw[144:152], sys.byteorder)
+
+
+def descriptor_mount(fd: int) -> tuple[tuple[int, int], bytes]:
+    """Get the superblock device and filesystem type of an open descriptor."""
+    mount = str(descriptor_mount_id(fd)).encode("ascii")
     for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
         fields, _, filesystem = line.partition(b' - ')
         row = fields.split()

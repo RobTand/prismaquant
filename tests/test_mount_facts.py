@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from prismaquant.mount_facts import find_mount
@@ -50,3 +52,17 @@ def test_missing_or_malformed_mount_table_has_no_facts(tmp_path):
     assert find_mount("/a", table=table) is None
     table.write_text("1 2 -\n1 2 3 4 - nfs4\n")
     assert find_mount("/a", table=table) is None
+
+
+def test_mountinfo_preserves_non_ascii_space_and_escaped_path_bytes(tmp_path):
+    table = tmp_path / "mountinfo"
+    point = os.fsdecode(b"/model\xc2\xa0\xff \t\n\\")
+    encoded = b"/model\xc2\xa0\xff" + br"\040\011\012\134"
+    table.write_bytes(b"1 0 0:1 / / rw - ext4 /dev/root rw\n"
+                      b"2 1 0:2 / " + encoded + b" ro - squashfs /dev/loop0 ro\n"
+                      b"3 2 0:3 / " + encoded + b"/nested\xc2\xa0mount rw - tmpfs tmpfs rw\n")
+    mount = find_mount(point, table=table)
+    assert mount.point == point
+    assert mount.filesystem == "squashfs"
+    assert mount.has_nested_mounts
+    assert find_mount(point + "/nested\u00a0mount/entry", table=table).filesystem == "tmpfs"

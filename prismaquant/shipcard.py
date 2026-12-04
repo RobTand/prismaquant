@@ -91,6 +91,7 @@ from typing import Any, Callable, Iterable, Mapping
 from .source_read_plan import safetensors_prefix_length
 from .checkpoint_identity import check_checkpoint_load_config
 from .digests import IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
+from .file_identity import descriptor_mount_id
 from .mount_facts import MOUNTINFO_PATH, find_mount
 from . import shipcard_rs
 from .shipcard_evidence import is_route_census_evidence_file, route_census_evidence_name
@@ -266,7 +267,7 @@ _SAFETENSORS_DTYPE_BITS = {
 }
 SERVED_ARTIFACT_BINDING_SCHEMA = "prismaquant.served_artifact_binding/1"
 SERVE_MANIFEST_SCHEMA = "prismaquant.serve_manifest/1"
-# The name `scripts/lib/serve_manifest.sh` writes beside the artifact.
+# The filename reserved for legacy manifests inside an artifact.
 SERVE_MANIFEST_FILENAME = "serve_manifest.json"
 
 # Card figures: rendered FROM the artifact's own attested metadata (the
@@ -1247,16 +1248,24 @@ def _require_protected_path_chain(path: Path, *, as_parent: bool = False) -> os.
     return info
 
 
-def _has_read_only_superblock(path: Path) -> bool:
-    mount = find_mount(path, table=MOUNTINFO_PATH)
-    return mount is not None and mount.superblock_read_only and not mount.has_nested_mounts
+IMMUTABLE_RO_FS_TYPES = frozenset({"squashfs", "erofs", "iso9660", "cramfs"})
+
+
+def _is_immutable_load_mount(path: Path, fd: int) -> bool:
+    try:
+        mount_id = descriptor_mount_id(fd)
+    except (OSError, ValueError):
+        return False
+    mount = find_mount(path, table=MOUNTINFO_PATH, mount_id=mount_id)
+    return (mount is not None and mount.filesystem in IMMUTABLE_RO_FS_TYPES
+            and mount.mount_read_only and mount.superblock_read_only and not mount.has_nested_mounts)
 
 
 def _require_load_view_root(path: Path, fd: int, identity) -> None:
     info = _require_protected_path_chain(path)
     _check_load_directory(path, identity)
     if os.fstatvfs(fd).f_flag & os.ST_RDONLY:
-        protected = _has_read_only_superblock(path)
+        protected = _is_immutable_load_mount(path, fd)
     else:
         protected = info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o500
     if not protected:
@@ -1371,7 +1380,7 @@ def open_verified_load_view(model_dir: str | os.PathLike, *, require_weight_mani
         with ExitStack() as stack:
             path = source
             read_only = bool(os.fstatvfs(source_fd).f_flag & os.ST_RDONLY)
-            if not (read_only and _has_read_only_superblock(source)):
+            if not (read_only and _is_immutable_load_mount(source, source_fd)):
                 parent = os.environ.get("PQ_LOAD_VIEW_DIR")
                 if not parent:
                     parent = gettempdir() if read_only else source.parent

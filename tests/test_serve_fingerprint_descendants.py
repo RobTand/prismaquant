@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from prismaquant.file_identity import descriptor_mount_id
 import tools.serve_fingerprint as serve_fingerprint
 
 
@@ -192,6 +193,56 @@ def _write_status(root: Path, pid: int, text: str) -> None:
     (directory / "status").write_text(text, encoding="utf-8")
 
 
+@pytest.fixture
+def proc_mount_table(tmp_path):
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    fd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        mount_id = descriptor_mount_id(fd)
+    finally:
+        os.close(fd)
+    table = tmp_path / "mountinfo"
+
+    def write(options="", *, filesystem="proc", root="/"):
+        table.write_text(f"{mount_id} 1 0:1 {root} {proc} rw - {filesystem} proc rw{options}\n"
+                         f"{mount_id + 1} 1 0:5 net:[42] /run/docker/netns/default rw - nsfs nsfs rw\n")
+        return table
+
+    return proc, write
+
+
+@pytest.mark.parametrize("options", ["", ",hidepid=0", ",hidepid=off", ",hidepid=1", ",hidepid=2",
+                                     ",hidepid=4", ",hidepid=invisible", ",hidepid=ptraceable",
+                                     ",hidepid=unknown", ",subset=pid"])
+def test_listener_census_requires_unfiltered_procfs(proc_mount_table, monkeypatch, options):
+    proc, write = proc_mount_table
+    row = {"port": 8000, "address": "127.0.0.1", "socket_inode": "10"}
+    listener = {"launch_port": 8000, "listeners": [{**row, "pids": [101]}]}
+    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda: [row])
+    _write_status(proc, 101, "PPid:\t1\n")
+    owner = proc / "101/fd"
+    owner.mkdir()
+    (owner / "3").symlink_to("socket:[10]")
+    table = write(options)
+    if options in {"", ",hidepid=0", ",hidepid=off"}:
+        assert serve_fingerprint.live_listener_process_tree(listener, proc_root=proc, mountinfo_path=table) == (
+            {"listeners": [row]}, {101}, [101],
+        )
+    else:
+        with pytest.raises(ValueError, match="procfs visibility is restricted"):
+            serve_fingerprint.live_listener_process_tree(listener, proc_root=proc, mountinfo_path=table)
+
+
+def test_listener_census_refuses_unverified_proc_mount(proc_mount_table):
+    proc, write = proc_mount_table
+    table = write(filesystem="ext4")
+    for contents in (table.read_text(), write(root="/1/task").read_text(), ""):
+        table.write_text(contents)
+        with pytest.raises(ValueError, match="cannot verify procfs mount"):
+            serve_fingerprint.live_listener_process_tree({}, proc_root=proc, mountinfo_path=table)
+
+
 def test_descendant_census_is_transitive_and_ppid_fail_closed(tmp_path):
     _write_status(tmp_path, 100, "Name:\tparent\nPPid:\t1\n")
     _write_status(tmp_path, 101, "Name:\thelper\nPPid:\t100\n")
@@ -215,7 +266,9 @@ def test_descendant_census_is_transitive_and_ppid_fail_closed(tmp_path):
     ("exited", FileNotFoundError(errno.ENOENT, "process exited")),
     ("exited", ProcessLookupError(errno.ESRCH, "process exited")),
 ])
-def test_listener_census_refuses_unobserved_live_processes(tmp_path, monkeypatch, failure, error):
+def test_listener_census_refuses_unobserved_live_processes(proc_mount_table, monkeypatch, failure, error):
+    tmp_path, write = proc_mount_table
+    mountinfo = write()
     row = {"port": 8000, "address": "127.0.0.1", "socket_inode": "10"}
     listener = {"launch_port": 8000, "listeners": [{**row, "pids": [101]}]}
     monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda: [row])
@@ -224,7 +277,7 @@ def test_listener_census_refuses_unobserved_live_processes(tmp_path, monkeypatch
     owner_fd.mkdir()
     (owner_fd / "3").symlink_to("socket:[10]")
     expected = ({"listeners": [row]}, {101}, [101])
-    assert serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path) == expected
+    assert serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path, mountinfo_path=mountinfo) == expected
 
     _write_status(tmp_path, 102, "PPid:\t101\n")
     process = tmp_path / "102"
@@ -260,10 +313,10 @@ def test_listener_census_refuses_unobserved_live_processes(tmp_path, monkeypatch
     monkeypatch.setattr(os, "readlink", read_descriptor)
     monkeypatch.setattr(Path, "read_text", read_status)
     if failure == "exited":
-        assert serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path) == expected
+        assert serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path, mountinfo_path=mountinfo) == expected
     else:
         with pytest.raises(ValueError, match=r"unreadable .*102"):
-            serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path)
+            serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path, mountinfo_path=mountinfo)
 
 
 def test_self_manifest_censuses_parent_and_all_descendants_only(monkeypatch):
