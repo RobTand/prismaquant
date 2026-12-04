@@ -1088,12 +1088,7 @@ class ProductionWeightCache:
 
     def resolve_key(self, name: str, fmt: str) -> tuple[str, str] | None:
         """Resolve recipe aliases to the concrete stored cache key."""
-        for cand in name_projection.production_cache_name_candidates(name):
-            for fmt_cand in self._format_candidates(fmt):
-                key = (cand, fmt_cand)
-                if key in self.weights:
-                    return key
-        return None
+        return name_projection.resolve_production_cache_key(name, self._format_candidates(fmt), self.weights)
 
     def estimate_nbytes(
         self,

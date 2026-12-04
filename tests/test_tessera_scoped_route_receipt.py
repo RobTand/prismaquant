@@ -95,16 +95,17 @@ def test_glm_checkpoint_head_resolves_unique_price_key(tmp_path, monkeypatch, al
 
 
 @pytest.mark.parametrize("operation", ["fill", "replay"])
-def test_glm_head_price_requires_head_owner(tmp_path, monkeypatch, operation):
+@pytest.mark.parametrize("head", ["lm_head", "language_model.lm_head"])
+@pytest.mark.parametrize("source", ["lm_head.weight", "language_model.lm_head.weight"])
+def test_glm_head_price_requires_head_owner(tmp_path, monkeypatch, operation, head, source):
     owner = "model.layers.0.self_attn.o_proj"
-    head = "language_model.lm_head"
     data = fixture(tmp_path, monkeypatch, structure="dense", owner=owner)
     census, binding, build, root, _ = data
     config, manifest, recipe = (json.loads(binding[key]) for key in
                                 ("config_json", "manifest_json", "layer_config_json"))
     config.update(architectures=["Glm5NextForConditionalGeneration"], model_type="glm5_next")
     config["quantization_config"]["config_groups"]["group_0"]["scheme"]["roles"] = [["lm_head", 128]]
-    manifest["modules"][owner]["roles"][0].update(tensor="lm_head.weight", role="lm_head")
+    manifest["modules"][owner]["roles"][0].update(tensor=source, role="lm_head")
     for filename, payload in (("config.json", config), ("tessera_serving_manifest.json", manifest)):
         text = _text(payload)
         (root / filename).write_text(text)

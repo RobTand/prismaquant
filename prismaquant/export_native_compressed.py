@@ -237,12 +237,7 @@ def _production_cache_lookup_key(name: str, fmt: str):
         if key is not None:
             return key
     weights = getattr(cache, "weights", {}) or {}
-    for cand_name in name_projection.production_cache_name_candidates(name):
-        for cand_fmt in _production_cache_format_candidates(fmt):
-            key = (cand_name, cand_fmt)
-            if key in weights:
-                return key
-    return None
+    return name_projection.resolve_production_cache_key(name, _production_cache_format_candidates(fmt), weights)
 
 def _production_cache_expected_keys(
     assignment: dict[str, str],

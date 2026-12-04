@@ -68,22 +68,9 @@ from prismaquant import format_registry as fr
 from prismaquant.layer_streaming import _dequant_fp8_block_weight
 
 
-@pytest.mark.parametrize("head,fmt,ignore,source_head,cache_head", [
-    ("lm_head", "FP8_E4M3", [], "lm_head", None),
-    ("language_model.lm_head", "FP8_E4M3", [], "lm_head", None),
-    ("language_model.lm_head.weight", "FP8_E4M3", [], "lm_head", None),
-    ("language_model.lm_head", "BF16", [], "lm_head", None),
-    ("language_model.lm_head", "FP8_E4M3", ["--ignore", "lm_head"], "lm_head", None),
-    ("lm_head", "FP8_E4M3", [], "language_model.lm_head", None),
-    ("language_model.lm_head", "FP8_E4M3", [], "language_model.lm_head", None),
-    ("lm_head", "FP8_E4M3", [], "lm_head", "lm_head"),
-    ("language_model.lm_head", "FP8_E4M3", [], "lm_head", "lm_head"),
-    ("lm_head", "FP8_E4M3", [], "lm_head", "language_model.lm_head"),
-])
-def test_untied_gemma4_head_export(tmp_path, monkeypatch, head, fmt, ignore, source_head, cache_head):
-    import re
-
-    from safetensors.torch import load_file, save_file
+@pytest.fixture
+def untied_gemma4_source(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
     from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 
     from prismaquant import gpu_guard
@@ -103,32 +90,73 @@ def test_untied_gemma4_head_export(tmp_path, monkeypatch, head, fmt, ignore, sou
         for k, v in model.state_dict().items()
     }
     head_weight = torch.ones_like(tensors.pop("lm_head.weight"))
-    tensors[source_head + ".weight"] = head_weight
-    save_file(tensors, src / "model.safetensors")
     (src / "config.json").write_text(json.dumps({
         "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
         "tie_word_embeddings": False, "text_config": cfg.to_dict(),
     }))
-    recipe = tmp_path / "recipe.json"
-    recipe.write_text(json.dumps({head: fmt} | ({} if cache_head else {"model.layers.0.self_attn.o_proj": "FP8_E4M3"})))
-    out = tmp_path / "export"
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
+
+    def write(*heads):
+        for name in heads:
+            tensors[name + ".weight"] = head_weight * (3 if len(heads) > 1 and name != "lm_head" else 1)
+        save_file(tensors, src / "model.safetensors")
+        if len(heads) > 1:
+            index = {"weight_map": dict.fromkeys(tensors, "model.safetensors")}
+            (src / "model.safetensors.index.json").write_text(json.dumps(index))
+        return src, head_weight
+
+    return write
+
+
+@pytest.mark.parametrize("head,fmt,ignore,source_head,cache_heads", [
+    ("lm_head", "FP8_E4M3", [], "lm_head", ()),
+    ("language_model.lm_head", "FP8_E4M3", [], "lm_head", ()),
+    ("language_model.lm_head.weight", "FP8_E4M3", [], "lm_head", ()),
+    ("language_model.lm_head", "BF16", [], "lm_head", ()),
+    ("language_model.lm_head", "FP8_E4M3", ["--ignore", "lm_head"], "lm_head", ()),
+    ("lm_head", "FP8_E4M3", [], "language_model.lm_head", ()),
+    ("language_model.lm_head", "FP8_E4M3", [], "language_model.lm_head", ()),
+    ("lm_head", "FP8_E4M3", [], "lm_head", ("lm_head",)),
+    ("language_model.lm_head", "FP8_E4M3", [], "lm_head", ("lm_head",)),
+    ("lm_head", "FP8_E4M3", [], "lm_head", ("language_model.lm_head",)),
+    ("lm_head", "FP8_E4M3", [], "language_model.lm_head", ("lm_head.weight",)),
+    ("language_model.lm_head", "FP8_E4M3", [], "language_model.lm_head", ("lm_head.weight",)),
+    ("lm_head", "FP8_E4M3", [], "language_model.lm_head", ("language_model.lm_head.weight",)),
+    ("language_model.lm_head", "FP8_E4M3", [], "language_model.lm_head", ("language_model.lm_head.weight",)),
+    ("lm_head", "FP8_E4M3", [], "lm_head", ("lm_head.weight", "language_model.lm_head.weight")),
+    ("language_model.lm_head", "FP8_E4M3", [], "lm_head", ("lm_head", "language_model.lm_head.weight")),
+])
+def test_untied_gemma4_head_export(tmp_path, untied_gemma4_source, head, fmt, ignore, source_head, cache_heads):
+    import re
+
+    from safetensors.torch import load_file
+
+    src, head_weight = untied_gemma4_source(source_head)
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps({head: fmt} | ({} if cache_heads else {"model.layers.0.self_attn.o_proj": "FP8_E4M3"})))
+    out = tmp_path / "export"
     cache_args = []
     expected = head_weight
-    if cache_head:
+    if cache_heads:
         import pickle
 
         from prismaquant.production_weight_cache import ProductionWeightCache
         from prismaquant.streamed_model_identity import build_source_model_binding
 
         expected = head_weight * 2
-        cache = ProductionWeightCache(weights={(cache_head, fmt): expected},
+        cache = ProductionWeightCache(weights={(name, fmt): expected + idx for idx, name in enumerate(cache_heads)},
             levers=enc.NativeRenderLevers.resolve().record(),
             metadata={"source_binding": build_source_model_binding(src, dtype=torch.bfloat16)})
         cache_path = tmp_path / "cache.pkl"
         cache_path.write_bytes(pickle.dumps(cache))
         cache_args = ["--production-weight-cache", str(cache_path), "--production-cache-lru-gb", "0"]
-    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out), *ignore, *cache_args])
+    args = ["--model", str(src), "--layer-config", str(recipe), "--output", str(out), *ignore, *cache_args]
+    if len(cache_heads) > 1:
+        with pytest.raises(ValueError, match="ambiguous output head cache entries"):
+            enc.main(args)
+        assert not out.exists()
+        return
+    enc.main(args)
     written = {k: v for shard in out.glob("*.safetensors") for k, v in load_file(shard).items()}
     quant = json.loads((out / "config.json").read_text())["quantization_config"]
     targets = [t for group in quant["config_groups"].values() for t in group["targets"]]
@@ -146,6 +174,19 @@ def test_untied_gemma4_head_export(tmp_path, monkeypatch, head, fmt, ignore, sou
         torch.testing.assert_close(written["lm_head.weight"].float() * scale, expected.float())
     else:
         torch.testing.assert_close(written["lm_head.weight"], expected)
+
+
+@pytest.mark.parametrize("heads", [("lm_head", "language_model.lm_head"), ("language_model.lm_head", "lm_head")])
+def test_gemma4_refuses_duplicate_indexed_head(tmp_path, untied_gemma4_source, heads):
+    src, _ = untied_gemma4_source(*heads)
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps({"lm_head": "BF16", "model.layers.0.self_attn.o_proj": "FP8_E4M3"}))
+    out = tmp_path / "export"
+    with patch.object(enc, "_materialize", wraps=enc._materialize) as materialize:
+        with pytest.raises(ValueError, match="checkpoint keys .* map to the same live parameter 'lm_head.weight'"):
+            enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+        materialize.assert_not_called()
+    assert not out.exists()
 
 
 @pytest.fixture(autouse=True)
