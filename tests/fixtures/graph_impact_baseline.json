@@ -2,7 +2,7 @@
   "schema": "graph-impact.v1",
   "figures": {
     "u_pct": 33.826749142456855,
-    "loc_u_pct": 36.725561085213094,
+    "loc_u_pct": 36.725245306955486,
     "median_selected_pct": 8.6,
     "p90_selected_pct": 76.2,
     "modules_over_half": 188,
@@ -20,5 +20,5 @@
   "test_to_test": "strict",
   "test_to_test_count": 580,
   "test_to_test_strict_by": "2026-11-16",
-  "analyzer_sha256": "33688976ab40094236d9df80e01322153e7710e163ae0f37ed8f4c80f0c6638c"
+  "analyzer_sha256": "0f92c0e5987830c2309fc154c8294e0caf3a7fd347bfc5ec1af3d5355e82e933"
 }

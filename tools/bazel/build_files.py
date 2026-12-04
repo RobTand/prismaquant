@@ -41,7 +41,7 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import ExitStack, suppress
 from fcntl import LOCK_EX, flock
 from functools import lru_cache
@@ -1699,6 +1699,33 @@ def strings(values, indent='        '):
 CYCLE_FILE = 'tools/ci/cycle_members.json'
 
 
+def shortest_cycle(component, edges):
+    """Return the shortest closed import path in a multi-module component."""
+    members = set(component)
+    shortest = []
+    for start in component:
+        previous = {start: None}
+        pending = deque([(start, 1)])
+        while pending:
+            node, length = pending.popleft()
+            if shortest and length + 1 >= len(shortest):
+                break
+            successors = edges[node] & members
+            if start in successors:
+                shortest = [start]
+                while node is not None:
+                    shortest.append(node)
+                    node = previous[node]
+                shortest.reverse()
+                break
+            for child in sorted(successors - previous.keys()):
+                previous[child] = node
+                pending.append((child, length + 1))
+        if len(shortest) == 3:
+            break
+    return shortest
+
+
 def generate(root=ROOT, files=None, extra=None, *, graph=None):
     """{package directory: BUILD.bazel text} for every generated package; with `extra`, also the cycle table."""
     root = Path(root)
@@ -1706,17 +1733,13 @@ def generate(root=ROOT, files=None, extra=None, *, graph=None):
         graph = Graph(Evidence(root, repository_files(root) if files is None else files))
     evidence = graph.evidence
     files = evidence.files
-    cycles = []
-    for component in graph.cycles():
-        members = ', '.join(component)
-        home = package_of(component[0])
-        if any(package_of(path) != home for path in component):
-            cycles.append(f'an import cycle crosses Bazel packages: {members}')
-        else:
-            name = library_name(component[0]) + '_cycle'
-            cycles.append(f'an import cycle would form //{home}:{name}: {members}')
+    cycles = graph.cycles()
     if cycles:
-        raise GenerationError('\n'.join(cycles))
+        raise GenerationError('\n'.join(
+            f"import cycle: {' -> '.join(shortest_cycle(component, graph.edges))}\n"
+            f"members: {', '.join(component)}"
+            for component in cycles
+        ))
     owner = {path: (package_of(path), library_name(path)) for path in evidence.modules}
     plan, durations = hosted_plan(root, files)
     trees = Trees(files)
