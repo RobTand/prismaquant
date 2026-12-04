@@ -737,6 +737,45 @@ from pathlib import Path
 specs = list((Path(__file__).parent / "serving_profile_specs").glob("*.json"))
 _LEGACY_RUNTIME_VALIDATORS = {"old": "pkg.legacy.check"}
 
+class ServingFormatRule:
+    @classmethod
+    def from_dict(cls, payload):
+        return (_declared_formats((), payload.get("allow_formats_from", ())),
+                _declared_formats((), payload.get("deny_formats_from", ())))
+
+class ShapeRule:
+    @classmethod
+    def from_dict(cls, payload):
+        return _declared_formats((), payload.get("formats_from", ()))
+
+class RuntimeShapeValidatorRule:
+    @classmethod
+    def from_dict(cls, payload):
+        return cls(callable_path=(payload.get("callable") or payload.get("callable_path")))
+    def check(self):
+        return _runtime_shape_validator_accepts(self.id, callable_path=self.callable_path)
+
+class ExportLaneSpec:
+    @classmethod
+    def from_dict(cls, payload):
+        return cls(codec_formats_from=tuple(str(v) for v in payload.get("codec_formats_from", ())))
+    def emittable_formats(self):
+        return [x for path in self.codec_formats_from for x in _declared_exporter_formats(path, self.id)]
+
+class ServingLaneSpec:
+    @classmethod
+    def from_dict(cls, payload):
+        return _declared_formats((), payload.get("formats_from", ()))
+
+class ServingProfile:
+    @classmethod
+    def _from_spec(cls, payload):
+        return (tuple(ServingFormatRule.from_dict(e) for e in payload.get("format_rules", ())),
+                tuple(ShapeRule.from_dict(e) for e in payload.get("shape_rules", ())),
+                tuple(RuntimeShapeValidatorRule.from_dict(e) for e in payload.get("runtime_shape_validators", ())),
+                tuple(ServingLaneSpec.from_dict(e) for e in payload.get("serving_lanes", ())),
+                ExportLaneSpec.from_dict(payload["export_lane"]) if payload.get("export_lane") else None)
+
 def _declared_format_source(path):
     if ":" in path:
         module_name, attr = path.split(":", 1)
@@ -744,16 +783,27 @@ def _declared_format_source(path):
         module_name, attr = path.rsplit(".", 1)
     return getattr(import_module(module_name), attr)
 
+def _declared_formats(literal, sources):
+    return [x for source in sources for x in _declared_format_source(str(source))]
+
+def _declared_exporter_formats(path, lane_id):
+    return _declared_format_source(path)
+
+def _runtime_shape_validator_accepts(validator_id, *, callable_path=None):
+    path = callable_path or _LEGACY_RUNTIME_VALIDATORS.get(validator_id)
+    return _load_runtime_validator(path)
+
 def _load_runtime_validator(callable_path):
     module_name, attr = callable_path.split(":", 1)
     return getattr(import_module(module_name), attr)
 """
 
 
-def profile_deps(tmp_path, spec, names, source=PROFILE_LOADER):
+def profile_deps(tmp_path, spec, names, source=PROFILE_LOADER, extra_files=()):
     loader = 'prismaquant/serving_profiles.py'
     files = {f'pkg/{name}.py': '' for name in names.split()}
     files.update({loader: source, 'prismaquant/serving_profile_specs/test.json': spec})
+    files.update(extra_files)
     return evidence(tmp_path, files).of(loader)[0]
 
 
@@ -771,8 +821,26 @@ def test_profile_imports_declared_formats_and_validators(tmp_path):
 @pytest.mark.parametrize('source', [
     PROFILE_LOADER + 'def other(module_name): return import_module(module_name)',
     PROFILE_LOADER + 'def other(other): return __import__(other)',
+    PROFILE_LOADER + 'def extra(p): return _declared_format_source(p["new_from"])',
+    PROFILE_LOADER + 'alias = _declared_format_source\n',
+    'import pkgutil\n' + PROFILE_LOADER,
+    'import importlib\n' + PROFILE_LOADER,
     PROFILE_LOADER.replace('{"old": "pkg.legacy.check"}', 'dict(old="pkg.legacy.check")'),
+    PROFILE_LOADER + '_LEGACY_RUNTIME_VALIDATORS.update({"x": "pkg.other:f"})\n',
+    PROFILE_LOADER + '_LEGACY_RUNTIME_VALIDATORS["x"] = "pkg.other:f"\n',
+    PROFILE_LOADER + '_LEGACY_RUNTIME_VALIDATORS = {"x": "pkg.other:f"}\n',
+    PROFILE_LOADER.replace('_LEGACY_RUNTIME_VALIDATORS = {"old": "pkg.legacy.check"}',
+                           'from .other import _LEGACY_RUNTIME_VALIDATORS'),
     PROFILE_LOADER.replace('callable_path.split(":", 1)', 'other.split(":", 1)'),
+    PROFILE_LOADER.replace('":" in path', '"." not in path'),
+    PROFILE_LOADER.replace('"allow_formats_from"', '"new_formats_from"'),
+    PROFILE_LOADER.replace('"codec_formats_from"', '"new_codec_from"'),
+    PROFILE_LOADER.replace('payload.get("codec_formats_from", ())',
+                           'payload.get("codec_formats_from", ("pkg.other:F",))'),
+    PROFILE_LOADER.replace('tuple(str(v) for v in payload.get("codec_formats_from", ()))',
+                           'tuple("pkg.other:F" for v in payload.get("codec_formats_from", ()))'),
+    PROFILE_LOADER.replace('"callable_path"', '"alt_callable"'),
+    PROFILE_LOADER.replace('"format_rules"', '"extra_rules"'),
 ])
 def test_unproven_profile_loaders_scan_all_fields(tmp_path, source):
     assert 'pkg/exporter.py' in profile_deps(tmp_path, '{"export_lane":{"exporter":"pkg.exporter"}}', 'exporter', source)
@@ -789,18 +857,34 @@ def test_malformed_profile_specs_scan_all_fields(tmp_path, spec):
     assert 'pkg/display.py' in profile_deps(tmp_path, spec, 'display')
 
 
+@pytest.mark.parametrize('extra_path,read_expr', [
+    ('prismaquant/extra.json', 'Path(__file__).with_name("extra.json").read_text()'),
+    ('prismaquant/serving_profile_specs/sub/nested.json',
+     '(Path(__file__).parent / "serving_profile_specs" / "sub" / "nested.json").read_text()'),
+    ('prismaquant/serving_profile_specs/note.yaml',
+     '(Path(__file__).parent / "serving_profile_specs" / "note.yaml").read_text()'),
+])
+def test_non_spec_and_nested_profile_data_scan_all_fields(tmp_path, extra_path, read_expr):
+    source = PROFILE_LOADER + f'EXTRA = {read_expr}\n'
+    deps = profile_deps(tmp_path, '{}', 'other', source, extra_files={extra_path: '{"note": "pkg.other"}'})
+    assert 'pkg/other.py' in deps
+
+
 def test_serving_profile_build_dependencies():
     members = json.loads((ROOT / 'tools/ci/cycle_members.json').read_text())['members']
-    assert len(members) <= 9
+    split_modules = ('prismaquant/allocator_candidates.py',
+                     'prismaquant/export_native_compressed.py',
+                     'prismaquant/serving_profiles.py')
+    assert members.keys().isdisjoint(split_modules)
     libraries = {}
     for node in ast.parse((ROOT / 'BUILD.bazel').read_text()).body:
         if isinstance(node, ast.Expr) and build_files.leaf(node.value.func) == 'pq_py_library':
             fields = {arg.arg: ast.literal_eval(arg.value) for arg in node.value.keywords}
             libraries[fields['name']] = fields
     assert 'prismaquant/allocator_candidates_cycle' not in libraries
-    for name in ('allocator_candidates', 'export_native_compressed', 'serving_profiles'):
-        target = 'prismaquant/' + name
-        assert libraries[target]['srcs'] == [target + '.py']
+    for src in split_modules:
+        target = src.removesuffix('.py')
+        assert libraries[target]['srcs'] == [src]
     deps = set(libraries['prismaquant/serving_profiles']['deps'])
     assert {':prismaquant/native_render_codec', ':prismaquant/gguf_formats', ':prismaquant/runtime_shape_validators'} <= deps
     assert deps.isdisjoint({':prismaquant/export_native_compressed', ':prismaquant/export_gguf_direct'})
