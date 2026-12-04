@@ -130,7 +130,7 @@ def test_native_uses_embedded_mtp(native_graph):
 
 
 @pytest.mark.parametrize("field", [
-    "model", "tokenizer", "absent tokenizer", "empty tokenizer", "hf_config_path",
+    "model", "tokenizer", "absent tokenizer", "empty tokenizer", "tokenizer alias", "hf_config_path",
     "speculative_config", "draft", "method", "num_speculative_tokens", "missing",
 ])
 def test_eager_refuses_unbound_engine_before_generation_and_route_sweep(native_graph, monkeypatch, field):
@@ -155,6 +155,10 @@ def test_eager_refuses_unbound_engine_before_generation_and_route_sweep(native_g
             del config.model_config.tokenizer
         elif field == "empty tokenizer":
             config.model_config.tokenizer = ""
+        elif field == "tokenizer alias":
+            alias = model.parent / "tokenizer-alias"
+            alias.symlink_to(kwargs["model"], target_is_directory=True)
+            config.model_config.tokenizer = str(alias)
         else:
             setattr(config.model_config, field, str(foreign))
 

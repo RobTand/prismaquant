@@ -502,8 +502,7 @@ def _verify_loaded_engine_binding(llm, view, spec):
     def check_model(model, label):
         check_path(getattr(model, "model", None), label)
         tokenizer = getattr(model, "tokenizer", None)
-        if not isinstance(tokenizer, str) or not tokenizer or not Path(tokenizer).is_absolute():
-            raise ValueError(f"resolved vLLM {label} tokenizer differs from the verified load view")
+        check_path(tokenizer, f"{label} tokenizer")
         try:
             info = Path(tokenizer).stat()
         except OSError as exc:
