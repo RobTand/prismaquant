@@ -3003,9 +3003,7 @@ def collect_manifest(
         raise ValueError("attestation_phase must be snapshot, pre, or post")
     if source_checkpoint is not None and (artifact_dir is not None or base_url is None or source != "server"):
         raise ValueError("--source-checkpoint requires a live server and --base-url")
-    verify_server = source == "server" and (
-        pids is None or base_url is not None or attestation_phase in {"pre", "post"}
-    )
+    verify_server = source == "server"
     with (_admitted_procfs() if verify_server else nullcontext()) as proc:
         if proc is not None:
             proc_fd, open_entry, self_pid_fd = proc

@@ -292,16 +292,26 @@ def test_live_manifest_reads_verified_launch_and_environment(proc_mount_table, m
     if entry:
         with pytest.raises(ValueError, match=f"procfs mount ID .* for {entry}$"):
             serve_fingerprint.collect_manifest(base_url=base_url)
+        reads = 0
+        with pytest.raises(ValueError, match=f"procfs mount ID .* for {entry}$"):
+            serve_fingerprint.collect_manifest(pids=[27, 28], launch_argv=argv)
     else:
-        manifest = serve_fingerprint.collect_manifest(base_url=base_url)
-        process, worker = manifest["processes"]
-        assert manifest["launch_argv"] == process["argv"] == argv
-        assert [process["pid"], worker["pid"]] == [27, 28]
-        assert manifest["host_identity"]["pid_namespace"] == "pid:[fixture]"
-        environment = manifest["server_process_environment"]
-        assert environment["readable_pids"] == [27, 28]
-        assert environment["consistent"] is True
-        assert manifest["pq_env"] == environment["values"] == {"TESSERA_SERVE_MODE": "resident"}
+        for manifest in (
+            serve_fingerprint.collect_manifest(base_url=base_url),
+            serve_fingerprint.collect_manifest(pids=[27, 28], launch_argv=argv),
+        ):
+            process, worker = manifest["processes"]
+            assert manifest["launch_argv"] == process["argv"] == argv
+            assert [process["pid"], worker["pid"]] == [27, 28]
+            assert manifest["host_identity"]["pid_namespace"] == "pid:[fixture]"
+            environment = manifest["server_process_environment"]
+            assert environment["readable_pids"] == [27, 28]
+            assert environment["consistent"] is True
+            assert manifest["pq_env"] == environment["values"] == {"TESSERA_SERVE_MODE": "resident"}
+        with pytest.raises(ValueError, match="complete auto-discovered vLLM process set"):
+            serve_fingerprint.collect_manifest(pids=[os.getpid()], launch_argv=argv)
+        with pytest.raises(ValueError, match="launch argv differs"):
+            serve_fingerprint.collect_manifest(pids=[27, 28], launch_argv=["vllm", "serve", "/forged"])
 
 
 @pytest.mark.parametrize("options", ["", ",hidepid=0", ",hidepid=off", ",hidepid=1", ",hidepid=2",

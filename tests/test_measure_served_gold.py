@@ -486,6 +486,7 @@ def test_collect_manifest_artifact_dir_binds_non_cb_and_checks_launch_model(tmp_
         pids=[12345],
         launch_argv=["vllm", "serve", str(art), "--served-model-name", "qwen"],
         image="spark-vllm@sha256:" + "a" * 64,
+        source="in_process",
         artifact_dir=art,
     )
     assert "artifact_binding" not in manifest
@@ -497,6 +498,7 @@ def test_collect_manifest_artifact_dir_binds_non_cb_and_checks_launch_model(tmp_
             pids=[12345],
             launch_argv=["vllm", "serve", str(other), "--served-model-name", "qwen"],
             image="spark-vllm@sha256:" + "a" * 64,
+            source="in_process",
             artifact_dir=art,
         )
 
