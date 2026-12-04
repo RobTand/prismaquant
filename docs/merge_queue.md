@@ -1,8 +1,8 @@
 # Land a pull request through the merge queue
 
 Every change reaches `main` through Mergify's merge queue. The configuration
-is [`.mergify.yml`](../.mergify.yml). The gate workflow supplies `pr-gate` on
-ordinary PRs and `gate` on temporary batch drafts. Development tests run
+is [`.mergify.yml`](../.mergify.yml). Original PR heads require `prequeue`.
+Temporary batch drafts require `gate`. Development tests run
 as admitted Flux jobs; cite their job IDs and results in the PR body.
 
 ## Before you queue
@@ -18,7 +18,8 @@ as admitted Flux jobs; cite their job IDs and results in the PR body.
    `PATH`). It runs the gate's checks that execute no test on your head merged with the current `main`.
    One of them, `tools/ci/test_growth.py`, refuses a PR that adds more than 250 net lines to `tests/*.py`
    unless one of its commits has a `Test-lines: <reason>` trailer. In a queue draft it counts each PR alone.
-4. Wait for `pr-gate` to pass.
+4. Run the [prequeue command](ci_gate.md#test-selection-before-queue-admission)
+   in Flux and check that `prequeue` passed on the current head.
 
 Classic branch protection requires a pull request but no status checks.
 The `queue` label path requires two queue conditions on your PR's text: a body
@@ -39,7 +40,8 @@ check to the batch draft, so keep required status checks out of classic protecti
 
 ## What happens to a PR
 
-Mergify checks up to 3 PRs at a time, in `queue` label order. There are no priority lanes.
+Mergify checks up to eight PRs at a time, in `queue` label order. A PR with
+the `priority` label goes next after the running draft.
 For each batch, Mergify opens a temporary draft on a `mergify/merge-queue/` branch.
 The draft contains the newest `main` and those PRs. Its `gate` must pass before merge.
 An external merge resets the check. Original PR heads stay unchanged.
@@ -55,7 +57,7 @@ Removing and re-adding that label does not requeue it.
 
 1. Read the failed check and Mergify's comment. Fix the PR, or resolve the
    infrastructure failure, and push any needed changes.
-2. Keep the `queue` label and wait for the current head's `pr-gate` and
+2. Keep the `queue` label and wait for the current head's `prequeue` and
    required checks to pass.
 3. Comment `@mergifyio queue`. Mergify rechecks the conditions and queues the PR.
    The older `@mergifyio requeue` command still works but is deprecated.
