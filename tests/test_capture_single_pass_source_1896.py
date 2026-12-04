@@ -187,9 +187,9 @@ def test_a_change_after_the_last_read_refuses_at_the_read_lease_exit(tmp_path):
 
 
 @pytest.mark.parametrize('recording', [False, True], ids=['sealed', 'recording'])
-@pytest.mark.parametrize('dev_mode', ['0', '1'], ids=['certified', 'development'])
+@pytest.mark.parametrize('development', [False, True], ids=['certified', 'development'])
 def test_same_signature_payload_change_refuses_at_lease_exit(
-        tmp_path, monkeypatch, recording, dev_mode):
+        tmp_path, monkeypatch, recording, development):
     from safetensors import safe_open
     source, census = _source(tmp_path)
     shard = source / 'model-00001.safetensors'
@@ -203,12 +203,12 @@ def test_same_signature_payload_change_refuses_at_lease_exit(
         return before if actual[:3] == before[:3] else actual
 
     monkeypatch.setattr(cc, 'file_stat_signature', same_shard_signature)
-    monkeypatch.setenv('PRISMAQUANT_DEV_MODE', dev_mode)
-    stored_digest = '0' * 64 if dev_mode == '1' else expected
+    monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '1' if development else '0')
+    stored_digest = '0' * 64 if development else expected
     owner = (cc.record_capture_source(census, model=source) if recording else
              cc.CaptureSourceAuthentication(source, {'source_files': {shard.name: stored_digest}},
                                            {}, manifest_sha256=None))
-    with pytest.raises(RuntimeError, match='content changed during consumption'), owner:
+    try:
         with owner.safe_open(safe_open, shard, framework='pt') as reader:
             assert torch.equal(reader.get_tensor('w'), torch.arange(64).float().reshape(8, 8))
         with pytest.raises(RuntimeError, match='content changed during consumption'):
@@ -219,6 +219,9 @@ def test_same_signature_payload_change_refuses_at_lease_exit(
                 assert _digest(shard) != expected
         with pytest.raises(RuntimeError, match='content changed during consumption'):
             owner.receipt()
+    finally:
+        with pytest.raises(RuntimeError, match='content changed during consumption'):
+            owner.close()
 
 
 def test_a_census_producer_digest_refuses_before_the_first_tensor(tmp_path):
