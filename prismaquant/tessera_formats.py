@@ -1542,20 +1542,25 @@ def tessera_serving_route(
     ``target_platform`` is optional and changes NOTHING about the route's
     priced contract. With none, this is the platform-blind layout fact it has
     always been and the returned object is byte-identical to what it was.
-    With one, the pinned contract is asked whether that device executes this
-    family natively, and the answer lands on ``platform_backed`` alone: an
-    unbacked rung is still priced, still comparable, and still refused at
-    admission. Pricing it at zero -- or dropping it from the menu -- would
-    remove the honestly priced rung principle 1 says must stay on the menu,
-    and an allocator that reaches for an unbacked route is REPORTING a serving
-    gap, which is the signal.
+    With one, an explicit ``table`` (:class:`~prismaquant.lane_eligibility.
+    EligibilityTable`, such as from ``pinned_platform_axis()``) is required so
+    this module never silently reads the installed contract on its own;
+    omitting ``table`` raises ``ValueError``. The table's answer lands on
+    ``platform_backed`` alone: an unbacked rung is still priced, still
+    comparable, and still refused at admission. Pricing it at zero -- or
+    dropping it from the menu -- would remove the honestly priced rung
+    principle 1 says must stay on the menu, and an allocator that reaches for
+    an unbacked route is REPORTING a serving gap, which is the signal.
     """
     spec = get_tessera_family(family)
     wire = tessera_wire_recipe(spec, rung) if recipe is None else recipe
     plane = scale_plane_name(wire.scale_plane)
     hardware = _HARDWARE_BASES.get(spec.base)
-    backed = (True if target_platform is None
-              else platform_backs(spec, target_platform, table=table))
+    backed = True
+    if target_platform is not None:
+        if table is None:
+            raise ValueError("tessera_serving_route(..., target_platform=...) requires an explicit eligibility table")
+        backed = bool(getattr(table, "present", False) and table.platform_backs(spec.name, target_platform))
 
     def _at(route: TesseraServingRoute) -> TesseraServingRoute:
         if target_platform is None:

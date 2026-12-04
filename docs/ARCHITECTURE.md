@@ -33132,11 +33132,13 @@ batch, at `q256 = 1792`) and its `serve_image` is no longer `null`, while
 table rather than leading it: **the RDNA3.5 lane is Tessera-16 WnA16 only.**
 
 Three consequences, each in code rather than here. `tessera_serving_route(...,
-target_platform=...)` answers `unbacked` for a family whose entry is `null` and
-is byte-identical to the blind route otherwise, and `platform_backs` replaced a
-`min_capability_sm` regex that parsed a capability out of the *string*
-`"sm_121"` — an assertion about a runtime, which principle 14 does not allow
-(`tessera_formats.py`, `tessera_allocator.py::_capability_gate`). A platform the
+target_platform=..., table=...)` reads the supplied `EligibilityTable` (refusing
+`table=None` with `ValueError`), answers `unbacked` for a family whose entry is
+`null`, and is byte-identical to the blind route otherwise; `platform_backs`
+queries the pinned contract and replaced a `min_capability_sm` regex that parsed
+a capability out of the *string* `"sm_121"` — an assertion about a runtime,
+which principle 14 does not allow (`tessera_formats.py`,
+`tessera_allocator.py::_capability_gate`). A platform the
 contract does not mention is a third state, `unstated`, and fails closed
 separately from `null`: silence is not permission. And the lane spec's
 `served_activation_quantization.executes_by_platform` is derived from
