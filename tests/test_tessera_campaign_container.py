@@ -43,6 +43,23 @@ def test_container_row_keeps_row_arguments_and_declared_runtime():
     assert "progress_phases" not in row
 
 
+def test_declared_checkout_mount_matches_native_admission():
+    source = ADMISSION["source"]
+    mount = dict(source=source["checkout"], commit=source["commit"], target="/workspace", readonly=True)
+    data = dict(container={"image": "fixture"}, env={"PYTHONPATH": "/workspace"}, checkout_mount=mount)
+    def command():
+        return _runner().podman_command(data, ["python3"], cwd=source["checkout"], admission=ADMISSION,
+                                        cidfile=CIDFILE, image_id="sha256:"+"a"*64)
+    assert command().count("type=bind,src=/worker/snapshot,dst=/workspace,readonly") == 1
+    for change in [dict(commit="f"*40), dict(source="/another"), dict(readonly=False), dict(target="/elsewhere")]:
+        data["checkout_mount"] = mount | change
+        with pytest.raises(RuntimeError, match="differs from the admitted source"):
+            command()
+    data.update(checkout_mount=mount, env={"PYTHONPATH": "/other"})
+    with pytest.raises(RuntimeError, match="PYTHONPATH"):
+        command()
+
+
 def test_container_uses_worker_snapshot_and_native_cpuset_without_shell():
     runner = importlib.import_module("tools.tessera_campaign_container")
     argv = runner.podman_command(spec(), ["python3", "a path;$(touch bad)"],

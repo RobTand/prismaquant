@@ -1,0 +1,288 @@
+"""Measure full-vocabulary teacher KL and admit only reconciled vLLM rank censuses."""
+from collections import defaultdict
+from math import exp, isclose, isfinite, sqrt
+from pathlib import Path
+from statistics import mean, stdev
+
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from .pact_campaign_io import campaign_label, pin, pinned_snapshot, read_pin, require, write
+
+
+def score_window(probe, tokens, destination, teacher):
+    import numpy as np
+    import torch
+    from .kl_fisher import forward_kl_per_token
+
+    hidden = probe.hidden
+    require(hidden.ndim == 2 and len(hidden) == len(tokens) > 1, "invalid served hidden states")
+    mapped, losses, divergence = None, [], []
+    if teacher and probe.rank == 0:
+        with pinned_snapshot(teacher["path"], teacher["sha256"], "teacher window", Path(destination).parent) as path:
+            mapped = np.load(path, mmap_mode="r", allow_pickle=False)
+    with torch.inference_mode():
+        for first in range(0, len(tokens)-1, 16):
+            end = min(len(tokens)-1, first+16)
+            logits = probe.model.compute_logits(hidden[first:end])
+            if probe.rank:
+                continue
+            logp = logits.double().log_softmax(-1)
+            if mapped is None:
+                mapped = np.lib.format.open_memmap(destination, mode="w+", dtype=np.float64,
+                                                   shape=(len(tokens)-1, logits.shape[-1]))
+            require(mapped.shape == (len(tokens)-1, logits.shape[-1]) and mapped.dtype == np.float64,
+                    "teacher and served vocabulary differ")
+            targets = torch.tensor(tokens[first+1:end+1],device=logp.device)[:,None]
+            losses.extend((-logp.gather(-1,targets)).flatten().tolist())
+            if teacher:
+                ref = torch.from_numpy(mapped[first:end].copy()).to(logp.device)
+                divergence.extend(forward_kl_per_token(logp,ref).tolist())
+            else:
+                mapped[first:end] = logp.cpu().numpy()
+        last = probe.model.compute_logits(hidden[-1:])
+    probe.hidden = None
+    if probe.rank:
+        return None
+    require(all(isfinite(x) for x in losses) and all(isfinite(x) and x >= -1e-12 for x in divergence), "invalid logits")
+    head = last[0].float().log_softmax(-1)
+    return dict(nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None,
+                token=int(head.argmax()), logp=float(head.max()))
+
+
+def audit_wires(checkpoint, modules):
+    from safetensors import safe_open
+    from tessera.fused_frame import parse_fused
+
+    expected = defaultdict(list)
+    for info in modules.values():
+        for role in info["roles"]:
+            key = role["wire"] if "source_layout" in info else info["source_module"] + ".wire_bytes"
+            expected[key].append((role["role"],role["rows"],role["cached_blob_sha256"]))
+    digests, size = {}, 0
+    for shard in sorted(checkpoint.glob("*.safetensors")):
+        with safe_open(shard, framework="pt",device="cpu") as f:
+            for key in f.keys():
+                if key not in expected:
+                    require(not key.endswith((".wire",".wire_bytes")), f"undeclared exported wire {key}")
+                    continue
+                data = f.get_tensor(key).numpy().tobytes()
+                require(key not in digests and [(v.name,v.rows,bytes_sha256hex(v.blob)) for v in parse_fused(data)] == expected[key],
+                        f"invalid exported frame {key}")
+                digests[key] = bytes_sha256hex(data)
+                size += len(data)
+    require(digests.keys() == expected.keys() and size == sum(v["container_bytes"] for v in modules.values()),
+            "exported wire or container roster differs")
+    return digests
+
+
+def stage4_scope(spec, base):
+    from .commingling_receipt import ComminglingScope
+
+    scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
+    require(scope.profile_sha256 == spec["plan_inputs"]["sha256"], "Stage 4 plan differs from Stage 2 scope")
+    stage2 = read_pin(base, spec["receipt"])
+    require(ComminglingScope.parse(stage2["scope"]).digest() == scope.digest()
+            and spec["gate_ids"]["sha256"] == stage2["evidence"]["gate_ids"]["sha256"],
+            "gate windows or receipt differ from Stage 2")
+    return scope
+
+
+def workload_phases(frontier, scope):
+    phases = frontier["phase_labels"]
+    require(frontier["scope_digest"] == scope.digest() and phases and len(set(phases)) == len(phases)
+            and [scope.phases[p].M for p in phases] == [m for m,n in frontier["workload"]["phases"] if n],
+            "frontier workload phases differ from scope")
+    return phases
+
+
+def dispatch_labels(formats, degree):
+    return [{name: (f"rank{r}/" if r else "") + f"{fmt}/{name}" for name, fmt in formats.items()}
+            for r in range(degree)]
+
+
+def workload_evidence(phases, gate_coords, scope, labels, checks):
+    require(len(labels) == scope.tensor_parallel and all(labels), "incomplete workload ranks")
+    evidence = {}
+    for phase in phases:
+        shape = scope.phases[phase]
+        coords = gate_coords[phase]
+        windows, length = coords["windows"], coords["context_length"]
+        require(len(windows) == shape.batch_size and length == shape.context_length
+                and len(windows)*length == shape.M and windows and length > 0
+                and len(set(windows)) == len(windows) and all(type(i) is int and i >= 0 for i in windows),
+                f"held-out workload coordinates differ at {phase}")
+        ranks = []
+        for rank, owners in enumerate(labels):
+            records = {}
+            for name, operator in owners.items():
+                op = scope.operators[operator]
+                check = checks[operator][phase]
+                require(op.rank == rank and tuple(op.modules) == (name,) and check["agreement"]["agrees"] is True
+                        and not check["problems"], f"unqualified workload operator {operator}/{phase}")
+                records[operator] = [*op.launches[phase], op.activation_contract, check["platform"]]
+            ranks.append(records)
+        evidence[phase] = dict(coordinates=coords, ranks=ranks)
+    return evidence
+
+
+def run_workload(phases, gate_coords, ids, scope, labels, checks, forward):
+    expected = workload_evidence(phases, gate_coords, scope, labels, checks)
+    coverage, platforms = {}, set()
+    for phase, proof in expected.items():
+        coords = proof["coordinates"]
+        windows, length = coords["windows"], coords["context_length"]
+        require(all(i < len(ids) and length <= len(ids[i]) for i in windows), "workload exceeds gate windows")
+        rows, _ = forward([ids[i][:length] for i in windows], mode="whole", routes={})
+        ranks = []
+        for rank, (row, owners) in enumerate(zip(rows, labels, strict=True)):
+            require(row["rank"] == rank and row["records"].keys() == owners.keys(), "incomplete workload dispatch")
+            records = {owners[n]: [r[k] for k in ("symbol", "decoder", "contract", "platform")]
+                       for n,r in row["records"].items()}
+            ranks.append(records)
+            platforms.update(r[-1] for r in records.values())
+        coverage[phase] = dict(coordinates=coords, ranks=ranks)
+        require(coverage[phase] == proof, f"served workload launch differs at {phase}")
+    return coverage, platforms
+
+
+def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales):
+    from .kl_measurement import summarize_per_sequence_kl
+    from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
+    from .pact_campaign_probe import read_tensors
+
+    require(runtime["contract_sha256"] == scope.contract_sha256 and runtime["tp"] == scope.tensor_parallel
+            and runtime["image_digest"] == scope.runtime_image_digest and runtime["tessera_commit"] == scope.tessera_commit
+            and runtime["flags"] == scope.runtime_flags and runtime["execution_mode"] == scope.execution_mode
+            and runtime["decode_once"] == scope.tessera_e4m3_decode_once, "different Stage 2 runtime")
+    teacher = spec["kind"] == "teacher"
+    ids = read_tensors(base, spec["gate_ids"])["input_ids"].tolist()
+    gate = spec["gate_ids"]["sha256"]
+    require(len(ids) >= 2 and all(len(row) > 1 for row in ids), "need at least two gate windows")
+    receipt_pin = spec["receipt"]
+    stage2 = read_pin(base, receipt_pin)
+    if teacher:
+        source = read_pin(base, spec["source_files"])
+        require((next(iter(source.values())) if len(source) == 1 else codec.sha256(source)) == scope.checkpoint_sha256,
+                "teacher differs from Stage 2 source")
+    else:
+        files = read_pin(base, spec["source_files"])
+        require((next(iter(files.values())) if len(files)==1 else codec.sha256(files)) == scope.checkpoint_sha256,
+                "served source differs from Stage 2")
+        priced = read_pin(base,spec["prices"])
+        require(priced["scope_digest"] == scope.digest(), "different price scope")
+        gold = read_pin(base,spec["teacher_logits"])
+        gold_dir = pin(base,spec["teacher_logits"]).path.parent
+        require(gold["scope_digest"] == scope.digest() and gold["gate_ids_sha256"] == gate and gold["model_sha256"] == scope.checkpoint_sha256
+                and len(gold["windows"]) == len(ids), "wrong held-out teacher")
+    windows, losses, kl = [], [], []
+    native = 0
+    if not teacher:
+        receipt_dir = pin(base, receipt_pin).path.parent
+        protocol_ref = stage2["evidence"]["protocol"]
+        require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
+        protocol = read_pin(receipt_dir, protocol_ref)
+        phases = tuple(scope.phases)
+        if spec["kind"] == "pact":
+            frontier = read_pin(base,spec["frontier"])
+            phases = workload_phases(frontier, scope)
+        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, labels,
+                                            priced["cell_launch_agreement"], forward)
+        native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
+    for i,tokens in enumerate(ids):
+        rows,generations = forward([tokens], mode="logits", routes={})
+        if not teacher:
+            matches = [p for p,c in scope.phases.items() if (c.batch_size,c.context_length) == (1,len(tokens))]
+            require(matches, "no Stage 2 phase for KL window")
+            for row, owners in zip(rows, labels, strict=True):
+                require(row["records"].keys() == owners.keys(), "incomplete KL dispatch")
+                for name, rec in row["records"].items():
+                    key = owners[name]
+                    require(all(scope.operators[key].launches[p] == (rec["symbol"],rec["decoder"])
+                                and priced["cell_launch_agreement"][key][p]["agreement"]["agrees"] is True
+                                and priced["cell_launch_agreement"][key][p]["platform"] == rec["platform"] for p in matches),
+                            "KL dispatch differs from qualified phase")
+            native += sum(len(row["records"]) for row in rows)
+        path = output / f"window-{i}.npy"
+        ref = None if teacher else dict(gold["windows"][i],path=str(pin(gold_dir,gold["windows"][i]).path))
+        value = call("logits",tokens=tokens,destination=str(path),teacher=ref)[0]
+        generated, = generations[0].outputs
+        token, = generated.token_ids
+        require(value["token"] == token and isclose(generated.logprobs[0][token].logprob,value["logp"],abs_tol=2e-4),
+                "served sampler differs from full-vocabulary head")
+        losses.append(value["nll"])
+        if teacher:
+            windows.append(dict(path=path.name,sha256=file_sha256hex(path)))
+        else:
+            kl.append(value["kl"])
+    teacher_ref = (write(output,"teacher_logits.json",codec.encoded(dict(windows=windows,gate_ids_sha256=gate,scope_digest=scope.digest(),
+                   model_sha256=scope.checkpoint_sha256))) if teacher else spec["teacher_logits"])
+    metrics = dict(eval_window_count=len(ids), teacher_logits_sha256=teacher_ref["sha256"], gate_ids_sha256=gate,
+                   ppl=exp(mean(losses)), nll_per_sample=losses)
+    arm = dict(arm_name=campaign_label(spec["arm"]), kind=spec["kind"],stage2_scope_digest=scope.digest(),runtime=runtime,
+        teacher_logits=teacher_ref, model_sha256=scope.checkpoint_sha256, metrics=metrics,verdict="pass")
+    if teacher:
+        write(output,"arm.json",codec.encoded(arm))
+        return
+    metrics.update(kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
+                   **{k:v for k,v in summarize_per_sequence_kl(kl).items() if k in ("kl_p95","kl_p99","kl_max")})
+    binaries = protocol["native_extensions"]
+    require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,
+            "serving toolchain differs from Stage 2")
+    for rank, loaded in enumerate(call("extensions")):
+        require(loaded and loaded.items() <= binaries[str(rank)].items(), "served kernel differs from Stage 2")
+    rows = call("inventory",labels=labels)
+    resident = [row["resident_cuda_bytes"] for row in rows]
+    containers = {n:v["container_bytes"] for n,v in modules.items()}
+    checkpoint = Path(spec["checkpoint"])
+    from .pact_campaign_prices import frame_identity
+    for name, info in modules.items():
+        frame = priced["frames"][f"{info['format']}/{name}"]
+        require(all(frame[key] == v for key,v in frame_identity(info, scales.get(name)).items()),
+                f"served roles or activation scales differ from priced wires at {name}")
+    digests = audit_wires(checkpoint,modules)
+    wire = sum(containers.values())
+    from .pact_campaign_control import served_weight_digest
+    artifact = dict(weight_content_sha256=served_weight_digest(checkpoint),quantizable_params=priced["quantizable_params"],wire_bytes=wire,container_bytes=containers,
+        payload_bpp=8*(wire-sum(priced["fixed_frames"].values()))/priced["quantizable_params"],
+        wire_digests=digests, exported_wire_sha256=codec.sha256(digests), assignment_sha256=codec.sha256(assignment),
+        manifest=manifest_ref)
+    dispatch = dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"], phases=coverage)
+    artifact["workload_dispatch"] = dispatch
+    if arm["kind"] == "pact":
+        point, = [p for p in frontier["points"] if p["point_id"] == spec["point_id"]]
+        require(frontier["schedule_sha256"] == priced["schedule"]["sha256"] and point["assignment"] == assignment
+                and point["resident_by_rank"] == resident and point["wire_bytes"] == wire, "PACT point differs from live arm")
+        receipt = dict(schema=PACT_V2_SERVED_VALIDATION_SCHEMA,frontier_sha256=spec["frontier"]["sha256"],
+            point_id=point["point_id"],assignment_sha256=codec.sha256(assignment),scope_digest=scope.digest(),
+            proposal_config_sha256=spec["proposal"]["sha256"],exported_wire_sha256=artifact["exported_wire_sha256"],
+            runtime_contract_sha256=scope.contract_sha256,serve_mode="resident",tessera_e4m3_decode_once=runtime["decode_once"],
+            teacher_logits_sha256=teacher_ref["sha256"],eval_window_count=len(ids),payload_bpp=artifact["payload_bpp"],
+            full_vocab_kl_mean=metrics["kl_mean"],full_vocab_kl_stderr=metrics["kl_stderr"],ppl=metrics["ppl"],
+            kl_tail={k:metrics[k] for k in ("kl_p95","kl_p99","kl_max")},live_resident_bytes=resident,
+            solver_resident_by_rank=point["resident_by_rank"],resident_cap_bytes=frontier["caps"]["resident"],
+            workload_dispatch_sha256=codec.sha256(dispatch),native_dispatches=native,fallback_dispatches=0,verdict="pass")
+        proposal = read_pin(base,spec["proposal"])
+        require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
+        from .tessera_serving_scope import ServingTarget, scope_provenance
+        platform, = platforms
+        target = ServingTarget(platform, spec["image"], runtime["execution_mode"], "resident")
+        contexts = {unit: target.context("routed_moe" if "source_layout" in info else "dense")
+                    for info in modules.values() for unit in info["member_order"] if unit in assignment}
+        arm["tessera_serving_scope"] = scope_provenance(target, contexts)
+        export_metadata = dict(tessera_serving_scope=arm["tessera_serving_scope"])
+        if hessian := read_pin(output,manifest_ref).get("tessera_hessian"):
+            arm["hessian"] = hessian
+            export_metadata["tessera_hessian"] = hessian
+        receipt["export_metadata_sha256"] = codec.sha256(export_metadata)
+        arm.update(replay=dict(case=spec["case"],point_id=point["point_id"]),
+                   promotion_receipt=write(output,"served_validation.json",codec.encoded(receipt)))
+    else:
+        arm["workload_dispatch_sha256"] = codec.sha256(dispatch)
+        endpoint = priced["uniform_endpoints"][spec["uniform_endpoint"]]
+        require(arm["kind"] == "uniform" and endpoint["resident_by_rank"] == resident and endpoint["wire_bytes"] == wire
+                and all(modules[n]["format"] == f for n,f in endpoint["format_by_block"].items()), "uniform census differs")
+    backings = [b for row in rows for b in row["backings"]]
+    require(native > 0 and all(resident), "empty live measurement")
+    arm.update(artifact=artifact,assignment=write(output,"assignment.json",codec.encoded(assignment)),native_dispatches=native,
+        fallback_dispatches=0,unmatched_or_missing_native_dispatches=0,resident_bytes=sum(resident),resident_delta_bytes=0,
+        resident=write(output,"resident.json",codec.encoded(dict(backings=backings,resident_bytes=sum(resident),resident_delta_bytes=0))))
+    write(output,"arm.json",codec.encoded(arm))
