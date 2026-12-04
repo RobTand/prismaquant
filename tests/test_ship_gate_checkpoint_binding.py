@@ -150,7 +150,10 @@ def test_live_binding_allows_card_updates_but_refuses_checkpoint_changes(served_
     assert shipcard.load_shipcard(first / "shipcard.json")["slots"]["ship_gate"] is None
 
 
-@pytest.mark.parametrize("override", ["--hf-overrides", "--load-format=dummy", "--load_forma=dummy"])
+@pytest.mark.parametrize("override", [
+    "--hf-overrides", "--hf_overrides.architectures=fixture", "--hf-config-path=/fixture",
+    "--load-format=dummy", "--load_forma=dummy",
+])
 def test_launcher_refuses_load_overrides(tmp_path, override):
     with pytest.raises(SystemExit) as exc:
         serve_checkpoint.main([str(tmp_path / "missing"), override])

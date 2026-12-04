@@ -65,11 +65,12 @@ def main(argv=None):
     parser.add_argument("model", type=Path)
     parser.add_argument("vllm_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
-    load_overrides = {"--model", "--config", "--hf-overrides", "--load-format"}
+    load_overrides = {"--model", "--config", "--hf-config-path", "--hf-overrides", "--load-format"}
     for arg in args.vllm_args:
         flag = arg.partition("=")[0]
-        if flag.startswith("--") and len(flag) > 2 and any(
-            override.startswith(flag.replace("_", "-")) for override in load_overrides
+        option = flag.partition(".")[0].replace("_", "-")
+        if option.startswith("--") and len(option) > 2 and any(
+            override.startswith(option) for override in load_overrides
         ):
             parser.error(f"checkpoint load override is forbidden: {flag}")
     model = args.model.resolve(strict=True)
