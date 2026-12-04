@@ -176,7 +176,9 @@ active Merge gate runs. The Merge gate cleanup step cancels their BuildBuddy run
 A shard whose Bazel run ends with any exit code other than 0, 1 (build failed) or 3 (tests
 failed) before its selected tests have results, and with no test that ran and failed, has no
 verdict (exit 75). It names no failed test.
-No shard is retried to obtain a pass.
+The controller submits each shard once. It retries a failed `GetInvocation`
+request up to three times per plan or shard within its deadline. A successful
+reply resets that run's count. Invalid evidence still fails the gate immediately.
 
 TL3 keeps BuildBuddy priority if a fallback batch arrives while its queue is backed up; this cutover adds no scheduler.
 

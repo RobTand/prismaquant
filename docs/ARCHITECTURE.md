@@ -1115,7 +1115,9 @@ with no base query and no bazel-diff. For that class it equals bazel-diff:
 13 recorded gate manifests were reproduced. Other impacted diffs run the
 bazel-diff base half in the head workspace (`git read-tree`) on its warm
 Bazel server. The controller polls the plan every 2 s and submits shard runs
-with `wait_until: QUEUED`; shard awaits keep 15 s and the 58-minute deadline.
+with `wait_until: QUEUED`. It polls pending shards every 3 s within their
+58-minute deadlines. Each plan or shard can retry three consecutive failed
+`GetInvocation` requests. A successful reply resets that invocation's count.
 
 As of 2026-12-02: Remote Bazel PR runner count, PQ #5601.
 Source: `tools/ci/bazel_selection.py`, `tools/ci/bazel_gate.py`, and `tools/ci/remote_gate.py`.
