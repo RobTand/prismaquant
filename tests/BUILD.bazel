@@ -8237,6 +8237,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/pact_campaign_receipt",
         ":pact_v2_fixtures",
+        "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",

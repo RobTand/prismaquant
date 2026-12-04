@@ -461,3 +461,29 @@ def test_local_census_geometry_includes_each_rank_role():
     dense = dict(member_order=["q","k"], source_roles=[dict(rows=1024,cols=512),dict(rows=256,cols=512)])
     assert local_geometry(dense, {"q":[512,512], "k":[128,512]}) == ([512,128], (640,512))
     assert local_geometry(dense, {"q":[1024,256], "k":[256,256]}) == ([1024,256], (1280,256))
+
+
+def test_packed_cotangent_is_checked_after_splitting():
+    class Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up = torch.nn.Parameter(torch.eye(3).repeat(2,1).unsqueeze(0), requires_grad=False)
+
+        def forward(self, hidden_states, top_k_index, top_k_weights):
+            gate, up = torch.nn.functional.linear(hidden_states, self.gate_up[0]).chunk(2,-1)
+            return gate + 0*up
+
+    class Teacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = Experts()
+
+        def forward(self,input_ids,use_cache):
+            return SimpleNamespace(logits=self.experts(torch.nn.functional.one_hot(input_ids,3).float(),ids,weights))
+
+    model = Teacher()
+    ids, weights = torch.zeros(2,1,dtype=torch.long), torch.ones(2,1)
+    fmt = "TESSERA_BF16_K1_R1024"
+    with pytest.raises(ValueError, match="nonzero cotangent.*up"):
+        measure_b2(model, torch.tensor([[0,1]]), {}, (model.experts, {"gate_up":{0:("gate","up")}}),
+                   lambda _: (ids,weights), {(n,fmt):torch.eye(3) for n in ("gate","up")}, [fmt], {}, 2, 5774)

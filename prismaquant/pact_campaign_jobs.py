@@ -78,10 +78,11 @@ def jobs(spec, base, output, published):
     rows = []
     def add(name, inputs, ranks):
         require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
-        job = write(output, f"{name}.json", codec.encoded(job_pins(common | inputs, base)))
+        payload = job_pins(common | inputs, base)
+        job = write(output, f"{name}.json", codec.encoded(payload))
         mounts = []
         if stage in ("stage2", "stage4") and plan["shared_files"]:
-            checkpoint = Path(inputs["checkpoint"])
+            checkpoint = Path(payload["checkpoint"])
             require(checkpoint.is_absolute(), "serve mount target must be absolute")
             mounts = [dict(type="bind", source=v["source"], destination=str(checkpoint/k), options=["bind", "ro"])
                       for k,v in plan["shared_files"]["files"].items()]

@@ -30,6 +30,7 @@ def verify_shared_source(model, src, shared):
 
 def bind_shared_view(shared, checkpoint, active):
     for filename, ref in shared["files"].items():
+        require(stat.S_ISREG((checkpoint/filename).lstat().st_mode), f"expected a regular shared shard: {filename}")
         require(os.statvfs(checkpoint / filename).f_flag & os.ST_RDONLY, f"shared shard requires a read-only mount: {filename}")
         require(file_sha256hex(checkpoint / filename) == ref["sha256"], f"changed served BF16 rows in {filename}")
     for key, filename in shared["weight_map"].items():
