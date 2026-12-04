@@ -6863,7 +6863,6 @@ pq_py_library(
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_production_cache",
         "@pq_pip//torch",
-        "@pq_pip//transformers",
     ],
 )
 
@@ -9468,7 +9467,12 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
+        ":prismaquant/model_profiles/qwen3_5",
+        ":prismaquant/row_embedding",
+        ":prismaquant/staged_tier_policy",
         ":prismaquant/walk_claims",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -11505,6 +11509,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/row_embedding",
+    srcs = [
+        "prismaquant/row_embedding.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/file_identity",
+        ":prismaquant/mapped_weights",
+        ":prismaquant/residency_shard_reader",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "archive/respinquant_2026-05-13/tests/test_respinquant",
     srcs = [
         "archive/respinquant_2026-05-13/tests/test_respinquant.py",
@@ -11641,6 +11659,7 @@ pq_py_library(
         "@pq_pip//datasets",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 

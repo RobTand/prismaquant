@@ -32240,7 +32240,7 @@ artifacts exported before the rename.
 | deepseek_v4 | `deepseek_v4.py` | 170 | ✅ | `vllm_packed_moe` **(added R22)** | **CT** (CT) | `nvfp4_cb` declaration removed 2026-09-02 with the lane (§9.2). Until then it was declared by the exact Gridbook producer pin and carried a streaming CB exporter, W8A16 source passthrough, a top-level loader and a routed per-role LUT ABI; all of that is archived at `archive/gridbook_lane_2026-09-02/`, and the DSpark hybrid sidecar it fed is unreachable from here | `has_mtp → False`; three source-quantized DSpark stages are declared by the header-validated physical→construction overlay (§6.3), with no tensor rewrite. The experimental hybrid sidecar emits 27 physical K12 CB targets plus four physical W8A16 bases (`main_proj` and three grouped-BMM `wo_a`) with exact construction declarations. It remains non-shipping until the separately pinned Gridbook 0.8.6/v4 consumer is immutable and the sidecar clears load, memory, acceptance, and paired endpoint/throughput-evidence gates. |
 | hy_v3 | `hy_v3.py` | 180 | ✅ | `gguf` (overridden, L1) | CT, **gguf** (gguf) | `nvfp4_cb` declaration removed 2026-09-02 with the lane (§9.2) | `has_mtp → False`; MTP passthrough (its out-of-band CB scripts went with the lane) |
 | laguna (poolside S/XS 2.x) | `laguna.py` | 190 | ✅ | spec declares none (2026-09-02) | **CT** (CT) | 2026-09-02: this profile preferred `nvfp4_cb` and pinned it as its `default_serving_profile`; both went with the lane (§9.2), so it now derives its profile like every other. Drafter still separate | `has_mtp → False` |
-| qwen4_exp (Qwen3.8-Flash-Next and Qwen4-35B-A3B) | `qwen4_exp.py` | 200 | ✅ | ⚠ **spec declares none** | ⚠ **spec declares none** → accessor default CT | ⚠ none | `has_mtp → False`; `mtp_source_prefix "mtp."` + `mtp.` in `passthrough_prefixes` |
+| qwen4_exp (Qwen3.8-Flash-Next and Qwen4-35B-A3B) | `qwen4_exp.py` | 200 | ✅ | ⚠ **spec declares none** | ⚠ **spec declares none** → accessor default CT | ⚠ none | Qwen4 MoE probes its single MTP block. Qwen4 Exp retains MTP passthrough. |
 | glm5_next (GLM-5.3-Flash 314B) | `glm5_next.py` | 210 | ✅ | `vllm_glm5_next_packed_moe` (extends `vllm_packed_moe`) | CT (CT) | ⚠ none | `has_mtp → False`; body-indexed nextn at layer 45, passthrough (hy_v3 route) |
 | default | `default.py` | — (terminal) | n/a by design | — | CT (default) | n/a | none |
 
@@ -32266,6 +32266,28 @@ can fuse into BF16 QKV. Quantized QKV with a BF16 indexer uses a separate indexe
 and [QSA construction](https://github.com/vllm-project/vllm/blob/dae9b505/vllm/models/qwen4_exp/nvidia/qsa.py#L919-L932).
 Transformers defines `Qwen4MoeTextExperts` and `Qwen4MoeTextTopKRouter` in its
 [Qwen4 MoE decoder](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L663-L722).
+
+### Qwen4 probe forward
+
+The streaming probe repeats each token embedding across the four residual streams.
+It passes the original token IDs to PLE and three position axes to QSA.
+The loader assigns row ranges to the PLE shards in numeric order. For each lookup it
+reads each distinct requested row once with `preadv`, then restores token order.
+The source files stay out of whole-file read-ahead, including files with other layer weights.
+Set `PRISMAQUANT_NGRAM_DIR` to the read-only directory with the checkpoint's verified
+`ngram.index.json` and safetensors to use an RDMA-mounted ramdisk. With the variable
+unset, reads use the original checkpoint files, including a checkpoint on local NVMe.
+The learned mixer reduces the four streams before the language model head.
+For Qwen4 MoE the MTP probe uses the residual before the final mixer. It joins the
+next embedding with four projected branches and runs the checkpoint's single indexed draft block.
+
+Joint AURA tracks the outputs of frozen projections even when their inputs come
+only from integer lookups. The residual and each PLE projection then receive
+their own cotangents in the same reverse pass.
+
+The Qwen4 GPU probe uses Transformers 5.26.0 and fla-core 0.6.1. Install those
+versions in a separate probe environment over the known-good Spark image.
+The gate environment pins Transformers 5.16.1 for its GLM source contract.
 
 The two 2026-08-26 additions are **enablement scaffolds, not export-ready lanes**. Neither has
 a vLLM class importable from the pinned serving stacks, so both return `vllm_architecture_class

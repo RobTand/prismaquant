@@ -7478,6 +7478,20 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_qwen4_row_embedding_lib",
+    srcs = [
+        "test_qwen4_row_embedding.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/row_embedding",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+    ],
+)
+
 pq_py_test(
     name = "test_full_kl_corpus_digest_route_2630",
     path = "tests/test_full_kl_corpus_digest_route_2630.py",
@@ -15394,6 +15408,16 @@ pq_py_test(
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_qwen4_row_embedding",
+    path = "tests/test_qwen4_row_embedding.py",
+    library = ":test_qwen4_row_embedding_lib",
+    deps = [
         ":conftest",
     ],
     timeout = "moderate",

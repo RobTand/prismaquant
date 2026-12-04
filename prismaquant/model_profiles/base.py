@@ -533,6 +533,9 @@ class ModelProfile(ABC):
             return spec.mtp_source_prefix
         return "mtp."
 
+    def mtp_body_hidden(self, residual, head_input):
+        return head_input
+
     def build_mtp_module(self, text_config) -> nn.Module | None:
         """Construct an HF-module replica of the MTP forward (mirrors
         what vLLM's MTP class does at inference time). Return None if
@@ -574,17 +577,12 @@ class ModelProfile(ABC):
         if not prefix:
             return {}
         src = Path(model_path)
-        idx_path = src / "model.safetensors.index.json"
-        if not idx_path.exists():
-            raise RuntimeError(f"no safetensors index at {idx_path}")
-        with open(idx_path) as f:
-            weight_map = json.load(f)["weight_map"]
-        mtp_files = sorted({v for k, v in weight_map.items()
-                            if k.startswith(prefix)})
-        if not mtp_files:
-            print(f"[mtp] no {prefix}* weights in safetensors index; "
-                  "returning empty state dict", flush=True)
-            return {}
+        index = src / "model.safetensors.index.json"
+        if index.is_file():
+            weight_map = json.loads(index.read_text())["weight_map"]
+            mtp_files = sorted({path for key, path in weight_map.items() if key.startswith(prefix)})
+        else:
+            mtp_files = ["model.safetensors"]
         from safetensors.torch import safe_open
         out: dict[str, torch.Tensor] = {}
         for fn in mtp_files:
@@ -1571,6 +1569,10 @@ class ModelProfile(ABC):
         norm + lm_head. DSv4 calls `base_model.hc_head(hidden)`.
         Default: passthrough."""
         return hidden
+
+    def bind_row_embeddings(self, model, weight_shard, weight_ckpt, device, dtype, *, source_authentication):
+        """Bind file-backed lookup tables and return files excluded from whole-file read-ahead."""
+        return frozenset()
 
     def extra_layer_kwargs(self, *, input_ids=None) -> dict:
         """Extra kwargs to pass to `layer(...)` during phase-1/3.

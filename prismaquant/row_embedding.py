@@ -1,0 +1,64 @@
+"""Read the requested embedding rows from immutable safetensors files."""
+from bisect import bisect_right
+from collections import defaultdict
+from contextlib import ExitStack
+import os
+
+import torch
+from torch import nn
+
+from .file_identity import file_stat_signature
+from .mapped_weights import DescriptorShardReader
+from .residency_shard_reader import _pread_into
+
+
+class RowEmbedding(nn.Module):
+    def __init__(self, shape, parts, *, device, dtype):
+        super().__init__()
+        self.num_embeddings, self.embedding_dim = shape
+        # HF uses weight.device to place its hash IDs. The table has no resident storage.
+        self.register_buffer("weight", torch.empty(0, dtype=dtype, device=device), persistent=False)
+        self.ends = []
+        self.parts = []
+        self.source_dtype = None
+        total = 0
+        with ExitStack() as stack:
+            readers = {}
+            for path, name in parts:
+                if path not in readers:
+                    source = stack.enter_context(open(path, "rb", buffering=0))
+                    readers[path] = (DescriptorShardReader(source.fileno(), "pt"),
+                                     file_stat_signature(os.fstat(source.fileno())))
+                reader, signature = readers[path]
+                start, _, source_dtype, dims, _ = reader.tensor_span(name)
+                if (len(dims) != 2 or dims[1] != self.embedding_dim or dims[0] < 1
+                        or source_dtype not in (torch.bfloat16, torch.float16, torch.float32)
+                        or self.source_dtype not in (None, source_dtype)):
+                    raise ValueError(f"invalid embedding shard {name}: {dims}, {source_dtype}")
+                self.source_dtype = source_dtype
+                self.parts.append((path, signature, start, total))
+                total += dims[0]
+                self.ends.append(total)
+        if total != self.num_embeddings:
+            raise ValueError(f"embedding has {total} source rows, expected {self.num_embeddings}")
+
+    def forward(self, ids):
+        unique, inverse = torch.unique(ids.detach().cpu(), sorted=True, return_inverse=True)
+        rows = torch.empty((len(unique), self.embedding_dim), dtype=self.source_dtype, device="cpu")
+        payload = memoryview(rows.view(torch.uint8).numpy()).cast("B") if rows.numel() else None
+        row_bytes = self.embedding_dim * rows.element_size()
+        reads = defaultdict(list)
+        for i, row in enumerate(unique.tolist()):
+            if not 0 <= row < self.num_embeddings:
+                raise IndexError(f"embedding row {row} outside [0, {self.num_embeddings})")
+            path, signature, start, first = self.parts[bisect_right(self.ends, row)]
+            reads[path, signature].append((i, start + (row - first) * row_bytes))
+        for (path, signature), requests in reads.items():
+            with open(path, "rb", buffering=0) as source:
+                fd = source.fileno()
+                if file_stat_signature(os.fstat(fd)) != signature:
+                    raise RuntimeError(f"embedding shard changed after binding: {path}")
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+                for i, offset in requests:
+                    _pread_into(fd, payload[i * row_bytes:(i + 1) * row_bytes], offset)
+        return rows.to(ids.device, self.weight.dtype)[inverse.to(ids.device)]

@@ -687,3 +687,30 @@ def test_a_failed_observation_zeroes_the_byte_count():
         assert lease.resident_statistics_bytes == 96
         lease._fail_observation()
         assert lease.resident_statistics_bytes == 0 and not lease._operators
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_frozen_lookup_branches_price_every_projection(deferred):
+    # Inputs depend only on token IDs. The loss also depends on a separate residual.
+    names = ("ple.key_proj", "ple.value_proj")
+    layers = {name: _linear(torch.tensor([[2., 3.]])).requires_grad_(False) for name in names}
+    spec = _spec("q", lambda x: x + 1)
+    specs = {name: {"q": spec} for name in names}
+    deltas = {(name, "q"): torch.ones(1, 2) for name in names}
+    lease = (_lease(layers, specs) if deferred else
+             joint_aura.SignedJointProjectionLease(layers, specs, deltas))
+    ids = torch.tensor([1])
+    rows = torch.tensor([[0., 0.], [4., 5.]])[ids]
+    residual = torch.tensor([1.], requires_grad=True)
+    with lease:
+        lease.begin_probe()
+        (residual + layers[names[0]](rows) + 2 * layers[names[1]](rows)).sum().backward()
+        if deferred:
+            lease.finish_observations()
+            lease.project(deltas)
+            result = lease.finish_projections()
+        else:
+            result = lease.finish_probe()
+    assert result == {(name, "q"): dict(weight=9 * g, activation=5 * g, mixed=2 * g, total=16 * g)
+                      for name, g in zip(names, (1., 2.))}
+    assert all(layer.weight.grad is None for layer in layers.values())
