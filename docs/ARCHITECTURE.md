@@ -2626,10 +2626,9 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The producer and serving pin is `130ae7679d7f699a3898a2ec98ee16fb04a6db7f` under schema v2.
-Tessera #2339 copies the returned ShortConv states into the profile output on native IMG-N `tessera_activation_v1` T=2 routes.
-Contract v75, lane schema v12, has 18 cells and raw SHA-256
-`649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67`.
+The producer and serving pin is `304bcd597387a3c7f34f31c0901b9bb20d2ffea6` under schema v2.
+Contract v78, lane schema v12, has 18 cells and raw SHA-256
+`dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
 PrismaQuant admits dense and routed units within those cells.
 Tessera #1719 removes the routed E2M1 start-state requirement. Whole TP1 units pass the lane predicate.
@@ -2638,15 +2637,15 @@ BF16 covers dense R769-R1279 and routed R1024 on IMG-N `5be13705` at TP1 only.
 The five measured BF16 dense rungs are 832, 880, 960, 1024, and 1088.
 E4M3 keeps its TP2 ceiling. IMG-G routed R768 uses the v66 class-launch receipt.
 PQ2471 grants narrow to BF16 TP1 and E4M3 TP2. They add no new rung or image.
-Contract v72–v75 also publish `activation_operators` (four `T=1`/`T=2` operators), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2), `fused_module.fields.activation_contract = "shared"`, and `tessera.activation-quantizer.v3` `row_terms_v1` attestations for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`. All three published stock kernel and activation override library matchers (`tessera_mla_prefill_*.so`, `tessera_mhc_fused_*.so`, `tessera_multi_term_nvfp4*.so`) are transcribed into `serving_stock_override_libraries` and tracked by `tools/serve_fingerprint.py`.
-All 18 v75 cells have evidence grade `route_only`; none has an arithmetic receipt.
+Contract v72–v78 also publish `activation_operators` (four `T=1`/`T=2` operators), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2), `fused_module.fields.activation_contract = "shared"`, `tessera.activation-quantizer.v3` `row_terms_v1` attestations for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`, Order 6C routed FP8 `T=2` native extensions (`tessera_regdirect_routed*.so`, `tessera_two_term_fp8_quant*.so`; v76), below-`sm_89` FP16 E4M3 Triton stamps (`native_window_gemm_f16`, `native_window_moe_compact_f16`; v77), and per-`(platform, family)` `arithmetic_identities` plus cell `arithmetic_identity` and `evidence.arithmetic.silicon_receipt` enforcement for non-`sm_121` cells (v78, #1841). All seven published `native_extensions` rows and all three published stock kernel and activation override library matchers (`tessera_mla_prefill_*.so`, `tessera_mhc_fused_*.so`, `tessera_multi_term_nvfp4*.so`) are transcribed into `tessera_serving_runtime_pin.json` and tracked by `tools/serve_fingerprint.py`.
+All 18 v78 cells have evidence grade `route_only`; none has an arithmetic receipt.
 Admission records show each parsed cell grade. The evidence policy stays unchanged.
 Tessera #1718 makes refusal text name `evidence.grade`. It states that route-only evidence does not attest arithmetic.
 Graph-equality records remain route-only evidence. Export and serving gates stay independent.
 The plan writer uses the v68 projection API, `tessera.serving_plan.v1`, and the producer's native class geometry check.
 The default pipeline uses compressed-tensors and cannot reach a Tessera cell.
 The optional Qwen3 Tessera lane uses the vanilla image, which has no routed R768 cell.
-Provenance: 2026-12-03, PQ #5602; Tessera `130ae767` and the packaged v75 contract.
+Provenance: 2026-12-04, PQ #5602 Order 7; Tessera `304bcd597` and the packaged v78 contract.
 
 
 

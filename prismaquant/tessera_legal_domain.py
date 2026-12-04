@@ -296,6 +296,11 @@ TESSERA_SOURCE_STATES = {
         "export.py": "17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318",
         "wire_recipes.py": "7bfca65daec216c1a283151c87474eaf0edf9258ebe6b59f4a065c6a902dc6ba",
     },
+    "reader-pin-304bcd59": {
+        "commit": "304bcd597387a3c7f34f31c0901b9bb20d2ffea6",
+        "export.py": "17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318",
+        "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
+    },
     "unpinned-working-checkout-a9eb572e": {
         "commit": "a9eb572e1b90b17f716562192910681e65430fba",
         "export.py":
@@ -343,7 +348,7 @@ TESSERA_EQUIVALENT_SOURCE_STATES = (
     "reader-pin-09d6559d", "reader-pin-f94929de", "reader-pin-38e96012",
     "reader-pin-a5f3b232", "reader-pin-b40c93cb",
     "reader-pin-2dbac191", "reader-pin-fca4c6ce0", "reader-pin-8bf496ab",
-    "reader-pin-ea05d50e",
+    "reader-pin-ea05d50e", "reader-pin-304bcd59",
 )
 
 
@@ -656,18 +661,23 @@ def live_pins() -> DomainPins:
 #: preserving all primary E4M3/BF16 legal counts (1793 / 3841) and BF16 table
 #: transitions ((256, 14), (3585, 15), (3841, 16)).
 #: At 130ae767 the exporter, wire recipes, and grammar match reader-pin-ea05d50e.
+#: Re-taken 2026-12-04 for 304bcd597 / v78 in Flux (#5602 Order 7): export.py
+#: and grammar.py are byte-identical to reader-pin-ea05d50e; wire_recipes.py
+#: imports E2M1X2_SERVED_WINDOW_BITS/E2M1X2_SUBCAP_WINDOW_BITS from manifest.py
+#: with identical values (14/12), preserving all primary E4M3/BF16 legal counts
+#: (1793 / 3841) and BF16 table transitions ((256, 14), (3585, 15), (3841, 16)).
 FROZEN_PINS = DomainPins(
-    reader_dev_pin_commit="130ae7679d7f699a3898a2ec98ee16fb04a6db7f",
+    reader_dev_pin_commit="304bcd597387a3c7f34f31c0901b9bb20d2ffea6",
     reader_dev_pin_contract_sha256=(
-        "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
+        "dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa"
     ),
-    serving_runtime_pinned_commit="130ae7679d7f699a3898a2ec98ee16fb04a6db7f",
+    serving_runtime_pinned_commit="304bcd597387a3c7f34f31c0901b9bb20d2ffea6",
     serving_runtime_pinned_version="0.1.0",
     serving_runtime_pinned_contract_sha256=(
-        "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
+        "dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa"
     ),
     producer_installed_contract_sha256=(
-        "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
+        "dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa"
     ),
 )
 

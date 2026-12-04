@@ -17877,6 +17877,40 @@
    "lane_schema": "tessera.lane-eligibility.v12",
    "native_extensions": [
     {
+     "filename_glob": "tessera_regdirect_routed*.so",
+     "lane": {
+      "decoder": "native_routed_regdirect_e4m3_t2",
+      "requires": {
+       "body": "window",
+       "column_rates": [
+        2,
+        3,
+        4,
+        5
+       ],
+       "plane": "channel",
+       "window_bits": [
+        14
+       ]
+      }
+     },
+     "match": "basename_fnmatch",
+     "module_name_prefix": "tessera_regdirect_routed",
+     "routes": [
+      "TESSERA_FP8"
+     ],
+     "when_unavailable": {
+      "resident": {
+       "decoder": null,
+       "status": "refused"
+      },
+      "streamed": {
+       "decoder": null,
+       "status": "refused"
+      }
+     }
+    },
+    {
      "filename_glob": "tessera_routed_fused_e2m1*.so",
      "lane": {
       "decoder": "native_routed_fused_window_e2m1",
@@ -18103,6 +18137,28 @@
       "streamed": {
        "decoder": "native_window_moe_compact_bf16",
        "status": "substituted"
+      }
+     }
+    },
+    {
+     "filename_glob": "tessera_two_term_fp8_quant*.so",
+     "lane": {
+      "decoder": "native_routed_regdirect_e4m3_t2",
+      "requires": null
+     },
+     "match": "basename_fnmatch",
+     "module_name_prefix": "tessera_two_term_fp8_quant",
+     "routes": [
+      "TESSERA_FP8"
+     ],
+     "when_unavailable": {
+      "resident": {
+       "decoder": null,
+       "status": "refused"
+      },
+      "streamed": {
+       "decoder": null,
+       "status": "refused"
       }
      }
     },
@@ -19101,8 +19157,8 @@
   ]
  },
  "pin": {
-  "commit": "130ae7679d7f699a3898a2ec98ee16fb04a6db7f",
-  "contract_sha256": "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67",
+  "commit": "304bcd597387a3c7f34f31c0901b9bb20d2ffea6",
+  "contract_sha256": "dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa",
   "live_gate": "admits",
   "native_extension_rows": [
    {
@@ -19169,6 +19225,36 @@
     "filename_glob": "tessera_routed_fused_e2m1*.so",
     "match": "basename_fnmatch",
     "module_name_prefix": "tessera_routed_fused_e2m1",
+    "when_unavailable": {
+     "resident": {
+      "decoder": null,
+      "status": "refused"
+     },
+     "streamed": {
+      "decoder": null,
+      "status": "refused"
+     }
+    }
+   },
+   {
+    "filename_glob": "tessera_regdirect_routed*.so",
+    "match": "basename_fnmatch",
+    "module_name_prefix": "tessera_regdirect_routed",
+    "when_unavailable": {
+     "resident": {
+      "decoder": null,
+      "status": "refused"
+     },
+     "streamed": {
+      "decoder": null,
+      "status": "refused"
+     }
+    }
+   },
+   {
+    "filename_glob": "tessera_two_term_fp8_quant*.so",
+    "match": "basename_fnmatch",
+    "module_name_prefix": "tessera_two_term_fp8_quant",
     "when_unavailable": {
      "resident": {
       "decoder": null,
