@@ -68,7 +68,8 @@ def _load_pinned_lane_tables() -> tuple[Any, Any, str]:
       so the source names the pinned RELEASE rather than whatever a contract
       says about itself.
     * The ``runtime_contract.json`` the importable ``tessera.serving`` packages
-      (``tessera_runtime_contract.contract_path`` -- the one resolver every
+      (``tessera_contract_resource.contract_resource_path``, re-exposed by
+      ``tessera_runtime_contract.contract_path`` -- the one resolver every
       producer reader on this side shares). No importable runtime is
       ``:runtime_not_importable``, not ``absent``: "the pin names a runtime
       that is not installed here" and "no runtime is pinned" are different

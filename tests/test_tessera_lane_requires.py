@@ -8,6 +8,7 @@ per-unit export use the same gate.
 The pinned table supplies the fused routed cells and their admitted plans.
 Synthetic cells exercise refusal when a decoder has no compact fallback.
 """
+from prismaquant import tessera_wire_plan
 import copy
 import dataclasses
 from functools import cache
@@ -372,7 +373,7 @@ def test_planned_wire_facts_are_the_facts_the_encoded_bytes_carry(name, family, 
 
     weight, unit, forests = copy.deepcopy(encode_plan(name))
     spec, _rung = render.parse_tessera_format_name(name)
-    planned = render.planned_wire_facts(family, rate)
+    planned = tessera_wire_plan.planned_wire_facts(family, rate)
     assert set(unit.rates) == set(planned["rates"])
     assert unit.window_bits == planned["window_bits"]
     assert unit.body.name == planned["body"]
@@ -381,7 +382,7 @@ def test_planned_wire_facts_are_the_facts_the_encoded_bytes_carry(name, family, 
     assert (unit.diagonals is not None) == planned["diagonals"]
     assert planned["start_state"] is False
     assert unit.rotation.name == planned["rotation"]
-    assert render._grid_for(spec).arity == planned["grid_arity"]
+    assert tessera_wire_plan._grid_for(spec).arity == planned["grid_arity"]
     assert None not in planned.values()
     # And the render IS that unit's reconstruction, not a second encode.
     rendered = render.render_tessera_weight(weight, name)
@@ -399,8 +400,8 @@ def test_planned_wire_facts_equal_the_producers_byte_derived_facts(name, family,
     unit = copy.deepcopy(encode_plan(name)[1])
     spec, _rung = render.parse_tessera_format_name(name)
     on_bytes = scheme.wire_facts_of_parsed(
-        SimpleNamespace(unit=unit, grid=render._grid_for(spec)))
-    planned = render.planned_wire_facts(family, rate)
+        SimpleNamespace(unit=unit, grid=tessera_wire_plan._grid_for(spec)))
+    planned = tessera_wire_plan.planned_wire_facts(family, rate)
     assert set(planned) == set(on_bytes)
     assert set(on_bytes["rates"]) == set(planned["rates"])
     for key in set(planned) - {"rates"}:
@@ -415,9 +416,9 @@ def test_the_planned_facts_speak_the_decision_cores_whole_vocabulary(payload):
 
     requires = _row(payload, WINDOW_LANE)["lane"]["requires"]
     assert decide_lane_requirements(
-        WINDOW_LANE, requires, render.planned_wire_facts(E4M3, E4M3_RATE)) == []
+        WINDOW_LANE, requires, tessera_wire_plan.planned_wire_facts(E4M3, E4M3_RATE)) == []
     refusals = decide_lane_requirements(
-        WINDOW_LANE, requires, render.planned_wire_facts(BF16, BF16_RATE))
+        WINDOW_LANE, requires, tessera_wire_plan.planned_wire_facts(BF16, BF16_RATE))
     assert refusals and all("was not read" not in line for line in refusals)
     assert all(line.startswith("column_rates") for line in refusals), refusals
 
@@ -425,10 +426,10 @@ def test_the_planned_facts_speak_the_decision_cores_whole_vocabulary(payload):
 def test_the_planned_decoration_is_the_render_decoration():
     """The constants the facts are read from are the constants the encoder
     is called with -- one home, by name."""
-    planned = render.planned_wire_facts(E4M3, E4M3_RATE)
-    assert planned["rotation"] == render.TESSERA_PLANNED_ROTATION.name
-    assert planned["diagonals"] is render.TESSERA_PLANNED_DIAGONALS
-    assert planned["release_overrides"] == render.TESSERA_PLANNED_RELEASE_OVERRIDES
+    planned = tessera_wire_plan.planned_wire_facts(E4M3, E4M3_RATE)
+    assert planned["rotation"] == tessera_wire_plan.TESSERA_PLANNED_ROTATION.name
+    assert planned["diagonals"] is tessera_wire_plan.TESSERA_PLANNED_DIAGONALS
+    assert planned["release_overrides"] == tessera_wire_plan.TESSERA_PLANNED_RELEASE_OVERRIDES
     assert planned["start_state"] is False
 
 
@@ -600,10 +601,10 @@ def test_the_untouched_table_admits_the_same_rung_at_every_leg(payload, monkeypa
 def test_a_decorated_plan_is_refused_at_every_requirement_it_breaks(payload, monkeypatch):
     """The predicate is the whole predicate: the loader reads all nine, so
     the gate cannot decide fewer."""
-    decorated = dict(render.planned_wire_facts(E4M3, E4M3_RATE))
+    decorated = dict(tessera_wire_plan.planned_wire_facts(E4M3, E4M3_RATE))
     decorated.update(rates=(5,), window_bits=12, release_overrides=3, diagonals=True,
                      rotation="R_IN_ONLY", start_state=True, grid_arity=2)
-    monkeypatch.setattr(render, "planned_wire_facts", lambda family, rung, **kw: decorated)
+    monkeypatch.setattr(tessera_wire_plan, "planned_wire_facts", lambda family, rung, **kw: decorated)
     table = _table(_gated_carrier(payload))
     cell = _parsed_cell(table, GATED_CARRIER)
     admits, why = lane.cell_lane_admits(cell, E4M3_RATE, table.lanes)

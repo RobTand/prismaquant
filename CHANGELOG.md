@@ -1759,7 +1759,7 @@
   `[1,2,4]`, a 14-bit window, `window`/`channel`, no diagonals, rotation or
   release overrides, grid arity 1 — is decided at every admission leg (menu, dev
   pin, export) over the wire THIS producer plans at the rung
-  (`tessera_render.planned_wire_facts`) by calling
+  (`tessera_wire_plan.planned_wire_facts`) by calling
   `tessera.serving.scheme.decide_lane_requirements`, the rule's one home; every
   `extension::symbol` launch a cell names is bound at parse to that extension's
   declared lane. **Admission under the re-pin:** the eight dense cells (E4M3

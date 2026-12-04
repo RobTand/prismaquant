@@ -134,6 +134,7 @@ from pathlib import Path
 import re
 from typing import Any
 from .digests import bytes_sha256hex
+from . import tessera_contract_resource
 
 
 #: v2 (2026-09-04) added ``contract_sha256`` and demoted ``version_is_release``
@@ -1108,17 +1109,16 @@ def load_tessera_serving_runtime_pin(
 def installed_tessera_contract_sha256() -> str:
     """SHA-256 of the ``runtime_contract.json`` the INSTALLED Tessera packages.
 
-    Capture through ``tessera_runtime_contract.installed_runtime_snapshot``.
-    The snapshot hashes the same immutable bytes its metadata readers consume;
-    each public call captures the installed resource anew.
+    Read and validate the installed resource on each call.
 
     Raises :class:`TesseraServingRuntimePinError` when there is no importable
     Tessera at all, because "no runtime" and "the wrong runtime" must both
     refuse; neither may read as "fine".
     """
     try:
-        from .tessera_runtime_contract import installed_runtime_snapshot
-        return installed_runtime_snapshot().sha256
+        raw = tessera_contract_resource.contract_resource_path().read_bytes()
+        json.loads(raw)
+        return bytes_sha256hex(raw)
     except TesseraServingRuntimePinError:
         raise
     except Exception as exc:  # ImportError, OSError, ModuleNotFoundError...

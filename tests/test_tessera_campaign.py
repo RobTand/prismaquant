@@ -74,7 +74,8 @@ def _anchor(qname, family, rung, dloss, *, bytes_=1000):
 
 @lru_cache(maxsize=1)
 def _research_menu_rows(family):
-    from prismaquant.tessera_menu import expand_tessera_menu, menu_families, MENU_RESEARCH
+    from prismaquant.tessera_menu import expand_tessera_menu, MENU_RESEARCH
+    from prismaquant.tessera_wire_plan import menu_families
 
     families = tuple(spec for spec in menu_families() if spec.name == family)
     return tuple(expand_tessera_menu((512, 512), mode=MENU_RESEARCH,
@@ -240,7 +241,7 @@ def test_the_priced_render_is_the_decoded_wire():
     from tessera.unit_artifact import read_unit_artifact
 
     from prismaquant.tessera_formats import parse_tessera_format_name
-    from prismaquant.tessera_render import _grid_for
+    from prismaquant.tessera_wire_plan import _grid_for
 
     torch.manual_seed(0)
     W = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
@@ -596,7 +597,7 @@ def test_the_hessian_applies_exactly_where_tessera_says_it_does():
     from prismaquant.tessera_hessian import (
         activation_source, calibration_identity, encoder_kwargs, hessian_from_rows,
     )
-    from prismaquant.tessera_menu import menu_families
+    from prismaquant.tessera_wire_plan import menu_families
     from prismaquant.tessera_render import rung_accepts_hessian
 
     families = menu_families()
@@ -640,7 +641,8 @@ def test_the_hessian_applies_exactly_where_tessera_says_it_does():
             # Around the seam deliberately: the seam's whole job is to act on
             # the predicate, so asking it would test the predicate against
             # itself.
-            from prismaquant.tessera_render import _grid_for, _tessera_export
+            from prismaquant.tessera_wire_plan import _grid_for
+            from prismaquant.tessera_render import _tessera_export
             _tessera_export.encode_linear(
                 weight[:2 * spec.arity * wire.span], grid=_grid_for(spec), q256=rung, name=name,
                 verify=False, **kwargs)
