@@ -221,7 +221,7 @@ def aggregate_shards(population, shards, records, *, require_execution=False,
 
 
 def bep_run(text, *, returncode):
-    statuses, executed = {}, set()
+    statuses, executed, cached = {}, set(), set()
     invocation = None
     try:
         for line in text.splitlines():
@@ -243,15 +243,17 @@ def bep_run(text, *, returncode):
                 if (evidence.get('status', 'PASSED') not in ('PASSED', 'NO_STATUS')
                         and statuses.get(result['label'], 'PASSED') == 'PASSED'):
                     statuses[result['label']] = evidence['status']
-                if (evidence.get('status') and not evidence.get('cachedLocally', False)
-                        and not evidence.get('executionInfo', {}).get('cachedRemotely', False)):
+                if evidence.get('cachedLocally') or evidence.get('executionInfo', {}).get('cachedRemotely'):
+                    cached.add(result['label'])
+                elif evidence.get('status'):
                     executed.add((result['label'], result.get('run', 1),
                                   result.get('shard', 0), result.get('attempt', 1)))
     except (ValueError, TypeError, AttributeError, KeyError):
         raise GateError('Bazel build events are malformed or incomplete') from None
     counts = dict(Counter(row[0] for row in executed))
     return {'statuses': statuses, 'invocation': invocation, 'returncode': returncode,
-            'executed_test_actions': len(executed), 'executed_by_label': counts}
+            'executed_test_actions': len(executed), 'executed_by_label': counts,
+            'cached_labels': sorted(cached)}
 
 
 def architecture_result(population, run, *, budget_warnings=(), require_execution=False):
