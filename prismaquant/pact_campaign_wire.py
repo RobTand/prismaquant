@@ -5,7 +5,8 @@ from pathlib import Path
 from .activation_operators import weight_format
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .pact_campaign_io import campaign_json, measured_environment, pin, read_pin, require, write
-from .pact_campaign_plan import producer_blocks, qualified_image
+from .pact_campaign_plan import producer_blocks
+from .pact_campaign_io import qualified_image
 
 
 def shard_roster(plan, topo, spec):

@@ -167,7 +167,7 @@ def export_arm(spec, base, output):
     from .activation_operators import weight_format
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import measured_environment
-    from .pact_campaign_plan import qualified_image
+    from .pact_campaign_io import qualified_image
 
     plan = read_pin(base,spec["plan_inputs"])
     measured_environment(plan, spec, "serving")

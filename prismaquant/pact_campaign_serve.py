@@ -6,7 +6,8 @@ from random import Random
 from statistics import mean
 import os
 
-from .pact_campaign_plan import deployed, qualified_image
+from .pact_campaign_plan import deployed
+from .pact_campaign_io import qualified_image
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_campaign_io import measured_environment, campaign_label, pin, campaign_json, read_pin, require, write
 from .pact_campaign_live import worker

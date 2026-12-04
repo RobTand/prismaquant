@@ -266,3 +266,42 @@ def test_live_cell_requires_the_literal_qualified_image():
     qualified = observed("5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a")
     assert qualified["agreement"]["agrees"] is True and qualified["raw_launch"] == launch
     assert observed("0"*64)["agreement"]["agrees"] is None
+
+
+def test_fresh_lfm_wave2c_export_plans(tmp_path):
+    """The Wave 2C exporter omitted routers that Tessera passes through by default."""
+    from prismaquant.digests import bytes_sha256hex, indent2_json_file_bytes
+    from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan
+
+    # Keep the complete checkpoint name population with small, shape-valid matrices.
+    config = dict(model_type="lfm2_moe", architectures=["Lfm2MoeForCausalLM"], num_hidden_layers=24,
+                  num_dense_layers=2, num_experts=32, num_experts_per_tok=4, hidden_size=64, moe_intermediate_size=64)
+    write(tmp_path, "config.json", codec.encoded(config))
+    names, routers = [], []
+    for layer in range(24):
+        prefix = f"model.layers.{layer}."
+        if layer in (2, 6, 10, 14, 18, 21):
+            names.extend(prefix + f"self_attn.{role}_proj.weight" for role in ("q", "k", "v", "out"))
+        else:
+            names.extend(prefix + f"conv.{role}_proj.weight" for role in ("in", "out"))
+        if layer >= 2:
+            routers.append(prefix + "feed_forward.gate.weight")
+        owners = [f"experts.{i}." for i in range(32)] if layer >= 2 else [""]
+        names.extend(prefix + f"feed_forward.{owner}{role}.weight" for owner in owners for role in ("w1", "w3", "w2"))
+    save_file({n:torch.zeros(64,64,dtype=torch.uint8) for n in names + routers}, tmp_path/"model.safetensors")
+    e2 = "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
+    e4 = "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2"
+    bf = "TESSERA_BF16_K1_R1024"
+    build_campaign_plan(dict(model=".", lane="tessera", tensor_parallel=1,
+        candidate_formats=dict(dense=[bf,e4,e2], routed_moe=[bf,e2])),tmp_path,tmp_path)
+    def ref(name):
+        return dict(path=name,sha256=file_sha256hex(tmp_path/name))
+    topo = campaign_json((tmp_path/"topology.json").read_bytes())
+    for dense, expected in ((e2,"c8f52a6865b556b32a4367f134dc87cac2564fe807dc178554222ae91cf5b212"),
+                            (e4,"c5e639ae727f60cd11ed0e9c1c3794f81dbff3e6db0aa68579d6b726513b41bb")):
+        assignment = {u:e2 if b['group_name'].endswith('.experts') else dense for b in topo['blocks'] for u in b['members']}
+        pin = write(tmp_path, expected+'.json',codec.encoded(assignment))
+        export_plan(dict(plan_inputs=ref('plan_inputs.json'),topology=ref('topology.json'),assignment=pin),tmp_path,tmp_path/expected)
+        entries = campaign_json((tmp_path/expected/'plan.json').read_bytes())
+        assert all(entries.pop(k) == 'PASSTHROUGH' for k in routers)
+        assert bytes_sha256hex(indent2_json_file_bytes(entries)) == expected

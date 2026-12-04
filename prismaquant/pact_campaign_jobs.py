@@ -4,7 +4,8 @@ from pathlib import Path
 import re
 
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_plan import producer_blocks, qualified_image
+from .pact_campaign_plan import producer_blocks
+from .pact_campaign_io import qualified_image
 from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
 
 

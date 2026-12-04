@@ -25656,6 +25656,9 @@ The driver prices the observed trace, solves and replays each cap, checks its wi
 and resident totals, admits the served proposals at 0 B per-rank tolerance, and
 runs the validated-frontier selector. The historical report retains the filenames
 and digests of its original producers. New campaigns can omit `recorded_producer`.
+The LFM2 MoE profile declares the first routed layer at checkpoint index 2.
+The Wave 2C checkpoint has 24 layers and 32 top-4 experts in each routed layer.
+The recorded block objective supplies no layer-band width or TP cut.
 
 Run `plan configs/pact/qwen4-35b-a3b.json OUT` with the same module to enumerate
 checkpoint tensors, profile fusion groups, producer-ordered expert leaves, and

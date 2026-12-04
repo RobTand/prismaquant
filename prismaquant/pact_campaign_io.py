@@ -60,3 +60,16 @@ def measured_environment(plan, spec, lane):
             "launcher image differs from campaign")
     for package, wanted in active.get("packages", {}).items():
         require(version(package) == wanted, f"different {package} in {lane} image")
+
+
+def qualified_image(plan, image):
+    from tessera.serving.contract import cached_serving_contract, construction_entry
+    from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
+
+    require_pinned_tessera_runtime()
+    contract = cached_serving_contract()
+    census = construction_entry(plan["architectures"], contract)
+    require(census and census["runtime"]["image"] == image, "serving image differs from the construction census")
+    require(any(c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"
+                and c["runtime"]["image"] == image for c in contract["lane_eligibility"]["cells"]),
+            "serving image has no qualified Tessera cell")

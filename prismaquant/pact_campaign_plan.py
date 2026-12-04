@@ -45,19 +45,6 @@ def rank_shape(fmt, shape, degree, axis, structure):
     return shard_shape(shape, degree, axis)
 
 
-def qualified_image(plan, image):
-    from tessera.serving.contract import cached_serving_contract, construction_entry
-    from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
-
-    require_pinned_tessera_runtime()
-    contract = cached_serving_contract()
-    census = construction_entry(plan["architectures"], contract)
-    require(census and census["runtime"]["image"] == image, "serving image differs from the construction census")
-    require(any(c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"
-                and c["runtime"]["image"] == image for c in contract["lane_eligibility"]["cells"]),
-            "serving image has no qualified Tessera cell")
-
-
 def producer_blocks(plan, topology):
     """Fixed Tessera frames need the same cached wires as solver-selected frames."""
     return [*topology["blocks"], *(
@@ -145,6 +132,10 @@ def build_campaign_plan(spec, base, output):
             expert_units[name] = unit
             source_shapes[name] = unit["rows"], unit["cols"]
             groups[group][name] = prod(source_shapes[name])
+
+    if layouts and structure.pact.dense_layer_end is not None:
+        require(min(s["layer"] for s in layouts.values()) == structure.pact.dense_layer_end,
+                "first routed checkpoint layer differs from the profile")
 
     fixed_entries, fixed_members = {}, {}
     for module, fmt in spec.get("fixed_wire_manifest", {}).items():
