@@ -257,6 +257,10 @@ def deployed(plan, topo, manifest):
             parts = list(parts)
             first = parts[0]
             if len(parts) == 1:
+                if "source_layout" not in info:
+                    require(first.get("row_offset", 0) == 0 and first.get("padding_rows", 0) == 0
+                            and first.get("source_rows", first["rows"]) == first["rows"],
+                            f"incomplete exported dense slice for {tensor}")
                 source_roles.append(first)
                 continue
             total = 0

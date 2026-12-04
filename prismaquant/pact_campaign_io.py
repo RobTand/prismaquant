@@ -74,6 +74,7 @@ def qualified_image(plan, image):
                 and c["runtime"]["image"] == image for c in contract["lane_eligibility"]["cells"]),
             "serving image has no qualified Tessera cell")
 
+
 def wire_roles(record):
     """A checkpoint tensor has one wire record or an ordered list of sliced records."""
     return record if isinstance(record, list) else [record]

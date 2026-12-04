@@ -146,6 +146,13 @@ def price(spec, base, output):
                 measured = proofs.setdefault(label, {})
                 digest = codec.sha256(info["roles"])
                 require(measured.setdefault("roles_sha256", digest) == digest, "same frame has different producer roles")
+            roles = info["source_roles"] if planned else info["roles"]
+            units = tuple(info["member_order"]) if planned else tuple(r["tensor"].removesuffix(".weight") for r in roles)
+            require(units == op.role_order, f"operator role order differs at {module}")
+            for unit, role in zip(units, roles, strict=True):
+                records = wire_roles(catalog_record(catalog, fmt, unit))
+                require(role["cached_blob_sha256"] == role_digest([r["blob_sha256"] for r in records]),
+                        f"exported and cached roles differ for {unit}/{fmt}")
             if module in pinned:
                 frame = info["container_bytes"]
                 require(fmt == pinned[module] and frame > 0 and census["wire_container_bytes"][module] == frame
@@ -153,9 +160,7 @@ def price(spec, base, output):
                 local = frame if degree == 1 else census["rank_wire_bytes"][module]
                 require(local > 0 and rank_wire[label].setdefault(rank, local) == local, "fixed local wire differs")
                 continue
-            roles = info["source_roles"] if planned else info["roles"]
-            units = tuple(info["member_order"]) if planned else tuple(r["tensor"].removesuffix(".weight") for r in roles)
-            require(units == op.role_order and members.setdefault(module, units) == units, f"role order differs at {module}")
+            require(members.setdefault(module, units) == units, f"arm role orders differ at {module}")
             structures[module] = op.structure
             projected = defaultdict(int)
             for unit, role in zip(units, roles, strict=True):
@@ -164,8 +169,8 @@ def price(spec, base, output):
                 shape = role["rows"], role["cols"]
                 require(list(shape) == entry["shape"] and geometry.setdefault(unit, shape) == shape
                         and role["q256"] in op.reference_rungs and isfinite(entry["b2"]) and entry["b2"] >= 0
-                        and entry["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in cached])
-                        and role["cached_blob_sha256"] == role_digest([r["blob_sha256"] for r in cached]), f"cost or wire differs for {unit}/{fmt}")
+                        and entry["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in cached]),
+                        f"cost or wire differs for {unit}/{fmt}")
                 if op.structure == "routed_moe":
                     projected[role["role"]] += role["blob_bytes"]
             frame = info["container_bytes"]

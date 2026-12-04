@@ -25689,7 +25689,7 @@ which calls Tessera with `--cached-units`, the fit Hessian and the scored wires.
 For a row-sliced owner, the producer records a cache unit for each attested
 source range. Each slice uses its parent's Hessian and the runtime scale.
 Stage 1 reconstructs each native projection in row order for B2. Prices bind
-the ordered slice digests and Stage 4 checks the physical frame. The exporter
+the ordered slice digests for fixed and variable frames. Stage 4 checks the physical frame. The exporter
 requires Tessera's per-slice cached-unit API for this path.
 The `jobs` command emits a `wire-shard` job per block or contiguous expert
 shard in the qualified serving image. It checks the construction census for
