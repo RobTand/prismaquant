@@ -1578,6 +1578,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_receipt",
+    srcs = [
+        "prismaquant/pact_campaign_receipt.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_v2_schedule_builder",
+        ":prismaquant/student_t",
+        ":prismaquant/tensor_digests",
+        "@pq_pip//safetensors",
+    ],
+)
+
+pq_py_library(
     name = "archive/refactor_2026-10-16/tools/verify_refactor_unit",
     srcs = [
         "archive/refactor_2026-10-16/tools/verify_refactor_unit.py",
@@ -2541,6 +2558,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_control",
+    srcs = [
+        "prismaquant/pact_campaign_control.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/shipcard",
+        ":prismaquant/shipcard_cli",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/produced_output_spool",
     srcs = [
         "prismaquant/produced_output_spool.py",
@@ -3269,6 +3301,26 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/io_spans",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_campaign_select",
+    srcs = [
+        "prismaquant/pact_campaign_select.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/digests",
+        ":prismaquant/footprint",
+        ":prismaquant/kl_measurement",
+        ":prismaquant/pact_campaign_control",
+        ":prismaquant/pact_campaign_gold",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_v2_promotion",
+        ":prismaquant/select_validated_frontier",
     ],
 )
 
@@ -5732,6 +5784,30 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_gold",
+    srcs = [
+        "prismaquant/pact_campaign_gold.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/digests",
+        ":prismaquant/kl_fisher",
+        ":prismaquant/kl_measurement",
+        ":prismaquant/layer_config",
+        ":prismaquant/pact_campaign_control",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_prices",
+        ":prismaquant/pact_campaign_probe",
+        ":prismaquant/tessera_serving_scope",
+        "@pq_pip//numpy",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "tools/ci/graph_impact_imports",
     srcs = [
         "tools/ci/graph_impact_imports.py",
@@ -5879,6 +5955,23 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/layer_config",
         ":prismaquant/tessera_serving_scope",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_campaign_offload",
+    srcs = [
+        "prismaquant/pact_campaign_offload.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/source_read_plan",
+        ":prismaquant/tessera_reuse_authority",
+        "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -7838,6 +7931,24 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_prices",
+    srcs = [
+        "prismaquant/pact_campaign_prices.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/digests",
+        ":prismaquant/joint_served_activation",
+        ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_v2_schedule_builder",
+        ":prismaquant/tessera_runtime_contract",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/tessera_campaign_requests",
     srcs = [
         "prismaquant/tessera_campaign_requests.py",
@@ -8676,6 +8787,29 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "prismaquant/pact_campaign",
+    srcs = [
+        "prismaquant/pact_campaign.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_jobs",
+        ":prismaquant/pact_campaign_offload",
+        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_probe",
+        ":prismaquant/pact_campaign_receipt",
+        ":prismaquant/pact_campaign_report",
+        ":prismaquant/pact_campaign_select",
+        ":prismaquant/pact_campaign_wire",
+        ":prismaquant/pact_exact_v2",
+        ":prismaquant/pact_v2_binder",
+        ":prismaquant/pact_v2_cli",
+    ],
+)
+
 filegroup(
     name = "files/docs/measurements",
     srcs = glob(["docs/measurements/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -9050,6 +9184,23 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/flux_jobs",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_campaign_jobs",
+    srcs = [
+        "prismaquant/pact_campaign_jobs.py",
+    ],
+    data = [
+        "prismaquant/pact_campaign_jobs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/flux_jobs",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_plan",
     ],
 )
 
@@ -11450,6 +11601,30 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_plan",
+    srcs = [
+        "prismaquant/pact_campaign_plan.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/digests",
+        ":prismaquant/lane_declarations",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_v2_schedule_builder",
+        ":prismaquant/serving_profile_data",
+        ":prismaquant/source_read_plan",
+        ":prismaquant/tessera_export_surface",
+        ":prismaquant/tessera_formats",
+        ":prismaquant/tessera_menu",
+        ":prismaquant/tessera_plan_writer",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "archive/l3_propagated_2026-07-30/tests/test_sensitivity_response",
     srcs = [
         "archive/l3_propagated_2026-07-30/tests/test_sensitivity_response.py",
@@ -11689,6 +11864,7 @@ pq_py_library(
         ":prismaquant/glm_source_derivative",
         ":prismaquant/shipcard",
         ":prismaquant/streamed_model_identity",
+        ":prismaquant/student_t",
         ":prismaquant/tokenizer_identity",
         ":tools/__init__",
         ":tools/dsv4_wikitext_inputs",
@@ -11936,6 +12112,23 @@ pq_py_library(
     deps = [
         ":experiments/alloc_lead_asd/a_side_diag",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_campaign_io",
+    srcs = [
+        "prismaquant/pact_campaign_io.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/pact_v2_binder",
+        ":prismaquant/tessera_runtime_contract",
+        ":prismaquant/tessera_serving_runtime_pin",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -12207,6 +12400,22 @@ pq_py_library(
     name = "prismaquant/allocator_contracts",
     srcs = [
         "prismaquant/allocator_contracts.py",
+    ],
+)
+
+pq_py_library(
+    name = "tools/pact_runtime_live",
+    srcs = [
+        "tools/pact_runtime_live.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_gold",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/tessera_runtime_contract",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 
@@ -13707,6 +13916,30 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/aura_provenance",
         ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
+    name = "tools/pact_runtime_measure",
+    srcs = [
+        "tools/pact_runtime_measure.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_gold",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_jobs",
+        ":prismaquant/pact_campaign_offload",
+        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_probe",
+        ":prismaquant/tessera_serving_runtime_pin",
+        ":tools/__init__",
+        ":tools/pact_runtime_live",
+        ":tools/pact_runtime_scales",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 
@@ -15226,6 +15459,25 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_wire",
+    srcs = [
+        "prismaquant/pact_campaign_wire.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/tessera_reuse_authority",
+        ":prismaquant/tessera_serving_runtime_pin",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/original_diagnostic_inputs",
     srcs = [
         "prismaquant/original_diagnostic_inputs.py",
@@ -15977,6 +16229,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "tools/pact_runtime_rank_frames",
+    srcs = [
+        "tools/pact_runtime_rank_frames.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/native_render_policies",
     srcs = [
         "prismaquant/native_render_policies.py",
@@ -16316,6 +16582,21 @@ pq_py_library(
     ],
     deps = [
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "tools/pact_runtime_prices",
+    srcs = [
+        "tools/pact_runtime_prices.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_prices",
+        ":tools/__init__",
+        ":tools/pact_runtime_scales",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -17147,6 +17428,18 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_report",
+    srcs = [
+        "prismaquant/pact_campaign_report.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/scripts/pb_validation/pb_default_state_shim",
     srcs = [
         "archive/gridbook_lane_2026-09-02/scripts/pb_validation/pb_default_state_shim.py",
@@ -17323,6 +17616,36 @@ pq_py_library(
     name = "scripts/knee_analysis",
     srcs = [
         "scripts/knee_analysis.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_campaign_probe",
+    srcs = [
+        "prismaquant/pact_campaign_probe.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/format_registry",
+        ":prismaquant/joint_served_activation",
+        ":prismaquant/kl_fisher",
+        ":prismaquant/memory_management",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
+        ":prismaquant/ngram_source",
+        ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_offload",
+        ":prismaquant/pact_campaign_wire",
+        ":prismaquant/perturbed_x_cache",
+        ":prismaquant/row_embedding",
+        ":prismaquant/sensitivity_probe",
+        ":prismaquant/streaming_model",
+        ":prismaquant/tensor_digests",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 
@@ -17693,6 +18016,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_index",
+        ":prismaquant/digests",
         ":prismaquant/format_grids",
         ":prismaquant/joint_projection_backend",
         ":prismaquant/kernels/__init__",
@@ -18011,6 +18335,16 @@ pq_py_library(
         ":prismaquant/tessera_joint_aura",
         ":prismaquant/tessera_joint_eval_panel",
         ":prismaquant/tessera_reader",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/student_t",
+    srcs = [
+        "prismaquant/student_t.py",
+    ],
+    deps = [
         "@pq_pip//torch",
     ],
 )
@@ -18515,6 +18849,21 @@ pq_py_library(
         ":prismaquant/tessera_campaign",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "tools/pact_runtime_scales",
+    srcs = [
+        "tools/pact_runtime_scales.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/pact_campaign_io",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 
