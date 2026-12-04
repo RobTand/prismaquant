@@ -310,7 +310,8 @@ def streaming_source_plan(model_path: str, *, layers_prefix: str,
         profile = detect_profile(model_path)
     if root is None and _live_tree_head_extras(profile):
         from .streaming_skeleton import build_streaming_skeleton, load_streaming_auto_config
-        config = load_streaming_auto_config(model_path, model_path, local_files_only=True)
+        config = load_streaming_auto_config(model_path, model_path, local_files_only=True,
+                                            trust_remote_code=profile.trust_remote_code)
         root = build_streaming_skeleton(config,
             multimodal=construction_multimodal(profile, False))
     multimodal = construction_multimodal(profile, False)
@@ -2851,7 +2852,15 @@ def _call_layer(layer: nn.Module, hidden: torch.Tensor, *,
                 "per-layer attention mask requires a known layer_type; "
                 f"got {lt!r} for {layer.__class__.__name__}"
             )
-        am = am[lt]
+        if "ple_input_ids" in extra:
+            conv_mask = am.get("linear_attention")
+            extra["conv_mask"] = conv_mask
+            if conv_mask is not None and layer.ple is not None:
+                extra["ple_input_ids"] = torch.where(
+                    conv_mask.bool(), extra["ple_input_ids"], layer.ple.ple_embedding.eos_token_id)
+            am = am.get("indexed_attention", am.get("qwen_sparse_attention"))
+        else:
+            am = am[lt]
     out = layer(
         hidden_states=hidden,
         attention_mask=am,
@@ -3050,6 +3059,12 @@ def _compute_attention_mask(
     # helper), so both route through _recurrent_padding_mask here.
     has_linear = "linear_attention" in layer_types
     has_conv = "conv" in layer_types
+    if "indexed_attention" in layer_types:
+        from transformers.masking_utils import create_compression_mask
+        return {
+            "indexed_attention": create_compression_mask(cfg, hidden, attention_mask, cache=past_key_values),
+            "linear_attention": _recurrent_padding_mask(hidden, attention_mask),
+        }
     has_dsa = "deepseek_sparse_attention" in layer_types
     # A schedule declaring non-attention blocks needs the per-type dict
     # path even without linear/sliding/conv layers — otherwise the single
@@ -3097,7 +3112,11 @@ def _compute_attention_mask(
             cfg.sliding_window
         )
 
+    if "qwen_sparse_attention" in layer_types:
+        mask_kwargs["allow_is_causal_skip"] = False
     masks = {"full_attention": create_causal_mask(**mask_kwargs)}
+    if "qwen_sparse_attention" in layer_types:
+        masks["qwen_sparse_attention"] = masks["full_attention"]
 
     if has_sliding:
         masks["sliding_attention"] = create_sliding_window_causal_mask(

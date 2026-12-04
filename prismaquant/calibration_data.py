@@ -294,6 +294,17 @@ def _dtype_from_name(name: str) -> torch.dtype:
     raise ValueError(f"unsupported dtype {name!r}")
 
 
+def load_calibration_tokenizer(staged, profile):
+    from transformers import AutoTokenizer
+
+    if not profile.trust_remote_code:
+        compat = Path(staged) / "tokenizer-compat"
+        return AutoTokenizer.from_pretrained(
+            compat if compat.is_dir() else staged, trust_remote_code=False, local_files_only=True)
+    return AutoTokenizer.from_pretrained(
+        staged, trust_remote_code=True, local_files_only=Path(staged).exists())
+
+
 def load_calibration(tokenizer, source: str, n_samples: int,
                      seqlen: int, *, calib_seed: int = 42,
                      source_documents: list[frozenset[int]] | None = None) -> torch.Tensor:

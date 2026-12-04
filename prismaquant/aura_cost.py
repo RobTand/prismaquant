@@ -1157,6 +1157,8 @@ def compute_aura_cost_streamed(
             extra["streamed_boundary_storage"] = boundary_storage.identity
         if joint_activation:
             extra["joint_aura"] = joint_run_identity
+        if hasattr(runner.model, "_prismaquant_ngram_source"):
+            extra["ngram_source"] = runner.model._prismaquant_ngram_source
         extra["streamed_model_identity"] = exact_model_identity
         extra["streamed_formats_by_qname"] = {
             name: list(unit_formats[name]) for name in names
@@ -1360,6 +1362,8 @@ def compute_aura_cost_streamed(
             })
         if head is not None:
             payload["head_signed_weight_per_probe"] = head_signed.tolist()
+        if hasattr(runner.model, "_prismaquant_ngram_source"):
+            payload["provenance"]["ngram_source"] = runner.model._prismaquant_ngram_source
         return payload
 
     # Body checkpoints do not contain head scores.
@@ -2481,7 +2485,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from prismaquant.gpu_guard import require_cuda_hot_path
     require_cuda_hot_path("aura_cost", args.device)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    from transformers import AutoTokenizer
+    from prismaquant.calibration_data import load_calibration_tokenizer
     from prismaquant.production_weight_cache import _load_col_weights
     from prismaquant.calibration_data import load_calibration, load_calibration_input, load_wikitext_calibration_windowed
     from prismaquant.cost_streaming import build_streamed_causal_lm
@@ -2501,19 +2505,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     dt = torch.float32 if args.dtype == "float32" else torch.bfloat16
     if native_source and dt == torch.float32:
         p.error("native FP8 streaming requires --dtype bfloat16. Set AURA_COST_DTYPE=bfloat16.")
-    tok = AutoTokenizer.from_pretrained(
-        staged, trust_remote_code=True, local_files_only=Path(staged).exists())
     calibration_input_receipt = None
     if args.calibration_input:
         calib, calibration_input_receipt = load_calibration_input(
             args.calibration_input, expected_sha256=args.calibration_input_sha256,
             n_samples=args.n_calib_samples, seqlen=args.calib_seqlen)
     elif args.dataset:
-        calib = load_calibration(tok, args.dataset, args.n_calib_samples, args.calib_seqlen,
+        calib = load_calibration(load_calibration_tokenizer(staged, profile), args.dataset, args.n_calib_samples, args.calib_seqlen,
                                  calib_seed=args.calib_seed)
     else:
         calib = load_wikitext_calibration_windowed(
-            tok, args.n_calib_samples, args.calib_seqlen,
+            load_calibration_tokenizer(staged, profile), args.n_calib_samples, args.calib_seqlen,
             split=args.calib_split, seed=args.calib_seed)
     calib = calib.to(args.device)
     with open(args.probe, "rb") as fh:

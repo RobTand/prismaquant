@@ -51,11 +51,10 @@ def _identity(monkeypatch, calib):
 
 def _cli(monkeypatch, tmp_path, calib):
     from transformers import AutoTokenizer
-    from prismaquant import build_rtn_cache, calibration_data, gpu_guard, layer_streaming, model_profiles
+    from prismaquant import build_rtn_cache, calibration_data, gpu_guard, layer_streaming
 
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *args: None)
     monkeypatch.setattr(build_rtn_cache, "stage_multimodal", lambda path: (path, None))
-    monkeypatch.setattr(model_profiles, "detect_profile", lambda path: None)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **k: object())
     monkeypatch.setattr(layer_streaming, "fill_packed_experts_from_source", lambda *a, **k: 0)
     monkeypatch.setattr(calibration_data, "load_wikitext_calibration_windowed", lambda *a, **k: calib)
