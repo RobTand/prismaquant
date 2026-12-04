@@ -502,3 +502,19 @@ def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
               "--output-layer-config",str(tmp_path/"selected"),"--output-assignment",str(tmp_path/"assignment"),
               "--output-summary",str(tmp_path/"summary")])
     assert not (tmp_path/"selected").exists()
+
+
+def test_served_index_pins_metadata_and_tensor_mapping(tmp_path):
+    from prismaquant.pact_campaign_offload import bind_export
+    file = tmp_path/"body.safetensors"
+    save_file({"head":torch.tensor([7,11])},file)
+    index = tmp_path/"model.safetensors.index.json"
+    mapping = {"head":file.name}
+    index.write_bytes(codec.encoded({"weight_map":mapping, "metadata":{"total_size":16}}))
+    cfg = write(tmp_path,"config.json",b"{}")
+    binding = dict(tensors=mapping, files={file.name:file_sha256hex(file)}, config_sha256=cfg["sha256"],
+                   index_sha256=file_sha256hex(index))
+    bind_export(tmp_path, {"shared_files":{}}, binding)
+    index.write_bytes(codec.encoded({"weight_map":mapping, "metadata":{"total_size":17}}))
+    with pytest.raises(ValueError, match="served body"):
+        bind_export(tmp_path, {"shared_files":{}}, binding)

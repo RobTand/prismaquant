@@ -83,13 +83,21 @@ def passthrough_identity(root, mapping, keys):
     return records
 
 
+def composed_index(body, mapping, shared):
+    payload = sum(end-start for name in set(mapping.values())
+                  for row in read_tensor_header(body/name).values() for start,end in [row["data_offsets"]])
+    return dict(metadata=dict(total_size=payload+shared["payload_bytes"]), weight_map=mapping | shared["weight_map"])
+
+
 def bind_export(checkpoint, plan, binding):
     """Check the files that the loader will open against the completed export."""
     from tessera.checkpoint_identity import source_inventory
 
     mapping = source_inventory(checkpoint)
+    index = checkpoint/INDEX
     shared = plan["shared_files"]
     require(mapping == binding["tensors"] | shared.get("weight_map", {})
+            and (file_sha256hex(index) if index.exists() else None) == binding["index_sha256"]
             and file_sha256hex(checkpoint/"config.json") == binding["config_sha256"]
             and all(file_sha256hex(checkpoint/name) == sha for name,sha in binding["files"].items()),
             "served body or configuration differs from export")
@@ -169,12 +177,7 @@ def arm_view(spec, base, output):
         require(stat.S_ISREG(path.lstat().st_mode) and file_sha256hex(path) == ref["sha256"],
                 f"shared shard digest differs at {path}")
         mounts[name] = str(path)
-    mapping.update(shared["weight_map"])
-    body_bytes = sum(end - start for name in set(body_index["weight_map"].values())
-                     for row in read_tensor_header(body / name).values() for start, end in [row["data_offsets"]])
-    index = dict(metadata=dict(total_size=body_bytes + shared["payload_bytes"]),
-                 weight_map=mapping)
-    write(output, "model.safetensors.index.json", codec.encoded(index))
+    write(output, INDEX, codec.encoded(composed_index(body, mapping, shared)))
     write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
 
 
@@ -250,9 +253,15 @@ def export_arm(spec, base, output):
             require(file_sha256hex(scales.path) == scales.sha256,"export input scales differ")
             cmd.extend(("--input-scales",str(scales.path)))
         subprocess.run(cmd,check=True)
-    snapshot.require_unchanged()
     checkpoint = output / "checkpoint"
+    configs = [campaign_json((p/"config.json").read_bytes()) for p in (source, checkpoint)]
+    for config in configs:
+        config.pop("quantization_config", None)
+    require(configs[0] == configs[1], "export changed the source configuration")
+    snapshot.require_unchanged()
     exported = source_identity(checkpoint, workers=1)
+    index_sha = (codec.sha256(composed_index(checkpoint, exported["tensors"], plan["shared_files"]))
+                 if plan["shared_files"] else exported["auxiliary_sha256"].get(INDEX))
     require(passthrough_identity(checkpoint, exported["tensors"], passthrough) == passthrough,
             "export changed a passthrough tensor")
     rank_frames = []
@@ -262,6 +271,6 @@ def export_arm(spec, base, output):
         modules, _ = deployed(plan, topology, campaign_json((checkpoint/"tessera_serving_manifest.json").read_bytes()))
         rank_frames = producer_rank_frames(plan, modules, checkpoint)
     write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
-          source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, manifest_sha256=file_sha256hex(checkpoint/"tessera_serving_manifest.json"),
+          source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha, manifest_sha256=file_sha256hex(checkpoint/"tessera_serving_manifest.json"),
           **{k:exported[k] for k in ("config_sha256", "files", "tensors")})))
     write(output,"source_digest_receipt.json",codec.encoded(source_cache.receipt()))

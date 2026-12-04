@@ -25658,7 +25658,7 @@ runs the validated-frontier selector. The historical report retains the filename
 and digests of its original producers. New campaigns can omit `recorded_producer`.
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector applies the specified tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts the adopted parent frames with the Tessera TP slicer and records each rank's framed bytes and role hashes.
-Body preparation authenticates the source config, index and shards. The exporter checks the complete mounted body and the dtype, shape and SHA-256 of each passthrough tensor. Stage 2 and Stage 4 verify the exported config, tensor mapping and all body shard hashes before vLLM opens the checkpoint.
+Body preparation authenticates the source config, index and shards. The exporter checks the complete mounted body and the dtype, shape and SHA-256 of each passthrough tensor. Stage 2 and Stage 4 verify the exported config, composed index and all body shard hashes before vLLM opens the checkpoint.
 
 The LFM2 MoE profile declares the first routed layer at checkpoint index 2.
 The Wave 2C checkpoint has 24 layers and 32 top-4 experts in each routed layer.
