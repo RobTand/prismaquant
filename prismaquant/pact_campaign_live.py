@@ -16,6 +16,7 @@ class LiveProbe:
         self.rank = get_tensor_model_parallel_rank()
         require(get_tensor_model_parallel_world_size() == expected_rank_count, "unexpected TP world size")
         self.model, self.stack = model, ExitStack()
+        self.variable = {name for name, info in manifests.items() if not info["fixed"]}
         self.prefixes, self.live, self.inputs = {}, {}, {}
         self.handles, self.outputs = {}, {}
         self.counts = Counter()
@@ -104,8 +105,8 @@ class LiveProbe:
         self.torch.cuda.synchronize()
         require(self.hidden is not None and self.unmatched == 0 and self.counts == Counter(dict.fromkeys(self.live, 1)),
                 "native dispatch census differs from the measured forward")
-        order = list(self.handles)
-        isolated = {k: start.elapsed_time(end) for k,(start,end) in self.handles.items()}
+        order = [k for k in self.handles if k in self.variable]
+        isolated = {k: self.handles[k][0].elapsed_time(self.handles[k][1]) for k in order}
         joined = {r: self.handles[l][0].elapsed_time(self.handles[r][1]) for l,r in zip(order, order[1:])}
         return dict(rank=self.rank, whole=self.start.elapsed_time(self.end), order=order, elapsed=isolated, joined=joined, records=self.records)
 

@@ -6,7 +6,7 @@ from random import Random
 from statistics import mean
 import os
 
-from .pact_campaign_plan import deployed
+from .pact_campaign_plan import deployed, qualified_image
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_campaign_io import measured_environment, campaign_label, pin, campaign_json, read_pin, require, write
 from .pact_campaign_live import worker
@@ -30,6 +30,8 @@ def measure_arm(stage, spec, base, output):
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "serving")
+    if plan.get("environment"):
+        qualified_image(plan, spec["image"])
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different measurement topology")
     runtime_pin = load_tessera_serving_runtime_pin()
@@ -51,6 +53,7 @@ def measure_arm(stage, spec, base, output):
         modules, assignment = deployed(plan, topo, manifest)
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
     for name, info in modules.items():
+        info["fixed"] = name in topo["fixed_wire_manifest"]
         roles = info["roles"]
         members = info["member_order"]
         if "source_layout" in info:

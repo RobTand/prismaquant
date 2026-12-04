@@ -166,15 +166,16 @@ def assemble_stage2(spec, base, output):
             require(arm_launches in (None, launches), "different native launches across ranks")
             arm_launches = launches
         combined = slowest_rank_trials(rank_trials)
+        variable = {k: op for k, op in by_name.items() if k in blocks}
         families = tuple(sorted({op["family"] for op in by_name.values()}))
-        require(layout in ("blocked","alternating") if len(families)>1 else layout=="uniform", "wrong placement class")
+        require(layout in ("blocked","alternating") if len({op["family"] for op in variable.values()})>1 else layout=="uniform", "wrong placement class")
         for phase in phases:
             rows = [v for v in combined if v["phase"]==phase]
             require([v["rep"] for v in rows]==list(range(inputs["reps"])) and len(rows)>=8,"incomplete paired trials")
             pairs,whole = defaultdict(list),[]
             for row in rows:
                 trace = row["order"]
-                require(order in (None,trace) and set(trace)==by_name.keys() and len(trace)==len(by_name), "different live order")
+                require(order in (None,trace) and set(trace)==variable.keys() and len(trace)==len(variable), "different live order")
                 order = trace
                 prices=defaultdict(list)
                 for left,right in zip(trace,trace[1:]):
@@ -217,9 +218,10 @@ def assemble_stage2(spec, base, output):
     costs={(v["phase"],v["edge"],tuple(v["left"]),tuple(v["right"])):v["price"]["admitted_ticks"] for v in frozen}
     checkpoint_rows=[]
     for (phase,families),layouts in checkpoints.items():
-        fit=layouts["uniform" if len(families)==1 else "blocked"]
-        require(fit and (len(families)==1 or len(layouts["alternating"])==1), "missing warm or held-out placement")
-        if len(families) > 1:
+        mixed = bool(layouts["blocked"])
+        fit = layouts["blocked"] if mixed else layouts["uniform"]
+        require(fit and (not mixed or len(layouts["alternating"])==1), "missing warm or held-out placement")
+        if mixed:
             held = layouts["alternating"]
             fit = [case for case in fit if case[2] == held[0][2]]
             require(fit, "held-out family counts differ")
@@ -236,7 +238,7 @@ def assemble_stage2(spec, base, output):
         obs=dict(mean_ms=0,ci95_ms=None,matched_aa_q95_ms=None,evidence="protocol",aa_evidence=None)
         if fit_values is not None:
             obs.update(paired_observation(fit_values),aa_evidence="protocol")
-            if len(families)>1:
+            if mixed:
                 if (held_values:=residual(held)) is not None:
                     obs["held_out"]=paired_observation([(a-b,c-d) for (a,c),(b,d) in zip(held_values,fit_values,strict=True)])
         checkpoint_rows.append(dict(phase=phase,active_set=families,observation=obs))

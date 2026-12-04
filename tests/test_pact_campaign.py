@@ -174,7 +174,7 @@ def test_placement_and_job_specs_run_outside_spec_directory(tmp_path):
     main(["placements", str(tmp_path/"recipe.json"), str(tmp_path/"placements")])
     assert campaign_json((tmp_path/"placements/endpoint.json").read_bytes()) == {dense:"D", a:"E", b:"E"}
     fit = write(tmp_path, "fit", b"draws")
-    jobs = dict(stage="stage1", image="local/test@sha256:" + "2"*64, experts_per_shard=1,
+    jobs = dict(stage="wire-shard", image="local/test@sha256:" + "2"*64, experts_per_shard=1,
                 measurement=dict(fit_ids=fit), work_dir=str(tmp_path/"run"), topology=topo, plan_inputs=plan)
     write(tmp_path, "jobspec.json", codec.encoded(jobs))
     main(["jobs", str(tmp_path/"jobspec.json"), str(tmp_path/"jobs")])

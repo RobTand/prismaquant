@@ -25680,7 +25680,9 @@ or format tags in runs of `run_length` adjacent blocks. The block menu supplies
 the exact dense or routed format. Pass the emitted assignments to `export-arm`,
 which calls Tessera with `--cached-units`, the fit Hessian and the scored wires.
 A producer that cannot adopt a row-sliced dense unit refuses the export.
-The `jobs` command emits one Stage 1 job per block or contiguous expert shard,
+The `jobs` command emits a `wire-shard` job per block or contiguous expert
+shard in the qualified serving image. After these jobs finish, it emits a
+Stage 1 job per shard in the native capture image,
 and one single-host Stage 2 or Stage 4 job per arm.
 For Qwen4 the environment record binds a capture image for the native HF
 forward and a serving image for the qualified vLLM cells. Job generation
@@ -25695,8 +25697,8 @@ rank-local censuses and matched A/A trials into the commingling receipt.
 each routed layer on the fit and gate IDs. Stage 1 checks native routing
 against the fit trace. Stage 2 replays the appropriate split.
 The slowest rank sets the cost of each synchronous span. Each Stage 1 worker
-reads fit Hessians from the bounded Tessera calibration
-capture, encodes its wires, and requests the cotangent of each tapped
+reads the exact producer wire, checks its digest and native source weight,
+and requests the cotangent of each tapped
 projection output. This includes frozen projections of integer-indexed rows.
 A missing gradient refuses the shard. `join-stage1` checks the published shard
 and wire digests before it emits the shared catalog. Stage 2 measures the

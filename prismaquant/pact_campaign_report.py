@@ -80,8 +80,8 @@ def report(spec, base, output, *, spec_base=None):
                 source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
             if len(live) > 1:
                 frame_tags = {m: mapping[members[0]] for m,members in priced["members"].items()}
-                frame_tags.update({m: receipt["scope"]["operators"][k]["family"] + "_R" + str(receipt["scope"]["operators"][k]["reference_rungs"][0])
-                                   for k,m in priced["stock"] if m in priced["fixed_frames"]})
+                frame_tags.update({m: k.removeprefix(f"rank{receipt['scope']['operators'][k]['rank']}/").removesuffix("/" + m)
+                                   for k, m in priced["stock"] if m in priced["fixed_frames"]})
                 proof["wire_bytes_by_rank"] = [sum(priced["rank_wire_bytes"][f"{fmt}/{m}"][str(rank)] for m,fmt in frame_tags.items())
                                                for rank in range(len(live))]
             if priced["shared_bf16_bytes"]:

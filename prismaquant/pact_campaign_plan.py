@@ -45,6 +45,19 @@ def rank_shape(fmt, shape, degree, axis, structure):
     return shard_shape(shape, degree, axis)
 
 
+def qualified_image(plan, image):
+    from tessera.serving.contract import cached_serving_contract, construction_entry
+    from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
+
+    require_pinned_tessera_runtime()
+    contract = cached_serving_contract()
+    census = construction_entry(plan["architectures"], contract)
+    require(census and census["runtime"]["image"] == image, "serving image differs from the construction census")
+    require(any(c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"
+                and c["runtime"]["image"] == image for c in contract["lane_eligibility"]["cells"]),
+            "serving image has no qualified Tessera cell")
+
+
 def producer_blocks(plan, topology):
     """Fixed Tessera frames need the same cached wires as solver-selected frames."""
     return [*topology["blocks"], *(
@@ -96,6 +109,7 @@ def build_campaign_plan(spec, base, output):
     menus = spec["candidate_formats"]
     entries = {fmt: format_entry(fmt) for formats in menus.values() for fmt in formats}
     groups = defaultdict(dict)
+    producer_modules = {}
     passthrough = {}
     source_keys = {}
     source_shapes = {}
@@ -106,6 +120,13 @@ def build_campaign_plan(spec, base, output):
             passthrough[tensor] = "PASSTHROUGH"
             continue
         group = structure.fused_group_for(recipe) or recipe
+        # Retain the checkpoint namespace when the profile maps it to a native fused owner.
+        layer_prefix = profile.body_layer_prefix() + "."
+        _, suffix = group.removeprefix(layer_prefix).split(".", 1)
+        _, member = recipe.removeprefix(layer_prefix).split(".", 1)
+        require(name.endswith(member), f"cannot map checkpoint owner for {name}")
+        producer = name.removesuffix(member) + suffix
+        require(producer_modules.setdefault(group, producer) == producer, "ambiguous checkpoint fusion")
         groups[group][recipe] = prod(shape)
         source_keys[recipe] = tensor
         source_shapes[recipe] = tuple(shape)
@@ -180,8 +201,8 @@ def build_campaign_plan(spec, base, output):
                                          fixed_resident=resident, fixed_wire_manifest=manifest, fixed_wire=spec.get("fixed_wire", 0))
     roster = write(output, "topology.json", codec.encoded(asdict(topology)))
     write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
-        runtime_modules={module: profile.to_vllm_internal_name(module) for module in (*groups, *manifest)},
-        lane=lane.id, environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
+        producer_modules=producer_modules, runtime_modules={module: profile.to_vllm_internal_name(module) for module in (*groups, *manifest)},
+        lane=lane.id, architectures=config["architectures"], environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=sum(sum(group.values()) for group in groups.values()))))
 

@@ -84,7 +84,7 @@ def replay_campaign(spec, base, output, workers):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("capture-routes", "placements", "jobs", "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan", "export-plan", "export-arm", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
+    parser.add_argument("stage", choices=("wire-shard", "capture-routes", "placements", "jobs", "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan", "export-plan", "export-arm", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=1)
@@ -112,6 +112,9 @@ def main(argv=None):
             elif args.stage in ("stage2", "stage4"):
                 from .pact_campaign_serve import measure_arm
                 measure_arm(args.stage, spec, base, staged)
+            elif args.stage == "wire-shard":
+                from .pact_campaign_wire import wire_shard
+                wire_shard(spec, base, staged)
             elif args.stage == "capture-routes":
                 from .pact_campaign_probe import route_capture_job
                 route_capture_job(spec, base, staged)

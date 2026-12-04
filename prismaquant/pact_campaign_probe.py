@@ -120,14 +120,8 @@ def native_teacher(plan, spec, base, output, *, device="cuda"):
     source = Path(plan["model"])
     config = campaign_json((source / "config.json").read_bytes())
     profile = detect_profile(str(source), config=config)
-    source_files = read_pin(base, spec["source_files"])
-    from tessera.serving_parts import source_identity
-    from tessera.source_digest_cache import SourceDigestCache
-    cache_path = Path(spec["source_digest_cache"])
-    cache_path.mkdir(exist_ok=True, parents=True)
-    source_cache = SourceDigestCache(cache_path, source=source)
-    require(source_identity(source, workers=1, digest_cache=source_cache)["files"] == source_files, "teacher checkpoint files differ")
-    write(output, "source_digest_receipt.json", codec.encoded(source_cache.receipt()))
+    from .pact_campaign_wire import campaign_source
+    source_files = campaign_source(plan, spec, base, output)["files"]
     if shared := plan["shared_files"]:
         require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
                 "offloaded teacher requires a native-only profile with file-backed row loading")
@@ -194,24 +188,12 @@ def route_capture_job(spec, base, output):
 def stage1(spec, base, output):
     import torch
     from safetensors import safe_open
-    from tessera.export import ActivationSource
-    from tessera.export_serving import cached_input_identity, grid_for
-    from tessera.cached_unit import make_unit_record
-    from tessera.export import encode_linear_planes
-    from tessera.wire_recipes import served_recipe
-    from tessera.unit_artifact import read_unit_artifact
-
     from .activation_operators import weight_format
+    from .pact_campaign_wire import scored_wires, shard_roster
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
-    topo = read_pin(base, spec["topology"])
-    require(plan["topology_sha256"] == spec["topology"]["sha256"], "different B2 topology")
-    from .pact_campaign_plan import producer_blocks
-    block, = [b for b in producer_blocks(plan, topo) if b["module"] == spec["block"]]
-    formats = [fmt for _, fmt in block["candidate_formats"]]
-    members = block["members"][spec["start"]:spec["end"]]
-    require(0 <= spec["start"] < spec["end"] <= len(block["members"]), "invalid Stage 1 shard bounds")
+    block, members, formats = shard_roster(plan, read_pin(base, spec["topology"]), spec)
     fit = read_tensors(base, spec["fit_ids"])["input_ids"].long().cuda()
     from .activation_operators import grid_activation_contract, requires_input_global_scale
     static = any(requires_input_global_scale(grid_activation_contract(plan["format_entries"][fmt]["grid"],
@@ -233,16 +215,15 @@ def stage1(spec, base, output):
             for n in roster:
                 maxima[n] = contract.input_global_scale_from_max_abs(1.0) / operative
     calibration = read_pin(base, spec["calibration"])
-    require(calibration["fit_ids_sha256"] == spec["fit_ids"]["sha256"] and calibration["fit_tokens"] == fit.numel(),
+    from .tensor_digests import token_ids_int32_sha256
+    require(calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit) and calibration["fit_tokens"] == fit.numel(),
             "Hessian and B2 draws differ")
     model, profile, source_files = native_teacher(plan, spec, base, output)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
-    target = fit.device
     desc = plan["expert_units"]
     weights, dense, groups = {}, {}, defaultdict(dict)
     packed = None
     trace = {}
-    projections = {}
     for name in members:
         if name in desc:
             unit = desc[name]
@@ -254,12 +235,10 @@ def stage1(spec, base, output):
             require(set(names) <= set(members), "expert shard splits a native projection")
             groups[parent][expert] = names
             weights[name] = getattr(module, parent)[expert].chunk(len(roles), 0)[names.index(name)]
-            projections[name] = unit["tensor"]
             packed = module, groups
         else:
             dense[name] = modules[name]
             weights[name] = dense[name].weight
-            projections[name] = plan["source_keys"][name]
     trace_ref = spec.get("routing_traces")
     fixed = block["module"] in plan["fixed_members"]
     if packed and not fixed:
@@ -272,34 +251,7 @@ def stage1(spec, base, output):
     def routes(i):
         return trace["topk_ids"][i], trace["topk_weights"][i] if "topk_weights" in trace else None
 
-    from .tessera_reuse_authority import CANONICAL_CAPTURE
-    h_ref = pin(base, spec["hessian_reference"])
-    require(h_ref.path.name.endswith(".references.json") and file_sha256hex(h_ref.path) == h_ref.sha256,
-            "Stage 1 needs a pinned, bounded fit Hessian reference")
-    activation = ActivationSource.from_capture(h_ref.path, canonical_capture=CANONICAL_CAPTURE)
-    require(all(activation.provenance[k] == calibration[k] for k in ("text_sha256", "fit_ids_sha256", "fit_tokens")),
-            "wire capture and native B2 calibration differ")
-    renders, cache, cells = {}, defaultdict(dict), defaultdict(dict)
-    for name, w in weights.items():
-        tensor = projections[name]
-        for fmt in formats:
-            wfmt = weight_format(fmt)
-            if name not in cache[wfmt]:
-                entry = plan["format_entries"][fmt]
-                grid, rate = grid_for(entry["grid"]), entry["q256"]
-                recipe = served_recipe(grid, rate, "routed_moe" if packed else "dense")
-                identity = cached_input_identity(None, w, tensor, desc.get(name), grid, rate, activation=activation)
-                extra = activation.for_unit(tensor, w.shape[-1], target, scale_plane=recipe.scale_plane)
-                wire = encode_linear_planes(w.float().contiguous(), grid=grid, q256=rate, name=tensor,
-                    body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
-                    window_seed=recipe.window_seed, window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma,
-                    verify=True, **extra)[0].blob
-                filename = f"{len(cache[wfmt])}-{wfmt}.tessera"
-                ref = write(output, filename, wire)
-                record = make_unit_record(wire, identity, filename=filename)
-                cache[wfmt][name] = dict(record, rel_path=filename, source_wire_sha256=ref["sha256"])
-                renders[name, wfmt] = read_unit_artifact(wire, device=target).to(w.dtype)
-            cells[name][fmt] = dict(shape=list(w.shape), wire_sha256=cache[wfmt][name]["source_wire_sha256"])
+    renders, cells, cache = scored_wires(weights, formats, spec, base)
     cost_ref = {}
     if not fixed:
         result, seen = measure_b2(model, fit, dense, packed, routes,
@@ -314,7 +266,7 @@ def stage1(spec, base, output):
             probe_distribution="rademacher", components=["W","A","WA"])
         cost_ref["sensitivity"] = write(output,"sensitivity.json",codec.encoded(cost))
     manifest = dict(block=block["module"], start=spec["start"], end=spec["end"], inputs=spec,
-        hessian_sha256=h_ref.sha256,
+        hessian_sha256=spec["hessian_reference"]["sha256"],
         **cost_ref,
         cache=write(output,"cache.json",codec.encoded(dict(catalog=cache))))
     ref = write(output, "shard.json", codec.encoded(manifest))

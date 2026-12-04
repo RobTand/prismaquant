@@ -4,8 +4,8 @@ from pathlib import Path
 import re
 
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_plan import producer_blocks
-from .pact_campaign_io import campaign_label, pin, read_pin, require, write
+from .pact_campaign_plan import producer_blocks, qualified_image
+from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
 
 
 def plan_placements(spec, base, output):
@@ -63,6 +63,7 @@ def jobs(spec, base, output, published):
                     and expected.get("packages", {}) == pins[lane].get("packages", {}), "different campaign environment")
             require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[lane]["image"] or ""),
                     f"missing {lane} image digest")
+        qualified_image(plan, pins["serving"]["image"])
         image = pins["capture" if stage in ("stage1", "capture-routes") else "serving"]["image"]
         require(spec.get("image", image) == image, "job override differs from campaign image")
     else:
@@ -79,7 +80,7 @@ def jobs(spec, base, output, published):
             argv=["python", "-m", "prismaquant.pact_campaign", stage, str(published / job["path"]), str(root / name)]))
     if stage == "capture-routes":
         add("capture-routes", {}, 1)
-    elif stage == "stage1":
+    elif stage in ("stage1", "wire-shard"):
         width = spec["experts_per_shard"]
         require(type(width) is int and width >= 1, "invalid experts_per_shard")
         for b in producer_blocks(plan, topology):
@@ -89,7 +90,17 @@ def jobs(spec, base, output, published):
             start = 0
             for offset in range(0, len(sizes), width):
                 end = start + sum(sizes[offset:offset+width])
-                add(f"b2-{campaign_label(b['module'])}-{start}-{end}", dict(block=b["module"], start=start, end=end), 1)
+                suffix = f"{campaign_label(b['module'])}-{start}-{end}"
+                shard = dict(block=b["module"], start=start, end=end)
+                if stage == "stage1":
+                    directory = root / f"wire-{suffix}"
+                    binding = campaign_json((directory / "wire-shard.pin.json").read_bytes())
+                    recording = read_pin(directory, binding)
+                    require(recording["inputs"]["block"] == b["module"] and recording["inputs"]["start"] == start
+                            and recording["inputs"]["end"] == end, "wire shard has different bounds")
+                    shard["wire_shard"] = dict(binding, path=str(directory / binding["path"]))
+                prefix = "wire" if stage == "wire-shard" else "b2"
+                add(f"{prefix}-{suffix}", shard, 1)
                 start = end
     elif stage in ("stage2", "stage4"):
         for name, arm in spec["arms"].items():
