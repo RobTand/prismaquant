@@ -725,15 +725,12 @@ def test_a_new_cell_is_a_moved_answer_even_though_nothing_was_removed(
     cells = payload["lane_eligibility"]["cells"]
     extra = copy.deepcopy(cells[0])
     # A new valid scope reaches the answer pin; a duplicate scope is already
-    # malformed under v4 and must refuse in the shared parser first.
-    extra["platform"] = "test_new_platform"
-    extra["id"] = extra["id"].replace("sm121", "testnewplatform")
-    # v10 platforms are objects, so the invented scope is stated in the current
-    # grammar: same backend and executed contracts as sm_121, because the point
-    # of the test is the NEW CELL reaching the answer pin, not a malformed
-    # platform entry refusing earlier for an unrelated reason.
-    sm121 = payload["lane_eligibility"]["platforms"]["sm_121"]
-    payload["lane_eligibility"]["platforms"][extra["platform"]] = copy.deepcopy(sm121)
+    # malformed under v4 and must refuse in the shared parser first. Use a
+    # distinct graph_mode on sm_121 so the cell satisfies v78 platform arch-key
+    # and non-sm_121 silicon-receipt rules and tests the answer-drift gate.
+    extra["runtime"]["graph_mode"] = "full_replay"
+    head, sep, tail = extra["id"].partition("_runtime_")
+    extra["id"] = f"{head}_full_replay{sep}{tail}"
     cells.append(extra)
     moved = tmp_path / "runtime_contract.json"
     moved.write_text(_json.dumps(payload), encoding="utf-8")

@@ -39,11 +39,21 @@ git -C "$TS" cat-file -p "$SHA:src/tessera/serving/runtime_contract.json" | sha2
 The commands name the canonical remote rather than somebody's checkout,
 because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
-## Current v75 pin
+## Current v78 pin
 
-The pin names `130ae7679d7f699a3898a2ec98ee16fb04a6db7f`, contract v75, lane schema v12, with 18 cells.
+The pin names `304bcd597387a3c7f34f31c0901b9bb20d2ffea6`, contract v78, lane schema v12, with 18 cells.
+The packaged contract SHA-256 is `dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa`.
+Changes from contract v75 (`130ae767`) through v78 (`304bcd597`):
+
+- v76 (Tessera #2230, Order 6C): adds two routed FP8 `T=2` native extensions (`tessera_regdirect_routed*.so` with `lane.decoder = "native_routed_regdirect_e4m3_t2"` and `requires` `{column_rates: [2,3,4,5], window_bits: [14], body: "window", plane: "channel"}`, plus `tessera_two_term_fp8_quant*.so` with `lane.decoder = "native_routed_regdirect_e4m3_t2"` and no `requires`, both `refused` when unavailable). Both are transcribed into `serving_native_extensions` (now 7 rows) and tracked by `tools/serve_fingerprint.py`.
+- v77 (Tessera #2049/#2372/#2390): below `sm_89`, Triton E4M3 stamps `native_window_gemm_f16` for dense MMA and `native_window_moe_compact_f16` for compact expert MMA using FP16 operands; from `sm_89`, native E4M3 stamps remain unchanged.
+- v78 (Tessera #1841 Option A): publishes per-`(platform, family)` `arithmetic_identities` under `lane_eligibility.platforms[*]`, optional cell `arithmetic_identity`, and `evidence.arithmetic.silicon_receipt` (required before minting any non-`sm_121` cell). All 18 `sm_121` cells remain unchanged (`route_only`, `smoke.status: not_recorded`); no new serving qualification is inferred. Export and serving gates remain independent.
+
+## Previous v75 pin
+
+The previous pin named `130ae7679d7f699a3898a2ec98ee16fb04a6db7f`, contract v75, lane schema v12, with 18 cells.
 On native IMG-N `tessera_activation_v1` T=2 routes, Tessera #2339 fills the ShortConv profile output from the returned states.
-The packaged contract SHA-256 is `649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67`.
+The packaged contract SHA-256 was `649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67`.
 Changes from contract v69 (`e89757b9`) through v75 (`ea05d50e`):
 
 - v70 (Tessera #1699): IMG-N routed E4M3 decode/batch cells scope `executes` to `native_routed_window_classes_e4m3mma` at `R896`, `R928`, `R1024`, and `R1088`.
