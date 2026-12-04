@@ -1693,9 +1693,6 @@ def strings(values, indent='        '):
     return '[\n' + ''.join(f'{indent}{json.dumps(value)},\n' for value in values) + indent[:-4] + ']'
 
 
-CYCLE_FILE = 'tools/ci/cycle_members.json'
-
-
 def shortest_cycle(component, edges):
     """Return the shortest closed import path in a multi-module component."""
     members = set(component)
@@ -1723,8 +1720,8 @@ def shortest_cycle(component, edges):
     return shortest
 
 
-def generate(root=ROOT, files=None, extra=None, *, graph=None):
-    """Return BUILD text by package. With `extra`, emit the empty cycle manifest."""
+def generate(root=ROOT, files=None, *, graph=None):
+    """Return BUILD text by package."""
     root = Path(root)
     if graph is None:
         graph = Graph(Evidence(root, repository_files(root) if files is None else files))
@@ -1785,8 +1782,6 @@ def generate(root=ROOT, files=None, extra=None, *, graph=None):
             'path': path, 'library': label(*owner[path], home), 'deps': sorted(deps),
             'data': trees.labels(inputs['own_data'] - inputs['modules'], home, inputs['modules']),
             **test_attributes(path, durations)}))
-    if extra is not None:
-        extra[CYCLE_FILE] = json.dumps({'members': {}, 'schema': 'prismaquant.cycle_members.v1'}, indent=1) + '\n'
     for package, directories in trees.used.items():
         if package == HANDWRITTEN[0].rstrip('/'):
             continue  # Its BUILD file, written by hand, declares :files.
@@ -1825,13 +1820,12 @@ def render_package(package, targets):
 
 
 def generated_outputs(root, graph=None):
-    extra = {}
     try:
-        generated = generate(root, extra=extra, graph=graph)
+        generated = generate(root, graph=graph)
     except GenerationError as error:
         sys.exit(f'Cannot generate BUILD files: {error}')
     return {(PurePosixPath(package) / 'BUILD.bazel').as_posix(): text
-               for package, text in generated.items()} | extra
+               for package, text in generated.items()}
 
 
 def write_generated(root, *, check, graph=None, outputs=None):

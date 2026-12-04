@@ -25,8 +25,6 @@ budget. New edges that expand existing-source fanout among existing tests,
 or deepen existing-test reach, fail. Conftest source imports remain forbidden.
 The shared core supports `test_to_test: strict|reach`. Strict mode refuses every
 new test-to-test edge; PQ uses it since November 16, 2026 ([the CI gate guide](ci_gate.md)).
-Every SCC is checked for growth or mergers, even when an unrelated larger cycle
-hides the size change. The SCC maximum can only shrink.
 U and LOC-weighted U are reported trends and never fail a PR. Baseline writes
 keep their minimum. The diagnostic attributes structural growth to added edges.
 
@@ -104,9 +102,7 @@ and git materialization outside the shared core. Its bitsets project that
 existing graph onto source files; they do not invent narrower import rules.
 The bridge prints the shortest path through conftests to the farthest hub.
 
-The head's live `scc_max` must not exceed the live merge base or batch base value. The
-baseline does not record `scc_max`: a recorded figure went stale with each cycle cut (#4147).
-A person reads the cycle size in the check's output on each gate ("SCC max X → Y").
+The baseline does not record `scc_max`: `build_files.py --check` refuses every multi-module SCC.
 The baseline's `analyzer_sha256` must match `build_files.py`. A PR that changes the baseline,
 `build_files.py` or a graph_impact module also records `test_to_test_count` no higher than
 its base, measured by its analyzer.
@@ -199,8 +195,6 @@ each changed file:
 
 Both generators refuse import cycles that contain two or more modules.
 They list the shortest closed import path and all members of each component.
-The selection planner reads the empty `members` table in
-`tools/ci/cycle_members.json`.
 
 The Rust scanner uses the serving-profile field proof for the verified
 source SHA-256. It scans all dotted spec values if the source changes or a

@@ -1,7 +1,5 @@
 """Check the import boundaries and Bazel owners of Tessera lane eligibility."""
 import ast
-import json
-from collections import Counter
 from pathlib import Path
 
 from tools.ci.gate_select import dependencies
@@ -31,13 +29,6 @@ def test_each_source_has_one_library():
                 owners[src].append((rule["name"], rule["srcs"]))
     for src, rules in owners.items():
         assert rules == [(src.removesuffix(".py"), [src])], (src, rules)
-
-
-def test_remaining_cycle_sizes():
-    members = json.loads((ROOT / "tools/ci/cycle_members.json").read_text())["members"]
-    sizes = Counter(row["target"] for row in members.values())
-    assert max(sizes.values(), default=0) <= 6
-    assert sum(sizes.values()) <= 14
 
 
 def test_lane_import_boundaries():
