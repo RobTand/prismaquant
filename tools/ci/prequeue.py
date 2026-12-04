@@ -83,8 +83,10 @@ def plan_jobs(plan, base, head):
         if selected:
             command += ['--nocache_test_results', '--flaky_test_attempts=1']
         jobs.append((f'shard-{index}', mode, command + targets, 'bazel-result.json', selected))
-    # Pass the gate's exact assignment to the hosted worker, including any deselections.
-    jobs.append(('hosted', 'step', ['bash', 'tools/ci/prequeue_hosted.sh', head, json.dumps(hosted)],
+    # Keep the hosted assignment and omit the full plan's diagnostics from the remote command.
+    assignment = {key: hosted[key] for key in ('schema', 'mode', 'base_sha', 'head_sha', 'selected', 'deselect')}
+    assignment['population'] = {'version': hosted['population']['version']}
+    jobs.append(('hosted', 'step', ['bash', 'tools/ci/prequeue_hosted.sh', head, json.dumps(assignment)],
                  'hosted-result.json', sorted(files)))
     print(f"{plan['selection']} ({', '.join(plan['reason'])}): {len(population)} targets, "
           f"{len(tests)} amd64 Bazel tests, {len(files)} hosted files", flush=True)

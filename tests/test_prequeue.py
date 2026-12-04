@@ -16,13 +16,16 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path):
     first, second = '//tests:test_a', '//tests:test_b'
     library = '//:support'
     hosted = 'tests/test_hosted.py'
+    assignment = {'schema': 'prismaquant.gate_plan.v1', 'mode': 'full',
+                  'base_sha': base, 'head_sha': head, 'selected': [{'path': hosted}],
+                  'deselect': [hosted + '::test_other'], 'population': {'version': 'fixture'}}
     plan = {
         'schema': 'prismaquant.bazel-shards.v1', 'mode': 'pr', 'base': base, 'head': head,
         'selection': 'fallback', 'reason': ['gate input'], 'hosted': ['//tests:test_hosted'],
         'architectures': {'amd64': {'population': [first, second, library], 'tests': [first, second],
                                     'shards': [[first, second], [library]]}},
-        'hosted_plan': {'schema': 'prismaquant.gate_plan.v1', 'mode': 'full',
-                        'base_sha': base, 'head_sha': head, 'selected': [{'path': hosted}]},
+        'hosted_plan': {**assignment, 'shadow_selected': [{'path': 'tests/test_shadow.py'}],
+                        'population': {**assignment['population'], 'size': 2}},
     }
 
     class Executor:
@@ -77,4 +80,4 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path):
         assert test[0] == 'test' and test[1][-2:] == [first, second]
         assert {'--noremote_accept_cached', '--nocache_test_results'} <= set(test[1])
         assert build[0] == 'build' and build[1][-1] == library
-        assert json.loads(exception[1][-1])['selected'] == [{'path': hosted}]
+        assert json.loads(exception[1][-1]) == assignment
