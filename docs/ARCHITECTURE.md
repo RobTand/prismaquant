@@ -1,5 +1,124 @@
 # PrismaQuant Architecture
 
+Re-stamped 2026-12-04 for PQ #5783. Source: `prismaquant/shipcard_slots.py`
+(`parse_uniform_control_block`, `build_uniform_control_manifest_binding`,
+`compute_kl_ratio`, `replay_uniform_control_for_override`,
+`uniform_control_detail`, `infer_gold_tool`, `read_serving_manifest_from_dir_fd`,
+`read_control_manifest_sidecar_from_dir_fd`, `_verify_uniform_control_record`,
+`make_uniform_control_record`, `make_gold_record`), `prismaquant/shipcard.py`
+(`open_checkpoint_snapshot`, `snapshot_checkpoint_identity`,
+`fill_uniform_control_slot`, `verify_gold_producer_record`,
+`uniform_control_summary`, `record_uniform_control_override`,
+`verify_with_resolved_slots`, `verify`),
+`rust/crates/pq-shipcard-rs/src/identity.rs` (`ALWAYS_EXCLUDED`),
+`prismaquant/shipcard_cli.py` (`_cmd_verify`, `_cmd_fill`, `_cmd_fill_control`,
+`_cmd_override_control`), `prismaquant/ship_gates.py` (`_replay_slot`),
+`tools/publish_artifact.py` (`_frozen_file_views`, `_verify_declared_weight_hashes`,
+`check_shipcard`), `scripts/lib/serve_manifest.sh` (`write_serve_manifest`),
+`tools/serve_fingerprint.py` (`checkpoint_guard`, `checkpoint_identity`,
+`staged_checkpoint_view`, `stable_served_model_projection`,
+`listener_origin_matches`, `verify_live_listener_session`, `collect_manifest`),
+`tools/measure_served_gold.py`, `tools/measure_vllm_full_kl.py`,
+`tools/measure_vllm_wikitext_ppl.py`, `experiments/measure_glm_tr3_vllm.py`,
+`prismaquant/tessera_lane.py` (`uniform_control_dominance`),
+`prismaquant/tessera_shipcard.py` (`check_uniform_control_dominance`), and
+`prismaquant/tessera_plan_writer.py` (`uniform_control_block`,
+`uniform_activation_plan`, `--control-grid`, `--control-activation-contract`).
+`parse_uniform_control_block` is the single shared parser for both
+`tessera.uniform_control.v1` layouts (`control.match` from
+`tessera.control.control_block()` and top-level `match` from
+`python -m tessera.uniform_control verify --report`), failing closed on
+hybrid/conflicting layouts (`control` with top-level `match` or checkpoint
+fields) and on non-object `control`, `control.match`, or top-level `match`
+fields. `open_checkpoint_snapshot` holds one open directory descriptor across
+`verify_with_resolved_slots`, `verify`, `snapshot_checkpoint_identity`, and
+`record_uniform_control_override` using POSIX `*at()` calls (and explicit
+publisher held-FD `frozen_files` views via `os.pread`/`os.fstat` for
+`publish_artifact.py`'s >16 MiB frozen manifests, sidecars, and GGUF files)
+with **zero `/proc/self/fd` reads**, reading `config.json`,
+`tessera_serving_manifest.json` once, reusing the
+one stat per shard that `assert_weight_stat_attestation` takes to derive
+`weight_content_sha256`, deriving blocking `required_slots` inside the open
+snapshot (an error resolving them is a verification problem, never a fallback
+to the base slots), pre-hashing `config.json` and the serving manifest into
+`model_sha`, recording the stat signature of every file each accepted identity
+scope hashes (auxiliary files such as `tokenizer.json`, `quant_config.json`,
+`.pqcb` codebooks, and `README.md`/card figures for the legacy scopes), and
+re-checking directory, config, manifest, weight, and auxiliary-file
+stability at close. Passing gold fills (`make_gold_record`, `shipcard_cli fill`,
+`ship_gates._replay_slot`) refuse path-only receipts lacking producer-bound
+cryptographic identity (`model_sha`, `weight_content_sha256`, and
+`tessera_serving_manifest_sha256` when present); `make_gold_record` requires
+the caller's checkpoint snapshot, which rehashes weights against any stale
+ledger; `shipcard_cli fill` resolves the artifact from the card's own
+directory or the external root the card declares (`_slot_artifact_dir`, never
+the receipt's `model` field) and refuses a directory whose
+`model_sha` is not the card's; and `_gold_replay` requires every digest the
+open snapshot carries. For **both**
+producer layouts when `verdict.measured` is strictly JSON boolean `true`,
+`fill-control` replays the candidate's `gold.kl` in full under the card lock
+(refusing failed or invalid `gold.kl` at both `fill-control` and
+`override-control`), authenticates both arms' `model_sha`,
+`weight_content_sha256`, `tessera_serving_manifest_sha256`, and embedded
+`serve_manifest` (recomputing canonical `serve_fingerprint`,
+`performance_stack_fingerprint`, and `native_extension_status` against
+`tessera_serving_runtime_pin.json` and requiring identical serving stack and
+image across arms), validates digest-bearing `teacher_evidence` (or
+`teacher_payload_sha256`) and calibration identity symmetrically, separates
+encoded role parameters (`encoded_params`, matching `totals.quantized_params`
+and `control_shape_multiset`) from unpadded source parameters
+(`covered_source_params`, matching `match.varying_params`), and emits
+`manifest_binding` (`prismaquant.uniform_control_manifest_binding/1`) with the
+gzipped control manifest inline (`control_manifest_gzip_b64`); a card that
+outgrows its 256 KiB reservation refuses to publish rather than drop a record.
+`verify` replays the gzipped control manifest (128 MiB streaming cap, catching `zlib.error` and rejecting
+unhashable/malformed `grid`/`q256` as `ValueError`) to derive uniformity,
+grid, rung, covered logical data shapes, and dominance
+(`require_available=True`), mirrors all `tessera.control.kl_verdict` statuses
+(`finite`, `unbounded`, `undefined`, `overflow`), and guards oversized KLs with
+`_finite_float`. `uniform_control_detail` always synthesizes authoritative
+measured detail from KLs and integer bit counts, never returning unchecked
+producer `verdict.detail`. `scripts/lib/serve_manifest.sh` passes `--base-url`
+and `--artifact-dir`; `serve_fingerprint.collect_manifest` verifies
+`launch_model` resolves to `--artifact-dir` on all checkpoint types (running CB
+`artifact_binding` only when `quant_config.json` is present) and always stamps
+`checkpoint_identity`; `measure_served_gold` reads `serve_manifest.json` once,
+fails closed when `listener_binding`, `serve_session_id`,
+`models_endpoint_binding`, or `checkpoint_identity` is missing (a
+`model_sha`-only `artifact_binding` never stands in), compares every digest
+the live checkpoint carries, checks full listener origin `(scheme, host,
+port)` (the destination must reach an attested socket of its own address family:
+`localhost` names either loopback, `::ffff:127.0.0.1` is `127.0.0.1`, `::1` never
+reaches an IPv4-only socket), and
+compares stable `/v1/models` fields (`stable_served_model_projection`, omitting
+stock vLLM 0.28's ephemeral `created` and `permission`) plus live session
+identity (via `/proc/net/tcp*` and `process_identities`, zero `/proc/*/fd`
+reads) before and after scoring. **The live session check runs only in the
+server's boot and PID namespace**: a different boot ID or PID namespace, an
+unreadable `/proc/net/tcp`, or a listener binding with no socket inode is a
+refusal, never a pass. `serve_manifest.sh` writes the manifest inside the
+serving container, so `measure_served_gold dump`/`ppl` run there too
+(`docker exec <name> python3 /repo/tools/measure_served_gold.py ...`); a host
+run refuses and names this requirement. `kl_ab` imports the module only for
+offline receipt replay. In-process scorers (`measure_vllm_full_kl`,
+`measure_vllm_wikitext_ppl`, `experiments/measure_glm_tr3_vllm.py`) wrap engine
+load and scoring in `staged_checkpoint_view` (reflink, else a full copy; never
+a hardlink, which changes the source shards' `st_ctime` and breaks TR3's
+stat-keyed digest cache; resolving Hub-style symlinks, binding loaded bytes
+against swap-and-restore TOCTOU), give multi-node headless peers the same
+staged path, and stamp `model_sha`, `weight_content_sha256`, and
+`tessera_serving_manifest_sha256`. `performance_stack_fingerprint` masks report
+destinations (`--output`, `--out`, `--meta-output`, `--gold-record-out`,
+`--report`, and the `--qualify-then-score` destination) beside arm identity; an arm whose `residency_readable` is not
+`true`, or whose `native_extension_status` does not cover exactly the pinned
+rows, refuses. `tessera_plan_writer` prices each tensor at
+its wire shape (`wire_shapes`, Tessera's `source_padding_rows`: a GLM NoPE
+`kv_a_proj_with_mqa` of 60 x 256 encodes 64 x 256) while `varying_params` and
+bpp stay over source parameters, threads
+`--control-grid` into uniform control pricing and `--write-uniform-plan`, and
+validates `--control-activation-contract` up front before writing any output
+files.
+
 Re-stamped 2026-12-02 for PQ #5643. Source: `rust/crates/pq-rate-surface-rs`, `prismaquant/tessera_rate_surface.py`
 (`_rs_call`, `_rs_predict`, `_rs_transfer_gate`, `_rs_scores`, `_greedy_allocate`, `allocation_regret`,
 `densify_rate_surface`, `stack_transfer_regret_gate`, `production_stack_transfer_regret_gate`).
@@ -30306,12 +30425,16 @@ commit and requires inspection before announcement. Publication output records
 Only an explicitly authorized real publish changes Hub settings; tests mock
 the Hub. Tests: `tests/test_publish_artifact.py`, `tests/test_publish_license.py`.
 
-**`uniform_control` (rate-axis artifacts only; PrismaQuant #121).** The
+**`uniform_control` (rate-axis artifacts only; PrismaQuant #121, #5783).** The
 shipcard of a Tessera artifact carries one more required slot: the verdict of
 its allocation against the byte-matched uniform control (`shipcard_slots`
-`_verify_uniform_control_record` and `make_uniform_control_record`;
-`shipcard.record_uniform_control_override`; CLI `fill-control` /
-`override-control`).
+`parse_uniform_control_block`, `uniform_control_detail`,
+`_verify_uniform_control_record`, and `make_uniform_control_record`;
+`shipcard.uniform_control_summary`, `shipcard.record_uniform_control_override`;
+CLI `fill-control` / `override-control`). Both `tessera.uniform_control.v1`
+layouts are accepted (`control.match` from `control_block()` and top-level
+`match` from `python -m tessera.uniform_control verify --report`), while a
+hybrid block carrying both `control` and top-level `match` fails closed.
 `verify` refuses a card whose allocation LOST to spending the same bytes
 uniformly, and refuses the substitutes for a loss -- a control that is not
 byte-matched (the match is replayed from integer bit counts, the carried flag
@@ -30322,10 +30445,11 @@ it, or a control that never SERVED. The override hatch re-types the basename
 at stamp time and binds to the card (`model_sha`, forgiven ratio) -- not to
 the directory, which the publisher's snapshot renames. `publish_artifact`
 prints the verdict on the same line as the bpp claim (principle 12: a size
-claim travels with its quality caveat). Known limit: `uniform_control_summary`
-prints producer-declared fields (`candidate_bpp`, `control_bpp`,
-`relative_slack_ppm`) beside the bpp rather than the replayed values; `verify`
-still refuses on the replay.
+claim travels with its quality caveat), synthesizing a measured detail string
+when `verdict.detail` is absent on a measured block. Known limit:
+`uniform_control_summary` prints producer-declared fields (`candidate_bpp`,
+`control_bpp`, `relative_slack_ppm`) beside the bpp rather than the replayed
+values; `verify` still refuses on the replay.
 
 **`build.route_histogram` (Tessera cards, PrismaQuant #1377; native compressed-tensors cards, #1387).** Principle 12's
 route histogram on the card. The allocator's `serving_lane_provenance`
@@ -30400,7 +30524,8 @@ identity. Verification checks the referenced file's digest and replays its
 observations against the checkpoint metadata. Engine-load weight identity is
 tracked in #5807. A fill preserves earlier evidence for other cards. The
 publisher includes only the census named by the canonical card and refuses
-an incomplete census stage.
+an incomplete census stage. Frozen replay reads the census and checkpoint
+metadata through the held snapshot.
 
 The raw census must also carry `runtime_image_declaration` from Tessera's
 post-#132 launcher protocol. Its schema, source and environment-variable names

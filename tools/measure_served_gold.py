@@ -67,6 +67,7 @@ import math
 import sys
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 import requests
 
@@ -79,10 +80,26 @@ activate_prismaquant_source()
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex, file_sha256hex, text_sha256hex
 
 try:  # package mode (`python -m tools.measure_served_gold`)
-    from .serve_fingerprint import gold_producer_identity
+    from .serve_fingerprint import (
+        checkpoint_guard,
+        checkpoint_identity,
+        gold_producer_identity,
+        listener_origin_matches,
+        models_endpoint_binding_identity,
+        stable_served_model_projection,
+        verify_live_listener_session,
+    )
     from .spec_decode_guard import spec_decode_from_metrics
 except ImportError:  # script mode
-    from serve_fingerprint import gold_producer_identity  # type: ignore
+    from serve_fingerprint import (  # type: ignore
+        checkpoint_guard,
+        checkpoint_identity,
+        gold_producer_identity,
+        listener_origin_matches,
+        models_endpoint_binding_identity,
+        stable_served_model_projection,
+        verify_live_listener_session,
+    )
     from spec_decode_guard import spec_decode_from_metrics  # type: ignore
 
 MEASUREMENT_TOOL = "measure_served_gold"
@@ -106,8 +123,8 @@ DEFAULT_MAX_TOKENS = 8192
 _canonical_sha256 = DIRECT_ASCII_STRICT.sha256
 
 
-def _load_serve_manifest(artifact_dir: Path) -> dict[str, Any]:
-    """The in-container fingerprint of the serve we are about to measure."""
+def _load_serve_manifest_bytes(artifact_dir: Path) -> tuple[dict[str, Any], bytes]:
+    """Read `serve_manifest.json` ONCE and parse from those exact bytes."""
     path = artifact_dir / "serve_manifest.json"
     if not path.is_file():
         raise SystemExit(
@@ -115,7 +132,11 @@ def _load_serve_manifest(artifact_dir: Path) -> dict[str, Any]:
             "cannot be compared to any other number (ARCHITECTURE.md 7.4); "
             "run the serve through scripts/lib/serve_manifest.sh."
         )
-    manifest = json.loads(path.read_text(encoding="utf-8"))
+    raw = path.read_bytes()
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"REFUSING: {path} is not valid JSON: {exc}") from exc
     if not isinstance(manifest, Mapping):
         raise SystemExit(f"REFUSING: {path} is not a JSON object")
     if manifest.get("schema") != SERVE_MANIFEST_SCHEMA:
@@ -123,7 +144,30 @@ def _load_serve_manifest(artifact_dir: Path) -> dict[str, Any]:
     fingerprint = manifest.get("serve_fingerprint")
     if not isinstance(fingerprint, str) or len(fingerprint) != 64:
         raise SystemExit(f"REFUSING: {path} carries no serve fingerprint")
-    return dict(manifest)
+    return dict(manifest), raw
+
+
+def _load_serve_manifest(artifact_dir: Path) -> dict[str, Any]:
+    """The in-container fingerprint of the serve we are about to measure."""
+    return _load_serve_manifest_bytes(artifact_dir)[0]
+
+
+def _fetch_served_model_row(base_url: str, served_model_name: str) -> dict[str, Any]:
+    try:
+        served = requests.get(f"{base_url}/v1/models", timeout=30).json()
+    except Exception as exc:                    # noqa: BLE001 - reported as-is
+        raise SystemExit(f"REFUSING: cannot reach {base_url}/v1/models: {exc}")
+    rows = [
+        row for row in (served.get("data") or [])
+        if isinstance(row, Mapping)
+    ]
+    matches = [dict(row) for row in rows if row.get("id") == served_model_name]
+    if len(matches) != 1:
+        names = sorted(str(row.get("id")) for row in rows if row.get("id"))
+        raise SystemExit(
+            f"REFUSING: {base_url} serves {names}, not unique {served_model_name!r}"
+        )
+    return matches[0]
 
 
 def _check_manifest_describes_this_serve(
@@ -131,8 +175,10 @@ def _check_manifest_describes_this_serve(
     *,
     base_url: str,
     served_model_name: str,
-) -> None:
-    """A stale manifest is worse than none: it attests the wrong stack."""
+    artifact_dir: Path | None = None,
+    ckpt_identity: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Fail closed unless `serve_manifest.json` cryptographically binds this live server."""
     if manifest.get("served_model_name") != served_model_name:
         raise SystemExit(
             f"REFUSING: serve_manifest.json describes served model "
@@ -144,16 +190,66 @@ def _check_manifest_describes_this_serve(
             "REFUSING: serve_manifest.json records a speculative config; "
             "/v1/completions logprobs would be the DRAFT model's"
         )
-    try:
-        served = requests.get(f"{base_url}/v1/models", timeout=30).json()
-    except Exception as exc:                    # noqa: BLE001 - reported as-is
-        raise SystemExit(f"REFUSING: cannot reach {base_url}/v1/models: {exc}")
-    names = {row.get("id") for row in (served.get("data") or [])}
-    if served_model_name not in names:
+    listener = manifest.get("listener_binding")
+    if not isinstance(listener, Mapping):
         raise SystemExit(
-            f"REFUSING: {base_url} serves {sorted(n for n in names if n)}, "
-            f"not {served_model_name!r}"
+            "REFUSING: serve_manifest.json carries no listener_binding; "
+            "write it with --base-url via scripts/lib/serve_manifest.sh"
         )
+    if not listener_origin_matches(base_url, listener):
+        raise SystemExit(
+            f"REFUSING: {base_url} origin does not match "
+            "serve_manifest.json listener_binding; the manifest names the server's "
+            "own origin, so run the scorer inside the serving container"
+        )
+    session_err = verify_live_listener_session(manifest, base_url=base_url)
+    if session_err is not None:
+        raise SystemExit(f"REFUSING: {session_err}")
+
+    if artifact_dir is not None:
+        observed = ckpt_identity if ckpt_identity is not None else checkpoint_identity(artifact_dir)
+        ci = manifest.get("checkpoint_identity")
+        if not isinstance(ci, Mapping) or not ci.get("model_sha"):
+            raise SystemExit(
+                "REFUSING: serve_manifest.json carries no checkpoint_identity; "
+                "write it with --artifact-dir via scripts/lib/serve_manifest.sh"
+            )
+        for key in sorted(set(ci) | set(observed)):
+            if ci.get(key) != observed.get(key):
+                raise SystemExit(
+                    f"REFUSING: serve_manifest.json checkpoint_identity.{key} "
+                    "does not match artifact_dir"
+                )
+    row = _fetch_served_model_row(base_url, served_model_name)
+    stable_row = stable_served_model_projection(row)
+    models_binding = manifest.get("models_endpoint_binding")
+    if not isinstance(models_binding, Mapping):
+        raise SystemExit(
+            "REFUSING: serve_manifest.json carries no models_endpoint_binding; "
+            "write it with --base-url via scripts/lib/serve_manifest.sh"
+        )
+    try:
+        canonical_binding = models_endpoint_binding_identity(models_binding)
+    except ValueError as exc:
+        raise SystemExit(f"REFUSING: serve_manifest.json models_endpoint_binding: {exc}") from exc
+    bound_model = canonical_binding["model"]
+    for key in ("id", "object", "owned_by", "root", "max_model_len"):
+        if stable_row.get(key) != bound_model.get(key):
+            raise SystemExit(
+                f"REFUSING: live /v1/models {key}={stable_row.get(key)!r} != "
+                f"serve_manifest.json models_endpoint_binding {bound_model.get(key)!r}"
+            )
+    session_row = manifest.get("models_endpoint_session")
+    if session_row is not None:
+        if not isinstance(session_row, Mapping):
+            raise SystemExit("REFUSING: serve_manifest.json has malformed models_endpoint_session")
+        for key in ("id", "root", "owned_by"):
+            if session_row.get(key) is None or stable_row.get(key) != session_row.get(key):
+                raise SystemExit(
+                    f"REFUSING: live /v1/models {key}={stable_row.get(key)!r} != "
+                    f"serve_manifest.json models_endpoint_session {session_row.get(key)!r}"
+                )
+    return stable_row
 
 
 def _refuse_spec_decode(base_url: str) -> bool:
@@ -349,9 +445,15 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     if args.top_k <= 0:
         raise SystemExit("REFUSING: prompt logprob top-K must be positive")
     artifact_dir = Path(args.artifact_dir).resolve()
-    manifest = _load_serve_manifest(artifact_dir)
-    _check_manifest_describes_this_serve(
-        manifest, base_url=args.base_url, served_model_name=args.model
+    manifest_path = artifact_dir / "serve_manifest.json"
+    manifest, manifest_raw_before = _load_serve_manifest_bytes(artifact_dir)
+    ckpt_identity, ckpt_root_before = checkpoint_guard(artifact_dir)
+    models_row_before = _check_manifest_describes_this_serve(
+        manifest,
+        base_url=args.base_url,
+        served_model_name=args.model,
+        artifact_dir=artifact_dir,
+        ckpt_identity=ckpt_identity,
     )
     spec = _refuse_spec_decode(args.base_url)
     identity = _producer_identity()
@@ -376,10 +478,24 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         })
         positions.extend(_scored_prompt_rows(response, window))
 
+    models_row_after = stable_served_model_projection(
+        _fetch_served_model_row(args.base_url, args.model)
+    )
+    if models_row_after != models_row_before:
+        raise SystemExit("REFUSING: live /v1/models session changed during scoring")
+    session_err_after = verify_live_listener_session(manifest, base_url=args.base_url)
+    if session_err_after is not None:
+        raise SystemExit(f"REFUSING: {session_err_after}")
+    if checkpoint_guard(artifact_dir) != (ckpt_identity, ckpt_root_before):
+        raise SystemExit("REFUSING: artifact checkpoint changed during scoring")
+    if not manifest_path.is_file() or manifest_path.read_bytes() != manifest_raw_before:
+        raise SystemExit("REFUSING: serve_manifest.json changed during scoring")
+
     payload = {
         "schema": SERVED_DUMP_SCHEMA,
         "model": args.model,
         "artifact_dir": str(artifact_dir),
+        **ckpt_identity,
         "prompt_top_k": args.top_k,
         "seqlen": args.seqlen,
         "n_samples": len(windows),
@@ -387,6 +503,8 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         "vocab_size": _vocab_size(artifact_dir),
         "spec_decode_detected": spec,
         "serve_fingerprint": manifest["serve_fingerprint"],
+        "serve_session_id": manifest.get("serve_session_id"),
+        "models_endpoint_row": models_row_before,
         "performance_stack_fingerprint": manifest.get(
             "performance_stack_fingerprint"
         ),
@@ -397,7 +515,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         "calibration_contract_sha256": _canonical_sha256(contract),
         "positions": positions,
     }
-    Path(args.out).write_text(json.dumps(payload), encoding="utf-8")
+    Path(args.out).write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
     print(f"[gold] dumped {len(positions)} positions at top-{args.top_k} "
           f"-> {args.out}")
     return 0
@@ -500,9 +618,37 @@ def _cmd_kl(args: argparse.Namespace) -> int:
             confident_kl.append(divergence)
             agree_confident += int(matched)
     identity = _producer_identity()
+    student_ckpt_fields: dict[str, Any] = {}
+    student_manifest = student_payload.get("serve_manifest")
+    student_ci = (
+        student_manifest.get("checkpoint_identity")
+        if isinstance(student_manifest, Mapping)
+        and isinstance(student_manifest.get("checkpoint_identity"), Mapping)
+        else {}
+    )
+    student_sha = student_payload.get("model_sha") or student_ci.get("model_sha")
+    if isinstance(student_sha, str) and len(student_sha) == 64:
+        student_ckpt_fields["model_sha"] = student_sha
+    student_weight_sha = (
+        student_payload.get("weight_content_sha256")
+        or student_ci.get("weight_content_sha256")
+    )
+    if isinstance(student_weight_sha, str) and len(student_weight_sha) == 64:
+        student_ckpt_fields["weight_content_sha256"] = student_weight_sha
+    student_manifest_sha = (
+        student_payload.get("tessera_serving_manifest_sha256")
+        or student_ci.get("tessera_serving_manifest_sha256")
+    )
+    if isinstance(student_manifest_sha, str) and len(student_manifest_sha) == 64:
+        student_ckpt_fields["tessera_serving_manifest_sha256"] = student_manifest_sha
+    if "serve_session_id" in student_payload:
+        student_ckpt_fields["serve_session_id"] = student_payload["serve_session_id"]
+    if "models_endpoint_row" in student_payload:
+        student_ckpt_fields["models_endpoint_row"] = student_payload["models_endpoint_row"]
     record = {
         "schema": SERVED_KL_SCHEMA,
         "model": student_payload["artifact_dir"],
+        **student_ckpt_fields,
         "mode": "student",
         "score_positions": "all",
         # The served quantization is whatever the serve was launched with, as
@@ -518,12 +664,12 @@ def _cmd_kl(args: argparse.Namespace) -> int:
         "n_confident": len(confident_kl),
         "kl_mean": sum(all_kl) / len(all_kl),
         "kl_confident_mean": (
-            sum(confident_kl) / len(confident_kl) if confident_kl else float("nan")
+            sum(confident_kl) / len(confident_kl) if confident_kl else None
         ),
         "kl_max": max(all_kl),
         "top1_agreement_all": agree_all / len(all_kl),
         "top1_agreement_confident": (
-            agree_confident / len(confident_kl) if confident_kl else float("nan")
+            agree_confident / len(confident_kl) if confident_kl else None
         ),
         "topk_coverage_mean": sum(coverage) / len(coverage),
         "topk_coverage_min": min(coverage),
@@ -531,6 +677,14 @@ def _cmd_kl(args: argparse.Namespace) -> int:
         "confident_top1_probability": CONFIDENT_TOP1_PROBABILITY,
         "spec_decode_detected": student_payload["spec_decode_detected"],
         "serve_fingerprint": student_payload["serve_fingerprint"],
+        "performance_stack_fingerprint": (
+            student_payload.get("performance_stack_fingerprint")
+            or (
+                student_manifest.get("performance_stack_fingerprint")
+                if isinstance(student_manifest, Mapping)
+                else None
+            )
+        ),
         "serve_manifest": student_payload["serve_manifest"],
         "git_commit": identity["git_commit"],
         "gold_producer_identity": identity,
@@ -549,14 +703,14 @@ def _cmd_kl(args: argparse.Namespace) -> int:
             "dump_sha256": teacher_sha256,
         },
     }
-    Path(args.out).write_text(json.dumps(record, indent=2), encoding="utf-8")
+    Path(args.out).write_text(json.dumps(record, indent=2, allow_nan=False), encoding="utf-8")
     print(json.dumps({
         key: record[key] for key in (
             "n_positions", "n_confident", "kl_mean", "kl_confident_mean",
             "top1_agreement_confident", "topk_coverage_mean",
             "topk_coverage_min",
         )
-    }, indent=2))
+    }, indent=2, allow_nan=False))
     return 0
 
 
@@ -565,9 +719,15 @@ def _cmd_kl(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 def _cmd_ppl(args: argparse.Namespace) -> int:
     artifact_dir = Path(args.artifact_dir).resolve()
-    manifest = _load_serve_manifest(artifact_dir)
-    _check_manifest_describes_this_serve(
-        manifest, base_url=args.base_url, served_model_name=args.model
+    manifest_path = artifact_dir / "serve_manifest.json"
+    manifest, manifest_raw_before = _load_serve_manifest_bytes(artifact_dir)
+    ckpt_identity, ckpt_root_before = checkpoint_guard(artifact_dir)
+    models_row_before = _check_manifest_describes_this_serve(
+        manifest,
+        base_url=args.base_url,
+        served_model_name=args.model,
+        artifact_dir=artifact_dir,
+        ckpt_identity=ckpt_identity,
     )
     spec = _refuse_spec_decode(args.base_url)
     identity = _producer_identity()
@@ -600,10 +760,24 @@ def _cmd_ppl(args: argparse.Namespace) -> int:
     if not nlls:
         raise SystemExit("REFUSING: no scored tokens")
 
+    models_row_after = stable_served_model_projection(
+        _fetch_served_model_row(args.base_url, args.model)
+    )
+    if models_row_after != models_row_before:
+        raise SystemExit("REFUSING: live /v1/models session changed during scoring")
+    session_err_after = verify_live_listener_session(manifest, base_url=args.base_url)
+    if session_err_after is not None:
+        raise SystemExit(f"REFUSING: {session_err_after}")
+    if checkpoint_guard(artifact_dir) != (ckpt_identity, ckpt_root_before):
+        raise SystemExit("REFUSING: artifact checkpoint changed during scoring")
+    if not manifest_path.is_file() or manifest_path.read_bytes() != manifest_raw_before:
+        raise SystemExit("REFUSING: serve_manifest.json changed during scoring")
+
     mean_nll = sum(nlls) / len(nlls)
     record = {
         "schema": SERVED_PPL_SCHEMA,
         "model": str(artifact_dir),
+        **ckpt_identity,
         "split": args.split,
         "n_tokens_requested": args.max_tokens,
         "n_tokens_scored": len(nlls),
@@ -617,18 +791,21 @@ def _cmd_ppl(args: argparse.Namespace) -> int:
         "quantization": manifest.get("quantization"),
         "spec_decode_detected": spec,
         "serve_fingerprint": manifest["serve_fingerprint"],
+        "performance_stack_fingerprint": manifest.get("performance_stack_fingerprint"),
+        "serve_session_id": manifest.get("serve_session_id"),
+        "models_endpoint_row": models_row_before,
         "serve_manifest": manifest,
         "git_commit": identity["git_commit"],
         "gold_producer_identity": identity,
         "calibration_contract": contract,
         "calibration_contract_sha256": _canonical_sha256(contract),
     }
-    Path(args.out).write_text(json.dumps(record, indent=2), encoding="utf-8")
+    Path(args.out).write_text(json.dumps(record, indent=2, allow_nan=False), encoding="utf-8")
     print(json.dumps({
         key: record[key]
         for key in ("n_tokens_scored", "n_samples", "mean_nll", "ppl",
                     "max_chunk_mean_nll")
-    }, indent=2))
+    }, indent=2, allow_nan=False))
     return 0
 
 

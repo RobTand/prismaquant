@@ -94,8 +94,8 @@ _BASE_FILES = {
             "sha256": "b571e52aa7586213781b8798c9f1f330ceed0e4b226fdb98ec9d128cc54230cb",
         },
         "serve_fingerprint.py": {
-            "bytes": 109570,
-            "sha256": "848ee258fdf2951373d4d99da0d5c1fa808ccecf49b2e02d9ceb5038f689718e",
+            "bytes": 127095,
+            "sha256": "ad3a6a9b564d865732df0e44bcb6d43050661301d8fed65a4283281f5dc0ef8c",
         },
         "spec_decode_guard.py": {
             "bytes": 3733,

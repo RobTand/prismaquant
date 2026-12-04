@@ -32,9 +32,10 @@ from prismaquant.shipcard import (
     compute_model_sha,
     fill_slot,
     load_shipcard,
+    snapshot_checkpoint_identity,
     write_shipcard,
 )
-from prismaquant.shipcard_slots import make_record
+from prismaquant.shipcard_slots import _snapshot_digests, make_record
 import tools.publish_artifact as publisher
 from tools.publish_artifact import main as publish_cli
 from prismaquant.validate_quantized_model import (
@@ -190,6 +191,8 @@ def _close_all_slots(model_dir, *, passed=True, spec=False):
                 serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
                 git_commit=(_FAKE_COMMIT if is_gold else None),
             )
+        if slot in GOLD_SLOTS:
+            record.update(_snapshot_digests(snapshot_checkpoint_identity(model_dir, card=card)))
         slots[slot] = record
         card["updated"] = record["filled_at"]
     return write_shipcard(path, card)
@@ -952,3 +955,247 @@ def test_force_stamp_rechecks_structural_refusal_after_confirmation(tmp_path, mo
     stored = load_shipcard(path)
     assert "ship_gate" not in stored["slots"]
     assert "forced_unverified" not in stored
+
+
+def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
+    tmp_path, monkeypatch,
+):
+    """Finding 10: publisher verifies >SNAPSHOT_INLINE_BYTES manifests, sidecars, and GGUF via held FDs."""
+    import prismaquant.tessera_route_receipt as receipt
+    import prismaquant.tessera_route_trace_gate as trace_gate
+    import prismaquant.tessera_shipcard as ts
+    from prismaquant.shipcard import (
+        ROUTE_HISTOGRAM_SCHEMA,
+        UNIFORM_CONTROL_SLOT,
+        snapshot_checkpoint_identity,
+    )
+    from prismaquant.shipcard_slots import (
+        UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA,
+        _encode_manifest_gzip_b64,
+        _performance_stack_fingerprint,
+        _serve_manifest_fingerprint,
+        make_uniform_control_record,
+    )
+    from prismaquant.tessera_runtime_contract import TESSERA_DEV_PIN_ANSWER
+    from prismaquant.tessera_shipcard import (
+        ROUTE_CENSUS_SLOT,
+        ROUTE_TRACE_SLOT,
+        make_route_census_record,
+        make_route_trace_record,
+    )
+
+    monkeypatch.setattr(
+        receipt,
+        "_current_scoped_contract",
+        lambda: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'tessera'", name="tessera")),
+    )
+    monkeypatch.setattr(
+        trace_gate,
+        "load_trace_contract",
+        lambda: (
+            {"sm_121": {"TESSERA_BF16_K1": "bf16_unquantized"}},
+            {"TESSERA_BF16_K1": {"family": "TESSERA_BF16_K1", "grid": "BF16"}},
+        ),
+    )
+    monkeypatch.setattr(ts, "check_uniform_control_dominance", lambda *a, **k: None)
+
+    def _signed_sm(session_id: str) -> dict:
+        manifest = {
+            "schema": "prismaquant.serve_manifest/1",
+            "image": "vllm-tessera@sha256:" + "d" * 64,
+            "gpu_name": "GB10",
+            "gpu_uuid": "gpu-0",
+            "gpu_count": 1,
+            "driver_version": "595.84",
+            "compute_capability": "12.1",
+            "gpu_compute_capabilities": ["12.1"],
+            "package_versions": {"vllm": "0.19.0"},
+            "vllm_compilation_provenance": {"source": "pinned"},
+            "resident_extensions": ["tessera.so"],
+            "residency_readable": True,
+            "normalized_performance_argv": ["vllm", "serve", "<arm>"],
+            "server_process_environment": {"values": {"OMP_NUM_THREADS": "1"}},
+            "listener_binding": {
+                "base_url": "http://127.0.0.1:8000",
+                "launch_host": "127.0.0.1",
+                "launch_port": "8000",
+            },
+            "serve_session_id": session_id,
+        }
+        from prismaquant.shipcard_slots import expected_native_extension_status
+
+        manifest["native_extension_status"] = list(
+            expected_native_extension_status(manifest["resident_extensions"]).values())
+        manifest["performance_stack_fingerprint"] = _performance_stack_fingerprint(manifest)
+        manifest["serve_fingerprint"] = _serve_manifest_fingerprint(manifest)
+        return manifest
+
+    # (a) Tessera artifact with >SNAPSHOT_INLINE_BYTES manifest + sidecar
+    model_dir = tmp_path / "tessera-frozen"
+    model_dir.mkdir()
+    _license_card(model_dir)
+    config = {
+        "model_type": "qwen3",
+        "quantization_config": {
+            "quant_method": "tessera",
+            "format": "mixed-precision",
+            "config_groups": {
+                "group_0": {
+                    "format": "TESSERA",
+                    "targets": ["model.layers.0.mlp.down_proj"],
+                    "scheme": {"family": "TESSERA_BF16", "grid": "BF16", "structure": "dense"},
+                }
+            },
+        },
+    }
+    (model_dir / "config.json").write_text(json.dumps(config))
+    (model_dir / "model-00001-of-00001.safetensors").write_bytes(b"cand-weights-bytes")
+    cand_roles = [{"tensor": "model.layers.0.mlp.down_proj.weight", "rows": 64, "cols": 64,
+                   "grid": "E4M3", "q256": 1005, "wire_bytes": 2048}]
+    ctrl_roles = [{**cand_roles[0], "q256": 1006, "wire_bytes": 2048}]
+    cand_raw = json.dumps({"modules": {"model.layers.0.mlp": {"roles": cand_roles}},
+                           "totals": {"quantized_params": 4096}}).encode()
+    ctrl_raw = json.dumps({"modules": {"model.layers.0.mlp": {"roles": ctrl_roles}},
+                           "totals": {"quantized_params": 4096}}).encode()
+    (model_dir / "tessera_serving_manifest.json").write_bytes(cand_raw)
+
+    open_shipcard(
+        model_dir,
+        build={
+            "achieved_bpp": {"value": 4.0},
+            "route_histogram": {
+                "schema": ROUTE_HISTOGRAM_SCHEMA,
+                "units_total": 1,
+                "route_status_counts": {"unattested": 1},
+                "activation_contracts": {},
+            },
+        },
+        lane="tessera",
+    )
+    _close_all_slots(model_dir)
+    card_path = model_dir / "shipcard.json"
+    card = load_shipcard(card_path)
+    snap = snapshot_checkpoint_identity(model_dir, card=card)
+    cand_sm = _signed_sm("cand-sess")
+    ctrl_sm = _signed_sm("ctrl-sess")
+    card["slots"]["gold.kl"]["serve_fingerprint"] = cand_sm["serve_fingerprint"]
+    card["slots"]["gold.kl"]["metrics"].update({
+        "kl_mean": 0.15,
+        "kl_confident_mean": 0.14,
+        "weight_content_sha256": snap["weight_content_sha256"],
+        "tessera_serving_manifest_sha256": snap["manifest_sha256"],
+        "teacher_payload_sha256": "1" * 64,
+        "corpus_sha256": "2" * 64,
+        "serve_manifest": cand_sm,
+        "performance_stack_fingerprint": cand_sm["performance_stack_fingerprint"],
+    })
+    ctrl_wsha = hashlib.sha256(b"ctrl-weights").hexdigest()
+    ctrl_msha = hashlib.sha256(ctrl_raw).hexdigest()
+    control_block = {
+        "schema": "tessera.uniform_control.v1",
+        "candidate_label": "allocated",
+        "match": {
+            "candidate_bits": 16384,
+            "control_bits": 16384,
+            "varying_params": 4096,
+            "candidate_bpp": 4.0,
+            "control_bpp": 4.0,
+            "slack_bits": 0,
+            "relative_slack_ppm": 0.0,
+            "fatter_arm": "neither",
+            "max_relative_slack": [1, 1000],
+            "byte_matched": True,
+        },
+        "candidate_checkpoint": str(model_dir),
+        "control_checkpoint": str(tmp_path / "ctrl"),
+        "verdict": {
+            "metric": "kl_vs_bf16",
+            "measured": True,
+            "candidate": 0.15,
+            "control": 0.20,
+            "candidate_over_control": 0.75,
+            "beat_control": True,
+        },
+    }
+    control_arm = {
+        "tool": "test",
+        "model_sha": "b" * 64,
+        "git_commit": _FAKE_COMMIT,
+        "serve_fingerprint": ctrl_sm["serve_fingerprint"],
+        "spec_decode_detected": False,
+        "metrics": {
+            "kl_mean": 0.20,
+            "kl_confident_mean": 0.19,
+            "n_positions": 4088,
+            "n_samples": 8,
+            "seqlen": 512,
+            "score_positions": "all",
+            "weight_content_sha256": ctrl_wsha,
+            "tessera_serving_manifest_sha256": ctrl_msha,
+            "teacher_payload_sha256": "1" * 64,
+            "corpus_sha256": "2" * 64,
+            "serve_manifest": ctrl_sm,
+            "performance_stack_fingerprint": ctrl_sm["performance_stack_fingerprint"],
+        },
+    }
+    binding = {
+        "schema": UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA,
+        "candidate_manifest_sha256": snap["manifest_sha256"],
+        "control_manifest_sha256": ctrl_msha,
+        "candidate_weight_content_sha256": snap["weight_content_sha256"],
+        "control_weight_content_sha256": ctrl_wsha,
+        "control_manifest_gzip_b64": _encode_manifest_gzip_b64(ctrl_raw),
+        "control_grid": "E4M3",
+        "control_q256": 1006,
+        "control_shape_multiset": [[64, 64, 1]],
+        "control_dominated_by": None,
+    }
+    card["slots"][UNIFORM_CONTROL_SLOT] = make_uniform_control_record(
+        tool="test",
+        model_sha=card["model_sha"],
+        control_block=control_block,
+        control_arm=control_arm,
+        gold_metric_key="kl_mean",
+        git_commit=_FAKE_COMMIT,
+        manifest_binding=binding,
+    )
+    card["slots"][ROUTE_CENSUS_SLOT] = make_route_census_record(
+        tool="test",
+        model_sha=card["model_sha"],
+        priced_routes=["TESSERA_NVFP4"],
+        route_records=[{"route": "TESSERA_NVFP4", "decoder": "native_test_decoder", "count": 128}],
+        substitute_decoders=receipt.substitute_decoders_from_contract_answer(TESSERA_DEV_PIN_ANSWER),
+    )
+    trace = {
+        "schema": "tessera.route_trace/1", "identity_version": 1,
+        "rank": 0, "world_size": 1, "rank_source": "torch.distributed",
+        "rank_conflict": None, "platform": "sm_121",
+        "entries": [{
+            "policy": "TESSERA_BF16:resident", "shape": "M1:N8:K8",
+            "symbol": "torch.mm", "decoder": "torch_window",
+            "contract": "bf16_unquantized", "kind": "dense",
+            "launches": 1, "modules": 1, "module_names": ["model.layers.0.mlp.down_proj"],
+            "unnamed_modules": 0, "dispatches_without_prefix": 0,
+        }],
+    }
+    card["slots"][ROUTE_TRACE_SLOT] = make_route_trace_record(
+        tool="test", model_sha=card["model_sha"],
+        traces=[("rank0", trace)], expected_ranks=1,
+        config_json=(model_dir / "config.json").read_text(),
+        build=card.get("build"), platform="sm_121",
+    )
+    write_shipcard(card_path, card)
+
+    # Force every file (>4 B) through held-FD frozen entries (no inlining).
+    monkeypatch.setattr(publisher, "SNAPSHOT_INLINE_BYTES", 4)
+    assert publish_cli(_argv(model_dir)) == 0
+
+    # (b) Frozen GGUF artifact (no .safetensors) with >SNAPSHOT_INLINE_BYTES weights.
+    gguf_dir = tmp_path / "gguf-frozen"
+    gguf_dir.mkdir()
+    _license_card(gguf_dir)
+    (gguf_dir / "config.json").write_text('{"model_type": "qwen3"}')
+    (gguf_dir / "model-q4.gguf").write_bytes(b"GGUF-binary-weight-payload")
+    open_shipcard(gguf_dir, build={"achieved_bpp": {"value": 4.5}})
+    _close_all_slots(gguf_dir)
+    assert publish_cli(_argv(gguf_dir)) == 0

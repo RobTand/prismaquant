@@ -380,8 +380,12 @@ def _load_llm(args) -> "LLM":
         # Mamba/DeltaNet hybrids need max_num_batched_tokens >= their
         # chunk-alignment floor (~2096); seqlen+1 alone can undershoot it.
         kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
+    staged_model = getattr(args, "_staged_model_path", None)
+    if staged_model is not None:
+        kwargs["model"] = staged_model
     # Captured before the engine exists, so a multi-node receipt states the
-    # peer argv these very kwargs imply rather than one retyped elsewhere.
+    # peer argv these very kwargs imply (the same staged checkpoint view rank 0
+    # loads) rather than one retyped elsewhere.
     global _ENGINE_KWARGS
     _ENGINE_KWARGS = dict(kwargs)
     # Environment/bootstrap above must precede the first vLLM import.
@@ -526,6 +530,7 @@ def main() -> int:
     # Constructing SamplingParams imports vLLM, so even that follows the full
     # corpus/token/window preflight.  No GPU memory is committed before this.
     from vllm import SamplingParams
+    from tools.serve_fingerprint import staged_checkpoint_view
 
     sampling = SamplingParams(
         max_tokens=1,
@@ -533,46 +538,54 @@ def main() -> int:
         prompt_logprobs=1,
         detokenize=False,
     )
-    llm = _load_llm(args)
+    import copy
 
-    nll = 0.0
-    count = 0
-    chunk_nlls: list[float] = []
-    for index, chunk in enumerate(chunks, 1):
-        t0 = time.monotonic()
-        result = llm.generate(
-            [{"prompt_token_ids": chunk}],
-            sampling,
-            use_tqdm=False,
-        )[0]
-        prompt_logprobs = result.prompt_logprobs
-        if prompt_logprobs is None:
-            raise RuntimeError("vLLM did not return prompt_logprobs")
-        chunk_nll = 0.0
-        for pos in range(1, len(chunk)):
-            chunk_nll -= _logprob_value(prompt_logprobs[pos], int(chunk[pos]))
-            count += 1
-        nll += chunk_nll
-        chunk_mean_nll = chunk_nll / (len(chunk) - 1)
-        if not math.isfinite(chunk_mean_nll) or chunk_mean_nll < 0.0:
-            raise RuntimeError("WikiText chunk produced an invalid mean NLL")
-        chunk_nlls.append(chunk_mean_nll)
-        print(
-            f"[ppl] chunk {index}/{len(chunks)} tokens={len(chunk)} "
-            f"wall={time.monotonic() - t0:.2f}s",
-            flush=True,
-        )
+    with staged_checkpoint_view(args.model) as (staged_model, ckpt_identity, verify_ckpt):
+        load_args = copy.copy(args)
+        load_args._staged_model_path = staged_model
+        llm = _load_llm(load_args)
 
-    if count != expected_tokens_scored:
-        raise RuntimeError("vLLM result count differs from the preflight contract")
-    mean_nll = nll / count
-    if not math.isfinite(mean_nll) or mean_nll < 0.0:
-        raise RuntimeError("WikiText PPL produced an invalid mean NLL")
-    ppl = math.exp(mean_nll)
-    if not math.isfinite(ppl) or ppl < 1.0:
-        raise RuntimeError("WikiText PPL produced an invalid perplexity")
+        nll = 0.0
+        count = 0
+        chunk_nlls: list[float] = []
+        for index, chunk in enumerate(chunks, 1):
+            t0 = time.monotonic()
+            result = llm.generate(
+                [{"prompt_token_ids": chunk}],
+                sampling,
+                use_tqdm=False,
+            )[0]
+            prompt_logprobs = result.prompt_logprobs
+            if prompt_logprobs is None:
+                raise RuntimeError("vLLM did not return prompt_logprobs")
+            chunk_nll = 0.0
+            for pos in range(1, len(chunk)):
+                chunk_nll -= _logprob_value(prompt_logprobs[pos], int(chunk[pos]))
+                count += 1
+            nll += chunk_nll
+            chunk_mean_nll = chunk_nll / (len(chunk) - 1)
+            if not math.isfinite(chunk_mean_nll) or chunk_mean_nll < 0.0:
+                raise RuntimeError("WikiText chunk produced an invalid mean NLL")
+            chunk_nlls.append(chunk_mean_nll)
+            print(
+                f"[ppl] chunk {index}/{len(chunks)} tokens={len(chunk)} "
+                f"wall={time.monotonic() - t0:.2f}s",
+                flush=True,
+            )
+
+        if count != expected_tokens_scored:
+            raise RuntimeError("vLLM result count differs from the preflight contract")
+        mean_nll = nll / count
+        if not math.isfinite(mean_nll) or mean_nll < 0.0:
+            raise RuntimeError("WikiText PPL produced an invalid mean NLL")
+        ppl = math.exp(mean_nll)
+        if not math.isfinite(ppl) or ppl < 1.0:
+            raise RuntimeError("WikiText PPL produced an invalid perplexity")
+        verify_ckpt()
+        provenance = _provenance(args)
     result = {
         "model": args.model,
+        **ckpt_identity,
         "quantization": args.quantization,
         "split": args.split,
         "n_tokens_requested": int(args.n_tokens),
@@ -592,7 +605,7 @@ def main() -> int:
             n_chunks=len(chunks),
         ),
         "elapsed_s": float(time.monotonic() - started),
-        **_provenance(args),
+        **provenance,
     }
     rendered = _strict_json(result)
     output.write_text(rendered + "\n")

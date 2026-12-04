@@ -39,7 +39,7 @@ from prismaquant.shipcard import (
     load_shipcard,
     route_census_evidence_name,
 )
-from prismaquant.shipcard_slots import make_record
+from prismaquant.shipcard_slots import ShipSlot, make_record
 
 #: The priced-vs-served route census verdict (PrismaQuant #136).  Tessera's
 #: plugin stamps which decoder ran on every route record, and a serve whose
@@ -184,6 +184,7 @@ def verify_route_census_record(
     *,
     card: Mapping[str, Any] | None = None,
     model_dir: str | os.PathLike | None = None,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Replay the priced-vs-served comparison from the carried values."""
     from prismaquant.tessera_route_receipt import (
@@ -201,9 +202,10 @@ def verify_route_census_record(
         digest = record.get("census_evidence_sha256")
         if model_dir is None or not is_sha256hex(digest):
             return [f"{slot}: scoped census requires an artifact and a valid evidence digest"]
-        root = Path(model_dir)
+        read_artifact_file = (checkpoint_snapshot["read_artifact_file"] if checkpoint_snapshot is not None
+                              else lambda name: (Path(model_dir) / name).read_bytes())
         try:
-            raw = (root / route_census_evidence_name(digest)).read_bytes()
+            raw = read_artifact_file(route_census_evidence_name(digest))
             if bytes_sha256hex(raw) != digest:
                 raise TesseraRouteReceiptError("route census evidence digest differs")
             evidence = parse_census_json(raw.decode("utf-8"), where="route census evidence")
@@ -211,7 +213,7 @@ def verify_route_census_record(
                 raise TesseraRouteReceiptError("invalid route census evidence fields")
             replay = check_scoped_route_receipt(
                 evidence["census"], evidence["layer_config_json"], build=build,
-                read_artifact_file=lambda name: (root / name).read_bytes(),
+                read_artifact_file=read_artifact_file,
             )
         except (ValueError, OSError) as exc:
             return [f"{slot}: scoped census REFUSED: {exc}"]
@@ -279,6 +281,12 @@ def verify_route_census_record(
                 f"{record.get(carried_key)!r} disagrees with the replay "
                 f"{verdict[key]!r}")
     return problems
+
+
+# Census replay reads the independent artifact through the open snapshot.
+ROUTE_CENSUS_REPLAY = ShipSlot(
+    ROUTE_CENSUS_SLOT, verify_route_census_record, owns_pass=True, accepts_snapshot=True,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -498,6 +506,87 @@ def _cmd_fill_route_trace(args: argparse.Namespace) -> int:
 
     return fill_rank_slot(args, ROUTE_TRACE_SLOT, "tessera", args.trace,
                           make, RouteTraceNotVerified, TesseraRouteTraceError)
+
+
+def check_uniform_control_dominance(
+    grid: str,
+    q256: int,
+    shape_multiset: Sequence[Sequence[int]],
+    *,
+    expected_control_bits: int | None = None,
+) -> int | None:
+    """Return a dominating higher rung for ``(grid, q256)`` on ``shape_multiset``, or ``None``.
+
+    Mirrors ``tessera.control.uniform_control``'s dominance rule (tessera#43):
+    prices every legal rung ``q >= q256`` up to ``rung_ceiling(payload)`` via
+    ``tessera.control.unit_wire_bits``, verifies ``(grid, q256)`` prices legally
+    (and matches ``expected_control_bits`` when supplied), and returns the
+    cheapest higher rung whose wire bits are ``<= control_bits`` (highest rung
+    on tie), or ``None``.
+    """
+    from fractions import Fraction
+    from tessera.alphabet import grid_for_name
+    from tessera.control import unit_wire_bits
+    from tessera.errors import GrammarError
+    from tessera.manifest import BodyKind
+    from tessera.wire_recipes import rung_ceiling, served_recipe
+
+    payload = grid_for_name(grid)
+    multiset = [(int(rows), int(cols), int(count)) for rows, cols, count in shape_multiset]
+    if not multiset:
+        raise ValueError("shape_multiset is empty")
+    target_q = int(q256)
+    ceiling = int(rung_ceiling(payload))
+    try:
+        control_bits = sum(
+            (unit_wire_bits(payload, target_q, rows, cols) * count
+             for rows, cols, count in multiset),
+            Fraction(0),
+        )
+    except (GrammarError, ValueError, ZeroDivisionError) as exc:
+        raise ValueError(
+            f"rung R{target_q} does not price legally on grid {grid!r} "
+            f"for this shape multiset: {exc}"
+        ) from exc
+    if expected_control_bits is not None and int(control_bits) != int(expected_control_bits):
+        raise ValueError(
+            f"control manifest bits {expected_control_bits} disagree with "
+            f"priced {grid} R{target_q} wire bits {int(control_bits)}"
+        )
+    dominating: list[tuple[int, Fraction]] = []
+    # Within a WINDOW(span=1) regime with fixed scale_plane and window_bits >=
+    # a strictly heavier witness rung's window_bits, wire bits are provably
+    # non-decreasing in q (Bresenham sum(rates) = q*arity*cols/256; scale planes
+    # are independent of q; alphabet_bytes = code_bytes << window_bits). Every
+    # non-WINDOW (e.g. TCQ) rung and every recipe transition is priced explicitly.
+    witness_regime: tuple[object, int] | None = None
+    for q in range(target_q + 1, ceiling + 1):
+        recipe = served_recipe(payload, q)
+        is_window = recipe.body is BodyKind.WINDOW and recipe.span == 1
+        if is_window and witness_regime is not None:
+            if (
+                recipe.scale_plane == witness_regime[0]
+                and recipe.window_bits >= witness_regime[1]
+            ):
+                continue
+            witness_regime = None
+        elif not is_window:
+            witness_regime = None
+        try:
+            total = sum(
+                (unit_wire_bits(payload, q, rows, cols) * count
+                 for rows, cols, count in multiset),
+                Fraction(0),
+            )
+        except (GrammarError, ValueError, ZeroDivisionError):
+            continue
+        if total <= control_bits:
+            dominating.append((q, total))
+        elif is_window:
+            witness_regime = (recipe.scale_plane, recipe.window_bits)
+    if not dominating:
+        return None
+    return min(dominating, key=lambda row: (row[1], -row[0]))[0]
 
 
 def register_cli(sub: argparse._SubParsersAction) -> None:

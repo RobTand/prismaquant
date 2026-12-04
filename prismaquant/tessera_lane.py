@@ -1121,7 +1121,7 @@ def shipcard_slot_verifiers() -> dict:
     from . import tessera_shipcard as receipts
 
     return {
-        receipts.ROUTE_CENSUS_SLOT: receipts.verify_route_census_record,
+        receipts.ROUTE_CENSUS_SLOT: receipts.ROUTE_CENSUS_REPLAY,
         receipts.ROUTE_TRACE_SLOT: receipts.verify_route_trace_record,
     }
 
@@ -1131,3 +1131,18 @@ def shipcard_cli_commands(subparsers) -> None:
     from .tessera_shipcard import register_cli
 
     register_cli(subparsers)
+
+
+def uniform_control_dominance(
+    grid: str,
+    q256: int,
+    shape_multiset,
+    *,
+    expected_control_bits: int | None = None,
+) -> int | None:
+    """Return a dominating higher rung for ``(grid, q256)`` on ``shape_multiset``, or ``None``."""
+    from .tessera_shipcard import check_uniform_control_dominance
+
+    return check_uniform_control_dominance(
+        grid, q256, shape_multiset, expected_control_bits=expected_control_bits,
+    )

@@ -1,14 +1,21 @@
 """One make, preflight and replay contract for each ship-record slot."""
 from __future__ import annotations
+import base64
+import binascii
 from dataclasses import dataclass
+import fnmatch
 from fractions import Fraction
+import gzip
+import io
 import json
 import math
 import os
 from pathlib import Path
 import re
+import stat
 import time
 from typing import Any, Callable, Mapping, Sequence
+import zlib
 
 BOUNDARY_ENDPOINT = "/v1/chat/completions"
 BOUNDARY_REQUEST_SCHEMA = "prismaquant.boundary_chat_request/1"
@@ -48,8 +55,11 @@ PRIMARY_METRIC_KEYS = ("kl_confident_mean", "kl_mean", "ppl", "mean_nll", "last_
 CARRIED_METRIC_KEYS = PRIMARY_METRIC_KEYS + (
     "kl_p99", "kl_max", "n_positions", "n_confident", "n_samples", "seqlen",
     "n_tokens_scored", "per_chunk_mean_nll", "max_chunk_mean_nll", "quantization",
-    "score_positions", "serve_manifest", "teacher_evidence", "mode", "prompt_top_k",
-    "vocab_size", "split", "n_tokens_requested", "calibration_contract", "calibration_contract_sha256")
+    "score_positions", "serve_manifest", "teacher_evidence", "teacher_payload_sha256",
+    "teacher_model", "mode", "prompt_top_k", "vocab_size", "split",
+    "n_tokens_requested", "calibration_contract", "calibration_contract_sha256",
+    "measurement_fidelity", "corpus_sha256", "weight_content_sha256",
+    "tessera_serving_manifest_sha256", "performance_stack_fingerprint")
 GOLD_PRIMARY_METRICS = {"gold.kl": ("kl_confident_mean", "kl_mean"),
                         "gold.ppl": ("ppl", "mean_nll")}
 
@@ -66,15 +76,23 @@ def verify_gold_record(
     finite = [
         key for key in allowed
         if key in metrics
-        and not isinstance(metrics[key], bool)
-        and isinstance(metrics[key], (int, float))
-        and math.isfinite(float(metrics[key]))
-        and float(metrics[key]) >= 0
+        and (val := _finite_float(metrics[key])) is not None
+        and val >= 0
+    ]
+    bad_primary = [
+        key for key in allowed
+        if key in metrics
+        and metrics[key] is not None
+        and ((val := _finite_float(metrics[key])) is None or val < 0)
     ]
     if not finite:
         problems.append(
             f"{slot}: carries no finite non-negative slot-specific metric "
             f"from {allowed}"
+        )
+    elif bad_primary:
+        problems.append(
+            f"{slot}: primary metric(s) {bad_primary} must be finite non-negative numbers"
         )
     fingerprint = record.get("serve_fingerprint")
     if not isinstance(fingerprint, str) or re.fullmatch(
@@ -143,6 +161,7 @@ def _verify_native_export_record(
     record: Mapping[str, Any],
     *,
     model_dir: str | os.PathLike | None = None,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Replay the smoke arm's own stamped metrics against the slot it closes.
 
@@ -205,7 +224,13 @@ def _verify_native_export_record(
             "integer"
         )
     if arm == "graph":
-        problems.extend(_verify_graph_receipt(record, model_dir=model_dir))
+        problems.extend(
+            _verify_graph_receipt(
+                record,
+                model_dir=model_dir,
+                checkpoint_snapshot=checkpoint_snapshot,
+            )
+        )
     return problems
 
 
@@ -217,7 +242,12 @@ GRAPH_SCOPE_FIELDS = (
 GRAPH_OBSERVATION_SCHEMA = "prismaquant.native_graph_observation/1"
 
 
-def _verify_graph_receipt(record: Mapping[str, Any], *, model_dir) -> list[str]:
+def _verify_graph_receipt(
+    record: Mapping[str, Any],
+    *,
+    model_dir,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
+) -> list[str]:
     """Bind the producer's observations before replaying the lane's equality rule."""
     from .digests import bytes_sha256hex, canonical_json, canonical_json_bytes, file_sha256hex
     from .schemas import strict_json_loads
@@ -275,7 +305,15 @@ def _verify_graph_receipt(record: Mapping[str, Any], *, model_dir) -> list[str]:
         problems.append(f"{slot}: missing full producer git commit")
     if not isinstance(record.get("tool"), str) or not record["tool"]:
         problems.append(f"{slot}: missing producer tool identity")
-    if model_dir is None:
+    if checkpoint_snapshot is not None:
+        cfg_bytes = checkpoint_snapshot.get("config_bytes")
+        if not isinstance(cfg_bytes, (bytes, bytearray)):
+            problems.append(f"{slot}: cannot read artifact config.json from checkpoint snapshot")
+        elif bytes_sha256hex(bytes(cfg_bytes)) != scope["model_config_sha256"]:
+            problems.append(
+                f"{slot}: serve_scope.model_config_sha256 differs from the artifact config.json bytes"
+            )
+    elif model_dir is None:
         problems.append(f"{slot}: model_dir is required to verify the measured artifact config")
     else:
         try:
@@ -606,6 +644,26 @@ def _schema_names(schemas: Sequence[str]) -> str:
 
 #: The override that lets a measured loss ship anyway.
 UNIFORM_CONTROL_OVERRIDE_SCHEMA = "prismaquant.uniform_control_override/1"
+#: Manifest binding carried alongside ``tessera.uniform_control verify --report``
+#: blocks so ``fill-control`` and ``verify`` authenticate exact checkpoint wire
+#: bits, single-rung uniformity, and non-dominance across directory renames.
+UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA = "prismaquant.uniform_control_manifest_binding/1"
+TESSERA_SERVING_MANIFEST_FILENAME = "tessera_serving_manifest.json"
+_MANIFEST_MAX_BYTES = 128 * 1024 * 1024
+_SERVE_MANIFEST_SCHEMA = "prismaquant.serve_manifest/1"
+_SERVE_MANIFEST_FINGERPRINT_EXCLUDED = frozenset({
+    "created", "launch_argv", "processes", "model", "container", "hostname",
+    "serve_fingerprint", "schema", "served_model_name", "written_by",
+    "attestation_phase", "measurement_parent_pid", "engine_descendant_pids",
+    "native_extension_status", "models_endpoint_session", "checkpoint_identity",
+})
+_TEACHER_EVIDENCE_PRIMARY_DIGEST_KEYS = ("dump_sha256", "teacher_sha256", "payload_sha256")
+_TEACHER_EVIDENCE_ALL_DIGEST_KEYS = _TEACHER_EVIDENCE_PRIMARY_DIGEST_KEYS + (
+    "payload_semantic_sha256",
+    "source_model_identity_sha256",
+    "calibration_contract_sha256",
+    "serve_fingerprint",
+)
 #: The widest a control's bytes may miss the candidate's and still be a
 #: control, as a :class:`~fractions.Fraction` of the candidate's own bits.
 #: This is ``tessera.control.DEFAULT_MAX_RELATIVE_SLACK``, restated here
@@ -620,7 +678,23 @@ MAX_CONTROL_RELATIVE_SLACK = Fraction(1, 1000)
 #: by a fixed list so the control cannot dodge a key by omitting it: the
 #: candidate side is the card's published gold number and is gated separately.
 UNIFORM_CONTROL_EXACT_CONTRACT_KEYS = (
-    "measurement_fidelity", "calibration_contract_sha256", "teacher_evidence",
+    "measurement_fidelity",
+    "calibration_contract_sha256",
+    "teacher_evidence",
+    "teacher_payload_sha256",
+)
+UNIFORM_CONTROL_SYMMETRIC_CONTRACT_KEYS = (
+    "measurement_fidelity",
+    "calibration_contract_sha256",
+    "teacher_evidence",
+    "teacher_payload_sha256",
+    "corpus_sha256",
+    "teacher_model",
+)
+UNIFORM_CONTROL_SHA256_CONTRACT_KEYS = (
+    "calibration_contract_sha256",
+    "teacher_payload_sha256",
+    "corpus_sha256",
 )
 UNIFORM_CONTROL_CONTRACT_KEYS = (
     "n_samples",
@@ -628,10 +702,323 @@ UNIFORM_CONTROL_CONTRACT_KEYS = (
     "n_positions",
     "score_positions",
     "corpus_sha256",
+    "teacher_model",
 ) + UNIFORM_CONTROL_EXACT_CONTRACT_KEYS
 #: Which gold metric the two arms are compared on.  Both must quote the same
 #: one, and it must be a KL: the gate's whole point is the serving metric.
 UNIFORM_CONTROL_METRIC_KEYS = ("kl_mean", "kl_confident_mean")
+
+
+def compute_kl_ratio(
+    candidate: float,
+    control: float,
+) -> tuple[float | None, str, bool]:
+    """Mirror ``tessera.control.kl_verdict`` for finite non-negative KLs."""
+    beat = candidate < control
+    if control == 0:
+        if candidate == 0:
+            return None, "undefined", beat
+        return None, "unbounded", beat
+    try:
+        ratio = candidate / control
+    except OverflowError:
+        return None, "overflow", beat
+    if math.isfinite(ratio):
+        return ratio, "finite", beat
+    return None, "overflow", beat
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _nonempty_contract_value(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (Mapping, list, tuple)):
+        return bool(value)
+    return False
+
+
+def _valid_teacher_evidence(value: Any) -> bool:
+    """Require a structured teacher_evidence mapping with a valid 64-hex identifying digest."""
+    if not isinstance(value, Mapping) or not value:
+        return False
+    if "schema" in value:
+        schema = value.get("schema")
+        if not isinstance(schema, str) or not schema.strip():
+            return False
+    for key in _TEACHER_EVIDENCE_ALL_DIGEST_KEYS:
+        if key in value and not _is_sha256_hex(value.get(key)):
+            return False
+    return any(
+        _is_sha256_hex(value.get(key))
+        for key in _TEACHER_EVIDENCE_PRIMARY_DIGEST_KEYS
+    )
+
+
+_CACHED_TESSERA_NATIVE_EXTENSIONS: tuple[dict[str, Any], ...] | None = None
+
+
+def _tessera_native_extension_rows() -> tuple[dict[str, Any], ...]:
+    """Load pinned native-extension rows from the tracked pin JSON without importing tools/."""
+    global _CACHED_TESSERA_NATIVE_EXTENSIONS
+    if _CACHED_TESSERA_NATIVE_EXTENSIONS is not None:
+        return _CACHED_TESSERA_NATIVE_EXTENSIONS
+    from .schemas import strict_json_loads
+
+    pin_path = (
+        Path(__file__).resolve().parent
+        / "tessera_runtime"
+        / "tessera_serving_runtime_pin.json"
+    )
+    payload = strict_json_loads(
+        pin_path.read_text(encoding="utf-8"),
+        duplicate=lambda key: ValueError(f"serving pin repeats JSON key {key!r}"),
+        constant=lambda val: ValueError(f"serving pin has nonfinite constant {val!r}"),
+    )
+    rows = payload.get("serving_native_extensions") if isinstance(payload, Mapping) else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("serving pin carries no serving_native_extensions rows")
+    _CACHED_TESSERA_NATIVE_EXTENSIONS = tuple(dict(row) for row in rows)
+    return _CACHED_TESSERA_NATIVE_EXTENSIONS
+
+
+def _serve_manifest_fingerprint(manifest: Mapping[str, Any]) -> str:
+    """Canonical serve_fingerprint matching ``tools.serve_fingerprint.fingerprint``."""
+    from .digests import DIRECT_ASCII_LAX_DEFAULT_STR
+
+    payload = {
+        key: value
+        for key, value in manifest.items()
+        if key not in _SERVE_MANIFEST_FINGERPRINT_EXCLUDED
+    }
+    return DIRECT_ASCII_LAX_DEFAULT_STR.sha256(payload)
+
+
+_PERFORMANCE_STACK_DIRECT_KEYS = (
+    ("image", "image"),
+    ("gpu_name", "gpu_name"),
+    ("gpu_uuid", "gpu_uuid"),
+    ("gpu_count", "gpu_count"),
+    ("driver_version", "driver_version"),
+    ("compute_capability", "compute_capability"),
+    ("gpu_compute_capabilities", "gpu_compute_capabilities"),
+    ("package_versions", "package_versions"),
+    ("vllm_compilation_provenance", "vllm_compilation_provenance"),
+    ("resident_extensions", "resident_extensions"),
+    ("residency_readable", "residency_readable"),
+    ("normalized_serve_argv", "normalized_performance_argv"),
+)
+_PERFORMANCE_STACK_LISTENER_KEYS = ("base_url", "launch_host", "launch_port")
+
+
+def _performance_stack_fingerprint(manifest: Mapping[str, Any]) -> str:
+    """Canonical performance_stack_fingerprint matching ``tools.serve_fingerprint``."""
+    from .digests import DIRECT_ASCII_STRICT
+
+    listener = manifest.get("listener_binding")
+    env = manifest.get("server_process_environment")
+    payload = {dst: manifest.get(src) for dst, src in _PERFORMANCE_STACK_DIRECT_KEYS}
+    payload["server_environment"] = env.get("values") if isinstance(env, Mapping) else None
+    payload["listener"] = (
+        {k: listener.get(k) for k in _PERFORMANCE_STACK_LISTENER_KEYS}
+        if isinstance(listener, Mapping)
+        else None
+    )
+    return DIRECT_ASCII_STRICT.sha256(payload)
+
+
+def expected_native_extension_status(found: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """The pinned runtime rows projected through ``found`` resident extensions, by prefix."""
+    expected: dict[str, dict[str, Any]] = {}
+    for entry in _tessera_native_extension_rows():
+        glob_pattern = str(entry.get("filename_glob") or "")
+        names = [Path(name).name for name in found] if entry.get("match") == "basename_fnmatch" else found
+        expected[str(entry["module_name_prefix"])] = {
+            "module_name_prefix": entry["module_name_prefix"],
+            "filename_glob": entry["filename_glob"],
+            "match": entry["match"],
+            "resident": any(fnmatch.fnmatch(name, glob_pattern) for name in names),
+            "when_unavailable": {
+                mode: {"status": behaviour["status"], "decoder": behaviour["decoder"]}
+                for mode, behaviour in sorted(entry["when_unavailable"].items())
+            },
+        }
+    return expected
+
+
+def _replay_native_extension_status(manifest: Mapping[str, Any]) -> str | None:
+    """Replay ``native_extension_status`` against ``resident_extensions`` and the runtime pin."""
+    carried = manifest.get("native_extension_status")
+    if not isinstance(carried, list):
+        return "native_extension_status is not a list"
+    raw_exts = manifest.get("resident_extensions")
+    if raw_exts is not None and not isinstance(raw_exts, list):
+        return "resident_extensions is not a list"
+    try:
+        expected = expected_native_extension_status([str(name) for name in (raw_exts or ())])
+    except Exception as exc:
+        return f"native_extension_status cannot be replayed: {exc}"
+    if not all(isinstance(row, Mapping) for row in carried):
+        return "native_extension_status carries a non-object row"
+    carried_by_prefix = {row.get("module_name_prefix"): dict(row) for row in carried}
+    if len(carried_by_prefix) != len(carried) or set(carried_by_prefix) != set(expected):
+        return (
+            f"native_extension_status covers {sorted(map(str, carried_by_prefix))}, "
+            f"not exactly the pinned runtime rows {sorted(expected)}"
+        )
+    for prefix, row in carried_by_prefix.items():
+        if row != expected[prefix]:
+            return (
+                f"native_extension_status for {prefix!r} disagrees with "
+                "resident_extensions"
+            )
+    return None
+
+
+def _validate_arm_serve_manifest(
+    label: str,
+    record: Mapping[str, Any],
+) -> tuple[str | None, str | None, list[str]]:
+    """Validate an arm's embedded ``serve_manifest`` and return ``(perf_fp, image, problems)``."""
+    from .digests import DIRECT_ASCII_STRICT
+
+    metrics = record.get("metrics") if isinstance(record.get("metrics"), Mapping) else {}
+    top_manifest = record.get("serve_manifest")
+    metric_manifest = metrics.get("serve_manifest")
+    manifest: Mapping[str, Any] | None = None
+    if top_manifest is not None and metric_manifest is not None:
+        try:
+            same = DIRECT_ASCII_STRICT.text(top_manifest) == DIRECT_ASCII_STRICT.text(metric_manifest)
+        except (TypeError, ValueError):
+            same = False
+        if not same:
+            return None, None, [f"{label}: top-level and metrics serve_manifest conflict"]
+        manifest = top_manifest if isinstance(top_manifest, Mapping) else None
+    elif top_manifest is not None:
+        manifest = top_manifest if isinstance(top_manifest, Mapping) else None
+    elif metric_manifest is not None:
+        manifest = metric_manifest if isinstance(metric_manifest, Mapping) else None
+    if not isinstance(manifest, Mapping):
+        return None, None, [
+            f"{label}: missing embedded serve_manifest required for serving-stack parity"
+        ]
+
+    problems: list[str] = []
+    if manifest.get("schema") != _SERVE_MANIFEST_SCHEMA:
+        problems.append(
+            f"{label}: serve_manifest schema {manifest.get('schema')!r} != {_SERVE_MANIFEST_SCHEMA!r}"
+        )
+    recorded_serve = manifest.get("serve_fingerprint")
+    if not _is_sha256_hex(recorded_serve):
+        problems.append(f"{label}: serve_manifest has no valid serve_fingerprint")
+    else:
+        try:
+            expected_serve = _serve_manifest_fingerprint(manifest)
+        except (TypeError, ValueError) as exc:
+            problems.append(f"{label}: serve_manifest cannot be canonicalized: {exc}")
+        else:
+            if recorded_serve != expected_serve:
+                problems.append(f"{label}: serve_manifest serve_fingerprint is stale or tampered")
+        if record.get("serve_fingerprint") != recorded_serve:
+            problems.append(
+                f"{label}: record serve_fingerprint differs from its embedded serve_manifest"
+            )
+
+    recorded_perf = manifest.get("performance_stack_fingerprint")
+    valid_perf: str | None = None
+    if not _is_sha256_hex(recorded_perf):
+        problems.append(f"{label}: serve_manifest has no valid performance_stack_fingerprint")
+    else:
+        try:
+            expected_perf = _performance_stack_fingerprint(manifest)
+        except (TypeError, ValueError) as exc:
+            problems.append(
+                f"{label}: serve_manifest performance_stack_payload cannot be canonicalized: {exc}"
+            )
+        else:
+            if recorded_perf != expected_perf:
+                problems.append(
+                    f"{label}: serve_manifest performance_stack_fingerprint is stale or tampered"
+                )
+            else:
+                valid_perf = str(recorded_perf)
+        for src_name, src_val in (
+            ("performance_stack_fingerprint", record.get("performance_stack_fingerprint")),
+            ("metrics.performance_stack_fingerprint", metrics.get("performance_stack_fingerprint")),
+        ):
+            if src_val is not None and src_val != recorded_perf:
+                problems.append(
+                    f"{label}: {src_name} differs from embedded serve_manifest"
+                )
+
+    ext_problem = _replay_native_extension_status(manifest)
+    if ext_problem is not None:
+        problems.append(f"{label}: {ext_problem}")
+    if manifest.get("residency_readable") is not True:
+        problems.append(
+            f"{label}: serve_manifest residency_readable is not true; the server's "
+            "resident extensions were not observed")
+
+    raw_image = manifest.get("image")
+    image: str | None = None
+    if not isinstance(raw_image, str) or not raw_image.strip():
+        problems.append(f"{label}: serve_manifest carries no serving container image")
+    else:
+        image = raw_image.strip()
+    return valid_perf, image, problems
+
+
+def _replay_candidate_gold_kl(
+    slot: str,
+    card: Mapping[str, Any],
+    *,
+    model_dir: str | os.PathLike | None = None,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Replay the card's candidate ``gold.kl`` slot in full before trusting it as arm A."""
+    gold = (card.get("slots") or {}).get("gold.kl")
+    if not isinstance(gold, Mapping):
+        return [
+            f"{slot}: the card carries no gold.kl record, so the candidate "
+            "arm has nothing to be. The candidate leg of this comparison is "
+            "the artifact's own gold KL, not a number handed to the card."
+        ]
+    problems: list[str] = []
+    if gold.get("slot") not in (None, "gold.kl"):
+        problems.append(
+            f"{slot}: candidate gold.kl declares slot {gold.get('slot')!r}"
+        )
+    if gold.get("passed") is not True:
+        problems.append(
+            f"{slot}: candidate gold.kl did not pass (passed={gold.get('passed')!r}); "
+            "a failed gold.kl record cannot serve as the candidate arm"
+        )
+    expected_sha = (
+        checkpoint_snapshot.get("model_sha")
+        if isinstance(checkpoint_snapshot, Mapping) and checkpoint_snapshot.get("model_sha")
+        else card.get("model_sha")
+    )
+    gold_sha = gold.get("model_sha")
+    if not _is_sha256_hex(gold_sha):
+        problems.append(f"{slot}: candidate gold.kl carries no valid model_sha")
+    elif _is_sha256_hex(expected_sha) and gold_sha != expected_sha:
+        problems.append(
+            f"{slot}: candidate gold.kl model_sha {str(gold_sha)[:12]} != "
+            f"artifact {str(expected_sha)[:12]}"
+        )
+    for item in _gold_replay(
+        "gold.kl",
+        gold,
+        card=card,
+        model_dir=model_dir,
+        checkpoint_snapshot=checkpoint_snapshot,
+    ):
+        problems.append(f"{slot}: candidate gold.kl: {item.split(': ', 1)[-1]}")
+    return problems
 
 
 def _positive_int(value: Any) -> int | None:
@@ -640,15 +1027,65 @@ def _positive_int(value: Any) -> int | None:
     return value
 
 
+def _whole_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def _finite_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _format_fraction_fixed(value: Fraction, decimals: int) -> str:
+    """Format a non-negative Fraction to fixed decimal places without float overflow."""
+    scale = 10 ** decimals
+    scaled = abs(value) * scale
+    num, den = scaled.numerator, scaled.denominator
+    whole, rem = divmod(num, den)
+    twice = rem * 2
+    if twice > den or (twice == den and whole % 2 == 1):
+        whole += 1
+    if decimals == 0:
+        return str(whole)
+    integer_part, frac_part = divmod(whole, scale)
+    return f"{integer_part}.{frac_part:0{decimals}d}"
+
+
+def _fraction_to_finite_float(value: Fraction) -> float | None:
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
     return out if math.isfinite(out) else None
 
 
 def _close(a: float, b: float, *, rel: float = 1e-9) -> bool:
     return math.isclose(a, b, rel_tol=rel, abs_tol=0.0)
+
+
+def _byte_match_integers(match: Any) -> tuple[int, int, int, Fraction, str] | None:
+    if not isinstance(match, Mapping):
+        return None
+    candidate = _positive_int(match.get("candidate_bits"))
+    control = _positive_int(match.get("control_bits"))
+    if candidate is None or control is None:
+        return None
+    slack_bits = control - candidate
+    relative = Fraction(abs(slack_bits), candidate)
+    if slack_bits > 0:
+        fatter = "control"
+    elif slack_bits < 0:
+        fatter = "candidate"
+    else:
+        fatter = "neither"
+    return candidate, control, slack_bits, relative, fatter
 
 
 def _replay_byte_match(
@@ -680,7 +1117,8 @@ def _replay_byte_match(
     if (
         not isinstance(tolerance, (list, tuple))
         or len(tolerance) != 2
-        or any(_positive_int(part) is None for part in tolerance)
+        or _whole_int(tolerance[0]) is None
+        or _positive_int(tolerance[1]) is None
     ):
         return [
             f"{slot}: byte match declares no [numerator, denominator] "
@@ -690,8 +1128,8 @@ def _replay_byte_match(
     if tolerance > MAX_CONTROL_RELATIVE_SLACK:
         problems.append(
             f"{slot}: the control widened its own tolerance to "
-            f"{float(tolerance) * 100:.4f}%, over the "
-            f"{float(MAX_CONTROL_RELATIVE_SLACK) * 100:.4f}% a control may be. "
+            f"{_format_fraction_fixed(tolerance * 100, 4)}%, over the "
+            f"{_format_fraction_fixed(MAX_CONTROL_RELATIVE_SLACK * 100, 4)}% a control may be. "
             "Two arms that differ by more than that are two products, not an "
             "arm and its control."
         )
@@ -700,12 +1138,15 @@ def _replay_byte_match(
     slack_bits = control - candidate
     relative = Fraction(abs(slack_bits), candidate)
     matched = relative <= tolerance
+    expected_fatter = (
+        "control" if slack_bits > 0 else ("candidate" if slack_bits < 0 else "neither")
+    )
     carried = match.get("byte_matched")
-    if carried is not None and bool(carried) is not matched:
+    if carried is not None and (type(carried) is not bool or carried is not matched):
         problems.append(
             f"{slot}: the block claims byte_matched={carried!r} but its own "
             f"integers replay to {matched} "
-            f"({int(slack_bits)} bits apart, {float(relative) * 1e6:.1f} ppm)"
+            f"({int(slack_bits)} bits apart, {_format_fraction_fixed(relative * 1_000_000, 1)} ppm)"
         )
     carried_slack = match.get("slack_bits")
     if carried_slack is not None and (
@@ -717,19 +1158,42 @@ def _replay_byte_match(
             f"{slot}: slack_bits={carried_slack!r} but control_bits - "
             f"candidate_bits = {int(slack_bits)}"
         )
-    for key, bits in (("candidate_bpp", candidate), ("control_bpp", control)):
-        reported = _finite_float(match.get(key))
-        if reported is not None and not _close(reported, bits / params):
-            problems.append(
-                f"{slot}: {key}={reported!r} but {bits} bits over {params} "
-                f"parameters is {bits / params!r}"
+    carried_fatter = match.get("fatter_arm")
+    if carried_fatter is not None and carried_fatter != expected_fatter:
+        problems.append(
+            f"{slot}: fatter_arm={carried_fatter!r} but integer bit counts "
+            f"say {expected_fatter!r}"
+        )
+    carried_ppm = match.get("relative_slack_ppm")
+    if carried_ppm is not None:
+        reported_ppm = _finite_float(carried_ppm)
+        expected_ppm = _fraction_to_finite_float(relative * 1_000_000)
+        if reported_ppm is None or expected_ppm is None or not _close(reported_ppm, expected_ppm):
+            expected_text = (
+                repr(expected_ppm)
+                if expected_ppm is not None
+                else repr(_format_fraction_fixed(relative * 1_000_000, 1))
             )
+            problems.append(
+                f"{slot}: relative_slack_ppm={carried_ppm!r} but "
+                f"{abs(int(slack_bits))} / {candidate} * 1e6 = {expected_text}"
+            )
+    for key, bits in (("candidate_bpp", candidate), ("control_bpp", control)):
+        raw_bpp = match.get(key)
+        if raw_bpp is not None:
+            reported = _finite_float(raw_bpp)
+            expected_bpp = _fraction_to_finite_float(Fraction(bits, params))
+            if reported is None or expected_bpp is None or not _close(reported, expected_bpp):
+                problems.append(
+                    f"{slot}: {key}={raw_bpp!r} but {bits} bits over {params} "
+                    f"parameters is {expected_bpp!r}"
+                )
     if not matched:
         problems.append(
             f"{slot}: the arms are NOT byte-matched — the control weighs "
             f"{control} bits against the candidate's {candidate}, "
-            f"{float(relative) * 100:.4f}% apart, over the "
-            f"{float(tolerance) * 100:.4f}% a control may be. The "
+            f"{_format_fraction_fixed(relative * 100, 4)}% apart, over the "
+            f"{_format_fraction_fixed(tolerance * 100, 4)}% a control may be. The "
             f"{'control' if slack_bits > 0 else 'candidate'} arm is the fatter "
             "one, so the comparison would price those bytes as quality."
         )
@@ -844,18 +1308,89 @@ def _replay_control_arms(
             f"{slot}: control arm: measured by {arm.get('tool')!r} but the "
             f"candidate by {gold_tool!r} — two evaluators are two metrics"
         )
+    from .digests import DIRECT_ASCII_STRICT
+
+    gold_perf_fp, gold_image, gold_sm_problems = _validate_arm_serve_manifest(
+        f"{slot}: candidate gold.kl", gold
+    )
+    arm_perf_fp, arm_image, arm_sm_problems = _validate_arm_serve_manifest(
+        f"{slot}: control arm", arm
+    )
+    problems.extend(gold_sm_problems)
+    problems.extend(arm_sm_problems)
+    if (
+        gold_perf_fp is not None
+        and arm_perf_fp is not None
+        and gold_perf_fp != arm_perf_fp
+    ):
+        problems.append(
+            f"{slot}: serving stack mismatch: candidate performance_stack_fingerprint "
+            f"{gold_perf_fp[:12]} != control {arm_perf_fp[:12]} — both arms must "
+            "run on the same numeric serving stack"
+        )
+    if gold_image is not None and arm_image is not None and gold_image != arm_image:
+        problems.append(
+            f"{slot}: serving image mismatch: candidate image {gold_image!r} != "
+            f"control image {arm_image!r}"
+        )
+
     for contract_key in UNIFORM_CONTROL_CONTRACT_KEYS:
-        if contract_key not in gold_metrics:
+        symmetric = contract_key in UNIFORM_CONTROL_SYMMETRIC_CONTRACT_KEYS
+        in_gold = contract_key in gold_metrics
+        in_arm = contract_key in arm_metrics
+        if symmetric:
+            if not in_gold and not in_arm:
+                continue
+        elif not in_gold:
             continue
         want = gold_metrics.get(contract_key)
         got = arm_metrics.get(contract_key)
-        same = got == want
-        if contract_key in UNIFORM_CONTROL_EXACT_CONTRACT_KEYS:
-            from .digests import DIRECT_ASCII_STRICT
-
+        if contract_key in UNIFORM_CONTROL_SHA256_CONTRACT_KEYS:
+            if not (in_gold and in_arm and _is_sha256_hex(want) and _is_sha256_hex(got) and got == want):
+                problems.append(
+                    f"{slot}: control arm: missing, malformed, or different {contract_key}; "
+                    "the arms did not run the same measurement contract"
+                )
+            continue
+        if contract_key == "teacher_evidence":
             try:
-                same = (contract_key in arm_metrics
-                        and DIRECT_ASCII_STRICT.text(got) == DIRECT_ASCII_STRICT.text(want))
+                same = (
+                    in_gold
+                    and in_arm
+                    and _valid_teacher_evidence(want)
+                    and _valid_teacher_evidence(got)
+                    and DIRECT_ASCII_STRICT.text(got) == DIRECT_ASCII_STRICT.text(want)
+                )
+            except (TypeError, ValueError):
+                same = False
+            if not same:
+                problems.append(
+                    f"{slot}: control arm: missing, malformed, digestless, or different {contract_key}; "
+                    "the arms did not run the same measurement contract"
+                )
+            continue
+        if contract_key == "teacher_model":
+            if not (
+                in_gold
+                and in_arm
+                and isinstance(want, str)
+                and bool(want.strip())
+                and isinstance(got, str)
+                and got == want
+            ):
+                problems.append(
+                    f"{slot}: control arm: missing or different {contract_key}; "
+                    "the arms did not run the same measurement contract"
+                )
+            continue
+        same = in_gold and in_arm and got == want
+        if contract_key in UNIFORM_CONTROL_EXACT_CONTRACT_KEYS:
+            try:
+                same = (
+                    in_gold
+                    and in_arm
+                    and DIRECT_ASCII_STRICT.text(got) == DIRECT_ASCII_STRICT.text(want)
+                )
             except (TypeError, ValueError):
                 same = False
         if not same:
@@ -869,6 +1404,42 @@ def _replay_control_arms(
                 f"candidate's gold.kl says {want!r} — the arms did not run "
                 "the same measurement contract"
             )
+
+    has_teacher = (
+        (
+            "teacher_evidence" in gold_metrics
+            and "teacher_evidence" in arm_metrics
+            and _valid_teacher_evidence(gold_metrics.get("teacher_evidence"))
+            and _valid_teacher_evidence(arm_metrics.get("teacher_evidence"))
+        )
+        or (
+            _is_sha256_hex(gold_metrics.get("teacher_payload_sha256"))
+            and _is_sha256_hex(arm_metrics.get("teacher_payload_sha256"))
+            and gold_metrics.get("teacher_payload_sha256") == arm_metrics.get("teacher_payload_sha256")
+        )
+    )
+    if not has_teacher:
+        problems.append(
+            f"{slot}: both arms must carry matching digest-bearing teacher identity "
+            "(teacher_evidence with valid 64-hex digest or teacher_payload_sha256)"
+        )
+    has_calibration = (
+        (
+            _is_sha256_hex(gold_metrics.get("calibration_contract_sha256"))
+            and _is_sha256_hex(arm_metrics.get("calibration_contract_sha256"))
+            and gold_metrics.get("calibration_contract_sha256") == arm_metrics.get("calibration_contract_sha256")
+        )
+        or (
+            _is_sha256_hex(gold_metrics.get("corpus_sha256"))
+            and _is_sha256_hex(arm_metrics.get("corpus_sha256"))
+            and gold_metrics.get("corpus_sha256") == arm_metrics.get("corpus_sha256")
+        )
+    )
+    if not has_calibration:
+        problems.append(
+            f"{slot}: both arms must carry matching non-null calibration identity "
+            "(calibration_contract_sha256 or corpus_sha256)"
+        )
     return problems
 
 
@@ -879,6 +1450,7 @@ def _verify_uniform_control_override(
     card: Mapping[str, Any],
     model_dir: str | os.PathLike | None,
     ratio: float | None,
+    ratio_status: str = "finite",
 ) -> tuple[bool, list[str]]:
     """Is this override a deliberate act, bound to this artifact and verdict?
 
@@ -922,44 +1494,1150 @@ def _verify_uniform_control_override(
     # downloaded artifacts wherever they land, and a stamp that stops verifying
     # when the directory moves is a stamp bound to a path, not to the card.
     # What binds the override to THIS card is below: model_sha and the ratio.
-    forgiven = _finite_float(override.get("candidate_over_control"))
-    if forgiven is None or ratio is None or not _close(forgiven, ratio):
-        problems.append(
-            f"{slot}: override forgives a "
-            f"{override.get('candidate_over_control')!r}x loss but the record "
-            f"states {ratio!r}x — an override does not survive a "
-            "re-measurement"
-        )
+    if ratio_status == "finite":
+        forgiven = _finite_float(override.get("candidate_over_control"))
+        if forgiven is None or ratio is None or not _close(forgiven, ratio):
+            problems.append(
+                f"{slot}: override forgives a "
+                f"{override.get('candidate_over_control')!r}x loss but the record "
+                f"states {ratio!r}x — an override does not survive a "
+                "re-measurement"
+            )
+    else:
+        if (
+            override.get("candidate_over_control") is not None
+            or override.get("candidate_over_control_status") != ratio_status
+        ):
+            problems.append(
+                f"{slot}: override ratio/status "
+                f"({override.get('candidate_over_control')!r}, "
+                f"{override.get('candidate_over_control_status')!r}) disagrees "
+                f"with {ratio_status!r} loss — an override does not survive a "
+                "re-measurement"
+            )
     return (not problems), problems
 
 
-def _verify_uniform_control_record(
+def extract_receipt_checkpoint_binding(
+    payload: Any,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return ``(model_sha, weight_content_sha256, tessera_serving_manifest_sha256, error)``."""
+    if not isinstance(payload, Mapping):
+        return None, None, None, "measurement record is not an object"
+    model_shas: list[str] = []
+    weight_shas: list[str] = []
+    manifest_shas: list[str] = []
+    metrics = payload.get("metrics") if isinstance(payload.get("metrics"), Mapping) else {}
+    serve_manifest = payload.get("serve_manifest")
+    if not isinstance(serve_manifest, Mapping) and isinstance(metrics.get("serve_manifest"), Mapping):
+        serve_manifest = metrics.get("serve_manifest")
+    serve_manifest = serve_manifest if isinstance(serve_manifest, Mapping) else {}
+    extra = serve_manifest.get("extra") if isinstance(serve_manifest.get("extra"), Mapping) else {}
+    ckpt_id = (
+        serve_manifest.get("checkpoint_identity")
+        if isinstance(serve_manifest.get("checkpoint_identity"), Mapping) else {}
+    )
+    served_artifact = (
+        serve_manifest.get("served_artifact")
+        if isinstance(serve_manifest.get("served_artifact"), Mapping) else {}
+    )
+    artifact_binding = (
+        serve_manifest.get("artifact_binding")
+        if isinstance(serve_manifest.get("artifact_binding"), Mapping) else {}
+    )
+    for src_name, raw_val in (
+        ("model_sha", payload.get("model_sha")),
+        ("serve_manifest.checkpoint_identity.model_sha", ckpt_id.get("model_sha")),
+        ("serve_manifest.served_artifact.model_sha", served_artifact.get("model_sha")),
+        ("serve_manifest.artifact_binding.model_sha", artifact_binding.get("model_sha")),
+    ):
+        if raw_val is not None:
+            if not _is_sha256_hex(raw_val):
+                return None, None, None, f"malformed {src_name} ({raw_val!r})"
+            model_shas.append(str(raw_val))
+    for src_name, raw_val in (
+        ("weight_content_sha256", payload.get("weight_content_sha256")),
+        ("metrics.weight_content_sha256", metrics.get("weight_content_sha256")),
+        ("serve_manifest.weight_content_sha256", serve_manifest.get("weight_content_sha256")),
+        ("serve_manifest.checkpoint_identity.weight_content_sha256", ckpt_id.get("weight_content_sha256")),
+        ("serve_manifest.extra.weight_content_sha256", extra.get("weight_content_sha256")),
+    ):
+        if raw_val is not None:
+            if not _is_sha256_hex(raw_val):
+                return None, None, None, f"malformed {src_name} ({raw_val!r})"
+            weight_shas.append(str(raw_val))
+    for src_name, raw_val in (
+        ("tessera_serving_manifest_sha256", payload.get("tessera_serving_manifest_sha256")),
+        ("metrics.tessera_serving_manifest_sha256", metrics.get("tessera_serving_manifest_sha256")),
+        ("serve_manifest.tessera_serving_manifest_sha256", serve_manifest.get("tessera_serving_manifest_sha256")),
+        ("serve_manifest.checkpoint_identity.tessera_serving_manifest_sha256", ckpt_id.get("tessera_serving_manifest_sha256")),
+        ("serve_manifest.extra.tessera_serving_manifest_sha256", extra.get("tessera_serving_manifest_sha256")),
+    ):
+        if raw_val is not None:
+            if not _is_sha256_hex(raw_val):
+                return None, None, None, f"malformed {src_name} ({raw_val!r})"
+            manifest_shas.append(str(raw_val))
+    if len(set(model_shas)) > 1:
+        return None, None, None, "conflicting model_sha values inside measurement receipt"
+    if len(set(weight_shas)) > 1:
+        return None, None, None, "conflicting weight_content_sha256 values inside measurement receipt"
+    if len(set(manifest_shas)) > 1:
+        return None, None, None, "conflicting tessera_serving_manifest_sha256 values inside measurement receipt"
+    return (
+        model_shas[0] if model_shas else None,
+        weight_shas[0] if weight_shas else None,
+        manifest_shas[0] if manifest_shas else None,
+        None,
+    )
+
+
+def gold_arm_kls(
+    record: Mapping[str, Any],
+    card: Mapping[str, Any],
+) -> tuple[float | None, float | None]:
+    """Return authoritative ``(candidate_gold_kl, control_arm_kl)`` for the declared metric key."""
+    metrics = record.get("metrics")
+    key = metrics.get("gold_metric_key") if isinstance(metrics, Mapping) else None
+    if key not in UNIFORM_CONTROL_METRIC_KEYS:
+        return None, None
+    gold = (card.get("slots") or {}).get("gold.kl")
+    gold_metrics = gold.get("metrics") if isinstance(gold, Mapping) else None
+    gold_value = _finite_float(gold_metrics.get(key)) if isinstance(gold_metrics, Mapping) else None
+    arm = record.get("control_arm")
+    arm_metrics = arm.get("metrics") if isinstance(arm, Mapping) else None
+    arm_value = _finite_float(arm_metrics.get(key)) if isinstance(arm_metrics, Mapping) else None
+    return gold_value, arm_value
+
+
+def parse_uniform_control_block(
+    block: Any,
+) -> tuple[Mapping[str, Any], Any, str | None]:
+    """Extract ``(control, match, layout_error)`` from a uniform-control block.
+
+    Supports both ``tessera.uniform_control.v1`` producer layouts:
+    - ``tessera.control.control_block()``: ``control`` mapping with nested
+      ``match`` object and no top-level ``match`` or verify-report checkpoint keys.
+    - ``python -m tessera.uniform_control verify --report``: top-level
+      ``match`` object and no ``control`` wrapper.
+
+    Hybrid or conflicting blocks and non-object ``control``/``match`` fields
+    fail closed with a non-empty ``layout_error``.
+    """
+    if not isinstance(block, Mapping):
+        return {}, None, None
+    has_control = "control" in block
+    has_match = "match" in block
+    if has_control and has_match:
+        return (
+            {},
+            None,
+            "the control block carries both 'control' and top-level 'match' "
+            "(ambiguous uniform_control block layout)",
+        )
+    if has_control and ("candidate_checkpoint" in block or "control_checkpoint" in block):
+        return (
+            {},
+            None,
+            "the control block carries both 'control' and verify --report "
+            "checkpoint fields (ambiguous uniform_control block layout)",
+        )
+    if has_control:
+        control = block.get("control")
+        if not isinstance(control, Mapping):
+            return (
+                {},
+                None,
+                f"the control block 'control' field is not an object "
+                f"({type(control).__name__})",
+            )
+        nested_match = control.get("match")
+        if not isinstance(nested_match, Mapping):
+            return (
+                {},
+                None,
+                f"the control block 'control.match' field is not an object "
+                f"({type(nested_match).__name__})",
+            )
+        return control, nested_match, None
+    if has_match:
+        match = block.get("match")
+        if not isinstance(match, Mapping):
+            return (
+                {},
+                None,
+                f"the control block top-level 'match' field is not an object "
+                f"({type(match).__name__})",
+            )
+        return {}, match, None
+    return {}, None, None
+
+
+def is_verify_report_block(block: Any) -> bool:
+    """True when ``block`` uses ``tessera.uniform_control verify --report`` layout."""
+    return (
+        isinstance(block, Mapping)
+        and "match" in block
+        and "control" not in block
+    )
+
+
+def stat_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        int(st.st_ctime_ns),
+    )
+
+
+def _open_dir_nofollow(root: Path, *, where: str) -> tuple[int, tuple[int, int]]:
+    try:
+        before = os.lstat(root)
+    except OSError as exc:
+        raise ValueError(f"{where}: cannot open directory {root}: {exc}") from exc
+    if not stat.S_ISDIR(before.st_mode):
+        raise ValueError(f"{where}: checkpoint root must be a real directory: {root}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        dir_fd = os.open(root, flags)
+    except OSError as exc:
+        raise ValueError(f"{where}: cannot open directory {root}: {exc}") from exc
+    opened = os.fstat(dir_fd)
+    if not stat.S_ISDIR(opened.st_mode) or (
+        (int(opened.st_dev), int(opened.st_ino)) != (int(before.st_dev), int(before.st_ino))
+    ):
+        os.close(dir_fd)
+        raise ValueError(f"{where}: directory changed while opening: {root}")
+    return dir_fd, (int(opened.st_dev), int(opened.st_ino))
+
+
+def _read_regular_in_dir(
+    dir_fd: int,
+    filename: str,
+    *,
+    max_bytes: int,
+    where: str,
+    allow_symlinks: bool = False,
+    frozen_file: Mapping[str, Any] | None = None,
+) -> tuple[bytes, tuple[int, int, int, int, int] | None]:
+    if frozen_file is not None:
+        raw = frozen_file["read_bytes"](max_bytes=max_bytes)
+        return bytes(raw), frozen_file.get("stat")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | (0 if allow_symlinks else getattr(os, "O_NOFOLLOW", 0))
+    )
+    try:
+        fd = os.open(filename, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"{where}: cannot open {filename}: {exc}") from exc
+    try:
+        st1 = os.fstat(fd)
+        if not stat.S_ISREG(st1.st_mode):
+            raise ValueError(f"{where}: {filename} is not a regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(1 << 20, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        st2 = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if total > max_bytes:
+        raise ValueError(f"{where}: {filename} exceeds {max_bytes // (1024 * 1024)} MiB")
+    sig = stat_signature(st1)
+    if stat_signature(st2) != sig or total != int(st1.st_size):
+        raise ValueError(f"{where}: {filename} changed while reading")
+    try:
+        cur = os.stat(filename, dir_fd=dir_fd, follow_symlinks=allow_symlinks)
+    except OSError as exc:
+        raise ValueError(f"{where}: {filename} disappeared during read: {exc}") from exc
+    if not stat.S_ISREG(cur.st_mode) or stat_signature(cur) != sig:
+        raise ValueError(f"{where}: {filename} replaced during read")
+    return b"".join(chunks), sig
+
+
+def _compress_manifest_gzip(raw: bytes) -> bytes:
+    return gzip.compress(raw, compresslevel=9, mtime=0)
+
+
+def _encode_manifest_gzip_b64(raw: bytes) -> str:
+    return base64.b64encode(_compress_manifest_gzip(raw)).decode("ascii")
+
+
+def _gunzip_manifest_bytes(compressed: bytes, *, where: str) -> bytes:
+    if not isinstance(compressed, (bytes, bytearray)) or not compressed:
+        raise ValueError(f"{where}: compressed control manifest bytes must be non-empty")
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(bytes(compressed)), mode="rb") as stream:
+            while total <= _MANIFEST_MAX_BYTES:
+                chunk = stream.read(min(1 << 20, _MANIFEST_MAX_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+    except (zlib.error, gzip.BadGzipFile, EOFError, OSError, ValueError) as exc:
+        raise ValueError(f"{where}: cannot gunzip control manifest bytes: {exc}") from exc
+    if total > _MANIFEST_MAX_BYTES:
+        raise ValueError(
+            f"{where}: decompressed control manifest exceeds {_MANIFEST_MAX_BYTES // (1024 * 1024)} MiB"
+        )
+    return b"".join(chunks)
+
+
+def _decode_manifest_gzip_b64(encoded: Any, *, where: str) -> bytes:
+    if not isinstance(encoded, str) or not encoded or not encoded.isascii():
+        raise ValueError(f"{where}: control_manifest_gzip_b64 must be a non-empty ASCII string")
+    max_b64 = (_MANIFEST_MAX_BYTES * 4) // 3 + 1024
+    if len(encoded) > max_b64:
+        raise ValueError(f"{where}: control_manifest_gzip_b64 exceeds maximum encoded size")
+    try:
+        compressed = base64.b64decode(encoded.encode("ascii"), validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError(f"{where}: malformed control_manifest_gzip_b64: {exc}") from exc
+    return _gunzip_manifest_bytes(compressed, where=where)
+
+
+def _parse_serving_manifest_bytes(
+    raw: bytes,
+    *,
+    where: str,
+) -> dict[str, Any]:
+    """Parse and replay wire bits, params, logical data shapes, slices, and rungs from raw bytes."""
+    from .digests import bytes_sha256hex
+    from .schemas import strict_json_loads
+
+    manifest_sha256 = bytes_sha256hex(raw)
+    try:
+        manifest = strict_json_loads(
+            raw.decode("utf-8"),
+            duplicate=lambda key: ValueError(
+                f"{where}: duplicate JSON key {key!r} in {TESSERA_SERVING_MANIFEST_FILENAME}"
+            ),
+            constant=lambda value: ValueError(
+                f"{where}: nonfinite JSON constant {value!r} in {TESSERA_SERVING_MANIFEST_FILENAME}"
+            ),
+        )
+    except (UnicodeError, ValueError, TypeError) as exc:
+        raise ValueError(
+            f"{where}: malformed {TESSERA_SERVING_MANIFEST_FILENAME}: {exc}"
+        ) from exc
+    if not isinstance(manifest, Mapping):
+        raise ValueError(
+            f"{where}: {TESSERA_SERVING_MANIFEST_FILENAME} must be a JSON object"
+        )
+    modules = manifest.get("modules")
+    if not isinstance(modules, Mapping) or not modules:
+        raise ValueError(
+            f"{where}: {TESSERA_SERVING_MANIFEST_FILENAME} carries no modules"
+        )
+
+    tensor_bits: dict[str, int] = {}
+    tensor_cols: dict[str, int] = {}
+    tensor_covered_rows: dict[str, int] = {}
+    tensor_source_rows: dict[str, int] = {}
+    tensor_missing_source_rows: dict[str, bool] = {}
+    tensor_slices: dict[str, list[tuple[int, int]]] = {}
+    tensor_role_counts: dict[str, int] = {}
+    shape_counts: dict[tuple[int, int], int] = {}
+    encoded_params = 0
+    grid_rungs: set[tuple[str | None, int | None]] = set()
+    for mod_name, mod in modules.items():
+        if not isinstance(mod, Mapping):
+            raise ValueError(f"{where}: module {mod_name!r} is not an object")
+        roles = mod.get("roles")
+        if not isinstance(roles, list) or not roles:
+            raise ValueError(f"{where}: module {mod_name!r} carries no roles")
+        for role in roles:
+            if not isinstance(role, Mapping):
+                raise ValueError(f"{where}: module {mod_name!r} has a non-object role")
+            tensor = role.get("tensor")
+            if not isinstance(tensor, str) or not tensor.strip():
+                raise ValueError(
+                    f"{where}: module {mod_name!r} has a role without a tensor name"
+                )
+            wire_bytes = _positive_int(role.get("wire_bytes"))
+            if wire_bytes is None:
+                raise ValueError(
+                    f"{where}: role {tensor!r} has invalid wire_bytes "
+                    f"{role.get('wire_bytes')!r}"
+                )
+            rows = _positive_int(role.get("rows"))
+            cols = _positive_int(role.get("cols"))
+            if rows is None or cols is None:
+                raise ValueError(
+                    f"{where}: role {tensor!r} has invalid encoded shape "
+                    f"({role.get('rows')!r}, {role.get('cols')!r})"
+                )
+            if tensor in tensor_cols and tensor_cols[tensor] != cols:
+                raise ValueError(
+                    f"{where}: tensor {tensor!r} has inconsistent cols "
+                    f"{tensor_cols[tensor]} vs {cols}"
+                )
+            has_slice_meta = any(
+                key in role and role.get(key) is not None
+                for key in ("row_offset", "source_rows", "padding_rows")
+            )
+            row_offset = _whole_int(
+                role.get("row_offset") if role.get("row_offset") is not None else 0
+            )
+            padding_rows = _whole_int(
+                role.get("padding_rows") if role.get("padding_rows") is not None else 0
+            )
+            if row_offset is None or padding_rows is None:
+                raise ValueError(
+                    f"{where}: role {tensor!r} has invalid slice metadata "
+                    f"(row_offset={role.get('row_offset')!r}, "
+                    f"padding_rows={role.get('padding_rows')!r})"
+                )
+            if rows <= padding_rows:
+                raise ValueError(
+                    f"{where}: role {tensor!r} has rows={rows} <= padding_rows={padding_rows}"
+                )
+            actual_rows = rows - padding_rows
+            raw_source_rows = role.get("source_rows")
+            if raw_source_rows is None:
+                if padding_rows > 0 or row_offset > 0:
+                    raise ValueError(
+                        f"{where}: padded/offset role {tensor!r} "
+                        f"(row_offset={row_offset}, padding_rows={padding_rows}) "
+                        "requires explicit positive source_rows"
+                    )
+                tensor_missing_source_rows[tensor] = True
+            else:
+                src_rows = _positive_int(raw_source_rows)
+                if src_rows is None:
+                    raise ValueError(
+                        f"{where}: role {tensor!r} has invalid source_rows {raw_source_rows!r}"
+                    )
+                if tensor in tensor_source_rows and tensor_source_rows[tensor] != src_rows:
+                    raise ValueError(
+                        f"{where}: tensor {tensor!r} has inconsistent source_rows "
+                        f"{tensor_source_rows[tensor]} vs {src_rows}"
+                    )
+                tensor_source_rows[tensor] = src_rows
+            if has_slice_meta:
+                if tensor in tensor_role_counts and tensor not in tensor_slices:
+                    raise ValueError(
+                        f"{where}: tensor {tensor!r} mixes sliced and unsliced roles"
+                    )
+                tensor_slices.setdefault(tensor, []).append((row_offset, row_offset + actual_rows))
+            elif tensor in tensor_slices:
+                raise ValueError(
+                    f"{where}: tensor {tensor!r} mixes sliced and unsliced roles"
+                )
+            tensor_role_counts[tensor] = tensor_role_counts.get(tensor, 0) + 1
+            tensor_bits[tensor] = tensor_bits.get(tensor, 0) + wire_bytes * 8
+            tensor_covered_rows[tensor] = tensor_covered_rows.get(tensor, 0) + actual_rows
+            tensor_cols[tensor] = cols
+            encoded_params += rows * cols
+            shape_counts[(rows, cols)] = shape_counts.get((rows, cols), 0) + 1
+            raw_grid = role.get("grid") if "grid" in role else mod.get("grid")
+            raw_q256 = role.get("q256") if "q256" in role else mod.get("q256")
+            norm_grid: str | None
+            if raw_grid is None:
+                norm_grid = None
+            elif isinstance(raw_grid, str) and raw_grid.strip():
+                norm_grid = raw_grid.strip()
+            else:
+                raise ValueError(
+                    f"{where}: role {tensor!r} has invalid grid {raw_grid!r}"
+                )
+            norm_q256: int | None
+            if raw_q256 is None:
+                norm_q256 = None
+            else:
+                norm_q256 = _positive_int(raw_q256)
+                if norm_q256 is None:
+                    raise ValueError(
+                        f"{where}: role {tensor!r} has invalid q256 {raw_q256!r}"
+                    )
+            grid_rungs.add((norm_grid, norm_q256))
+
+    if not tensor_bits:
+        raise ValueError(
+            f"{where}: {TESSERA_SERVING_MANIFEST_FILENAME} carries no tensors"
+        )
+    for tensor, count in tensor_role_counts.items():
+        if count > 1:
+            if tensor not in tensor_slices:
+                raise ValueError(
+                    f"{where}: tensor {tensor!r} has {count} duplicate roles without slice metadata"
+                )
+            if tensor not in tensor_source_rows or tensor_missing_source_rows.get(tensor):
+                raise ValueError(
+                    f"{where}: sliced tensor {tensor!r} requires explicit positive source_rows on every role"
+                )
+    for tensor, spans in tensor_slices.items():
+        cursor = 0
+        for start, end in sorted(spans):
+            if start != cursor:
+                raise ValueError(
+                    f"{where}: tensor {tensor!r} slice coverage gap/overlap at row {cursor} "
+                    f"(got [{start}, {end}))"
+                )
+            cursor = end
+        expected_src = tensor_source_rows.get(tensor)
+        if expected_src is not None and cursor != expected_src:
+            raise ValueError(
+                f"{where}: tensor {tensor!r} slices cover {cursor} rows != "
+                f"source_rows {expected_src}"
+            )
+        tensor_covered_rows[tensor] = cursor
+
+    tensor_shapes = {
+        t: (tensor_covered_rows[t], tensor_cols[t])
+        for t in tensor_bits
+    }
+    covered_source_params = sum(r * c for r, c in tensor_shapes.values())
+    total_bits = sum(tensor_bits.values())
+    totals = manifest.get("totals")
+    if isinstance(totals, Mapping):
+        if totals.get("quantized_params") is not None:
+            declared_params = _positive_int(totals.get("quantized_params"))
+            if declared_params != encoded_params:
+                raise ValueError(
+                    f"{where}: totals.quantized_params={totals.get('quantized_params')!r} "
+                    f"disagrees with summed encoded role params {encoded_params}"
+                )
+        if totals.get("wire_bytes") is not None:
+            declared_wire_bytes = _positive_int(totals.get("wire_bytes"))
+            if declared_wire_bytes is None or declared_wire_bytes * 8 != total_bits:
+                raise ValueError(
+                    f"{where}: totals.wire_bytes={totals.get('wire_bytes')!r} "
+                    f"disagrees with summed role wire bits {total_bits}"
+                )
+    shape_multiset = [[r, c, cnt] for (r, c), cnt in sorted(shape_counts.items())]
+    return {
+        "manifest_sha256": manifest_sha256,
+        "manifest_bytes": len(raw),
+        "manifest_raw": raw,
+        "tensor_bits": tensor_bits,
+        "tensor_shapes": tensor_shapes,
+        "total_bits": total_bits,
+        "encoded_params": encoded_params,
+        "covered_source_params": covered_source_params,
+        "total_params": covered_source_params,
+        "shape_multiset": shape_multiset,
+        "grid_rungs": grid_rungs,
+    }
+
+
+def read_serving_manifest_from_dir_fd(
+    dir_fd: int,
+    *,
+    where: str,
+    missing_ok: bool = False,
+    allow_unparsed: bool = False,
+    allow_symlinks: bool = False,
+    frozen_file: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Read and replay wire bits, params, shapes, slice coverage, and rungs from an open dir_fd."""
+    try:
+        raw, manifest_stat = _read_regular_in_dir(
+            dir_fd,
+            TESSERA_SERVING_MANIFEST_FILENAME,
+            max_bytes=_MANIFEST_MAX_BYTES,
+            where=where,
+            allow_symlinks=allow_symlinks,
+            frozen_file=frozen_file,
+        )
+    except FileNotFoundError as exc:
+        if missing_ok:
+            return None
+        raise ValueError(
+            f"{where}: cannot open {TESSERA_SERVING_MANIFEST_FILENAME}: {exc}"
+        ) from exc
+    try:
+        summary = _parse_serving_manifest_bytes(raw, where=where)
+    except ValueError as exc:
+        if allow_unparsed:
+            from .digests import bytes_sha256hex
+
+            return {
+                "manifest_sha256": bytes_sha256hex(raw),
+                "manifest_bytes": len(raw),
+                "manifest_raw": raw,
+                "manifest_stat": manifest_stat,
+                "parsed": False,
+                "parse_error": str(exc),
+            }
+        raise
+    summary["manifest_stat"] = manifest_stat
+    summary["parsed"] = True
+    return summary
+
+
+def _read_serving_manifest_summary(
+    model_dir: str | os.PathLike,
+    *,
+    where: str,
+) -> dict[str, Any]:
+    """Read and replay wire bits, params, shapes, and rungs from a serving manifest."""
+    root = Path(model_dir)
+    dir_fd, root_id = _open_dir_nofollow(root, where=where)
+    try:
+        summary = read_serving_manifest_from_dir_fd(dir_fd, where=where, missing_ok=False)
+        try:
+            after = os.lstat(root)
+        except OSError as exc:
+            raise ValueError(f"{where}: directory disappeared during read: {exc}") from exc
+        if not stat.S_ISDIR(after.st_mode) or (int(after.st_dev), int(after.st_ino)) != root_id:
+            raise ValueError(f"{where}: directory changed while reading manifest: {root}")
+        assert summary is not None
+        return summary
+    finally:
+        os.close(dir_fd)
+
+
+def _check_uniform_control_dominance(
+    grid: str,
+    q256: int,
+    shape_multiset: Sequence[Sequence[int]],
+    *,
+    expected_control_bits: int | None = None,
+    require_available: bool,
+) -> tuple[int | None, str | None]:
+    """Query the lane hook for higher-rung dominance (tessera#43)."""
+    from .lane_spec import single_lane_hook
+
+    hook = single_lane_hook("uniform_control_dominance")
+    if hook is None:
+        if require_available:
+            return None, "no lane provides uniform_control_dominance to verify control rung dominance"
+        return None, None
+    try:
+        dominated = hook(
+            grid, q256, shape_multiset, expected_control_bits=expected_control_bits,
+        )
+    except ModuleNotFoundError as exc:
+        if getattr(exc, "name", None) == "tessera" or "No module named 'tessera" in str(exc):
+            if require_available:
+                return None, f"cannot verify control rung dominance without installed tessera: {exc}"
+            return None, None
+        return None, f"control rung dominance check failed: {exc}"
+    except Exception as exc:
+        return None, f"control rung dominance check failed: {exc}"
+    if dominated is not None and _positive_int(dominated) is None:
+        return None, f"uniform_control_dominance returned invalid rung {dominated!r}"
+    return dominated, None
+
+
+def _validate_manifest_binding(
+    slot: str,
+    binding: Any,
+    match: Any,
+) -> tuple[list[str], dict[str, Any] | None]:
+    """Validate structural integrity and replay authenticated control manifest bytes."""
+    if not isinstance(binding, Mapping):
+        return [
+            f"{slot}: measured uniform_control record carries no manifest_binding "
+            f"(schema {UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA!r}); fill via "
+            "shipcard_cli fill-control against the real checkpoints"
+        ], None
+    problems: list[str] = []
+    if binding.get("schema") != UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA:
+        problems.append(
+            f"{slot}: manifest_binding schema {binding.get('schema')!r} != "
+            f"{UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA!r}"
+        )
+    cand_sha = binding.get("candidate_manifest_sha256")
+    ctrl_sha = binding.get("control_manifest_sha256")
+    cand_wsha = binding.get("candidate_weight_content_sha256")
+    ctrl_wsha = binding.get("control_weight_content_sha256")
+    for key, val in (
+        ("candidate_manifest_sha256", cand_sha),
+        ("control_manifest_sha256", ctrl_sha),
+        ("candidate_weight_content_sha256", cand_wsha),
+        ("control_weight_content_sha256", ctrl_wsha),
+    ):
+        if not _is_sha256_hex(val):
+            problems.append(f"{slot}: manifest_binding.{key} is not a 64-hex SHA-256")
+    if _is_sha256_hex(cand_sha) and cand_sha == ctrl_sha:
+        problems.append(
+            f"{slot}: manifest_binding candidate and control manifests share the "
+            "same SHA-256"
+        )
+    if _is_sha256_hex(cand_wsha) and cand_wsha == ctrl_wsha:
+        problems.append(
+            f"{slot}: manifest_binding candidate and control weights share the "
+            "same weight_content_sha256"
+        )
+    grid = binding.get("control_grid")
+    if not isinstance(grid, str) or not grid.strip():
+        problems.append(f"{slot}: manifest_binding.control_grid is missing or empty")
+    q256 = _positive_int(binding.get("control_q256"))
+    if q256 is None:
+        problems.append(
+            f"{slot}: manifest_binding.control_q256 must be a positive integer, "
+            f"got {binding.get('control_q256')!r}"
+        )
+    multiset = binding.get("control_shape_multiset")
+    multiset_encoded_params: int | None = None
+    if not isinstance(multiset, list) or not multiset:
+        problems.append(
+            f"{slot}: manifest_binding.control_shape_multiset must be a non-empty list"
+        )
+    else:
+        total_encoded = 0
+        prev_shape: tuple[int, int] | None = None
+        valid_rows = True
+        for row in multiset:
+            if not isinstance(row, list) or len(row) != 3:
+                valid_rows = False
+                break
+            rows, cols, count = (_positive_int(v) for v in row)
+            if rows is None or cols is None or count is None:
+                valid_rows = False
+                break
+            shape = (rows, cols)
+            if prev_shape is not None and shape <= prev_shape:
+                valid_rows = False
+                break
+            prev_shape = shape
+            total_encoded += rows * cols * count
+        if not valid_rows:
+            problems.append(
+                f"{slot}: manifest_binding.control_shape_multiset must be sorted "
+                "unique [rows, cols, count] positive-integer triples"
+            )
+        else:
+            multiset_encoded_params = total_encoded
+    if "control_dominated_by" not in binding:
+        problems.append(
+            f"{slot}: manifest_binding is missing required 'control_dominated_by' field"
+        )
+    elif binding["control_dominated_by"] is not None:
+        problems.append(
+            f"{slot}: the control sits on {grid} R{q256} while R{binding['control_dominated_by']} "
+            "weighs no more on this plan's shapes — a handicapped uniform arm. "
+            "Beating a rung the allocator should not have been offered either "
+            "is not beating the control (tessera#43)."
+        )
+    ctrl_replayed: dict[str, Any] | None = None
+    try:
+        ctrl_raw = _decode_manifest_gzip_b64(
+            binding.get("control_manifest_gzip_b64"),
+            where=f"{slot}: manifest_binding",
+        )
+        ctrl_replayed = _parse_serving_manifest_bytes(
+            ctrl_raw, where=f"{slot}: bound control manifest"
+        )
+    except ValueError as exc:
+        problems.append(str(exc))
+
+    if ctrl_replayed is not None:
+        if _is_sha256_hex(ctrl_sha) and ctrl_replayed["manifest_sha256"] != ctrl_sha:
+            problems.append(
+                f"{slot}: bound control manifest SHA-256 "
+                f"{ctrl_replayed['manifest_sha256'][:12]} != control_manifest_sha256 "
+                f"{str(ctrl_sha)[:12]}"
+            )
+        rungs = ctrl_replayed["grid_rungs"]
+        if len(rungs) != 1:
+            formatted = sorted((str(g), str(q)) for g, q in rungs)
+            problems.append(
+                f"{slot}: bound control manifest is NOT uniform: contains "
+                f"{len(rungs)} distinct (grid, q256) pairs ({formatted})"
+            )
+        else:
+            replayed_grid, replayed_q256 = next(iter(rungs))
+            if not isinstance(replayed_grid, str) or not replayed_grid.strip() or _positive_int(replayed_q256) is None:
+                problems.append(
+                    f"{slot}: bound control manifest has invalid rung ({replayed_grid!r}, {replayed_q256!r})"
+                )
+            else:
+                replayed_grid = replayed_grid.strip()
+                replayed_q256 = int(replayed_q256)
+                ctrl_replayed["control_grid"] = replayed_grid
+                ctrl_replayed["control_q256"] = replayed_q256
+                if grid != replayed_grid:
+                    problems.append(
+                        f"{slot}: manifest_binding.control_grid={grid!r} disagrees with "
+                        f"authenticated control manifest grid {replayed_grid!r}"
+                    )
+                if q256 != replayed_q256:
+                    problems.append(
+                        f"{slot}: manifest_binding.control_q256={q256!r} disagrees with "
+                        f"authenticated control manifest q256 {replayed_q256!r}"
+                    )
+        if multiset != ctrl_replayed["shape_multiset"]:
+            problems.append(
+                f"{slot}: manifest_binding.control_shape_multiset disagrees with "
+                "authenticated control manifest roles"
+            )
+        elif (
+            multiset_encoded_params is not None
+            and multiset_encoded_params != ctrl_replayed["encoded_params"]
+        ):
+            problems.append(
+                f"{slot}: manifest_binding.control_shape_multiset sums to "
+                f"{multiset_encoded_params} encoded params != "
+                f"{ctrl_replayed['encoded_params']}"
+            )
+        if isinstance(match, Mapping):
+            ctrl_bits = _positive_int(match.get("control_bits"))
+            varying = _positive_int(match.get("varying_params"))
+            if ctrl_bits is not None and ctrl_replayed["total_bits"] != ctrl_bits:
+                problems.append(
+                    f"{slot}: authenticated control manifest wire bits "
+                    f"{ctrl_replayed['total_bits']} != match.control_bits {ctrl_bits}"
+                )
+            if varying is not None and ctrl_replayed["covered_source_params"] != varying:
+                problems.append(
+                    f"{slot}: authenticated control manifest covered source params "
+                    f"{ctrl_replayed['covered_source_params']} != match.varying_params {varying}"
+                )
+    return problems, ctrl_replayed
+
+
+def build_uniform_control_manifest_binding(
+    block: Mapping[str, Any],
+    *,
+    model_dir: str | os.PathLike,
+    control_model_dir: str | os.PathLike,
+    candidate_summary: Mapping[str, Any] | None = None,
+    control_summary: Mapping[str, Any] | None = None,
+    candidate_weight_content_sha256: str | None = None,
+    control_weight_content_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Authenticate a uniform-control block (either layout) against both serving manifests."""
+    control, match, layout_error = parse_uniform_control_block(block)
+    if layout_error is not None:
+        raise ValueError(layout_error)
+    if not isinstance(match, Mapping):
+        raise ValueError("control block carries no byte match")
+    if is_verify_report_block(block):
+        cand_ckpt = block.get("candidate_checkpoint")
+        ctrl_ckpt = block.get("control_checkpoint")
+        if not isinstance(cand_ckpt, str) or not cand_ckpt.strip():
+            raise ValueError("verify --report block is missing candidate_checkpoint")
+        if not isinstance(ctrl_ckpt, str) or not ctrl_ckpt.strip():
+            raise ValueError("verify --report block is missing control_checkpoint")
+        if Path(cand_ckpt).resolve() != Path(model_dir).resolve():
+            raise ValueError(
+                f"control block candidate_checkpoint {cand_ckpt!r} does not match "
+                f"target model_dir {str(model_dir)!r}"
+            )
+        if Path(ctrl_ckpt).resolve() != Path(control_model_dir).resolve():
+            raise ValueError(
+                f"control block control_checkpoint {ctrl_ckpt!r} does not match "
+                f"control_model_dir {str(control_model_dir)!r}"
+            )
+    cand_bits = _positive_int(match.get("candidate_bits"))
+    ctrl_bits = _positive_int(match.get("control_bits"))
+    varying_params = _positive_int(match.get("varying_params"))
+    if cand_bits is None or ctrl_bits is None or varying_params is None:
+        raise ValueError(
+            "control block match needs positive integer candidate_bits, "
+            "control_bits and varying_params"
+        )
+    if not _is_sha256_hex(candidate_weight_content_sha256):
+        raise ValueError(
+            "candidate checkpoint requires verified weight_content_sha256 "
+            "for uniform_control manifest binding"
+        )
+    if not _is_sha256_hex(control_weight_content_sha256):
+        raise ValueError(
+            "control checkpoint requires verified weight_content_sha256 "
+            "for uniform_control manifest binding"
+        )
+    if candidate_weight_content_sha256 == control_weight_content_sha256:
+        raise ValueError(
+            "candidate and control checkpoints have identical weight_content_sha256"
+        )
+
+    cand = (
+        candidate_summary
+        if candidate_summary is not None
+        else _read_serving_manifest_summary(model_dir, where="candidate checkpoint")
+    )
+    ctrl = (
+        control_summary
+        if control_summary is not None
+        else _read_serving_manifest_summary(control_model_dir, where="control checkpoint")
+    )
+    if cand["manifest_sha256"] == ctrl["manifest_sha256"]:
+        raise ValueError(
+            "candidate and control checkpoints have identical serving manifests"
+        )
+    if set(cand["tensor_bits"]) != set(ctrl["tensor_bits"]):
+        raise ValueError(
+            "candidate and control serving manifests cover different tensor sets"
+        )
+    if cand["tensor_shapes"] != ctrl["tensor_shapes"]:
+        raise ValueError(
+            "candidate and control serving manifests disagree on tensor data shapes"
+        )
+    if cand["shape_multiset"] != ctrl["shape_multiset"]:
+        raise ValueError(
+            "candidate and control serving manifests disagree on encoded role shape multiset"
+        )
+    if cand["total_bits"] != cand_bits:
+        raise ValueError(
+            f"candidate manifest wire bits {cand['total_bits']} != "
+            f"block match.candidate_bits {cand_bits}"
+        )
+    if ctrl["total_bits"] != ctrl_bits:
+        raise ValueError(
+            f"control manifest wire bits {ctrl['total_bits']} != "
+            f"block match.control_bits {ctrl_bits}"
+        )
+    cand_covered = cand.get("covered_source_params", cand["total_params"])
+    ctrl_covered = ctrl.get("covered_source_params", ctrl["total_params"])
+    if cand_covered != varying_params or ctrl_covered != varying_params:
+        raise ValueError(
+            f"manifest covered source params ({cand_covered} / {ctrl_covered}) "
+            f"!= block match.varying_params {varying_params}"
+        )
+
+    rungs = ctrl["grid_rungs"]
+    if len(rungs) != 1:
+        formatted = sorted((str(g), str(q)) for g, q in rungs)
+        raise ValueError(
+            f"control checkpoint is NOT uniform: serving manifest contains "
+            f"{len(rungs)} distinct (grid, q256) pairs ({formatted})"
+        )
+    control_grid, control_q256 = next(iter(rungs))
+    if not isinstance(control_grid, str) or not control_grid.strip():
+        raise ValueError(f"control checkpoint manifest has invalid grid {control_grid!r}")
+    if _positive_int(control_q256) is None:
+        raise ValueError(f"control checkpoint manifest has invalid q256 {control_q256!r}")
+    control_grid = control_grid.strip()
+    control_q256 = int(control_q256)
+
+    if "control" in block:
+        if control.get("grid") != control_grid:
+            raise ValueError(
+                f"control block grid {control.get('grid')!r} disagrees with "
+                f"control manifest grid {control_grid!r}"
+            )
+        if _positive_int(control.get("q256")) != control_q256:
+            raise ValueError(
+                f"control block q256 {control.get('q256')!r} disagrees with "
+                f"control manifest q256 {control_q256!r}"
+            )
+        if control.get("dominated_by") is not None:
+            raise ValueError(
+                f"the control sits on {control_grid} R{control_q256} while "
+                f"R{control.get('dominated_by')} weighs no more on this plan's shapes — "
+                "a handicapped uniform arm (tessera#43)"
+            )
+
+    dominated_by, dom_err = _check_uniform_control_dominance(
+        control_grid,
+        control_q256,
+        ctrl["shape_multiset"],
+        expected_control_bits=ctrl["total_bits"],
+        require_available=True,
+    )
+    if dom_err is not None:
+        raise ValueError(dom_err)
+    if dominated_by is not None:
+        raise ValueError(
+            f"the control sits on {control_grid} R{control_q256} while "
+            f"R{dominated_by} weighs no more on this plan's shapes — a "
+            "handicapped uniform arm (tessera#43)"
+        )
+    ctrl_raw = ctrl.get("manifest_raw")
+    if not isinstance(ctrl_raw, (bytes, bytearray)):
+        raise ValueError("control manifest summary is missing raw bytes for binding")
+    binding: dict[str, Any] = {
+        "schema": UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA,
+        "candidate_manifest_sha256": cand["manifest_sha256"],
+        "control_manifest_sha256": ctrl["manifest_sha256"],
+        "candidate_weight_content_sha256": str(candidate_weight_content_sha256),
+        "control_weight_content_sha256": str(control_weight_content_sha256),
+        "control_grid": control_grid,
+        "control_q256": control_q256,
+        "control_shape_multiset": ctrl["shape_multiset"],
+        "control_dominated_by": dominated_by,
+        "control_manifest_gzip_b64": _encode_manifest_gzip_b64(bytes(ctrl_raw)),
+    }
+    return binding
+
+
+def _uniform_control_grid_rung(control: Mapping[str, Any]) -> str | None:
+    grid = control.get("grid")
+    q256 = control.get("q256")
+    if (
+        isinstance(grid, str)
+        and grid.strip()
+        and isinstance(q256, int)
+        and not isinstance(q256, bool)
+    ):
+        return f"{grid.strip()} R{q256}"
+    return None
+
+
+def _uniform_control_checkpoint(block: Mapping[str, Any]) -> str | None:
+    checkpoint = block.get("control_checkpoint")
+    if isinstance(checkpoint, str) and checkpoint.strip():
+        return checkpoint.strip()
+    return None
+
+
+def uniform_control_detail(
+    block: Any,
+    *,
+    candidate_kl: float | None = None,
+    control_kl: float | None = None,
+) -> str:
+    """Synthesize authoritative detail for measured blocks from KLs and integer bits."""
+    if not isinstance(block, Mapping):
+        return "the control was built and priced; neither arm was served"
+    verdict = block.get("verdict")
+    verdict = verdict if isinstance(verdict, Mapping) else {}
+    if verdict.get("measured") is not True:
+        existing = verdict.get("detail")
+        if isinstance(existing, str) and existing.strip():
+            return existing
+        return "the control was built and priced; neither arm was served"
+
+    control, match, layout_error = parse_uniform_control_block(block)
+    if layout_error is not None:
+        return f"INVALID: {layout_error}"
+
+    label = str(block.get("candidate_label") or "allocated").strip() or "allocated"
+    grid_rung = _uniform_control_grid_rung(control)
+    checkpoint = _uniform_control_checkpoint(block)
+    if grid_rung is not None:
+        target = f"the byte-matched uniform {grid_rung}"
+    elif checkpoint is not None:
+        target = f"the byte-matched uniform control ({checkpoint})"
+    else:
+        target = "the byte-matched uniform control"
+
+    candidate = candidate_kl if candidate_kl is not None else _finite_float(verdict.get("candidate"))
+    ctrl_kl = control_kl if control_kl is not None else _finite_float(verdict.get("control"))
+    if candidate is None or candidate < 0 or ctrl_kl is None or ctrl_kl < 0:
+        return f"{label}: measured verdict against {target}"
+
+    ratio, ratio_status, beat = compute_kl_ratio(candidate, ctrl_kl)
+    if ratio is not None:
+        ratio_text = f"{ratio:.4g}x"
+    else:
+        ratio_text = ratio_status
+
+    outcome = "BEAT" if beat else "DID NOT BEAT"
+
+    slack_suffix = ""
+    derived = _byte_match_integers(match)
+    if derived is not None:
+        _cand_bits, _ctrl_bits, _slack_bits, relative, fatter = derived
+        slack_ppm_text = _format_fraction_fixed(relative * 1_000_000, 1)
+        if fatter in ("control", "candidate"):
+            slack_suffix = f"; {slack_ppm_text} ppm ({fatter} arm fatter)"
+        else:
+            slack_suffix = f"; {slack_ppm_text} ppm (exact byte match)"
+
+    return (
+        f"{label} {candidate:.6g} against {target} {ctrl_kl:.6g} "
+        f"({ratio_text}) — {outcome} control{slack_suffix}"
+    )
+
+
+def _check_verdict_ratio_fields(
+    slot: str,
+    verdict: Mapping[str, Any],
+    *,
+    eval_cand: float,
+    eval_ctrl: float,
+    ratio: float | None,
+    ratio_status: str,
+    rep_ratio: float | None,
+    rep_status: str,
+) -> list[str]:
+    problems: list[str] = []
+    carried_status = verdict.get("candidate_over_control_status")
+    if ratio_status == "finite":
+        if carried_status is not None and carried_status != "finite":
+            problems.append(
+                f"{slot}: candidate_over_control_status={carried_status!r} but "
+                f"{eval_cand!r} / {eval_ctrl!r} = {ratio!r} is finite"
+            )
+        reported_ratio = _finite_float(verdict.get("candidate_over_control"))
+        if (
+            reported_ratio is None
+            or ratio is None
+            or not _close(reported_ratio, ratio)
+            or (rep_ratio is not None and not _close(reported_ratio, rep_ratio))
+        ):
+            problems.append(
+                f"{slot}: candidate_over_control="
+                f"{verdict.get('candidate_over_control')!r} but "
+                f"{eval_cand!r} / {eval_ctrl!r} = {ratio!r}"
+            )
+    else:
+        if carried_status != ratio_status or rep_status != ratio_status:
+            problems.append(
+                f"{slot}: candidate_over_control_status={carried_status!r} "
+                f"(reported status {rep_status!r}) != {ratio_status!r} for "
+                f"{eval_cand!r} / {eval_ctrl!r}"
+            )
+        if verdict.get("candidate_over_control") is not None:
+            problems.append(
+                f"{slot}: candidate_over_control={verdict.get('candidate_over_control')!r} "
+                f"must be null for {ratio_status!r} quotient ({eval_cand!r} / {eval_ctrl!r})"
+            )
+    return problems
+
+
+def _replay_uniform_control_core(
     slot: str,
     record: Mapping[str, Any],
     *,
     card: Mapping[str, Any],
     model_dir: str | os.PathLike | None = None,
-) -> list[str]:
-    """Refuse an allocation that lost to spending the same bytes uniformly."""
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Replay every non-loss validity invariant of ``uniform_control``."""
     problems: list[str] = []
     block = record.get("uniform_control")
     schemas = uniform_control_schemas()
     if not isinstance(block, Mapping):
-        return [
-            f"{slot}: carries no uniform_control block "
-            f"(the rate-axis producer's control block, schema "
-            f"{_schema_names(schemas)}), so there is nothing to replay"
-        ]
+        return {
+            "problems": [
+                f"{slot}: carries no uniform_control block "
+                f"(the rate-axis producer's control block, schema "
+                f"{_schema_names(schemas)}), so there is nothing to replay"
+            ],
+            "measured": False,
+            "fatal": True,
+        }
     if block.get("schema") not in schemas:
-        return [
-            f"{slot}: block schema {block.get('schema')!r} != "
-            f"{_schema_names(schemas)}"
-        ]
+        return {
+            "problems": [
+                f"{slot}: block schema {block.get('schema')!r} != "
+                f"{_schema_names(schemas)}"
+            ],
+            "measured": False,
+            "fatal": True,
+        }
 
-    control = block.get("control")
-    control = control if isinstance(control, Mapping) else {}
-    byte_problems, byte_matched = _replay_byte_match(slot, control.get("match"))
-    problems.extend(byte_problems)
+    control, match, layout_error = parse_uniform_control_block(block)
+    if layout_error is not None:
+        problems.append(f"{slot}: {layout_error}")
+        byte_matched = False
+    else:
+        byte_problems, byte_matched = _replay_byte_match(slot, match)
+        problems.extend(byte_problems)
+
     dominated = control.get("dominated_by")
     if dominated is not None:
         problems.append(
@@ -972,92 +2650,375 @@ def _verify_uniform_control_record(
 
     verdict = block.get("verdict")
     if not isinstance(verdict, Mapping):
-        return problems + [f"{slot}: the block carries no verdict"]
+        return {
+            "problems": problems + [f"{slot}: the block carries no verdict"],
+            "measured": False,
+            "fatal": True,
+        }
     if verdict.get("metric") != "kl_vs_bf16":
         problems.append(
             f"{slot}: verdict metric {verdict.get('metric')!r} — this gate is "
             "on the serving metric, exact full-vocab vLLM KL-vs-BF16 "
             "('kl_vs_bf16'), and on nothing else"
         )
-    if verdict.get("measured") is not True:
-        # Deliberately NOT overridable, and deliberately not silence: this is
-        # the `{"measured": false}` variant `control_block()` emits for a
-        # control that was built and priced but never served.  A built control
-        # is not a passed gate.
-        return problems + [
-            f"{slot}: the uniform control was built and priced but never "
-            f"SERVED ({verdict.get('detail') or 'no detail'}). Missing is not "
-            "passing: serve the control checkpoint on the same corpus that "
-            "produced this card's gold.kl and fill the verdict, or the "
-            "allocation's claim to be worth allocating is untested."
-        ]
+    raw_measured = verdict.get("measured")
+    if type(raw_measured) is not bool:
+        return {
+            "problems": problems + [
+                f"{slot}: verdict.measured must be a JSON boolean, got {raw_measured!r}"
+            ],
+            "measured": False,
+            "fatal": True,
+        }
+    if raw_measured is not True:
+        return {
+            "problems": problems + [
+                f"{slot}: the uniform control was built and priced but never "
+                f"SERVED ({verdict.get('detail') or 'no detail'}). Missing is not "
+                "passing: serve the control checkpoint on the same corpus that "
+                "produced this card's gold.kl and fill the verdict, or the "
+                "allocation's claim to be worth allocating is untested."
+            ],
+            "measured": False,
+            "fatal": True,
+        }
+
+    report_layout = layout_error is None and is_verify_report_block(block)
+    if report_layout:
+        for ckpt_key in ("candidate_checkpoint", "control_checkpoint"):
+            val = block.get(ckpt_key)
+            if not isinstance(val, str) or not val.strip():
+                problems.append(
+                    f"{slot}: verify --report block is missing {ckpt_key}"
+                )
+
+    if layout_error is None:
+        raw_binding = record.get("manifest_binding")
+        binding_problems, ctrl_replayed = _validate_manifest_binding(slot, raw_binding, match)
+        problems.extend(binding_problems)
+        if not binding_problems and isinstance(raw_binding, Mapping) and ctrl_replayed is not None:
+            binding = raw_binding
+            replayed_grid = ctrl_replayed["control_grid"]
+            replayed_q256 = ctrl_replayed["control_q256"]
+            if "control" in block:
+                if control.get("grid") != replayed_grid:
+                    problems.append(
+                        f"{slot}: control.grid={control.get('grid')!r} disagrees with "
+                        f"authenticated control manifest grid {replayed_grid!r}"
+                    )
+                if _positive_int(control.get("q256")) != replayed_q256:
+                    problems.append(
+                        f"{slot}: control.q256={control.get('q256')!r} disagrees with "
+                        f"authenticated control manifest q256 {replayed_q256!r}"
+                    )
+            arm = record.get("control_arm")
+            if isinstance(arm, Mapping):
+                _arm_sha, arm_weight_sha, arm_manifest_sha, arm_bind_err = extract_receipt_checkpoint_binding(arm)
+                if arm_bind_err is not None:
+                    problems.append(f"{slot}: control arm: {arm_bind_err}")
+                else:
+                    if arm_manifest_sha is None:
+                        problems.append(
+                            f"{slot}: control arm carries no tessera_serving_manifest_sha256 "
+                            "to authenticate manifest_binding.control_manifest_sha256"
+                        )
+                    elif arm_manifest_sha != binding["control_manifest_sha256"]:
+                        problems.append(
+                            f"{slot}: control arm tessera_serving_manifest_sha256 "
+                            f"{arm_manifest_sha[:12]} != bound "
+                            f"{binding['control_manifest_sha256'][:12]}"
+                        )
+                    if arm_weight_sha is None:
+                        problems.append(
+                            f"{slot}: control arm carries no weight_content_sha256 "
+                            "to authenticate manifest_binding.control_weight_content_sha256"
+                        )
+                    elif arm_weight_sha != binding["control_weight_content_sha256"]:
+                        problems.append(
+                            f"{slot}: control arm weight_content_sha256 "
+                            f"{arm_weight_sha[:12]} != bound "
+                            f"{binding['control_weight_content_sha256'][:12]}"
+                        )
+            gold = (card.get("slots") or {}).get("gold.kl")
+            if isinstance(gold, Mapping):
+                _gold_sha, gold_weight_sha, gold_manifest_sha, gold_bind_err = extract_receipt_checkpoint_binding(gold)
+                if gold_bind_err is not None:
+                    problems.append(f"{slot}: gold.kl: {gold_bind_err}")
+                else:
+                    if gold_manifest_sha is None:
+                        problems.append(
+                            f"{slot}: gold.kl carries no tessera_serving_manifest_sha256 "
+                            "to authenticate manifest_binding.candidate_manifest_sha256"
+                        )
+                    elif gold_manifest_sha != binding["candidate_manifest_sha256"]:
+                        problems.append(
+                            f"{slot}: gold.kl tessera_serving_manifest_sha256 "
+                            f"{gold_manifest_sha[:12]} != bound "
+                            f"{binding['candidate_manifest_sha256'][:12]}"
+                        )
+                    if gold_weight_sha is None:
+                        problems.append(
+                            f"{slot}: gold.kl carries no weight_content_sha256 "
+                            "to authenticate manifest_binding.candidate_weight_content_sha256"
+                        )
+                    elif gold_weight_sha != binding["candidate_weight_content_sha256"]:
+                        problems.append(
+                            f"{slot}: gold.kl weight_content_sha256 "
+                            f"{gold_weight_sha[:12]} != bound "
+                            f"{binding['candidate_weight_content_sha256'][:12]}"
+                        )
+            dom, dom_err = _check_uniform_control_dominance(
+                replayed_grid,
+                replayed_q256,
+                ctrl_replayed["shape_multiset"],
+                expected_control_bits=ctrl_replayed["total_bits"],
+                require_available=True,
+            )
+            if dom_err is not None:
+                problems.append(f"{slot}: {dom_err}")
+            elif dom is not None:
+                problems.append(
+                    f"{slot}: the control sits on {replayed_grid} "
+                    f"R{replayed_q256} while R{dom} weighs no more "
+                    "on this plan's shapes — a handicapped uniform arm. "
+                    "Beating a rung the allocator should not have been offered "
+                    "either is not beating the control (tessera#43)."
+                )
+            if checkpoint_snapshot is not None or model_dir is not None:
+                cand = None
+                cand_wsha = None
+                if checkpoint_snapshot is not None:
+                    cand = checkpoint_snapshot.get("manifest_summary")
+                    cand_wsha = checkpoint_snapshot.get("weight_content_sha256")
+                    if cand is None:
+                        parse_err = checkpoint_snapshot.get("manifest_parse_error")
+                        problems.append(
+                            f"{slot}: {parse_err}"
+                            if parse_err
+                            else (
+                                f"{slot}: candidate checkpoint carries no "
+                                f"{TESSERA_SERVING_MANIFEST_FILENAME}"
+                            )
+                        )
+                elif model_dir is not None:
+                    try:
+                        cand = _read_serving_manifest_summary(
+                            model_dir, where="candidate checkpoint"
+                        )
+                    except ValueError as exc:
+                        problems.append(f"{slot}: {exc}")
+                if cand_wsha is not None and cand_wsha != binding["candidate_weight_content_sha256"]:
+                    problems.append(
+                        f"{slot}: candidate weight_content_sha256 "
+                        f"{str(cand_wsha)[:12]} != bound "
+                        f"{binding['candidate_weight_content_sha256'][:12]}"
+                    )
+                elif checkpoint_snapshot is not None and cand_wsha is None:
+                    problems.append(
+                        f"{slot}: candidate checkpoint carries no verified weight files"
+                    )
+                if isinstance(cand, Mapping):
+                    if cand["manifest_sha256"] != binding["candidate_manifest_sha256"]:
+                        problems.append(
+                            f"{slot}: candidate serving manifest SHA-256 "
+                            f"{cand['manifest_sha256'][:12]} != bound "
+                            f"{binding['candidate_manifest_sha256'][:12]}"
+                        )
+                    cand_bits = (
+                        _positive_int(match.get("candidate_bits"))
+                        if isinstance(match, Mapping)
+                        else None
+                    )
+                    varying = (
+                        _positive_int(match.get("varying_params"))
+                        if isinstance(match, Mapping)
+                        else None
+                    )
+                    if cand_bits is not None and cand["total_bits"] != cand_bits:
+                        problems.append(
+                            f"{slot}: candidate manifest wire bits "
+                            f"{cand['total_bits']} != match.candidate_bits {cand_bits}"
+                        )
+                    cand_covered = cand.get("covered_source_params", cand["total_params"])
+                    if varying is not None and cand_covered != varying:
+                        problems.append(
+                            f"{slot}: candidate manifest covered source params "
+                            f"{cand_covered} != match.varying_params {varying}"
+                        )
+                    if set(cand["tensor_bits"]) != set(ctrl_replayed["tensor_bits"]):
+                        problems.append(
+                            f"{slot}: candidate manifest tensor set disagrees with "
+                            "authenticated control manifest"
+                        )
+                    if cand["tensor_shapes"] != ctrl_replayed["tensor_shapes"]:
+                        problems.append(
+                            f"{slot}: candidate manifest data shapes disagree with "
+                            "authenticated control manifest"
+                        )
+                    if cand["shape_multiset"] != ctrl_replayed["shape_multiset"]:
+                        problems.append(
+                            f"{slot}: candidate manifest shape multiset disagrees "
+                            "with authenticated control manifest"
+                        )
 
     candidate = _finite_float(verdict.get("candidate"))
     control_kl = _finite_float(verdict.get("control"))
-    if candidate is None or candidate < 0 or control_kl is None or (
-        control_kl <= 0
-    ):
-        return problems + [
-            f"{slot}: verdict needs a finite non-negative candidate KL and a "
-            f"finite positive control KL; got {verdict.get('candidate')!r} and "
-            f"{verdict.get('control')!r}"
-        ]
-    ratio = candidate / control_kl
-    beat = candidate < control_kl
-    reported_ratio = _finite_float(verdict.get("candidate_over_control"))
-    if reported_ratio is None or not _close(reported_ratio, ratio):
-        problems.append(
-            f"{slot}: candidate_over_control="
-            f"{verdict.get('candidate_over_control')!r} but "
-            f"{candidate!r} / {control_kl!r} = {ratio!r}"
+    if candidate is None or candidate < 0 or control_kl is None or control_kl < 0:
+        return {
+            "problems": problems + [
+                f"{slot}: verdict needs finite non-negative candidate and control KLs; "
+                f"got {verdict.get('candidate')!r} and {verdict.get('control')!r}"
+            ],
+            "measured": True,
+            "fatal": True,
+        }
+    rep_ratio, rep_status, rep_beat = compute_kl_ratio(candidate, control_kl)
+
+    problems.extend(
+        _replay_candidate_gold_kl(
+            slot, card, model_dir=model_dir, checkpoint_snapshot=checkpoint_snapshot
         )
-    if verdict.get("beat_control") is not None and bool(
-        verdict.get("beat_control")
-    ) is not beat:
+    )
+    problems.extend(_replay_control_arms(slot, record, verdict, card=card))
+
+    gold_value, arm_value = gold_arm_kls(record, card)
+    authoritative = (
+        gold_value is not None
+        and gold_value >= 0
+        and arm_value is not None
+        and arm_value >= 0
+    )
+    if authoritative:
+        assert gold_value is not None and arm_value is not None
+        ratio, ratio_status, beat = compute_kl_ratio(gold_value, arm_value)
+        if rep_beat is not beat:
+            problems.append(
+                f"{slot}: verdict KLs ({candidate!r} vs {control_kl!r}) disagree "
+                f"with authoritative gold KL outcome ({gold_value!r} vs {arm_value!r})"
+            )
+        eval_cand, eval_ctrl = gold_value, arm_value
+    else:
+        ratio, ratio_status, beat = rep_ratio, rep_status, rep_beat
+        eval_cand, eval_ctrl = candidate, control_kl
+
+    problems.extend(
+        _check_verdict_ratio_fields(
+            slot,
+            verdict,
+            eval_cand=eval_cand,
+            eval_ctrl=eval_ctrl,
+            ratio=ratio,
+            ratio_status=ratio_status,
+            rep_ratio=rep_ratio,
+            rep_status=rep_status,
+        )
+    )
+    raw_beat = verdict.get("beat_control")
+    if raw_beat is not None and (type(raw_beat) is not bool or raw_beat is not beat):
         problems.append(
             f"{slot}: the block claims beat_control="
-            f"{verdict.get('beat_control')!r} but its own two KLs replay to "
+            f"{raw_beat!r} but its own two KLs replay to "
             f"{beat}"
         )
     if record.get("passed") is not beat:
-        # The flag is not the gate -- the two KLs are -- but a record whose
-        # flag disagrees with its own numbers is lying, and saying so is
-        # cheaper than letting a hand-edited `passed: true` look ordinary.
         problems.append(
             f"{slot}: record says passed={record.get('passed')!r} while its "
             f"own KLs say the candidate {'beat' if beat else 'did NOT beat'} "
             "the control"
         )
+    return {
+        "problems": problems,
+        "measured": True,
+        "fatal": False,
+        "beat": beat,
+        "ratio": ratio,
+        "ratio_status": ratio_status,
+        "byte_matched": byte_matched,
+        "authoritative": authoritative,
+        "eval_cand": eval_cand,
+        "eval_ctrl": eval_ctrl,
+        "control": control,
+        "block": block,
+    }
 
-    problems.extend(_replay_control_arms(slot, record, verdict, card=card))
 
-    if beat:
+def replay_uniform_control_for_override(
+    record: Mapping[str, Any],
+    *,
+    card: Mapping[str, Any],
+    model_dir: str | os.PathLike | None = None,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Public non-loss replay gate used by ``record_uniform_control_override``."""
+    return _replay_uniform_control_core(
+        UNIFORM_CONTROL_SLOT,
+        record,
+        card=card,
+        model_dir=model_dir,
+        checkpoint_snapshot=checkpoint_snapshot,
+    )
+
+
+def _verify_uniform_control_record(
+    slot: str,
+    record: Mapping[str, Any],
+    *,
+    card: Mapping[str, Any],
+    model_dir: str | os.PathLike | None = None,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Refuse an allocation that lost to spending the same bytes uniformly."""
+    state = _replay_uniform_control_core(
+        slot,
+        record,
+        card=card,
+        model_dir=model_dir,
+        checkpoint_snapshot=checkpoint_snapshot,
+    )
+    problems = list(state["problems"])
+    if state["fatal"]:
+        return problems
+    if state["beat"]:
         return problems
 
+    control = state["control"]
+    block = state["block"]
+    eval_cand = state["eval_cand"]
+    eval_ctrl = state["eval_ctrl"]
+    ratio = state["ratio"]
+    ratio_status = state["ratio_status"]
+    grid_rung = _uniform_control_grid_rung(control)
+    checkpoint = _uniform_control_checkpoint(block)
+    if grid_rung is not None:
+        where = f" on {grid_rung}"
+    elif checkpoint is not None:
+        where = f" against {checkpoint}"
+    else:
+        where = ""
+    ratio_phrase = f"{ratio:.4g}x worse" if ratio is not None else ratio_status
     losing = (
         f"{slot}: the allocation LOST to its byte-matched uniform control — "
-        f"{candidate:.6g} against {control_kl:.6g} KL-vs-BF16 at matched "
-        f"bytes ({ratio:.4g}x worse) on {control.get('grid')} "
-        f"R{control.get('q256')}. An allocation that cannot beat spending the "
-        "same bytes at one rung has not earned its allocation and does not "
-        "ship (prismaquant#117, tessera#1)."
+        f"{eval_cand:.6g} against {eval_ctrl:.6g} KL-vs-BF16 at matched "
+        f"bytes ({ratio_phrase}){where}. An allocation that cannot beat "
+        "spending the same bytes at one rung has not earned its allocation "
+        "and does not ship (prismaquant#117, tessera#1)."
     )
     override = record.get("override")
     if override is None:
         return problems + [losing]
-    if problems or not byte_matched:
-        # An override forgives a MEASURED loss on a REAL control.  It does not
-        # forgive a control that was not byte-matched or a record that does
-        # not replay -- those are not results to accept, they are results that
-        # do not exist yet.  `--force-unverified` is the (stamped) instrument
-        # for those, and it is meant to feel heavier than this.
+    if problems or not state["byte_matched"] or not state["authoritative"]:
         return problems + [
             losing + " The override on this record does not apply: an "
             "override forgives a measured loss on a byte-matched control, and "
             "this record has unresolved problems above."
         ]
     ok, override_problems = _verify_uniform_control_override(
-        slot, override, card=card, model_dir=model_dir, ratio=ratio,
+        slot,
+        override,
+        card=card,
+        model_dir=model_dir,
+        ratio=ratio,
+        ratio_status=ratio_status,
     )
     if not ok:
         return problems + override_problems + [losing]
@@ -1073,6 +3034,10 @@ def make_uniform_control_record(
     gold_metric_key: str,
     git_commit: str | None = None,
     detail: str | None = None,
+    manifest_binding: Mapping[str, Any] | None = None,
+    gold_record: Mapping[str, Any] | None = None,
+    model_dir: str | os.PathLike | None = None,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One byte-matched-uniform-control verdict block.
 
@@ -1093,12 +3058,186 @@ def make_uniform_control_record(
             f"control block schema {block.get('schema')!r} != "
             f"{_schema_names(schemas)}"
         )
-    verdict = block.get("verdict") or {}
-    beat = bool(verdict.get("measured")) and bool(verdict.get("beat_control"))
+    control, match, layout_error = parse_uniform_control_block(block)
+    if layout_error is not None:
+        raise ValueError(layout_error)
+    arm_copy = json.loads(json.dumps(dict(control_arm)))
+    extra: dict[str, Any] = {
+        "uniform_control": block,
+        "control_arm": arm_copy,
+    }
+
+    raw_verdict = block.get("verdict")
+    if not isinstance(raw_verdict, Mapping):
+        raise ValueError("control block verdict must be an object")
+    verdict = raw_verdict
+    raw_measured = verdict.get("measured")
+    if type(raw_measured) is not bool:
+        raise ValueError(f"control block verdict.measured must be a JSON boolean, got {raw_measured!r}")
+    eval_cand: float | None = None
+    eval_ctrl: float | None = None
+    if raw_measured is True:
+        if verdict.get("metric") != "kl_vs_bf16":
+            raise ValueError(
+                f"measured uniform_control verdict metric {verdict.get('metric')!r} "
+                "must be 'kl_vs_bf16'"
+            )
+        byte_problems, byte_matched = _replay_byte_match(UNIFORM_CONTROL_SLOT, match)
+        if byte_problems or not byte_matched:
+            raise ValueError(byte_problems[0] if byte_problems else "control block is not byte-matched")
+        if is_verify_report_block(block):
+            for ckpt_key in ("candidate_checkpoint", "control_checkpoint"):
+                val = block.get(ckpt_key)
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"verify --report block is missing {ckpt_key}")
+        binding_problems, ctrl_replayed = _validate_manifest_binding(
+            UNIFORM_CONTROL_SLOT, manifest_binding, match)
+        if binding_problems or ctrl_replayed is None:
+            raise ValueError(binding_problems[0] if binding_problems else "invalid manifest_binding")
+        assert isinstance(manifest_binding, Mapping)
+        replayed_grid = ctrl_replayed["control_grid"]
+        replayed_q256 = ctrl_replayed["control_q256"]
+        if "control" in block:
+            if control.get("grid") != replayed_grid:
+                raise ValueError(
+                    f"control block grid {control.get('grid')!r} != "
+                    f"authenticated control manifest grid {replayed_grid!r}"
+                )
+            if _positive_int(control.get("q256")) != replayed_q256:
+                raise ValueError(
+                    f"control block q256 {control.get('q256')!r} != "
+                    f"authenticated control manifest q256 {replayed_q256!r}"
+                )
+            if control.get("dominated_by") is not None:
+                raise ValueError(
+                    f"control sits on R{control.get('q256')} while "
+                    f"R{control.get('dominated_by')} weighs no more — a handicapped uniform arm"
+                )
+        _arm_sha, arm_weight_sha, arm_manifest_sha, arm_bind_err = extract_receipt_checkpoint_binding(arm_copy)
+        if arm_bind_err is not None:
+            raise ValueError(f"control arm: {arm_bind_err}")
+        if arm_manifest_sha is None:
+            raise ValueError(
+                "control arm carries no tessera_serving_manifest_sha256 "
+                "to authenticate manifest_binding.control_manifest_sha256"
+            )
+        if arm_manifest_sha != manifest_binding["control_manifest_sha256"]:
+            raise ValueError(
+                f"control arm tessera_serving_manifest_sha256 {arm_manifest_sha[:12]} != "
+                f"bound {manifest_binding['control_manifest_sha256'][:12]}"
+            )
+        if arm_weight_sha is None:
+            raise ValueError(
+                "control arm carries no weight_content_sha256 "
+                "to authenticate manifest_binding.control_weight_content_sha256"
+            )
+        if arm_weight_sha != manifest_binding["control_weight_content_sha256"]:
+            raise ValueError(
+                f"control arm weight_content_sha256 {arm_weight_sha[:12]} != "
+                f"bound {manifest_binding['control_weight_content_sha256'][:12]}"
+            )
+        extra["manifest_binding"] = json.loads(json.dumps(dict(manifest_binding)))
+
+        candidate = _finite_float(verdict.get("candidate"))
+        control_kl = _finite_float(verdict.get("control"))
+        if candidate is None or candidate < 0 or control_kl is None or control_kl < 0:
+            raise ValueError(
+                "measured uniform_control verdict needs finite non-negative "
+                f"candidate and control KLs; got {verdict.get('candidate')!r} "
+                f"and {verdict.get('control')!r}"
+            )
+        rep_ratio, rep_status, rep_beat = compute_kl_ratio(candidate, control_kl)
+        arm_metrics = arm_copy.get("metrics") if isinstance(arm_copy.get("metrics"), Mapping) else {}
+        arm_kl = _finite_float(arm_metrics.get(gold_metric_key))
+        if arm_kl is None or arm_kl < 0:
+            raise ValueError(
+                f"control arm carries no finite non-negative {gold_metric_key}"
+            )
+        if not _close(arm_kl, control_kl):
+            raise ValueError(
+                f"measured uniform_control verdict control {control_kl!r} != "
+                f"control arm {gold_metric_key}={arm_kl!r}"
+            )
+        if gold_record is not None:
+            if not isinstance(gold_record, Mapping):
+                raise ValueError("card gold.kl record is malformed")
+            gold_card_view = {"model_sha": model_sha, "slots": {"gold.kl": gold_record}}
+            cand_gold_problems = _replay_candidate_gold_kl(
+                UNIFORM_CONTROL_SLOT,
+                gold_card_view,
+                model_dir=model_dir,
+                checkpoint_snapshot=checkpoint_snapshot,
+            )
+            if cand_gold_problems:
+                raise ValueError(cand_gold_problems[0])
+            _g_sha, g_wsha, g_msha, g_err = extract_receipt_checkpoint_binding(gold_record)
+            if g_err is not None:
+                raise ValueError(f"gold.kl: {g_err}")
+            if g_msha is None or g_msha != manifest_binding["candidate_manifest_sha256"]:
+                raise ValueError(
+                    "gold.kl carries no matching tessera_serving_manifest_sha256 "
+                    "for manifest_binding.candidate_manifest_sha256"
+                )
+            if g_wsha is None or g_wsha != manifest_binding["candidate_weight_content_sha256"]:
+                raise ValueError(
+                    "gold.kl carries no matching weight_content_sha256 "
+                    "for manifest_binding.candidate_weight_content_sha256"
+                )
+            gold_metrics = gold_record.get("metrics") if isinstance(gold_record.get("metrics"), Mapping) else {}
+            gold_kl = _finite_float(gold_metrics.get(gold_metric_key))
+            if gold_kl is None or gold_kl < 0:
+                raise ValueError(
+                    f"card gold.kl carries no finite non-negative {gold_metric_key}"
+                )
+            if not _close(gold_kl, candidate):
+                raise ValueError(
+                    f"measured uniform_control verdict candidate {candidate!r} != "
+                    f"card gold.kl {gold_metric_key}={gold_kl!r}"
+                )
+            ratio, ratio_status, beat = compute_kl_ratio(gold_kl, arm_kl)
+            if rep_beat is not beat:
+                raise ValueError(
+                    f"measured uniform_control verdict KLs ({candidate!r} vs {control_kl!r}) "
+                    f"contradict authoritative gold KL outcome ({gold_kl!r} vs {arm_kl!r})"
+                )
+            arm_problems = _replay_control_arms(
+                UNIFORM_CONTROL_SLOT,
+                {"metrics": {"gold_metric_key": gold_metric_key}, "control_arm": arm_copy},
+                verdict,
+                card=gold_card_view,
+            )
+            if arm_problems:
+                raise ValueError(arm_problems[0])
+            eval_cand, eval_ctrl = gold_kl, arm_kl
+        else:
+            ratio, ratio_status, beat = rep_ratio, rep_status, rep_beat
+            eval_cand, eval_ctrl = candidate, control_kl
+
+        ratio_problems = _check_verdict_ratio_fields(
+            UNIFORM_CONTROL_SLOT,
+            verdict,
+            eval_cand=eval_cand,
+            eval_ctrl=eval_ctrl,
+            ratio=ratio,
+            ratio_status=ratio_status,
+            rep_ratio=rep_ratio,
+            rep_status=rep_status,
+        )
+        if ratio_problems:
+            raise ValueError(ratio_problems[0])
+        raw_beat = verdict.get("beat_control")
+        if raw_beat is not None and (type(raw_beat) is not bool or raw_beat is not beat):
+            raise ValueError(
+                f"measured uniform_control verdict beat_control={raw_beat!r} "
+                f"disagrees with authoritative KLs ({eval_cand!r} vs {eval_ctrl!r})"
+            )
+    else:
+        if manifest_binding is not None:
+            extra["manifest_binding"] = json.loads(json.dumps(dict(manifest_binding)))
+        beat = False
     if detail is None:
-        detail = str(
-            verdict.get("detail")
-            or "the control was built and priced; neither arm was served"
+        detail = uniform_control_detail(
+            block, candidate_kl=eval_cand, control_kl=eval_ctrl
         )
     return make_record(
         slot=UNIFORM_CONTROL_SLOT,
@@ -1108,10 +3247,7 @@ def make_uniform_control_record(
         metrics={"gold_metric_key": gold_metric_key},
         detail=detail,
         git_commit=git_commit,
-        extra={
-            "uniform_control": block,
-            "control_arm": json.loads(json.dumps(dict(control_arm))),
-        },
+        extra=extra,
     )
 
 
@@ -1181,6 +3317,7 @@ def _verify_route_sweep_record(
     *,
     card: Mapping[str, Any] | None = None,
     model_dir: str | os.PathLike | None = None,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Replay the served-vs-priced module comparison from the carried sweeps."""
     from prismaquant import compressed_route_sweep_gate as gate
@@ -1201,7 +3338,19 @@ def _verify_route_sweep_record(
         problems.append(f"{slot}: record carries no expected_ranks")
     if problems:
         return problems
-    if model_dir is not None:
+    if checkpoint_snapshot is not None:
+        cfg_bytes = checkpoint_snapshot.get("config_bytes")
+        if not isinstance(cfg_bytes, (bytes, bytearray)):
+            return [f"{slot}: cannot read the artifact's config.json from checkpoint snapshot"]
+        try:
+            on_disk = bytes(cfg_bytes).decode("utf-8")
+        except ValueError as exc:
+            return [f"{slot}: cannot decode the artifact's config.json: {exc}"]
+        if on_disk != config_json:
+            problems.append(
+                f"{slot}: carried config_json differs from the artifact's "
+                "config.json; the sweeps were compared against another price")
+    elif model_dir is not None:
         try:
             on_disk = (Path(model_dir) / "config.json").read_bytes().decode("utf-8")
         except (OSError, ValueError) as exc:
@@ -1227,14 +3376,44 @@ def _verify_route_sweep_record(
     return problems
 
 
-def _gold_replay(slot, record, *, card=None, model_dir=None):
+def _snapshot_digests(snapshot: Mapping[str, Any]) -> dict[str, str]:
+    """The content digests the open snapshot carries beside ``model_sha``."""
+    manifest = snapshot.get("manifest_summary")
+    fields = {
+        "weight_content_sha256": snapshot.get("weight_content_sha256"),
+        "tessera_serving_manifest_sha256": snapshot.get("manifest_sha256") or (
+            manifest.get("manifest_sha256") if isinstance(manifest, Mapping) else None
+        ),
+    }
+    return {name: value for name, value in fields.items() if value is not None}
+
+
+def _checkpoint_digest_problems(slot, record, checkpoint_snapshot) -> list[str]:
+    """Every content digest of the open snapshot must equal the record's own."""
+    _sha, weight_sha, manifest_sha, bind_err = extract_receipt_checkpoint_binding(record)
+    if bind_err is not None:
+        return [f"{slot}: {bind_err}"]
+    if not isinstance(checkpoint_snapshot, Mapping):
+        return []
+    live = _snapshot_digests(checkpoint_snapshot)
+    got = {"weight_content_sha256": weight_sha, "tessera_serving_manifest_sha256": manifest_sha}
+    return [
+        f"{slot}: {name} {str(got[name])[:12]} != artifact {str(live.get(name))[:12]}"
+        for name in got
+        if got[name] != live.get(name)
+    ]
+
+
+def _gold_replay(slot, record, *, card=None, model_dir=None, checkpoint_snapshot=None):
     problems = verify_gold_record(slot, record)
     problems.extend(_no_spec_decode_problems(slot, record))
-    return problems
+    return problems + _checkpoint_digest_problems(slot, record, checkpoint_snapshot)
 
 
-def _native_replay(slot, record, **context):
-    return _verify_native_export_record(slot, record, model_dir=context.get("model_dir"))
+def _native_replay(slot, record, *, card=None, model_dir=None, checkpoint_snapshot=None):
+    return _verify_native_export_record(
+        slot, record, model_dir=model_dir, checkpoint_snapshot=checkpoint_snapshot,
+    )
 
 
 def _ship_gate_replay(slot, record, **context):
@@ -1246,6 +3425,7 @@ class ShipSlot:
     name: str
     policy: Callable
     owns_pass: bool = False
+    accepts_snapshot: bool = False
 
     def make(self, *, tool, passed, model_sha, metrics=None, detail="",
              spec_decode_detected=None, serve_fingerprint=None, git_commit=None, extra=None):
@@ -1259,22 +3439,29 @@ class ShipSlot:
             record.update(dict(extra))
         return record
 
-    def replay(self, record, *, card=None, model_dir=None):
+    def replay(self, record, *, card=None, model_dir=None, checkpoint_snapshot=None):
         problems = []
         if not self.owns_pass and record.get("passed") is not True:
             problems.append(f"{self.name}: FAILED — {record.get('detail') or 'no detail'}")
+        if self.accepts_snapshot:
+            return problems + self.policy(
+                self.name, record, card=card, model_dir=model_dir,
+                checkpoint_snapshot=checkpoint_snapshot,
+            )
         return problems + self.policy(self.name, record, card=card, model_dir=model_dir)
 
-    def preflight(self, record, *, card=None, model_dir=None):
-        return self.replay(record, card=card, model_dir=model_dir)
+    def preflight(self, record, *, card=None, model_dir=None, checkpoint_snapshot=None):
+        return self.replay(
+            record, card=card, model_dir=model_dir, checkpoint_snapshot=checkpoint_snapshot
+        )
 
 
 _BASE_SLOTS = {
-    **{name: ShipSlot(name, _native_replay) for name in REQUIRED_SLOTS if name.startswith("native_export.")},
-    **{name: ShipSlot(name, _gold_replay) for name in GOLD_SLOTS},
+    **{name: ShipSlot(name, _native_replay, accepts_snapshot=True) for name in REQUIRED_SLOTS if name.startswith("native_export.")},
+    **{name: ShipSlot(name, _gold_replay, accepts_snapshot=True) for name in GOLD_SLOTS},
     "ship_gate": ShipSlot("ship_gate", _ship_gate_replay),
     UNIFORM_CONTROL_SLOT: ShipSlot(UNIFORM_CONTROL_SLOT, _verify_uniform_control_record,
-                                   owns_pass=True),
+                                   owns_pass=True, accepts_snapshot=True),
 }
 
 #: The replays core itself owns for lane-declared slots, keyed by slot name.
@@ -1290,7 +3477,11 @@ _BASE_SLOTS = {
 #: Core entries replay after the generic ``passed`` check. A plugin's replays
 #: own the slot's whole verdict (``owns_pass``), so :meth:`ShipSlot.replay`
 #: skips that check for them.
-CORE_LANE_SLOTS = {ROUTE_SWEEP_SLOT: ShipSlot(ROUTE_SWEEP_SLOT, _verify_route_sweep_record)}
+CORE_LANE_SLOTS = {
+    ROUTE_SWEEP_SLOT: ShipSlot(
+        ROUTE_SWEEP_SLOT, _verify_route_sweep_record, accepts_snapshot=True
+    )
+}
 
 
 def ship_slot_registry():
@@ -1303,7 +3494,7 @@ def ship_slot_registry():
                 raise KeyError(f"shipcard slot {name!r} has two replays, from "
                                f"{owners[name]!r} and lane {lane!r}; one slot has one verifier")
             owners[name] = lane
-            found[name] = ShipSlot(name, replay, owns_pass=True)
+            found[name] = replay if isinstance(replay, ShipSlot) else ShipSlot(name, replay, owns_pass=True)
     return found
 
 
@@ -1331,8 +3522,33 @@ class GoldRecordDraft:
     problems: tuple[str, ...]
 
 
+def infer_gold_tool(
+    payload: Mapping[str, Any],
+    *,
+    tool: str | None,
+    record_path: str | os.PathLike,
+) -> str:
+    """Resolve measurement tool identity without coupling to the JSON filename."""
+    if isinstance(tool, str) and tool.strip():
+        return tool
+    serve_manifest = payload.get("serve_manifest")
+    extra = serve_manifest.get("extra") if isinstance(serve_manifest, Mapping) else None
+    producer = extra.get("producer_identity") if isinstance(extra, Mapping) else None
+    gold_producer = payload.get("gold_producer_identity")
+    for candidate in (
+        producer.get("measurement_tool") if isinstance(producer, Mapping) else None,
+        extra.get("measurement_tool") if isinstance(extra, Mapping) else None,
+        gold_producer.get("measurement_tool") if isinstance(gold_producer, Mapping) else None,
+        payload.get("measurement_tool"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return f"record:{Path(record_path).name}"
+
+
 def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
-                     tool=None, detail=None, passed=None, allow_spec_decode=False):
+                     checkpoint_snapshot=None, tool=None, detail=None,
+                     passed=None, allow_spec_decode=False):
     """Prepare a gold payload for CLI or configured-gate attachment.
 
     Under ``--speculative-config`` vLLM routes echo+logprobs through the draft
@@ -1345,14 +3561,70 @@ def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
     if spec_problems and not allow_spec_decode:
         raise GoldSpecDecodeRefusal(spec_problems[0])
 
-    def finite(value):
-        try:
-            return math.isfinite(float(value))
-        except Exception:
-            return False
+    rec_sha, rec_weight_sha, rec_manifest_sha, rec_bind_err = extract_receipt_checkpoint_binding(payload)
+    if rec_bind_err is not None:
+        raise ValueError(f"{slot}: {rec_bind_err}")
+    if (rec_weight_sha is not None or rec_manifest_sha is not None) and rec_sha is None:
+        raise ValueError(
+            f"{slot}: record carries partial checkpoint digest(s) without model_sha"
+        )
+    target_sha = (
+        checkpoint_snapshot.get("model_sha")
+        if isinstance(checkpoint_snapshot, Mapping) and checkpoint_snapshot.get("model_sha")
+        else model_sha
+    )
+    if checkpoint_snapshot is None and model_dir is not None:
+        raise ValueError(
+            f"{slot}: a gold record for {model_dir} needs the checkpoint snapshot "
+            "that verifies its weights (shipcard.snapshot_checkpoint_identity)")
+    snap_weight_sha: str | None = None
+    snap_manifest_sha: str | None = None
+    if isinstance(checkpoint_snapshot, Mapping):
+        snap_weight_sha = checkpoint_snapshot.get("weight_content_sha256")
+        snap_manifest = checkpoint_snapshot.get("manifest_summary")
+        snap_manifest_sha = checkpoint_snapshot.get("manifest_sha256") or (
+            snap_manifest.get("manifest_sha256")
+            if isinstance(snap_manifest, Mapping)
+            else None
+        )
 
-    primary = next((payload[key] for key in GOLD_PRIMARY_METRICS[slot]
-                    if key in payload and finite(payload[key])), None)
+    if rec_sha is not None:
+        if target_sha is not None and rec_sha != target_sha:
+            raise ValueError(
+                f"{slot}: record model_sha {rec_sha[:12]} != target artifact {str(target_sha)[:12]}"
+            )
+    elif model_dir is not None:
+        measured = payload.get("model")
+        if (
+            not isinstance(measured, str)
+            or not measured.strip()
+            or Path(measured).resolve() != Path(model_dir).resolve()
+        ):
+            raise ValueError(
+                f"{slot}: record 'model' {measured!r} does not match target artifact "
+                f"{str(model_dir)!r} and carries no matching cryptographic model_sha"
+            )
+    if rec_weight_sha is not None:
+        if snap_weight_sha is None or rec_weight_sha != snap_weight_sha:
+            raise ValueError(
+                f"{slot}: record weight_content_sha256 {rec_weight_sha[:12]} != "
+                f"target artifact {str(snap_weight_sha)[:12]}"
+            )
+    if rec_manifest_sha is not None:
+        if snap_manifest_sha is None or rec_manifest_sha != snap_manifest_sha:
+            raise ValueError(
+                f"{slot}: record tessera_serving_manifest_sha256 {rec_manifest_sha[:12]} != "
+                f"target manifest {str(snap_manifest_sha)[:12]}"
+            )
+
+    primary = next(
+        (
+            val
+            for key in GOLD_PRIMARY_METRICS[slot]
+            if key in payload and (val := _finite_float(payload[key])) is not None
+        ),
+        None,
+    )
     if slot == "gold.kl":
         count_ok = any(isinstance(payload.get(key), int)
                        and not isinstance(payload.get(key), bool)
@@ -1363,21 +3635,59 @@ def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
                     and payload.get("n_tokens_scored", 0) > 0)
     fingerprint = payload.get("serve_fingerprint")
     commit = payload.get("git_commit") or (payload.get("git") or {}).get("commit")
-    valid = (primary is not None and float(primary) >= 0 and count_ok
+    valid = (primary is not None and primary >= 0 and count_ok
              and isinstance(fingerprint, str) and len(fingerprint) == 64
              and all(c in "0123456789abcdef" for c in fingerprint)
              and isinstance(commit, str) and len(commit) in {40, 64}
              and all(c in "0123456789abcdef" for c in commit))
+
+    needs_crypto = model_dir is not None or isinstance(checkpoint_snapshot, Mapping)
+    missing_crypto: list[str] = []
+    if needs_crypto:
+        if rec_sha is None:
+            missing_crypto.append("model_sha")
+        if snap_weight_sha is not None and rec_weight_sha is None:
+            missing_crypto.append("weight_content_sha256")
+        if snap_manifest_sha is not None and rec_manifest_sha is None:
+            missing_crypto.append("tessera_serving_manifest_sha256")
+    if missing_crypto:
+        if passed is True or (passed is None and valid and not spec_problems):
+            raise ValueError(
+                f"{slot}: refusing path-only gold receipt without producer-bound "
+                f"cryptographic checkpoint identity (missing {', '.join(missing_crypto)}); "
+                "re-measure with a producer that stamps checkpoint digests"
+            )
+        valid = False
+
+    carried = {key: payload[key] for key in CARRIED_METRIC_KEYS if key in payload}
+    if rec_weight_sha is not None:
+        carried.setdefault("weight_content_sha256", rec_weight_sha)
+    if rec_manifest_sha is not None:
+        carried.setdefault("tessera_serving_manifest_sha256", rec_manifest_sha)
+    if "calibration_contract_sha256" not in carried:
+        te = payload.get("teacher_evidence")
+        if isinstance(te, Mapping) and _is_sha256_hex(te.get("calibration_contract_sha256")):
+            carried["calibration_contract_sha256"] = te["calibration_contract_sha256"]
+    if "corpus_sha256" not in carried:
+        for container in (payload.get("corpus"), payload.get("calibration_contract")):
+            if isinstance(container, Mapping) and _is_sha256_hex(container.get("corpus_sha256")):
+                carried["corpus_sha256"] = container["corpus_sha256"]
+                break
+    effective_passed = False if missing_crypto else (valid if passed is None else passed)
     record = ship_slot(slot).make(
-        tool=tool or f"record:{Path(record_path).name}",
-        passed=valid if passed is None else passed, model_sha=model_sha,
-        metrics={key: payload[key] for key in CARRIED_METRIC_KEYS if key in payload},
+        tool=infer_gold_tool(payload, tool=tool, record_path=record_path),
+        passed=effective_passed, model_sha=model_sha,
+        metrics=carried,
         detail=detail or f"from {record_path}",
         spec_decode_detected=payload.get("spec_decode_detected"),
         serve_fingerprint=fingerprint, git_commit=commit,
         extra={"record_path": str(Path(record_path).resolve()),
                "measured_model": payload.get("model")})
-    problems = verify_gold_record(slot, record) if valid else []
+    problems = (
+        _gold_replay(slot, record, model_dir=model_dir, checkpoint_snapshot=checkpoint_snapshot)
+        if valid
+        else []
+    )
     return GoldRecordDraft(record, primary, valid, tuple(problems))
 
 

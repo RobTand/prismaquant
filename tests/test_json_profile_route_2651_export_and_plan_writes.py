@@ -79,6 +79,7 @@ def _plan_writes(root, monkeypatch):
         packed_expert_stacks=lambda packed: {},
         body_layer=lambda tensor: 0,
         fused_module=lambda tensor: (module, qkv) if tensor in qkv else None,
+        source_padding_rows=lambda module, members, config: {},
         grid_for_name=lambda name: name,
         module_scheme_key=lambda grid, q256: grid,
         validate_serving_plan=lambda plan: None,

@@ -77,6 +77,7 @@ def fixture(tmp_path, monkeypatch, *, structure="routed_moe"):
                                   "source_slice": {"expert": expert, "selector": "whole", "transpose": False},
                                   "expert": expert, "group": group, "role": name,
                                   "rows": rows, "cols": row["columns"], "q256": 1024,
+                                  "wire_bytes": 20608 if row["columns"] == 128 else 20736,
                                   "grid": "E4M3", "family": "TESSERA_FP8"})
         scheme = {"family": "TESSERA_FP8", "structure": structure, "grid": "E4M3",
                   "body": "WINDOW", "plane": "CHANNEL", "experts": 2, "groups": groups}
@@ -227,10 +228,66 @@ def _fill_scoped_card_slots(path, data, owners, observed):
         return slots.make_record(slot=slot, tool=extra.pop("tool", "fixture"), passed=True,
                                  model_sha=sha, metrics=metrics, git_commit=commit, **extra)
 
-    gold = {"spec_decode_detected": False, "serve_fingerprint": "b" * 64}
-    candidate = record("gold.kl", {"kl_mean": 0.125, "n_positions": 64, "score_positions": "all"}, **gold)
-    control = {**candidate, "model_sha": "c" * 64, "serve_fingerprint": "d" * 64,
-               "metrics": {**candidate["metrics"], "kl_mean": 0.25}}
+    candidate_snapshot = shipcard.snapshot_checkpoint_identity(root, card=card, require_serving_manifest=True)
+    control_root = root.with_name(root.name + "-control")
+    control_root.mkdir()
+    (control_root / "config.json").write_text(binding["config_json"])
+    (control_root / "model.safetensors").write_bytes(b"fixture-control-bytes")
+    manifest = json.loads(binding["manifest_json"])
+    control_roles = [
+        {key: role[key] for key in ("tensor", "rows", "cols", "wire_bytes")}
+        for module in manifest["modules"].values() for role in module["roles"]
+    ]
+    (control_root / "tessera_serving_manifest.json").write_text(json.dumps({
+        "modules": {"control": {"grid": "E4M3", "q256": 1024, "roles": control_roles}}
+    }, separators=(",", ":")))
+    control_card = shipcard.open_shipcard(control_root, lane="tessera")
+    control_snapshot = shipcard.snapshot_checkpoint_identity(
+        control_root, card=control_card, require_serving_manifest=True)
+    summary = candidate_snapshot["manifest_summary"]
+    control_block = {"schema": "tessera.uniform_control.v1",
+        "control": {"grid": "E4M3", "q256": 1024, "match": {
+            "candidate_bits": summary["total_bits"], "control_bits": summary["total_bits"],
+            "varying_params": summary["covered_source_params"], "max_relative_slack": [1, 1000]}},
+        "verdict": {"metric": "kl_vs_bf16", "measured": True, "candidate": 0.125,
+                    "control": 0.25, "candidate_over_control": 0.5, "beat_control": True}}
+    manifest_binding = slots.build_uniform_control_manifest_binding(
+        control_block, model_dir=root, control_model_dir=control_root,
+        candidate_summary=summary, control_summary=control_snapshot["manifest_summary"],
+        candidate_weight_content_sha256=candidate_snapshot["weight_content_sha256"],
+        control_weight_content_sha256=control_snapshot["weight_content_sha256"])
+
+    def serve_manifest(session):
+        manifest = {
+            "schema": "prismaquant.serve_manifest/1", "image": IMAGE, "gpu_name": "GB10",
+            "gpu_uuid": "gpu-0", "gpu_count": 1, "driver_version": "595.84",
+            "compute_capability": "12.1", "gpu_compute_capabilities": ["12.1"],
+            "package_versions": {"vllm": "0.19.0"}, "vllm_compilation_provenance": {"source": "pinned"},
+            "resident_extensions": ["tessera.so"], "residency_readable": True,
+            "normalized_performance_argv": ["vllm", "serve", "<arm>"],
+            "server_process_environment": {"values": {"OMP_NUM_THREADS": "1"}},
+            "listener_binding": {"base_url": "http://127.0.0.1:8000",
+                                 "launch_host": "127.0.0.1", "launch_port": 8000},
+            "serve_session_id": session,
+        }
+        manifest["native_extension_status"] = list(slots.expected_native_extension_status(
+            manifest["resident_extensions"]).values())
+        manifest["performance_stack_fingerprint"] = slots._performance_stack_fingerprint(manifest)
+        manifest["serve_fingerprint"] = slots._serve_manifest_fingerprint(manifest)
+        return manifest
+
+    candidate_serve = serve_manifest("candidate")
+    control_serve = serve_manifest("control")
+    gold = {"spec_decode_detected": False, "serve_fingerprint": candidate_serve["serve_fingerprint"],
+            "extra": slots._snapshot_digests(candidate_snapshot)}
+    metrics = {"kl_mean": 0.125, "n_positions": 64, "score_positions": "all",
+               "teacher_payload_sha256": "e" * 64, "corpus_sha256": "f" * 64,
+               "serve_manifest": candidate_serve,
+               "performance_stack_fingerprint": candidate_serve["performance_stack_fingerprint"]}
+    candidate = record("gold.kl", metrics, **gold)
+    control = {**candidate, **slots._snapshot_digests(control_snapshot),
+               "model_sha": control_snapshot["model_sha"], "serve_fingerprint": control_serve["serve_fingerprint"],
+               "metrics": {**metrics, "kl_mean": 0.25, "serve_manifest": control_serve}}
     checks = {name: {"passed": True} for name in ("serve_ready", "generation_sanity", "mtp_acceptance")}
     checks["perplexity"] = {"passed": True, "perplexity": 8.33, "mean_nll_per_tok": 2.12,
                             "max_nll_per_tok": 4.5, "n_tokens": 64, "spec_decode_detected": False}
@@ -261,11 +318,7 @@ def _fill_scoped_card_slots(path, data, owners, observed):
             config_json=binding["config_json"], build=build),
         "uniform_control": slots.make_uniform_control_record(
             tool="fixture", model_sha=sha, control_arm=control, gold_metric_key="kl_mean",
-            control_block={"schema": "tessera.uniform_control.v1",
-                "control": {"match": {"candidate_bits": 4096, "control_bits": 4096,
-                                      "varying_params": 1024, "max_relative_slack": [1, 1000]}},
-                "verdict": {"metric": "kl_vs_bf16", "measured": True, "candidate": 0.125,
-                            "control": 0.25, "candidate_over_control": 0.5, "beat_control": True}}),
+            control_block=control_block, manifest_binding=manifest_binding),
     })
     shipcard.write_shipcard(path, card)
 

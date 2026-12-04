@@ -45,7 +45,9 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+from contextlib import contextmanager
 import csv
+import fcntl
 import fnmatch
 import hashlib
 import importlib
@@ -54,9 +56,12 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -733,6 +738,11 @@ _FINGERPRINT_EXCLUDED = frozenset({
     # refuses a manifest whose projection is stale, so the exclusion hides
     # nothing: a tampered block fails validation rather than passing quietly.
     "native_extension_status",
+    # Session-scoped live `/v1/models` observation (`created` timestamp) and
+    # local checkpoint digests identify the served artifact/session rather than
+    # the numeric serving stack, matching `model` and `created` above.
+    "models_endpoint_session",
+    "checkpoint_identity",
 })
 
 _IN_PROCESS_OBSERVED_FIELDS = frozenset({
@@ -1822,7 +1832,11 @@ def artifact_binding(
     # Exact filenames, not a category — and each is tolerated only when the
     # finalized inventory does NOT list it, so an inventoried file can never
     # dodge its byte check by wearing a documentation name.
-    documentation_names = {"README.md", "shipcard.json", *CARD_FIGURE_FILENAMES}
+    documentation_names = {
+        "README.md",
+        "shipcard.json",
+        *CARD_FIGURE_FILENAMES,
+    }
     observed: dict[str, int] = {}
     for path in sorted(resolved_root.rglob("*")):
         if path.is_symlink():
@@ -1855,6 +1869,147 @@ def artifact_binding(
         "artifact_inventory_sha256": hashlib.sha256(canonical).hexdigest(),
         "artifact_bytes": sum(observed.values()),
     }
+
+
+def checkpoint_guard(
+    artifact_dir: str | os.PathLike,
+) -> tuple[dict[str, str], tuple[int, int] | None]:
+    """Return ``(checkpoint_identity_dict, (dev, ino))`` from one directory snapshot."""
+    root = Path(artifact_dir)
+    if not root.is_dir():
+        return {}, None
+    from prismaquant.shipcard import snapshot_checkpoint_identity
+
+    snap = snapshot_checkpoint_identity(
+        root.resolve(), require_serving_manifest=False, allow_symlinks=True
+    )
+    out = {"model_sha": snap["model_sha"]}
+    weight_sha = snap.get("weight_content_sha256")
+    if isinstance(weight_sha, str) and len(weight_sha) == 64:
+        out["weight_content_sha256"] = weight_sha
+    manifest = snap.get("manifest_summary")
+    manifest_sha = snap.get("manifest_sha256") or (
+        manifest.get("manifest_sha256") if isinstance(manifest, Mapping) else None
+    )
+    if isinstance(manifest_sha, str) and len(manifest_sha) == 64:
+        out["tessera_serving_manifest_sha256"] = manifest_sha
+    root_id = snap.get("root_identity")
+    dev_ino = (
+        (int(root_id["device"]), int(root_id["inode"]))
+        if isinstance(root_id, Mapping)
+        else None
+    )
+    return out, dev_ino
+
+
+def checkpoint_identity(artifact_dir: str | os.PathLike) -> dict[str, str]:
+    """Bind ``model_sha``, ``weight_content_sha256``, and ``tessera_serving_manifest_sha256``."""
+    return checkpoint_guard(artifact_dir)[0]
+
+
+_FICLONE = 0x40049409
+
+
+def _stage_file_zero_copy(src: Path, dst: Path) -> None:
+    """Clone (reflink) one regular file, else copy it.
+
+    Never a hardlink: linking changes the source inode's ``st_ctime`` and
+    ``st_nlink``, which invalidates stat-keyed digest caches over the source
+    (TR3's authenticated digest cache) and shares the attested inode with the
+    staged view.  Without reflink (ext4 on Spark) staging costs one full copy.
+    """
+    try:
+        with src.open("rb") as src_f, dst.open("wb") as dst_f:
+            fcntl.ioctl(dst_f.fileno(), _FICLONE, src_f.fileno())
+        return
+    except OSError:
+        dst.unlink(missing_ok=True)
+    shutil.copy2(src, dst)
+
+
+def _tree_regular_stat_map(root: Path) -> dict[str, tuple[int, int, int, int, int]]:
+    stats: dict[str, tuple[int, int, int, int, int]] = {}
+    for entry in sorted(root.rglob("*")):
+        st = entry.lstat()
+        if stat.S_ISREG(st.st_mode):
+            rel = entry.relative_to(root).as_posix()
+            stats[rel] = (
+                int(st.st_dev),
+                int(st.st_ino),
+                int(st.st_size),
+                int(st.st_mtime_ns),
+                int(st.st_ctime_ns),
+            )
+    return stats
+
+
+@contextmanager
+def staged_checkpoint_view(model_path: str | os.PathLike):
+    """Stage a private immutable view of a local checkpoint before engine loading.
+
+    Yields ``(load_path, identity_dict, verify_unchanged)``:
+    - Resolves Hub-style symlinks into real regular files in a private ``0o700``
+      directory (reflink, else copy; never a hardlink, which bumps the source ctime).
+    - Computes cryptographic ``checkpoint_identity`` from the staged view so
+      vLLM loads the exact staged bytes, defeating swap-and-restore TOCTOU.
+    - ``verify_unchanged()`` re-checks both the staged view (every inode/stat +
+      identity) and the source directory identity before results are written.
+    """
+    src_root = Path(model_path)
+    if not src_root.is_dir():
+        yield str(model_path), {}, lambda: None
+        return
+
+    real_src = src_root.resolve(strict=True)
+    src_identity_before, src_root_before = checkpoint_guard(real_src)
+    try:
+        stage_dir = Path(
+            tempfile.mkdtemp(prefix=".pq-staged-ckpt-", dir=str(real_src.parent))
+        )
+    except OSError:
+        stage_dir = Path(tempfile.mkdtemp(prefix=".pq-staged-ckpt-"))
+    try:
+        os.chmod(stage_dir, 0o700)
+        for dirpath, dirnames, filenames in os.walk(real_src, followlinks=True):
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".pq-staged-ckpt-")
+            )
+            cur = Path(dirpath)
+            rel_dir = cur.relative_to(real_src)
+            dst_dir = stage_dir / rel_dir
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for fname in sorted(filenames):
+                if fname.startswith("shipcard.json.tmp"):
+                    continue
+                src_entry = cur / fname
+                resolved_file = src_entry.resolve(strict=True)
+                st = resolved_file.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                _stage_file_zero_copy(resolved_file, dst_dir / fname)
+
+        staged_identity, staged_root_id = checkpoint_guard(stage_dir)
+        if staged_identity != src_identity_before:
+            raise RuntimeError(
+                "checkpoint changed while staging immutable view before engine load"
+            )
+        staged_stats_before = _tree_regular_stat_map(stage_dir)
+
+        def verify_unchanged() -> None:
+            if _tree_regular_stat_map(stage_dir) != staged_stats_before:
+                raise RuntimeError(
+                    "candidate checkpoint changed while scoring: staged checkpoint files mutated"
+                )
+            if checkpoint_guard(stage_dir) != (staged_identity, staged_root_id):
+                raise RuntimeError(
+                    "candidate checkpoint changed while scoring: staged checkpoint identity drifted"
+                )
+            if checkpoint_guard(real_src) != (src_identity_before, src_root_before):
+                raise RuntimeError("candidate checkpoint changed while scoring")
+
+        yield str(stage_dir), dict(staged_identity), verify_unchanged
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def gpu_identity() -> dict[str, Any]:
@@ -1948,11 +2103,17 @@ def _serve_model(argv: Sequence[str]) -> str | None:
 
 
 def normalize_performance_argv(argv: Sequence[str]) -> list[str]:
-    """Canonical server argv with only arm artifact/name identity masked."""
+    """Canonical server argv with arm identity and report destinations masked.
+
+    Where a run writes its report changes nothing it measures, so two arms
+    that differ only in ``--output`` share one performance stack.
+    """
     result: list[str] = []
     serve_index = next((index for index, value in enumerate(argv) if value == "serve"), None)
     model_positional = serve_index + 1 if serve_index is not None else None
-    masked_value_flags = {"--model", "--served-model-name"}
+    masked_value_flags = {"--model", "--served-model-name", "--output", "--out",
+                          "--meta-output", "--gold-record-out", "--report",
+                          "--qualify-then-score"}
     index = 0
     while index < len(argv):
         token = str(argv[index])
@@ -2213,13 +2374,11 @@ def models_endpoint_binding_identity(
     }
 
 
-def query_models_endpoint_binding(
+def _fetch_models_endpoint_bytes(
     base_url: str,
     *,
-    expected_served_model: str,
     timeout: float = 30.0,
-) -> dict[str, Any]:
-    """Read and bind the exact `/v1/models` response from a live endpoint."""
+) -> tuple[str, bytes]:
     request_url = _models_endpoint_url(base_url)
     request = urllib.request.Request(
         request_url,
@@ -2235,6 +2394,230 @@ def query_models_endpoint_binding(
             raw = response.read(16 * 1024 * 1024 + 1)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ValueError(f"GET {request_url} failed: {exc}") from exc
+    return request_url, raw
+
+
+def stable_served_model_projection(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Project stable `/v1/models` fields, omitting volatile `created`/`permission`."""
+    if not isinstance(row, Mapping):
+        raise ValueError("models endpoint row must be an object")
+    return {
+        "id": row.get("id"),
+        "object": row.get("object"),
+        "owned_by": row.get("owned_by"),
+        "root": row.get("root"),
+        "parent": row.get("parent"),
+        "max_model_len": row.get("max_model_len"),
+    }
+
+
+def _models_endpoint_session_from_bytes(
+    raw: bytes,
+    *,
+    expected_served_model: str,
+) -> dict[str, Any]:
+    payload = json.loads(raw.decode("utf-8", "strict"))
+    row = payload["data"][0]
+    projected = stable_served_model_projection(row)
+    projected["id"] = expected_served_model
+    return projected
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "*"})
+
+
+def _norm_host(host: str) -> str:
+    """Lowercase; an IPv4-mapped IPv6 address names its IPv4 address."""
+    text = host.lower().strip("[]")
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
+def _same_host(a: str, b: str) -> bool:
+    """One address; ``localhost`` may name either loopback, a literal names its own family."""
+    a, b = _norm_host(a), _norm_host(b)
+    return a == b or ("localhost" in (a, b) and {a, b} <= _LOOPBACK_HOSTS)
+
+
+def _reaches(url_host: str, address: str) -> bool:
+    """Whether a socket bound to ``address`` accepts a connection to ``url_host``."""
+    # An IPv6 wildcard reaches IPv4 only when its IPV6_V6ONLY is 0, which
+    # /proc/net/tcp6 does not show; an IPv4 destination needs an IPv4 socket.
+    bound = _norm_host(address)
+    if bound == "*":
+        return True
+    if bound in {"::", "0.0.0.0"}:
+        return url_host == "localhost" or (":" in url_host) == (bound == "::")
+    return _same_host(url_host, bound)
+
+
+def _host_matches_listener(
+    url_host: str,
+    *,
+    listener_url_host: str | None,
+    launch_host: str | None,
+    listener_addresses: set[str],
+) -> bool:
+    u = _norm_host(url_host)
+    if listener_url_host is not None and not _same_host(u, listener_url_host):
+        return False
+    if launch_host is not None:
+        if _norm_host(launch_host) in _WILDCARD_HOSTS:
+            if listener_url_host is None and u not in _LOOPBACK_HOSTS:
+                return False
+        if not _reaches(u, launch_host):
+            return False
+    return not listener_addresses or any(_reaches(u, addr) for addr in listener_addresses)
+
+
+def listener_origin_matches(base_url: str, listener: Mapping[str, Any]) -> bool:
+    """Validate full `(scheme, host, port)` origin of `base_url` against `listener_binding`."""
+    if not isinstance(listener, Mapping):
+        return False
+    try:
+        _canon, url_host, url_port = _canonical_base_url(base_url)
+        url_scheme = urlsplit(base_url).scheme.lower()
+    except ValueError:
+        return False
+    launch_port = listener.get("launch_port")
+    if type(launch_port) is not int or url_port != launch_port:
+        return False
+    listener_base = listener.get("base_url")
+    listener_url_host: str | None = None
+    if listener_base is not None:
+        if not isinstance(listener_base, str) or not listener_base.strip():
+            return False
+        try:
+            _lcanon, listener_url_host, listener_url_port = _canonical_base_url(listener_base)
+            listener_scheme = urlsplit(listener_base).scheme.lower()
+        except ValueError:
+            return False
+        if listener_scheme != url_scheme or listener_url_port != url_port:
+            return False
+    launch_host = listener.get("launch_host")
+    if launch_host is not None and not isinstance(launch_host, str):
+        return False
+    raw_rows = listener.get("listeners")
+    addresses: set[str] = set()
+    if isinstance(raw_rows, list):
+        for row in raw_rows:
+            if isinstance(row, Mapping) and row.get("port") == launch_port:
+                addr = row.get("address")
+                if isinstance(addr, str) and addr:
+                    addresses.add(addr)
+    return _host_matches_listener(
+        url_host,
+        listener_url_host=listener_url_host,
+        launch_host=launch_host,
+        listener_addresses=addresses,
+    )
+
+
+def _listening_socket_inodes_for_port(port: int) -> set[str] | None:
+    """Read live TCP LISTEN socket inodes for ``port`` from ``/proc/net/tcp*`` (zero ``/proc/*/fd`` reads)."""
+    found: set[str] = set()
+    any_readable = False
+    for path in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        try:
+            lines = path.read_text(encoding="ascii").splitlines()[1:]
+        except OSError:
+            continue
+        any_readable = True
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10 or fields[3] != "0A":
+                continue
+            _addr_hex, sep, port_hex = fields[1].partition(":")
+            if not sep:
+                continue
+            try:
+                row_port = int(port_hex, 16)
+            except ValueError:
+                continue
+            if row_port == port:
+                found.add(fields[9])
+    return found if any_readable else None
+
+
+def verify_live_listener_session(
+    manifest: Mapping[str, Any],
+    *,
+    base_url: str,
+) -> str | None:
+    """Verify `serve_session_id`, full listener origin, and live server session without `/proc/*/fd`."""
+    session_id = manifest.get("serve_session_id")
+    if not isinstance(session_id, str) or re.fullmatch(r"[0-9a-f]{64}", session_id) is None:
+        return "serve_manifest.json lacks a valid 64-hex serve_session_id"
+    try:
+        expected_session = serve_session_fingerprint(manifest)
+    except Exception as exc:
+        return f"serve_manifest.json serve_session_id cannot be replayed: {exc}"
+    if session_id != expected_session:
+        return "serve_manifest.json serve_session_id disagrees with its recorded processes/listener"
+    listener = manifest.get("listener_binding")
+    if not isinstance(listener, Mapping) or not listener_origin_matches(base_url, listener):
+        return f"{base_url} origin does not match serve_manifest.json listener_binding"
+
+    # Re-verify the live server from this boot and PID namespace: the recorded
+    # PIDs still carry their identities and still own the listening socket
+    # inode in /proc/net/tcp{,6} (never /proc/*/fd).  Anything this process
+    # cannot observe is a refusal, never a pass: run the scorer where the
+    # server's PIDs are visible (inside the serving container).
+    recorded_host = manifest.get("host_identity")
+    recorded_boot = recorded_host.get("boot_id") if isinstance(recorded_host, Mapping) else None
+    current_boot = host_identity().get("boot_id")
+    if not isinstance(recorded_boot, str) or not recorded_boot or recorded_boot != current_boot:
+        return "live server session is unverifiable: serve_manifest.json boot_id differs from this host's"
+    processes = manifest.get("processes")
+    if not isinstance(processes, list) or not processes or not all(
+            isinstance(row, Mapping) and type(row.get("pid")) is int and row["pid"] > 0
+            for row in processes):
+        return "serve_manifest.json processes carry malformed PID entries"
+    cur_pid_ns = _readlink("/proc/self/ns/pid")
+    if not cur_pid_ns or {row.get("pid_namespace") for row in processes} != {cur_pid_ns}:
+        return ("live server session is unverifiable: serve_manifest.json PID namespace "
+                "differs from this process's; run the scorer inside the serving container")
+    live_by_pid = {
+        row["pid"]: row.get("identity_sha256")
+        for row in process_identities([row["pid"] for row in processes], boot_id=current_boot)
+        if isinstance(row, Mapping)
+    }
+    for row in processes:
+        if live_by_pid.get(row["pid"]) != row.get("identity_sha256"):
+            return (
+                f"live server PID {row['pid']} identity changed since serve_manifest.json "
+                "(server restarted or replaced)"
+            )
+    launch_port = listener.get("launch_port")
+    recorded_inodes = {
+        str(lrow["socket_inode"])
+        for lrow in (listener.get("listeners") or [])
+        if isinstance(lrow, Mapping)
+        and lrow.get("port") == launch_port
+        and lrow.get("socket_inode") is not None
+    }
+    if not recorded_inodes:
+        return "serve_manifest.json listener_binding records no listening socket inode"
+    live_inodes = _listening_socket_inodes_for_port(launch_port)
+    if live_inodes is None:
+        return "live server session is unverifiable: /proc/net/tcp is unreadable"
+    if not live_inodes & recorded_inodes:
+        return f"recorded TCP listener socket on port {launch_port} is no longer bound"
+    return None
+
+
+def query_models_endpoint_binding(
+    base_url: str,
+    *,
+    expected_served_model: str,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Read and bind the exact `/v1/models` response from a live endpoint."""
+    request_url, raw = _fetch_models_endpoint_bytes(base_url, timeout=timeout)
     return models_endpoint_binding_from_bytes(
         raw,
         request_url=request_url,
@@ -2269,11 +2652,11 @@ def listener_binding(
     ]
     if not matching:
         raise ValueError("no inspected server process owns the declared TCP listener")
-    addresses = {str(row.get("address")) for row in matching}
-    wildcard = {"0.0.0.0", "::"}
-    if launch_host not in addresses and not (addresses & wildcard):
+    addresses = {_norm_host(str(row.get("address"))) for row in matching}
+    if not (addresses & _WILDCARD_HOSTS) and not any(
+            _same_host(launch_host, addr) for addr in addresses):
         raise ValueError("actual server listener address differs from --host")
-    if url_host not in {"127.0.0.1", "localhost", "::1"}:
+    if _norm_host(url_host) not in _LOOPBACK_HOSTS:
         raise ValueError("release benchmark base URL must target the local server")
     return {
         "schema": "prismaquant.server_listener_binding/1",
@@ -2344,16 +2727,21 @@ def collect_manifest(
     bound_listener = listener_binding(
         launch_argv, listener_census, base_url=base_url
     )
-    endpoint_models = (
-        models_endpoint_binding_identity(query_models_endpoint_binding(
-            base_url,
-            expected_served_model=str(
-                _flag_value(launch_argv, "--served-model-name") or ""
-            ),
-        ))
-        if base_url is not None
-        else None
-    )
+    endpoint_models = None
+    endpoint_session = None
+    if base_url is not None:
+        expected_served = str(_flag_value(launch_argv, "--served-model-name") or "")
+        request_url, raw_models = _fetch_models_endpoint_bytes(base_url)
+        bound_models = models_endpoint_binding_from_bytes(
+            raw_models,
+            request_url=request_url,
+            expected_served_model=expected_served,
+        )
+        endpoint_models = models_endpoint_binding_identity(bound_models)
+        endpoint_session = _models_endpoint_session_from_bytes(
+            raw_models,
+            expected_served_model=expected_served,
+        )
     gpu = gpu_identity()
     installed_packages = package_versions()
     if vllm_pin_attestation is not None and "vllm" not in installed_packages:
@@ -2404,13 +2792,44 @@ def collect_manifest(
         "listener_binding": bound_listener,
         "models_endpoint_binding": endpoint_models,
     }
+    if endpoint_session is not None:
+        manifest["models_endpoint_session"] = endpoint_session
     if vllm_compilation is not None:
         manifest["vllm_compilation_provenance"] = vllm_compilation
     manifest.update(gpu)
     if artifact_dir is not None:
-        manifest["artifact_binding"] = artifact_binding(
-            artifact_dir, launch_model=launch_model
-        )
+        resolved_artifact = Path(artifact_dir).resolve(strict=True)
+        if not resolved_artifact.is_dir():
+            raise ValueError(f"--artifact-dir is not a directory: {artifact_dir}")
+        if launch_model is not None:
+            launch_path = Path(launch_model)
+            if not launch_path.is_absolute():
+                raise ValueError("serve launch model must be an absolute artifact path")
+            try:
+                resolved_launch = launch_path.resolve(strict=True)
+                same_artifact = os.path.samefile(resolved_artifact, resolved_launch)
+            except OSError as exc:
+                raise ValueError(
+                    f"serve launch model cannot be resolved: {launch_model}"
+                ) from exc
+            if not same_artifact:
+                raise ValueError(
+                    "--artifact-dir does not resolve to the artifact in the serve argv"
+                )
+        if (resolved_artifact / "quant_config.json").is_file():
+            manifest["artifact_binding"] = artifact_binding(
+                resolved_artifact, launch_model=launch_model
+            )
+        cid = checkpoint_identity(resolved_artifact)
+        if cid:
+            manifest["checkpoint_identity"] = cid
+    elif isinstance(launch_model, str) and launch_model and Path(launch_model).is_dir():
+        try:
+            cid = checkpoint_identity(launch_model)
+        except ModuleNotFoundError:
+            cid = {}
+        if cid:
+            manifest["checkpoint_identity"] = cid
     if extra:
         annotations = dict(extra)
         if any(
