@@ -193,7 +193,9 @@ def test_proposals_preserve_measured_selection_and_limits(menu):
     assert measured_rows(doc["points"]) == []
     with pytest.raises(ValueError, match="no finite measured"):
         select_frontier_point(doc["points"], mode="budget", budget_bytes=WIDE.wire)
-    measured = dict(doc["points"][0], path="measured", kl=0.01, bpp=4.0, whole_artifact_upper_bound_bytes=100)
+    path = menu.root / "measured.json"
+    path.write_text(json.dumps({"assignment": doc["points"][0]["assignment"]}))
+    measured = dict(doc["points"][0], path=str(path), kl=0.01, bpp=4.0, whole_artifact_upper_bound_bytes=100)
     with pytest.raises(ValueError, match="no measured allocation fits"):
         select_frontier_point([measured], mode="budget", budget_bytes=99)
     selected, _ = select_frontier_point([measured], mode="budget", budget_bytes=100)
@@ -232,7 +234,7 @@ def test_workload_hashes_the_bytes_it_parses(tmp_path, monkeypatch):
         load_workload_spec(src.path, expected_sha256=src.sha256)
 
 
-@pytest.mark.parametrize("objective,shorthand,m", [("decode_ms", decode_workload, 16), ("prefill_ms", prefill_workload, 1024)])
+@pytest.mark.parametrize("objective,shorthand,m", [("decode_ms", decode_workload, 8), ("prefill_ms", prefill_workload, 1024)])
 def test_single_phase_objectives_use_the_receipts_m(tmp_path, objective, shorthand, m):
     wire = receipt_fixture(tmp_path)
     scope = wire["scope"]
@@ -244,6 +246,17 @@ def test_single_phase_objectives_use_the_receipts_m(tmp_path, objective, shortha
     assert (missing["status"], missing["points"]) == ("coverage_error", [])
     assert f"M={m} requires exactly one attested phase" in missing["first_refusal"]
     scope["phases"] = PHASES | {D: PHASES[D] | {"M": m}}
+    if objective == "decode_ms":
+        prefill = one_block(tmp_path, wire, option)
+        for spec in (shorthand(m), WorkloadSpec("step", 1, ((m, 1),))):
+            refused = prefill.run(workload=spec, objective=objective)
+            assert (refused["status"], refused["points"]) == ("coverage_error", [])
+        refused = prefill.run(workload=shorthand(m), objective="workload_ms")
+        assert (refused["status"], refused["points"]) == ("coverage_error", [])
+        assert refused["workload"]["decode_only"] is True
+        with pytest.raises(CoverageError, match="M=8 requires exactly one attested phase"):
+            prefill.plan(shorthand(m))
+        scope["phases"][D]["batch_size"] = m
     doc = one_block(tmp_path, wire, option).run(**args)
     assert doc["phase_labels"] == [D] and best(doc)["workload_ticks"] == doc["ticks_per_ms"]
     for invalid in (True, False, 0, -1, 1.5):
@@ -458,7 +471,10 @@ def test_legacy_gb10_receipt_refuses_and_schema_adaptation_preserves_live_holds(
         opts.append(BlockOption(fmts, 1, 100, {phase: "0.01"}, (OperatorUse(label, module, members),), None, (0,), (0,),
                                 non_decoded_resident=(100,)))
     case = one_block(tmp_path, wire, opts[0], blocks=tuple((o,) for o in opts), edges={phase: (edge,)})
-    doc = case.run()
+    unscoped = case.run()
+    assert unscoped["status"] == "coverage_error" and not unscoped["points"]
+    assert "M=1 requires exactly one attested phase" in unscoped["first_refusal"]
+    doc = case.run(objective="workload_ms", workload=WorkloadSpec("step", 1, ((1, 1),)))
     assert doc["mode"] == "cuda_graph" and doc["status"] == "coverage_error" and not doc["points"]
     assert doc["first_refusal"].count("hold") == 2
     assert all(term in doc["first_refusal"] for term in (f"{phase} edge", edge.edge_id, f"{phase} active_set"))

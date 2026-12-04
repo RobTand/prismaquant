@@ -20,13 +20,13 @@ _FILE_FLAGS = {"receipt": "commingling-receipt", "schedule": "physical-schedule"
                "expected_scope": "expected-scope", "workload": "workload"}
 
 
-def _latency_ms(token: str) -> Fraction:
+def _nonnegative_fraction(token: str) -> Fraction:
     try:
         (ticks,), scale = exact_column((token,))
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
     if ticks < 0:
-        raise argparse.ArgumentTypeError("expected nonnegative milliseconds")
+        raise argparse.ArgumentTypeError("expected a nonnegative value")
     return Fraction(ticks, scale)
 
 
@@ -67,6 +67,7 @@ class PactV2Sweep:
     mode: str | None
     limits: Limits
     backend: str | None = None
+    max_loss_rel: Fraction | None = None
 
     @classmethod
     def from_args(cls, args):
@@ -78,12 +79,14 @@ class PactV2Sweep:
         if min(limits.max_states, limits.max_transitions, limits.max_dominance_checks) < 1:
             raise ValueError("PACT search limits require positive integers")
         return cls(**pins, caps=caps, objective=args.pact_objective, goal=args.pact_goal,
-                   mode=args.pact_execution_mode, limits=limits, backend=args.pact_backend)
+                   mode=args.pact_execution_mode, limits=limits, backend=args.pact_backend,
+                   max_loss_rel=args.pact_max_loss_rel)
 
     def solve_inputs(self):
         return dict(receipt=self.receipt, schedule=self.schedule, expected_scope=self.expected_scope.read_json(),
                     workload=self.workload, caps=self.caps, objective=self.objective, goal=self.goal,
-                    mode=self.mode, limits=self.limits, **({"backend": self.backend} if self.backend else {}))
+                    mode=self.mode, limits=self.limits, max_loss_rel=self.max_loss_rel,
+                    **({"backend": self.backend} if self.backend else {}))
 
 
 def _point_stamp(document: dict, point: dict) -> dict:
@@ -149,7 +152,9 @@ def build_parser(*, replay: bool) -> argparse.ArgumentParser:
     parser.add_argument("--pact-objective", choices=("decode_ms", "prefill_ms", "workload_ms"), required=True)
     parser.add_argument("--pact-backend", choices=("python", "rust"), default=None if replay else "python")
     parser.add_argument("--pact-goal", choices=("optimum", "frontier"), default="optimum")
-    parser.add_argument("--pact-latency-cap-ms", type=_latency_ms, required=True)
+    parser.add_argument("--pact-latency-cap-ms", type=_nonnegative_fraction, required=True)
+    parser.add_argument("--pact-max-loss-rel", type=_nonnegative_fraction,
+                        help="With --pact-goal frontier, select the fastest point within this relative loss budget.")
     parser.add_argument("--pact-wire-cap-bytes", type=_byte_cap, required=True)
     parser.add_argument("--pact-resident-cap-bytes", type=_rank_caps, metavar="N[,N...]")
     parser.add_argument("--pact-placement-cap-bytes", type=_rank_caps, metavar="N[,N...]")

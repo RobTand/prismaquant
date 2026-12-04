@@ -19,6 +19,12 @@ def _doc() -> str:
     return (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
 
 
+def test_latency_selection_records_pending_served_qualification():
+    rule = _doc().split("For latency-aware selection (#5792)", 1)[1].split("\n\n", 1)[0]
+    assert "GB10 served A/B qualification remains pending for #5792." in rule
+    assert "No measured speed improvement is claimed." in rule
+
+
 @cache
 def _pipeline() -> str:
     return (ROOT / "prismaquant" / "run-pipeline.sh").read_text(encoding="utf-8")

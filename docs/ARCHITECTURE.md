@@ -1141,6 +1141,20 @@ with `wait_until: QUEUED`. It polls pending shards every 3 s within their
 58-minute deadlines. Each plan or shard can retry three consecutive failed
 `GetInvocation` requests. A successful reply resets that invocation's count.
 
+As of 2026-12-04: BuildBuddy disconnect reconciliation, PQ #5835.
+Source: `tools/ci/remote_gate.py`, `tools/ci/bbrun.py`, and `tools/ci/bazel_artifacts.py`.
+A disconnected status does not end a plan, shard, or `bbrun.py` wait at once.
+The first disconnected status opens one 10-second reconciliation window per
+invocation. The controller caps the window at the run's deadline. During the
+window, each run polls on its own every 2 seconds and reads `GetExecution` on
+the BuildBuddy RPC service. A single completed `RemoteBazelRun` execution of
+the same invocation with a nonzero RPC status or exit code fails the run at
+once. A partial status restores normal polling. A later disconnect continues
+the same window and does not open a new one. A complete status goes to the
+usual source, CAS, and receipt checks. When the window ends, the run fails as
+disconnected. `bbrun.py` exits 2, resumable, when its wait deadline comes
+before the window ends. Reconciliation submits no new `Run`.
+
 As of 2026-12-02: Remote Bazel PR runner count, PQ #5601.
 Source: `tools/ci/bazel_selection.py`, `tools/ci/bazel_gate.py`, and `tools/ci/remote_gate.py`.
 The planner uses the eligible test count and estimated test time to size
@@ -25710,6 +25724,13 @@ The upper bound includes block prices, signed edge and checkpoint deltas, and un
 Placement bounds also include the peak charges. The full prices still determine canonical order.
 Frontier search filters all terminal buckets together. Equal published vectors use logical member names in lexical order.
 
+For latency-aware selection (#5792), the frontier retains nondominated points in integer loss, wire bytes, workload ticks, and resident and placement bytes per rank.
+Use `--pact-goal frontier --pact-max-loss-rel R` to select the lowest workload ticks within `abs(optimum_loss) × R` of the pure-loss optimum under the same caps.
+The rule breaks latency ties by the canonical optimum order. Both solver backends use this rule after the exact search.
+The frontier's `latency_selection` records the rational budget, both point IDs, and the changes in loss ticks, workload ticks, and wire bytes.
+Replay uses the original budget and verifies the complete frontier bytes. A stopped search supplies no selection.
+GB10 served A/B qualification remains pending for #5792. No measured speed improvement is claimed.
+
 The results distinguish a complete solution, infeasibility, missing coverage and a search limit. A limit returns no points.
 The default limits allow 100,000 retained states and 8,000,000 transitions across menu construction, family-set coverage and search.
 With uniform peaks and two varying resources, a Fenwick sweep checks dominance in three dimensions, including loss.
@@ -25904,6 +25925,11 @@ binds the target and per-unit serving contexts to the validated proposal.
 
 `build_physical_schedule` requires measured `b2_losses`, exact whole-module `wire_bytes`, and `isolated_phase_ms` for each applicable option.
 It refuses missing prices. It charges each module's frame once across TP ranks.
+Record single-token decode batches as separate receipt phases with `M` equal to `batch_size`, for example B1, B4 and B8. Give each reader a positive isolated time for each of those phases.
+For multiple decode batches, set `--pact-objective workload_ms` and `"decode_only": true` in the pinned workload JSON.
+The binder requires a single receipt phase with `M` equal to the decode batch size for each active `[M, count]` pair.
+It applies the exact rational weights to the signed phase totals. The `decode_ms` objective always requires decode coordinates.
+Latency-aware selection requires positive timing prices for every active phase and lane.
 It binds shards by rank, module, family, and reference rungs and checks role order.
 For a shared-input site, it expands a single rank-0 reader list across participating ranks.
 It binds repeated labels by occurrence in block reader order.
@@ -25955,7 +25981,7 @@ For `coverage_error`, `infeasible`, or `search_limit`, the command writes the di
 `python -m prismaquant.pact_v2_cli replay --frontier frontier.json --layer-config proposal.json -- <original solve inputs>`
 checks the file bytes and repeats the solve. Supply `--frontier-sha256` to check an independent digest.
 By default, replay expects the digest of the frontier's canonical JSON bytes.
-Use `--point-id` or `--assignment-sha256` to select one point. An optimum replay defaults to its selected point.
+Use `--point-id` or `--assignment-sha256` to select one point. Replay defaults to the selected point for an optimum or a latency-aware selection.
 Replay writes a new research-only layer config. It refuses an existing file or symlink.
 
 The existing commands in `allocator.py` and `prefill_frontier.py` keep their legacy defaults. The shape-table path uses the v1 hull by default.
@@ -25971,6 +25997,8 @@ It rejects duplicate JSON keys and non-finite numbers, including metric overflow
 - `live_resident_bytes`, `solver_resident_by_rank`, and `resident_cap_bytes` contain nonnegative integers in rank order. The arrays have the same count. The cap field can be null.
 - `native_dispatches >= 1`, `fallback_dispatches == 0`, and `verdict == "pass"`.
 - `export_metadata_sha256` is optional and binds the supplied export metadata.
+- Optional decode measurements are `itl_p50_ms`, `itl_p95_ms`, `decode_tok_s`, and `decode_tok_per_j`. Each supplied measurement must be positive and finite. When the receipt gives both ITL percentiles, p95 must be at least p50.
+- Optional `total_unique_params`, `total_disk_bytes`, and `total_resident_bytes` give whole-model counts. Include `lm_head` and the fixed model floor. Count tied parameters once in `total_unique_params`.
 
 `admit_served_pact_v2_proposal` checks independent SHA-256 pins for the proposal config, receipt, frontier, teacher logits, runtime contract, and exported wire.
 The pinned `prismaquant.pact_frontier.v2` must have `status="complete"` and the receipt's scope.
@@ -26167,6 +26195,20 @@ under `TARGET_DISK_GB`**), `best-kl`, `lowest-bpp`, `practical-knee`, `saturatio
 Diagnostics emitted with the pick: surrogate-vs-KL Spearman and `worst_rank_inversion`,
 ranked only within one surrogate basis (`surrogate_pairing` records the bases and the
 rows without a surrogate), and leave-one-out kneedle stability.
+
+`--mode latency-constrained --max-itl-p50-ms T` selects the lowest measured KL within an ITL cap.
+`--mode best-tok-per-j --max-kl-delta D` selects the highest measured decode tokens per joule within an absolute KL increase of `D` from the best tail-admitted KL score.
+Either mode can apply both bounds. It considers rows that pass the tail veto even when the KL/bpp envelope omits them.
+Before the tail veto or KL comparison, the selector verifies each assignment identity and requires a common decode workload.
+Use `--decode-workload B8` to require a specific decode batch. The selected row records the workload, the bounds, and the KL reference.
+For promoted PACT v2 rows, these measurements and the whole-model counts come from the pinned served validation receipt.
+
+The selector reports `quantizable_bpp` alongside the existing `bpp` over the quantizable body (Principle 7).
+It reports `whole_model_disk_bpp` and `whole_model_resident_bpp` as eight times each explicit whole-model byte count divided by `total_unique_params`.
+Whole-model totals must cover the recorded wire bytes, reconciled resident rank bytes, and quantizable parameters.
+An explicit whole-model rank breakdown must sum to the resident total. The fixed resident floor counts only bytes outside the reconciled ranks.
+When the receipt lists unquantizable parameters, the total counts each unique parameter once, including tied embeddings.
+If an input count is absent, the corresponding bpp is null and its reason names the missing count. The selector uses the whole-artifact upper bound only for disk-budget selection.
 
 **Tail veto** (D1, 2026-07-30) — **DEFAULT-ON, contract statistic `kl_max`** (ruled by Robert
 2026-07-30). §2.3 rule: KL is a *screening* metric and a lower mean can hide a heavier tail —
