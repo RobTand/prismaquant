@@ -33,28 +33,33 @@ def _decode_mount_path(path: bytes) -> str:
     return os.fsdecode(_MOUNT_ESCAPE.sub(lambda match: bytes([int(match[1], 8)]), path))
 
 
-def _statx_mount_raw(fd: int, mask: int) -> bytes:
-    """Read Linux struct statx for an open descriptor with AT_EMPTY_PATH."""
+def descriptor_mount_id(fd: int) -> int:
+    """Return the Linux mount ID of an open descriptor via statx(AT_EMPTY_PATH)."""
     import ctypes
 
-    call = getattr(ctypes.CDLL(None, use_errno=True), "statx", None)
-    if call is None:
+    if sys.platform != "linux":
+        raise OSError(errno.ENOSYS, "statx requires Linux")
+
+    class _StatxMntId(ctypes.Structure):
+        _fields_ = [
+            ("stx_mask", ctypes.c_uint32),
+            ("_pad0", ctypes.c_uint8 * 140),
+            ("stx_mnt_id", ctypes.c_uint64),
+            ("_pad1", ctypes.c_uint8 * 104),
+        ]
+
+    statx = getattr(ctypes.CDLL(None, use_errno=True), "statx", None)
+    if statx is None:
         raise OSError(errno.ENOSYS, "libc does not provide statx")
-    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
-    buf = ctypes.create_string_buffer(256)
-    if call(fd, b"", 0x1000, mask, buf) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
-    return buf.raw
-
-
-def descriptor_mount_id(fd: int) -> int:
-    """Return the Linux mount ID of an open descriptor via statx."""
+    statx.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+    out = _StatxMntId()
     statx_mnt_id = 0x1000
-    raw = _statx_mount_raw(fd, statx_mnt_id)
-    if not int.from_bytes(raw[:4], sys.byteorder) & statx_mnt_id:
+    if statx(fd, b"", 0x1000, statx_mnt_id, ctypes.byref(out)) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    if not (out.stx_mask & statx_mnt_id):
         raise ValueError("statx did not return a mount ID")
-    return int.from_bytes(raw[144:152], sys.byteorder)
+    return int(out.stx_mnt_id)
 
 
 def _filesystem_magic(fd: int) -> int:

@@ -895,21 +895,18 @@ def test_direct_load_requires_a_verified_immutable_mount(
     original_fstatvfs = os.fstatvfs
     root_stat = root.stat()
 
-    def mount_statx(fd, mask):
+    def mount_id_for_root(fd):
         assert os.path.samestat(os.fstat(fd), root_stat)
-        assert mask == 0x1000
-        raw = bytearray(256)
-        if mount_case != "no statx ID":
-            raw[:4] = mask.to_bytes(4, sys.byteorder)
-        raw[144:152] = (999 if mount_case == "wrong ID" else 50).to_bytes(8, sys.byteorder)
-        return raw
+        if mount_case == "no statx ID":
+            raise ValueError("statx did not return a mount ID")
+        return 999 if mount_case == "wrong ID" else 50
 
     def statvfs(fd):
         if os.path.samestat(os.fstat(fd), root_stat):
             return SimpleNamespace(f_flag=os.ST_RDONLY)
         return original_fstatvfs(fd)
 
-    monkeypatch.setattr(mount_facts, "_statx_mount_raw", mount_statx)
+    monkeypatch.setattr(shipcard, "descriptor_mount_id", mount_id_for_root)
     monkeypatch.setattr(os, "fstatvfs", statvfs)
     staging = tmp_path / "staging"
     staging.mkdir(mode=0o700)
