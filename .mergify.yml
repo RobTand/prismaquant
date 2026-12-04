@@ -48,7 +48,7 @@ queue_rules:
 
 # Only a lead puts the label "priority", on the global lead's ruling, for a named PR; never TL3b's App (#4276).
 priority_rules:
-  - name: a named PR goes next, after the running draft
+  - name: a named PR goes next, after the running drafts
     conditions:
       - label = priority
     priority: high

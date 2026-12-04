@@ -9,7 +9,8 @@ def test_merge_queue_requires_prequeue():
 
 def test_merge_queue_checks_two_drafts_in_parallel():
     config = Path('.mergify.yml').read_text()
-    assert '\n  max_parallel_checks: 2\n' in config.split('\nqueue_rules:', 1)[0]
+    merge_queue = config.split('\nmerge_queue:\n', 1)[1].split('\n\n', 1)[0]
+    assert '  max_parallel_checks: 2' in merge_queue.splitlines()
 
 
 def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):

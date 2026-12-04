@@ -1195,7 +1195,7 @@ As of: 2026-11-17, FIFO merge queue in batches of 3 again, PQ #3949 (after #3773
 Source: `.github/workflows/gate.yml`, `.github/workflows/ci.yml`, `.mergify.yml`.
 One serial queue requires an issue line and a `prismaquant-<N>` branch on original PRs (PQ #3786;
 text only, no issue lookup) and `gate` on each draft.
-Each draft checks up to 8 PRs on the newest main, in `queue` label order; a failed batch is split. A PR with the label `priority` (a lead puts it, on the global lead's ruling) goes next after the running draft (#4276).
+Each draft checks up to 8 PRs on the newest main, in `queue` label order; a failed batch is split. The queue checks up to two drafts in parallel (`max_parallel_checks: 2`, PQ #5848, enabled after #5821 and #5838 warmed the remote action cache). A PR with the label `priority` (a lead puts it, on the global lead's ruling) goes next after the running drafts (#4276).
 Bazel and hosted gate jobs run only on authenticated Mergify drafts or `gate-canary` PRs.
 Graph impact runs on every PR. The post-merge CPU suite remains on Python 3.12.
 
@@ -1212,8 +1212,6 @@ and the status description names the tested `base..head` range. `prequeue` is
 BuildBuddy evidence that the PR author runs. The batch draft's own `gate`
 result remains the merge verdict.
 See [the CI gate contract](ci_gate.md#test-selection-before-queue-admission).
-The queue checks up to two drafts at a time (`max_parallel_checks: 2`,
-PQ #5848), enabled after #5821 and #5838 warm the remote action cache.
 
 As of: 2026-12-02, closed-PR gate cancellation, PQ #5559. Source: `.github/workflows/cancel-closed-gate.yml`, `.github/workflows/gate.yml`.
 When a same-repository PR or Mergify draft closes, `cancel-closed-gate.yml`
