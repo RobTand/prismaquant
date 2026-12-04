@@ -104,6 +104,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 f"{name}: quantizable bits-per-parameter basis differs")
         row = {"label": name, "bpp": artifact["payload_bpp"], "kl": metrics["kl_mean"],
                **{key: metrics[key] for key in ("kl_stderr", "kl_max", "kl_p95", "kl_p99", "ppl")}}
+        if not historical:
+            row["quantizable_params"] = artifact["quantizable_params"]
         if "plan_inputs" in priced["inputs"]:
             measured = read_pin(arm_dir, arm["assignment"])
             require(measured.keys() == roles.keys() and artifact["assignment_sha256"] == codec.sha256(measured),
@@ -175,8 +177,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             require(artifact["assignment_sha256"] == codec.sha256(assignment),
                     f"{name}: control export differs")
             rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest,
-                                "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE,
-                                "quantizable_params": artifact["quantizable_params"]}
+                                "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE}
             continue
         path = output / name / "admitted.json"
         path.parent.mkdir(parents=True)
@@ -187,7 +188,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             expected_exported_wire_sha256=artifact["exported_wire_sha256"], max_resident_delta_bytes=0,
             tessera_hessian=arm.get("hessian"), tessera_serving_scope=arm.get("tessera_serving_scope"))
         admitted = build_validated_frontier_row(path, label=name, expected_receipt_sha256=receipt["sha256"])
-        require(all(admitted[key] == value for key, value in row.items()), f"{name}: served metrics differ")
+        require(all(admitted.get(key) == value for key, value in row.items()), f"{name}: served metrics differ")
         rows[name] = admitted | {"path": str(path.relative_to(output))}
         promoted += 1
     require(0 < promoted < len(rows), "supply a served PACT point and a measured control")

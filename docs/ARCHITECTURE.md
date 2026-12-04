@@ -25246,7 +25246,9 @@ Frontier selection uses the recorded parameter count to resolve a missing scope.
 It requires remeasurement when the count cannot identify the population.
 Comparison rows must have the same scope and parameter count. The selector
 also accepts legacy comparisons in which all counts are absent.
-PACT uniform controls carry their verified container payload denominator.
+PACT promotion receipts and uniform controls carry their verified container payload denominator.
+The digest-pinned Wave 2C replay verifies each arm's count against Stage 2 pricing
+and preserves the historical selection bytes.
 Shipcards check measured counts against the body or body-plus-head population.
 The cache builder checks each requested Tessera head candidate against its
 recorded per-unit context in both render modes. KL validation and export check

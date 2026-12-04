@@ -266,6 +266,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             proposal_config_sha256=spec["proposal"]["sha256"],exported_wire_sha256=artifact["exported_wire_sha256"],
             runtime_contract_sha256=scope.contract_sha256,serve_mode="resident",tessera_e4m3_decode_once=runtime["decode_once"],
             teacher_logits_sha256=teacher_ref["sha256"],eval_window_count=len(ids),payload_bpp=artifact["payload_bpp"],
+            quantizable_params=artifact["quantizable_params"],
             full_vocab_kl_mean=metrics["kl_mean"],full_vocab_kl_stderr=metrics["kl_stderr"],ppl=metrics["ppl"],
             kl_tail={k:metrics[k] for k in ("kl_p95","kl_p99","kl_max")},live_resident_bytes=resident,
             solver_resident_by_rank=point["resident_by_rank"],resident_cap_bytes=frontier["caps"]["resident"],

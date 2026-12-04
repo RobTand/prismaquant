@@ -1238,54 +1238,76 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
 
     receipt = receipt_fixture(tmp_path)
     scope = receipt["scope"]
-    scope["operators"] = {"q":op_row(BF, "q", ["q"], [1024])}
+    assignment = {"q": BF + "_R1024"}
+    operator = assignment["q"] + "/q"
+    scope["operators"] = {operator: op_row(BF, "q", ["q"], [1024])}
+    scope["phases"] = scope["phases"] | {"generation": scope["phases"]["generation"] | {"context_length": 1}}
+    coordinates = {p: {"windows": [0], "context_length": shape["M"]} for p, shape in scope["phases"].items()}
+    topology = put("topology", {"blocks": [{"module": "q", "members": ["q"]}], "fixed_wire_manifest": {}})
+    plan = put("plan", {"topology_sha256": topology["sha256"], "source_keys": {"q": "q.weight"},
+                       "fixed_members": {}, "expert_units": {}})
+    protocol, gate = put("protocol", {"gate_phases": coordinates}), put("gate", [0, 1])
+    scope.update(profile_sha256=plan["sha256"], protocol_sha256=protocol["sha256"])
+    receipt["evidence"].update(protocol=protocol, gate_ids=gate)
     digest = ComminglingScope.parse(scope).digest()
     runtime = dict(tp=1, image_digest=scope["runtime_image_digest"], execution_mode="eager",
                    tessera_commit=scope["tessera_commit"], decode_once=scope["tessera_e4m3_decode_once"],
                    contract_sha256=scope["contract_sha256"])
-    metrics = dict(eval_window_count=2, teacher_logits_sha256="a"*64, gate_ids_sha256="b"*64)
+    metrics = dict(eval_window_count=2, teacher_logits_sha256="a"*64, gate_ids_sha256=gate["sha256"])
     common = dict(verdict="pass", runtime=runtime, stage2_scope_digest=digest)
     teacher = put("teacher", common | dict(kind="teacher", model_sha256=scope["checkpoint_sha256"],
                   metrics=metrics, teacher_logits={"sha256":"a"*64}))
-    assignment = {"q":BF+"_R1024"}
-    manifest = put("manifest", dict(modules={"q":dict(family="TESSERA_BF16",roles=[{"q256":1024}])}))
+    manifest = put("manifest", dict(modules={"q": dict(family="TESSERA_BF16",
+                    roles=[{"q256": 1024, "rows": 8, "tensor": "q.weight"}])}))
+    phases = {p: {"coordinates": coords,
+                  "ranks": [{operator: [f"{BF}/kernel", f"{p}/decoder", "bf16_unquantized", "sm_121"]}]}
+              for p, coords in coordinates.items()}
+    dispatch = dict(gate_ids_sha256=gate["sha256"], manifest_sha256=manifest["sha256"], phases=phases)
     artifact = dict(manifest=manifest, container_bytes={"q":8}, wire_bytes=8, quantizable_params=64,
                     payload_bpp=1., assignment_sha256=codec.sha256(assignment), wire_digests={"q":"c"*64},
-                    exported_wire_sha256=codec.sha256({"q":"c"*64}), workload_dispatch={})
+                    exported_wire_sha256=codec.sha256({"q":"c"*64}), workload_dispatch=dispatch)
     resident = put("resident", dict(resident_bytes=8, resident_delta_bytes=0,
                                     backings=[dict(rank=0, backing="q", byte_count=8)]))
     control = common | dict(kind="uniform", arm_name="control", artifact=artifact,
-              assignment=put("assignment", assignment), native_dispatches=2, fallback_dispatches=0,
+              assignment=put("assignment", assignment), native_dispatches=4, fallback_dispatches=0,
               unmatched_or_missing_native_dispatches=0, resident_bytes=8, resident_delta_bytes=0, resident=resident,
               metrics=metrics | dict(nll_per_sample=[0.,0.], kl_per_sample=[0.,0.], kl_mean=0., kl_stderr=0.,
                                      kl_p95=0., kl_p99=0., kl_max=0., kl_tail_domain="sequence", ppl=1.))
     schedule = put("schedule", {})
+    receipt_ref = put("receipt", receipt)
     prices = put("prices", dict(scope_digest=digest, schedule=schedule, input_directory=str(tmp_path),
-                 inputs={"receipt":put("receipt", receipt)}, members={"q":["q"]}, fixed_frames={}, quantizable_params=64))
+                 inputs={"receipt": receipt_ref, "plan_inputs": plan, "topology": topology},
+                 members={"q":["q"]}, fixed_frames={}, quantizable_params=64,
+                 uniform_endpoints={"uniform": {"format_by_block": assignment, "wire_bytes": 8, "resident_by_rank": [8]}},
+                 cell_launch_agreement={operator: {p: {"agreement": {"agrees": True}, "problems": [], "platform": "sm_121"}
+                                                   for p in phases}}))
     spec = dict(scope=put("scope", scope), prices=prices, arms=[put("control", control)], teacher=teacher,
                 frontier_summary=put("solved", dict(inputs={"schedule":schedule})), mode="best-kl")
     output = tmp_path / "selection"
     if not historical:
         with pytest.raises(ValueError, match="missing served workload coverage"):
             selection.select(spec, tmp_path, output)
-        return
-
-    served = put("served", dict(live_resident_bytes=[8], native_dispatches=2,
+    dispatch_sha = codec.sha256(dispatch)
+    spec["arms"] = [put("bound-control", control | {"workload_dispatch_sha256": dispatch_sha})]
+    served = put("served", dict(live_resident_bytes=[8], native_dispatches=4, workload_dispatch_sha256=dispatch_sha,
                               scope_digest=digest, assignment_sha256=artifact["assignment_sha256"]))
     spec["arms"].append(put("pact", control | dict(kind="pact", arm_name="pact",
-        replay={"case": "fixture", "point_id": "point"}, promotion_receipt=served)))
+        replay={"case": "fixture", "point_id": "point"}, promotion_receipt=served, tessera_serving_scope={"fixture": 1})))
+    frontier = put("frontier", dict(receipt_sha256=receipt_ref["sha256"], scope_digest=digest,
+        phase_labels=list(phases), workload={"phases": [[shape["M"], 1] for shape in scope["phases"].values()]}))
     spec["frontier_summary"] = put("pact-solved", dict(inputs={"schedule": schedule}, cases={"fixture": {
-        "points": {"point": {"proposal": control["assignment"]}}, "frontier": prices}}))
+        "points": {"point": {"proposal": control["assignment"]}}, "frontier": frontier}}))
     replay = {"scope": spec["scope"], "select": {k: spec[k] for k in ("arms", "teacher", "mode")}}
     monkeypatch.setattr(pact_campaign_io, "recorded_wave2c", lambda value: value is replay)
     monkeypatch.setattr(selection, "admit_served_pact_v2_proposal", lambda *args, **kwargs: None)
     monkeypatch.setattr(selection, "build_validated_frontier_row", lambda *args, **kwargs: {
         "label": "pact", "bpp": 1., "kl": 0., "kl_stderr": 0., "kl_max": 0.,
-        "kl_p95": 0., "kl_p99": 0., "ppl": 1., "quantizable_params": 64})
+        "kl_p95": 0., "kl_p99": 0., "ppl": 1., **({} if historical else {"quantizable_params": 64})})
     monkeypatch.setattr(selection, "select_frontier", lambda argv: 0)
-    selection.select(spec, tmp_path, output, replay_recipe=replay)
-    uniform, _ = json.loads((output / "validation.json").read_text())["results"]
-    assert uniform["label"] == "control" and uniform["quantizable_params"] == 64
+    selection.select(spec, tmp_path, output, replay_recipe=replay if historical else None)
+    uniform, pact = json.loads((output / "validation.json").read_text())["results"]
+    assert uniform["label"] == "control"
+    assert uniform.get("quantizable_params") == pact.get("quantizable_params") == (None if historical else 64)
 
 def test_routed_scale_refuses_another_campaign_reply(monkeypatch):
     import subprocess
