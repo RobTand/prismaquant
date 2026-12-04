@@ -189,11 +189,24 @@ def test_cli_json_and_failure(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["status"] == "structure_error"
 
 
-@pytest.mark.parametrize("size", [None, True, -1, "5", 5.0])
+@pytest.mark.parametrize("size", [None, True, -1, "5", 5.1])
 def test_size_comparison_requires_nonnegative_integer(tmp_path, size):
     _artifact(tmp_path, size=size)
     with pytest.raises(ValueError, match="total_size"):
         verify_export_structure(tmp_path, index_size_basis="data")
+
+
+@pytest.mark.parametrize("literal,accepted", [("5.0", True), ("5e0", True),
+                                              ("5.00000000000000001", False)])
+def test_index_size_uses_exact_json_number(tmp_path, literal, accepted):
+    _artifact(tmp_path, size="SIZE")
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(index.read_text().replace('"SIZE"', literal))
+    if accepted:
+        assert verify_export_structure(tmp_path, index_size_basis="data")["tensor_data_bytes"] == 5
+    else:
+        with pytest.raises(ValueError, match="total_size"):
+            verify_export_structure(tmp_path, index_size_basis="data")
 
 
 @pytest.mark.parametrize("kwargs", [{"expect_shards": 0}, {"expect_shards": True},

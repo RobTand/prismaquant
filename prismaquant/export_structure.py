@@ -8,6 +8,7 @@ itself uses stdlib and shipcard's shared header validation only.
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 import os
 from pathlib import Path
 import stat
@@ -59,7 +60,7 @@ def _read_metadata(path: Path, *, shard: bool) -> tuple[bytes, int, dict]:
 def _read_index(path: Path) -> tuple[dict, dict]:
     """Read the shared source and export index grammar."""
     raw, _, snapshot = _read_metadata(path, shard=False)
-    payload = _strict_json_object(raw, where=str(path))
+    payload = _strict_json_object(raw, where=str(path), parse_float=Decimal)
     weight_map = payload.get("weight_map")
     if not isinstance(weight_map, dict) or not weight_map:
         raise ValueError(f"{path}: expected a nonempty weight_map")
@@ -130,7 +131,7 @@ def verify_export_structure(
         metadata = payload.get("metadata")
         total = metadata.get("total_size") if isinstance(metadata, dict) else None
         observed = file_bytes if index_size_basis == "file" else file_bytes - header_bytes
-        if type(total) is not int or total < 0 or total != observed:
+        if type(total) not in (int, Decimal) or total != observed:
             raise ValueError(f"index metadata.total_size={total!r}, expected {observed} "
                              f"({index_size_basis} bytes)")
     for path, before in snapshots.items():
