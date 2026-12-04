@@ -86,7 +86,7 @@ def replay_campaign(spec, base, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("wire-shard", "capture-routes", "placements", "jobs", "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan", "export-plan", "export-arm", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
+    parser.add_argument("stage", choices=("wire-shard", "capture-routes", "capture-hessians", "placements", "jobs", "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan", "export-plan", "export-arm", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
@@ -100,7 +100,10 @@ def main(argv=None):
         with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
             staged = Path(tmp) / "result"
             staged.mkdir()
-            if args.stage == "placements":
+            if args.stage == "capture-hessians":
+                from .pact_campaign_hessian import capture_hessians
+                capture_hessians(spec, base, staged, final_output=output.resolve())
+            elif args.stage == "placements":
                 from .pact_campaign_jobs import plan_placements
                 plan_placements(spec, base, staged)
             elif args.stage == "jobs":
@@ -146,7 +149,15 @@ def main(argv=None):
             if output.exists() or output.is_symlink():
                 raise ValueError(f"output exists at {output}")
             staged.rename(output)
-    except (KeyError, TypeError, ValueError, OSError) as exc:
+            if args.stage == "capture-hessians":
+                try:
+                    from .tessera_calibration_cache import open_hessian_reference
+                    with open_hessian_reference(output.resolve() / "hessian_capture.references.json"):
+                        pass
+                except BaseException:
+                    output.rename(staged)
+                    raise
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
         parser.exit(2, f"{parser.prog}: {exc}\n")
 
 

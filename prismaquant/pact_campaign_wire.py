@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .activation_operators import grid_activation_contract, requires_input_global_scale
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_io import bind_source, campaign_json, measured_environment, pin, read_pin, require, write, require_spark_host
+from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
 from .pact_campaign_plan import producer_blocks
 from .pact_campaign_io import qualified_image, role_digest, wire_roles
 
@@ -33,12 +33,7 @@ def campaign_source(plan, spec, base, output):
 
 def wire_shard(spec, base, output, *, device="cuda"):
     require_spark_host()
-    from safetensors import safe_open
-    from tessera.cached_unit import make_unit_record
-    from tessera.export import ActivationSource, encode_linear_planes
-    from tessera.export_serving import cached_input_identity, grid_for, packed_expert_weight
-    from tessera.export_serving import construction_entry, output_partitions, partition_members, source_padding_rows
-    from tessera.wire_recipes import served_recipe
+    from tessera.export import ActivationSource
     from .tessera_reuse_authority import CANONICAL_CAPTURE
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
@@ -52,9 +47,23 @@ def wire_shard(spec, base, output, *, device="cuda"):
     require(hessian.path.name.endswith(".references.json") and file_sha256hex(hessian.path) == hessian.sha256,
             "expected a pinned fit Hessian reference")
     activation = ActivationSource.from_capture(hessian.path, canonical_capture=CANONICAL_CAPTURE)
-    calibration = read_pin(base, spec["calibration"])
-    require(all(activation.provenance[k] == calibration[k] for k in ("text_sha256", "fit_ids_sha256", "fit_tokens")),
-            "wire capture and native calibration differ")
+    with activation.hessians as owner:
+        require(owner.document_sha256 == hessian.sha256, "opened Hessian reference differs from pin")
+        require_hessian_source(plan, read_pin(base, spec["source_files"]), owner.canonical_manifest()["identity"]["source_files"])
+        _, calibration = campaign_fit_draw(plan, spec, base)
+        require(all(k in activation.provenance and activation.provenance[k] == v for k, v in calibration.items()),
+                "wire capture and native calibration differ")
+        _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation)
+
+
+def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation):
+    from safetensors import safe_open
+    from tessera.cached_unit import make_unit_record
+    from tessera.export import encode_linear_planes
+    from tessera.export_serving import cached_input_identity, grid_for, packed_expert_weight
+    from tessera.export_serving import construction_entry, output_partitions, partition_members, source_padding_rows
+    from tessera.wire_recipes import served_recipe
+
     source = Path(plan["model"])
     from .pact_campaign_io import loader_inventory
     loader_inventory(source, readonly=True)
@@ -135,11 +144,15 @@ def scored_wires(weights, formats, spec, base):
     ref = spec["wire_shard"]
     root = pin(base, ref).path.resolve().parent
     shard = read_pin(base, ref)
+    plan = read_pin(base, spec["plan_inputs"])
     for key in ("block", "start", "end", "plan_inputs", "topology", "source_files", "fit_ids", "calibration",
                 "hessian_reference", "input_scales", "environment"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")
+    if plan["stacks"]:
+        for key in ("route_capture", "routing_traces"):
+            require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")
     catalog = shard["catalog"]
-    source_keys = read_pin(base, spec["plan_inputs"])["source_keys"]
+    source_keys = plan["source_keys"]
     renders, cells = {}, defaultdict(dict)
     for name, weight in weights.items():
         original = tensor_identity(weight)

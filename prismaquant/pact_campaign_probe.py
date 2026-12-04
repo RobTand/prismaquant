@@ -5,47 +5,74 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_io import measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
+from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_campaign_io import read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
+
+
+def block_projections(plan, block, members, modules, profile):
+    """Resolve producer members to their native Linear or packed parameter views."""
+    weights, dense, groups = {}, {}, defaultdict(dict)
+    member_set = set(members)
+    packed = None
+    for name in members:
+        if name in plan["expert_units"]:
+            unit = plan["expert_units"][name]
+            module = modules[block["module"]]
+            parent = profile.packed_expert_parent_for_projection(name.rsplit(".", 1)[1])
+            roles = profile.packed_expert_projection_names(parent)
+            expert = unit["expert"]
+            names = tuple(f"{block['module']}.{expert}.{role}" for role in roles)
+            require(set(names) <= member_set, "expert shard splits a native projection")
+            groups[parent][expert] = names
+            weights[name] = getattr(module, parent)[expert].chunk(len(roles), 0)[names.index(name)]
+            packed = module, groups
+        else:
+            dense[name] = modules[name]
+            weights[name] = dense[name].weight
+    return weights, dense, packed
+
+
+def _packed_forward_tap(module, groups, observe, routes):
+    import torch
+    from torch.nn import functional as F
+    from .sensitivity_probe import _packed_expert_slice_index
+
+    original, linear = module.forward, F.linear
+
+    def tapped(x, weight, bias=None):
+        out = linear(x, weight, bias)
+        for parameter, units in groups.items():
+            expert = _packed_expert_slice_index(weight, getattr(module, parameter))
+            if expert in units:
+                names = units[expert]
+                observe(names, x, weight.chunk(len(names), dim=0), out)
+                break
+        return out
+
+    def forward(hidden_states, top_k_index, top_k_weights):
+        expected_ids, expected_weights = routes()
+        require(torch.equal(top_k_index, expected_ids), "native expert routes differ from calibration")
+        if expected_weights is not None:
+            require(torch.equal(top_k_weights, expected_weights), "native routing weights differ from calibration")
+        if groups:
+            with patch.object(F, "linear", tapped):
+                return original(hidden_states, top_k_index, top_k_weights)
+        return original(hidden_states, top_k_index, top_k_weights)
+
+    return patch.object(module, "forward", forward)
 
 
 @contextmanager
-def projection_taps(dense, packed, observe, routes):
-    """Observe native Linear outputs and the F.linear calls on packed expert views."""
-    import torch
-    from torch.nn import functional as F
-
-    from .sensitivity_probe import _packed_expert_slice_index
-
+def projection_taps(dense, packed, observe):
+    """Observe Linear outputs and check routing on each native packed stack."""
     def hook(name, module, args, out):
         observe((name,), args[0], (module.weight,), out)
 
     with ExitStack() as taps:
         for name, module in dense.items():
             taps.enter_context(module.register_forward_hook(partial(hook, name)))
-        if packed:
-            module, groups = packed
-            original, linear = module.forward, F.linear
-
-            def tapped(x, weight, bias=None):
-                out = linear(x, weight, bias)
-                for parameter, units in groups.items():
-                    expert = _packed_expert_slice_index(weight, getattr(module, parameter))
-                    if expert in units:
-                        names = units[expert]
-                        observe(names, x, weight.chunk(len(names), dim=0), out)
-                        break
-                return out
-
-            def forward(hidden_states, top_k_index, top_k_weights):
-                expected_ids, expected_weights = routes()
-                require(torch.equal(top_k_index, expected_ids), "native expert routes differ from calibration")
-                if expected_weights is not None:
-                    require(torch.equal(top_k_weights, expected_weights), "native routing weights differ from calibration")
-                with patch.object(F, "linear", tapped):
-                    return original(hidden_states, top_k_index, top_k_weights)
-
-            taps.enter_context(patch.object(module, "forward", forward))
+        for module, groups, routes in packed:
+            taps.enter_context(_packed_forward_tap(module, groups, observe, routes))
         yield
 
 
@@ -66,7 +93,8 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
         # A frozen projection of rows fetched with integer IDs has no upstream grad_fn.
         captured.append((out.requires_grad_(True), names, x.detach(), weights))
 
-    with projection_taps(dense, packed, observe, lambda: routes(sequence)):
+    stacks = [(*packed, lambda: routes(sequence))] if packed else []
+    with projection_taps(dense, stacks, observe):
         for sequence, ids in enumerate(fit_ids):
             captured.clear()
             logits = model(input_ids=ids.unsqueeze(0), use_cache=False).logits
@@ -109,15 +137,7 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
     return result, dict(seen)
 
 
-def read_tensors(base, ref):
-    from safetensors.torch import load
-
-    raw = pin(base, ref).path.read_bytes()
-    require(bytes_sha256hex(raw) == ref["sha256"], "calibration tensor SHA-256 differs")
-    return load(raw)
-
-
-def native_teacher(plan, spec, base, output, *, device="cuda"):
+def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None):
     require_spark_host()
     import os
     import torch
@@ -130,10 +150,13 @@ def native_teacher(plan, spec, base, output, *, device="cuda"):
     from .pact_campaign_io import loader_inventory, readonly_files
     from .pact_campaign_offload import bind_shared_view
     loader_inventory(source, readonly=True)
-    config = campaign_json((source / "config.json").read_bytes())
+    config_path = source / "config.json"
+    config = (source_authentication.read_json(config_path) if source_authentication is not None
+              else campaign_json(config_path.read_bytes()))
     profile = detect_profile(str(source), config=config)
     from .pact_campaign_wire import campaign_source
-    source_files = campaign_source(plan, spec, base, output)["files"]
+    source_files = (read_pin(base, spec["source_files"]) if source_authentication is not None
+                    else campaign_source(plan, spec, base, output)["files"])
     if shared := plan["shared_files"]:
         require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
                 "offloaded teacher requires a native-only profile with file-backed row loading")
@@ -153,7 +176,9 @@ def native_teacher(plan, spec, base, output, *, device="cuda"):
         if shared:
             os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
         model = load_resident_source_model(str(source), device=target, dtype=torch.bfloat16,
-            offload_folder=str(output / "source"), resource_check=CaptureMemoryGuard(target).check,
+            offload_folder=str(output / "source"), resource_check=resource_check or CaptureMemoryGuard(target).check,
+            source_authentication=source_authentication,
+            replica_binding=shared["row_binding"] if shared and source_authentication is not None else None,
             attn_implementation="eager").eval().requires_grad_(False)
     if shared:
         from .row_embedding import RowEmbedding
@@ -242,26 +267,8 @@ def stage1(spec, base, output):
             "Hessian and B2 draws differ")
     model, profile, source_files = native_teacher(plan, spec, base, output)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
-    desc = plan["expert_units"]
-    weights, dense, groups = {}, {}, defaultdict(dict)
-    packed = None
+    weights, dense, packed = block_projections(plan, block, members, modules, profile)
     trace = {}
-    member_set = set(members)
-    for name in members:
-        if name in desc:
-            unit = desc[name]
-            module = modules[block["module"]]
-            parent = profile.packed_expert_parent_for_projection(name.rsplit(".", 1)[1])
-            roles = profile.packed_expert_projection_names(parent)
-            expert = unit["expert"]
-            names = tuple(f"{block['module']}.{expert}.{r}" for r in roles)
-            require(set(names) <= member_set, "expert shard splits a native projection")
-            groups[parent][expert] = names
-            weights[name] = getattr(module, parent)[expert].chunk(len(roles), 0)[names.index(name)]
-            packed = module, groups
-        else:
-            dense[name] = modules[name]
-            weights[name] = dense[name].weight
     trace_ref = spec.get("routing_traces")
     if packed and not fixed:
         from .pact_campaign_io import captured_trace
