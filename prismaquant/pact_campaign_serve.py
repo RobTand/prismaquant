@@ -6,7 +6,7 @@ from random import Random
 from statistics import mean
 import os
 
-from .pact_campaign_plan import deployed
+from .pact_campaign_plan import deployed, local_geometry
 from .pact_campaign_io import qualified_image
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, write
@@ -53,6 +53,11 @@ def measure_arm(stage, spec, base, output):
     kind = spec.get("kind")
     is_teacher = stage == "stage4" and kind == "teacher"
     checkpoint = Path(spec["checkpoint"])
+    from tessera.checkpoint_identity import SourceSnapshot, source_inventory
+    from tessera.source_digest_cache import SourceDigestCache
+    snapshot = SourceSnapshot(checkpoint, SourceDigestCache.fingerprint)
+    source_inventory(checkpoint, snapshot=snapshot)
+    snapshot.watch(checkpoint/"config.json")
     modules, assignment = {}, {}
     manifest_ref = None
     if is_teacher:
@@ -73,27 +78,18 @@ def measure_arm(stage, spec, base, output):
                 and binding["manifest_sha256"] == spec["manifest_sha256"], "different body export binding")
         bind_export(checkpoint, plan, binding)
         manifest_path = checkpoint / "tessera_serving_manifest.json"
+        snapshot.watch(manifest_path)
         manifest_ref = dict(path=manifest_path.name, sha256=spec["manifest_sha256"])
         manifest = read_pin(checkpoint, manifest_ref)
         modules, assignment = deployed(plan, topo, manifest)
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
     for name, info in modules.items():
         info["fixed"] = name in topo["fixed_wire_manifest"]
-        roles = info["source_roles"]
-        members = info["member_order"]
-        if "source_layout" in info:
-            first = roles[0]["expert"]
-            roster = [(r, n) for r, n in zip(roles, members, strict=True)
-                      if r["expert"] == first and r["group"] == "w13"]
-        else:
-            roster = list(zip(roles, members, strict=True))
-        local_roles = [plan["rank_shapes"].get(n, (r["rows"], r["cols"])) for n,r in zip(members,roles,strict=True)]
-        info["local_role_rows"] = [rows for rows,_ in local_roles]
-        geometry = [plan["rank_shapes"].get(n, (r["rows"], r["cols"])) for r, n in roster]
-        columns, = {cols for _, cols in geometry}
-        info["local_shape"] = sum(rows for rows, _ in geometry), columns
+        info["local_role_rows"], info["local_shape"] = local_geometry(info, plan["rank_shapes"])
     names = {name: plan["runtime_modules"][name] for name in modules}
+    snapshot.require_unchanged()
     llm = LLM(**options)
+    snapshot.require_unchanged()
     degree = plan["tensor_parallel"]
     require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
     labels = [{m: (f"rank{r}/" if r else "") + f"{v['format']}/{m}" for m,v in modules.items()} for r in range(degree)]
@@ -202,3 +198,4 @@ def measure_arm(stage, spec, base, output):
             write(output,f"trials-rank-{r}.json",codec.encoded(dict(census_sha256=census_ref["sha256"],measurement=measurement,prime_cycles=spec["isolated_stream_prime_cycles"],rows=trials[r])))
     finally:
         call("close")
+        snapshot.require_unchanged()

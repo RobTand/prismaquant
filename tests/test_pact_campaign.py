@@ -7,7 +7,8 @@ from safetensors.torch import save_file
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from prismaquant.pact_campaign_io import campaign_json, write
-from prismaquant.pact_campaign_offload import arm_view, body_source, shared_files
+from prismaquant.pact_campaign_offload import arm_view, body_source
+from prismaquant.pact_campaign_plan import shared_files
 from prismaquant.pact_campaign_probe import measure_b2
 
 
@@ -453,3 +454,10 @@ def test_teacher_logits_consume_authenticated_snapshot(tmp_path, monkeypatch):
     model = SimpleNamespace(compute_logits=lambda x:x)
     result = score_window(SimpleNamespace(rank=0, hidden=hidden, model=model), [0,1,0], None, pin)
     assert result["kl"] == pytest.approx(0., abs=1e-14)
+
+
+def test_local_census_geometry_includes_each_rank_role():
+    from prismaquant.pact_campaign_plan import local_geometry
+    dense = dict(member_order=["q","k"], source_roles=[dict(rows=1024,cols=512),dict(rows=256,cols=512)])
+    assert local_geometry(dense, {"q":[512,512], "k":[128,512]}) == ([512,128], (640,512))
+    assert local_geometry(dense, {"q":[1024,256], "k":[256,256]}) == ([1024,256], (1280,256))

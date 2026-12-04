@@ -17,7 +17,7 @@ def score_window(probe, tokens, destination, teacher):
     require(hidden.ndim == 2 and len(hidden) == len(tokens) > 1, "invalid served hidden states")
     mapped, losses, divergence = None, [], []
     if teacher and probe.rank == 0:
-        with pinned_snapshot(teacher["path"], teacher["sha256"]) as path:
+        with pinned_snapshot(teacher["path"], teacher["sha256"], "teacher window") as path:
             mapped = np.load(path, mmap_mode="r", allow_pickle=False)
     with torch.inference_mode():
         for first in range(0, len(tokens)-1, 16):

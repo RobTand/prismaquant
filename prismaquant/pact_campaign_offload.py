@@ -11,28 +11,6 @@ from .source_read_plan import read_safetensors_header, read_tensor_header, tenso
 INDEX = "model.safetensors.index.json"
 
 
-def shared_files(spec, base, expected):
-    """Bind dedicated shards to the checkpoint's exact BF16 names and shapes."""
-    index = read_pin(base, spec["index"])["weight_map"]
-    hashes = read_pin(base, spec["sha256sums"])
-    root = (base / spec["sha256sums"]["path"]).resolve().parent
-    require(index.keys() == expected.keys() and set(index.values()) == hashes.keys(),
-            "shared-file index differs from fixed BF16 tensors")
-    by_file = defaultdict(set)
-    for tensor, name in index.items():
-        require(Path(name).name == name and name.endswith(".safetensors"), f"invalid shared shard {name}")
-        by_file[name].add(tensor)
-    mounts = {}
-    for name, tensors in by_file.items():
-        path = root / name
-        require(stat.S_ISREG(path.lstat().st_mode), f"expected a regular shared shard at {path}")
-        header = read_tensor_header(path)
-        require(header.keys() == tensors and all(header[k]["dtype"] == "BF16" and
-                header[k]["shape"] == expected[k]["shape"] for k in tensors), f"wrong shared shard roster at {path}")
-        mounts[name] = dict(source=str(path), sha256=hashes[name])
-    return index, mounts
-
-
 def verify_shared_source(model, src, shared):
     """Prove whole-file identity or compare the tensor byte ranges of split shards."""
     for filename, ref in shared["files"].items():
@@ -127,11 +105,13 @@ def body_source(spec, base, output):
     model = Path(plan["model"])
     shared = plan["shared_files"]
     skip = set(shared["weight_map"])
-    src = campaign_json((model / "model.safetensors.index.json").read_bytes())["weight_map"]
-    require(skip and skip <= src.keys(), "offloaded tensors differ from source")
-    from tessera.checkpoint_identity import source_identity
-    original = source_identity(model, workers=1)
+    from tessera.checkpoint_identity import SourceSnapshot, source_identity
+    from tessera.source_digest_cache import SourceDigestCache
+    snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
+    original = source_identity(model, workers=1, snapshot=snapshot)
     bind_source(plan, original, read_pin(base, spec["source_files"]))
+    src = original["tensors"]
+    require(skip and skip <= src.keys(), "offloaded tensors differ from source")
     verify_shared_source(model, src, shared)
     by_file = defaultdict(set)
     for tensor, name in src.items():
@@ -163,6 +143,8 @@ def body_source(spec, base, output):
           files={n: original["files"][n] if n in mounts else file_sha256hex(output/n) for n in set(mapping.values())},
           passthrough=passthrough_identity(model, src, plan["fixed_source_bytes"].keys() - skip),
           authenticated_shared_files={k:r["sha256"] for k,r in shared["files"].items()})))
+
+    snapshot.require_unchanged()
 
 
 def arm_view(spec, base, output):
@@ -204,7 +186,7 @@ def export_arm(spec, base, output):
     import sys
     from tempfile import TemporaryDirectory
     from tessera.cached_unit import CACHE_SCHEMA
-    from tessera.serving_parts import source_identity
+    from tessera.checkpoint_identity import SourceSnapshot, source_identity
     from tessera.source_digest_cache import SourceDigestCache
     from .pact_campaign_io import wire_roles
     from .tessera_reuse_authority import AUTHORITY_PATH
@@ -228,7 +210,8 @@ def export_arm(spec, base, output):
     cache_path = Path(spec["source_digest_cache"])
     cache_path.mkdir(exist_ok=True, parents=True)
     source_cache = SourceDigestCache(cache_path,source=source)
-    source_id = source_identity(source,workers=1,digest_cache=source_cache)
+    snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
+    source_id = source_identity(source,workers=1,digest_cache=source_cache,snapshot=snapshot)
     if plan["shared_files"]:
         proof = read_pin(base, spec["shared_proof"])
         require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
@@ -266,6 +249,7 @@ def export_arm(spec, base, output):
             require(file_sha256hex(scales.path) == scales.sha256,"export input scales differ")
             cmd.extend(("--input-scales",str(scales.path)))
         subprocess.run(cmd,check=True)
+    snapshot.require_unchanged()
     checkpoint = output / "checkpoint"
     exported = source_identity(checkpoint, workers=1)
     require(passthrough_identity(checkpoint, exported["tensors"], passthrough) == passthrough,

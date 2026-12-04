@@ -54,6 +54,32 @@ def producer_blocks(plan, topology):
         for fmt in [topology["fixed_wire_manifest"][name]])]
 
 
+def shared_files(spec, base, expected):
+    """Bind dedicated shards to the checkpoint's exact BF16 names and shapes."""
+    from pathlib import Path
+    import stat
+    from .source_read_plan import read_tensor_header
+
+    index = read_pin(base, spec["index"])["weight_map"]
+    hashes = read_pin(base, spec["sha256sums"])
+    root = (base / spec["sha256sums"]["path"]).resolve().parent
+    require(index.keys() == expected.keys() and set(index.values()) == hashes.keys(),
+            "shared-file index differs from fixed BF16 tensors")
+    by_file = defaultdict(set)
+    for tensor, name in index.items():
+        require(Path(name).name == name and name.endswith(".safetensors"), f"invalid shared shard {name}")
+        by_file[name].add(tensor)
+    mounts = {}
+    for name, tensors in by_file.items():
+        path = root / name
+        require(stat.S_ISREG(path.lstat().st_mode), f"expected a regular shared shard at {path}")
+        header = read_tensor_header(path)
+        require(header.keys() == tensors and all(header[k]["dtype"] == "BF16" and
+                header[k]["shape"] == expected[k]["shape"] for k in tensors), f"wrong shared shard roster at {path}")
+        mounts[name] = dict(source=str(path), sha256=hashes[name])
+    return index, mounts
+
+
 def build_campaign_plan(spec, base, output):
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
@@ -89,8 +115,6 @@ def build_campaign_plan(spec, base, output):
             fixed[k] = sizes[k]
     shared = {}
     if offload := spec.get("disk_offload"):
-        from .pact_campaign_offload import shared_files
-
         index, files = shared_files(offload, base, {k: header[k] for k in fixed})
         shared = dict(weight_map=index, files=files, payload_bytes=sum(fixed[k] for k in index))
         if "row_binding" in offload:
@@ -234,6 +258,16 @@ def export_plan(spec, base, output):
     write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
         write(output, "body-plan.json", indent2_json_file_bytes({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
+
+
+def local_geometry(info, rank_shapes):
+    roles = info["source_roles"]
+    shapes = [rank_shapes.get(n,(r["rows"],r["cols"])) for n,r in zip(info["member_order"],roles,strict=True)]
+    launch = shapes
+    if "source_layout" in info:
+        launch = [s for r,s in zip(roles,shapes,strict=True) if r["expert"] == roles[0]["expert"] and r["group"] == "w13"]
+    columns, = {cols for _,cols in launch}
+    return [rows for rows,_ in shapes], (sum(rows for rows,_ in launch), columns)
 
 
 def deployed(plan, topo, manifest):

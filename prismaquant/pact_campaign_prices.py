@@ -122,11 +122,20 @@ def price(spec, base, output):
         manifest = evidence(f"manifest/{arm}")
         modules = manifest["modules"]
         if planned:
-            from .pact_campaign_plan import deployed
+            from .pact_campaign_plan import deployed, local_geometry
             modules, _ = deployed(inputs, topo_doc, manifest)
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
                 and set(modules) == set(order) | pinned.keys(), f"manifest or census differs for {arm}")
+        if degree > 1:
+            producer = evidence(f"export/{arm}")
+            frames = producer["rank_frames"][rank]
+            require(census["export_binding_sha256"] == ev[f"export/{arm}"].sha256
+                    and producer["manifest_sha256"] == ev[f"manifest/{arm}"].sha256
+                    and producer["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                    and frames.keys() == modules.keys()
+                    and census["rank_wire_bytes"] == {m:sum(f["bytes"] for f in by_key.values())
+                                                       for m,by_key in frames.items()}, "different producer rank frames")
         arm_formats = {}
         for key, operator in census["operators"].items():
             op = receipt.scope.operators[key]
@@ -145,6 +154,8 @@ def price(spec, base, output):
                     match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, spec["image"], measured=bool(planned))
                     require(existing.setdefault(phase, match) == match, f"cell qualification differs for {key}/{phase}")
             if planned:
+                rows, shape = local_geometry(info, inputs["rank_shapes"])
+                require(tuple(rows) == op.role_rows and shape[1] == op.columns, f"rank geometry differs for {key}")
                 measured = proofs.setdefault(label, {})
                 digest = codec.sha256(info["roles"])
                 require(measured.setdefault("roles_sha256", digest) == digest, "same frame has different producer roles")
