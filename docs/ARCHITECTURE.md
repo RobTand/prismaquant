@@ -25671,7 +25671,8 @@ split. TP above one needs a serving profile that declares placement. The
 driver checks the rank-local shapes against the pinned runtime contract.
 The initial source-byte estimate includes immutable checkpoint tensors. A live
 census accounts for the actual stock buffers and deduplicates tied storage.
-The physical schedule counts Tessera frames, including any fixed Tessera owners.
+The physical schedule counts Tessera frames, including fixed owners. Fixed
+frames follow the same profile fusion order and rank-local legality checks.
 The deployment report adds the shared BF16 table's payload bytes separately.
 Disk offload contributes only live row buffers to GPU residency. The table stays
 outside quantizable bpp. `body-source` prepares the mixed shard once. `arm-view`

@@ -275,7 +275,7 @@ def test_fresh_lfm_wave2c_export_plans(tmp_path):
 
     # Keep the complete checkpoint name population with small, shape-valid matrices.
     config = dict(model_type="lfm2_moe", architectures=["Lfm2MoeForCausalLM"], num_hidden_layers=24,
-                  num_dense_layers=2, num_experts=32, num_experts_per_tok=4, hidden_size=64, moe_intermediate_size=64)
+                  num_dense_layers=2, num_experts=32, num_experts_per_tok=4, hidden_size=128, moe_intermediate_size=128)
     write(tmp_path, "config.json", codec.encoded(config))
     names, routers = [], []
     for layer in range(24):
@@ -288,7 +288,7 @@ def test_fresh_lfm_wave2c_export_plans(tmp_path):
             routers.append(prefix + "feed_forward.gate.weight")
         owners = [f"experts.{i}." for i in range(32)] if layer >= 2 else [""]
         names.extend(prefix + f"feed_forward.{owner}{role}.weight" for owner in owners for role in ("w1", "w3", "w2"))
-    save_file({n:torch.zeros(64,64,dtype=torch.uint8) for n in names + routers}, tmp_path/"model.safetensors")
+    save_file({n:torch.zeros(128,128,dtype=torch.uint8) for n in names + routers}, tmp_path/"model.safetensors")
     e2 = "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
     e4 = "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2"
     bf = "TESSERA_BF16_K1_R1024"

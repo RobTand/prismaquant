@@ -138,15 +138,7 @@ def build_campaign_plan(spec, base, output):
                 "first routed checkpoint layer differs from the profile")
 
     fixed_entries, fixed_members = {}, {}
-    for module, fmt in spec.get("fixed_wire_manifest", {}).items():
-        if module not in groups or fmt not in entries:
-            raise ValueError(f"unknown fixed frame {module}/{fmt}")
-        if module in layouts:
-            layout = layouts[module]
-            fixed_entries[layout["source"]] = dict(entries[fmt], source_layout=layout["source_layout"])
-        else:
-            fixed_entries.update({source_keys[unit]: entries[fmt] for unit in groups[module]})
-        fixed_members[module] = list(groups.pop(module))
+    require(manifest.keys() <= groups.keys(), "fixed frame absent from the checkpoint")
     rank_shapes = {}
     fused = {g.target_suffix: g.member_suffixes for g in structure.fused_groups}
     layers = defaultdict(list)
@@ -160,6 +152,9 @@ def build_campaign_plan(spec, base, output):
                 raise ValueError(f"incomplete fused group {group}")
         category = "routed_moe" if group in layouts else "dense"
         formats = menus.get(role, menus[category])
+        if group in manifest:
+            require(manifest[group] in entries, f"unknown fixed format for {group}")
+            formats = [manifest[group]]
         if placement:
             local = {}
             for unit in members:
@@ -177,12 +172,22 @@ def build_campaign_plan(spec, base, output):
                 shape, = set(allowed.values())
                 local[unit] = shape
             rank_shapes.update(local)
+        if group in manifest:
+            fixed_members[group] = list(members)
+            entry = entries[manifest[group]]
+            if group in layouts:
+                stack = layouts[group]
+                fixed_entries[stack["source"]] = dict(entry, source_layout=stack["source_layout"])
+            else:
+                fixed_entries.update({source_keys[unit]: entry for unit in members})
+            continue
         candidates = tuple((fmt, fmt) for fmt in formats)
         require(candidates and len(candidates) == len(set(candidates)), f"empty or duplicate menu for {group}")
         block = BlockTopology(int(layer), role, group, members, group, group, candidate_formats=candidates)
         layers[int(layer)].append(block)
     count = profile.pact_layer_count(config)
-    if set(layers) != set(range(count)):
+    fixed_layers = {int(m.removeprefix(profile.body_layer_prefix()+".").split(".", 1)[0]) for m in manifest}
+    if set(layers) | fixed_layers != set(range(count)):
         raise ValueError("the block roster differs from the source layer count")
     ordered = [sorted(layers[i], key=lambda b: b.module) for i in range(count)]
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
@@ -194,10 +199,10 @@ def build_campaign_plan(spec, base, output):
                                          fixed_resident=resident, fixed_wire_manifest=manifest, fixed_wire=spec.get("fixed_wire", 0))
     roster = write(output, "topology.json", codec.encoded(asdict(topology)))
     write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
-        producer_modules=producer_modules, runtime_modules={module: profile.to_vllm_internal_name(module) for module in (*groups, *manifest)},
+        producer_modules=producer_modules, runtime_modules={module: profile.to_vllm_internal_name(module) for module in groups},
         lane=lane.id, architectures=config["architectures"], engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
-        source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=sum(sum(group.values()) for group in groups.values()))))
+        source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest))))
 
 
 def export_plan(spec, base, output):

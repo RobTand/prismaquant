@@ -1554,6 +1554,7 @@ pq_py_library(
         ":prismaquant/pact_v2_schedule_builder",
         ":tools/__init__",
         ":tools/full_kl_teacher_payload",
+        "@pq_pip//safetensors",
     ],
 )
 
@@ -8814,6 +8815,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_gold",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_live",
+        ":prismaquant/pact_campaign_offload",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_probe",
         ":prismaquant/tessera_serving_runtime_pin",
@@ -11436,7 +11438,6 @@ pq_py_library(
         ":prismaquant/tessera_formats",
         ":prismaquant/tessera_menu",
         ":prismaquant/tessera_plan_writer",
-        ":prismaquant/tessera_serving_runtime_pin",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -11898,6 +11899,8 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/pact_v2_binder",
+        ":prismaquant/tessera_serving_runtime_pin",
+        "@pq_pip//tessera_quant",
     ],
 )
 
