@@ -1,10 +1,10 @@
 {
   "schema": "graph-impact.v1",
   "figures": {
-    "u_pct": 34.31023983207867,
-    "loc_u_pct": 37.93852024942644,
+    "u_pct": 33.826749142456855,
+    "loc_u_pct": 36.725561085213094,
     "median_selected_pct": 8.6,
-    "p90_selected_pct": 76.3,
+    "p90_selected_pct": 76.2,
     "modules_over_half": 188,
     "conftest_source_modules": 0
   },
