@@ -28,7 +28,7 @@ def _model_identity(label):
     not torch.cuda.is_available(), reason='real Tessera anchor render needs CUDA'))])
 def test_tessera_only_transient_anchor_keeps_fused_static_identity(
         monkeypatch, one_at_a_time, device):
-    import prismaquant.export_native_compressed as export
+    from prismaquant import native_render_codec
 
     fmt = 'TESSERA_E2M1_K1_R768'
     spec = fr.get_format(fmt)
@@ -64,7 +64,7 @@ def test_tessera_only_transient_anchor_keeps_fused_static_identity(
                             lambda weight, *_args, **_kwargs: weight.detach().clone())
     def refuse_native_weight_globals(*_args, **_kwargs):
         raise AssertionError('Tessera-only plan requested native NVFP4 weight globals')
-    monkeypatch.setattr(export, '_compute_nvfp4_joint_global', refuse_native_weight_globals)
+    monkeypatch.setattr(native_render_codec, 'compute_nvfp4_joint_global', refuse_native_weight_globals)
     consumer = {'schema': 'test.static-anchor-consumer.v1'}
     plan = {name: (fmt,) for name in modules}
     renderer = streaming.StreamedProductionAnchorRenderer(
