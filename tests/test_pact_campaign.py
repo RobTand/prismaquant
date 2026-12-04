@@ -696,6 +696,16 @@ def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
     assert [p["label"] for p in summary["frontier"]] == ["eligible"]
     assert summary["surrogate_pairing"]["n_paired"] == 2
     assert [p["label"] for p in summary["comparison_only_rows"]] == ["reference"]
+    mixed = {"q": "TESSERA_E4M3_K1_R1088", "k": "TESSERA_E4M3_K1_R1024"}
+    mixed_path = tmp_path / "mixed.json"
+    mixed_path.write_bytes(codec.encoded(mixed))
+    mixed_digest = assignment_serialization_sha256(mixed)
+    (tmp_path / "validation").write_bytes(codec.encoded({"results": [reference,
+        dict(label="eligible", path=str(mixed_path), assignment_sha256=mixed_digest, bpp=4.1, kl=.2,
+             mse={"predicted_dloss_sum": 2})]}))
+    assert main([*args, "--acknowledge-outstanding-uniform-control", "audit"]) == 0
+    mixed_summary = campaign_json((tmp_path / "summary").read_bytes())
+    assert "re-ranked 1 allocator Pareto rows" in mixed_summary["uniform_control"]["compared"]
 
 
 def test_served_index_pins_metadata_and_tensor_mapping(tmp_path):
@@ -1351,8 +1361,13 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     tensors = {f"model.{name}.weight": torch.zeros(20, 20, dtype=torch.bfloat16)
                for name in ("embed_tokens", "layers.0.self_attn.o_proj")}
     buffer = "model.rotary_emb.inv_freq"
+    lfm_bias = "model.layers.0.feed_forward.expert_bias"
+    int_buf = "model.layers.0.ple.ngram_heads_offsets"
     if change == "buffer":
         tensors[buffer] = torch.arange(10, dtype=torch.float32)
+        tensors[lfm_bias] = torch.zeros(32, dtype=torch.float32)
+        tensors[int_buf] = torch.arange(16, dtype=torch.int64)
+        tensors["lm_head.weight"] = torch.zeros(20, 20, dtype=torch.bfloat16)
     save_file(tensors, model / "model.safetensors")
     model_plan = tmp_path / "model-plan"
     build_campaign_plan(dict(model="model", lane="tessera", tensor_parallel=1,
@@ -1363,6 +1378,8 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     assert (plan["quantizable_params"], plan["unquantizable_unique_params"], plan["total_unique_params"]) == (400, 400, 800)
     if change == "buffer":
         assert plan["fixed_source_bytes"][buffer] == 40
+        assert plan["fixed_source_bytes"][lfm_bias] == 128
+        assert plan["fixed_source_bytes"][int_buf] == 128
         return
     if change == "plan_count":
         plan_pin = write(tmp_path, "legacy-plan.json", codec.encoded(plan | {"quantizable_params":399}))

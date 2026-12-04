@@ -1470,7 +1470,7 @@ def main(argv: Sequence[str] | None = None, *, _recorded_wave2c: bool = False) -
             selected=selected,
             assignment=assignment,
             rungs=rate_axis,
-            n_rows=len(results),
+            n_rows=len(results) if _recorded_wave2c else len(eligible_rows),
             acknowledged=acknowledged,
         )
         if rate_axis else None

@@ -11664,6 +11664,8 @@ pq_py_library(
         ":prismaquant/tessera_menu",
         ":prismaquant/tessera_plan_writer",
         "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 

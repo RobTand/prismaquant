@@ -92,6 +92,59 @@ def shared_files(spec, base, expected):
     return index, mounts
 
 
+_FLOAT_PARAM_DTYPES = frozenset({
+    "F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2", "F8_E8M0", "C64", "C128",
+})
+_PERSISTENT_BUFFER_LEAVES = frozenset({
+    "inv_freq", "causal_mask", "position_ids", "cos_cached", "sin_cached",
+    "num_batches_tracked", "running_mean", "running_var",
+    "expert_bias", "e_score_correction_bias",
+})
+
+
+def _registered_model_buffers(model, config):
+    """Discover persistent buffer names and embedding tie state on meta device when available."""
+    buffers: set[str] = set()
+    tied = bool(config.get("tie_word_embeddings"))
+    try:
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM
+
+        hf_config = AutoConfig.from_pretrained(model, local_files_only=True, trust_remote_code=False)
+        with torch.device("meta"):
+            meta_model = AutoModelForCausalLM.from_config(hf_config)
+        buffers = {name for name, _ in meta_model.named_buffers()}
+        in_emb = meta_model.get_input_embeddings()
+        out_emb = meta_model.get_output_embeddings()
+        if in_emb is not None and out_emb is not None:
+            tied = in_emb.weight is out_emb.weight
+    except Exception:
+        pass
+    return buffers, tied
+
+
+def _unique_checkpoint_parameter_count(model, config, header):
+    """Count unique registered model parameters, excluding serialized buffers and tied duplicates."""
+    registered_buffers, tied = _registered_model_buffers(model, config)
+    embed_shapes = {
+        tuple(row["shape"])
+        for k, row in header.items()
+        if k.endswith("embed_tokens.weight")
+    }
+    total = 0
+    for k, row in header.items():
+        if row.get("dtype") not in _FLOAT_PARAM_DTYPES:
+            continue
+        leaf = k.rsplit(".", 1)[-1]
+        if (k in registered_buffers or leaf in _PERSISTENT_BUFFER_LEAVES
+                or leaf.endswith("_inv_freq") or leaf.endswith("_original_inv_freq")):
+            continue
+        if tied and (k == "lm_head.weight" or k.endswith(".lm_head.weight")) and tuple(row["shape"]) in embed_shapes:
+            continue
+        total += prod(row["shape"])
+    return total
+
+
 def build_campaign_plan(spec, base, output):
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
@@ -238,11 +291,8 @@ def build_campaign_plan(spec, base, output):
     ordered = [sorted(layers[i], key=lambda b: b.module) for i in range(count)]
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
-    # A tied head without a dedicated source tensor is already counted in the embedding.
-    buffers = {"inv_freq", "causal_mask", "position_ids", "cos_cached", "sin_cached",
-               "num_batches_tracked", "running_mean", "running_var"}
-    unique_params = sum(prod(row["shape"]) for k, row in header.items()
-                        if k.rsplit(".", 1)[-1] not in buffers and not k.endswith("_inv_freq"))
+    # Count unique registered model parameters; serialized buffers remain in fixed_source_bytes.
+    unique_params = _unique_checkpoint_parameter_count(model, config, header)
     quantizable_params = sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest)
     require(unique_params >= quantizable_params, "quantizable parameters exceed the checkpoint inventory")
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
