@@ -1099,9 +1099,9 @@ supplies `--graph-json` and `--uncertain`. Set `PQ_GRAPH_RS_BIN` to the binary
 path to select Rust in `tools/bazel/generate.sh`. The CI gate uses the Python
 generator. See the [parity and benchmark report](measurements/2026-12-02-pq-graph-rs-benchmark.md).
 
-As of: 2026-12-03, gate test-growth check, PQ #3944 and #5710.
+As of: 2026-12-04, gate test-growth check, PQ #3944, #5710 and #5833.
 Source: `tools/ci/test_growth.py` and `tools/ci/static_checks.sh`, based on main
-`f14ef7f34`. The gate's Graph impact job and the pre-queue command refuse a PR that
+`3e6fd0881`. The gate's Graph impact job and the pre-queue command refuse a PR that
 adds more than 250 net lines to `tests/*.py` unless one of its commits has a
 `Test-lines: <reason>` trailer. A queue draft has one or more commits on its
 first-parent path. Each has two parents and the subject "Merge of PR N" or

@@ -2,7 +2,8 @@
 """Refuse a PR that adds more than LIMIT net lines to tests/*.py unless one of its commits says why.
 
 Run test_growth.py BASE [HEAD]. Each first-parent commit in a queue draft is a two-parent merge
-titled "Merge of PR N" or "Merge of #N". Count each draft PR alone. Count any other range as one PR, from its merge-base with BASE, so a change on BASE after the branch point is not its own.
+titled "Merge of PR N" or "Merge of #N". Count each draft PR alone. Count any other range as one
+PR, from its merge-base with BASE, so a change on BASE after the branch point is not its own.
 Use the commit trailer "Test-lines: <why the tests must grow>".
 LIMIT: the PQ+T lead's number (2026-11-17). Over the 250 merges of 2026-10-18..11-17, 17 were above it and held
 77 % of the net test growth.
