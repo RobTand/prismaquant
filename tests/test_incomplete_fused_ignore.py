@@ -34,3 +34,24 @@ def test_kv_eq_v_layer_ignores_absent_vproj_and_fused():
 
     # the complete, quantized sliding layer must NOT have its qkv_proj ignored
     assert not any(x.endswith("layers.0.self_attn.qkv_proj") for x in ign), ign
+
+def test_qwen4_wrapper_uses_the_runtime_hyper_connection_and_qsa_names():
+    from prismaquant.model_profiles.registry import profile_from_config
+
+    p = profile_from_config({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]})
+    block = "model.layers.3."
+    attn = block + "self_attn."
+    source = {block + side + "_hyper_connection." + leaf
+              for side in ("attn", "mlp") for leaf in ("input_mix_weight_down", "block_inject_weight")}
+    source.update({attn + "indexer.index_qk_proj", "model.hyper_connection_mixer.input_mix_weight_down"})
+    config = build_quantization_config({attn + leaf: "NVFP4" for leaf in ("q_proj", "k_proj", "v_proj")},
+                                       source, profile=p)
+    ignore = set(config["ignore"])
+    for side in ("attn", "mlp"):
+        assert "language_model." + block + side + "_hyper_connection.input_mix_weight_down_block_inject" in ignore
+    assert "language_model.model.hyper_connection_mixer.input_mix_weight_down" in ignore
+    assert "language_model." + attn + "indexer.index_qk_proj" in ignore
+    assert "language_model." + attn + "qkv_proj" not in ignore
+    import re
+    assert any(re.fullmatch(pattern.removeprefix("re:"), "language_model." + attn + "qkv_proj")
+               for group in config["config_groups"].values() for pattern in group["targets"])

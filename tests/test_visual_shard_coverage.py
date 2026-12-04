@@ -23,6 +23,8 @@ CASES = [
      ('model.visual.merger.mlp.0', 'model.visual.deepstack_merger_list.0.mlp.0')),
     ('qwen4_exp', 'Qwen4ExpForConditionalGeneration', 'model.visual.blocks',
      ('model.visual.merger.mlp.0', 'model.visual.deepstack_merger_list.0.mlp.0')),
+    ('qwen4_moe', 'Qwen4MoeForConditionalGeneration', 'model.visual.blocks',
+     ('model.visual.merger.mlp.0', 'model.visual.deepstack_merger_list.0.mlp.0')),
     ('gemma4', 'Gemma4ForConditionalGeneration',
      'model.vision_tower.vision_model.encoder.layers',
      ('model.vision_tower.vision_model.side_projection', 'model.embed_vision.projection')),

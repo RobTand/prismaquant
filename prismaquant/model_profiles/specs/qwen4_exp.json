@@ -3,8 +3,12 @@
   "id": "qwen4_exp",
   "priority": 200,
   "match": {
-    "model_type": ["qwen4_exp", "qwen4_exp_text"],
-    "architectures": ["Qwen4Exp*"]
+    "model_type": ["qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"],
+    "architectures": ["Qwen4Exp*", "Qwen4Moe*"]
+  },
+  "pact": {
+    "dense_layer_end": 0,
+    "hidden_streams": 4
   },
   "staging": {
     "text_only_strip_keys": [
@@ -36,6 +40,9 @@
         "add_prefix": "model."
       }
     ],
+    "recipe_to_vllm": [
+      { "prefix": "model.language_model.", "replace": "model.", "stop": true }
+    ],
     "recipe_to_source": [
       {
         "prefix": "mtp.",
@@ -63,7 +70,24 @@
       }
     ]
   },
+  "naming_variants": [
+    {
+      "when": { "architectures": ["Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"] },
+      "naming": {
+        "recipe_to_vllm": [
+          { "exact": "lm_head", "replace": "language_model.lm_head", "stop": true },
+          { "prefix": "model.visual.", "replace": "visual.", "stop": true },
+          { "prefix": "model.language_model.", "replace": "language_model.model.", "stop": true },
+          { "prefix": "model.", "replace": "language_model.model." }
+        ]
+      }
+    }
+  ],
   "fused_groups": [
+    {
+      "target": "ple.kv_proj",
+      "members": ["ple.key_proj", "ple.value_proj"]
+    },
     {
       "target": "self_attn.qkv_proj",
       "members": ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]
@@ -83,7 +107,7 @@
   ],
   "packed_experts": {
     "param_names": ["gate_up_proj", "down_proj"],
-    "module_class_names": ["Qwen4ExpTextExperts"],
+    "module_class_names": ["Qwen4ExpTextExperts", "Qwen4MoeTextExperts"],
     "projection_splits": {
       "gate_up_proj": ["gate_proj", "up_proj"]
     },
