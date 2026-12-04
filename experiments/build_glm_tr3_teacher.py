@@ -30,10 +30,10 @@ from tools.full_kl_teacher_payload import atomic_json_write, canonical_sha256, t
 
 def producer_identity():
     return {"gold_source": _teacher_producer_identity(),
-            "experiment_files": {name: sha256(ROOT / "experiments" / name)
-                                 for name in ("glm_tr3_full_vocab.py", "build_glm_tr3_teacher.py",
-                                              "measure_glm_tr3_vllm.py", "glm_full_capture_profile.py",
-                                              "workspace_netdata.py")},
+            "experiment_files": {path.name: sha256(path) for path in (
+                ROOT / "experiments/glm_tr3_full_vocab.py", ROOT / "experiments/build_glm_tr3_teacher.py",
+                ROOT / "experiments/measure_glm_tr3_vllm.py", ROOT / "experiments/glm_full_capture_profile.py",
+                ROOT / "experiments/workspace_netdata.py")},
             "measurement_tool_files": {path.relative_to(ROOT).as_posix(): sha256(path) for path in (
                 ROOT / "tools/gold_measurement_fidelity.py", ROOT / "prismaquant/measurement_fidelity.py")}}
 

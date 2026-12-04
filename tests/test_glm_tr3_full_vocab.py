@@ -21,6 +21,9 @@ from experiments import build_glm_tr3_teacher as teacher
 from experiments import measure_glm_tr3_vllm as served
 from experiments import authenticate_glm_tr3_source as authentication
 
+ROOT = Path(__file__).resolve().parents[1]
+FULL_VOCAB = ROOT / "experiments" / "glm_tr3_full_vocab.py"
+
 
 @pytest.fixture(scope="module")
 def runtime_records():
@@ -295,7 +298,7 @@ def test_checked_token_kl_delegates_to_g3_owner_2778(monkeypatch, kwargs, refuse
     monkeypatch.setattr(g3_numerics, "token_kl", checked_owner)
     # Load the whole consumer normally, not an AST-extracted FunctionDef. Patch
     # before load to admit either an imported alias or a module-attribute call.
-    entry = runpy.run_path(exp.__file__)["token_kl"]
+    entry = runpy.run_path(str(FULL_VOCAB))["token_kl"]
     assert inspect.signature(entry) == inspect.signature(OLD_TOKEN_KL_2778)
     if refuse:
         with pytest.raises(ValueError) as caught:
@@ -310,7 +313,7 @@ def test_checked_token_kl_delegates_to_g3_owner_2778(monkeypatch, kwargs, refuse
 
 def test_checked_token_kl_standalone_import_2778(tmp_path):
     # This file was executable as a standalone script without a model or CUDA.
-    result = subprocess.run([sys.executable, str(Path(exp.__file__).resolve())],
+    result = subprocess.run([sys.executable, str(FULL_VOCAB)],
                             cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
 
@@ -1514,7 +1517,7 @@ def test_tr3_pair_dumps_refuses_unsafe_inputs(tmp_path, kind, error):
     else:
         os.mkfifo(eager)
     result = subprocess.run(
-        [sys.executable, str(Path(served.__file__).resolve()), "pair-dumps", str(compiled), str(eager),
+        [sys.executable, str(ROOT / "experiments" / "measure_glm_tr3_vllm.py"), "pair-dumps", str(compiled), str(eager),
          "--compiled-sha256", "0" * 64, "--eager-sha256", "1" * 64, "--output", str(output)],
         capture_output=True, text=True, timeout=30,
     )

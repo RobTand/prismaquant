@@ -15,22 +15,22 @@ else:
     import importlib.util
     import sys
 
-    _owners = {}
-    for _name in ("digests", "file_identity", "contract_checks"):
-        _spec = importlib.util.spec_from_file_location(
-            "tessera_acquisition_" + _name, Path(__file__).with_name(_name + ".py"))
-        if _spec is None or _spec.loader is None:
-            raise RuntimeError("acquisition input source owner unavailable: " + _name)
-        _owner = importlib.util.module_from_spec(_spec)
-        sys.modules[_spec.name] = _owner
+    def _load_adjacent(path):
+        spec = importlib.util.spec_from_file_location("tessera_acquisition_" + path.stem, path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("acquisition input source owner unavailable: " + path.stem)
+        owner = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = owner
         try:
-            _spec.loader.exec_module(_owner)
+            spec.loader.exec_module(owner)
         except BaseException:
-            sys.modules.pop(_spec.name, None)
+            sys.modules.pop(spec.name, None)
             raise
-        _owners[_name] = _owner
-    _digests, _file_identity, _contracts = (_owners[name] for name in (
-        "digests", "file_identity", "contract_checks"))
+        return owner
+
+    _digests = _load_adjacent(Path(__file__).with_name("digests.py"))
+    _file_identity = _load_adjacent(Path(__file__).with_name("file_identity.py"))
+    _contracts = _load_adjacent(Path(__file__).with_name("contract_checks.py"))
 
 _require = _contracts.Contract(ValueError).require
 # One metadata pair only: no request/cost payload bytes or scientific result.
