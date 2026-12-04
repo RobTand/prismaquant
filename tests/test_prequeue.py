@@ -7,6 +7,12 @@ def test_merge_queue_requires_prequeue():
     assert '      - check-success = prequeue\n' in admission
 
 
+def test_merge_queue_checks_two_drafts_in_parallel():
+    config = Path('.mergify.yml').read_text()
+    merge_queue = config.split('\nmerge_queue:\n', 1)[1].split('\n\n', 1)[0]
+    assert '  max_parallel_checks: 2' in merge_queue.splitlines()
+
+
 def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
     import json
 
