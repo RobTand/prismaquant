@@ -8652,6 +8652,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_report",
         ":prismaquant/pact_campaign_select",
         ":prismaquant/pact_campaign_serve",
+        ":prismaquant/pact_campaign_wire",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_cli",
@@ -11435,6 +11436,7 @@ pq_py_library(
         ":prismaquant/tessera_formats",
         ":prismaquant/tessera_menu",
         ":prismaquant/tessera_plan_writer",
+        ":prismaquant/tessera_serving_runtime_pin",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -15170,6 +15172,24 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_wire",
+    srcs = [
+        "prismaquant/pact_campaign_wire.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/tessera_reuse_authority",
+        ":prismaquant/tessera_serving_runtime_pin",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/original_diagnostic_inputs",
     srcs = [
         "prismaquant/original_diagnostic_inputs.py",
@@ -17302,10 +17322,10 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/nvfp4_activation_contract",
         ":prismaquant/pact_campaign_io",
-        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_wire",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/streaming_model",
-        ":prismaquant/tessera_reuse_authority",
+        ":prismaquant/tensor_digests",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
