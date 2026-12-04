@@ -120,6 +120,18 @@ def frontier_observations(payload: Mapping, *, resident_by_rank=None) -> dict:
     return observed
 
 
+def whole_model_bpp(observations: Mapping) -> dict:
+    report = {}
+    for basis in ("disk", "resident"):
+        key = f"whole_model_{basis}_bpp"
+        count_key = f"total_{basis}_bytes"
+        missing = [k for k in ("total_unique_params", count_key) if observations.get(k) is None]
+        report[key] = None if missing else 8 * observations[count_key] / observations["total_unique_params"]
+        if missing:
+            report[f"{key}_reason"] = "missing " + ", ".join(missing)
+    return report
+
+
 @dataclass(frozen=True)
 class PactV2ServedValidation:
     schema: str

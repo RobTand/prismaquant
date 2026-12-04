@@ -40,7 +40,7 @@ from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, text_sha256hex
 from .pact_v2_promotion import (
     ACCOUNTING_FIELDS, DECODE_METRICS, PACT_V2_PAYLOAD_BPP_SCOPE, canonical_decode_workload,
-    frontier_observations, validated_pact_v2_receipt,
+    frontier_observations, validated_pact_v2_receipt, whole_model_bpp,
 )
 
 _PROPOSAL_REFUSAL = "proposal-only PACT frontiers require served validation before selection"
@@ -684,15 +684,7 @@ def _report_observations(row: Mapping, source, bpp: float, count: int | None) ->
                 if values.setdefault(field, value) != value:
                     raise ValueError(f"conflicting {field} in model accounting")
     observations = frontier_observations(values, resident_by_rank=values.get("resident_by_rank"))
-    report = {"quantizable_bpp": bpp, **observations}
-    for basis in ("disk", "resident"):
-        key = f"whole_model_{basis}_bpp"
-        count_key = f"total_{basis}_bytes"
-        missing = [k for k in ("total_unique_params", count_key) if k not in observations]
-        report[key] = None if missing else 8 * observations[count_key] / observations["total_unique_params"]
-        if missing:
-            report[f"{key}_reason"] = "missing " + ", ".join(missing)
-    return report
+    return {"quantizable_bpp": bpp, **observations, **whole_model_bpp(observations)}
 
 
 def measured_rows(
@@ -709,6 +701,7 @@ def measured_rows(
     legacy_scope = tessera_scope = False
     for row in results:
         path = row.get("path")
+        comparison_only = row.get("comparison_only")
         try:
             source = _read_cached_json(path, _source_cache) if path else None
         except (OSError, json.JSONDecodeError, UnicodeError, TypeError):
@@ -748,6 +741,7 @@ def measured_rows(
             "changed_vs_base": int(row.get("changed_vs_base", 0) or 0),
             "assignment_hash": row.get("assignment_hash"),
             "assignment_sha256": digest,
+            **({"comparison_only": True} if comparison_only else {}),
             "mse": dict(row.get("mse", {}) or {}),
             **_row_surrogate(row),
             # Conservative whole-artifact selection bound. Final exact
@@ -782,6 +776,13 @@ def measured_rows(
         raise ValueError("frontier comparison requires a common bpp measurement population")
     rows.sort(key=lambda r: (r["bpp"], r["kl"], r["label"]))
     return rows
+
+
+def _eligible_measured_rows(rows):
+    eligible = [row for row in rows if not row.get("comparison_only")]
+    if rows and not eligible:
+        raise ValueError("comparison-only control cannot be selected")
+    return eligible
 
 
 def _frontier_from_rows(
@@ -890,7 +891,7 @@ def measured_frontier(
     not on noisy interior points. See ``_frontier_from_rows`` for ``tail_veto``.
     """
     return _frontier_from_rows(
-        measured_rows(results, metric=metric, _verify_identity=True),
+        _eligible_measured_rows(measured_rows(results, metric=metric, _verify_identity=True)),
         kl_noise_floor=kl_noise_floor,
         tail_veto=tail_veto,
         tail_eta=tail_eta,
@@ -1244,7 +1245,7 @@ def select_frontier_point(
 ) -> tuple[dict, list[dict]]:
     rows = measured_rows(results, metric=metric, _source_cache=_source_cache, _verify_identity=True)
     return _select_measured_frontier(
-        rows, mode=mode, kl_noise_floor=kl_noise_floor, practical_rel_eps=practical_rel_eps,
+        _eligible_measured_rows(rows), mode=mode, kl_noise_floor=kl_noise_floor, practical_rel_eps=practical_rel_eps,
         practical_abs_eps=practical_abs_eps, knee_tolerance_bpp=knee_tolerance_bpp, unstable_policy=unstable_policy,
         sat_z=sat_z, tail_veto=tail_veto, tail_eta=tail_eta, vetoed=vetoed, budget_bytes=budget_bytes,
         max_itl_p50_ms=max_itl_p50_ms, max_kl_delta=max_kl_delta, decode_workload=decode_workload,
@@ -1332,7 +1333,8 @@ def _select_measured_frontier(
     return frontier[idx], frontier
 
 
-def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapping] = ()) -> int:
+def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapping] = (),
+         _recorded_wave2c: bool = False) -> int:
     parser = argparse.ArgumentParser(
         description="Select a measured-kneedle assignment from validate_assignments_kl output",
     )
@@ -1461,8 +1463,14 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
     vetoed_rows: list[dict] = []
     diagnostic_rows = measured_rows(results, metric=args.metric, _source_cache=source_cache,
                                     _verify_identity=True, _campaign_controls=_campaign_controls)
+    if _recorded_wave2c:
+        # The pinned Wave 2C selection predates model accounting and decode observations.
+        added_fields = {*ACCOUNTING_FIELDS, *DECODE_METRICS, "decode_workload", "quantizable_bpp", "comparison_only",
+                        *whole_model_bpp({})}
+        diagnostic_rows = [{k: v for k, v in row.items() if k not in added_fields} for row in diagnostic_rows]
+    eligible_rows = _eligible_measured_rows(diagnostic_rows)
     selected, frontier = _select_measured_frontier(
-        diagnostic_rows,
+        eligible_rows,
         mode=args.mode,
         kl_noise_floor=args.kl_noise_floor,
         practical_rel_eps=args.practical_rel_eps,
@@ -1502,7 +1510,7 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
             selected,
             tolerance_bpp=args.knee_tolerance_bpp,
             kl_noise_floor=args.kl_noise_floor,
-            all_rows=diagnostic_rows,
+            all_rows=eligible_rows,
             tail_veto=tail_veto,
             tail_eta=tail_eta_arg,
         )
@@ -1516,9 +1524,9 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
     # could bind at all on this input, and — under 'auto' — the slack each
     # admitted incumbent contributed.
     tail_rows = (
-        _budget_fitting_rows(diagnostic_rows, requested_budget_bytes)
+        _budget_fitting_rows(eligible_rows, requested_budget_bytes)
         if args.mode == "budget"
-        else diagnostic_rows
+        else eligible_rows
     )
     tail_inert_reason = tail_veto_inert_reason(tail_rows, tail_veto)
     eta_resolved: list[dict] | None = None
@@ -1553,7 +1561,7 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
             selected=selected,
             assignment=assignment,
             rungs=rate_axis,
-            n_rows=len(results),
+            n_rows=len(results) if _recorded_wave2c else len(eligible_rows),
             acknowledged=acknowledged,
         )
         if rate_axis else None
@@ -1664,6 +1672,7 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
         "metric": args.metric,
         "selected": selected,
         "frontier": frontier,
+        **({"comparison_only_rows": controls} if (controls := [r for r in diagnostic_rows if r.get("comparison_only")]) else {}),
         "practical_knee": practical,
         "kneedle_comparison": knee_cmp,
         "leave_one_out": loo,

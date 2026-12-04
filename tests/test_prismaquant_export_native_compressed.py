@@ -178,11 +178,13 @@ def test_untied_gemma4_head_export(tmp_path, untied_gemma4_source, head, fmt, ig
 
 @pytest.mark.parametrize("heads", [("lm_head", "language_model.lm_head"), ("language_model.lm_head", "lm_head")])
 def test_gemma4_refuses_duplicate_indexed_head(tmp_path, untied_gemma4_source, heads):
+    from prismaquant import layer_streaming
+
     src, _ = untied_gemma4_source(*heads)
     recipe = tmp_path / "recipe.json"
     recipe.write_text(json.dumps({"lm_head": "BF16", "model.layers.0.self_attn.o_proj": "FP8_E4M3"}))
     out = tmp_path / "export"
-    with patch.object(enc, "_materialize", wraps=enc._materialize) as materialize:
+    with patch.object(layer_streaming, "_materialize", wraps=layer_streaming._materialize) as materialize:
         with pytest.raises(ValueError, match="checkpoint keys .* map to the same live parameter 'lm_head.weight'"):
             enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
         materialize.assert_not_called()

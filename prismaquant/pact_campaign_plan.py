@@ -92,6 +92,82 @@ def shared_files(spec, base, expected):
     return index, mounts
 
 
+_FLOAT_PARAM_DTYPES = frozenset({
+    "F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2", "F8_E8M0", "C64", "C128",
+})
+_PERSISTENT_BUFFER_LEAVES = frozenset({
+    "inv_freq", "causal_mask", "position_ids", "cos_cached", "sin_cached",
+    "num_batches_tracked", "running_mean", "running_var",
+    "expert_bias", "e_score_correction_bias",
+})
+_QUANTIZATION_AUX_LEAVES = frozenset({
+    "weight_scale", "weight_scales", "weight_scale_inv",
+    "input_scale", "input_scales", "input_scale_inv",
+    "global_scale", "weight_global_scale", "input_global_scale", "output_global_scale",
+    "activation_scale", "activation_scales", "activation_scale_inv",
+    "output_scale", "output_scales", "output_scale_inv",
+    "k_scale", "v_scale", "q_scale", "scale_inv",
+    "weight_zero_point", "input_zero_point", "zero_point", "qzeros",
+})
+_QUANTIZATION_AUX_SUFFIXES = tuple(f"_{name}" for name in _QUANTIZATION_AUX_LEAVES)
+
+
+def _registered_model_buffers(model, config):
+    """Discover persistent buffer names, parameter names, and embedding tie state on meta device."""
+    from .model_runtime import initialize_model_runtime
+
+    initialize_model_runtime()
+    params: set[str] = set()
+    buffers: set[str] = set()
+    tied = bool(config.get("tie_word_embeddings"))
+    try:
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM
+
+        hf_config = AutoConfig.from_pretrained(model, local_files_only=True, trust_remote_code=False)
+        with torch.device("meta"):
+            meta_model = AutoModelForCausalLM.from_config(hf_config)
+        params = {name for name, _ in meta_model.named_parameters()}
+        buffers = {name for name, _ in meta_model.named_buffers()}
+        in_emb = meta_model.get_input_embeddings()
+        out_emb = meta_model.get_output_embeddings()
+        if in_emb is not None and out_emb is not None:
+            tied = in_emb.weight is out_emb.weight
+    except Exception:
+        pass
+    return params, buffers, tied
+
+
+def _unique_checkpoint_parameter_count(model, config, header, *, quantized_sources=()):
+    """Count unique registered model parameters, excluding serialized buffers and tied duplicates."""
+    registered_params, registered_buffers, tied = _registered_model_buffers(model, config)
+    quantized_set = set(quantized_sources)
+    embed_shapes = {
+        tuple(row["shape"])
+        for k, row in header.items()
+        if k.endswith("embed_tokens.weight")
+    }
+    total = 0
+    for k, row in header.items():
+        if k in registered_buffers:
+            continue
+        if k not in registered_params:
+            if row.get("dtype") not in _FLOAT_PARAM_DTYPES and k not in quantized_set:
+                continue
+            leaf = k.rsplit(".", 1)[-1]
+            if (leaf in _PERSISTENT_BUFFER_LEAVES
+                    or leaf.endswith("_inv_freq") or leaf.endswith("_original_inv_freq")
+                    or (k not in quantized_set and (
+                        leaf in _QUANTIZATION_AUX_LEAVES
+                        or leaf.endswith(_QUANTIZATION_AUX_SUFFIXES)
+                    ))):
+                continue
+        if tied and (k == "lm_head.weight" or k.endswith(".lm_head.weight")) and tuple(row["shape"]) in embed_shapes:
+            continue
+        total += prod(row["shape"])
+    return total
+
+
 def build_campaign_plan(spec, base, output):
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
@@ -238,6 +314,12 @@ def build_campaign_plan(spec, base, output):
     ordered = [sorted(layers[i], key=lambda b: b.module) for i in range(count)]
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
+    # Count unique registered model parameters; serialized buffers remain in fixed_source_bytes.
+    unique_params = _unique_checkpoint_parameter_count(
+        model, config, header, quantized_sources=quantized_sources,
+    )
+    quantizable_params = sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest)
+    require(unique_params >= quantizable_params, "quantizable parameters exceed the checkpoint inventory")
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
     resident = (sum(fixed_source.values()) - shared.get("payload_bytes", 0),) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"]))
     require(len(resident) == degree and all(type(n) is int and n >= 0 for n in resident), "invalid rank placement")
@@ -250,7 +332,8 @@ def build_campaign_plan(spec, base, output):
         lane=lane.id, architectures=config["architectures"], engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
-        source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest))))
+        source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,
+        total_unique_params=unique_params, unquantizable_unique_params=unique_params - quantizable_params)))
 
 
 def export_plan(spec, base, output):
