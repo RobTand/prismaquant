@@ -6370,11 +6370,6 @@ pq_py_library(
     ],
 )
 
-filegroup(
-    name = "files/experiments/alloc_lead_asd",
-    srcs = glob(["experiments/alloc_lead_asd/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "archive/l3_propagated_2026-07-30/tools/sensitivity_propagated_group_report",
     srcs = [
@@ -7409,11 +7404,6 @@ pq_py_library(
         ":prismaquant/joint_aura_source_transition",
         ":prismaquant/joint_aura_transition_base",
     ],
-)
-
-filegroup(
-    name = "files/experiments/stream_row_head_640",
-    srcs = glob(["experiments/stream_row_head_640/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 filegroup(
@@ -14257,11 +14247,6 @@ pq_py_library(
     ],
 )
 
-filegroup(
-    name = "files/experiments/protocols",
-    srcs = glob(["experiments/protocols/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "tools/g3job/g3_v1_preflight",
     srcs = [
@@ -17031,6 +17016,9 @@ pq_py_library(
         "prismaquant/tessera_acquisition_inputs.py",
     ],
     data = [
+        "prismaquant/contract_checks.py",
+        "prismaquant/digests.py",
+        "prismaquant/file_identity.py",
         "prismaquant/tessera_acquisition_inputs.py",
     ],
     deps = [
