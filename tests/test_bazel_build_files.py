@@ -733,7 +733,6 @@ def test_lane_plugin_reads_only_its_field_and_other_loaders_keep_all_data_names(
 
 PROFILE_LOADER = """from importlib import import_module
 from pathlib import Path
-import re
 specs = list((Path(__file__).parent / "serving_profile_specs").glob("*.json"))
 _LEGACY_RUNTIME_VALIDATORS = {"old": "pkg.legacy.check"}
 
