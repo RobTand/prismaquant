@@ -53,7 +53,7 @@ from prismaquant.layer_config import (
     is_layer_config_meta_key,
     layer_config_metadata,
 )
-from prismaquant.tessera_serving_scope import recipe_serving_metadata
+from prismaquant.serving_scope_metadata import recipe_serving_metadata
 from prismaquant.model_profiles import detect_profile_with_warning
 from prismaquant.footprint import (
     assignment_serialization_sha256,

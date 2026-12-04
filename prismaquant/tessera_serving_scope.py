@@ -24,10 +24,13 @@ from dataclasses import asdict, dataclass, replace
 import re
 from typing import Mapping
 
-from .lane_declarations import layer_config_meta_prefixes
 from .lane_eligibility import ServingContext, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE
-from .schemas import (LAYER_CONFIG_META_KEY, RECIPE_LANE_METADATA_FIELDS, RECIPE_SERVING_FIELDS,
-                      validate_assignment_metadata_location)
+from .serving_scope_metadata import (
+    cost_input_tp_degree,
+    recipe_serving_metadata,
+    reconcile_explicit_tp,
+    serving_scope_tp_degree,
+)
 
 #: Row key of a structure stamped from the profile grammar, never by a producer.
 UNIT_STRUCTURE_KEY = "unit_structure"
@@ -197,101 +200,6 @@ def restamp_unit_topology(payload: Mapping, profile, *, input_sha256: str | None
     provenance["unit_topology_restamp"] = summary
     result["stats"], result["provenance"] = new_stats, provenance
     return result, summary
-
-
-def serving_scope_tp_degree(scope: Mapping) -> int:
-    """Resolve the serving world. Legacy scopes without a degree mean TP1."""
-    tp_degree = scope.get("tp_degree", 1)
-    if type(tp_degree) is not int or tp_degree < 1:
-        raise ValueError("Tessera serving scope requires a positive integer TP degree")
-    return tp_degree
-
-
-def reconcile_explicit_tp(*metadata: Mapping, requested: int | None = None) -> int | None:
-    """Check explicit degrees before the caller applies its legacy default."""
-    degrees = set()
-    if requested is not None:
-        degrees.add(serving_scope_tp_degree({"tp_degree": requested}))
-    for block in metadata:
-        scope = block.get("tessera_serving_scope", {})
-        if not isinstance(scope, Mapping):
-            raise ValueError("tessera_serving_scope must be an object")
-        target = scope.get("target")
-        units = scope.get("by_unit")
-        if ((isinstance(target, Mapping) and "tp_degree" in target)
-                or (isinstance(units, Mapping)
-                    and any(isinstance(unit, Mapping) and "tp_degree" in unit for unit in units.values()))):
-            raise ValueError("unsupported TP degree inside tessera_serving_scope target or unit context")
-        degrees.update(serving_scope_tp_degree(part) for part in (block, scope) if "tp_degree" in part)
-    if len(degrees) > 1:
-        raise ValueError(f"conflicting Tessera TP degrees: {sorted(degrees)}")
-    return next(iter(degrees), None)
-
-
-def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, where: str = "recipe") -> dict:
-    """Read serving fields from a recipe or envelope and reconcile an optional base recipe."""
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"{where}: expected a recipe object")
-    validate_assignment_metadata_location(payload, where)
-    reserved = payload.get(LAYER_CONFIG_META_KEY, {})
-    if not isinstance(reserved, Mapping):
-        raise ValueError(f"{where}: reserved metadata must be an object")
-    for parent in ("assignment", "provenance", "meta", LAYER_CONFIG_META_KEY):
-        block = reserved.get(LAYER_CONFIG_META_KEY) if parent == LAYER_CONFIG_META_KEY else payload.get(parent)
-        while isinstance(block, Mapping):
-            fields = RECIPE_SERVING_FIELDS & block.keys()
-            if parent == "assignment":
-                fields |= RECIPE_LANE_METADATA_FIELDS & block.keys()
-                prefixes = layer_config_meta_prefixes()
-                fields.update(key for key in block if isinstance(key, str) and key.startswith(prefixes))
-            if fields:
-                raise ValueError(f"{where}: unsupported TP degree or serving metadata in {parent}: {sorted(fields)}")
-            block = block.get(LAYER_CONFIG_META_KEY)
-    metadata = (payload, reserved, base or {})
-    degree = reconcile_explicit_tp(*metadata)
-    resolved = {}
-    for key in ("export_container", "tessera_serving_scope"):
-        for index, block in enumerate(metadata):
-            if key not in block:
-                continue
-            value = block[key]
-            if key == "tessera_serving_scope":
-                value = {name: val for name, val in value.items() if name != "tp_degree"}
-            if resolved.setdefault(key, value) != value:
-                sources = "with the base assignment" if index == 2 else "between top-level and reserved metadata"
-                raise ValueError(f"{where}: {key} conflicts {sources}")
-    scope = resolved.get("tessera_serving_scope")
-    if degree is not None and scope is None:
-        raise ValueError(f"{where}: explicit TP degree requires tessera_serving_scope")
-    _check_recipe_container(resolved, where=where)
-    if scope is not None:
-        if set(scope) != {"target", "by_unit"} or not all(isinstance(v, Mapping) for v in scope.values()):
-            raise ValueError(f"{where}: tessera_serving_scope requires target and by_unit objects")
-        try:
-            ServingTarget(**scope["target"])
-        except TypeError as exc:
-            raise ValueError(f"{where}: invalid tessera_serving_scope target: {exc}") from exc
-        if degree is not None:
-            scope["tp_degree"] = degree
-    return resolved
-
-
-def _check_recipe_container(metadata: Mapping, *, where: str) -> None:
-    if "tessera_serving_scope" in metadata and metadata.get("export_container", "tessera") != "tessera":
-        raise ValueError(f"{where}: export_container conflicts with tessera_serving_scope")
-
-
-def cost_input_tp_degree(payload: Mapping, *, requested: int | None = None) -> int:
-    """Cost tables declare TP in provenance. The allocator CLI may also declare it."""
-    sources = (payload, payload.get("meta"), payload.get("__prismaquant__"))
-    if any(isinstance(block, Mapping) and RECIPE_SERVING_FIELDS & block.keys()
-           for block in sources):
-        raise ValueError("unsupported cost input TP degree or scope outside provenance")
-    provenance = payload.get("provenance") or {}
-    if not isinstance(provenance, Mapping):
-        raise ValueError("cost input provenance must be an object")
-    _check_recipe_container(provenance, where="cost input provenance")
-    return reconcile_explicit_tp(provenance, requested=requested) or 1
 
 
 def require_unit_serving_context(recorded, expected: ServingContext, *, unit: str, fmt: str) -> None:

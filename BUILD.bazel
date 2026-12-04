@@ -1033,7 +1033,7 @@ pq_py_library(
         ":prismaquant/layer_config",
         ":prismaquant/pact_v2_promotion",
         ":prismaquant/saturation_select",
-        ":prismaquant/tessera_serving_scope",
+        ":prismaquant/serving_scope_metadata",
     ],
 )
 
@@ -3198,10 +3198,10 @@ pq_py_library(
         ":prismaquant/lane_spec",
         ":prismaquant/research_cost_acceptance",
         ":prismaquant/schemas",
+        ":prismaquant/serving_scope_metadata",
         ":prismaquant/shipcard",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_production_cache",
-        ":prismaquant/tessera_serving_scope",
     ],
 )
 
@@ -12653,9 +12653,9 @@ pq_py_library(
         ":prismaquant/serve_constraints",
         ":prismaquant/serve_dispatch_table",
         ":prismaquant/serving_profiles",
+        ":prismaquant/serving_scope_metadata",
         ":prismaquant/shape_runtime_prices",
         ":prismaquant/source_format_contracts",
-        ":prismaquant/tessera_serving_scope",
         ":prismaquant/visual_linears",
     ],
 )
@@ -15112,6 +15112,19 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "prismaquant/serving_scope_metadata",
+    srcs = [
+        "prismaquant/serving_scope_metadata.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/lane_declarations",
+        ":prismaquant/lane_eligibility",
+        ":prismaquant/schemas",
+    ],
+)
+
 filegroup(
     name = "files/prismaquant/tessera_runtime",
     srcs = glob(["prismaquant/tessera_runtime/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -16550,10 +16563,10 @@ pq_py_library(
         ":prismaquant/read_traffic",
         ":prismaquant/schemas",
         ":prismaquant/select_validated_frontier",
+        ":prismaquant/serving_scope_metadata",
         ":prismaquant/source_prefetch",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
-        ":prismaquant/tessera_serving_scope",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -17757,9 +17770,8 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
-        ":prismaquant/lane_declarations",
         ":prismaquant/lane_eligibility",
-        ":prismaquant/schemas",
+        ":prismaquant/serving_scope_metadata",
     ],
 )
 

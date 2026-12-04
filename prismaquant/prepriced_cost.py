@@ -289,7 +289,7 @@ def validate_prepriced_cost(
     from .research_cost_acceptance import accepted_cost_provenance
     from .schemas import validate_cost_payload
     from .lane_spec import single_lane_hook
-    from .tessera_serving_scope import cost_input_tp_degree
+    from .serving_scope_metadata import cost_input_tp_degree
 
     input_path = Path(path).absolute()
     source = _input_path(input_path)

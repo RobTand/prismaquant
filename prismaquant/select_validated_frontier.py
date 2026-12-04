@@ -35,7 +35,7 @@ from prismaquant.footprint import (
     assignment_serialization_sha256,
     whole_artifact_budget_from_assignment_payload,
 )
-from .tessera_serving_scope import recipe_serving_metadata
+from .serving_scope_metadata import recipe_serving_metadata
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, text_sha256hex
 from .pact_v2_promotion import (

@@ -2281,7 +2281,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     from .serving_profiles import load_serving_profile
     tessera_serving_target = lane.allocation_serving_target(
         args, target_platform=load_serving_profile(target_profile).target_platform)
-    from .tessera_serving_scope import cost_input_tp_degree, recipe_serving_metadata, reconcile_explicit_tp
+    from .serving_scope_metadata import cost_input_tp_degree, recipe_serving_metadata, reconcile_explicit_tp
 
     serving_metadata = {"export_container": args.export_container} if args.export_container is not None else {}
     if tessera_serving_target is not None:
@@ -2406,8 +2406,10 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     requested_formats = [s.strip() for s in args.formats.split(",") if s.strip()] or cost_data["formats"]
     export_container = args.export_container
     if export_container is None and (
-        tessera_serving_target is not None or any(fmt == "TESSERA" or fmt.startswith("TESSERA_")
-                                                 for fmt in requested_formats)
+        tessera_serving_target is not None or any(
+            fmt == "TESSERA" or ((family := fr.format_family_of(fmt)) is not None and family.lane == "tessera")
+            for fmt in requested_formats
+        )
     ):
         export_container = "tessera"
         serving_metadata["export_container"] = export_container
