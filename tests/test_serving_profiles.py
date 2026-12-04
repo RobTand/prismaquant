@@ -374,8 +374,8 @@ def test_runtime_shape_validators_can_be_name_scoped(monkeypatch):
 # Export-lane bound: a serving profile must not be able to admit a format
 # its lane's exporter cannot emit (issue #22 part 2).
 #
-# The bound is derived from each exporter's OWN declaration
-# (export_native_compressed.EXPORTABLE_FORMATS for the compressed-tensors
+# The bound is derived from each lane's own codec declaration
+# (native_render_codec.EXPORTABLE_FORMATS for the compressed-tensors
 # lane, gguf_formats.GGUF_BLOCK_BYTES for the GGUF lane), so these tests pin
 # the derivation against the exporters' real accept/reject behaviour rather
 # than re-listing formats.
@@ -592,7 +592,7 @@ def test_export_lane_with_a_stale_declaration_fails_loudly():
         id="unit_lane",
         exporter="prismaquant.export_native_compressed",
         codec_formats_from=(
-            "prismaquant.export_native_compressed:FORMAT_SCHEME_RENAMED",
+            "prismaquant.native_render_codec:FORMAT_SCHEME_RENAMED",
         ),
     )
     with pytest.raises(RuntimeError, match="has no attribute"):
@@ -645,11 +645,14 @@ def test_vllm_lane_needs_no_passthrough_entry_of_its_own():
     BF16 staying in the menu is the check that removing the entry did not
     narrow anything."""
     import prismaquant.export_native_compressed as enc
+    from prismaquant import native_render_codec
 
     lane = load_serving_profile(VLLM_PROFILE).export_lane
+    assert enc.EXPORTABLE_FORMATS is native_render_codec.EXPORTABLE_FORMATS
+    assert enc.FORMAT_SCHEME is native_render_codec.FORMAT_SCHEME
     assert lane.passthrough_formats == ()
     assert lane.codec_formats_from == (
-        "prismaquant.export_native_compressed:EXPORTABLE_FORMATS",
+        "prismaquant.native_render_codec:EXPORTABLE_FORMATS",
     )
     assert "BF16" in lane.emittable_formats()
     assert "BF16" in enc.EXPORTABLE_FORMATS

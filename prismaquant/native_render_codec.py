@@ -549,6 +549,196 @@ def canonical_export_format(fmt: str) -> str:
     return fmt_u
 
 
+NVFP4_SCHEME = {
+    "format": "nvfp4-pack-quantized",
+    "weights": {
+        "num_bits": 4, "type": "float", "strategy": "tensor_group",
+        "group_size": 16, "symmetric": True, "dynamic": False,
+        "scale_dtype": "torch.float8_e4m3fn",
+        "zp_dtype": "torch.float8_e4m3fn",
+        "observer": "memoryless_minmax",
+    },
+    "input_activations": {
+        "num_bits": 4, "type": "float", "strategy": "tensor_group",
+        "group_size": 16, "symmetric": True,
+        "dynamic": "local", "observer": "static_minmax",
+        "scale_dtype": "torch.float8_e4m3fn",
+        "zp_dtype": "torch.float8_e4m3fn",
+    },
+}
+MXFP8_SCHEME = {
+    "format": "mxfp8-quantized",
+    "weights": {
+        "num_bits": 8, "type": "float", "strategy": "group",
+        "group_size": 32,
+        "symmetric": True, "dynamic": False,
+        "scale_dtype": "torch.uint8",
+        "zp_dtype": "torch.uint8",
+        "observer": "memoryless_minmax",
+    },
+    "input_activations": {
+        "num_bits": 8, "type": "float", "strategy": "group",
+        "group_size": 32,
+        "symmetric": True, "dynamic": True,
+        "scale_dtype": "torch.uint8",
+        "zp_dtype": "torch.uint8",
+    },
+}
+MXFP4_SCHEME = {
+    "format": "mxfp4-pack-quantized",
+    "weights": {
+        "num_bits": 4, "type": "float", "strategy": "group",
+        "group_size": 32,
+        "symmetric": True, "dynamic": False,
+        "scale_dtype": "torch.uint8",
+        "zp_dtype": "torch.uint8",
+        "observer": "memoryless_minmax",
+    },
+}
+# Source-FP8 passthrough. Emitted for Linears whose source checkpoint
+# already stores `.weight` as fp8_e4m3fn + `.weight_scale_inv` fp32 at
+# 128×128 block granularity (MiniMax-M2/M2.7, DeepSeek V3, several
+# NVIDIA FP8 releases). vLLM's compressed-tensors dispatcher routes
+# this scheme to `_is_fp8_w8a8` which accepts BLOCK-strategy symmetric
+# static FP8 weights with dynamic FP8 activations — matching the
+# native MiniMax inference configuration.
+#
+# Compressed-tensors' `weight_scale` (forward-direction dequant scale:
+# `w_bf16 = w_fp8 * weight_scale`) is semantically identical to
+# MiniMax's `weight_scale_inv`; the tensor bytes are copied verbatim
+# and only the suffix is renamed on export. No quantize_2d pass runs.
+FP8_SOURCE_SCHEME = {
+    "format": "float-quantized",
+    "weights": {
+        "num_bits": 8, "type": "float", "strategy": "block",
+        "block_structure": [128, 128],
+        "symmetric": True, "dynamic": False,
+        "observer": "memoryless_minmax",
+    },
+    # Per-tensor dynamic activation scaling (NOT per-token). vLLM's
+    # FP8 MoE path `fp8_w8a8_moe_quant_config` asserts
+    # `not per_act_token_quant` whenever weight `block_structure` is
+    # set — block-scaled weight + per-token act isn't wired. This
+    # matches MiniMax's native-serving `activation_scheme: dynamic`,
+    # which is per-tensor dynamic in DeepSeek / MiniMax conventions.
+    "input_activations": {
+        "num_bits": 8, "type": "float", "strategy": "tensor",
+        "symmetric": True, "dynamic": True,
+        "observer": "memoryless_minmax",
+    },
+}
+FP8_E4M3_SCHEME = {
+    "format": "float-quantized",
+    "weights": {
+        "num_bits": 8, "type": "float", "strategy": "channel",
+        "symmetric": True, "dynamic": False,
+        "observer": "memoryless_minmax",
+    },
+    "input_activations": {
+        "num_bits": 8, "type": "float", "strategy": "token",
+        "symmetric": True, "dynamic": True,
+    },
+}
+
+
+FORMAT_SCHEME = {
+    "NVFP4": NVFP4_SCHEME,
+    "MXFP4": MXFP4_SCHEME,
+    "MXFP8": MXFP8_SCHEME,
+    "MXFP8_E4M3": MXFP8_SCHEME,
+    "MXFP8_E5M2": MXFP8_SCHEME,
+    "FP8_E4M3": FP8_E4M3_SCHEME,
+    "FP8_SOURCE": FP8_SOURCE_SCHEME,
+}
+
+# Formats the compressed-tensors container emits *without* a `config_groups`
+# scheme, so they cannot appear in `FORMAT_SCHEME` by construction. BF16 is
+# written as a plain safetensors bf16 tensor and named on the checkpoint's
+# `ignore` list. (FP8_SOURCE is *also* a verbatim-copy passthrough — no
+# `quantize_2d` pass runs for it — but it still describes itself to vLLM
+# through `FP8_SOURCE_SCHEME`, so `FORMAT_SCHEME` already covers it.)
+CONTAINER_PASSTHROUGH_FORMATS = frozenset({"BF16"})
+
+# The authoritative set of formats the compressed-tensors exporter can emit:
+# everything it can describe in `config_groups` metadata plus the container
+# passthroughs. Derived, never hand-listed, so a new scheme becomes
+# exportable in the same commit that adds it.
+#
+# It is deliberately NOT derived from the `quantize_2d` byte-packer
+# branches, which do not agree with what is shippable: `FP8_E5M2` has a
+# packer branch but no scheme (it raises "research-only", and bytes with
+# no metadata are bytes vLLM cannot dispatch — CLAUDE.md gate #9), while
+# `FP8_SOURCE` has a scheme and no packer branch at all.
+#
+# `serving_profile_specs/vllm_packed_moe.json` reads this constant as its
+# export-lane bound, which is what keeps the allocator's menu from ever
+# containing a rung export would have to rewrite (issue #22 part 2).
+# `_coerce_runtime_legal_assignment` hard-fails on anything outside it.
+EXPORTABLE_FORMATS = frozenset(
+    {canonical_export_format(name) for name in FORMAT_SCHEME}
+    | CONTAINER_PASSTHROUGH_FORMATS
+)
+
+
+def derive_executed_activation_formats() -> frozenset[str]:
+    """The canonical formats whose scheme the runtime executes with activations.
+
+    Derived from the producer table that owns it (``FORMAT_SCHEME``): a format
+    is executed exactly when its scheme carries ``input_activations``, which
+    is what vLLM's compressed-tensors dispatcher reads to pick W4A4/W8A8
+    over W4A16 at RUNTIME. Canonicalized, so the ``MXFP8`` legacy alias does
+    not leak in as a distinct rung. Principle 14: this is the value
+    ``lane_specs/compressed_tensors.json``'s
+    ``served_activation_quantization.executes`` must equal, and
+    ``require_compressed_executes_derived_from_scheme`` refuses any drift --
+    a scheme-table edit that adds/drops ``input_activations`` (MXFP4 is one
+    field away from flipping) fails there instead of silently keeping the old
+    A-side price.
+    """
+    return frozenset(
+        canonical_export_format(fmt)
+        for fmt, scheme in FORMAT_SCHEME.items()
+        if "input_activations" in scheme
+    )
+
+
+def executed_activation_formats_in_quantization_config(qc: Mapping) -> frozenset[str]:
+    """Read the executed set off an EMITTED ``quantization_config``.
+
+    The lane spec's own ``if_this_changes`` note asks for exactly this: the
+    set of ``config_groups`` carrying ``input_activations``, mapped back to
+    format names by matching each group (minus its ``targets``) against the
+    producer table. A group no scheme explains is refused rather than
+    skipped -- an emitted group the table cannot account for is drift, not a
+    clean bill. Groups without ``input_activations`` (today: MXFP4's) are
+    correctly absent from the answer.
+    """
+    groups = qc.get("config_groups") or {}
+    if not isinstance(groups, Mapping):
+        raise RuntimeError(
+            "quantization_config config_groups is not an object; refusing "
+            "to read the executed set off it")
+    out: set[str] = set()
+    for name, group in groups.items():
+        if not isinstance(group, Mapping) or "input_activations" not in group:
+            continue
+        stripped = {k: v for k, v in group.items() if k != "targets"}
+        matched = {
+            canonical_export_format(fmt)
+            for fmt, scheme in FORMAT_SCHEME.items()
+            if scheme == stripped
+        }
+        if not matched:
+            raise RuntimeError(
+                f"PRINCIPLE 14: emitted config group {name!r} carries "
+                f"input_activations but matches no scheme in "
+                f"native_render_codec.FORMAT_SCHEME. The emission path "
+                f"and the producer table have drifted apart; re-derive, "
+                f"never edit the lane spec to silence this.")
+        out |= matched
+    return frozenset(out)
+
+
 def _resolve_act_clip_quantile(
     *,
     levers: NativeRenderLevers,
@@ -1389,6 +1579,68 @@ def compute_nvfp4_global_real(weight: torch.Tensor, group_size: int = 16
     grouped = weight.float().reshape(rows, cols // group_size, group_size)
     _s_g_real, global_real = select_nvfp4_pack_scales_and_global(grouped, levers=levers)
     return global_real
+
+
+def compute_nvfp4_joint_global(
+    model: torch.nn.Module,
+    assignment: dict[str, str],
+    *,
+    group_key: Callable[..., str | None],
+    profile=None,
+    levers: NativeRenderLevers,
+) -> dict[str, torch.Tensor]:
+    """Pre-pass over the model: for each fused-sibling group whose
+    members are all assigned to NVFP4, compute the joint global_real
+    (max across siblings). Return a dict mapping each sibling's qname
+    to the shared global_real tensor.
+
+    ``group_key`` maps each Linear qname to its fused-sibling bucket key
+    (or ``None`` when ungrouped); callers inject
+    ``name_projection.fused_sibling_group_key`` so the codec stays below
+    the model-walk/name-projection layer.
+
+    ``levers`` is the recipe the siblings render under.  The resident and
+    streamed cache fills pass their recorded recipe and export passes
+    ``_export_render_options()`` (that same record under match-render-scale),
+    so the global a sibling is rendered on is the one its shipped codes and
+    FP8 block scales are re-derived under."""
+    # Bucket siblings by (parent_prefix, kind). Missing siblings are
+    # OK — vLLM's loader handles partial fusion fine.
+    groups: dict[str, list[tuple[str, torch.nn.Linear]]] = {}
+    for qname, mod in model.named_modules():
+        if not isinstance(mod, torch.nn.Linear):
+            continue
+        live_to_recipe = getattr(profile, "live_to_recipe_name", None)
+        if callable(live_to_recipe):
+            try:
+                recipe_qname = live_to_recipe(qname)
+            except Exception:
+                recipe_qname = qname
+        else:
+            recipe_qname = qname
+        if canonical_export_format(assignment.get(recipe_qname, "BF16")) != "NVFP4":
+            continue
+        g = group_key(recipe_qname, profile=profile)
+        if g is None:
+            continue
+        groups.setdefault(g, []).append((recipe_qname, mod))
+
+    out: dict[str, torch.Tensor] = {}
+    for _group_key, siblings in groups.items():
+        # Need every sibling to also be NVFP4 — otherwise vLLM allocates
+        # the fused tensor under a different scheme and our joint scale
+        # wouldn't apply consistently. The allocator's promote_fused
+        # already enforces this; here we just verify and skip on partial
+        # consistency (defensive — a mixed-format fused group is a bug
+        # upstream of the export and would fail the load anyway).
+        candidates = [
+            compute_nvfp4_global_real(mod.weight.detach().float(), levers=levers)
+            for _, mod in siblings
+        ]
+        joint = torch.stack(candidates).max()
+        for qname, _ in siblings:
+            out[qname] = joint
+    return out
 
 
 def quantize_dequantize_nvfp4(

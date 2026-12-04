@@ -22,6 +22,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from prismaquant.name_projection import fused_sibling_group_key
 import prismaquant.export_native_compressed as _test_exporter
 from prismaquant.native_render_levers import NativeRenderLevers
 import prismaquant.native_render_codec as _native_render_codec
@@ -2769,7 +2770,6 @@ class TestFusedSiblingJointGlobalScale(unittest.TestCase):
 
     def test_compute_nvfp4_joint_global_picks_max(self):
         from prismaquant.native_render_codec import compute_nvfp4_global_real
-        from prismaquant.export_native_compressed import _compute_nvfp4_joint_global
 
         # Build a tiny model with two fused-sibling Linears (different
         # max-abs values). The joint scale must be the max of their
@@ -2803,8 +2803,9 @@ class TestFusedSiblingJointGlobalScale(unittest.TestCase):
             "model.layers.0.self_attn.k_proj": "NVFP4",
             "model.layers.0.self_attn.v_proj": "NVFP4",
         }
-        joint = _compute_nvfp4_joint_global(
-            m, assignment, levers=_test_exporter._export_render_options())
+        joint = _native_render_codec.compute_nvfp4_joint_global(
+            m, assignment, group_key=fused_sibling_group_key,
+            levers=_test_exporter._export_render_options())
         self.assertEqual(len(joint), 3)
         joint_value = next(iter(joint.values())).item()
         # All three must point to the SAME scalar.
@@ -2816,7 +2817,6 @@ class TestFusedSiblingJointGlobalScale(unittest.TestCase):
         self.assertAlmostEqual(joint_value, natural, places=5)
 
     def test_profile_fused_group_drives_joint_global_without_baked_pattern(self):
-        from prismaquant.export_native_compressed import _compute_nvfp4_joint_global
 
         class TinyBlock(torch.nn.Module):
             def __init__(s):
@@ -2845,10 +2845,11 @@ class TestFusedSiblingJointGlobalScale(unittest.TestCase):
             "model.layers.0.b_proj": "NVFP4",
         }
 
-        joint = _compute_nvfp4_joint_global(
+        joint = _native_render_codec.compute_nvfp4_joint_global(
             m,
             assignment,
             profile=CustomProfile(),
+            group_key=fused_sibling_group_key,
             levers=_test_exporter._export_render_options(),
         )
 
@@ -3052,7 +3053,7 @@ class TestExportableFormats(unittest.TestCase):
         every non-passthrough entry must resolve to a `config_groups`
         scheme. BF16 is the sole exception -- it is named on `ignore`."""
         for fmt in sorted(enc.EXPORTABLE_FORMATS):
-            if fmt in enc.CONTAINER_PASSTHROUGH_FORMATS:
+            if fmt in _native_render_codec.CONTAINER_PASSTHROUGH_FORMATS:
                 self.assertNotIn(fmt, enc.FORMAT_SCHEME, fmt)
                 continue
             self.assertIn("config_groups", build_quantization_config(
@@ -3068,7 +3069,7 @@ class TestExportableFormats(unittest.TestCase):
             enc.EXPORTABLE_FORMATS,
             frozenset(
                 {fr.canonical_format_name(f) for f in enc.FORMAT_SCHEME}
-                | set(enc.CONTAINER_PASSTHROUGH_FORMATS)
+                | set(_native_render_codec.CONTAINER_PASSTHROUGH_FORMATS)
             ),
         )
         self.assertNotIn("MXFP8", enc.EXPORTABLE_FORMATS)

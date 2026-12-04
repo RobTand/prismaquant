@@ -12,7 +12,7 @@ The mechanical version this pins, exactly the preflight the lane spec's own
 ``if_this_changes`` note describes:
 
 * the EXPECTED set is derived from the producer table that owns it
-  (``export_native_compressed.FORMAT_SCHEME``: the canonical formats whose
+  (``native_render_codec.FORMAT_SCHEME``: the canonical formats whose
   scheme carries ``input_activations``);
 * the EMITTED set is read off an actually emitted ``quantization_config``
   (``build_quantization_config``): the formats whose ``config_groups`` carry
@@ -47,21 +47,18 @@ def test_scheme_table_derivation_equals_the_lane_spec():
     """The lane spec's list is what the scheme table implies -- rebuilt here
     from the table, not restated, so the roster cannot go stale quietly."""
     import prismaquant.export_native_compressed as enc
-    from prismaquant.export_native_compressed import (
-        derive_executed_activation_formats,
-    )
 
     expected = {
         _native_render_codec.canonical_export_format(fmt)
         for fmt, scheme in enc.FORMAT_SCHEME.items()
         if "input_activations" in scheme
     }
-    assert derive_executed_activation_formats() == expected
+    assert _native_render_codec.derive_executed_activation_formats() == expected
     assert _lane_executes() == expected
     # The legacy alias is a spelling, not a rung: it must not leak into the
     # derivation as a distinct entry.
-    assert "MXFP8" not in derive_executed_activation_formats()
-    assert derive_executed_activation_formats() <= enc.EXPORTABLE_FORMATS
+    assert "MXFP8" not in _native_render_codec.derive_executed_activation_formats()
+    assert _native_render_codec.derive_executed_activation_formats() <= enc.EXPORTABLE_FORMATS
 
 
 def test_emitted_config_groups_carry_input_activations_for_the_lane_spec():
@@ -75,11 +72,8 @@ def test_emitted_config_groups_carry_input_activations_for_the_lane_spec():
     table it was built from.
     """
     import prismaquant.export_native_compressed as enc
-    from prismaquant.export_native_compressed import (
-        executed_activation_formats_in_quantization_config,
-    )
 
-    emittable = sorted(enc.EXPORTABLE_FORMATS - enc.CONTAINER_PASSTHROUGH_FORMATS)
+    emittable = sorted(enc.EXPORTABLE_FORMATS - _native_render_codec.CONTAINER_PASSTHROUGH_FORMATS)
     assert emittable, "no emittable format left to read the emission from"
     assignment = {
         f"model.layers.{i}.mlp.down_proj": fmt
@@ -87,7 +81,7 @@ def test_emitted_config_groups_carry_input_activations_for_the_lane_spec():
     }
     qc = enc.build_quantization_config(assignment, {"lm_head"})
     assert qc["quant_method"] == "compressed-tensors"
-    emitted = executed_activation_formats_in_quantization_config(qc)
+    emitted = _native_render_codec.executed_activation_formats_in_quantization_config(qc)
     assert emitted == _lane_executes()
     # MXFP4's scheme carries no `input_activations`, so its group must be the
     # one without -- the dense-vs-fused distinction the lane spec warns about
@@ -108,8 +102,8 @@ def test_a_scheme_that_gains_input_activations_is_refused(monkeypatch):
         require_compressed_executes_derived_from_scheme,
     )
 
-    flipped = deepcopy(enc.MXFP4_SCHEME)
-    flipped["input_activations"] = deepcopy(enc.NVFP4_SCHEME["input_activations"])
+    flipped = deepcopy(_native_render_codec.MXFP4_SCHEME)
+    flipped["input_activations"] = deepcopy(_native_render_codec.NVFP4_SCHEME["input_activations"])
     monkeypatch.setitem(enc.FORMAT_SCHEME, "MXFP4", flipped)
     with pytest.raises(RuntimeError, match="MXFP4"):
         require_compressed_executes_derived_from_scheme()
@@ -123,7 +117,7 @@ def test_a_scheme_that_loses_input_activations_is_refused(monkeypatch):
         require_compressed_executes_derived_from_scheme,
     )
 
-    narrowed = deepcopy(enc.NVFP4_SCHEME)
+    narrowed = deepcopy(_native_render_codec.NVFP4_SCHEME)
     del narrowed["input_activations"]
     monkeypatch.setitem(enc.FORMAT_SCHEME, "NVFP4", narrowed)
     with pytest.raises(RuntimeError, match="NVFP4"):
@@ -133,9 +127,6 @@ def test_a_scheme_that_loses_input_activations_is_refused(monkeypatch):
 def test_an_unmatchable_emitted_group_is_refused():
     """Fail closed on the emission side too: a ``config_group`` no scheme in
     the producer table explains is drift, not a clean bill."""
-    from prismaquant.export_native_compressed import (
-        executed_activation_formats_in_quantization_config,
-    )
 
     qc = {
         "quant_method": "compressed-tensors",
@@ -149,4 +140,4 @@ def test_an_unmatchable_emitted_group_is_refused():
         },
     }
     with pytest.raises(RuntimeError, match="group_0"):
-        executed_activation_formats_in_quantization_config(qc)
+        _native_render_codec.executed_activation_formats_in_quantization_config(qc)
