@@ -32269,8 +32269,9 @@ Transformers defines `Qwen4MoeTextExperts` and `Qwen4MoeTextTopKRouter` in its
 
 The two 2026-08-26 additions are **enablement scaffolds, not export-ready lanes**. Neither has
 a vLLM class importable from the pinned serving stacks, so both return `vllm_architecture_class
-→ None`. `qwen4_exp` still declares `fused_groups` read from HF modelling code (`in_proj_qkvz`,
-`in_proj_ba`, the shared-expert `gate_up_proj`), the hy_v3 precedent. `glm5_next` declares
+→ None`. The Qwen4 spec uses the HF decoder and the draft vLLM source at
+`dae9b505` for projection groups and serving names, including `ple.kv_proj`.
+That commit identifies the source of these names. `glm5_next` declares
 five groups in its structure spec, each read off a runtime's own `load_weights`: the dense and
 shared-expert `gate_up_proj` pairs (PR #53906 source, 2026-08-27), and since 2026-09-30
 (PQ #1837) the three attention modules of the construction image `487ecf187`

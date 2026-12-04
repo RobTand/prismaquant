@@ -55,3 +55,14 @@ def test_qwen4_wrapper_uses_the_runtime_hyper_connection_and_qsa_names():
     import re
     assert any(re.fullmatch(pattern.removeprefix("re:"), "language_model." + attn + "qkv_proj")
                for group in config["config_groups"].values() for pattern in group["targets"])
+
+
+    # In the BF16 teacher vLLM can absorb the fourth projection into QKV.
+    kv = {attn + leaf for leaf in ("q_proj", "k_proj", "v_proj")}
+    config = build_quantization_config({block + "mlp.shared_expert.down_proj": "NVFP4"},
+                                       source | kv, profile=p)
+    for leaf in ("qkv_proj", "indexer.index_qk_proj"):
+        name = "language_model." + attn + leaf
+        assert name in config["ignore"]
+        assert not any(re.fullmatch(pattern.removeprefix("re:"), name)
+                       for group in config["config_groups"].values() for pattern in group["targets"])
