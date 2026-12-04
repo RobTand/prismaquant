@@ -207,6 +207,8 @@ def bf16_tp2_command(args, root: Path) -> list[str]:
                 "--output-json", "/check/bf16-tp2.json"]
     if args.ray_address:
         command += ["--distributed-executor-backend", "ray"]
+    if args.tokenizer_subdir:
+        command += ["--tokenizer", f"/model/{args.tokenizer_subdir}"]
     return command
 
 
@@ -226,6 +228,7 @@ def main(argv=None) -> int:
     parser.add_argument("--runtime-python", default="/usr/bin/python3")
     parser.add_argument("--runtime-gpus", help="Docker GPU selection; supplied only for the explicit runtime path")
     parser.add_argument("--ray-address", help="Address of an existing Ray cluster, if degree two spans hosts")
+    parser.add_argument("--tokenizer-subdir", help="Local tokenizer directory inside the checkpoint")
     parser.add_argument("--max-model-len", type=int, default=512)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.35)
     args = parser.parse_args(argv)
@@ -240,8 +243,12 @@ def main(argv=None) -> int:
         parser.error("--runtime-image is required for the BF16 degree-two check")
     if runtime and not args.runtime_gpus:
         parser.error("--runtime-gpus is required for the BF16 degree-two check")
-    if not runtime and (args.runtime_image or args.runtime_gpus or args.ray_address):
+    if not runtime and (args.runtime_image or args.runtime_gpus or args.ray_address or args.tokenizer_subdir):
         parser.error("runtime inputs require --bf16-tp2 or --bf16-tp2-preflight")
+    if args.tokenizer_subdir and (
+        Path(args.tokenizer_subdir).name != args.tokenizer_subdir or args.tokenizer_subdir == ".."
+    ):
+        parser.error("--tokenizer-subdir must name one directory inside the checkpoint")
     if args.max_model_len < 1 or not 0 < args.gpu_memory_utilization < 1:
         parser.error("runtime length and memory utilization must be positive and within their ranges")
     try:
@@ -262,6 +269,10 @@ def main(argv=None) -> int:
             for name, row in tensors.items():
                 if len(row["shape"]) >= 2 and row["dtype"] != "BF16":
                     raise ValueError(f"the BF16 check requires BF16 source weights: {name} is {row['dtype']}")
+        if args.tokenizer_subdir and (args.bf16_tp2 or not args.model_id):
+            tokenizer = root / args.tokenizer_subdir
+            if not tokenizer.is_dir() or tokenizer.is_symlink():
+                raise ValueError("--tokenizer-subdir must name a local checkpoint directory")
         report.update({"model_id": args.model_id, "revision": args.revision})
         if runtime:
             report["bf16_tp2"] = {"status": "cpu_preflight_only" if args.bf16_tp2_preflight else "requested",

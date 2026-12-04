@@ -113,6 +113,8 @@ Supply these runtime inputs:
 The tool does not create a Ray cluster, distribute model files, or plan residency.
 Use the existing fleet launch and admission mechanisms for those tasks.
 For Ray, pass `--ray-address` and mount the same `/model` and `/source` paths on each rank.
+For Qwen4 MoE, pass `--tokenizer-subdir tokenizer-compat` to use the checkpoint's data-only tokenizer.
+The prompt check disables checkpoint Python.
 Normal rank-agreement and byte-integrity checks remain mandatory.
 No identity seal or new qualification gate is added.
 
