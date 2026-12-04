@@ -1,6 +1,8 @@
 """Qwen4 Exp and Qwen4 MoE share the text decoder and checkpoint layout."""
 from __future__ import annotations
 
+import re
+
 from .base import ModelProfile
 
 
@@ -18,6 +20,11 @@ class Qwen4ExpProfile(ModelProfile):
             frozenset(("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text")),
             ("Qwen4Exp", "Qwen4Moe"),
         )
+
+    def to_vllm_internal_name(self, checkpoint_name):
+        name = super().to_vllm_internal_name(checkpoint_name)
+        return re.sub(r"((?:attn|mlp)_hyper_connection)\.(?:input_mix_weight_down|block_inject_weight)$",
+                      r"\1.input_mix_weight_down_block_inject", name)
 
     def vllm_architecture_class(self) -> str | None:
         """The Qwen4 family has no qualified serving class in this profile."""

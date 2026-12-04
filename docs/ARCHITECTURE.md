@@ -32258,6 +32258,9 @@ Both checkpoints use four residual streams and routed experts from layer zero.
 The PACT spec records these two values. Calibration band width and serving TP splits require separate inputs.
 In Qwen4-35B-A3B the PLE group `ple.kv_proj` has 8,192 key rows followed by 2,048 value rows.
 vLLM replicates this projection across ranks. The PLE embedding stays outside quantizable bpp.
+The wrapper places the text model under `language_model.model`. Each decoder hyper-connection
+merges its down and injection weights into `input_mix_weight_down_block_inject` at source precision.
+The final mixer retains its own `input_mix_weight_down` projection.
 The QSA indexer stays outside the QKV format group. In the reference runtime its BF16 projection
 can fuse into BF16 QKV. Quantized QKV with a BF16 indexer uses a separate indexer projection.
 [PLE weight mapping](https://github.com/vllm-project/vllm/blob/dae9b505/vllm/models/qwen4_exp/nvidia/model.py#L165-L177)

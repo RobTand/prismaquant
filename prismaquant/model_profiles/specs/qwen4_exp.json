@@ -40,6 +40,9 @@
         "add_prefix": "model."
       }
     ],
+    "recipe_to_vllm": [
+      { "prefix": "model.language_model.", "replace": "model.", "stop": true }
+    ],
     "recipe_to_source": [
       {
         "prefix": "mtp.",
@@ -67,6 +70,19 @@
       }
     ]
   },
+  "naming_variants": [
+    {
+      "when": { "architectures": ["Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"] },
+      "naming": {
+        "recipe_to_vllm": [
+          { "exact": "lm_head", "replace": "language_model.lm_head", "stop": true },
+          { "prefix": "model.visual.", "replace": "visual.", "stop": true },
+          { "prefix": "model.language_model.", "replace": "language_model.model.", "stop": true },
+          { "prefix": "model.", "replace": "language_model.model." }
+        ]
+      }
+    }
+  ],
   "fused_groups": [
     {
       "target": "ple.kv_proj",
