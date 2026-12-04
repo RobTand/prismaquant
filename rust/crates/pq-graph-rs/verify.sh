@@ -6,7 +6,12 @@ set -euo pipefail
 repo=$(realpath "${1:?Repository path required}")
 base=${2:?Base SHA required}
 out=$(realpath "${3:?Receipt directory required}")
-head=${4:?Pushed head SHA required}
+head=${4:?Head SHA required}
+mode=${5:-}
+if [[ -n $mode && $mode != --parity-only ]]; then
+    printf 'Unknown verification mode %s\n' "$mode" >&2
+    exit 2
+fi
 scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/pq-graph-${FLUX_JOB_ID}.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 
@@ -27,7 +32,9 @@ for snapshot in base head; do
 done
 manifest="$scratch/head/rust/crates/pq-graph-rs/Cargo.toml"
 cargo fmt --check --manifest-path "$manifest"
-cargo test --release --offline --locked --manifest-path "$manifest" | tee "$out/cargo-test.log"
+if [[ $mode != --parity-only ]]; then
+    cargo test --release --offline --locked --manifest-path "$manifest" | tee "$out/cargo-test.log"
+fi
 cargo clippy --offline --locked --all-targets --manifest-path "$manifest" -- -D warnings 2>&1 | tee "$out/clippy.log"
 cargo build --release --offline --locked --manifest-path "$manifest"
 rust="$CARGO_TARGET_DIR/release/pq-graph-rs"
@@ -37,9 +44,11 @@ uv venv --python "$(command -v python3)" "$scratch/venv"
 uv pip install --python "$scratch/venv/bin/python" pytest==9.1.1 pyyaml==6.0.3
 export PATH="$scratch/venv/bin:$PATH"
 cd "$scratch/head"
-python -m pytest -q -p no:cacheprovider tests/test_bazel_build_files.py \
-    tests/test_graph_impact.py tests/test_graph_impact_policy.py \
-    tests/test_graph_impact_pq_history.py | tee "$out/pytest.log"
+if [[ $mode != --parity-only ]]; then
+    python -m pytest -q -p no:cacheprovider tests/test_bazel_build_files.py \
+        tests/test_graph_impact.py tests/test_graph_impact_policy.py \
+        tests/test_graph_impact_pq_history.py | tee "$out/pytest.log"
+fi
 export GRAPH_IMPACT_CACHE="$scratch/source-cache"
 bash rust/crates/pq-graph-rs/verify-fixtures.sh "$rust" "$out/fixtures" "$scratch/fixtures"
 
