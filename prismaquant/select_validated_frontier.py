@@ -34,9 +34,12 @@ from prismaquant.footprint import (
 )
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, text_sha256hex
-from .pact_v2_promotion import validated_pact_v2_receipt
+from .pact_v2_promotion import (
+    ACCOUNTING_FIELDS, DECODE_METRICS, canonical_decode_workload, frontier_observations, validated_pact_v2_receipt,
+)
 
 _PROPOSAL_REFUSAL = "proposal-only PACT frontiers require served validation before selection"
+_DECODE_MODES = ("latency-constrained", "best-tok-per-j")
 
 
 def _load_json(path: str | Path):
@@ -218,6 +221,24 @@ def _resolved_measured_assignment(row: Mapping) -> dict[str, str]:
             "resolved measured assignment does not match the exact assignment identity bound to its KL result"
         )
     return assignment
+
+
+def _legacy_measured_digest(row: Mapping, source) -> str:
+    where = f"legacy measured assignment {row.get('label') or row['path']!r}"
+    if not isinstance(source, Mapping):
+        raise ValueError(f"{where} requires a readable assignment")
+    assignment = _assignment_from_payload(source, where=where)
+    if not assignment:
+        raise ValueError(f"{where} requires a nonempty assignment")
+    digest = assignment_serialization_sha256(assignment)
+    expected = row.get("assignment_sha256")
+    if expected is not None:
+        matches = expected == digest
+    else:
+        matches = row.get("assignment_hash") == [list(item) for item in sorted(assignment.items())]
+    if not matches:
+        raise ValueError(f"{where} does not match the assignment identity bound to its KL result")
+    return digest
 
 
 def _layer_config_from_assignment(assignment: Mapping[str, str]) -> dict:
@@ -506,6 +527,15 @@ def _row_metric(row: Mapping, metric: str) -> float | None:
     return None
 
 
+def _accounting_payloads(row: Mapping, source) -> tuple[Mapping, ...]:
+    if PACT_V2_RECEIPT_PIN in row:
+        return (row,)
+    if "resolved_assignment_payload" in row or "resolved_assignment_payload_sha256" in row:
+        resolved = row.get("resolved_assignment_payload")
+        return (row, resolved) if isinstance(resolved, Mapping) else (row,)
+    return (row, source) if isinstance(source, Mapping) else (row,)
+
+
 def _artifact_bytes_for_row(row: Mapping, source) -> int | None:
     """Conservative whole-artifact selection bound, or None when unpriced.
 
@@ -514,7 +544,7 @@ def _artifact_bytes_for_row(row: Mapping, source) -> int | None:
     ``whole_artifact_upper_bound_bytes`` (tensor spans + operator reserve) and
     keep ``artifact_bytes`` only as a scope-stamped compatibility alias.
     """
-    for payload in (row, source):
+    for payload in _accounting_payloads(row, source):
         if not isinstance(payload, Mapping):
             continue
         value = payload.get("whole_artifact_upper_bound_bytes")
@@ -570,11 +600,35 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
             "assignment_sha256": receipt.assignment_sha256, **receipt.frontier_metrics()}
 
 
+def _report_observations(row: Mapping, source, bpp: float) -> dict:
+    values = {k: row[k] for k in (*DECODE_METRICS, "decode_workload") if row.get(k) is not None}
+    accounting = (*ACCOUNTING_FIELDS, "resident_by_rank")
+    for payload in _accounting_payloads(row, source):
+        if not isinstance(payload, Mapping):
+            continue
+        for field in (*accounting, "bpp_quantizable_params"):
+            if (value := payload.get(field)) is not None:
+                key = "quantizable_params" if field == "bpp_quantizable_params" else field
+                if values.setdefault(key, value) != value:
+                    raise ValueError(f"conflicting {key} in model accounting")
+    observations = frontier_observations(values, resident_by_rank=values.get("resident_by_rank"))
+    report = {"quantizable_bpp": bpp, **observations}
+    for basis in ("disk", "resident"):
+        key = f"whole_model_{basis}_bpp"
+        count_key = f"total_{basis}_bytes"
+        missing = [k for k in ("total_unique_params", count_key) if k not in observations]
+        report[key] = None if missing else 8 * observations[count_key] / observations["total_unique_params"]
+        if missing:
+            report[f"{key}_reason"] = "missing " + ", ".join(missing)
+    return report
+
+
 def measured_rows(
     results: Sequence[Mapping],
     *,
     metric: str = "kl",
     _source_cache: dict[str, object] | None = None,
+    _verify_identity: bool = False,
 ) -> list[dict]:
     """Return finite measured KL/bpp rows sorted by bpp."""
     _refuse_proposal(results)
@@ -595,16 +649,20 @@ def measured_rows(
         bpp_f = float(bpp)
         if not (math.isfinite(kl_f) and math.isfinite(bpp_f)):
             continue
+        digest = row.get("assignment_sha256")
+        if _verify_identity and PACT_V2_RECEIPT_PIN not in row and "resolved_assignment_payload" not in row:
+            digest = _legacy_measured_digest(row, source)
         rows.append({
             "label": str(label or Path(str(path)).stem),
             "path": str(path),
             "kl": kl_f,
             "bpp": bpp_f,
             **({"bpp_scope": row["bpp_scope"]} if "bpp_scope" in row else {}),
+            **_report_observations(row, source, bpp_f),
             "format_counts": dict(row.get("format_counts", {}) or {}),
             "changed_vs_base": int(row.get("changed_vs_base", 0) or 0),
             "assignment_hash": row.get("assignment_hash"),
-            "assignment_sha256": row.get("assignment_sha256"),
+            "assignment_sha256": digest,
             "mse": dict(row.get("mse", {}) or {}),
             **_row_surrogate(row),
             # Conservative whole-artifact selection bound. Final exact
@@ -645,6 +703,7 @@ def _frontier_from_rows(
     tail_veto: str | None = None,
     tail_eta: float | str = 0.0,
     vetoed: list | None = None,
+    tail_admitted: list | None = None,
 ) -> list[dict]:
     """Return the eta-dominance lower envelope of measured rows.
 
@@ -684,7 +743,8 @@ def _frontier_from_rows(
     incumbent_tail: float | None = None
     incumbent_row: Mapping | None = None
     for row in rows:
-        if not (row["kl"] < best_kl - floor):
+        improves_kl = row["kl"] < best_kl - floor
+        if not improves_kl and tail_admitted is None:
             continue
         if column is not None:
             value = _tail_value(row, column)
@@ -715,10 +775,14 @@ def _frontier_from_rows(
                         "veto_eta_source": eta_source,
                     })
                 continue
-            incumbent_tail = value
-            incumbent_row = row
-        frontier.append(row)
-        best_kl = row["kl"]
+            if improves_kl:
+                incumbent_tail = value
+                incumbent_row = row
+        if tail_admitted is not None:
+            tail_admitted.append(row)
+        if improves_kl:
+            frontier.append(row)
+            best_kl = row["kl"]
     return frontier
 
 
@@ -738,7 +802,7 @@ def measured_frontier(
     not on noisy interior points. See ``_frontier_from_rows`` for ``tail_veto``.
     """
     return _frontier_from_rows(
-        measured_rows(results, metric=metric),
+        measured_rows(results, metric=metric, _verify_identity=True),
         kl_noise_floor=kl_noise_floor,
         tail_veto=tail_veto,
         tail_eta=tail_eta,
@@ -1034,6 +1098,42 @@ def _budget_fitting_rows(rows: Sequence[dict], budget_bytes: int | None) -> list
     return fitting
 
 
+def _select_decode_point(rows, *, mode, max_itl_p50_ms, max_kl_delta, decode_workload):
+    key = "itl_p50_ms" if mode == "latency-constrained" else "decode_tok_per_j"
+    if mode == "latency-constrained" and max_itl_p50_ms is None:
+        raise ValueError("latency-constrained requires --max-itl-p50-ms")
+    if mode == "best-tok-per-j" and max_kl_delta is None:
+        raise ValueError("best-tok-per-j requires --max-kl-delta")
+    if max_itl_p50_ms is not None and not (math.isfinite(max_itl_p50_ms) and max_itl_p50_ms > 0):
+        raise ValueError("--max-itl-p50-ms must be positive and finite")
+    if max_kl_delta is not None and not (math.isfinite(max_kl_delta) and max_kl_delta >= 0):
+        raise ValueError("--max-kl-delta must be nonnegative and finite")
+
+    def quality(row):
+        return row["kl"], row["bpp"], row["label"], row["path"]
+
+    baseline = min(rows, key=quality)
+    eligible = [row for row in rows if max_kl_delta is None or row["kl"] <= baseline["kl"] + max_kl_delta]
+    required = {key, "itl_p50_ms"} if max_itl_p50_ms is not None else {key}
+    for row in eligible:
+        missing = required - row.keys()
+        if missing:
+            raise ValueError(f"{mode} requires measured {', '.join(sorted(missing))} for {row['label']}")
+    if max_itl_p50_ms is not None:
+        eligible = [row for row in eligible if row["itl_p50_ms"] <= max_itl_p50_ms]
+    if not eligible:
+        raise ValueError("no measured allocation fits the decode selection bounds")
+    if mode == "best-tok-per-j":
+        selected = min(eligible, key=lambda row: (-row[key], *quality(row)))
+    else:
+        selected = min(eligible, key=lambda row: (row["kl"], row[key], *quality(row)[1:]))
+    return dict(selected, decode_selection=dict(
+        rule=mode, max_itl_p50_ms=max_itl_p50_ms, max_kl_delta=max_kl_delta, decode_workload=decode_workload,
+        best_kl=baseline["kl"], best_kl_label=baseline["label"], best_kl_assignment_sha256=baseline["assignment_sha256"],
+        delta_kl=selected["kl"] - baseline["kl"], eligible_count=len(eligible),
+    ))
+
+
 def select_frontier_point(
     results: Sequence[Mapping],
     *,
@@ -1049,13 +1149,17 @@ def select_frontier_point(
     tail_eta: float | str = 0.0,
     vetoed: list | None = None,
     budget_bytes: int | None = None,
+    max_itl_p50_ms: float | None = None,
+    max_kl_delta: float | None = None,
+    decode_workload: str | None = None,
     _source_cache: dict[str, object] | None = None,
 ) -> tuple[dict, list[dict]]:
-    rows = measured_rows(results, metric=metric, _source_cache=_source_cache)
+    rows = measured_rows(results, metric=metric, _source_cache=_source_cache, _verify_identity=True)
     return _select_measured_frontier(
         rows, mode=mode, kl_noise_floor=kl_noise_floor, practical_rel_eps=practical_rel_eps,
         practical_abs_eps=practical_abs_eps, knee_tolerance_bpp=knee_tolerance_bpp, unstable_policy=unstable_policy,
         sat_z=sat_z, tail_veto=tail_veto, tail_eta=tail_eta, vetoed=vetoed, budget_bytes=budget_bytes,
+        max_itl_p50_ms=max_itl_p50_ms, max_kl_delta=max_kl_delta, decode_workload=decode_workload,
     )
 
 
@@ -1063,7 +1167,21 @@ def _select_measured_frontier(
     rows: Sequence[dict], *, mode: str, kl_noise_floor: float, practical_rel_eps: float, practical_abs_eps: float,
     knee_tolerance_bpp: float, unstable_policy: str, sat_z: float, tail_veto: str | None,
     tail_eta: float | str, vetoed: list | None, budget_bytes: int | None,
+    max_itl_p50_ms: float | None, max_kl_delta: float | None, decode_workload: str | None,
 ) -> tuple[dict, list[dict]]:
+    tail_admitted = [] if mode in _DECODE_MODES else None
+    if decode_workload is not None:
+        canonical_decode_workload(decode_workload)
+    if rows and (tail_admitted is not None or max_itl_p50_ms is not None or decode_workload is not None):
+        workloads = {row.get("decode_workload") for row in rows}
+        if None in workloads or len(workloads) != 1:
+            raise ValueError("comparison rows require one common decode_workload")
+        common, = workloads
+        if decode_workload is not None and common != decode_workload:
+            raise ValueError(f"comparison decode_workload {common} does not match requested {decode_workload}")
+        decode_workload = common
+    if tail_admitted is None and (max_itl_p50_ms is not None or max_kl_delta is not None):
+        raise ValueError("decode selection bounds require latency-constrained or best-tok-per-j mode")
     if mode == "budget" and rows:
         rows = _budget_fitting_rows(rows, budget_bytes)
     frontier = _frontier_from_rows(
@@ -1072,9 +1190,13 @@ def _select_measured_frontier(
         tail_veto=tail_veto,
         tail_eta=tail_eta,
         vetoed=vetoed,
+        tail_admitted=tail_admitted,
     )
     if not frontier:
         raise ValueError("no finite measured KL/bpp points found")
+    if tail_admitted is not None:
+        return _select_decode_point(tail_admitted, mode=mode, max_itl_p50_ms=max_itl_p50_ms,
+                                    max_kl_delta=max_kl_delta, decode_workload=decode_workload), frontier
     if mode in {"budget", "best-kl"}:
         idx = min(range(len(frontier)), key=lambda i: (frontier[i]["kl"], frontier[i]["bpp"]))
     elif mode == "saturation":
@@ -1130,7 +1252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--mode",
         choices=("kneedle", "best-kl", "lowest-bpp", "practical-knee",
-                 "saturation", "budget"),
+                 "saturation", "budget", *_DECODE_MODES),
         default="kneedle",
         help="Frontier pick. 'budget' = min measured KL among the rows whose "
              "tensor payload plus operator-supplied non-tensor reserve fits "
@@ -1150,6 +1272,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Metric used for frontier construction. 'ucb' uses kl_ucb when present.",
     )
     parser.add_argument("--kl-noise-floor", type=float, default=0.0)
+    parser.add_argument("--max-itl-p50-ms", type=float, help="Measured p50 ITL cap. Required for latency-constrained.")
+    parser.add_argument("--decode-workload", help="Require this decode batch key on all comparison rows (for example, B8).")
+    parser.add_argument("--max-kl-delta", type=float,
+                        help="Absolute increase allowed over the best admitted KL score. Required for best-tok-per-j.")
     parser.add_argument(
         "--tail-veto",
         choices=TAIL_VETO_CHOICES,
@@ -1245,7 +1371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     tail_eta_auto_mode = tail_eta_arg == "auto"
     source_cache: dict[str, object] = {}
     vetoed_rows: list[dict] = []
-    diagnostic_rows = measured_rows(results, metric=args.metric, _source_cache=source_cache)
+    diagnostic_rows = measured_rows(results, metric=args.metric, _source_cache=source_cache, _verify_identity=True)
     selected, frontier = _select_measured_frontier(
         diagnostic_rows,
         mode=args.mode,
@@ -1259,6 +1385,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         tail_eta=tail_eta_arg,
         vetoed=vetoed_rows,
         budget_bytes=requested_budget_bytes,
+        max_itl_p50_ms=args.max_itl_p50_ms,
+        max_kl_delta=args.max_kl_delta,
+        decode_workload=args.decode_workload,
     )
     saturation = None
     if args.mode == "saturation":
@@ -1317,39 +1446,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError("mixed reference requires served PACT promotion")
     resolved_payload = selected.get("resolved_assignment_payload")
     served = PACT_V2_RECEIPT_PIN in selected
-    if served:
-        selected_payload = _read_cached_json(selected["path"], source_cache)
-        assignment = _assignment_from_payload(selected_payload, where=str(selected["path"]), flat=True)
-    elif isinstance(resolved_payload, Mapping):
-        selected_payload = dict(resolved_payload)
-        _refuse_proposal(selected_payload)
-        assignment = _assignment_from_payload(selected_payload, where=f"resolved measured assignment {selected.get('label')!r}")
-    else:
-        # Historical validation rows predate the persisted base+candidate merge.
-        selected_payload = _read_cached_json(selected["path"], source_cache)
-        _refuse_proposal(selected_payload)
-        assignment = _assignment_from_payload(
-            selected_payload, where=str(selected["path"]),
-        )
-        row_assignment_sha256 = selected.get("assignment_sha256")
-        if row_assignment_sha256 is not None:
-            if row_assignment_sha256 != assignment_serialization_sha256(assignment):
-                raise ValueError(
-                    "legacy measured assignment does not match the exact "
-                    "assignment identity bound to its KL result"
-                )
-        elif selected.get("assignment_hash") is not None:
-            actual_assignment_hash = [list(item) for item in sorted(assignment.items())]
-            if selected["assignment_hash"] != actual_assignment_hash:
-                raise ValueError(
-                    "legacy measured assignment does not match the historical "
-                    "assignment identity bound to its KL result"
-                )
-        else:
-            raise ValueError(
-                "legacy measured assignment has no assignment identity bound "
-                "to its KL result"
-            )
+    selected_payload = dict(resolved_payload) if isinstance(resolved_payload, Mapping) else source_cache[selected["path"]]
+    assignment = _assignment_from_payload(selected_payload, where=selected["path"], flat=served)
     # A rate-axis pick (#117) is a candidate until a byte-matched uniform arm
     # corroborates it. The validated frontier re-ranks the allocator's own
     # Pareto rows and carries no uniform arm, so no input to this stage can

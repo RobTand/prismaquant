@@ -74,7 +74,7 @@ def test_budget_pick_requires_a_budget(tmp_path):
 
 def test_budget_pick_refuses_unpriced_rows(tmp_path):
     rows = _rows(tmp_path, [("a", 4.5, 0.04, 18.0), ("b", 5.0, 0.02, 20.0)])
-    (tmp_path / "b.json").write_text(json.dumps({"label": "b", "assignment": {}}))
+    (tmp_path / "b.json").write_text(json.dumps({"label": "b", "assignment": {"model.layers.0.self_attn.q_proj": "NVFP4"}}))
     with pytest.raises(ValueError, match="unpriced"):
         svf.select_frontier_point(rows, mode="budget", budget_bytes=21 * GB)
 
