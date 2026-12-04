@@ -9,10 +9,9 @@ gate. ``_preflight_run_prepared`` binds the complete producer package by hash,
 so the fixed package cannot admit the sealed prepare on its own. This module
 admits it, closed:
 
-* ``_SOURCE_REWRITES`` carries the exact old->new source snippets, not
-  patterns. ``source_proof`` reverses them, omits this module and its version
-  dispatcher, and requires the reconstructed package to hash to the prepared
-  ``implementation_sha256``. One byte anywhere else refuses.
+* ``source_proof`` reverses the exact source snippets in the pinned JSON. It
+  omits this module, the dispatcher and the rewrite JSON, then requires
+  the reconstructed package to match the prepared ``implementation_sha256``.
 * The receipt binds the plan, the prepared record, its production cache and
   the campaign identity by digest, and the actual new package by its complete
   content hash. It binds bytes, not a Git commit: the execution system seals a distinct
@@ -50,6 +49,7 @@ from .joint_aura_transition_base import (
     _committed_package,
     _require,
     actual_execution,
+    load_source_rewrites,
 )
 
 VERSION = "meta_skeleton_render_proof_v1"
@@ -64,116 +64,15 @@ _CONTRACT = {
     "campaign_identity_sha256": "beaa5ed9a00cfa1a8cf2cb8c0b4b1f838484b648581d064d6ea0ed8a1da7fd13",
     "measured_cells": 197990,
 }
-# The two files that did not exist in the sealed package. Reconstruction omits
-# them; both must be present, and nothing else new may be.
-_NEW_FILES = frozenset({"joint_aura_run_transition.py", "joint_aura_transitions.py"})
+# Reconstruction omits only the files added to the sealed package.
+_NEW_FILES = frozenset({"joint_aura_run_transition.py", "joint_aura_transitions.py",
+                        "joint_aura_run_transition_rewrites.json"})
 # Exact old/new snippets. Reverse these, omit the new files, and the entire
 # old package must hash to the contract's source_sha256.
-# BEGIN GENERATED REWRITES
-_SOURCE_REWRITES = {'aura_cost.py': [('        # Hash actual decoded production outputs before checkpoint admission,\n'
-                   '        # in layer-bounded prefetch windows. This is identity preparation,\n'
-                   '        # outside the cotangent/projection hot path; no tensor copy is '
-                   'retained.\n'
-                   '        if prepared_render_identities is not None:\n'
-                   '            expected_pairs = {(name, fmt) for name in names for fmt in '
-                   'render_formats[name]}\n'
-                   '            if (production_cache is None or not '
-                   'isinstance(prepared_render_identities, dict)\n'
-                   '                    or set(prepared_render_identities) != expected_pairs\n'
-                   '                    or set(production_cache._expected_file_sha256 or {}) != '
-                   'expected_pairs):\n'
-                   "                raise RuntimeError('prepared render identity/file SHA coverage "
-                   "differs from joint roster')\n"
-                   "            verified = (production_cache.metadata or {}).get('verified_cells', "
-                   '{})\n'
-                   '            for name, fmt in sorted(expected_pairs):\n'
-                   '                value = prepared_render_identities[name, fmt]\n'
-                   '                source = linears[name].weight\n'
-                   '                if (not isinstance(value, dict) or set(value) != {\n'
-                   "                        'shape', 'dtype', 'logical_bytes', 'content_sha256'}\n"
-                   "                        or value['shape'] != list(source.shape)\n"
-                   "                        or value['dtype'] != str(source.dtype)\n"
-                   "                        or value['logical_bytes'] != source.numel() * "
-                   'source.element_size()\n'
-                   "                        or not isinstance(value['content_sha256'], str)\n",
-                   '        # Hash actual decoded production outputs before checkpoint admission,\n'
-                   '        # in layer-bounded prefetch windows. This is identity preparation,\n'
-                   '        # outside the cotangent/projection hot path; no tensor copy is '
-                   'retained.\n'
-                   "        # Before install, a streamed decoder Linear is the meta skeleton's\n"
-                   "        # parameter: its shape is the checkpoint's, its dtype is torch's\n"
-                   '        # default (``build_streaming_skeleton`` passes no dtype), so only the\n'
-                   '        # shape is compared here. Prepare verified every render against the\n'
-                   '        # INSTALLED tensor (``verify_anchor_render``); the run repeats that\n'
-                   "        # comparison per layer, at install, before the layer's first render "
-                   'is\n'
-                   '        # consumed (``_require_installed_render_sources``).\n'
-                   '        if prepared_render_identities is not None:\n'
-                   '            expected_pairs = {(name, fmt) for name in names for fmt in '
-                   'render_formats[name]}\n'
-                   '            if (production_cache is None or not '
-                   'isinstance(prepared_render_identities, dict)\n'
-                   '                    or set(prepared_render_identities) != expected_pairs\n'
-                   '                    or set(production_cache._expected_file_sha256 or {}) != '
-                   'expected_pairs):\n'
-                   "                raise RuntimeError('prepared render identity/file SHA coverage "
-                   "differs from joint roster')\n"
-                   "            verified = (production_cache.metadata or {}).get('verified_cells', "
-                   '{})\n'
-                   '            for name, fmt in sorted(expected_pairs):\n'
-                   '                value = prepared_render_identities[name, fmt]\n'
-                   '                source = linears[name].weight\n'
-                   '                if (not isinstance(value, dict) or set(value) != {\n'
-                   "                        'shape', 'dtype', 'logical_bytes', 'content_sha256'}\n"
-                   "                        or value['shape'] != list(source.shape)\n"
-                   "                        or not isinstance(value['dtype'], str)\n"
-                   "                        or type(value['logical_bytes']) is not int\n"
-                   "                        or not isinstance(value['content_sha256'], str)\n"),
-                  ('    def _source_parameter(target):\n'
-                   '        return target.parameter if isinstance(target, PackedExpertProjection) '
-                   'else target.weight\n',
-                   '    def _source_parameter(target):\n'
-                   '        return target.parameter if isinstance(target, PackedExpertProjection) '
-                   'else target.weight\n'
-                   '\n'
-                   '    def _require_installed_render_sources(layer):\n'
-                   '        # Prepare compared each render with the installed source tensor. The\n'
-                   "        # installed dtype is the loader's decision (``_read_layer_to_device``\n"
-                   '        # casts to its dtype policy, ``_fast_install`` keeps the loaded '
-                   'dtype),\n'
-                   '        # not a fact the meta skeleton carries, so the dtype/byte half of the\n'
-                   '        # prepared proof is checked here on the tensor the layer actually\n'
-                   '        # holds, before any of its renders is consumed.\n'
-                   '        if prepared_render_identities is None:\n'
-                   '            return\n'
-                   '        for name in names_by_layer.get(layer, ()):\n'
-                   '            renders = joint_cache_renders.get(name)\n'
-                   '            if not renders:\n'
-                   '                continue\n'
-                   '            source = linears[name].weight\n'
-                   '            if source.is_meta:\n'
-                   "                raise RuntimeError(f'installed source is still a meta "
-                   "parameter for {name}')\n"
-                   '            for fmt, value in renders.items():\n'
-                   "                if (value['shape'] != list(source.shape)\n"
-                   "                        or value['dtype'] != str(source.dtype)\n"
-                   "                        or value['logical_bytes'] != source.numel() * "
-                   'source.element_size()):\n'
-                   '                    raise RuntimeError(\n'
-                   "                        f'prepared render tensor proof differs from the "
-                   "installed source for {name}@{fmt}')\n"),
-                  ('        _refresh_packed_layer_views(layer)\n'
-                   '        # Forward boundary capture leaves the final lookahead window hot.\n',
-                   '        _refresh_packed_layer_views(layer)\n'
-                   '        _require_installed_render_sources(layer)\n'
-                   '        # Forward boundary capture leaves the final lookahead window hot.\n'),
-                  ('        from prismaquant.joint_aura_source_transition import '
-                   'require_verified_transition\n',
-                   '        from prismaquant.joint_aura_transitions import '
-                   'require_verified_transition\n')],
- 'tessera_joint_aura.py': [('        from .joint_aura_source_transition import load_transition\n',
-                            '        from .joint_aura_transitions import load_transition\n')]}
-# END GENERATED REWRITES
+_SOURCE_REWRITES = load_source_rewrites(
+    Path(__file__).with_name("joint_aura_run_transition_rewrites.json"),
+    "207f4874f5335690d0a2232fded00b355fd66bd728bf06dab67930ef3730c5f3",
+)
 
 
 def source_proof(package_root=None):

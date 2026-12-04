@@ -2,10 +2,9 @@
 """Read PrismaQuant's dependency graph for Bazel from its own evidence (#3216).
 
 Gazelle can't express PrismaQuant's imports: test modules import other test
-modules (a py_test can't be a dependency), import cycles exist, conftests put
-directories such as tools/g3job on sys.path at run time, modules launch other
-modules by path or with `python -m`, and prismaquant/__init__.py exports names
-lazily. The merge gate's static selector already reads most of this, so the
+modules (a py_test can't be a dependency), conftests set sys.path at run time,
+modules launch other modules by path or with `python -m`, and the package
+exports names lazily. The merge gate's static selector already reads most of this, so the
 graph comes from the same evidence (tools/ci/gate_select.py,
 tools/ci/gate_paths.py), with the rules PrismaBuild's generator settled on
 (PB #2613) and the PrismaQuant cases above:
@@ -26,14 +25,14 @@ tools/ci/gate_paths.py), with the rules PrismaBuild's generator settled on
   path in the module count; the others are reported, not guessed.
 
 It writes:
-- one pq_py_library per module, or per import cycle, with the @pq_pip
+- one pq_py_library per module, with the @pq_pip
   packages that module imports (tools/bazel/pip_modules.json);
 - one pq_py_test per test file, depending on its module's library and every
   conftest above it;
 - data for every file a module names by path.
 
 Run tools/bazel/generate.sh after adding a module, test or fixture. --check
-fails, naming each stale file, when a committed BUILD.bazel differs.
+fails when a committed BUILD.bazel differs. Generation refuses import cycles.
 --graph-json and --uncertain write the graph and the uncertain list instead.
 """
 from __future__ import annotations
@@ -41,7 +40,7 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import ExitStack, suppress
 from fcntl import LOCK_EX, flock
 from functools import lru_cache
@@ -65,9 +64,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:] = [entry for entry in sys.path if Path(entry).resolve() != ROOT]
 sys.path.append(str(ROOT))
 from prismaquant.digests import bytes_sha256hex, length_framed_bytes_sha256, text_sha256hex  # noqa: E402
-# Bazel packages that hold modules. Every other file belongs to the root
-# package: an import cycle joins prismaquant/ and tools/ (tools/serve_fingerprint.py),
-# and no target can span packages. tools/bazel is written by hand.
+# Tests have their own Bazel package. Other generated libraries use the root package.
 PACKAGES = ('tests',)
 HANDWRITTEN = ('tools/bazel/',)
 IMPORT_LINE = re.compile(r'^\s*(import\s+[A-Za-z_][\w.]*|from\s+[A-Za-z_.][\w.]*\s+import\s+[\w*(])')
@@ -1699,60 +1696,48 @@ def strings(values, indent='        '):
 CYCLE_FILE = 'tools/ci/cycle_members.json'
 
 
-def whole_target(evidence, path):
-    """Why a change to this import-cycle member selects its whole target, or None (docs/bazel.md, "Selection")."""
-    if path.endswith('__init__.py'):
-        return 'package __init__'
-    if evidence.uncertain.get(path):
-        return 'uncertain: ' + '; '.join(sorted(evidence.uncertain[path]))
-    named = lambda node: 'register' in getattr(getattr(node, 'func', node), 'attr', getattr(getattr(node, 'func', node), 'id', ''))
-    pending, reasons = list((evidence.tree(path) or ast.Module([])).body), set()
-    while pending:  # the code that runs at import: all but function bodies and the __main__ block
-        node = pending.pop()
-        reasons |= {'a register call at import'} if named(node) and isinstance(node, ast.Call) or any(
-            map(named, getattr(node, 'decorator_list', []))) else set()
-        reasons |= {'a call statement at import'} if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) else set()
-        pending += (node.decorator_list + node.args.defaults if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    else [] if isinstance(node, ast.Lambda) or isinstance(node, ast.If) and '__main__' in ast.unparse(node.test)
-                    else ast.iter_child_nodes(node))
-    return '; '.join(sorted(reasons)) or None
-
-
-def cycle_record(evidence, graph, owner, libraries, importers):
-    """Each product import-cycle member: its target, its direct importers and readers (a member of the same
-    target by path, any other module by its Bazel library, a test that names, launches or reads it by its
-    py_test) and, when a change to it selects the whole target, the reason. `importers` holds the tests."""
-    for path in evidence.modules:
-        for target in graph.edges[path] | graph.data[path]:
-            importers[target].add(path)
-    members = {}
-    for path in sorted(path for component in libraries if len(component) > 1 for path in component):
-        home = owner[path]
-        if home[0] != 'tests':
-            members[path] = {'importers': sorted(other if owner.get(other, home) == home else
-                                                 f'//{owner[other][0]}:{owner[other][1]}'
-                                                 for other in importers[path] - {path}),
-                             'target': f'//{home[0]}:{home[1]}', 'whole': whole_target(evidence, path)}
-    return json.dumps({'members': members, 'schema': 'prismaquant.cycle_members.v1'}, indent=1) + '\n'
+def shortest_cycle(component, edges):
+    """Return the shortest closed import path in a multi-module component."""
+    members = set(component)
+    shortest = []
+    for start in component:
+        previous = {start: None}
+        pending = deque([(start, 1)])
+        while pending:
+            node, length = pending.popleft()
+            if shortest and length + 1 >= len(shortest):
+                break
+            successors = edges[node] & members
+            if start in successors:
+                shortest = [start]
+                while node is not None:
+                    shortest.append(node)
+                    node = previous[node]
+                shortest.reverse()
+                break
+            for child in sorted(successors - previous.keys()):
+                previous[child] = node
+                pending.append((child, length + 1))
+        if len(shortest) == 3:
+            break
+    return shortest
 
 
 def generate(root=ROOT, files=None, extra=None, *, graph=None):
-    """{package directory: BUILD.bazel text} for every generated package; with `extra`, also the cycle table."""
+    """Return BUILD text by package. With `extra`, emit the empty cycle manifest."""
     root = Path(root)
     if graph is None:
         graph = Graph(Evidence(root, repository_files(root) if files is None else files))
     evidence = graph.evidence
     files = evidence.files
-    owner, libraries = {}, []
-    for component in strongly_connected(evidence.modules, graph.edges):
-        packages = {package_of(path) for path in component}
-        if len(packages) > 1:
-            raise GenerationError('an import cycle crosses Bazel packages, which no target can hold: '
-                                  + ', '.join(component))
-        name = library_name(component[0]) + ('_cycle' if len(component) > 1 else '')
-        for path in component:
-            owner[path] = (package_of(path), name)
-        libraries.append(component)
+    cycles = graph.cycles()
+    if cycles:
+        raise GenerationError('\n'.join(
+            f"import cycle: {' -> '.join(shortest_cycle(component, graph.edges))}\n"
+            f"members: {', '.join(component)}"
+            for component in cycles
+        ))
+    owner = {path: (package_of(path), library_name(path)) for path in evidence.modules}
     plan, durations = hosted_plan(root, files)
     trees = Trees(files)
     # Filegroups tools/bazel/test_inputs.bzl names must exist.
@@ -1776,15 +1761,13 @@ def generate(root=ROOT, files=None, extra=None, *, graph=None):
             if unknown:
                 raise GenerationError(f'tools/bazel/test_inputs.bzl names modules that do not exist: {unknown}')
     packages = {package: [] for package in ('', *PACKAGES)}
-    for component in libraries:
-        home, name = owner[component[0]]
-        deps = {label(*owner[target], home) for path in component for target in graph.edges[path]}
-        deps |= {pip_label(package) for path in component for package in evidence.packages(path)}
+    for path, (home, name) in owner.items():
+        deps = {label(*owner[target], home) for target in graph.edges[path]}
+        deps |= {pip_label(package) for package in evidence.packages(path)}
         deps.discard(label(home, name, home))
-        data = trees.labels({file for path in component for file in graph.data[path]}, home)
+        data = trees.labels(graph.data[path], home)
         packages[home].append((name, 'pq_py_library', {
-            'srcs': [relative(path, home) for path in component], 'data': data, 'deps': sorted(deps)}))
-    readers = defaultdict(set)  # module -> py_tests that name, launch or read it (for the cycle table)
+            'srcs': [relative(path, home)], 'data': data, 'deps': sorted(deps)}))
     for path in evidence.modules:
         if not is_test(path):
             continue
@@ -1794,8 +1777,6 @@ def generate(root=ROOT, files=None, extra=None, *, graph=None):
         # imports, data and pip packages reach this test and nothing else.
         test = f'//{home}:{relative(path, home).removesuffix(".py")}'
         listed = extra_modules.get(test, set())
-        for module in inputs['deps'] | inputs['launched'] | inputs['own_data'] | listed:
-            readers[module].add(test)
         deps = {label(*owner[module], home)
                 for module in inputs['deps'] | set(inputs['conftests']) | inputs['launched'] | listed
                 if module in owner}
@@ -1805,7 +1786,7 @@ def generate(root=ROOT, files=None, extra=None, *, graph=None):
             'data': trees.labels(inputs['own_data'] - inputs['modules'], home, inputs['modules']),
             **test_attributes(path, durations)}))
     if extra is not None:
-        extra[CYCLE_FILE] = cycle_record(evidence, graph, owner, libraries, readers)
+        extra[CYCLE_FILE] = json.dumps({'members': {}, 'schema': 'prismaquant.cycle_members.v1'}, indent=1) + '\n'
     for package, directories in trees.used.items():
         if package == HANDWRITTEN[0].rstrip('/'):
             continue  # Its BUILD file, written by hand, declares :files.

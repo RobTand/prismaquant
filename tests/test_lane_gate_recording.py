@@ -513,6 +513,7 @@ def test_verify_replays_route_census_evidence(tmp_path, monkeypatch):
         f"evidence: problems={problems!r}")
 
     good = make_route_census_record(
+        make_record=make_record,
         tool="tessera_route_census", model_sha=sha,
         priced_routes=priced,
         route_records=[{
@@ -525,6 +526,7 @@ def test_verify_replays_route_census_evidence(tmp_path, monkeypatch):
     assert not [p for p in problems if "route.census" in p], problems
 
     lying = make_route_census_record(
+        make_record=make_record,
         tool="tessera_route_census", model_sha=sha,
         priced_routes=priced,
         route_records=[{
