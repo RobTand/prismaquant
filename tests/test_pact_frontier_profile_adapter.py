@@ -420,7 +420,7 @@ def test_no_profile_refuses_without_glm_fallback():
 
 def test_undeclared_scope_refuses():
     profile = profile_from_config(
-        {"model_type": "lfm2_moe", "architectures": ["Lfm2MoeForCausalLM"]}
+        {"model_type": "minimax_m2", "architectures": ["MiniMaxM2ForCausalLM"]}
     )
     assert not profile.pact_scope_declared()
     with pytest.raises(ValueError, match="declares no PACT scope"):
