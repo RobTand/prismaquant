@@ -32283,6 +32283,16 @@ before publishing the read-only replica. Save its successful JSON output as
 checkpoint in 4 MiB chunks. The loader checks the source and replica file identities
 and records the content digest with probe and cost outputs. Adjacent requested rows
 share one read. The PLE table stays outside the quantizable parameter count.
+On the 64-token Qwen4-35B-A3B smoke (blocks 0 through 3), the reader fetched
+20,840 header bytes and 67,584 row bytes. The streaming prefetch read 29,614,358,040
+bytes from ordinary checkpoint shards 12 through 17 and 31 through 33. Evicting seven
+of those shards on the Spark released 24,617,275,392 bytes of clean file cache.
+Their pages returned during the same forward. With warm and cold files the respective
+cgroup peaks were 4,445,065,216 and 29,066,797,056 bytes. Anonymous memory stayed
+below 2.39 GB and the CUDA allocator peaked at 4,054,889,472 bytes in both runs.
+The Flux commands, profiler output, file reads and memory samples for jobs
+`f6GiNp7Qo2w` and `f6Gj9j54sJf` are under
+`/mnt/shared/flux-jobs/pq-qwen4-5774/{sparktrace,sparkcold}/`.
 The learned mixer reduces the four streams before the language model head.
 For Qwen4 MoE the MTP probe uses the residual before the final mixer. It joins the
 next embedding with four projected branches and runs the checkpoint's single indexed draft block.

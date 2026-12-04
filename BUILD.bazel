@@ -13209,6 +13209,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/file_identity",
         ":prismaquant/source_read_plan",
     ],
