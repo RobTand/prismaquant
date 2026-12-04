@@ -185,7 +185,7 @@ def _control_arm(control_kl=_CONTROL_KL, **overrides):
     return arm
 
 
-def _artifact(tmp_path, *, name="exported", rate_axis=True):
+def _artifact(tmp_path, *, name="exported", rate_axis=True, manifest_roles=None):
     model_dir = tmp_path / name
     model_dir.mkdir()
     template = (pathlib.Path(__file__).resolve().parents[1] / "licenses"
@@ -212,6 +212,8 @@ def _artifact(tmp_path, *, name="exported", rate_axis=True):
     # one checkpoint, and the gate says so ("compared against itself").
     (model_dir / "model-00001-of-00001.safetensors").write_bytes(
         b"weights of " + name.encode())
+    if manifest_roles is not None:
+        _write_manifest(model_dir, roles=manifest_roles)
     # A rate-axis artifact is a Tessera-lane card: the lane union (not a
     # rate-axis special case) is what opens and requires its route.census
     # slot, so the card under test carries the lane a real tessera export
@@ -1029,152 +1031,160 @@ def test_override_rechecks_current_measurement_after_confirmation(tmp_path, monk
     assert "uniform_control_override" not in stored
 
 
-def _verify_report_block(
-    *,
-    candidate=_ALLOCATED_KL,
-    control=_CONTROL_KL,
-    control_checkpoint="/tmp/uniform_e4m3_r1088",
-):
-    block = {
-        "schema": "tessera.uniform_control.v1",
-        "candidate_label": "allocated",
-        "candidate_checkpoint": "/tmp/candidate",
-        "match": copy.deepcopy(_CONTROL_BLOCK["control"]["match"]),
-        "verdict": {
-            "metric": "kl_vs_bf16",
-            "measured": True,
-            "candidate": candidate,
-            "control": control,
-            "candidate_over_control": candidate / control,
-            "candidate_over_control_status": "finite",
-            "beat_control": candidate < control,
-        },
-    }
-    if control_checkpoint is not None:
-        block["control_checkpoint"] = control_checkpoint
-    return block
-
-
-def _write_control_kl_record(path, control_dir, control_kl=_CONTROL_KL):
-    path.write_text(json.dumps({
-        "model": str(control_dir),
-        "kl_mean": control_kl,
-        "kl_confident_mean": control_kl * 0.95,
-        "n_positions": 4088, "n_samples": 8, "seqlen": 512,
-        "score_positions": "all",
-        "serve_fingerprint": _CONTROL_FINGERPRINT,
-        "git_commit": _FAKE_COMMIT,
-        "spec_decode_detected": False,
+def _write_manifest(model_dir, *, roles):
+    params = sum(r.get("source_rows", r["rows"]) * r["cols"] for r in roles)
+    (model_dir / "tessera_serving_manifest.json").write_text(json.dumps({
+        "modules": {"model.layers.0.mlp": {"roles": roles}},
+        "totals": {"quantized_params": params},
     }))
 
 
-def test_verify_report_winning_block_fills_verifies_and_publishes(tmp_path, capsys):
-    model_dir = _artifact(tmp_path)
-    path = _close_base_slots(model_dir, candidate_kl=0.1500)
-    control_dir = _artifact(tmp_path, name="control")
-    block_path = tmp_path / "verify_report.json"
-    block_path.write_text(json.dumps(
-        _verify_report_block(candidate=0.1500, control_checkpoint=str(control_dir))))
-    record_path = tmp_path / "control_kl.json"
-    _write_control_kl_record(record_path, control_dir)
+def _verify_report_block(
+    cand_dir, ctrl_dir, *, candidate=_ALLOCATED_KL, control=_CONTROL_KL,
+    cand_bits=32768, ctrl_bits=32768, params=8192, max_slack=(0, 1),
+):
+    slack, rel = ctrl_bits - cand_bits, abs(ctrl_bits - cand_bits) / cand_bits
+    fatter = "control" if slack > 0 else ("candidate" if slack < 0 else "neither")
+    return {
+        "schema": "tessera.uniform_control.v1", "candidate_label": "allocated",
+        "candidate_checkpoint": str(cand_dir), "control_checkpoint": str(ctrl_dir),
+        "match": {"candidate_bits": cand_bits, "control_bits": ctrl_bits, "varying_params": params,
+                  "candidate_bpp": cand_bits / params, "control_bpp": ctrl_bits / params,
+                  "slack_bits": slack, "relative_slack": rel, "relative_slack_ppm": rel * 1e6,
+                  "fatter_arm": fatter, "control_is_no_larger": ctrl_bits <= cand_bits,
+                  "max_relative_slack": list(max_slack), "byte_matched": True},
+        "verdict": {"metric": "kl_vs_bf16", "measured": True, "candidate": candidate,
+                    "control": control, "candidate_over_control": candidate / control,
+                    "candidate_over_control_status": "finite", "beat_control": candidate < control},
+    }
 
-    assert shipcard_cli([
-        "fill-control", str(path), "--control-block", str(block_path),
-        "--control-record", str(record_path), "--tool", "test",
-    ]) == 0
+
+def _write_kl_json(path, model_dir, kl, *, fp=_CONTROL_FINGERPRINT, producer_tool=None):
+    payload = {"model": str(model_dir), "kl_mean": kl, "kl_confident_mean": kl * 0.95,
+               "n_positions": 4088, "n_samples": 8, "seqlen": 512, "score_positions": "all",
+               "serve_fingerprint": fp, "git_commit": _FAKE_COMMIT, "spec_decode_detected": False}
+    if producer_tool:
+        payload["serve_manifest"] = {"extra": {"producer_identity": {"measurement_tool": producer_tool}}}
+    path.write_text(json.dumps(payload))
+
+
+def test_verify_report_manifest_bound_win_loss_rename_and_zero_slack(tmp_path, monkeypatch, capsys):
+    import prismaquant.tessera_shipcard as ts
+
+    seen_dom = []
+    monkeypatch.setattr(ts, "check_uniform_control_dominance",
+                        lambda g, q, ms, *, expected_control_bits=None: (seen_dom.append((g, q, ms, expected_control_bits)), None)[1])
+    cand_roles = [{"tensor": "l0.a.weight", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1024, "wire_bytes": 2048},
+                  {"tensor": "l0.b.weight", "rows": 64, "cols": 64, "grid": "E2M1x2", "q256": 896, "wire_bytes": 2048}]
+    cand_dir = _artifact(tmp_path, name="cand", manifest_roles=cand_roles)
+    ctrl_dir = _artifact(tmp_path, name="ctrl", manifest_roles=[dict(r, grid="E4M3", q256=1088) for r in cand_roles])
+    path = _close_base_slots(cand_dir, candidate_kl=0.1500)
+    cand_kl, ctrl_kl, block_path = tmp_path / "cand_kl.json", tmp_path / "ctrl_kl.json", tmp_path / "vr.json"
+    _write_kl_json(cand_kl, cand_dir, 0.1500, fp=_FAKE_FINGERPRINT, producer_tool="measure_vllm_full_kl")
+    _write_kl_json(ctrl_kl, ctrl_dir, _CONTROL_KL, producer_tool="measure_vllm_full_kl")
+    assert shipcard_cli(["fill", str(path), "--slot", "gold.kl", "--record", str(cand_kl)]) == 0
+    block_path.write_text(json.dumps(_verify_report_block(cand_dir, ctrl_dir, candidate=0.1500)))
+    assert shipcard_cli(["fill-control", str(path), "--control-block", str(block_path),
+                         "--control-record", str(ctrl_kl), "--control-model-dir", str(ctrl_dir)]) == 0
     stdout = capsys.readouterr().out
     card = load_shipcard(path)
-    record = card["slots"][UNIFORM_CONTROL_SLOT]
-    summary = uniform_control_summary(card, model_dir=model_dir)
-    assert record["detail"] == summary["detail"]
-    assert "BEAT" in summary["detail"] and "neither arm was served" not in summary["detail"]
-    assert summary["detail"] in stdout
-    assert summary["measured"] is True and summary["beat_control"] is True
-    assert summary["control"] == {
-        "grid": None,
-        "q256": None,
-        "candidate_bpp": _CONTROL_BLOCK["control"]["match"]["candidate_bpp"],
-        "control_bpp": _CONTROL_BLOCK["control"]["match"]["control_bpp"],
-        "relative_slack_ppm": _CONTROL_BLOCK["control"]["match"]["relative_slack_ppm"],
-        "byte_matched": True,
-    }
-    _fill_census(path, model_dir)
-    _fill_trace(path, model_dir)
-    assert _problems(model_dir, path) == []
-    assert shipcard_cli(["verify", str(path), "--model-dir", str(model_dir)]) == 0
-    assert _publish(model_dir) == 0
+    rec, summary = card["slots"][UNIFORM_CONTROL_SLOT], uniform_control_summary(card, model_dir=cand_dir)
+    assert rec["control_arm"]["tool"] == "measure_vllm_full_kl"
+    assert rec["manifest_binding"]["control_grid"] == "E4M3" and rec["manifest_binding"]["control_q256"] == 1088
+    assert seen_dom == [("E4M3", 1088, [[64, 64, 2]], 32768)]
+    assert rec["detail"] == summary["detail"] and summary["detail"] in stdout
+    assert "BEAT" in summary["detail"] and "exact byte match" in summary["detail"]
+    assert "neither arm was served" not in summary["detail"]
+    assert summary["control"] == {"grid": "E4M3", "q256": 1088, "candidate_bpp": 4.0,
+                                  "control_bpp": 4.0, "relative_slack_ppm": 0.0, "byte_matched": True}
+    _fill_census(path, cand_dir)
+    _fill_trace(path, cand_dir)
+    assert _problems(cand_dir, path) == [] and _publish(cand_dir) == 0
+
+    moved = tmp_path / "cand-renamed"
+    cand_dir.rename(moved)
+    assert _problems(moved, moved / "shipcard.json") == [] and _publish(moved) == 0
+    (moved / "tessera_serving_manifest.json").write_text('{"modules":{}}')
+    assert any("carries no modules" in p for p in _problems(moved, moved / "shipcard.json"))
+
+    # Losing verify --report refuses cleanly (no None RNone) and accepts override.
+    _write_manifest(moved, roles=cand_roles)
+    _close_base_slots(moved, candidate_kl=_ALLOCATED_KL)
+    _write_kl_json(cand_kl, moved, _ALLOCATED_KL, fp=_FAKE_FINGERPRINT, producer_tool="measure_vllm_full_kl")
+    assert shipcard_cli(["fill", str(moved / "shipcard.json"), "--slot", "gold.kl", "--record", str(cand_kl)]) == 0
+    block_path.write_text(json.dumps(_verify_report_block(moved, ctrl_dir)))
+    assert shipcard_cli(["fill-control", str(moved / "shipcard.json"), "--control-block", str(block_path),
+                         "--control-record", str(ctrl_kl), "--control-model-dir", str(ctrl_dir)]) == 0
+    _fill_census(moved / "shipcard.json", moved)
+    _fill_trace(moved / "shipcard.json", moved)
+    probs = _problems(moved, moved / "shipcard.json")
+    assert any("LOST to its byte-matched uniform control" in p and str(ctrl_dir) in p for p in probs), probs
+    assert all("None RNone" not in p for p in probs)
+    assert shipcard_cli(["override-control", str(moved / "shipcard.json"), "--reason", "ok",
+                         "--authorized-by", "r", "--confirm-name", moved.name]) == 0
+    assert _problems(moved, moved / "shipcard.json") == []
 
 
-@pytest.mark.parametrize("checkpoint", ["/tmp/uniform_e4m3_r1088", None])
-def test_verify_report_losing_block_refuses_cleanly_and_allows_override(
-    tmp_path, checkpoint,
-):
-    model_dir = _artifact(tmp_path)
-    path = _close_base_slots(model_dir, candidate_kl=_ALLOCATED_KL)
-    record = _fill_control(
-        path, model_dir,
-        block=_verify_report_block(control_checkpoint=checkpoint),
-    )
-    _fill_census(path, model_dir)
-    _fill_trace(path, model_dir)
-    assert "DID NOT BEAT" in record["detail"]
-    assert "neither arm was served" not in record["detail"]
+def test_verify_report_refuses_non_uniform_dominated_malformed_and_tampered(tmp_path, monkeypatch):
+    import prismaquant.tessera_shipcard as ts
+    from prismaquant.shipcard_slots import uniform_control_detail
 
-    problems = _problems(model_dir, path)
-    assert any("LOST to its byte-matched uniform control" in p for p in problems), problems
-    assert all("None RNone" not in p for p in problems), problems
-    if checkpoint is not None:
-        assert any(checkpoint in p for p in problems), problems
-    assert _publish(model_dir) == 1
+    dom_val = [None]
+    monkeypatch.setattr(ts, "check_uniform_control_dominance", lambda *a, **k: dom_val[0])
+    roles = [{"tensor": "l0.a.weight", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1088, "wire_bytes": 2048},
+             {"tensor": "l0.b.weight", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 896, "wire_bytes": 2048}]
+    cand_dir = _artifact(tmp_path, name="cand2", manifest_roles=roles)
+    ctrl_dir = _artifact(tmp_path, name="ctrl2", manifest_roles=roles)  # non-uniform: two distinct rungs
+    path = _close_base_slots(cand_dir, candidate_kl=0.1500)
+    ctrl_kl, block_path = tmp_path / "c.json", tmp_path / "b.json"
+    _write_kl_json(ctrl_kl, ctrl_dir, _CONTROL_KL)
+    block = _verify_report_block(cand_dir, ctrl_dir, candidate=0.1500)
+    block_path.write_text(json.dumps(block))
+    fill_cmd = ["fill-control", str(path), "--control-block", str(block_path),
+                "--control-record", str(ctrl_kl), "--control-model-dir", str(ctrl_dir)]
+    assert shipcard_cli(fill_cmd) == 2
 
-    assert shipcard_cli([
-        "override-control", str(path), "--reason", "accepted loss",
-        "--authorized-by", "reviewer", "--confirm-name", model_dir.name,
-    ]) == 0
-    assert _problems(model_dir, path) == []
-    assert _publish(model_dir) == 0
+    _write_manifest(ctrl_dir, roles=[dict(r, q256=1088) for r in roles])
+    dom_val[0] = 1090
+    assert shipcard_cli(fill_cmd) == 2  # dominated refused at fill
+    dom_val[0] = None
+    assert shipcard_cli([*fill_cmd, "--tool", "test"]) == 0
+    _fill_census(path, cand_dir)
+    _fill_trace(path, cand_dir)
+    dom_val[0] = 1090
+    assert any("handicapped uniform arm" in p for p in _problems(cand_dir, path))  # dominated replayed at verify
+    dom_val[0] = None
 
+    sym_dir = _artifact(tmp_path, name="sym")
+    (sym_dir / "tessera_serving_manifest.json").symlink_to(ctrl_dir / "tessera_serving_manifest.json")
+    block_path.write_text(json.dumps(_verify_report_block(cand_dir, sym_dir, candidate=0.1500)))
+    assert shipcard_cli([*fill_cmd[:-1], str(sym_dir)]) == 2
+    for bad_text in (
+        '{"schema":"tessera.uniform_control.v1","a":1,"a":2}',
+        json.dumps({"schema": "tessera.uniform_control.v1", "control": None, "verdict": block["verdict"]}),
+        json.dumps({"schema": "tessera.uniform_control.v1", "match": [], "verdict": block["verdict"]}),
+        json.dumps({**_block(candidate=0.1500), "match": block["match"]}),
+    ):
+        block_path.write_text(bad_text)
+        assert shipcard_cli(fill_cmd) == 2
 
-def test_hybrid_uniform_control_block_fails_closed(tmp_path):
-    model_dir = _artifact(tmp_path)
-    path = _close_base_slots(model_dir, candidate_kl=0.1500)
-    control_dir = _artifact(tmp_path, name="control")
-    _fill_census(path, model_dir)
-    _fill_trace(path, model_dir)
-    hybrid = _block(candidate=0.1500)
-    hybrid["match"] = copy.deepcopy(hybrid["control"]["match"])
-
-    with pytest.raises(ValueError, match="ambiguous"):
-        make_uniform_control_record(
-            tool="test", model_sha=compute_model_sha(model_dir),
-            control_block=hybrid, control_arm=_control_arm(),
-            gold_metric_key="kl_mean", git_commit=_FAKE_COMMIT,
-        )
-
-    block_path = tmp_path / "hybrid.json"
-    block_path.write_text(json.dumps(hybrid))
-    record_path = tmp_path / "control_kl.json"
-    _write_control_kl_record(record_path, control_dir)
-    assert shipcard_cli([
-        "fill-control", str(path), "--control-block", str(block_path),
-        "--control-record", str(record_path), "--tool", "test",
-    ]) == 2
-    assert load_shipcard(path)["slots"].get(UNIFORM_CONTROL_SLOT) is None
-
-    # Even if hand-written onto a card, verify and summary must refuse, never collapse.
+    overflow_blk = _block(candidate=1e308, control=1e-308)
+    overflow_blk["verdict"].update({"candidate_over_control": None, "candidate_over_control_status": "overflow"})
+    assert "infx" not in uniform_control_detail(overflow_blk) and "overflow" in uniform_control_detail(overflow_blk)
+    with pytest.raises(ValueError, match="overflow"):
+        make_uniform_control_record(tool="t", model_sha="0" * 64, control_block=overflow_blk,
+                                    control_arm=_control_arm(), gold_metric_key="kl_mean")
+    tampered = _block(candidate=0.1500)
+    tampered["control"]["match"].update({"fatter_arm": "candidate", "relative_slack_ppm": 0.0})
+    assert "65.1 ppm (control arm fatter)" in uniform_control_detail(tampered)
     card = load_shipcard(path)
-    record = make_uniform_control_record(
-        tool="test", model_sha=compute_model_sha(model_dir),
-        control_block=_block(candidate=0.1500), control_arm=_control_arm(),
-        gold_metric_key="kl_mean", git_commit=_FAKE_COMMIT,
-    )
-    record["uniform_control"] = hybrid
-    card["slots"][UNIFORM_CONTROL_SLOT] = record
+    tampered["verdict"]["candidate_over_control_status"] = "overflow"
+    card["slots"][UNIFORM_CONTROL_SLOT]["uniform_control"] = tampered
     write_shipcard(path, card)
-
-    problems = _problems(model_dir, path)
-    assert any("ambiguous" in p for p in problems), problems
-    assert _publish(model_dir) == 1
-    summary = uniform_control_summary(load_shipcard(path), model_dir=model_dir)
-    assert summary["control"] is None and summary["measured"] is None
-    assert "ambiguous" in summary["detail"]
+    probs = _problems(cand_dir, path)
+    assert all(any(k in p for p in probs) for k in ("fatter_arm=", "relative_slack_ppm=", "candidate_over_control_status="))
+    card["slots"][UNIFORM_CONTROL_SLOT]["uniform_control"] = {**_block(candidate=0.1500), "match": block["match"]}
+    write_shipcard(path, card)
+    assert any("ambiguous" in p for p in _problems(cand_dir, path))
+    s = uniform_control_summary(load_shipcard(path), model_dir=cand_dir)
+    assert s["control"] is None and s["measured"] is None and "ambiguous" in s["detail"]

@@ -752,6 +752,42 @@ def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dic
     return plan, provenance, logical_plan
 
 
+def _validate_control_activation_contract(
+    logical_plan: dict,
+    control_grid: str | None,
+    activation_contract: str | None,
+) -> None:
+    """Validate ``--control-activation-contract`` before writing any output files."""
+    if activation_contract is None:
+        return
+    if not isinstance(activation_contract, str) or not activation_contract.strip():
+        raise PlanError("control activation_contract must be a non-empty string")
+    if control_grid is not None:
+        target_grid = control_grid
+    else:
+        grids = sorted({
+            entry["grid"] for entry in logical_plan.values()
+            if isinstance(entry, dict)
+        })
+        if not grids:
+            raise PlanError(
+                "--control-activation-contract requires at least one Tessera unit "
+                "or an explicit --control-grid"
+            )
+        if len(grids) != 1:
+            raise PlanError(
+                f"the candidate spans {len(grids)} grids ({', '.join(grids)}); "
+                "--control-activation-contract requires --control-grid for a mixed-family plan"
+            )
+        target_grid = grids[0]
+    try:
+        grid_activation_contract(target_grid, activation_contract)
+    except (KeyError, ValueError) as exc:
+        raise PlanError(
+            f"uniform grid {target_grid} cannot execute {activation_contract}"
+        ) from exc
+
+
 def uniform_activation_plan(logical_plan, control_plan, *, activation_contract=None):
     """Apply the control's rates with an explicit or source activation operator."""
     if activation_contract is not None and (
@@ -839,6 +875,20 @@ def main(argv=None):
         control_rule=args.control_rule, control_grid=args.control_grid,
         with_control=not args.no_uniform_control,
         research_input=research_input, glm_config=glm_config, selected=selected)
+    _validate_control_activation_contract(
+        logical_plan, args.control_grid, args.control_activation_contract
+    )
+    uniform_control = None
+    uniform_plan_stacked = None
+    if args.write_uniform_plan is not None:
+        units = surface.units_from_plan(logical_plan, shapes)
+        control_kwargs = {"grid": args.control_grid} if args.control_grid is not None else {}
+        uniform_control = surface.uniform_control(
+            units, rule=args.control_rule, **control_kwargs)
+        control_plan = uniform_activation_plan(
+            logical_plan, uniform_control.plan,
+            activation_contract=args.control_activation_contract)
+        uniform_plan_stacked = stack_plan(control_plan, stack_members, layouts)
     setup = None
     if args.export_setup_json is not None:
         from .tessera_export_lane import export_setup
@@ -902,17 +952,12 @@ def main(argv=None):
               f"{selection['mode_required']} selection: serve the byte-matched uniform "
               f"control before this plan ships.")
     if args.write_uniform_plan is not None:
-        units = surface.units_from_plan(logical_plan, shapes)
-        control_kwargs = {"grid": args.control_grid} if args.control_grid is not None else {}
-        control = surface.uniform_control(units, rule=args.control_rule, **control_kwargs)
+        assert uniform_control is not None and uniform_plan_stacked is not None
         args.write_uniform_plan.parent.mkdir(parents=True, exist_ok=True)
-        control_plan = uniform_activation_plan(
-            logical_plan, control.plan,
-            activation_contract=args.control_activation_contract)
         args.write_uniform_plan.write_bytes(
-            indent2_json_file_bytes(stack_plan(control_plan, stack_members, layouts)))
-        print(f"  -> {args.write_uniform_plan}  (uniform {control.grid} "
-              f"R{control.q256}, the control arm)")
+            indent2_json_file_bytes(uniform_plan_stacked))
+        print(f"  -> {args.write_uniform_plan}  (uniform {uniform_control.grid} "
+              f"R{uniform_control.q256}, the control arm)")
     print(f"  -> {args.out}\n  -> {sidecar}")
     return 0
 

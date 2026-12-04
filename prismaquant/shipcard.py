@@ -2141,12 +2141,14 @@ def uniform_control_summary(
         summary["detail"] = f"INVALID: {layout_error}"
         return summary
     match_map = match if isinstance(match, Mapping) else {}
+    binding = record.get("manifest_binding")
+    binding_map = binding if isinstance(binding, Mapping) else {}
     verdict = block.get("verdict")
     verdict = verdict if isinstance(verdict, Mapping) else {}
     summary["measured"] = bool(verdict.get("measured"))
     summary["control"] = {
-        "grid": control.get("grid"),
-        "q256": control.get("q256"),
+        "grid": control.get("grid") if "grid" in control else binding_map.get("control_grid"),
+        "q256": control.get("q256") if "q256" in control else binding_map.get("control_q256"),
         "candidate_bpp": match_map.get("candidate_bpp"),
         "control_bpp": match_map.get("control_bpp"),
         "relative_slack_ppm": match_map.get("relative_slack_ppm"),

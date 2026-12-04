@@ -48,9 +48,13 @@ from prismaquant.shipcard_slots import (
     ROUTE_SWEEP_SLOT,
     UNIFORM_CONTROL_METRIC_KEYS,
     UNIFORM_CONTROL_SLOT,
+    build_uniform_control_manifest_binding,
+    infer_gold_tool,
+    is_verify_report_block,
     make_gold_record,
     make_route_sweep_record,
     make_uniform_control_record,
+    parse_uniform_control_block,
 )
 
 
@@ -198,18 +202,22 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
     """Close `uniform_control` from Tessera's block plus the control's own KL."""
     card = load_shipcard(args.shipcard)
     model_dir = args.model_dir or str(Path(args.shipcard).resolve().parent)
-    block = json.loads(Path(args.control_block).read_text())
-    raw = Path(args.control_record).read_bytes()
-    payload = json.loads(raw)
-    producer_record = "slot" in payload or "measurement_schema" in payload
-    if producer_record:
-        payload = dict(_strict_json_object(raw, where="control producer record"))
-
-    if not isinstance(block, dict):
-        print(
-            f"[shipcard] REFUSED: {args.control_block} is not a JSON object",
-            file=sys.stderr,
+    try:
+        block = dict(
+            _strict_json_object(
+                Path(args.control_block).read_bytes(), where="control block"
+            )
         )
+        raw = Path(args.control_record).read_bytes()
+        payload = dict(_strict_json_object(raw, where="control record"))
+    except (OSError, ValueError) as exc:
+        print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
+        return 2
+    producer_record = "slot" in payload or "measurement_schema" in payload
+
+    _control, _match, layout_error = parse_uniform_control_block(block)
+    if layout_error is not None:
+        print(f"[shipcard] REFUSED: {layout_error}", file=sys.stderr)
         return 2
     verdict = block.get("verdict") if isinstance(block.get("verdict"), dict) else {}
     if not verdict.get("measured") and not args.allow_unserved:
@@ -234,6 +242,18 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
               "--control-model-dir", file=sys.stderr)
         return 2
 
+    manifest_binding = None
+    if is_verify_report_block(block):
+        try:
+            manifest_binding = build_uniform_control_manifest_binding(
+                block,
+                model_dir=model_dir,
+                control_model_dir=control_model_dir,
+            )
+        except ValueError as exc:
+            print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
+            return 2
+
     if producer_record:
         problems = verify_gold_producer_record(
             payload, slot="gold.kl", model_dir=control_model_dir,
@@ -244,7 +264,9 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
         control_arm = payload
     else:
         control_arm = {
-            "tool": args.tool or f"record:{Path(args.control_record).name}",
+            "tool": infer_gold_tool(
+                payload, tool=args.tool, record_path=args.control_record
+            ),
             "model_sha": compute_model_sha(control_model_dir),
             "git_commit": (payload.get("git_commit")
                            or (payload.get("git") or {}).get("commit")),
@@ -263,6 +285,7 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
             gold_metric_key=args.gold_metric_key,
             git_commit=(payload.get("git_commit")
                         or (payload.get("git") or {}).get("commit")),
+            manifest_binding=manifest_binding,
         )
     except ValueError as exc:
         print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)

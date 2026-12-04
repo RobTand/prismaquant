@@ -1,24 +1,35 @@
 # PrismaQuant Architecture
 
 Re-stamped 2026-12-04 for PQ #5783. Source: `prismaquant/shipcard_slots.py`
-(`parse_uniform_control_block`, `uniform_control_detail`,
-`_verify_uniform_control_record`, `make_uniform_control_record`),
-`prismaquant/shipcard.py` (`uniform_control_summary`),
-`prismaquant/shipcard_cli.py` (`_cmd_fill_control`), and
+(`parse_uniform_control_block`, `build_uniform_control_manifest_binding`,
+`uniform_control_detail`, `infer_gold_tool`, `_verify_uniform_control_record`,
+`make_uniform_control_record`), `prismaquant/shipcard.py`
+(`uniform_control_summary`), `prismaquant/shipcard_cli.py` (`_cmd_fill_control`),
+`prismaquant/tessera_lane.py` (`uniform_control_dominance`),
+`prismaquant/tessera_shipcard.py` (`check_uniform_control_dominance`), and
 `prismaquant/tessera_plan_writer.py` (`uniform_control_block`,
 `uniform_activation_plan`, `--control-grid`, `--control-activation-contract`).
 `parse_uniform_control_block` is the single shared parser for both
 `tessera.uniform_control.v1` layouts (`control.match` from
 `tessera.control.control_block()` and top-level `match` from
 `python -m tessera.uniform_control verify --report`), failing closed on
-ambiguous hybrid blocks that carry both `control` and top-level `match`.
-`uniform_control_detail` synthesizes a measured detail string when
-`verdict.measured` is `True` and `verdict.detail` is absent, instead of
-stamping the unserved fallback, and losing-allocation diagnostics omit
-`None RNone` when `control` carries no `grid`/`q256`.
-`tessera_plan_writer` threads `--control-grid` into uniform control pricing and
-`--write-uniform-plan`, and validates/applies `--control-activation-contract`
-per Tessera control unit for mixed-family plans.
+hybrid blocks carrying both `control` and top-level `match` and on non-object
+`control`/`match` fields. For `verify --report` blocks, `fill-control` binds
+both checkpoints' `tessera_serving_manifest.json` files (SHA-256, exact wire
+bits, quantized params, shape multiset, single-rung control uniformity, and
+higher-rung dominance via the `uniform_control_dominance` lane hook) into
+`manifest_binding` (`prismaquant.uniform_control_manifest_binding/1`), which
+`verify` replays against the on-disk candidate manifest across directory
+renames and against installed-`tessera` dominance. `_replay_byte_match` accepts
+exact zero-slack tolerance `[0, den]`, cross-checks `fatter_arm` and
+`relative_slack_ppm`, and validates finite `candidate_over_control_status`.
+`infer_gold_tool` resolves `serve_manifest.extra.producer_identity.measurement_tool`
+for both `fill` and `fill-control` when `--tool` is omitted.
+`uniform_control_detail` derives slack ppm/`fatter_arm` from integer bits,
+guards overflow formatting, and synthesizes a measured detail string when
+`verdict.detail` is absent. `tessera_plan_writer` threads `--control-grid` into
+uniform control pricing and `--write-uniform-plan`, and validates
+`--control-activation-contract` up front before writing any output files.
 
 Re-stamped 2026-12-02 for PQ #5643. Source: `rust/crates/pq-rate-surface-rs`, `prismaquant/tessera_rate_surface.py`
 (`_rs_call`, `_rs_predict`, `_rs_transfer_gate`, `_rs_scores`, `_greedy_allocate`, `allocation_regret`,
