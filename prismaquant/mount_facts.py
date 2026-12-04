@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import errno
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 from types import MappingProxyType
 from typing import Mapping
@@ -47,26 +48,48 @@ def _filesystem_magic(fd: int) -> int:
     return fields[0]
 
 
-def _read_proc_mountinfo(root: Path, pid: str, proc_fd: int | None, read_mount_id) -> bytes:
-    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    with ExitStack() as stack:
-        def opened(path, flags, parent=None):
-            fd = os.open(path, flags, dir_fd=parent)
-            stack.callback(os.close, fd)
-            return fd
+_PROC_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
+
+@contextmanager
+def opened_proc_self(proc_fd, open_entry):
+    """Open the current process directory in the PID namespace of this procfs."""
+    link = os.lstat("self", dir_fd=proc_fd)
+    with open_entry("self", os.O_PATH | os.O_NOFOLLOW, dir_fd=proc_fd) as fd:
+        if not stat.S_ISLNK(link.st_mode) or not os.path.samestat(link, os.fstat(fd)):
+            raise ValueError("procfs self is not the verified symbolic link")
+        # Linux readlinkat reads the held symlink when the path is empty.
+        pid = os.readlink("", dir_fd=fd)
+    if re.fullmatch(r"[1-9][0-9]*", pid) is None:
+        raise ValueError("procfs self does not name a positive PID")
+    with open_entry(pid, _PROC_DIRECTORY, dir_fd=proc_fd) as pid_fd:
+        yield pid_fd
+
+
+def _read_proc_mountinfo(root: Path, pid: str, proc_fd: int | None, read_mount_id) -> bytes:
+    with ExitStack() as stack:
         if proc_fd is None:
-            proc_fd = opened(root, directory)
+            proc_fd = os.open(root, _PROC_DIRECTORY)
+            stack.callback(os.close, proc_fd)
         if _filesystem_magic(proc_fd) != _PROC_SUPER_MAGIC:
             raise ValueError("mount table root is not procfs")
         proc_mount_id = read_mount_id(proc_fd)
         if not proc_mount_id:
             raise ValueError("procfs mount ID is unavailable")
-        fd = proc_fd
-        for component, flags in ((pid, directory), ("mountinfo", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)):
-            fd = opened(component, flags, fd)
-            if _filesystem_magic(fd) != _PROC_SUPER_MAGIC or read_mount_id(fd) != proc_mount_id:
-                raise ValueError(f"mount table entry {component} is outside the procfs mount")
+
+        @contextmanager
+        def open_entry(component, flags, *, dir_fd):
+            fd = os.open(component, flags, dir_fd=dir_fd)
+            try:
+                if _filesystem_magic(fd) != _PROC_SUPER_MAGIC or read_mount_id(fd) != proc_mount_id:
+                    raise ValueError(f"mount table entry {component} is outside the procfs mount")
+                yield fd
+            finally:
+                os.close(fd)
+
+        pid_fd = stack.enter_context(opened_proc_self(proc_fd, open_entry) if pid == "self"
+                                     else open_entry(pid, _PROC_DIRECTORY, dir_fd=proc_fd))
+        fd = stack.enter_context(open_entry("mountinfo", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pid_fd))
         with open(fd, "rb", closefd=False) as stream:
             return stream.read()
 
@@ -91,8 +114,7 @@ def find_mount(
             if (read_mount_id is None or len(parts) != 2 or parts[1] != "mountinfo"
                     or not re.fullmatch(r"self|[0-9]+", parts[0])):
                 return None
-            pid = str(os.getpid()) if parts[0] == "self" else parts[0]
-            data = _read_proc_mountinfo(live_root, pid, proc_fd if live_root == proc_path else None, read_mount_id)
+            data = _read_proc_mountinfo(live_root, parts[0], proc_fd if live_root == proc_path else None, read_mount_id)
         else:
             data = table_path.read_bytes()
     except (OSError, ValueError):

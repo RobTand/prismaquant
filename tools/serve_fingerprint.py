@@ -1000,6 +1000,8 @@ def _decode_environment(raw: bytes) -> dict[str, str] | None:
 def server_environment_snapshot(
     pids: Sequence[int],
     names: Sequence[str] = SERVER_ENV_ALLOWLIST,
+    *,
+    environment_bytes: Mapping[int, bytes] | None = None,
 ) -> dict[str, Any]:
     """Exact allowlisted environment shared by every inspected server process."""
     allowlist = sorted(set(names))
@@ -1007,7 +1009,8 @@ def server_environment_snapshot(
     unreadable: list[int] = []
     for pid in sorted(set(pids)):
         try:
-            environment = _read_process_environment(pid)
+            environment = (_read_process_environment(pid) if environment_bytes is None
+                           else _decode_environment(environment_bytes[pid]))
         except (UnicodeError, ValueError):
             environment = None
         if environment is None:
@@ -1053,30 +1056,40 @@ def _readlink(path: str) -> str | None:
         return None
 
 
-def host_identity() -> dict[str, Any]:
-    """Stable host-boot identity, safe to persist without exposing machine-id."""
+def _host_boot_id() -> str | None:
     try:
-        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip().lower()
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip().lower()
     except Exception:
-        boot_id = None
+        return None
+
+
+def _proc_pid_namespace(pid_fd, open_entry):
+    with open_entry("ns", _CENSUS_DIRECTORY_FLAGS, dir_fd=pid_fd) as ns_fd:
+        return os.readlink("pid", dir_fd=ns_fd)
+
+
+def host_identity(*, self_pid_fd=None, open_entry=_opened_proc_entry) -> dict[str, Any]:
+    """Stable host-boot identity, safe to persist without exposing machine-id."""
     try:
         machine_id = Path("/etc/machine-id").read_text().strip().lower()
     except Exception:
         machine_id = None
     return {
         "hostname": socket.gethostname(),
-        "boot_id": boot_id,
+        "boot_id": _host_boot_id(),
         "machine_id_sha256": (
             hashlib.sha256(machine_id.encode("ascii")).hexdigest()
             if machine_id
             else None
         ),
-        "pid_namespace": _readlink("/proc/self/ns/pid"),
+        "pid_namespace": (_readlink("/proc/self/ns/pid") if self_pid_fd is None
+                          else _proc_pid_namespace(self_pid_fd, open_entry)),
     }
 
 
 def process_identities(
     pids: Sequence[int], *, boot_id: str | None, proc_fd=None, open_entry=_opened_proc_entry,
+    environment_bytes: dict[int, bytes] | None = None,
 ) -> list[dict[str, Any]]:
     """PID-reuse-safe identities for the exact inspected process set."""
     rows: list[dict[str, Any]] = []
@@ -1090,9 +1103,10 @@ def process_identities(
             with open_entry(str(pid), _CENSUS_DIRECTORY_FLAGS, dir_fd=proc_fd) as pid_fd:
                 argv = _decode_cmdline(_read_proc_file("cmdline", pid_fd, open_entry))
                 start_time = _process_stat_field(_read_proc_file("stat", pid_fd, open_entry, encoding="utf-8"), 22)
-                with open_entry("ns", _CENSUS_DIRECTORY_FLAGS, dir_fd=pid_fd) as ns_fd:
-                    namespace = os.readlink("pid", dir_fd=ns_fd)
+                namespace = _proc_pid_namespace(pid_fd, open_entry)
                 executable = os.readlink("exe", dir_fd=pid_fd)
+                if environment_bytes is not None:
+                    environment_bytes[pid] = _read_proc_file("environ", pid_fd, open_entry)
         if not argv or start_time is None or namespace is None or executable is None:
             rows.append(
                 {
@@ -1162,6 +1176,10 @@ def serve_session_fingerprint(manifest: Mapping[str, Any]) -> str:
 
 
 def _looks_like_vllm_process(pid: int, pattern: str = "vllm") -> bool:
+    return _is_vllm_process(_read_cmdline(pid), _read_process_name(pid), pattern)
+
+
+def _is_vllm_process(argv: Sequence[str], name: str, pattern: str) -> bool:
     """Identify the executable/module or worker title, never payload arguments.
 
     A measurement client commonly carries ``--image spark-vllm@sha256:...``.
@@ -1175,8 +1193,7 @@ def _looks_like_vllm_process(pid: int, pattern: str = "vllm") -> bool:
         return (value == target or value.startswith(target + "::")
                 or re.match(r"^enginecore(?:$|[_:.])", value) is not None)
 
-    argv = _read_cmdline(pid)
-    if title(_read_process_name(pid)) or (argv and title(argv[0])):
+    if title(name) or (argv and title(argv[0])):
         return True
     if not argv or not Path(argv[0]).name.lower().startswith("python"):
         return False
@@ -1206,16 +1223,34 @@ def vllm_serve_argv(argv: Sequence[str]) -> list[str] | None:
     return None
 
 
-def find_server_pids(pattern: str = "vllm") -> list[int]:
+def find_server_pids(pattern: str = "vllm", *, proc_fd=None, open_entry=_opened_proc_entry) -> list[int]:
     """Discover vLLM processes and every descendant of each serve command.
 
     Both matter: on vLLM v1 the API front-end and the EngineCore worker are
     different processes, and it is the *engine* that has the kernels resident.
     """
-    pids = {pid for pid in _proc_pids() if _looks_like_vllm_process(pid, pattern)}
-    for pid in tuple(pids):
-        if vllm_serve_argv(_read_cmdline(pid)) is not None:
-            pids.update(descendant_process_pids(pid))
+    strict = proc_fd is not None
+    census = _proc_pids(proc_root=proc_fd if strict else "/proc", strict=strict)
+    pids, roots = set(), set()
+    for pid in census:
+        if strict:
+            try:
+                with open_entry(str(pid), _CENSUS_DIRECTORY_FLAGS, dir_fd=proc_fd) as pid_fd:
+                    argv = _decode_cmdline(_read_proc_file("cmdline", pid_fd, open_entry))
+                    name = os.fsdecode(_read_proc_file("comm", pid_fd, open_entry)).strip()
+            except OSError as exc:
+                if not _census_pid_exited(Path("/proc") / str(pid), exc, proc_fd):
+                    raise
+                continue
+        else:
+            argv, name = _read_cmdline(pid), _read_process_name(pid)
+        if _is_vllm_process(argv, name, pattern):
+            pids.add(pid)
+            if vllm_serve_argv(argv) is not None:
+                roots.add(pid)
+    if roots:
+        children = _process_children(census, strict=strict, proc_fd=proc_fd, open_entry=open_entry)
+        pids.update(_walk_process_children(roots, children))
     return sorted(pids)
 
 
@@ -1295,11 +1330,10 @@ def _decode_proc_address(value: str, family: str) -> str | None:
         return None
 
 
-def _tcp_listen_rows(*, proc_fd=None, open_entry=_opened_proc_entry) -> list[dict[str, Any]]:
-    if proc_fd is None:
+def _tcp_listen_rows(*, self_pid_fd=None, open_entry=_opened_proc_entry) -> list[dict[str, Any]]:
+    if self_pid_fd is None:
         return _parse_tcp_listeners(lambda name: Path("/proc/net", name).read_text(encoding="ascii"))
-    with open_entry(str(os.getpid()), _CENSUS_DIRECTORY_FLAGS, dir_fd=proc_fd) as pid_fd, \
-            open_entry("net", _CENSUS_DIRECTORY_FLAGS, dir_fd=pid_fd) as net_fd:
+    with open_entry("net", _CENSUS_DIRECTORY_FLAGS, dir_fd=self_pid_fd) as net_fd:
         return _parse_tcp_listeners(lambda name: _read_proc_file(name, net_fd, open_entry, encoding="ascii"))
 
 
@@ -1333,11 +1367,13 @@ def _parse_tcp_listeners(read_table) -> list[dict[str, Any]]:
     return rows
 
 
-def process_tcp_listeners(pids: Sequence[int], *, proc_fd=None, open_entry=_opened_proc_entry) -> dict[str, Any]:
+def process_tcp_listeners(
+    pids: Sequence[int], *, proc_fd=None, self_pid_fd=None, open_entry=_opened_proc_entry,
+) -> dict[str, Any]:
     """TCP LISTEN sockets actually held by the inspected process set."""
     owners, unreadable_pids = _process_socket_inodes(pids, proc_fd=proc_fd, open_entry=open_entry)
     try:
-        rows = _tcp_listen_rows(proc_fd=proc_fd, open_entry=open_entry)
+        rows = _tcp_listen_rows(self_pid_fd=self_pid_fd, open_entry=open_entry)
         tables_readable = True
     except (OSError, ValueError):
         rows = []
@@ -2634,7 +2670,7 @@ def _listening_socket_inodes_for_port(port: int, **proc_options) -> set[str] | N
 @contextmanager
 def _admitted_procfs(proc_root="/proc", *, mountinfo_path=None, read_mount_id=None):
     from prismaquant.file_identity import descriptor_mount_id
-    from prismaquant.mount_facts import find_mount
+    from prismaquant.mount_facts import find_mount, opened_proc_self
 
     if read_mount_id is None:
         read_mount_id = descriptor_mount_id
@@ -2654,16 +2690,20 @@ def _admitted_procfs(proc_root="/proc", *, mountinfo_path=None, read_mount_id=No
             raise ValueError(f"cannot verify procfs mount at {proc_root}")
         if "subset" in mount.options or mount.options.get("hidepid", "0") not in {"0", "off"}:
             raise ValueError(f"procfs visibility is restricted at {proc_root}")
-        yield fd, partial(_opened_proc_entry, mount_id=mount_id, read_mount_id=read_mount_id)
+        open_entry = partial(_opened_proc_entry, mount_id=mount_id, read_mount_id=read_mount_id)
+        with opened_proc_self(fd, open_entry) as self_pid_fd:
+            yield fd, open_entry, self_pid_fd
     finally:
         os.close(fd)
 
 
 def live_listener_process_tree(listener, *, proc_root="/proc", mountinfo_path=None, read_mount_id=None):
     """Discover listener owners and their descendants in the current PID namespace."""
-    with _admitted_procfs(proc_root, mountinfo_path=mountinfo_path, read_mount_id=read_mount_id) as (proc_fd, open_entry):
+    with _admitted_procfs(proc_root, mountinfo_path=mountinfo_path, read_mount_id=read_mount_id) as (
+        proc_fd, open_entry, self_pid_fd,
+    ):
         port = listener["launch_port"]
-        tcp_options = dict(proc_fd=proc_fd, open_entry=open_entry)
+        tcp_options = dict(self_pid_fd=self_pid_fd, open_entry=open_entry)
         rows = [row for row in _tcp_listen_rows(**tcp_options) if row["port"] == port]
         census = _proc_pids(proc_root=proc_fd, strict=True)
         proc_options = dict(proc_root=proc_root, proc_fd=proc_fd, open_entry=open_entry)
@@ -2712,7 +2752,7 @@ def verify_live_listener_session(
     # server's PIDs are visible (inside the serving container).
     recorded_host = manifest.get("host_identity")
     recorded_boot = recorded_host.get("boot_id") if isinstance(recorded_host, Mapping) else None
-    current_boot = host_identity().get("boot_id")
+    current_boot = _host_boot_id() if require_complete_listener_set else host_identity().get("boot_id")
     if not isinstance(recorded_boot, str) or not recorded_boot or recorded_boot != current_boot:
         return "live server session is unverifiable: serve_manifest.json boot_id differs from this host's"
     processes = manifest.get("processes")
@@ -2724,12 +2764,12 @@ def verify_live_listener_session(
     launch_port = listener.get("launch_port")
     if require_complete_listener_set:
         try:
-            with _admitted_procfs() as (proc_fd, open_entry):
-                with open_entry(str(os.getpid()), _CENSUS_DIRECTORY_FLAGS, dir_fd=proc_fd) as pid_fd, \
-                        open_entry("ns", _CENSUS_DIRECTORY_FLAGS, dir_fd=pid_fd) as ns_fd:
-                    cur_pid_ns = os.readlink("pid", dir_fd=ns_fd)
+            with _admitted_procfs() as (proc_fd, open_entry, self_pid_fd):
+                cur_pid_ns = _proc_pid_namespace(self_pid_fd, open_entry)
                 live_processes = process_identities(pids, boot_id=current_boot, proc_fd=proc_fd, open_entry=open_entry)
-                live_inodes = _listening_socket_inodes_for_port(launch_port, proc_fd=proc_fd, open_entry=open_entry)
+                live_inodes = _listening_socket_inodes_for_port(
+                    launch_port, self_pid_fd=self_pid_fd, open_entry=open_entry,
+                )
         except (OSError, ValueError) as exc:
             return f"live server session cannot verify process identity: {exc}"
     else:
@@ -2827,11 +2867,10 @@ def require_process_filesystem_view(pids, *, proc=None):
     from prismaquant.file_identity import descriptor_mount_id
 
     flags = os.O_PATH | os.O_DIRECTORY
-    with (_admitted_procfs() if proc is None else nullcontext(proc)) as (proc_fd, open_entry), \
-            open_entry(str(os.getpid()), _CENSUS_DIRECTORY_FLAGS, dir_fd=proc_fd) as local_pid_fd:
-        with open_entry("ns", _CENSUS_DIRECTORY_FLAGS, dir_fd=local_pid_fd) as ns_fd:
+    with (_admitted_procfs() if proc is None else nullcontext(proc)) as (proc_fd, open_entry, self_pid_fd):
+        with open_entry("ns", _CENSUS_DIRECTORY_FLAGS, dir_fd=self_pid_fd) as ns_fd:
             local_ns = os.stat("mnt", dir_fd=ns_fd)
-        with _opened_proc_entry("root", flags, dir_fd=local_pid_fd) as local_fd:
+        with _opened_proc_entry("root", flags, dir_fd=self_pid_fd) as local_fd:
             local_root = os.fstat(local_fd)
             local_mount = descriptor_mount_id(local_fd)
         if not local_mount:
@@ -2878,7 +2917,7 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, ch
     settings = set()
     commands = {}
     with _admitted_procfs() as proc:
-        proc_fd, open_entry = proc
+        proc_fd, open_entry, _ = proc
         require_process_filesystem_view(pids, proc=proc)
         for pid in pids:
             with open_entry(str(pid), _CENSUS_DIRECTORY_FLAGS, dir_fd=proc_fd) as pid_fd:
@@ -2964,49 +3003,55 @@ def collect_manifest(
         raise ValueError("attestation_phase must be snapshot, pre, or post")
     if source_checkpoint is not None and (artifact_dir is not None or base_url is None or source != "server"):
         raise ValueError("--source-checkpoint requires a live server and --base-url")
-    if pids is None:
-        pids = find_server_pids()
-    elif source == "server" and (
-        base_url is not None or attestation_phase in {"pre", "post"}
-    ):
-        discovered = find_server_pids()
-        if sorted(set(pids)) != discovered:
-            raise ValueError(
-                "server attestation must inspect the complete auto-discovered vLLM process set"
+    verify_server = source == "server" and (
+        pids is None or base_url is not None or attestation_phase in {"pre", "post"}
+    )
+    with (_admitted_procfs() if verify_server else nullcontext()) as proc:
+        if proc is not None:
+            proc_fd, open_entry, self_pid_fd = proc
+            discovered = find_server_pids(proc_fd=proc_fd, open_entry=open_entry)
+            if pids is not None and sorted(set(pids)) != discovered:
+                raise ValueError("server attestation must inspect the complete auto-discovered vLLM process set")
+            pids = discovered
+        elif pids is None:
+            pids = find_server_pids()
+        pids = sorted(set(pids))
+        if not pids:
+            if source == "server":
+                raise ValueError("no live vLLM server processes were found")
+            pids = [os.getpid()]
+        if proc is not None:
+            host = host_identity(self_pid_fd=self_pid_fd, open_entry=open_entry)
+            environment_bytes = {}
+            processes = process_identities(pids, boot_id=host.get("boot_id"), proc_fd=proc_fd,
+                                           open_entry=open_entry, environment_bytes=environment_bytes)
+            process_environment = server_environment_snapshot(
+                pids, names=server_environment_names, environment_bytes=environment_bytes,
             )
-    pids = sorted(set(pids))
-    if not pids:
-        if source == "server":
-            raise ValueError("no live vLLM server processes were found")
-        pids = [os.getpid()]
+            del environment_bytes
+            listener_census = process_tcp_listeners(
+                pids, proc_fd=proc_fd, self_pid_fd=self_pid_fd, open_entry=open_entry,
+            )
+        else:
+            host = host_identity()
+            processes = process_identities(pids, boot_id=host.get("boot_id"))
+            process_environment = server_environment_snapshot(pids, names=server_environment_names)
+            listener_census = process_tcp_listeners(pids)
 
-    if launch_argv is None:
-        argv = None
-        for pid in pids:
-            candidate = _read_cmdline(pid)
-            if (vllm_serve_argv(candidate) if source_checkpoint is not None else "serve" in candidate):
-                argv = candidate
-                break
-        if argv is None:
-            argv = _read_cmdline(pids[0]) or list(sys.argv)
-        launch_argv = argv
+    if launch_argv is None or verify_server:
+        candidates = [row["argv"] for row in processes]
+        argv = next((candidate for candidate in candidates if (
+            vllm_serve_argv(candidate) if source_checkpoint is not None else "serve" in candidate
+        )), candidates[0])
+        if verify_server and (not argv or (launch_argv is not None and list(launch_argv) != argv)):
+            raise ValueError("launch argv differs from the live server process or is unavailable")
+        launch_argv = argv or sys.argv
     launch_argv = list(launch_argv)
     launch_model = _serve_model(launch_argv)
 
     enforce_eager = "--enforce-eager" in launch_argv or (
         "--enforce_eager" in launch_argv)
     extensions, readable_pids, unreadable_pids = residency_scan(pids)
-    host = host_identity()
-    if source == "server" and base_url is not None:
-        with _admitted_procfs() as (proc_fd, open_entry):
-            processes = process_identities(pids, boot_id=host.get("boot_id"), proc_fd=proc_fd, open_entry=open_entry)
-            listener_census = process_tcp_listeners(pids, proc_fd=proc_fd, open_entry=open_entry)
-    else:
-        processes = process_identities(pids, boot_id=host.get("boot_id"))
-        listener_census = process_tcp_listeners(pids)
-    process_environment = server_environment_snapshot(
-        pids, names=server_environment_names
-    )
     bound_listener = listener_binding(
         launch_argv, listener_census, base_url=base_url
     )

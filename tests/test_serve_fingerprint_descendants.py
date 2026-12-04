@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 import errno
 from functools import partial
+import json
 import os
 from pathlib import Path
 
@@ -52,10 +53,10 @@ def test_strict_listener_session_requires_both_complete_tables(proc_mount_table,
         "listeners": [{"port": 8000, "address": "127.0.0.1", "socket_inode": "10"}],
     }}
     manifest["serve_session_id"] = serve_fingerprint.serve_session_fingerprint(manifest)
-    monkeypatch.setattr(serve_fingerprint, "host_identity", lambda: host)
+    monkeypatch.setattr(serve_fingerprint, "_host_boot_id", lambda: host["boot_id"])
     monkeypatch.setattr(serve_fingerprint, "process_identities", lambda *args, **kw: [process])
     proc, write = proc_mount_table
-    net = _write_tcp_tables(proc)
+    net = _write_tcp_tables(proc, pid=os.getpid() + 10_000_000)
     ns = net.parent / "ns"
     ns.mkdir()
     (ns / "pid").symlink_to(process["pid_namespace"])
@@ -202,8 +203,10 @@ _TCP_HEADER = "sl local_address rem_address st tx_queue rx_queue tr tm->when ret
 _TCP_ROW = "0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 "
 
 
-def _write_tcp_tables(proc):
-    pid = os.getpid()
+def _write_tcp_tables(proc, *, pid=None):
+    pid = os.getpid() if pid is None else pid
+    (proc / "self").unlink()
+    (proc / "self").symlink_to(str(pid))
     if not (proc / str(pid)).exists():
         _write_status(proc, pid, "PPid: 1\n")
         (proc / str(pid) / "fd").mkdir()
@@ -218,6 +221,7 @@ def _write_tcp_tables(proc):
 def proc_mount_table(tmp_path):
     proc = tmp_path / "proc"
     proc.mkdir()
+    (proc / "self").symlink_to("101")
     fd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY)
     try:
         mount_id = descriptor_mount_id(fd)
@@ -231,6 +235,73 @@ def proc_mount_table(tmp_path):
         return table
 
     return proc, write
+
+
+@pytest.mark.parametrize(("entry", "mount_delta"), [
+    (None, None), ("cmdline", 1), ("cmdline", None), ("environ", 1), ("environ", None),
+])
+def test_live_manifest_reads_verified_launch_and_environment(proc_mount_table, monkeypatch, entry, mount_delta):
+    proc, write = proc_mount_table
+    net = _write_tcp_tables(proc, pid=os.getpid() + 10_000_000)
+    local = net.parent
+    (local / "comm").write_text("validator\n")
+    (local / "cmdline").write_bytes(b"python\0validator.py\0")
+    (local / "ns").mkdir()
+    (local / "ns/pid").symlink_to("pid:[fixture]")
+    argv = ["vllm", "serve", "/fixture-model", "--served-model-name", "fixture", "--host", "127.0.0.1"]
+    for pid, parent, command in ((27, 1, argv), (28, 27, ["worker"])):
+        _write_status(proc, pid, f"PPid: {parent}\n")
+        directory = proc / str(pid)
+        (directory / "comm").write_text(command[0] + "\n")
+        (directory / "cmdline").write_bytes(os.fsencode("\0".join(command) + "\0"))
+        (directory / "environ").write_bytes(b"TESSERA_SERVE_MODE=resident\0UNLISTED=value\0")
+        (directory / "exe").symlink_to("/usr/bin/vllm")
+        (directory / "ns").mkdir()
+        (directory / "ns/pid").symlink_to("pid:[fixture]")
+        (directory / "fd").mkdir()
+    (proc / "27/fd/3").symlink_to("socket:[10]")
+    covered = (proc / ("27" if entry == "cmdline" else "28") / entry).stat() if entry else None
+    reads = 0
+
+    def read_mount_id(fd):
+        nonlocal reads
+        actual = descriptor_mount_id(fd)
+        if covered is not None and os.path.samestat(os.fstat(fd), covered):
+            reads += 1
+            if entry == "environ" or reads == 2:
+                return None if mount_delta is None else actual + mount_delta
+        return actual
+
+    base_url = "http://127.0.0.1:8000"
+    raw_models = json.dumps({"object": "list", "data": [{
+        "id": "fixture", "object": "model", "owned_by": "vllm", "root": "/fixture-model",
+        "parent": None, "max_model_len": 2048, "created": 1,
+    }]}).encode()
+    monkeypatch.setattr(serve_fingerprint, "_admitted_procfs", partial(
+        serve_fingerprint._admitted_procfs, proc, mountinfo_path=write(), read_mount_id=read_mount_id,
+    ))
+    monkeypatch.setattr(serve_fingerprint, "_host_boot_id", lambda: "fixture")
+    monkeypatch.setattr(serve_fingerprint, "residency_scan", lambda pids: ([], pids, []))
+    monkeypatch.setattr(serve_fingerprint, "gpu_identity", lambda: {})
+    monkeypatch.setattr(serve_fingerprint, "package_versions", lambda: {})
+    monkeypatch.setattr(serve_fingerprint, "_fetch_models_endpoint_bytes", lambda url: (url + "/v1/models", raw_models))
+    monkeypatch.setattr(serve_fingerprint, "_read_cmdline", lambda _: pytest.fail("unverified command read"))
+    monkeypatch.setattr(serve_fingerprint, "_read_process_environment",
+                        lambda _: pytest.fail("unverified environment read"))
+
+    if entry:
+        with pytest.raises(ValueError, match=f"procfs mount ID .* for {entry}$"):
+            serve_fingerprint.collect_manifest(base_url=base_url)
+    else:
+        manifest = serve_fingerprint.collect_manifest(base_url=base_url)
+        process, worker = manifest["processes"]
+        assert manifest["launch_argv"] == process["argv"] == argv
+        assert [process["pid"], worker["pid"]] == [27, 28]
+        assert manifest["host_identity"]["pid_namespace"] == "pid:[fixture]"
+        environment = manifest["server_process_environment"]
+        assert environment["readable_pids"] == [27, 28]
+        assert environment["consistent"] is True
+        assert manifest["pq_env"] == environment["values"] == {"TESSERA_SERVE_MODE": "resident"}
 
 
 @pytest.mark.parametrize("options", ["", ",hidepid=0", ",hidepid=off", ",hidepid=1", ",hidepid=2",

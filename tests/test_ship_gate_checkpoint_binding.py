@@ -58,14 +58,19 @@ def served_checkpoint(tmp_path, monkeypatch):
 
     proc = tmp_path / "proc"
     proc.mkdir()
+    local_pid = os.getpid() + 10_000_000
+    (proc / "self").symlink_to(str(local_pid))
     mount_namespace = tmp_path / "mount-namespace"
     mount_namespace.touch()
-    for pid in {os.getpid(), 27, 28}:
+    for pid in {local_pid, 27, 28}:
         directory = proc / str(pid)
         (directory / "ns").mkdir(parents=True)
         (directory / "ns/mnt").symlink_to(mount_namespace)
         (directory / "ns/pid").symlink_to("pid:[fixture]")
         (directory / "root").symlink_to("/")
+        (directory / "exe").symlink_to("/venv/bin/python3")
+        (directory / "comm").write_text("vllm\n")
+        (directory / "stat").write_text(f"{pid} (vllm) S 1 " + "0 " * 18)
         _write_fixture_load_binding(directory, binding)
     fd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -86,9 +91,6 @@ def served_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: [27])
     monkeypatch.setattr(serve_fingerprint, "_read_process_ppid", lambda pid, **_: {27: 1}.get(pid, 27))
     monkeypatch.setattr(serve_fingerprint, "_process_socket_inodes", lambda pids, **_: ({"10": {27} & set(pids)}, []))
-    monkeypatch.setattr(serve_fingerprint, "_read_cmdline", lambda pid: serve_fingerprint._decode_cmdline(
-        (proc / str(pid) / "cmdline").read_bytes(),
-    ))
     models = serve_fingerprint.models_endpoint_binding_from_bytes(
         json.dumps({"object": "list", "data": [{
             "id": "any", "object": "model", "owned_by": "vllm", "root": str(view.path),
@@ -432,11 +434,8 @@ def test_shared_helper_writes_verified_staged_manifest_outside_checkpoint(served
     existing = json.loads(manifest_path.read_bytes())
     models = existing["models_endpoint_binding"]
     raw = json.dumps({"object": "list", "data": [{**models["model"], "created": 1}]}).encode()
-    process = {"pid": 27, "pid_namespace": "pid:[fixture]", "identity_sha256": "a" * 64}
     monkeypatch.setattr(serve_fingerprint, "verify_live_listener_session", verify_live_listener_session)
-    monkeypatch.setattr(serve_fingerprint, "_readlink", lambda _: process["pid_namespace"])
-    monkeypatch.setattr(serve_fingerprint, "host_identity", lambda: {"hostname": "fixture", "boot_id": "fixture"})
-    monkeypatch.setattr(serve_fingerprint, "process_identities", lambda *a, **kw: [process])
+    monkeypatch.setattr(serve_fingerprint, "_host_boot_id", lambda: "fixture")
     monkeypatch.setattr(serve_fingerprint, "residency_scan", lambda pids: ([], pids, []))
     monkeypatch.setattr(serve_fingerprint, "gpu_identity", lambda: {})
     monkeypatch.setattr(serve_fingerprint, "package_versions", lambda: {})
@@ -857,6 +856,7 @@ def test_direct_load_requires_a_verified_immutable_mount(
         proc = tmp_path / "proc"
         reader = proc / str(os.getpid())
         reader.mkdir(parents=True)
+        (proc / "self").symlink_to(reader.name)
         mountinfo = reader / "mountinfo"
         def read_table_mount_id(fd):
             return 101 if mount_case.endswith("ID") and os.path.samestat(os.fstat(fd), mountinfo.stat()) else 100

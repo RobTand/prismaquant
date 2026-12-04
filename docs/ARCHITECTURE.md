@@ -80,7 +80,12 @@ grid, rung, covered logical data shapes, and dominance
 measured detail from KLs and integer bit counts, never returning unchecked
 producer `verdict.detail`. `scripts/lib/serve_manifest.sh` passes `--base-url`
 and `--source-checkpoint`. The collector checks the source against the live load
-view and writes a new manifest outside the source. `--artifact-dir` still names
+view and writes a new manifest outside the source. It discovers server processes
+through verified procfs descriptors. It selects the launch command from the
+process identity records and reads each environment through the same verified
+PID descriptor. The validator checks the procfs `self` link and opens its
+numeric target for local mount, namespace, root, and TCP reads.
+`--artifact-dir` still names
 the directory in the serve command. `measure_served_gold` reads `serve_manifest.json` once,
 fails closed when `listener_binding`, `serve_session_id`,
 `models_endpoint_binding`, or `checkpoint_identity` is missing (a

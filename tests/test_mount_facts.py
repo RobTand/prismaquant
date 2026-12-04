@@ -75,6 +75,7 @@ def test_live_mountinfo_requires_verified_descriptors(tmp_path, monkeypatch, unv
     proc = tmp_path / "proc"
     pid = proc / str(os.getpid())
     pid.mkdir(parents=True)
+    (proc / "self").symlink_to(pid.name)
     table = pid / "mountinfo"
     table.write_bytes(b"50 1 8:1 / /stage ro - squashfs /dev/sda ro\n")
     covered = {"root": proc, "pid": pid, "mountinfo": table}[unverified].stat()
@@ -96,8 +97,12 @@ def test_live_mountinfo_requires_verified_descriptors(tmp_path, monkeypatch, unv
 
 def test_live_mountinfo_parses_the_descriptor_it_verified(tmp_path, monkeypatch):
     proc = tmp_path / "proc"
-    pid = proc / str(os.getpid())
+    pid = proc / str(os.getpid() + 10_000_000)
     pid.mkdir(parents=True)
+    (proc / "self").symlink_to(pid.name)
+    decoy = proc / str(os.getpid())
+    decoy.mkdir()
+    (decoy / "mountinfo").write_bytes(b"50 1 8:1 / /stage ro - squashfs /dev/sda ro\n")
     table = pid / "mountinfo"
     table.write_bytes(b"50 1 8:1 / /stage ro - squashfs /dev/sda ro\n"
                       b"51 50 8:2 / /stage/model/nested rw - ext4 /dev/sdb rw\n")
@@ -113,3 +118,24 @@ def test_live_mountinfo_parses_the_descriptor_it_verified(tmp_path, monkeypatch)
     assert find_mount("/stage/model", proc_root=proc, mount_id=50,
                       read_mount_id=mount_id_after_path_replacement).has_nested_mounts
     assert b"nested" not in table.read_bytes()
+
+
+@pytest.mark.parametrize("target", [None, "file", "worker", "../123", "0", "0123", "123"])
+def test_live_mountinfo_refuses_invalid_self(tmp_path, monkeypatch, target):
+    proc = tmp_path / "proc"
+    for name in {str(os.getpid()), "123", "worker", "0", "0123"}:
+        directory = proc / name
+        directory.mkdir(parents=True)
+        (directory / "mountinfo").write_bytes(b"50 1 8:1 / /stage ro - squashfs /dev/sda ro\n")
+    (tmp_path / "123").symlink_to(proc / "123")
+    link = proc / "self"
+    if target == "file":
+        link.write_text("123")
+    elif target is not None:
+        link.symlink_to(target)
+    monkeypatch.setattr(mount_facts, "_filesystem_magic", lambda fd: 0x9FA0)
+
+    def read_mount_id(fd):
+        return 101 if target == "123" and os.path.samestat(os.fstat(fd), link.lstat()) else 100
+
+    assert find_mount("/stage/model", proc_root=proc, mount_id=50, read_mount_id=read_mount_id) is None
