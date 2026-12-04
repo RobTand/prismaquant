@@ -1367,6 +1367,7 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     emb_scale = "model.embed_tokens.weight_scale"
     packed_act_a = "model.layers.0.mlp.experts.gate_up_proj_activation_scale"
     packed_act_b = "model.layers.0.mlp.experts.down_proj_activation_scale"
+    out_global = "model.layers.0.self_attn.o_proj.output_global_scale"
     if change == "buffer":
         tensors[buffer] = torch.arange(10, dtype=torch.float32)
         tensors[lfm_bias] = torch.zeros(32, dtype=torch.float32)
@@ -1375,6 +1376,7 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         tensors[emb_scale] = torch.ones(1, dtype=torch.bfloat16)
         tensors[packed_act_a] = torch.ones(2, dtype=torch.float32)
         tensors[packed_act_b] = torch.ones(2, dtype=torch.float32)
+        tensors[out_global] = torch.ones(1, dtype=torch.float32)
         tensors["lm_head.weight"] = torch.zeros(20, 20, dtype=torch.bfloat16)
     save_file(tensors, model / "model.safetensors")
     model_plan = tmp_path / "model-plan"
@@ -1392,6 +1394,7 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         assert plan["fixed_source_bytes"][emb_scale] == 2
         assert plan["fixed_source_bytes"][packed_act_a] == 8
         assert plan["fixed_source_bytes"][packed_act_b] == 8
+        assert plan["fixed_source_bytes"][out_global] == 4
         return
     if change == "plan_count":
         plan_pin = write(tmp_path, "legacy-plan.json", codec.encoded(plan | {"quantizable_params":399}))

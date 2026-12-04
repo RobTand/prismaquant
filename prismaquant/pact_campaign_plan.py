@@ -103,9 +103,9 @@ _PERSISTENT_BUFFER_LEAVES = frozenset({
 _QUANTIZATION_AUX_LEAVES = frozenset({
     "weight_scale", "weight_scales", "weight_scale_inv",
     "input_scale", "input_scales", "input_scale_inv",
-    "weight_global_scale", "input_global_scale",
+    "global_scale", "weight_global_scale", "input_global_scale", "output_global_scale",
     "activation_scale", "activation_scales", "activation_scale_inv",
-    "output_scale", "output_scale_inv",
+    "output_scale", "output_scales", "output_scale_inv",
     "k_scale", "v_scale", "q_scale", "scale_inv",
     "weight_zero_point", "input_zero_point", "zero_point", "qzeros",
 })
