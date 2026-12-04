@@ -153,9 +153,11 @@ def test_intake_refuses_non_object_text_config(tmp_path, capsys):
 def test_cpu_preflight_uses_real_tp2_entry_point(tmp_path, capsys):
     root = tmp_path / "source"
     checkpoint(root)
+    (root / "tokenizer-compat").mkdir()
     out = tmp_path / "out"
     run = cli("--checkpoint", root, "--output", out, "--bf16-tp2-preflight",
-              "--runtime-image", "image:explicit", "--runtime-gpus", "all", capsys=capsys)
+              "--runtime-image", "image:explicit", "--runtime-gpus", "all",
+              "--tokenizer-subdir", "tokenizer-compat", capsys=capsys)
     assert run.returncode == 0, run.stderr + run.stdout
     report = json.loads((out / "intake.json").read_text())
     check = report["bf16_tp2"]
@@ -165,6 +167,8 @@ def test_cpu_preflight_uses_real_tp2_entry_point(tmp_path, capsys):
     assert command[command.index("--tensor-parallel-size") + 1] == "2"
     assert command[command.index("--dtype") + 1] == "bfloat16"
     assert "/source/tools/vllm_prompt_smoke.py" in command
+    assert check["preflight"]["llm_kwargs"]["trust_remote_code"] is False
+    assert check["preflight"]["llm_kwargs"]["tokenizer"] == "/model/tokenizer-compat"
     assert report["native_serving_qualified"] is False
 
 

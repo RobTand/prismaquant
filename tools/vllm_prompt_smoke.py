@@ -10,6 +10,7 @@ from pathlib import Path
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--tokenizer", help="Use a local tokenizer directory for this checkpoint.")
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument("--dtype", default="auto")
     parser.add_argument("--distributed-executor-backend", choices=("mp", "ray"))
@@ -34,7 +35,7 @@ def main() -> int:
     t0 = time.time()
     kwargs = {
         "model": args.model,
-        "trust_remote_code": True,
+        "trust_remote_code": False,
         "enforce_eager": not args.no_enforce_eager,
         "max_model_len": args.max_model_len,
         "gpu_memory_utilization": args.gpu_memory_utilization,
@@ -42,6 +43,8 @@ def main() -> int:
         "tensor_parallel_size": args.tensor_parallel_size,
         "dtype": args.dtype,
     }
+    if args.tokenizer:
+        kwargs["tokenizer"] = args.tokenizer
     if args.distributed_executor_backend:
         kwargs["distributed_executor_backend"] = args.distributed_executor_backend
     if args.quantization:
