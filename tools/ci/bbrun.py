@@ -1491,15 +1491,14 @@ def environment_selftest():
             assert value not in json.dumps(environment)
 
     check_environment(child_env(polluted))
-    args = argparse.Namespace(repo='https://github.com/RobTand/prismabuild', commit='a' * 40,
-                              branch='prismabuild-2667', timeout=10, mode='bazel',
-                              command=['bazel', 'test', '//tests:test_core', '--config=remote', '--jobs=16'])
-    bazel_request = build_run_request(args)
-    args.mode = 'step'
-    args.command = ['python3', '-m', 'pytest', 'tests/test example.py']
-    # Generating a step must not interpolate any local credential or env value.
+    source = ['--repo', 'https://github.com/RobTand/prismabuild', '--commit', 'a' * 40,
+              '--branch', 'prismabuild-2667', '--']
+    # Generating a request must not interpolate any local credential or env value.
     with patch.dict(os.environ, polluted, clear=True):
-        step_request = build_run_request(args)
+        bazel_request = build_run_request(parse_args(['test', *source,
+            'bazel', 'test', '//tests:test_core', '--config=remote', '--jobs=16']))
+        step_request = build_run_request(parse_args(['step', *source,
+            'python3', '-m', 'pytest', 'tests/test example.py']))
     for request in (bazel_request, step_request):
         text = json.dumps(request)
         argv = shlex.split(request['steps'][0]['run'])
