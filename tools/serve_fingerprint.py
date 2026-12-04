@@ -1217,48 +1217,53 @@ def _decode_proc_address(value: str, family: str) -> str | None:
         return None
 
 
+def _tcp_listen_rows() -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for family, path in (("ipv4", Path("/proc/net/tcp")), ("ipv6", Path("/proc/net/tcp6"))):
+        try:
+            table = path.read_text(encoding="ascii")
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"unreadable TCP table {path}: {exc}") from exc
+        header, _, body = table.partition("\n")
+        columns = header.split()
+        if (not table.endswith("\n") or columns[:2] != ["sl", "local_address"]
+                or columns[2:3] not in (["rem_address"], ["remote_address"])
+                or columns[3:12] != "st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode".split()):
+            raise ValueError(f"incomplete TCP table {path}")
+        for line in body.splitlines():
+            fields = line.split()
+            if (len(fields) < 10 or not fields[0].endswith(":")
+                    or not re.fullmatch(r"[0-9A-F]{2}", fields[3]) or not fields[9].isdecimal()):
+                raise ValueError(f"incomplete TCP row in {path}")
+            if fields[3] != "0A":
+                continue
+            address_hex, separator, port_hex = fields[1].partition(":")
+            address = _decode_proc_address(address_hex, family)
+            if address is None or not separator or not re.fullmatch(r"[0-9A-F]{4}", port_hex):
+                raise ValueError(f"incomplete TCP listener in {path}")
+            rows.append({"family": family, "address": address, "port": int(port_hex, 16),
+                         "socket_inode": fields[9]})
+    rows.sort(key=lambda row: (row["family"], row["address"], row["port"], row["socket_inode"]))
+    return rows
+
+
 def process_tcp_listeners(pids: Sequence[int]) -> dict[str, Any]:
     """TCP LISTEN sockets actually held by the inspected process set."""
     owners, unreadable_pids = _process_socket_inodes(pids)
-    rows: list[dict[str, Any]] = []
-    sources = ((Path("/proc/net/tcp"), "ipv4"), (Path("/proc/net/tcp6"), "ipv6"))
-    tables_readable = True
-    for path, family in sources:
-        try:
-            lines = path.read_text(encoding="ascii").splitlines()[1:]
-        except Exception:
-            tables_readable = False
-            continue
-        for line in lines:
-            fields = line.split()
-            if len(fields) < 10 or fields[3] != "0A":
-                continue
-            address_hex, separator, port_hex = fields[1].partition(":")
-            inode = fields[9]
-            if not separator or inode not in owners:
-                continue
-            address = _decode_proc_address(address_hex, family)
-            try:
-                port = int(port_hex, 16)
-            except ValueError:
-                continue
-            if address is None or not 0 < port <= 65535:
-                continue
-            rows.append(
-                {
-                    "family": family,
-                    "address": address,
-                    "port": port,
-                    "socket_inode": inode,
-                    "pids": sorted(owners[inode]),
-                }
-            )
-    rows.sort(key=lambda row: (row["family"], row["address"], row["port"], row["socket_inode"]))
+    try:
+        rows = _tcp_listen_rows()
+        tables_readable = True
+    except ValueError:
+        rows = []
+        tables_readable = False
     return {
         "schema": "prismaquant.server_tcp_listeners/1",
         "tables_readable": tables_readable,
         "unreadable_pids": unreadable_pids,
-        "listeners": rows,
+        "listeners": [
+            {**row, "pids": sorted(owners[row["socket_inode"]])}
+            for row in rows if row["socket_inode"] in owners
+        ],
     }
 
 
@@ -2532,29 +2537,29 @@ def listener_origin_matches(base_url: str, listener: Mapping[str, Any]) -> bool:
 
 
 def _listening_socket_inodes_for_port(port: int) -> set[str] | None:
-    """Read live TCP LISTEN socket inodes for ``port`` from ``/proc/net/tcp*`` (zero ``/proc/*/fd`` reads)."""
-    found: set[str] = set()
-    any_readable = False
-    for path in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
-        try:
-            lines = path.read_text(encoding="ascii").splitlines()[1:]
-        except OSError:
-            continue
-        any_readable = True
-        for line in lines:
-            fields = line.split()
-            if len(fields) < 10 or fields[3] != "0A":
-                continue
-            _addr_hex, sep, port_hex = fields[1].partition(":")
-            if not sep:
-                continue
-            try:
-                row_port = int(port_hex, 16)
-            except ValueError:
-                continue
-            if row_port == port:
-                found.add(fields[9])
-    return found if any_readable else None
+    try:
+        return {row["socket_inode"] for row in _tcp_listen_rows() if row["port"] == port}
+    except ValueError:
+        return None
+
+
+def live_listener_process_tree(listener):
+    """Discover listener owners and their descendants in the current PID namespace."""
+    port = listener["launch_port"]
+    rows = [row for row in _tcp_listen_rows() if row["port"] == port]
+    owners, unreadable = _process_socket_inodes(_proc_pids())
+    live = {row["socket_inode"]: sorted(owners.get(row["socket_inode"], ())) for row in rows}
+    recorded = {str(row["socket_inode"]): row.get("pids") for row in listener["listeners"]
+                if row.get("port") == port}
+    if not live or not all(live.values()) or live != recorded:
+        raise ValueError("live TCP listener owners differ from the serve manifest or are unreadable")
+    owner_pids = {pid for group in live.values() for pid in group}
+    pids = owner_pids | {child for pid in owner_pids for child in descendant_process_pids(pid)}
+    if pids.intersection(unreadable):
+        raise ValueError("live listener process tree contains unreadable PIDs")
+    if _listening_socket_inodes_for_port(port) != live.keys():
+        raise ValueError("live TCP listener set changed during owner discovery")
+    return {"listeners": rows}, owner_pids, sorted(pids)
 
 
 def verify_live_listener_session(
@@ -2620,7 +2625,7 @@ def verify_live_listener_session(
         return "serve_manifest.json listener_binding records no listening socket inode"
     live_inodes = _listening_socket_inodes_for_port(launch_port)
     if live_inodes is None:
-        return "live server session is unverifiable: /proc/net/tcp is unreadable"
+        return "live server session is unverifiable: a required TCP table is unreadable or incomplete"
     if not live_inodes & recorded_inodes:
         return f"recorded TCP listener socket on port {launch_port} is no longer bound"
     if require_complete_listener_set and live_inodes != recorded_inodes:

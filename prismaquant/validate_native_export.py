@@ -501,7 +501,16 @@ def _verify_loaded_engine_binding(llm, view, spec):
 
     def check_model(model, label):
         check_path(getattr(model, "model", None), label)
-        for name in ("tokenizer", "hf_config_path", "model_weights"):
+        tokenizer = getattr(model, "tokenizer", None)
+        if not isinstance(tokenizer, str) or not tokenizer or not Path(tokenizer).is_absolute():
+            raise ValueError(f"resolved vLLM {label} tokenizer differs from the verified load view")
+        try:
+            info = Path(tokenizer).stat()
+        except OSError as exc:
+            raise ValueError(f"resolved vLLM {label} tokenizer differs from the verified load view") from exc
+        if view.snapshot["root_identity"] != {"device": info.st_dev, "inode": info.st_ino}:
+            raise ValueError(f"resolved vLLM {label} tokenizer differs from the verified load view")
+        for name in ("hf_config_path", "model_weights"):
             value = getattr(model, name, None)
             if value is not None and (name != "model_weights" or value != ""):
                 check_path(value, f"{label} {name}")
@@ -513,6 +522,9 @@ def _verify_loaded_engine_binding(llm, view, spec):
     if (resolved is None) != (spec is None):
         raise ValueError("resolved vLLM speculative configuration differs from the request")
     if resolved is not None:
+        for name in ("method", "num_speculative_tokens"):
+            if name in spec and getattr(resolved, name, None) != spec[name]:
+                raise ValueError(f"resolved vLLM speculative {name} differs from the request")
         target = getattr(resolved, "target_model_config", None)
         if target is not None:
             check_model(target, "speculative target model")
@@ -561,7 +573,8 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, enforce_ea
             from .shipcard import load_shipcard
 
             config_sha256 = bytes_sha256hex(view.snapshot["config_bytes"])
-            if load_shipcard(model_dir / "shipcard.json").get("model_sha") != model_sha:
+            card_path = getattr(args, "shipcard", None) or model_dir / "shipcard.json"
+            if load_shipcard(card_path).get("model_sha") != model_sha:
                 raise ValueError("artifact identity differs from its shipcard before the graph smoke")
         from vllm import LLM, SamplingParams
 

@@ -71,6 +71,7 @@ Stdlib only, no torch: the CLI must run anywhere the artifact is reachable.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -81,7 +82,7 @@ import re
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -446,8 +447,9 @@ _WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".pqcb")
 
 
 def _is_load_evidence(name, rel):
-    return (name == SHIPCARD_FILENAME or name.startswith(".shipcard.")
-            or (rel == name and (_is_shipcard_stage_name(name) or is_route_census_evidence_file(name))))
+    return rel == name and (
+        name == SHIPCARD_FILENAME or _is_shipcard_stage_name(name) or is_route_census_evidence_file(name)
+    )
 
 
 def _artifact_entries(dir_fd: int, *, allow_symlinks: bool = False, prefix: str = ""):
@@ -483,7 +485,7 @@ def _artifact_entries(dir_fd: int, *, allow_symlinks: bool = False, prefix: str 
 def _aux_entries(dir_fd: int, root: Path, excluded: set[str], *, allow_symlinks: bool = False):
     for parent, name, rel, st in _artifact_entries(dir_fd, allow_symlinks=allow_symlinks):
         _require_not_shipcard_stage(root / rel, root)
-        if (stat.S_ISREG(st.st_mode) and name not in excluded and not name.startswith(".shipcard.")
+        if (stat.S_ISREG(st.st_mode) and name not in excluded
                 and not is_route_census_evidence_file(rel)
                 and not name.endswith((".safetensors", ".pqcb"))):
             yield parent, name, rel, st
@@ -498,13 +500,8 @@ def _load_entries(dir_fd: int):
         yield parent, name, rel, st
 
 
-def _load_signatures(dir_fd: int, *, include_ctime: bool = False):
-    return {rel: stat_signature(st)[:5 if include_ctime else 4] for _, _, rel, st in _load_entries(dir_fd)
-            if stat.S_ISREG(st.st_mode)}
-
-
-def _load_file_identities(signatures):
-    return {rel: sig[:4] for rel, sig in signatures.items()}
+def _load_signatures(dir_fd: int):
+    return {rel: stat_signature(st) for _, _, rel, st in _load_entries(dir_fd)}
 
 
 def _walk_dir_fd_auxiliary(
@@ -570,7 +567,7 @@ def _auxiliary_files(root: Path, excluded: set[str]):
         if path.parent != root and path.name.endswith(_WEIGHT_SUFFIXES) and path.is_file():
             raise ValueError(f"nested weight container is unsupported: {path.relative_to(root)}")
         if (not (path.parent == root and is_route_census_evidence_file(path.name))
-                and path.is_file() and path.name not in excluded and not path.name.startswith(".shipcard.")
+                and path.is_file() and path.name not in excluded
                 and path.suffix not in {".safetensors", ".pqcb"}):
             yield path
 
@@ -746,7 +743,7 @@ def _reference_model_sha(
         if frozen_files is not None:
             for rel, info in sorted(frozen_files.items()):
                 name = PurePosixPath(rel).name
-                if (name in excluded or name.startswith(".shipcard.") or is_route_census_evidence_file(rel)
+                if (name in excluded or is_route_census_evidence_file(rel)
                         or PurePosixPath(name).suffix in {".safetensors", ".pqcb"}):
                     continue
                 if rel in absent_auxiliary:
@@ -959,7 +956,7 @@ def open_checkpoint_snapshot(
     try:
         if verify_weight_content and (frozen_files is not None or allow_symlinks):
             raise ValueError("direct weight verification requires a real checkpoint directory")
-        load_files = _load_signatures(directory_fd, include_ctime=True) if verify_weight_content else None
+        load_files = _load_signatures(directory_fd) if verify_weight_content else None
         cfg_entry = _read_top_file_bytes(
             opened_root,
             "config.json",
@@ -1098,8 +1095,7 @@ def open_checkpoint_snapshot(
                 return []
             return [f"{root}: {filename} appeared during snapshot"]
 
-        def check_unchanged(*, recheck_ctime: bool = True) -> list[str]:
-            nonlocal load_files
+        def check_unchanged() -> list[str]:
             drift: list[str] = []
             try:
                 current_root = (
@@ -1115,18 +1111,7 @@ def open_checkpoint_snapshot(
                 ):
                     drift.append(f"checkpoint directory changed during snapshot: {root}")
             if load_files is not None and identity_error is None:
-                current = _load_signatures(directory_fd, include_ctime=True)
-                if current != load_files and not drift:
-                    if recheck_ctime and _load_file_identities(current) == _load_file_identities(load_files):
-                        # Hardlink changes also update ctime. Check bytes when ctime alone differs.
-                        with open_checkpoint_snapshot(root, require_weight_manifest=require_weight_manifest,
-                                                      verify_weight_content=True) as fresh:
-                            if (fresh["root_identity"] == root_identity
-                                    and fresh["load_signatures"] == _load_file_identities(load_files)
-                                    and fresh["load_content_sha256"] == load_content_sha256
-                                    and not fresh["check_unchanged"](recheck_ctime=False)):
-                                load_files = current
-                                return []
+                if not drift and _load_signatures(directory_fd) != load_files:
                     drift.append(f"{root}: load files changed during snapshot")
                 return drift
             drift.extend(
@@ -1207,11 +1192,11 @@ def open_checkpoint_snapshot(
             "dir_fd": directory_fd,
             "identity_error": identity_error,
             "load_content_sha256": load_content_sha256,
-            "load_signatures": _load_file_identities(load_files) if load_files is not None else None,
+            "load_signatures": load_files,
             "check_unchanged": check_unchanged,
             "load_stat_sha256": lambda: _load_stat_sha256(
                 root_identity,
-                _load_file_identities(load_files) if load_files is not None else [identity_signatures, weight_stats, manifest_stat],
+                load_files if load_files is not None else [identity_signatures, weight_stats, manifest_stat],
                 check_unchanged,
             ),
         }
@@ -1239,7 +1224,7 @@ def _check_load_directory(path: Path, identity):
         raise ValueError(f"checkpoint directory changed during snapshot: {path}")
 
 
-_LOAD_VIEW_LOCATION = "use a private 0700 PQ_LOAD_VIEW_DIR on the same device"
+_LOAD_VIEW_LOCATION = "use a private 0700 PQ_LOAD_VIEW_DIR"
 
 
 def _require_protected_path_chain(path: Path, *, as_parent: bool = False) -> os.stat_result:
@@ -1261,35 +1246,124 @@ def _require_protected_path_chain(path: Path, *, as_parent: bool = False) -> os.
     return info
 
 
+_MOUNTINFO_ESCAPES = {b"040": b" ", b"011": b"\t", b"012": b"\n", b"134": b"\\"}
+
+
+def _is_mountpoint(path: Path, *, mountinfo_path: Path = Path("/proc/self/mountinfo")) -> bool:
+    if os.path.ismount(path):
+        return True
+    target = os.fsencode(path.absolute())
+    try:
+        for line in mountinfo_path.read_bytes().splitlines():
+            fields = line.split()
+            if len(fields) >= 10 and re.sub(
+                rb"\\(040|011|012|134)", lambda match: _MOUNTINFO_ESCAPES[match[1]], fields[4]
+            ) == target:
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def _is_read_only_mount(path: Path, fd: int) -> bool:
-    return os.path.ismount(path) and bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY)
+    return bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY) and _is_mountpoint(path)
 
 
-def _require_load_view_root(path: Path, fd: int, identity) -> None:
+def _require_load_view_root(path: Path, fd: int, identity) -> bool:
     info = _require_protected_path_chain(path)
     _check_load_directory(path, identity)
-    if os.path.ismount(path):
-        if os.fstatvfs(fd).f_flag & os.ST_RDONLY:
-            return
-    elif info.st_uid == os.geteuid() and not info.st_mode & 0o077:
-        return
+    if _is_read_only_mount(path, fd):
+        return False
+    if info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o500:
+        return True
     raise ValueError(f"load view directory must be private or a read-only mount. {_LOAD_VIEW_LOCATION}")
 
 
-def load_view_stat_sha256(path: Path, identity, *, expected_files=None) -> str:
+def load_view_stat_sha256(path: Path, identity) -> str:
     """Verify the live directory identity and return its current file stat digest."""
     fd, opened = _open_artifact_directory(path)
     try:
         if opened != identity:
             raise ValueError(f"load view directory identity differs: {path}")
-        _require_load_view_root(path, fd, identity)
+        private = _require_load_view_root(path, fd, identity)
+        root_stat = stat_signature(os.fstat(fd)) if private else None
         signatures = _load_signatures(fd)
-        _require_load_view_root(path, fd, identity)
-        if expected_files is not None and signatures != expected_files:
-            raise ValueError("live load view file stats differ from the checkpoint")
-        return _load_signatures_sha256(identity, signatures)
+        if (_require_load_view_root(path, fd, identity) != private
+                or (private and stat_signature(os.fstat(fd)) != root_stat)):
+            raise ValueError(f"load view directory changed during snapshot: {path}")
+        return _load_signatures_sha256(identity, [root_stat, signatures])
     finally:
         os.close(fd)
+
+
+_COPY_FALLBACK_ERRORS = {errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS}
+
+
+def _materialize_load_file(parent_fd, name, rel, expected, dest_fd, dest_device):
+    with ExitStack() as stack:
+        src, opened = _open_regular_nofollow(parent_fd, name)
+        stack.callback(os.close, src)
+        if stat_signature(opened) != expected:
+            raise ValueError(f"{rel}: source load file changed before copying")
+        dst = os.open(rel, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                      0o600, dir_fd=dest_fd)
+        stack.callback(os.close, dst)
+        cloned = False
+        if opened.st_dev == dest_device:
+            try:
+                fcntl.ioctl(dst, 0x40049409, src)  # FICLONE
+                cloned = True
+            except OSError as exc:
+                if exc.errno not in _COPY_FALLBACK_ERRORS:
+                    raise
+        if not cloned:
+            remaining = opened.st_size
+            try:
+                while remaining:
+                    copied = os.copy_file_range(src, dst, min(remaining, 16 << 20))
+                    if not copied:
+                        break
+                    remaining -= copied
+            except OSError as exc:
+                if exc.errno not in _COPY_FALLBACK_ERRORS:
+                    raise
+                with os.fdopen(os.dup(src), "rb") as reader, os.fdopen(os.dup(dst), "wb") as writer:
+                    while remaining:
+                        chunk = reader.read(min(remaining, 1 << 20))
+                        if not chunk:
+                            break
+                        writer.write(chunk)
+                        remaining -= len(chunk)
+        if os.fstat(dst).st_size != opened.st_size or stat_signature(os.fstat(src)) != expected:
+            raise ValueError(f"{rel}: source load file changed while copying")
+        os.fchmod(dst, 0o400)
+
+
+@contextmanager
+def _private_load_view(source_fd, source_files, parent):
+    with TemporaryDirectory(prefix=".pq-load-view-", dir=parent) as guard:
+        path = Path(guard) / "view"
+        path.mkdir(mode=0o700)
+        directories = [path]
+        try:
+            dest_fd, dest_identity = _open_artifact_directory(path)
+            try:
+                for parent_fd, name, rel, st in _load_entries(source_fd):
+                    if stat.S_ISDIR(st.st_mode):
+                        os.mkdir(rel, 0o700, dir_fd=dest_fd)
+                        directories.append(path / rel)
+                    else:
+                        _materialize_load_file(parent_fd, name, rel, source_files.get(rel),
+                                               dest_fd, dest_identity["device"])
+            finally:
+                os.close(dest_fd)
+            for directory in reversed(directories):
+                directory.chmod(0o500)
+            yield path
+        finally:
+            for directory in directories:
+                with suppress(FileNotFoundError, NotImplementedError):
+                    os.chmod(directory, 0o700, follow_symlinks=False)
 
 
 @dataclass(frozen=True)
@@ -1303,50 +1377,39 @@ class VerifiedLoadView:
 
 @contextmanager
 def open_verified_load_view(model_dir: str | os.PathLike, *, require_weight_manifest: bool = False):
-    """Hold a private hardlink view for the engine and verify the bytes it can load."""
+    """Verify a read-only load view and hold it until the engine finishes."""
     source = Path(model_dir).absolute()
     source_fd, source_identity = _open_artifact_directory(source)
     try:
-        root = source
-        _check_load_directory(root, source_identity)
+        _check_load_directory(source, source_identity)
+        source_files = _load_signatures(source_fd)
         with ExitStack() as stack:
-            path = root
-            if not _is_read_only_mount(root, source_fd):
-                parent = Path(os.environ.get("PQ_LOAD_VIEW_DIR") or root.parent).absolute()
-                parent_stat = _require_protected_path_chain(parent, as_parent=True)
-                if parent.is_relative_to(root) or parent_stat.st_dev != source_identity["device"]:
+            path = source
+            if not _is_read_only_mount(source, source_fd):
+                parent = Path(os.environ.get("PQ_LOAD_VIEW_DIR") or source.parent).absolute()
+                _require_protected_path_chain(parent, as_parent=True)
+                if parent.is_relative_to(source):
                     raise ValueError(f"load view parent must be outside the checkpoint. {_LOAD_VIEW_LOCATION}")
-                guard = Path(stack.enter_context(TemporaryDirectory(prefix=".pq-load-view-", dir=parent)))
-                path = guard / "view"
-                path.mkdir(mode=0o700)
-                dest_fd, _ = _open_artifact_directory(path)
-                try:
-                    for parent_fd, name, rel, st in _load_entries(source_fd):
-                        if stat.S_ISDIR(st.st_mode):
-                            os.mkdir(rel, 0o700, dir_fd=dest_fd)
-                        else:
-                            os.link(name, rel, src_dir_fd=parent_fd, dst_dir_fd=dest_fd,
-                                    follow_symlinks=False)
-                finally:
-                    os.close(dest_fd)
-            _require_protected_path_chain(path)
+                path = stack.enter_context(_private_load_view(source_fd, source_files, parent))
 
+            private_root_stat = stat_signature(path.lstat()) if path != source else None
             snapshot = stack.enter_context(open_checkpoint_snapshot(
                 path, require_weight_manifest=require_weight_manifest, verify_weight_content=True,
             ))
             check_checkpoint_load_config(snapshot)
-            source_files = snapshot["load_signatures"]
             source_stat_sha256 = _load_signatures_sha256(source_identity, source_files)
             view_id = snapshot["root_identity"]
-            view_fd = snapshot["dir_fd"]
-            stat_sha256 = snapshot["load_stat_sha256"]()
+            stat_sha256 = load_view_stat_sha256(path, view_id)
+            snapshot["load_stat_sha256"]()
+            if private_root_stat is not None and stat_signature(path.lstat()) != private_root_stat:
+                raise ValueError(f"load view directory changed while hashing: {path}")
 
             def check_unchanged():
-                _require_load_view_root(path, view_fd, view_id)
-                snapshot["load_stat_sha256"]()
+                if load_view_stat_sha256(path, view_id) != stat_sha256:
+                    raise ValueError(f"{path}: load files changed during snapshot")
                 _check_load_directory(source, source_identity)
                 if _load_signatures(source_fd) != source_files:
-                    raise ValueError(f"{root}: load files changed during snapshot")
+                    raise ValueError(f"{source}: load files changed during snapshot")
 
             check_unchanged()
             yield VerifiedLoadView(path, snapshot, stat_sha256, source_stat_sha256, check_unchanged)
@@ -1787,26 +1850,29 @@ def _current_safetensors_names(directory_fd: int) -> list[str]:
 
 
 def _open_regular_nofollow(
-    directory_fd: int,
-    name: str,
+    directory_fd: int | None,
+    name: str | os.PathLike,
     *,
     allow_symlinks: bool = False,
+    kind: str = "weight container",
 ) -> tuple[int, os.stat_result]:
     # O_NONBLOCK: opening a FIFO must not wait for a writer; fstat then refuses it.
     flags = (
         os.O_RDONLY
         | getattr(os, "O_CLOEXEC", 0)
         | (0 if allow_symlinks else getattr(os, "O_NOFOLLOW", 0))
-        | os.O_NONBLOCK
+        | getattr(os, "O_NONBLOCK", 0)
     )
     try:
         fd = os.open(name, flags, dir_fd=directory_fd)
     except OSError as exc:
-        raise ValueError(f"cannot safely open weight container {name!r}: {exc}") from exc
+        if directory_fd is None:
+            raise
+        raise ValueError(f"cannot safely open {kind} {name!r}: {exc}") from exc
     opened = os.fstat(fd)
     if not stat.S_ISREG(opened.st_mode):
         os.close(fd)
-        raise ValueError(f"weight container is not a regular file: {name!r}")
+        raise ValueError(f"{kind} is not a regular file: {name!r}")
     return fd, opened
 
 
@@ -2821,7 +2887,9 @@ def _publish_shipcard(out: Path, card: Mapping[str, Any], *,
 
 
 def load_shipcard(path: str | os.PathLike) -> dict[str, Any]:
-    card = json.loads(Path(path).read_text())
+    fd, _ = _open_regular_nofollow(None, path, allow_symlinks=True, kind="shipcard")
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        card = json.load(handle)
     if not isinstance(card, dict) or "slots" not in card:
         raise ValueError(f"not a shipcard: {path}")
     return card

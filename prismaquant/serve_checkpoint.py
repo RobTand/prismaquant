@@ -18,6 +18,7 @@ from .checkpoint_identity import (
 from .shipcard import load_view_stat_sha256, open_verified_load_view
 
 CHECKPOINT_LOAD_ENV = "PQ_CHECKPOINT_LOAD"
+_EXECUTOR_BACKEND = "--distributed-executor-backend"
 _SERVE_VALUE_FLAGS = frozenset("""
     --served-model-name --host --port --max-model-len --max-num-seqs --max-num-batched-tokens
     --gpu-memory-utilization --swap-space --cpu-offload-gb --tensor-parallel-size -tp
@@ -45,8 +46,11 @@ def _check_serve_flags(args):
             if (not value or value.startswith("@") or (not equals and value.startswith("-")
                                                        and re.fullmatch(r"-\d+(?:\.\d+)?", value) is None)):
                 raise ValueError(f"invalid value for serve option {flag}")
+            if flag == _EXECUTOR_BACKEND and value not in {"mp", "uni"}:
+                raise ValueError(f"{flag} requires a local backend (mp or uni)")
         elif equals:
             raise ValueError(f"serve option {flag} takes no value")
+    return seen
 
 
 def checkpoint_load_binding(view, vllm_args):
@@ -66,7 +70,7 @@ def checkpoint_load_binding(view, vllm_args):
 def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, checkpoint_snapshot):
     """Read the pre-load binding from the processes that serve this endpoint."""
     from tools.serve_fingerprint import (
-        MANIFEST_SCHEMA, _read_cmdline, descendant_process_pids, find_server_pids, listener_binding,
+        MANIFEST_SCHEMA, _read_cmdline, descendant_process_pids, listener_binding, live_listener_process_tree,
         models_endpoint_binding_identity, query_models_endpoint_binding, server_environment_snapshot,
         verify_live_listener_session, vllm_serve_argv,
     )
@@ -78,7 +82,7 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, ch
     session_error = verify_live_listener_session(manifest, base_url=base_url, require_complete_listener_set=True)
     if session_error is not None:
         raise ValueError(session_error)
-    pids = find_server_pids()
+    listeners, owners, pids = live_listener_process_tree(manifest["listener_binding"])
     if pids != sorted(row["pid"] for row in manifest["processes"]):
         raise ValueError("live vLLM serving process set differs from the serve manifest")
     env = server_environment_snapshot(pids, names=(CHECKPOINT_LOAD_ENV, *FORBIDDEN_LOAD_ENV_VARS))
@@ -100,17 +104,17 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, ch
     if (not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv)
             or argv[:3] != ["vllm", "serve", str(view_root)]):
         raise ValueError("engine-load binding has no verified vLLM serve argv")
-    _check_serve_flags(argv[3:])
+    if _EXECUTOR_BACKEND not in _check_serve_flags(argv[3:]):
+        raise ValueError("engine-load binding has no explicit local executor backend")
     commands = {pid: command for pid in pids if (command := vllm_serve_argv(_read_cmdline(pid))) is not None}
     if list(commands.values()) != [argv]:
         raise ValueError("live vLLM serve argv differs from the engine-load binding")
     api_pid = next(iter(commands))
-    listener = listener_binding(argv, manifest["listener_binding"], base_url=base_url)
-    owners = {pid for row in listener["listeners"] for pid in row.get("pids", ())}
-    if not owners or not owners <= {api_pid, *descendant_process_pids(api_pid)}:
+    listener_binding(argv, listeners, base_url=base_url)
+    if not owners <= {api_pid, *descendant_process_pids(api_pid)}:
         raise ValueError("live vLLM serve command differs from the listener process tree")
     view_identity = binding.get("load_view_dir_identity")
-    view_stats = load_view_stat_sha256(view_root, view_identity, expected_files=checkpoint_snapshot["load_signatures"])
+    view_stats = load_view_stat_sha256(view_root, view_identity)
     if view_stats != binding.get("stat_sha256"):
         raise ValueError("live load view file stats differ from the engine-load binding")
     if "checkpoint_identity" in manifest and manifest["checkpoint_identity"] != identity:
@@ -173,7 +177,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     env = dict(os.environ)
     try:
-        _check_serve_flags(args.vllm_args)
+        if _EXECUTOR_BACKEND not in _check_serve_flags(args.vllm_args):
+            args.vllm_args.extend([_EXECUTOR_BACKEND, "mp"])
         check_load_environment(env)
         for name in FORBIDDEN_LOAD_ENV_VARS:
             env.pop(name, None)

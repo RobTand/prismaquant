@@ -215,7 +215,6 @@ pub fn model_shas(
         !e.dir
             && !(e.top && is_route_census_evidence(&e.name))
             && !ALWAYS_EXCLUDED.contains(&e.name.as_str())
-            && !e.name.starts_with(".shipcard.")
             && !matches!(suffix(&e.name), ".safetensors" | ".pqcb")
     };
     let needs_auxiliary = quant.is_some() || scopes.iter().any(|s| !s.native);

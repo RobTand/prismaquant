@@ -1,6 +1,8 @@
 """Native smoke observations never construct original equality-measurement evidence."""
 import copy
 import json
+import os
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
@@ -127,7 +129,10 @@ def test_native_uses_embedded_mtp(native_graph):
     assert calls[0]["speculative_config"] == spec
 
 
-@pytest.mark.parametrize("field", ["model", "tokenizer", "hf_config_path", "speculative_config", "draft", "missing"])
+@pytest.mark.parametrize("field", [
+    "model", "tokenizer", "absent tokenizer", "empty tokenizer", "hf_config_path",
+    "speculative_config", "draft", "method", "num_speculative_tokens", "missing",
+])
 def test_eager_refuses_unbound_engine_before_generation_and_route_sweep(native_graph, monkeypatch, field):
     native, args, model, config, _, _ = native_graph
     args.route_sweep_out = model.parent / "sweep.json"
@@ -144,13 +149,20 @@ def test_eager_refuses_unbound_engine_before_generation_and_route_sweep(native_g
             config.speculative_config = types.SimpleNamespace(model=str(foreign))
         elif field == "draft":
             config.speculative_config.draft_model_config.model = str(foreign)
+        elif field in {"method", "num_speculative_tokens"}:
+            setattr(config.speculative_config, field, "other" if field == "method" else 2)
+        elif field == "absent tokenizer":
+            del config.model_config.tokenizer
+        elif field == "empty tokenizer":
+            config.model_config.tokenizer = ""
         else:
             setattr(config.model_config, field, str(foreign))
 
     monkeypatch.setattr(engine, "__init__", load)
     monkeypatch.setattr(engine, "generate", lambda *args: pytest.fail("unbound generation"))
     monkeypatch.setattr(engine, "apply_model", lambda *args: pytest.fail("unbound route sweep"))
-    spec = {"model": str(model), "num_speculative_tokens": 1} if field == "draft" else None
+    spec = ({"model": str(model), "method": "draft_model", "num_speculative_tokens": 1}
+            if field in {"draft", "method", "num_speculative_tokens"} else None)
     failed = native._run_arm(args, model, spec, enforce_eager=True)
     assert not failed["passed"] and "resolved vLLM" in failed["detail"]
     assert native._record_arm(args, model, spec, failed)
@@ -160,8 +172,14 @@ def test_eager_refuses_unbound_engine_before_generation_and_route_sweep(native_g
 
 @pytest.mark.parametrize(("name", "config", "reason"), [
     ("adapter_config.json", {}, "adapter_config.json"),
+    ("adapter_config.extra.json", {}, "adapter_config.extra.json"),
     ("config.json", {"base_model_name_or_path": "fixture"}, "base_model_name_or_path"),
+    ("config.json", {"configuration_files": ["config.4.40.json"]}, "configuration_files"),
+    ("config.4.40.json", {"base_model_name_or_path": "fixture"}, "config.4.40.json"),
     ("tokenizer_config.json", {"auto_map": {"AutoTokenizer": ["remote/repo--tokenizer.Test", None]}}, "auto_map"),
+    ("tokenizer_config.json", {"tokenizer_file": "../external.json"}, "tokenizer_file"),
+    ("generation_config.json", {"base_model_name_or_path": "fixture"}, "base_model_name_or_path"),
+    ("generation_config.json", {"vocab_file": "/external/vocab.json"}, "vocab_file"),
 ])
 def test_native_refuses_checkpoint_config_redirects_before_engine_load(native_graph, name, config, reason):
     native, args, model, _, _, calls = native_graph
@@ -171,28 +189,75 @@ def test_native_refuses_checkpoint_config_redirects_before_engine_load(native_gr
     assert reason in failed["detail"]
 
 
-def test_native_refuses_an_in_place_view_write(native_graph, monkeypatch):
+def test_native_accepts_local_config_references_and_resolved_draft(native_graph):
+    native, args, model, _, _, _ = native_graph
+    (model / "tokenizer.json").write_text("{}")
+    (model / "tokenizer_config.json").write_text('{"tokenizer_file":"tokenizer.json"}')
+    spec = {"model": str(model), "method": "draft_model", "num_speculative_tokens": 1}
+    result = native._run_arm(args, model, spec, enforce_eager=True)
+    assert result["passed"], result
+
+
+@pytest.mark.parametrize("changed_tree", ["source", "view"])
+def test_native_engine_uses_private_bytes_and_refuses_restored_changes(native_graph, monkeypatch, changed_tree):
+    from prismaquant import shipcard
+
     native, args, model, _, _, _ = native_graph
     engine = sys.modules["vllm"].LLM
     generate = engine.generate
     load = engine.__init__
+    original = (model / "model.safetensors").read_bytes()
+    observed = []
+    changed = set()
+    signature = shipcard.stat_signature
+
+    def changed_signature(info):
+        sig = signature(info)
+        # Keep the change observable on file systems with coarse timestamps.
+        return (*sig[:4], -1) if sig[:2] in changed else sig
+
+    monkeypatch.setattr(shipcard, "stat_signature", changed_signature)
 
     def capture_path(self, **kwargs):
         self.loaded = Path(kwargs["model"])
         load(self, **kwargs)
 
     def write_weight(self, prompts, params):
-        assert self.loaded != model
-        weights = self.loaded / "model.safetensors"
+        source_weight = model / "model.safetensors"
+        view_weight = self.loaded / source_weight.name
+        assert view_weight.stat().st_ino != source_weight.stat().st_ino
+        weights = source_weight if changed_tree == "source" else view_weight
+        before = weights.stat()
+        weights.chmod(0o600)
         with weights.open("r+b") as handle:
-            handle.write(b"X")
+            handle.write(b"X" * len(original))
+        observed.append(view_weight.read_bytes())
+        weights.write_bytes(original)
+        weights.chmod(before.st_mode & 0o777)
+        os.utime(weights, ns=(before.st_atime_ns, before.st_mtime_ns))
+        changed.add((before.st_dev, before.st_ino))
+        assert weights.read_bytes() == original and weights.stat().st_mtime_ns == before.st_mtime_ns
         return generate(self, prompts, params)
 
     monkeypatch.setattr(engine, "__init__", capture_path)
     monkeypatch.setattr(engine, "generate", write_weight)
     result = native._run_arm(args, model, None, enforce_eager=True)
+    assert observed == [original if changed_tree == "source" else b"X" * len(original)]
     assert not result["passed"] and "checkpoint_identity" not in result
     assert "load files changed" in result["detail"]
+
+
+def test_native_cli_refuses_external_fifo_shipcard(native_graph):
+    _, _, model, _, _, _ = native_graph
+    fifo = model.parent / "external.fifo"
+    os.mkfifo(fifo)
+    run = subprocess.run(
+        [sys.executable, "-m", "prismaquant.validate_native_export", "--model", str(model),
+         "--shipcard", str(fifo), "--no-flashinfer-upgrade"],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert run.returncode == 1
+    assert "shipcard is not a regular file" in run.stderr
 
 
 @pytest.mark.parametrize("eager", [True, False])

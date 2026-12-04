@@ -31256,17 +31256,27 @@ serve command uses `gridbook:0.8.6-clean-dde15e0` and runs
 `tools/measure_vllm_wikitext_ppl.py`.
 
 To fill `ship_gate`, start vLLM through `python -m prismaquant.serve_checkpoint
-<artifact> --served-model-name <name>`. The launcher hardlinks the checkpoint
-files into a private `view` directory under a private guard on the same
-filesystem. Set `PQ_LOAD_VIEW_DIR` to select the parent. The path must use
-real directories with trusted owners. A writable ancestor needs the sticky bit
-and a trusted owner for its child. A read-only mount root with a protected path
-can serve as the view. The launcher hashes the load files, checks the weight
-manifest against the shard bytes, and keeps the view until vLLM exits. It checks
-the checkpoint configuration and accepts an explicit list of vLLM options.
-Native export uses one verified view for preflight and both smoke arms. Each
-arm checks the engine's resolved model, tokenizer, configuration path, and
-speculative model before generation or route observation. After the server is ready,
+<artifact> --served-model-name <name>`. The launcher gives each load file a
+separate inode in a private directory. It uses a copy-on-write reflink where
+supported and copies the bytes otherwise. The files have mode `0400` and the
+directories have mode `0500` during the load. Set `PQ_LOAD_VIEW_DIR` to select
+a parent outside the checkpoint, on any filesystem. The path must use real
+directories with trusted owners. A writable ancestor needs the sticky bit and
+a trusted owner for its child. A protected read-only mount root can serve
+as the view. The launcher checks the read-only mount flag and uses Linux
+mountinfo to recognize bind mounts on the same filesystem.
+
+The launcher hashes the load files in the view and checks any weight
+manifest against the shard bytes. It keeps the view until vLLM exits.
+It refuses alternate configuration files, adapter configurations, and
+external config redirects. It accepts only the `mp` and `uni` distributed
+executor backends and passes `mp` when the command omits the option.
+Native export uses one verified view for
+preflight and both smoke arms. Each arm checks the resolved model,
+required tokenizer, configuration path, and speculative settings before
+generation or route observation. Shipcard reads check for a regular file
+before reading, so a FIFO cannot block the graph smoke or slot updates.
+After the server is ready,
 write the live fingerprint with `tools/serve_fingerprint.py write` and
 `--base-url`. Write the fingerprint outside the checkpoint directory.
 Run `python -m prismaquant.serve_checkpoint validate` in the server's PID namespace with
@@ -31274,14 +31284,14 @@ Run `python -m prismaquant.serve_checkpoint validate` in the server's PID namesp
 `--artifact-dir` to give the checkpoint path inside the container.
 The validator checks the live listener and the model endpoint before and
 after the quality checks. The `/v1/models` root must be absolute and match the
-verified load view's device and inode. The validator hashes the local
-checkpoint files and checks that the live view's device, inode, size, and
-modification time for each file match the checkpoint and the launch binding.
-A change in file change time alone triggers a content check. This permits a
-second verified view to add or remove hardlinks. The validator compares the
-current vLLM process set and TCP listener sockets with the manifest. It checks
-the live `vllm serve` command against the launch binding and checks the
-environment of each serving process.
+verified load view's device and inode. The validator compares the local
+checkpoint's content digest and file stats with the launch binding. It
+checks the live view against its separate launch-time stats, including
+file change time. It reads both IPv4 and IPv6 TCP tables and refuses a
+missing, unreadable, or incomplete table. It discovers the listener owners
+and their descendants in the current PID namespace. The manifest must
+match those owners and the complete process set. The validator checks the
+live `vllm serve` command and each process's environment.
 If the fingerprint contains a checkpoint identity, it must match the launch
 identity. The load stats permit shipcard and census evidence updates. The
 report retains the launch identity, and the fill checks it against the card

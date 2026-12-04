@@ -386,6 +386,45 @@ needs_engine = pytest.mark.skipif(not os.environ.get(shipcard_rs.ENGINE), reason
 
 
 @needs_engine
+def test_hidden_checkpoint_files_bind_load_snapshot_and_rust_identity(tmp_path):
+    engine = os.environ[shipcard_rs.ENGINE]
+    root = tmp_path / "checkpoint"
+    root.mkdir()
+    (root / "model.safetensors").write_bytes(b"regular shard")
+    (root / ".shipcard.extra.safetensors").write_bytes(b"hidden shard")
+    note = root / ".shipcard.note.json"
+    note.write_text('{"revision":1}')
+
+    def rust_result(op, **options):
+        request = {"op": op, "root": str(root), "threads": 1, "int_max_str_digits": 0, **options}
+        run = subprocess.run([engine], input=json.dumps(request), text=True,
+                             capture_output=True, check=True, timeout=20)
+        reply = json.loads(run.stdout)
+        assert reply["status"] == "ok", reply
+        return reply["result"]
+
+    manifest = rust_result("weight_manifest", exact={
+        "schema": shipcard.WEIGHT_CONTENT_MANIFEST_SCHEMA, "algorithm": "sha256",
+    })
+    assert manifest["files"][".shipcard.extra.safetensors"]["sha256"] == hashlib.sha256(b"hidden shard").hexdigest()
+    weight_digest = shipcard.canonical_json_sha256(manifest, where="Rust parity")
+    models = []
+    for revision in (1, 2):
+        note.write_text(json.dumps({"revision": revision}))
+        model_digest, = rust_result("identity", scopes=[[False] * 3])
+        models.append(model_digest)
+        with (
+            shipcard.open_verified_load_view(root) as view,
+            shipcard.open_checkpoint_snapshot(root, verify_weight_content=True) as source,
+        ):
+            for snapshot in (view.snapshot, source):
+                assert snapshot["model_sha"] == model_digest
+                assert snapshot["weight_content_sha256"] == weight_digest
+            assert (view.path / note.name).read_bytes() == note.read_bytes()
+    assert models[0] != models[1]
+
+
+@needs_engine
 @pytest.mark.parametrize("ext", ["safetensors", "pqcb", "gguf"])
 def test_python_and_rust_refuse_nested_weight_containers(tmp_path, monkeypatch, ext):
     engine = os.environ[shipcard_rs.ENGINE]

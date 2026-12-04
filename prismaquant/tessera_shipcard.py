@@ -19,7 +19,6 @@ the card operations. The census, trace and contract modules load on demand.
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
 from functools import partial
 import json
 import os
@@ -421,7 +420,7 @@ def _cmd_fill_route_census(args: argparse.Namespace, *, shipcard, make_record) -
         substitute_decoders_from_contract_answer,
     )
 
-    model_dir = args.model_dir or str(Path(args.shipcard).resolve().parent)
+    model_dir = args.model_dir or str(Path(args.shipcard).parent)
     try:
         records = parse_census_json(Path(args.census).read_bytes().decode("utf-8"), where=str(args.census))
     except (OSError, ValueError) as exc:
@@ -464,20 +463,18 @@ def _cmd_fill_route_census(args: argparse.Namespace, *, shipcard, make_record) -
               "nothing.", file=sys.stderr)
         return 2
     try:
-        checkpoint = (shipcard.open_checkpoint_snapshot(Path(model_dir), verify_weight_content=True)
-                      if scoped else nullcontext())
-        with checkpoint as snapshot:
+        with shipcard.open_checkpoint_snapshot(model_dir, verify_weight_content=scoped) as snapshot:
             record = make_route_census_record(
                 make_record=make_record,
                 tool=args.tool or f"route-census:{Path(args.census).name}",
-                model_sha=card.get("model_sha") if scoped else shipcard.compute_model_sha(model_dir),
+                model_sha=card.get("model_sha") if scoped else snapshot["model_sha"],
                 priced_routes=list(args.priced_route),
                 route_records=records,
                 substitute_decoders=substitutes,
                 layer_config_json=layer_config_json,
                 build=card.get("build"),
                 model_dir=model_dir,
-                checkpoint_snapshot=snapshot,
+                checkpoint_snapshot=snapshot if scoped else None,
             )
     except (OSError, ValueError) as exc:
         print(f"[shipcard] REFUSED: {args.census} cannot be a census "

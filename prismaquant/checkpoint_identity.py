@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from pathlib import PurePosixPath
 
 from .digests import is_sha256hex
 
@@ -24,8 +25,10 @@ def check_load_environment(environment):
 
 def check_checkpoint_load_config(snapshot):
     files = snapshot["load_signatures"]
-    if "adapter_config.json" in files:
-        raise ValueError("checkpoint load override is forbidden: adapter_config.json")
+    for rel in files:
+        name = PurePosixPath(rel)
+        if name.match("config.*.json") or name.match("adapter_config*.json"):
+            raise ValueError(f"checkpoint load override is forbidden: {rel}")
 
     def external_class(value):
         if isinstance(value, (list, dict)):
@@ -38,15 +41,22 @@ def check_checkpoint_load_config(snapshot):
                 check(item)
         if isinstance(value, dict):
             for key, item in value.items():
-                if (key in {"base_model_name_or_path", "hf_config_path", "model_weights",
+                if (key == "configuration_files"
+                        or key in {"base_model_name_or_path", "hf_config_path", "model_weights",
                             "speculative_config", "speculators_config"} and item is not None
                         or key == "auto_map" and external_class(item)):
                     raise ValueError(f"checkpoint load override is forbidden: {key}")
+                if key in {"tokenizer_file", "vocab_file"} and item is not None:
+                    if (not isinstance(item, str) or not item
+                            or PurePosixPath(item).is_absolute() or ".." in PurePosixPath(item).parts
+                            or PurePosixPath(item).as_posix() not in files):
+                        raise ValueError(f"checkpoint load override is forbidden: {key}")
                 check(item)
 
     if snapshot["config_bytes"] is not None:
         check(json.loads(snapshot["config_bytes"]))
-    for name in ("tokenizer_config.json", "processor_config.json", "preprocessor_config.json"):
+    for name in ("tokenizer_config.json", "generation_config.json",
+                 "processor_config.json", "preprocessor_config.json"):
         if name in files:
             check(json.loads(snapshot["read_artifact_file"](name, max_bytes=16 * 1024 * 1024)))
 

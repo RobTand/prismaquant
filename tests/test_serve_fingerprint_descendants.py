@@ -37,7 +37,9 @@ def test_server_discovery_keeps_descendants_with_generic_process_titles(monkeypa
     assert serve_fingerprint.find_server_pids() == [27, 28, 29]
 
 
-def test_strict_listener_session_detects_an_unrecorded_listener(monkeypatch):
+@pytest.mark.parametrize("defect", ["extra listener", "unreadable ipv4", "unreadable ipv6",
+                                   "incomplete ipv4", "incomplete ipv6"])
+def test_strict_listener_session_requires_both_complete_tables(monkeypatch, defect):
     base_url = "http://127.0.0.1:8000"
     host = {"boot_id": "test-boot"}
     process = {"pid": 27, "pid_namespace": "test-pid-ns", "identity_sha256": "a" * 64}
@@ -49,12 +51,27 @@ def test_strict_listener_session_detects_an_unrecorded_listener(monkeypatch):
     monkeypatch.setattr(serve_fingerprint, "host_identity", lambda: host)
     monkeypatch.setattr(serve_fingerprint, "_readlink", lambda _: process["pid_namespace"])
     monkeypatch.setattr(serve_fingerprint, "process_identities", lambda *args, **kw: [process])
-    inodes = {"10"}
-    monkeypatch.setattr(serve_fingerprint, "_listening_socket_inodes_for_port", lambda _: inodes)
+    header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+    row = "0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 "
+    tcp = {"tcp": header + row + "10\n", "tcp6": header}
+
+    def read_tables(path, **kwargs):
+        value = tcp[path.name]
+        if value is None:
+            raise PermissionError(path)
+        return value
+
+    monkeypatch.setattr(Path, "read_text", read_tables)
     assert serve_fingerprint.verify_live_listener_session(
         manifest, base_url=base_url, require_complete_listener_set=True) is None
-    inodes.add("11")
-    assert "listener set" in serve_fingerprint.verify_live_listener_session(
+    if defect == "extra listener":
+        tcp["tcp"] += row + "11\n"
+        reason = "listener set"
+    else:
+        path = "tcp6" if defect.endswith("ipv6") else "tcp"
+        tcp[path] = None if defect.startswith("unreadable") else tcp[path] + "0: truncated\n"
+        reason = "required TCP table is unreadable or incomplete"
+    assert reason in serve_fingerprint.verify_live_listener_session(
         manifest, base_url=base_url, require_complete_listener_set=True)
 
 

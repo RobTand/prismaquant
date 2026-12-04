@@ -481,7 +481,7 @@ def test_cli_retains_full_v2_and_replays_against_card_and_model(tmp_path, monkey
         assert any(p.startswith("route.census:") for p in shipcard.verify(card, model_dir=model_dir))
 
 
-@pytest.mark.parametrize("defect", ["weight digest", "symlink"])
+@pytest.mark.parametrize("defect", ["weight digest", "symlink", "default symlink"])
 def test_scoped_census_fill_reads_weights_and_requires_real_root(tmp_path, monkeypatch, capsys, defect):
     from prismaquant.shipcard_cli import main
 
@@ -503,8 +503,11 @@ def test_scoped_census_fill_reads_weights_and_requires_real_root(tmp_path, monke
         model_dir = tmp_path / "alias"
         model_dir.symlink_to(root, target_is_directory=True)
         reason = "artifact root must be a real directory"
+    if defect == "default symlink":
+        card_path = model_dir / card_path.name
+    options = [] if defect == "default symlink" else ["--model-dir", str(model_dir)]
     assert main(["fill-route-census", str(card_path), "--census", str(census_path),
-                 "--layer-config", str(recipe_path), "--model-dir", str(model_dir)]) == 2
+                 "--layer-config", str(recipe_path), *options]) == 2
     assert reason in capsys.readouterr().err
     assert shipcard.load_shipcard(card_path)["slots"]["route.census"] is None
 
