@@ -11,7 +11,7 @@ from .pact_v2_binder import PinnedFile
 
 
 # The Rust solver and residency mapping can open process descriptors (#5489).
-SPARK_STAGES = {"solve", "replay", "capture-routes", "stage1", "wire-shard", "export-arm", "stage2", "stage4"}
+SPARK_STAGES = {"solve", "replay", "capture-routes", "capture-hessians", "stage1", "wire-shard", "export-arm", "stage2", "stage4"}
 SPARK_PLACEMENT = dict(placement="aarch64", flux_submit_args=["--requires=aarch64"],
                        allowed_hosts=["sparky", "sparklina"],
                        placement_reason="PrismaQuant #5489: the solver and residency mapping require a Spark.")
@@ -55,6 +55,12 @@ def pinned_bytes(root, record):
     return raw
 
 
+def read_tensors(base, ref):
+    from safetensors.torch import load
+
+    return load(pinned_bytes(base, ref))
+
+
 def read_pin(root, record):
     return campaign_json(pinned_bytes(root, record))
 
@@ -85,6 +91,39 @@ def captured_trace(plan, spec, base):
     return trace
 
 
+def campaign_fit_draw(plan, spec, base):
+    """Bind both the token population and its window boundaries to the producing checkpoint."""
+    import torch
+    from tessera.export import HESSIAN_IDENTITY
+    from .digests import is_sha256hex
+    from .tensor_digests import token_ids_int32_sha256
+
+    calibration = read_pin(base, spec["calibration"])
+    require(set(HESSIAN_IDENTITY) <= calibration.keys() and calibration.pop("hessian_role", "fit") == "fit",
+            "missing Hessian calibration identity or conflicting hessian_role")
+    fit = read_tensors(base, spec["fit_ids"])["input_ids"]
+    require(fit.ndim == 2 and fit.numel() and fit.dtype in (torch.int32, torch.int64)
+            and is_sha256hex(calibration["text_sha256"]) and type(calibration["fit_tokens"]) is int
+            and calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit)
+            and calibration["fit_tokens"] == fit.numel(), "Hessian calibration differs from fit IDs")
+    bindings = dict(seqlen=fit.shape[1], fit_shape=list(fit.shape), fit_ids_file_sha256=spec["fit_ids"]["sha256"],
+                    source_files_sha256=spec["source_files"]["sha256"], config_sha256=plan["config_sha256"],
+                    index_sha256=plan["index_sha256"])
+    if plan["stacks"]:
+        bindings.update(route_capture_sha256=spec["route_capture"]["sha256"],
+                        routing_traces_sha256=spec["routing_traces"]["sha256"])
+    require(all(k not in calibration or calibration[k] == v for k, v in bindings.items()),
+            "Hessian calibration conflicts with campaign bindings")
+    return fit, calibration | bindings
+
+
+def require_hessian_source(plan, expected, actual):
+    require(expected.items() <= actual.items() and actual.get("config.json") == plan["config_sha256"]
+            and actual.get(INDEX) == plan["index_sha256"]
+            and {k for k in actual if k.endswith(".safetensors")} == set(expected),
+            "Hessian checkpoint differs from pinned source files")
+
+
 def placement_layout(families):
     if len(set(families)) == 1:
         return "uniform"
@@ -102,7 +141,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def measured_environment(plan, spec, lane):
+def measured_environment(plan, spec, lane, *, capture_only=False):
     """Check the launcher image and installed packages before loading the model."""
     import os
     from importlib.metadata import version
@@ -110,7 +149,8 @@ def measured_environment(plan, spec, lane):
     if plan.get("environment") is None:
         return
     pins = spec["environment"]
-    for key, expected in plan["environment"].items():
+    for key in (("capture",) if capture_only else plan["environment"]):
+        expected = plan["environment"][key]
         require(expected.get("image") in (None, pins[key]["image"])
                 and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or "")
                 and expected.get("packages", {}) == pins[key].get("packages", {}), f"unbound {key} environment")

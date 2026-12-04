@@ -6073,6 +6073,32 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_hessian",
+    srcs = [
+        "prismaquant/pact_campaign_hessian.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_cache_io",
+        ":prismaquant/dev_mode",
+        ":prismaquant/digests",
+        ":prismaquant/exact_activation_contract",
+        ":prismaquant/file_identity",
+        ":prismaquant/memory_management",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_probe",
+        ":prismaquant/source_read_plan",
+        ":prismaquant/staged_tier_policy",
+        ":prismaquant/streaming_initialization",
+        ":prismaquant/tessera_calibration_cache",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/joint_incoming_plane",
     srcs = [
         "prismaquant/joint_incoming_plane.py",
@@ -8832,6 +8858,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/pact_campaign_hessian",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_jobs",
         ":prismaquant/pact_campaign_offload",
@@ -8844,6 +8871,7 @@ pq_py_library(
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_cli",
+        ":prismaquant/tessera_calibration_cache",
     ],
 )
 
@@ -12186,9 +12214,12 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/pact_v2_binder",
+        ":prismaquant/tensor_digests",
         ":prismaquant/tessera_runtime_contract",
         ":prismaquant/tessera_serving_runtime_pin",
+        "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 

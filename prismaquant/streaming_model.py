@@ -1640,7 +1640,7 @@ def _build_streaming_context(model_path: str, *,
                              sealed_head_tensors=None,
                              planned_source_window_bytes: int | None = None,
                              source_scope: str | None = None,
-                             resident_resource_check=None,
+                             resident_resource_check=None, replica_binding=None,
                              observe_source_read=nullcontext,
                              ) -> StreamingContext:
     """One-time setup: AutoConfig + empty skeleton, then manually
@@ -1804,7 +1804,7 @@ def _build_streaming_context(model_path: str, *,
         from .row_embedding import bind_row_embeddings
         row_files = bind_row_embeddings(
             model_path, profile, model, weight_shard, weight_ckpt, device, dtype,
-            source_authentication=source_authentication)
+            source_authentication=source_authentication, replica_binding=replica_binding)
     expert_packer = _build_expert_packer(model, weight_ckpt)
     concat_merger = _build_concat_merger(model, weight_ckpt)
     resident_demand = None
@@ -2037,7 +2037,7 @@ def _build_streaming_context(model_path: str, *,
 def load_resident_source_model(model_path: str, *, device: torch.device,
                                dtype: torch.dtype, offload_folder: str,
                                resource_check, attn_implementation: str | None = None,
-                               requires_grad: bool = False):
+                               requires_grad: bool = False, source_authentication=None, replica_binding=None):
     """Load one admitted resident text model through the source decoder.
 
     ``resource_check`` is the existing memory guard's required callback.
@@ -2055,7 +2055,8 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
             model_path, device=device, dtype=dtype, offload_folder=offload_folder,
             cache_headroom_gb=0, layers_per_shard=1, max_cache_slots=2, prefetch_workers=1,
             prefetch_min_available_gb=0, attn_implementation=attn_implementation,
-            resident_resource_check=resource_check)
+            resident_resource_check=resource_check, source_authentication=source_authentication,
+            replica_binding=replica_binding)
         demand = context._resident_source_demand
         model = context.model
         heads = _head_prefixes(model, _resolve_base_prefix(model, context.base_model))
