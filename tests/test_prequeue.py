@@ -10,7 +10,7 @@ def test_merge_queue_requires_prequeue():
 def test_status_follows_complete_uncached_gate_evidence(tmp_path):
     import json
 
-    from tools.ci import bbrun, prequeue
+    from tools.ci import bazel_gate, bbrun, prequeue
 
     base, head = 'b' * 40, 'a' * 40
     first, second = '//tests:test_a', '//tests:test_b'
@@ -97,7 +97,17 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path):
         assert executor.cancelled == (['2'] if case == 'timeout' else [])
         _, test, build, exception = executor.commands
         assert test[0] == 'test' and test[1][-2:] == [first, second]
-        assert {'--noremote_accept_cached', '--nocache_test_results'} <= set(test[1])
+        # The shard writes the remote action-cache entry that the queue gate reads: same test flags as the gate.
+        def stop(command, **_):
+            raise KeyboardInterrupt(command)
+        manifest = {'mode': 'pr', 'base': base, 'head': head, 'branch': 'b', 'architecture': 'amd64', 'index': 0,
+                    'targets': [first], 'tests': [first], 'require_execution': False}
+        try:
+            bazel_gate.execute_shard(manifest, root=tmp_path, runner=stop)
+        except KeyboardInterrupt as gate:
+            gate_flags = {flag for flag in gate.args[0] if flag.startswith(('--flaky_test', '--zip_undeclared'))}
+        assert gate_flags and {'--noremote_accept_cached', *gate_flags} <= set(test[1])
+        assert '--nocache_test_results' not in test[1]
         assert build[0] == 'build' and build[1][-1] == library
         assert json.loads(exception[1][-1]) == assignment
 

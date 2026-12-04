@@ -1199,12 +1199,13 @@ Each draft checks up to 8 PRs on the newest main, in `queue` label order; a fail
 Bazel and hosted gate jobs run only on authenticated Mergify drafts or `gate-canary` PRs.
 Graph impact runs on every PR. The post-merge CPU suite remains on Python 3.12.
 
-As of: 2026-12-04, prequeue test selection, PQ #5821. Source: `tools/ci/prequeue.py`, `.mergify.yml`.
+As of: 2026-12-04, prequeue test selection, PQ #5821 and #5838. Source: `tools/ci/prequeue.py`, `.mergify.yml`.
 Queue admission requires a successful `prequeue` commit status on the original
 PR head. `tools/ci/prequeue.py` fetches `origin/main` and runs the Remote Bazel
 planner on that head and its merge base with `origin/main`. It refuses any other
 `--base`, because a later ancestor would select fewer tests. It runs the planned
-amd64 targets uncached on BuildBuddy and runs the full amd64 hosted exception
+amd64 targets uncached on BuildBuddy (`--noremote_accept_cached`, with the gate's test flags, so the fresh result
+is written to the remote action cache that the queue gate reads) and runs the full amd64 hosted exception
 assignment. It records both verdicts in a receipt with the base and head SHAs,
 and the status description names the tested `base..head` range. `prequeue` is
 BuildBuddy evidence that the PR author runs. The batch draft's own `gate`
