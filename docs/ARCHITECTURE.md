@@ -4,8 +4,7 @@ Re-stamped 2026-12-04 for PQ #5783. Source: `prismaquant/shipcard_slots.py`
 (`parse_uniform_control_block`, `build_uniform_control_manifest_binding`,
 `compute_kl_ratio`, `replay_uniform_control_for_override`,
 `uniform_control_detail`, `infer_gold_tool`, `read_serving_manifest_from_dir_fd`,
-`read_control_manifest_sidecar_from_dir_fd`, `_verify_uniform_control_record`,
-`make_uniform_control_record`, `make_gold_record`), `prismaquant/shipcard.py`
+`_verify_uniform_control_record`, `make_uniform_control_record`, `make_gold_record`), `prismaquant/shipcard.py`
 (`open_checkpoint_snapshot`, `snapshot_checkpoint_identity`,
 `fill_uniform_control_slot`, `verify_gold_producer_record`,
 `uniform_control_summary`, `record_uniform_control_override`,
@@ -30522,9 +30521,9 @@ The `shipcard.route-census-` prefix is reserved for this evidence.
 `model_sha` excludes these top-level files so a fill preserves checkpoint
 identity. Serve fingerprinting accepts retained census files outside the
 finalized inventory only when their SHA-256 matches their filenames.
-Verification checks the referenced file's digest and replays its
-observations against the checkpoint metadata. Engine-load weight identity is
-tracked in #5807. A fill preserves earlier evidence for other cards. The
+Verification checks the evidence digest and replays the observations against the checkpoint metadata.
+Two checkpoints with different weights and matching metadata can pass with the same census (#5807).
+A fill preserves earlier evidence for other cards. The
 publisher includes only the census named by the canonical card and refuses
 an incomplete census stage. Frozen replay reads the census and checkpoint
 metadata through the held snapshot.
