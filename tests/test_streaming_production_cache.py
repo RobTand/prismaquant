@@ -577,8 +577,7 @@ def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_s
     import json
 
     from safetensors.torch import save_file
-    from prismaquant.build_production_cache import _cache_head_formats
-    from prismaquant.tessera_serving_scope import recipe_serving_metadata
+    from prismaquant.build_production_cache import _cache_head_formats, _cache_recipe_intake
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 
     (tmp_path / "config.json").write_text(json.dumps({
@@ -591,12 +590,15 @@ def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_s
         "runtime_image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
     }, "by_unit": {}}
     fmt = "TESSERA_E4M3_K1_R1024"
-    assignment = {"lm_head": fmt} if render_scope == "assignment" else None
     metadata = {"export_container": "tessera", "tessera_serving_scope": scope}
+    path = tmp_path / "allocation.json"
 
-    def head_menu():
-        recipe = {"lm_head": fmt, "__prismaquant__": metadata}
-        return _cache_head_formats(tmp_path, Glm5NextProfile(), recipe_serving_metadata(recipe), assignment, formats=[fmt])
+    def head_menu(pareto=False):
+        recipe = ({"schema": "prismaquant.allocator.pareto_assignment.v2", "assignment": {"lm_head": fmt}, **metadata}
+                  if pareto else {"lm_head": fmt, "__prismaquant__": metadata})
+        path.write_text(json.dumps(recipe))
+        assignment, serving = _cache_recipe_intake(path, render_scope)
+        return _cache_head_formats(tmp_path, Glm5NextProfile(), serving, assignment, formats=[fmt])
 
     with pytest.raises(ValueError, match="missing per-unit serving context"):
         head_menu()
@@ -608,8 +610,6 @@ def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_s
             head_menu()
     scope["by_unit"]["lm_head"] = recorded
     assert fmt in head_menu()
-    pareto = {"schema": "prismaquant.allocator.pareto_assignment.v2", "assignment": {"lm_head": fmt}, **metadata}
-    assert fmt in _cache_head_formats(
-        tmp_path, Glm5NextProfile(), recipe_serving_metadata(pareto), assignment, formats=[fmt])
+    assert fmt in head_menu(pareto=True)
     scope["tp_degree"] = 4
     assert head_menu() == frozenset()

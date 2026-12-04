@@ -805,6 +805,12 @@ def test_current_pin_head_producer_and_cell_admission(tmp_path, rows, tp, tied, 
                 profile=profile, model_path=tmp_path, admitted_head=True)
             plan = json.loads(Path(result["plan_assignment"]).read_bytes())
             assert plan["lm_head"] == fmt and head not in plan
+            from prismaquant.tessera_plan_writer import main as write_plan
+
+            producer_plan = tmp_path / "plan.json"
+            assert write_plan([result["plan_assignment"], str(tmp_path), str(producer_plan), "--no-uniform-control"]) == 0
+            choice = json.loads(producer_plan.read_bytes())["lm_head.weight"]
+            assert (choice["grid"], choice["q256"]) == ("E4M3", 1024)
             assert allocation.read_bytes() == original
         else:
             with pytest.raises(export.TesseraExportLaneError, match="output head refused"):
