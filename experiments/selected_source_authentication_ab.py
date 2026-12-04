@@ -198,7 +198,7 @@ class SourceEvents:
     def observe(self):
         from contextlib import ExitStack
         import safetensors
-        from prismaquant import residency_shard_reader
+        from prismaquant import mapped_weights
         from prismaquant import tessera_calibration_cache as cc, layer_streaming as ls, streaming_model as sm
         original = cc.sha256
         # One cProfile can be enabled per process at a time (sys.monitoring),
@@ -227,7 +227,7 @@ class SourceEvents:
                     profile.disable()
                     profiler_slot.release()
                     profile.dump_stats(str(self.output/f'{self.arm}-{threading.get_ident()}-{name}.cprofile'))
-        fd_decoder = residency_shard_reader.DescriptorShardReader
+        fd_decoder = mapped_weights.DescriptorShardReader
         def factory(original_open):
             def opened(path, *args, **kwargs):
                 decoder = fd_decoder if isinstance(path, int) else original_open
@@ -237,10 +237,10 @@ class SourceEvents:
             return opened
         with self.output.joinpath('source-events.jsonl').open('x') as self.stream, ExitStack() as stack:
             stack.enter_context(patch.object(cc, 'sha256', hashed))
-            stack.enter_context(patch.object(residency_shard_reader, 'DescriptorShardReader',
-                                             factory(residency_shard_reader.DescriptorShardReader)))
+            stack.enter_context(patch.object(mapped_weights, 'DescriptorShardReader', factory(fd_decoder)))
+            openers = {module.safe_open: factory(module.safe_open) for module in (safetensors, ls, sm)}
             for module in (safetensors, ls, sm):
-                stack.enter_context(patch.object(module, 'safe_open', factory(module.safe_open)))
+                stack.enter_context(patch.object(module, 'safe_open', openers[module.safe_open]))
             yield self
 
 

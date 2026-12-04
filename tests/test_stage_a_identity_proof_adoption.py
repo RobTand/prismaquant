@@ -1,11 +1,11 @@
-"""PQ #1497: a Stage A row adopts the campaign's initial source digests.
+"""PQ #1497: a Stage A row adopts the campaign's source proof instead of hashing.
 
 A selected-source row reads a few tensors from a few shards. Before this
 change it hashed each of those shards whole, on its GPU reservation, before
 its first encode. The row now adopts the campaign's streamed identity proof
 through ``CaptureSourceAuthentication.adopt_streamed_identity_cache``, the
-same check the joint pass uses (#1374). A refused proof requires a fresh
-initial hash. Each mutable lease verifies the digest at exit (#2010).
+same check the joint pass uses (#1374), and in certified mode a proof that
+refuses leaves every read to hash fresh.
 """
 import hashlib
 import json
@@ -20,7 +20,6 @@ import torch
 from test_selected_source_authentication import selected_source_fixture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-READ_SHARDS = ['head.safetensors', 'selected.safetensors']
 
 
 def _write_proof(source, out):
@@ -46,15 +45,35 @@ def _proof_argv(argv, proof, digest):
             '--source-identity-cache-sha256', digest]
 
 
-def test_a_row_with_an_adoptable_proof_hashes_only_at_lease_exit(monkeypatch, tmp_path, capsys):
-    """Only the exit checks read whole shards. The weights match."""
+def test_a_row_with_an_adoptable_proof_hashes_no_payload_shard(monkeypatch, tmp_path, capsys):
+    """The regression: zero full-file payload hashes, and the same weights."""
     campaign, argv, state = selected_source_fixture(monkeypatch, tmp_path)
     proof, digest = _write_proof(state['source'], tmp_path / 'source-identity.json')
     state['hashed'].clear()
     assert campaign.main(_proof_argv(argv, proof, digest)) == campaign.EXIT_EMPTY_MENU
-    assert sorted(name for name, _ in state['hashed']) == READ_SHARDS
+    assert state['hashed'] == []
     assert state['copied'] and torch.equal(state['copied'][0], state['selected'])
     assert '[source] adopted 3 full-file SHA proofs' in capsys.readouterr().out
+
+
+def test_a_pinned_proof_checks_bytes_read_from_the_shard(monkeypatch, tmp_path):
+    campaign, argv, state = selected_source_fixture(monkeypatch, tmp_path)
+    selected = state['source'] / 'selected.safetensors'
+    proof, digest = _write_proof(state['source'], tmp_path / 'source-identity.json')
+    state['hashed'].clear()
+    selected_info = selected.stat()
+    read = os.preadv
+
+    def corrupt_read(fd, buffers, offset):
+        count = read(fd, buffers, offset)
+        if count and os.path.samestat(os.fstat(fd), selected_info):
+            buffers[0][0] ^= 1
+        return count
+
+    monkeypatch.setattr(os, 'preadv', corrupt_read)
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        campaign.main(_proof_argv(argv, proof, digest))
+    assert state['hashed'] == []
 
 
 def _restamp(path):
@@ -81,7 +100,7 @@ def test_a_shard_restamped_after_the_proof_refuses_adoption_and_hashes_fresh(
 
     ``admit-anything`` mutates the driver, not the fixture: with the
     production reuse predicate replaced by one that admits any fingerprint,
-    the same input adopts and hashes only at lease exit. This identifies
+    the same input adopts and hashes nothing. That is what shows the refusal
     comes from the fingerprint check and not from something else in the row.
     """
     from prismaquant import streamed_identity_cache
@@ -98,9 +117,10 @@ def test_a_shard_restamped_after_the_proof_refuses_adoption_and_hashes_fresh(
     if predicate == 'production':
         assert 'names another object' in out
         assert 'payload reads use the current source-authentication policy' in out
-        assert sorted(name for name, _ in state['hashed']) == sorted(READ_SHARDS * 2)
+        assert sorted(name for name, _ in state['hashed']) == [
+            'head.safetensors', 'selected.safetensors']
     else:
-        assert sorted(name for name, _ in state['hashed']) == READ_SHARDS
+        assert state['hashed'] == []
 
 
 def test_a_proof_file_that_differs_from_its_declared_digest_is_not_adopted(
@@ -110,7 +130,8 @@ def test_a_proof_file_that_differs_from_its_declared_digest_is_not_adopted(
     state['hashed'].clear()
     assert campaign.main(_proof_argv(argv, proof, '0' * 64)) == campaign.EXIT_EMPTY_MENU
     assert 'differs from its declared SHA256' in capsys.readouterr().out
-    assert sorted(name for name, _ in state['hashed']) == sorted(READ_SHARDS * 2)
+    assert sorted(name for name, _ in state['hashed']) == [
+        'head.safetensors', 'selected.safetensors']
 
 
 def test_a_malformed_proof_is_refused_and_the_row_hashes_fresh(monkeypatch, tmp_path, capsys):
@@ -131,7 +152,8 @@ def test_a_malformed_proof_is_refused_and_the_row_hashes_fresh(monkeypatch, tmp_
     out = capsys.readouterr().out
     assert 'streamed source identity cache shard coverage differs' in out
     assert 'payload reads use the current source-authentication policy' in out
-    assert sorted(name for name, _ in state['hashed']) == sorted(READ_SHARDS * 2)
+    assert sorted(name for name, _ in state['hashed']) == [
+        'head.safetensors', 'selected.safetensors']
 
 
 def test_a_content_edit_behind_a_restored_mtime_still_refuses_the_row(monkeypatch, tmp_path):

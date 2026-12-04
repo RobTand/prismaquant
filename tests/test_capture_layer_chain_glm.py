@@ -4,7 +4,6 @@ Needs transformers' ``glm5_next`` (the ``-tf516`` venv) and, for the campaign
 CLI, the pinned Tessera producer.
 """
 
-from collections import Counter
 import json
 import os
 import re
@@ -223,8 +222,7 @@ def _chain_equals_the_monolith(tmp_path, monkeypatch, policy, ranges, *, device)
 
     # Every whole-file source hash in the tree: the capture identity's and the
     # descriptor owner's (``sha256``) and the streamed identity's.
-    hashed, lease_exits = [], []
-    finish_source_read = cache._CaptureSourceSafeOpen.__exit__
+    hashed = []
 
     def spy(original):
         def hash_file(path, *args, **kwargs):
@@ -235,13 +233,6 @@ def _chain_equals_the_monolith(tmp_path, monkeypatch, policy, ranges, *, device)
         return hash_file
     monkeypatch.setattr(cache, "sha256", spy(cache.sha256))
     monkeypatch.setattr(cost_streaming_identity, "_file_sha256", spy(cost_streaming_identity._file_sha256))
-
-    def observe_lease_exit(reader, *exc):
-        if reader.authenticated and not reader.closed:
-            lease_exits.append(reader.name)
-        return finish_source_read(reader, *exc)
-
-    monkeypatch.setattr(cache._CaptureSourceSafeOpen, "__exit__", observe_lease_exit)
 
     # Where each boundary tensor lives as a quantum writes it, and as its
     # successor's frontier hands it to the forward (which moves it to the
@@ -277,15 +268,13 @@ def _chain_equals_the_monolith(tmp_path, monkeypatch, policy, ranges, *, device)
     read_by_quanta = set()
     for start, stop in pairs:
         hashed.clear()
-        lease_exits.clear()
         assert campaign.main([*chained, '--cache-dir', str(tmp_path / f'quantum-{start}-cache'),
             '--capture-chain', 'quantum', '--capture-layer-range', f'{start}:{stop}']) == 0
         consumed = {"model-head.safetensors",
                     *(f"model-layer-{layer:03d}.safetensors" for layer in range(start, stop))}
-        # One initial hash per file and one check at each mutable payload lease exit.
+        # Each file the quantum reads is hashed once, by that read; nothing else is.
         assert {name for name in hashed if name.endswith('.safetensors')} == consumed
-        assert set(hashed) <= roster
-        assert Counter(hashed) == Counter(set(hashed)) + Counter(lease_exits)
+        assert set(hashed) <= roster and len(hashed) == len(set(hashed))
         fragment = json.loads(chain.fragment_path(root, start, stop).read_text())
         receipt = fragment["source_authentication"]
         assert receipt["schema"] == cache.RECORDING_RECEIPT_SCHEMA
@@ -304,12 +293,10 @@ def _chain_equals_the_monolith(tmp_path, monkeypatch, policy, ranges, *, device)
     assert written == [device] * passed
     assert len(read) == passed
     hashed.clear()
-    lease_exits.clear()
     assert campaign.main([*chained, '--cache-dir', str(tmp_path / 'join-cache'),
                           '--capture-chain', 'join']) == 0
     # The join hashes only what no quantum read (the vision tower here), once.
     assert sorted(hashed) == sorted(roster - read_by_quanta)
-    assert not lease_exits
     assert "model-visual.safetensors" in hashed
     record = json.loads(chain.join_path(root).read_text())
     assert record["retired_boundary_entries"] == passed

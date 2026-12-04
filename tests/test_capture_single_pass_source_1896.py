@@ -104,13 +104,13 @@ def _digest(path):
 
 # -- the source side ------------------------------------------------------------
 
-@pytest.mark.parametrize(('filesystem', 'verity', 'hash_count'), [
-    (b'btrfs', False, 2),
-    (b'fuse', True, 2),
-    (b'btrfs', True, 1),
+@pytest.mark.parametrize(('filesystem', 'verity'), [
+    (b'btrfs', False),
+    (b'fuse', True),
+    (b'btrfs', True),
 ])
 def test_the_read_that_consumes_a_file_hashes_it_through_its_own_descriptor(
-        tmp_path, monkeypatch, filesystem, verity, hash_count):
+        tmp_path, monkeypatch, filesystem, verity):
     from safetensors import safe_open
     source, census = _source(tmp_path)
     shard = source / 'model-00001.safetensors'
@@ -138,11 +138,14 @@ def test_the_read_that_consumes_a_file_hashes_it_through_its_own_descriptor(
             reader.get_tensor('w')
             held = owner._files[shard.name]['fd']
             assert hashes == [(shard.name, held)]
-        assert hashes == [(shard.name, held)] * hash_count
+        assert hashes == [(shard.name, held)]
         receipt = owner.receipt()
     assert receipt['schema'] == cc.RECORDING_RECEIPT_SCHEMA
     assert [(row['name'], row['sha256'], row['payload_reads'])
             for row in receipt['verified_files']] == [(shard.name, _digest(shard), 2)]
+    verified_bytes = 0 if verity and filesystem == b'btrfs' else 72 + 2 * 256
+    assert receipt['payload_bytes_verified'] == verified_bytes
+    assert receipt['verified_files'][0]['bytes_verified'] == verified_bytes
     assert receipt['metadata_only_shards'] == []
 
 
@@ -188,40 +191,55 @@ def test_a_change_after_the_last_read_refuses_at_the_read_lease_exit(tmp_path):
 
 @pytest.mark.parametrize('recording', [False, True], ids=['sealed', 'recording'])
 @pytest.mark.parametrize('development', [False, True], ids=['certified', 'development'])
-def test_same_signature_payload_change_refuses_at_lease_exit(
+def test_same_signature_payload_bytes_are_refused_before_decode(
         tmp_path, monkeypatch, recording, development):
     from safetensors import safe_open
     source, census = _source(tmp_path)
     shard = source / 'model-00001.safetensors'
     expected = _digest(shard)
-    signature = cc.file_stat_signature
-    before = signature(shard.stat())
-    assert before[2] == 328
+    assert shard.stat().st_size == 328
 
-    def same_shard_signature(stat):
-        actual = signature(stat)
-        return before if actual[:3] == before[:3] else actual
-
-    monkeypatch.setattr(cc, 'file_stat_signature', same_shard_signature)
     monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '1' if development else '0')
     stored_digest = '0' * 64 if development else expected
     owner = (cc.record_capture_source(census, model=source) if recording else
              cc.CaptureSourceAuthentication(source, {'source_files': {shard.name: stored_digest}},
                                            {}, manifest_sha256=None))
-    try:
+    with owner.safe_open(safe_open, shard, framework='pt') as reader:
+        assert torch.equal(reader.get_tensor('w'), torch.arange(64).float().reshape(8, 8))
+    read = os.preadv
+
+    def corrupt_buffer(fd, buffers, offset):
+        count = read(fd, buffers, offset)
+        if fd == owner._files[shard.name]['fd'] and count:
+            buffers[0][0] ^= 1
+        return count
+
+    monkeypatch.setattr(os, 'preadv', corrupt_buffer)
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
         with owner.safe_open(safe_open, shard, framework='pt') as reader:
-            assert torch.equal(reader.get_tensor('w'), torch.arange(64).float().reshape(8, 8))
-        with pytest.raises(RuntimeError, match='content changed during consumption'):
-            with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            with pytest.raises(RuntimeError, match='content changed during consumption'):
                 reader.get_tensor('w')
-                _mutate_preserving_mtime(shard)
-                assert cc.file_stat_signature(shard.stat()) == before
-                assert _digest(shard) != expected
-        with pytest.raises(RuntimeError, match='content changed during consumption'):
-            owner.receipt()
-    finally:
-        with pytest.raises(RuntimeError, match='content changed during consumption'):
-            owner.close()
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        owner.receipt()
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        owner.close()
+    assert _digest(shard) == expected
+
+
+def test_returned_cpu_storage_outlives_the_source(tmp_path):
+    from safetensors import safe_open
+    source, census = _source(tmp_path)
+    shard = source / 'model-00001.safetensors'
+    expected = torch.arange(64).float().reshape(8, 8)
+    with cc.record_capture_source(census, model=source) as owner:
+        with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            weights = reader.get_tensor('w')
+        row, = owner.receipt()['verified_files']
+    with shard.open('r+b') as stream:
+        stream.seek(-expected.element_size() * expected.numel(), os.SEEK_END)
+        stream.write(bytes(expected.element_size() * expected.numel()))
+    assert torch.equal(weights, expected)
+    assert row['bytes_verified'] == shard.stat().st_size
 
 
 def test_a_census_producer_digest_refuses_before_the_first_tensor(tmp_path):
@@ -240,8 +258,8 @@ def test_a_census_producer_digest_refuses_before_the_first_tensor(tmp_path):
             reads.append(name)
             return torch.zeros(1)
 
-    with cc.record_capture_source(census, model=source) as owner:
-        with pytest.raises(RuntimeError, match='differs from census producer'):
+    with pytest.raises(RuntimeError, match='differs from census producer'):
+        with cc.record_capture_source(census, model=source) as owner:
             with owner.safe_open(lambda path, **_kw: _Handle(), shard) as handle:
                 handle.get_tensor('w')
     assert reads == []  # refused before the read, not after it
@@ -933,9 +951,8 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
               '--streaming-cache-headroom-gb', '0']
     assert campaign.main([*common, '--cache-dir', str(tmp_path / 'census-cache'),
                           '--census-out', str(census)]) == 0
-    hashed, payload, leases = [], [], []
+    hashed, payload = [], []
     original_hash, original_payload = cc.sha256, cc._CaptureSourceSafeOpen._payload
-    original_exit = cc._CaptureSourceSafeOpen.__exit__
 
     def hash_spy(path, **kwargs):
         if Path(path).resolve().parent == source.resolve():
@@ -946,14 +963,8 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
         payload.append(self.name)
         return original_payload(self)
 
-    def exit_spy(self, *args):
-        if self.authenticated and not self.closed:
-            leases.append(self.name)
-        return original_exit(self, *args)
-
     monkeypatch.setattr(cc, 'sha256', hash_spy)
     monkeypatch.setattr(cc._CaptureSourceSafeOpen, '_payload', payload_spy)
-    monkeypatch.setattr(cc._CaptureSourceSafeOpen, '__exit__', exit_spy)
     out, cache_dir = tmp_path / 'capture', tmp_path / 'capture-cache'
     argv = [*common, '--calibration-census', str(census), '--cache-dir', str(cache_dir),
             '--capture-calibration-out', str(out)]
@@ -961,7 +972,7 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
         argv += ['--streaming-capture-policy', policy]
     assert campaign.main(argv) == 0
     roster = {path.name for path in cc.capture_source_files(source)}
-    assert Counter(name for name, _fd in hashed) == Counter(roster) + Counter(leases)
+    assert Counter(name for name, _fd in hashed) == Counter(roster)
     assert all(through_descriptor for _name, through_descriptor in hashed)
     read = set(payload)
     assert {'model-head.safetensors', *(f'model-layer-{i:03d}.safetensors' for i in range(3))} <= read
@@ -974,3 +985,67 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
     if policy == 'shared-inputs-bounded-v1':
         # Each file the forward read was released after its last layer.
         assert {name for name in read if name.endswith('.safetensors')} <= set(receipt['released_files'])
+
+
+@pytest.mark.parametrize('recording', [False, True], ids=['sealed', 'recording'])
+def test_failed_custom_lease_blocks_receipt_and_preserves_body(tmp_path, monkeypatch, recording):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    source, census = _source(tmp_path)
+    shard = source / 'model-00001.safetensors'
+    owner = (cc.record_capture_source(census, model=source) if recording else
+             cc.CaptureSourceAuthentication(source, {'source_files': {shard.name: _digest(shard)}},
+                                           {}, manifest_sha256=None))
+    checking, resume = Event(), Event()
+    original = cc.sha256
+    checks = []
+
+    def pause_exit(path, **kwargs):
+        checks.append(path)
+        if len(checks) == 2:
+            checking.set()
+            assert resume.wait(timeout=10)
+            raise OSError('exit verification stopped')
+        return original(path, **kwargs)
+
+    class Reader:
+        def __init__(self, fd, **_kwargs):
+            self.fd = fd
+
+        def __enter__(self):
+            return self
+
+        def get_tensor(self, _name):
+            return os.pread(self.fd, 1, 0)
+
+        def __exit__(self, *args):
+            raise OSError('reader cleanup stopped')
+
+    class BodyError(Exception):
+        pass
+
+    def consume():
+        with owner.safe_open(Reader, shard, framework='pt') as reader:
+            assert reader.get_tensor('w') == bytes([64])
+            raise BodyError('body stopped')
+
+    monkeypatch.setattr(cc, 'sha256', pause_exit)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(consume)
+        try:
+            assert checking.wait(timeout=10)
+            with pytest.raises(RuntimeError, match='active readers'):
+                owner.receipt()
+            with pytest.raises(RuntimeError, match='active readers'):
+                owner.close()
+        finally:
+            resume.set()
+        with pytest.raises(BodyError, match='body stopped') as raised:
+            future.result(timeout=10)
+    assert any('reader cleanup stopped' in note for note in raised.value.__notes__)
+    assert any('exit verification stopped' in note for note in raised.value.__notes__)
+    with pytest.raises(RuntimeError, match='source verification failed'):
+        owner.receipt()
+    with pytest.raises(RuntimeError, match='source verification failed'):
+        owner.close()

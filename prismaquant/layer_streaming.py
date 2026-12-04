@@ -1969,8 +1969,10 @@ def _read_layer_to_device(prefix: str,
     out: dict[str, torch.Tensor] = {}
     open_kwargs = {"framework": "pt"} if original else _safe_open_kwargs(device)
     direct = "device" in open_kwargs
+    from .staged_tier_policy import policy_is_active
+
     release_pages = (os.environ.get('PRISMAQUANT_RELEASE_SOURCE_PAGES') == '1'
-                     and device.type == 'cuda' and not original)
+                     and device.type == 'cuda' and not original and not policy_is_active())
     source_stats = {shard: (os.stat(shard) if source_authentication is None else
         source_authentication.file_stat(shard)) for shard in by_shard} if release_pages else {}
     def _read_chunk(shard: str,

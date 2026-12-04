@@ -5,7 +5,7 @@ and object offsets are independent. Bounded chunk workers join before a
 window closes; inherited reader operations after fork refuse.
 """
 from __future__ import annotations
-from pathlib import Path
+
 
 from .mount_facts import MountFacts, find_mount
 
@@ -224,8 +224,16 @@ class StagedShardReader:
         self._base = 0
         self._declared_size = 0
         self._parsed = False
+        self._read_lock = threading.RLock()
         self._shape: tuple[int, int] | None = None
         self._bound: list[tuple] = []
+        self._extent_indexes = {}
+        self._expected_source_sha256 = None
+        self._verified_extent = None
+
+    def bind_capture_source(self, expected_sha256, verified_extent):
+        self._expected_source_sha256 = expected_sha256
+        self._verified_extent = verified_extent
 
     def _require_owner(self, operation: str) -> None:
         if os.getpid() != self._owner_pid:
@@ -243,6 +251,11 @@ class StagedShardReader:
 
     def __exit__(self, *args):
         self._require_owner("__exit__")
+        with self._read_lock:
+            self._close_bound()
+        return False
+
+    def _close_bound(self):
         # The window owns every bound descriptor: close each through it,
         # then release its exact ref. Release-before-close is forbidden,
         # and a forked child never releases (the window's pid guard makes
@@ -263,7 +276,6 @@ class StagedShardReader:
                     failure = exc
         if failure is not None:
             raise failure
-        return False
 
     def keys(self):
         self._parse()
@@ -302,12 +314,18 @@ class StagedShardReader:
         are built locally.
         """
         self._require_owner("get_tensor")
-        return self._staged_tensor(name)
+        with self._read_lock:
+            return self._staged_tensor(name)
 
     # -- the stage -------------------------------------------------------
 
     def _parse(self) -> None:
         """Read the staged header once, when payload or metadata first needs it."""
+        self._require_owner("header")
+        with self._read_lock:
+            self._parse_header()
+
+    def _parse_header(self) -> None:
         if self._parsed:
             return
         self._parsed = True
@@ -321,20 +339,31 @@ class StagedShardReader:
             if self._resolver is None:
                 raise refuse_pool_bulk_read(self._declared, 'header-not-staged')
             self._declared_size = self._resolver.source_size(self._declared)
-            prefix = self._staged_bytes(0, 8)
+            first = self._range_for(0, 8)
+            prefix = self._read_staged_span(first, 0, 8)
             header_bytes = safetensors_prefix_length(
                 prefix, self._declared_size, max_bytes=MAX_HEADER_BYTES,
                 short_error='source shard has no staged header length',
                 range_error='staged shard header length is out of range')
-            self._header = json.loads(self._staged_bytes(8, 8 + header_bytes))
+            self._base = 8 + header_bytes
+            body = self._range_for(8, self._base)
+            blob = self._read_staged_span(body, 8, self._base)
+            self._header = json.loads(blob)
             if type(self._header) is not dict:
                 raise ValueError('staged header is not an object')
-            self._base = 8 + header_bytes
+            if first is body:
+                self._verify_staged_span(first, (0, self._base), prefix + blob)
+            else:
+                self._verify_staged_span(first, (0, 8), prefix)
+                self._verify_staged_span(body, (8, self._base), blob)
         except (OSError, ValueError, UnicodeError, json.JSONDecodeError) as error:
             self._header = None
             if self._resolver is not None:
                 self._resolver.record_fallback(
                     self._declared, f"source shard header is unreadable: {error}")
+        except BaseException:
+            self._header = None
+            raise
 
     def _span(self, name):
         """``(start, end, dtype, shape)`` in the declared file, or None."""
@@ -358,6 +387,16 @@ class StagedShardReader:
         # ``layer_streaming._await_layer_readset`` (PQ #874).
         if entry is None:
             raise refuse_pool_bulk_read(self._declared, "readset-not-staged")
+        if self._verified_extent is not None:
+            expected = self._expected_source_sha256
+            whole = entry['offset'] == 0 and entry['bytes'] == self._declared_size
+            if whole and entry['sha256'] != entry['source_sha256']:
+                raise LeaseRefused("staged whole source digest differs from extent", kind="integrity")
+            if expected is None:
+                if not whole:
+                    raise LeaseRefused("recording requires a complete staged source digest", kind="integrity")
+            elif entry['source_sha256'] != expected:
+                raise LeaseRefused("staged source digest differs from capture", kind="integrity")
         window, key = acquire_entry_window(self._resolver, self._declared, entry)
         try:
             window.__enter__()
@@ -395,6 +434,7 @@ class StagedShardReader:
     def _drop(self, row) -> None:
         if row in self._bound:
             self._bound.remove(row)
+        self._extent_indexes.pop(row[0], None)
         window = row[5]
         # The window owns the descriptor: close through it, then release its
         # exact ref now rather than lending it to a later tensor. A release
@@ -422,32 +462,68 @@ class StagedShardReader:
                 tensor = tensor.to(self._device)
             return tensor
         row = self._range_for(start, end)
-        fd, signature, entry, window = row[2], row[3], row[4], row[5]
         try:
-            raw = _read_span(fd, end - start, entry.get('object_offset', 0) + start - entry["offset"], self._shape)
-            window.check_fd(fd)
-            if file_stat_signature(os.fstat(fd)) != signature:
-                raise ValueError("changed during its content read")
-        except (OSError, ValueError) as error:
+            raw = self._read_staged_span(row, start, end)
+            self._verify_staged_span(row, (start, end), raw)
+        except (OSError, ValueError, LeaseRefused) as error:
             self._drop(row)
+            if isinstance(error, LeaseRefused):
+                raise
             reason = f"staged range {getattr(error, 'strerror', None) or error}"
             self._resolver.record_fallback(self._declared, reason)
             raise refuse_pool_bulk_read(self._declared, reason)
         tensor = torch.frombuffer(raw, dtype=torch.uint8).view(dtype).reshape(shape)
         if self._device is not None:
             tensor = tensor.to(self._device)
-        self._resolver.record_stage_range_read(self._declared, end - start)
         return tensor
 
-    def _staged_bytes(self, start, end):
-        row = self._range_for(start, end)
-        entry = row[4]
-        if entry['bytes'] > MAX_HEADER_BYTES + 8:
-            raise refuse_pool_bulk_read(self._declared, 'header-coverage-must-be-bounded')
-        from .staged_whole_file import read_staged_entry
-        raw = read_staged_entry(self._resolver, Path(self._declared), entry,
-                                label='safetensors-header', max_bytes=MAX_HEADER_BYTES + 8)
-        return raw[start - entry['offset']:end - entry['offset']]
+    def _read_staged_span(self, row, start, end):
+        base, _, fd, signature, entry, window = row
+        raw = _read_span(fd, end - start, entry.get('object_offset', 0) + start - base, self._shape)
+        window.check_fd(fd)
+        if file_stat_signature(os.fstat(fd)) != signature:
+            raise ValueError("changed during its content read")
+        self._resolver.record_stage_range_read(self._declared, end - start)
+        return raw
+
+    def _verify_staged_span(self, row, bounds, raw):
+        from .staged_whole_file import require_staged_span_digest
+
+        start, end, _, _, entry, _ = row
+        count = len(raw)
+        if bounds == (start, end):
+            require_staged_span_digest(raw, entry['sha256'])
+        elif start in self._extent_indexes:
+            require_staged_span_digest(raw, self._extent_indexes[start].get(bounds))
+        else:
+            self._extent_indexes[start] = self._index_staged_extent(row, bounds, raw)
+            count = entry['bytes']
+        if self._verified_extent is not None:
+            self._verified_extent(entry['source_sha256'], count)
+
+    def _index_staged_extent(self, row, bounds, raw):
+        from .staged_whole_file import index_verified_staged_extent
+
+        extent_start, extent_end, fd, _, entry, _ = row
+        spans = {bounds}
+        for header_row in self._header.values():
+            span = _checked_shard_span(header_row, self._base, self._declared_size)
+            if span is not None and extent_start <= span[0] < span[1] <= extent_end:
+                spans.add(span[:2])
+
+        def read(start, end):
+            if bounds[0] <= start < end <= bounds[1]:
+                return memoryview(raw)[start - bounds[0]:end - bounds[0]]
+            return self._read_staged_span(row, start, end)
+
+        digests = index_verified_staged_extent(read, extent_start, extent_end, spans, entry['sha256'])
+        page = os.sysconf('SC_PAGE_SIZE')
+        object_start = entry.get('object_offset', 0)
+        begin = (object_start + page - 1) // page * page
+        stop = (object_start + entry['bytes']) // page * page
+        if stop > begin:
+            os.posix_fadvise(fd, begin, stop - begin, os.POSIX_FADV_DONTNEED)
+        return digests
 
 
 def staged_shard_opener(declared, pool_open):

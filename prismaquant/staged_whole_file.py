@@ -14,6 +14,27 @@ class BoundReadLimitExceeded(ValueError):
     """A bound input cannot fit the caller's explicit byte limit."""
 
 
+def require_staged_span_digest(raw, expected):
+    from .digests import bytes_sha256hex
+    from .staged_lease import LeaseRefused
+
+    if bytes_sha256hex(raw) != expected:
+        raise LeaseRefused("staged extent content digest mismatch", kind="integrity")
+
+
+def index_verified_staged_extent(read, start, end, spans, expected):
+    from .digests import indexed_extent_sha256
+    from .staged_lease import LeaseRefused
+
+    try:
+        digest, index = indexed_extent_sha256(read, start, end, spans)
+    except ValueError as error:
+        raise LeaseRefused(str(error), kind="integrity") from error
+    if digest != expected:
+        raise LeaseRefused("staged extent content digest mismatch", kind="integrity")
+    return index
+
+
 def _verified_source_metadata_bytes(path: Path, *, label: str) -> tuple[bytes, str]:
     """Return staged metadata and its verified declared digest under one lease."""
     from .staged_tier_policy import refuse_pool_bulk_read

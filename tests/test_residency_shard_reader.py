@@ -552,5 +552,46 @@ def test_timed_staged_head_read_excludes_device_transfer(tmp_path, shard, monkey
         torch.device("cpu"), torch.float32,
         observe_source_read=lambda: ledger.measure("source-read")) == 1
     assert torch.equal(model.weight, expected)
-    assert now == 17.0
-    assert sum(r["end_unix"] - r["start_unix"] for r in ledger.snapshot()["intervals"]) == 2
+    # One staged extent index read and one owned tensor read precede transfer.
+    assert now == 19.0
+    assert sum(r["end_unix"] - r["start_unix"] for r in ledger.snapshot()["intervals"]) == 4
+
+
+def test_capture_checks_owned_stage_bytes_and_reads_no_pool_payload(
+        tmp_path, monkeypatch, shard):
+    path, _ = shard
+    root = _stage_root(tmp_path)
+    staged = _stage_whole(root, path)
+    resolver = _bind(monkeypatch, _write_map(
+        tmp_path, root, path, path.stat().st_size, staged))
+    with safe_open(path, framework='pt') as reference:
+        expected = reference.get_tensor('f32').clone()
+    pool_inode = path.stat().st_ino
+    stage_inode = staged.stat().st_ino
+    calls = {'pool': 0, 'corrupt': False}
+    pread, preadv = os.pread, os.preadv
+
+    def count_pread(fd, size, offset):
+        result = pread(fd, size, offset)
+        if os.fstat(fd).st_ino == pool_inode:
+            calls['pool'] += len(result)
+        return result
+
+    def count_preadv(fd, views, offset):
+        moved = preadv(fd, views, offset)
+        inode = os.fstat(fd).st_ino
+        if inode == pool_inode:
+            calls['pool'] += moved
+        if inode == stage_inode and calls['corrupt'] and moved:
+            views[0][0] ^= 1
+        return moved
+
+    monkeypatch.setattr(os, 'pread', count_pread)
+    monkeypatch.setattr(os, 'preadv', count_preadv)
+    with layer_streaming._source_safe_open(path, framework='pt') as reader:
+        assert torch.equal(reader.get_tensor('f32'), expected)
+        assert calls['pool'] == 0
+        calls['corrupt'] = True
+        with pytest.raises(residency_shard_reader.LeaseRefused, match='content digest mismatch'):
+            reader.get_tensor('f32')
+    assert calls['pool'] == resolver.report()['bytes_from_pool'] == 0

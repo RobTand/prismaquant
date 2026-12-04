@@ -18200,35 +18200,42 @@ per selected invocation through a held read-only descriptor, including early
 nonbody state, FP8 scales and projected expert reads. Header-only inspection of
 an unconsumed shard does not hash its payload. The descriptor owner is shared
 by existing reader/prefetch threads and remains alive through their completion.
-PQ #2010 adds a content check to the ordinary sealed and recording owners.
-Before a tensor lease releases its reader, it checks the pathname and hashes
-the held mutable descriptor. The SHA-256 must equal the initial, recorded
-or adopted digest. A digest mismatch prevents the owner from issuing a
-receipt, even when all five stat fields match. JSON readers compare the
-digest of the bytes they parse. Header-only leases do not hash the payload.
-Each mutable tensor lease adds one full-file SHA-256 pass in bounded
-16 MiB blocks, including leases against a large mutable shard. The owner
-keeps the existing page-retention policy. For an original-material delivery
-the kernel seals the same bytes the owner verified. A descriptor with active
-Linux fs-verity also needs only one live digest check because the kernel
-prevents writes to that file and verifies reads. An adopted digest still
-needs a live comparison on first use. An ordinary read-only descriptor or
-read-only mount does not confer this exemption. Development mode can retain
-the stored digest as uncertified provenance. Its byte fence compares against
-the live digest from first use.
+PQ #2010 binds each mutable safetensors read to the verified source bytes.
+The initial SHA-256 pass also indexes the header and each tensor span. The
+reader checks the header used to decode the shard and copies each requested
+tensor into owned memory. It checks the digest of those bytes before it
+returns a tensor. The tensor can outlive the source owner. The exit fence
+checks descriptor and pathname identity. Kernel-sealed original material and
+live-verified fs-verity descriptors can use private file mappings.
 
-The mutable check detects drift that persists into the exit check. The
-mutable lease relies on source stability for any rewrite that a writer
-restores before that check. For staged tensor extents, the descriptor check
-covers the declared source file. The staged reader retains its own extent
-integrity contract. The receipt's byte counts describe initial authentication
-and exclude the exit check.
-CPU regression and tamper/thread/descriptor tests qualify this ownership
-contract; native selected-row I/O, memory and timing still require a matched
-before/after run with the original complete GLM manifest and both profiler and
-host telemetry. No full-GLM speed or fit gain is claimed by this change.
-Gate: `tests/test_selected_source_authentication.py` and existing selected,
-streaming reader, capture and campaign tests.
+The streamed identity cache can carry the header and tensor digests beside
+the model identity. The declared SHA-256 of the proof file binds this index
+for #1497 adoption. A legacy proof without the index needs one live pass
+before the first mutable tensor read. Development mode can retain recorded
+provenance and build the tensor index from the first live pass.
+
+The strict SSD reader binds each extent to the source digest and verifies
+the staged descriptor's bytes. A shared extent gets one bounded indexing
+pass when the reader binds it. The reader checks subsequent tensor bytes
+against that index. This path reads zero pool payload bytes. A recording
+owner without a source digest requires a verified whole-file staged extent.
+Custom readers on mutable descriptors use a guarded exit digest.
+
+JSON readers verify the bytes they parse. Receipts refuse while readers are
+active or after a verification or cleanup failure. Each file row reports
+`bytes_hashed` for initial whole-file passes and `bytes_verified` for
+subsequent cryptographic checks. `payload_bytes_hashed` and
+`payload_bytes_verified` sum the corresponding counts for safetensors shards.
+
+CPU Flux job `f6RdR8ZkxPq` ran four leases on a cold 64 MiB Btrfs shard
+with `lease_probe.py`. Each lease requested a 4 MiB tensor. The review
+revision read 320.1 MiB through read syscalls. The owned reader read
+80.0 MiB and recorded 64 MiB of initial hashing and 16 MiB of verification.
+The single-scalar `mincore` probe counted 1,025 resident pages at the
+main baseline, 16,385 at the review revision, and 2 with owned reads.
+The job directory `/mnt/shared/flux-jobs/pq-2010-certified-0YV2RPBr`
+contains the commands, cProfile reports, process I/O counters, Netdata
+series and page counts.
 
 Re-stamped (2026-09-08, `fix/verified-capture-load`) for explicit capture load
 policy `prismaquant.verified_activation_load.v1` (#405). Canonical capture
@@ -36178,8 +36185,8 @@ builds its streamed model with a recording `CaptureSourceAuthentication`
 owner bound to the prep record's digest and its stat fingerprints
 (`authenticate_quantum_source`). On first payload use the owner hashes the
 held descriptor and records the digest. It compares any census producer
-digest at that point. Mutable tensor leases check the digest again at exit
-(PQ #2010). Header-only inspection skips the payload hash. Each quantum
+digest at that point. The pass supplies the span digests for owned tensor
+reads (PQ #2010). Header-only inspection skips the payload hash. Each quantum
 authenticates the head shards and its own layers' shards. Both neighbours
 authenticate a shard that straddles their range boundary.
 `ChainQuantum` refuses to run if:

@@ -1,6 +1,7 @@
 """Read CPU tensor storage through private mappings of held files."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from inspect import signature
 import os
 
@@ -87,16 +88,20 @@ class _ShardSlice:
 
 
 class DescriptorShardReader:
-    """PyTorch safetensors on a borrowed FD. Decoded tensors share one private mapping."""
+    """PyTorch safetensors on a borrowed FD with owned or private mapped storage."""
 
-    def __init__(self, fd, framework, device="cpu"):
+    def __init__(self, fd, framework, device="cpu", *, own_cpu_bytes=False,
+                 verify_bytes: Callable[[str, bytearray], None] | None = None,
+                 consume_header: Callable[[bytes, bytes], None] | None = None):
         if framework not in ("pt", "pytorch"):
             raise ValueError("capture source requires a PyTorch safetensors reader")
 
         def decode(blob):
             return strict_json_loads(blob.decode("utf-8"), duplicate=ValueError, constant=ValueError)
 
-        header, base, size = read_descriptor_header(fd, loads=decode)
+        self._verify_bytes = verify_bytes
+        self._own_cpu_bytes = own_cpu_bytes
+        header, base, size = read_descriptor_header(fd, loads=decode, consume=consume_header)
         self._metadata = header.pop("__metadata__", None)
         if self._metadata is not None and (type(self._metadata) is not dict
                 or any(type(v) is not str for v in self._metadata.values())):
@@ -150,7 +155,20 @@ class DescriptorShardReader:
                 dtype = getattr(torch, "float8_e8m0fnu", None)
             if dtype is None:
                 raise ValueError(f"PyTorch cannot decode {code} with shape {shape}")
-        if start == end:
+        if self._own_cpu_bytes:
+            raw = bytearray(end - start)
+            with memoryview(raw) as view:
+                done = 0
+                while done < len(raw):
+                    moved = os.preadv(self._fd, [view[done:done + 16 * 1024**2]], start + done)
+                    if moved <= 0:
+                        raise OSError("source shard ended before the tensor's bytes")
+                    done += moved
+            if self._verify_bytes is not None:
+                self._verify_bytes(name, raw)
+            tensor = (torch.frombuffer(raw, dtype=torch.uint8).view(dtype).reshape(shape)
+                      if raw else torch.empty(shape, dtype=dtype))
+        elif start == end:
             tensor = torch.empty(shape, dtype=dtype)
         else:
             # Torch retains self._mapping until the last storage alias dies; never call .release() on it.
@@ -160,4 +178,6 @@ class DescriptorShardReader:
             tensor = tensor.view(dtype).reshape(shape)
         if index is not Ellipsis:
             tensor = tensor[index]
+            if self._own_cpu_bytes and tensor.untyped_storage().nbytes() > tensor.numel() * tensor.element_size():
+                tensor = tensor.clone()
         return tensor if self._device == "cpu" else tensor.to(self._device)
