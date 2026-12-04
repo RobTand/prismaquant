@@ -1247,9 +1247,10 @@ def _process_socket_inodes(
             inodes = set()
             path = directory.name if proc_fd is not None else directory
             with open_entry(path, _CENSUS_DIRECTORY_FLAGS, dir_fd=proc_fd) as pid_fd, \
-                    open_entry("fd", _CENSUS_DIRECTORY_FLAGS, dir_fd=pid_fd) as fd:
-                for name in os.listdir(fd):
-                    match = re.fullmatch(r"socket:\[([0-9]+)\]", os.readlink(name, dir_fd=fd))
+                    open_entry("fd", _CENSUS_DIRECTORY_FLAGS, dir_fd=pid_fd) as fd, \
+                    os.scandir(fd) as entries:
+                for entry in entries:
+                    match = re.fullmatch(r"socket:\[([0-9]+)\]", os.readlink(entry.name, dir_fd=fd))
                     if match:
                         inodes.add(match.group(1))
         except OSError as exc:

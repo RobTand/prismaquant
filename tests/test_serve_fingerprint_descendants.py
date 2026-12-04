@@ -1,6 +1,7 @@
 """Ancestry-scoped evidence for in-process vLLM gold measurements."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 import errno
 import os
@@ -225,7 +226,23 @@ def test_listener_census_requires_unfiltered_procfs(proc_mount_table, monkeypatc
     _write_status(proc, 101, "PPid:\t1\n")
     owner = proc / "101/fd"
     owner.mkdir()
-    (owner / "3").symlink_to("socket:[10]")
+    descriptor = owner / "3"
+    owner_stat = owner.stat()
+    scandir = os.scandir
+
+    @contextmanager
+    def scan_owner(directory):
+        is_owner = isinstance(directory, int) and os.path.samestat(os.fstat(directory), owner_stat)
+        if is_owner:
+            descriptor.symlink_to("socket:[10]")
+        try:
+            with scandir(directory) as entries:
+                yield entries
+        finally:
+            if is_owner:
+                descriptor.unlink()
+
+    monkeypatch.setattr(os, "scandir", scan_owner)
     table = write(options)
     if options in {"", ",hidepid=0", ",hidepid=off"}:
         assert serve_fingerprint.live_listener_process_tree(listener, proc_root=proc, mountinfo_path=table) == (
@@ -316,7 +333,7 @@ def test_listener_census_refuses_unobserved_live_processes(proc_mount_table, mon
     if failure != "ancestry":
         (fd / "3").symlink_to("socket:[10]")
 
-    listdir, readlink, open_entry = os.listdir, os.readlink, os.open
+    scandir, readlink, open_entry = os.scandir, os.readlink, os.open
     process_stat, fd_stat = process.stat(), fd.stat()
 
     def scan_pid(directory):
@@ -329,7 +346,7 @@ def test_listener_census_refuses_unobserved_live_processes(proc_mount_table, mon
                 process.rmdir()
             if failure in {"directory", "exited"}:
                 raise error
-        return listdir(directory)
+        return scandir(directory)
 
     def read_descriptor(path, *, dir_fd=None):
         if (failure == "descriptor" and path == "3" and dir_fd is not None
@@ -343,7 +360,7 @@ def test_listener_census_refuses_unobserved_live_processes(proc_mount_table, mon
             raise error
         return open_entry(path, *args, dir_fd=dir_fd, **kwargs)
 
-    monkeypatch.setattr(os, "listdir", scan_pid)
+    monkeypatch.setattr(os, "scandir", scan_pid)
     monkeypatch.setattr(os, "readlink", read_descriptor)
     monkeypatch.setattr(os, "open", open_status)
     if failure == "exited":
