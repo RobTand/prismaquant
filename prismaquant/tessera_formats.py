@@ -1460,10 +1460,10 @@ def _hardware_min_sm(base: str) -> int:
             f"no hardware base {base!r}; legal bases are "
             f"{', '.join(sorted(_HARDWARE_BASES))}"
         ) from exc
-    from . import format_registry as fr
+    from .stock_formats import get_stock_format
 
     try:
-        return int(fr.get_format(terminal).min_capability_sm)
+        return int(get_stock_format(terminal).min_capability_sm)
     except KeyError as exc:
         raise TesseraFormatError(
             f"{base}: terminal format {terminal!r} names no registry row; "
@@ -1639,9 +1639,9 @@ def route_static_activation_contract(
     if source is None:
         # Weight-only (or unquantised-A) route: no A-side row, so no contract.
         return None
-    from . import format_registry as fr
+    from .stock_formats import get_stock_format
 
-    return fr.get_format(source).static_activation_contract
+    return get_stock_format(source).static_activation_contract
 
 
 def materialised_terminal_format(

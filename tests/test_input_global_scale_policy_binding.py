@@ -18,7 +18,7 @@ had to chase an absolute path on a shared mount to learn which of the two
 policies priced and serves it.
 
 These tests drive the real producers (``tessera_campaign.write_export_inputs``,
-``tessera_menu.priced_static_scales``) and the real gate
+``joint_served_activation.priced_static_scales``) and the real gate
 (``tessera_export_lane.require_priced_export_inputs``) on the A4 rung the
 GLM-5.3-Flash campaign builds on, ``TESSERA_E2M1_K2_R896``.
 """
@@ -93,7 +93,7 @@ def _unlabelled_scales_file(tmp_path, units):
 # ---------------------------------------------------------------------------
 
 def test_the_allocation_block_carries_the_cost_table_s_own_policy():
-    from prismaquant.tessera_menu import priced_static_scales
+    from prismaquant.joint_served_activation import priced_static_scales
 
     block = priced_static_scales(
         {DENSE: A4_FMT},
@@ -105,7 +105,7 @@ def test_the_allocation_block_carries_the_cost_table_s_own_policy():
 
 def test_a_cost_table_with_no_policy_is_refused_not_defaulted():
     """A table that never said is not a table that said 'legacy'."""
-    from prismaquant.tessera_menu import priced_static_scales
+    from prismaquant.joint_served_activation import priced_static_scales
 
     with pytest.raises(ValueError, match="carries no activation_static_scales"):
         priced_static_scales(
@@ -121,7 +121,7 @@ def test_a_selection_that_priced_no_static_scale_names_no_policy():
     priced it) before it would ever ask for a policy, so requiring one here
     would refuse a dynamic-contract selection that is perfectly exportable.
     """
-    from prismaquant.tessera_menu import priced_static_scales
+    from prismaquant.joint_served_activation import priced_static_scales
 
     block = priced_static_scales(
         {DENSE: "TESSERA_E4M3_K1_R1024"},
@@ -132,7 +132,7 @@ def test_a_selection_that_priced_no_static_scale_names_no_policy():
 
 
 def test_an_alias_is_canonicalised_so_two_spellings_cannot_disagree():
-    from prismaquant.tessera_menu import priced_static_scales
+    from prismaquant.joint_served_activation import priced_static_scales
 
     block = priced_static_scales(
         {DENSE: A4_FMT},

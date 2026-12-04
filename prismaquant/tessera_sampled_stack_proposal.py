@@ -421,8 +421,8 @@ def validation_layer_config(bound_payload, proposal, *, proposal_sha256,
     from .layer_config import LAYER_CONFIG_META_KEY, canonicalize_assignment
     from .tessera_expert_projection import allocation_expert_projection_block
     from .joint_catalog_extension import hessian_references
-    from .tessera_menu import (assert_uniform_hessian_identity, priced_static_scales,
-                               project_hessian_identity)
+    from .joint_served_activation import priced_static_scales
+    from .tessera_menu import assert_uniform_hessian_identity, project_hessian_identity
     from .tessera_serving_scope import (ServingTarget, context_by_unit_from_stats,
                                         scope_provenance)
     _require(len(proposal_sha256) == 64 and all(c in '0123456789abcdef' for c in proposal_sha256),

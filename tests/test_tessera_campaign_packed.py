@@ -213,8 +213,8 @@ def _main_argv(tmp_path, *, stride=1):
 @pytest.mark.parametrize("stride", [1, 2])
 def test_main_refuses_a_packed_population_without_a_declared_producer(monkeypatch, tmp_path, stride):
     """An absent producer declaration must refuse before calibration."""
-    from prismaquant import lane_spec
-    monkeypatch.setattr(lane_spec, "load_lane_spec",
+    from prismaquant import lane_declarations
+    monkeypatch.setattr(lane_declarations, "load_lane_spec",
                         lambda _lane: SimpleNamespace(campaign_tools=()))
     campaign = _refusing_main_fixture(monkeypatch, _mixed_model())
     with pytest.raises(RuntimeError, match="cannot ask the producer for its expert projection") as error:

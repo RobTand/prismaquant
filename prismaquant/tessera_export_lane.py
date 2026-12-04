@@ -93,7 +93,7 @@ from .digests import (
     indent2_json_file_bytes,
     text_sha256hex,
 )
-from .tessera_menu import PRICED_STATIC_SCALES_SCHEMA
+from .joint_served_activation import PRICED_STATIC_SCALES_SCHEMA
 
 
 #: ``config.json`` keys whose positive value means the checkpoint routes tokens
@@ -218,7 +218,7 @@ def export_setup(model_path: str | Path, plan: Mapping[str, Any]) -> dict:
                           "recipe_unit": names.recipe_unit(names.checkpoint_to_live(
                               name, multimodal=name in selected).target)})
     partitions = whole_layer_partitions(inventory, serving_parts)
-    from .lane_spec import lane_spec_for_container
+    from .lane_declarations import lane_spec_for_container
     lane = lane_spec_for_container("tessera")
     return {"schema": "prismaquant.tessera_export_setup.v1", "scope": "headers_and_profile_only",
             "profile": profile.name, "wired_architectures": sorted(lane.wired_architectures),
@@ -368,7 +368,7 @@ def require_executes_derived_from_contract() -> tuple[str, ...]:
     in particular no "the prose explains the difference": a ``rationale``
     field explains, it is never the value a gate reads.
     """
-    from .lane_spec import load_lane_spec
+    from .lane_declarations import load_lane_spec
 
     derived = derive_executes()
     spec = load_lane_spec("tessera")
@@ -407,7 +407,7 @@ def require_platform_executes_derived_from_contract(declared=None) -> dict:
     then declare an empty map too, so "the runtime does not publish this yet"
     stays visible instead of reading as "every platform backs everything".
     """
-    from .lane_spec import load_lane_spec
+    from .lane_declarations import load_lane_spec
 
     if declared is None:
         spec = load_lane_spec("tessera")
@@ -564,7 +564,7 @@ def require_producer_tools(
     """
     import os
 
-    from .lane_spec import load_lane_spec
+    from .lane_declarations import load_lane_spec
 
     env = os.environ if env is None else env
     spec = load_lane_spec("tessera")
@@ -639,7 +639,7 @@ def require_producer_repo_is_pinned(
     """
     import os
 
-    from .lane_spec import load_lane_spec
+    from .lane_declarations import load_lane_spec
     from .shipcard import file_sha256
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
 
@@ -2281,7 +2281,7 @@ def _require_input_global_scale_policy(header, priced_block, *,
     * the scale file's own ``__metadata__`` (written by
       ``tessera_campaign.write_export_inputs`` beside the values), and
     * the allocation's ``tessera_activation_static_scales.
-      input_global_scale_policy`` (stamped by ``tessera_menu.
+      input_global_scale_policy`` (stamped by ``joint_served_activation.
       priced_static_scales`` from the cost table's provenance).
 
     An ABSENT stamp on either side is refused, not defaulted: the two policies
@@ -2822,7 +2822,7 @@ def preflight(model_path: str | Path, *, target=None,
     )
 
     pin = load_tessera_serving_runtime_pin()
-    from .lane_spec import load_lane_spec
+    from .lane_declarations import load_lane_spec
     from .shipcard import lane_gate_slots
 
     spec = load_lane_spec("tessera")

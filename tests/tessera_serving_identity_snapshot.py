@@ -165,7 +165,7 @@ def _stamped(traces) -> list:
 
 def _trace_verdicts() -> dict:
     from prismaquant import tessera_route_trace_gate as gate
-    from prismaquant.lane_spec import load_lane_spec
+    from prismaquant.lane_declarations import load_lane_spec
 
     spec = load_lane_spec("tessera")
     stand_in = (

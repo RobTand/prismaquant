@@ -1470,6 +1470,39 @@ def write_shape_table(table: ShapeRuntimeTable, out: str | Path) -> tuple[Path, 
     return path, file_sha256hex(path)
 
 
+def pinned_shape_price_scope(serving_target, *, tensor_parallel):
+    """What a PACT shape-time table must equal, and what admits its launches.
+
+    Returns ``(ShapeTableScope, eligibility table, published formats)``. The
+    scope is the TRACKED serving pin, after the exact pin has checked one
+    captured installed contract (``RuntimeContractSnapshot.require_exact_pin``),
+    plus the serving target the flags name and the world size the caller
+    declares; the eligibility table and the format rows are read from those
+    same captured bytes, so the facts priced are the facts the pin verified.
+    The table's ``tessera_commit`` is the commit the serve installs, so it is
+    compared with the pin's ``serving_commit``.
+    """
+    from .tessera_runtime_contract import installed_runtime_snapshot
+
+    if serving_target is None:
+        raise LookupError("a shape-time table is admitted only under an explicit serving "
+                          "target: pass --tessera-platform, --tessera-runtime-image, "
+                          "--tessera-execution-mode and --tessera-residency")
+    try:
+        snapshot = installed_runtime_snapshot()
+    except (ImportError, OSError) as exc:
+        raise LookupError("no installed Tessera runtime contract can admit a shape-time "
+                          f"table: {exc}") from exc
+    pin = snapshot.require_exact_pin()
+    eligibility, published = snapshot.eligibility, snapshot.published_formats
+    scope = ShapeTableScope(
+        contract_sha256=pin.contract_sha256, tessera_commit=pin.serving_commit,
+        runtime_image_digest=serving_target.runtime_image,
+        tensor_parallel=int(tensor_parallel), platform=serving_target.platform,
+        residency=serving_target.residency, execution_mode=serving_target.execution_mode)
+    return scope, eligibility, published
+
+
 def _load_shape_table_scope(path: Path) -> ShapeTableScope:
     body = _object(_json(path), tuple(ShapeTableScope.__dataclass_fields__), "expected scope")
     return ShapeTableScope(**{name: body[name] for name in ShapeTableScope.__dataclass_fields__})
@@ -1479,7 +1512,7 @@ def _convert_eligibility(scope: "ShapeTableScope | None") -> "EligibilityTable |
     """Load PQ's OWN pinned eligibility table for the scope, or abstain.
 
     The pinned-runtime gate is the allocator's own live owner
-    (``tessera_lane.allocation_shape_price_scope``); a missing or uninstalled
+    (``pinned_shape_price_scope``); a missing or uninstalled
     pinned runtime refuses rather than admitting on the observation's word.
     With no expected scope there is nothing to admit against, and the
     converted table is returned unadmitted.
@@ -1489,11 +1522,10 @@ def _convert_eligibility(scope: "ShapeTableScope | None") -> "EligibilityTable |
     if scope.contract_sha256 != _pinned_contract_sha256():
         raise ShapeRuntimeError(
             f"expected scope contract {scope.contract_sha256} is not PQ's pinned contract")
-    from .tessera_lane import allocation_shape_price_scope
     from .tessera_serving_scope import ServingTarget
     target = ServingTarget(platform=scope.platform, runtime_image=scope.runtime_image_digest,
                            execution_mode=scope.execution_mode, residency=scope.residency)
-    live_scope, eligibility, _formats = allocation_shape_price_scope(
+    live_scope, eligibility, _formats = pinned_shape_price_scope(
         target, tensor_parallel=scope.tensor_parallel)
     if live_scope != scope:
         raise ShapeRuntimeError(

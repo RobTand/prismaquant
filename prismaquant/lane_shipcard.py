@@ -41,7 +41,8 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .lane_spec import LaneSpec, lane_gate_report, lane_spec_for_container
+from .lane_declarations import LaneSpec, lane_spec_for_container
+from .lane_spec import lane_gate_report
 from .digests import DIRECT_ASCII_INDENT2_LAX
 from .model_profiles.structure import canonical_export_lane
 from .shipcard import (

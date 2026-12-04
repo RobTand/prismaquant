@@ -23,6 +23,7 @@ import pytest
 
 from prismaquant import format_registry as fr
 from prismaquant import allocator_solver as solver
+from prismaquant import tessera_lane
 from prismaquant import tessera_menu as tm
 from prismaquant import tessera_runtime_contract as trc
 from prismaquant.tessera_formats import (
@@ -1354,7 +1355,7 @@ def test_the_menu_token_expands_to_the_attested_subset_and_reports_the_rest(dev_
                                  (_routed_context("TESSERA_E4M3_K1"), False),
                                  (_routed_context("TESSERA_E2M1_K2"), False)):
         scope = {"unit": context}
-        menu, dropped = tm.expand_menu_tokens_report(
+        menu, dropped = tessera_lane.expand_menu_tokens_report(
             ["NVFP4", tm.MENU_TOKEN, "BF16"], PRICED, context_by_unit=scope)
         expected = ["NVFP4", "TESSERA_E2M1_K2_R896",
                     "TESSERA_E4M3_K1_R1024", "TESSERA_E4M3_K1_R896"]
@@ -1370,7 +1371,7 @@ def test_the_menu_token_expands_to_the_attested_subset_and_reports_the_rest(dev_
 
 def test_an_explicitly_named_unattested_rung_still_refuses(dev_pin):
     """Only the token narrows. A human naming a reader-only rung is an error."""
-    menu, dropped = tm.expand_menu_tokens_report(
+    menu, dropped = tessera_lane.expand_menu_tokens_report(
         ["TESSERA_E2M1_K2_R640"], PRICED)
     assert menu == ["TESSERA_E2M1_K2_R640"]
     assert dropped == [], "no token, no narrowing report"
@@ -1381,7 +1382,7 @@ def test_an_explicitly_named_unattested_rung_still_refuses(dev_pin):
 def test_the_research_menu_token_keeps_every_priced_rung(monkeypatch, dev_pin):
     """Research prices the whole realisable axis on purpose; nothing narrows."""
     monkeypatch.setenv(tm.MENU_MODE_ENV, tm.MENU_RESEARCH)
-    menu, dropped = tm.expand_menu_tokens_report([tm.MENU_TOKEN], PRICED)
+    menu, dropped = tessera_lane.expand_menu_tokens_report([tm.MENU_TOKEN], PRICED)
     assert menu == PRICED, menu
     assert dropped == []
 
@@ -1686,7 +1687,7 @@ def test_menu_mode_accepts_the_third_spelling_and_still_refuses_others():
 def test_the_readable_width_report_says_readable_not_attested(monkeypatch):
     monkeypatch.setattr(fr, "format_is_producer_eligible", lambda name, **_kw: True)
     kept = ["TESSERA_E4M3_K1_R1024", "TESSERA_E4M3_K1_R512"]
-    admitted, refused = tm.partition_attested(kept)
+    admitted, refused = tessera_lane.partition_attested(kept)
     widths, line = tm.menu_width_report(kept, admitted, [], refused, tm.MENU_READABLE)
     assert widths["readable_rungs"] == 2
     assert widths["attested_rungs"] == 0

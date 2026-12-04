@@ -50,7 +50,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
-from .digests import INSERTION_ASCII_SPACED_LAX, text_sha256hex
+from .digests import INSERTION_ASCII_SPACED_LAX, file_sha256hex, text_sha256hex
 
 
 class TesseraRouteReceiptError(ValueError):
@@ -432,6 +432,13 @@ def _check_runtime_image_declaration(census, requested):
              "image_declaration_unsupported: carried declaration differs from supported owner replay")
 
 
+def _artifact_file_sha256(path):
+    try:
+        return file_sha256hex(path)
+    except Exception:
+        return None
+
+
 def check_scoped_route_receipt(census, binding, *, build, model_dir=None):
     """Replay v2 observations against current cells and independent artifact anchors.
 
@@ -439,7 +446,6 @@ def check_scoped_route_receipt(census, binding, *, build, model_dir=None):
     explicit unsupported boundaries, never inferred from a similar name.
     """
     from . import lane_eligibility as lane
-    from .shipcard import file_sha256
     try:
         _object(census, "route census")
         _object(binding, "census binding")
@@ -452,7 +458,7 @@ def check_scoped_route_receipt(census, binding, *, build, model_dir=None):
         _require(len(seals) == len(_SIDECARS) and census.get("checkpoint_sidecars") == seals,
                  "census checkpoint sidecar seals differ from exact supplied file bytes")
         if model_dir is not None:
-            _require(all(file_sha256(Path(model_dir) / name) == sha for name, sha in seals.items()),
+            _require(all(_artifact_file_sha256(Path(model_dir) / name) == sha for name, sha in seals.items()),
                      "census sidecars differ from independently supplied artifact files")
         table, formats = _current_scoped_contract()
         _require(table.present and table.schema in lane.SCOPED_LANE_SCHEMAS,

@@ -221,7 +221,7 @@ def test_the_build_anchor_carries_the_unqualified_stamp_beside_priced_inputs(
 # ---------------------------------------------------------------------------
 
 def test_the_allocator_block_declares_per_unit_for_routed_static_rows_only():
-    from prismaquant.tessera_menu import priced_static_scales
+    from prismaquant.joint_served_activation import priced_static_scales
 
     routed = _expert(3, 0, "down_proj")
     assignment = {routed: ROUTED_FMT, DENSE: ROUTED_FMT}
