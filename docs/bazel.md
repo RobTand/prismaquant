@@ -202,6 +202,10 @@ They list the shortest closed import path and all members of each component.
 The selection planner reads the empty `members` table in
 `tools/ci/cycle_members.json`.
 
+The Rust scanner uses the serving-profile field proof for the verified
+source SHA-256. It scans all dotted spec values if the source changes or a
+spec has an unknown shape.
+
 The plan reads the diff first. For the direct path it queries `//...:all-targets union buildfiles(//...)`, which
 loads the main repository only; the bazel-diff path also queries `deps(//...)`, whose external repositories
 (the pip wheels) only the bazel-diff hashes need. On a cold runner that is 22 s against 146 s (#4228).

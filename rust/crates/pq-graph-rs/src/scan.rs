@@ -9,6 +9,7 @@ use ruff_python_ast::{AnyNodeRef as Node, Expr, ExprCall, ExprContext, Operator,
 use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextSize};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::paths::{
     REPOSITORY, References, dotted, fstring_literals, leaf, literal, name, resolve,
@@ -818,6 +819,7 @@ pub struct Facts {
     pub child_pytest: bool,
     pub dynamic: bool,
     pub lane_plugins: bool,
+    pub serving_profile_loaders: bool,
     pub uncertain_launch: bool,
     pub built_names: Set<String>,
     pub sys_paths: Vec<(Set<String>, bool)>,
@@ -1071,6 +1073,11 @@ pub fn scan(path: &str, source: &str) -> Option<Facts> {
     }
     let dynamic = absorb(path, body, &all, &bindings, &calls, &strings, &mut facts);
     facts.dynamic = !dynamic.is_empty();
+    // The Python call-chain check in #5800 proves the fields for this entire source.
+    // Other source versions must use the general scan until their call chain is proved.
+    facts.serving_profile_loaders = path == "prismaquant/serving_profiles.py"
+        && format!("{:x}", Sha256::digest(source.as_bytes()))
+            == "85721954115f61aa3b5be1a729e2bc7d4c7ea2b9e82046295782558791456616";
     facts.lane_plugins = path == "prismaquant/lane_spec.py"
         && facts.dynamic
         && dynamic.iter().all(|value| dotted(value) == "spec.plugin");

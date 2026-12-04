@@ -20,6 +20,12 @@ def __getattr__(name):
 """,
     "prismaquant/plugin.py": "def hook(): pass\n",
     "prismaquant/foo.py": "# snippet import\n",
+    "prismaquant/runtime_shape_validators.py": "pass\n",
+    "prismaquant/serving_profiles.py": Path("prismaquant/serving_profiles.py").read_text(),
+    "prismaquant/serving_profile_specs/fixture.json": (
+        '{"display": "prismaquant.driver", "export_lane": '
+        '{"codec_formats_from": ["prismaquant.foo:formats"]}}'
+    ),
     "prismaquant/driver.py": "# module launch\n",
     "prismaquant/guard_live.py": """import prismaquant.guard_private
 if (
@@ -151,6 +157,28 @@ assert graph["uncertain"]["tools/paths.py"] == ["sys.path entry not followed"]
 assert "tools/extensionless" in graph["tests"]["tests/test_root.py"]["programs"]
 for invalid in ("invalid", "nul", "bom"):
     assert graph["uncertain"][f"input/{invalid}.py"] == ["not parseable as Python"]
+profiles = graph["edges"]["prismaquant/serving_profiles.py"]
+assert "prismaquant/foo.py" in profiles
+assert "prismaquant/runtime_shape_validators.py" in profiles
+assert "prismaquant/driver.py" not in profiles
 assert cycles == {}
 print("Edge, string, path, and cycle fixture parity passed")
+PY
+
+cat >> "$fixture/prismaquant/serving_profiles.py" <<'SOURCE'
+
+def additional_import(name):
+    return import_module(name)
+SOURCE
+"${python[@]}" --graph-json "$receipt/python.profile-fallback.json"
+"$rust" --root "$fixture" --graph-json "$receipt/rust.profile-fallback.json"
+cmp "$receipt/python.profile-fallback.json" "$receipt/rust.profile-fallback.json"
+python3 -B - "$receipt/rust.profile-fallback.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+graph = json.loads(Path(sys.argv[1]).read_text())
+assert "prismaquant/driver.py" in graph["edges"]["prismaquant/serving_profiles.py"]
+print("Changed profile loader retains all data-derived imports")
 PY
