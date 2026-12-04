@@ -1,0 +1,247 @@
+"""Execute a single-host vLLM measurement using the campaign's deployment and calibration."""
+from collections import defaultdict
+from functools import partial
+from pathlib import Path
+from random import Random
+from statistics import mean
+import os
+
+from .pact_campaign_plan import deployed, local_geometry
+from .pact_campaign_io import qualified_image, require_spark_host
+from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, write
+from .pact_campaign_live import worker
+
+
+def serving_options(plan, spec):
+    pinned = plan.get("engine_options", {})
+    options = pinned | spec.get("engine_options", {})
+    require(all(options[k] == v for k, v in pinned.items()), "engine option differs from the plan")
+    require(options.setdefault("load_format", "safetensors") == "safetensors", "campaign requires the safetensors loader")
+    require(options.keys() <= {"max_model_len", "max_num_seqs", "max_num_batched_tokens",
+                               "gpu_memory_utilization", "kv_cache_memory_bytes", "language_model_only",
+                               "moe_backend", "load_format", "safetensors_load_strategy"}, "unknown campaign engine option")
+    return dict(options, model=spec["checkpoint"], dtype="bfloat16", enforce_eager=True,
+        tensor_parallel_size=plan["tensor_parallel"], distributed_executor_backend="mp" if plan["tensor_parallel"] > 1 else "uni",
+        skip_tokenizer_init=True, enable_prefix_caching=False, async_scheduling=False, enable_chunked_prefill=False,
+        trust_remote_code=False, **({"engram_config": {"disk_offload": True}} if plan["shared_files"] else {}))
+
+
+def measurement_manifest(checkpoint, digest, archive):
+    from .pact_campaign_io import campaign_json, pinned_bytes
+    name = "tessera_serving_manifest.json"
+    ref = dict(path=name, sha256=digest)
+    raw = pinned_bytes(checkpoint, ref)
+    return campaign_json(raw), write(archive, name, raw) if archive is not None else ref
+
+
+def measure_arm(stage, spec, base, output):
+    require_spark_host()
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
+    from .pact_campaign_probe import read_tensors
+    from vllm import LLM, SamplingParams
+    import torch
+
+    plan = read_pin(base, spec["plan_inputs"])
+    measured_environment(plan, spec, "serving")
+    if plan.get("environment"):
+        qualified_image(plan, spec["image"])
+    topo = read_pin(base, spec["topology"])
+    require(plan["topology_sha256"] == spec["topology"]["sha256"], "different measurement topology")
+    runtime_pin = load_tessera_serving_runtime_pin()
+    require_pinned_tessera_runtime(runtime_pin)
+    require(os.environ["TESSERA_GIT"] == runtime_pin.commit and os.environ["TESSERA_SERVE_MODE"] == "resident"
+            and spec["image"].endswith("@" + os.environ["PACT_IMAGE_DIGEST"]), "different runtime or serving image")
+    options = serving_options(plan, spec)
+    flags = {k: os.environ.get(k, "unset") for k in ("TESSERA_DENSE_FUSED", "TESSERA_FUSED_E4M3_MMA",
+             "VLLM_ENABLE_V1_MULTIPROCESSING", "VLLM_PLUGINS")}
+    flags["engine_options"] = codec.encoded({k: v for k, v in options.items() if k != "model"}).decode()
+    from importlib.metadata import version
+    runtime = dict(packages={k:version(k) for k in ("vllm", "torch", "transformers")}, flags=flags, tp=plan["tensor_parallel"], image_digest=os.environ["PACT_IMAGE_DIGEST"],
+        execution_mode="eager", tessera_commit=runtime_pin.commit, contract_sha256=runtime_pin.contract_sha256,
+        decode_once=os.environ.get("TESSERA_E4M3_DECODE_ONCE", "unset"))
+    kind = spec.get("kind")
+    is_teacher = stage == "stage4" and kind == "teacher"
+    checkpoint = Path(spec["checkpoint"])
+    from tessera.checkpoint_identity import SourceSnapshot
+    from tessera.source_digest_cache import SourceDigestCache
+    snapshot = SourceSnapshot(checkpoint, SourceDigestCache.fingerprint)
+    from .pact_campaign_io import loader_inventory
+    loader_files = loader_inventory(checkpoint, snapshot=snapshot, readonly=True)
+    snapshot.watch(checkpoint/"config.json")
+    modules, assignment = {}, {}
+    manifest_ref = None
+    if stage == "stage4":
+        from .pact_campaign_gold import stage4_scope
+        scope = stage4_scope(spec, base)
+    if is_teacher:
+        from tessera.checkpoint_identity import source_identity
+        from .pact_campaign_io import bind_source
+        from .pact_campaign_offload import bind_teacher_view
+        original = Path(plan["model"])
+        original_snapshot = SourceSnapshot(original, SourceDigestCache.fingerprint)
+        source = source_identity(original, workers=1, snapshot=original_snapshot)
+        bind_source(plan, source, read_pin(base, spec["source_files"]))
+        if plan["shared_files"]:
+            bind_teacher_view(plan, checkpoint, source["files"])
+            original_snapshot.require_unchanged()
+        else:
+            require(checkpoint.samefile(plan["model"]), "teacher differs from authenticated source")
+    else:
+        from .pact_campaign_offload import bind_export
+        binding = read_pin(base, spec["export_binding"])
+        require(binding["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                and binding["source_files_sha256"] == spec["source_files"]["sha256"]
+                and binding["manifest_sha256"] == spec["manifest_sha256"], "different body export binding")
+        manifest_path = checkpoint / "tessera_serving_manifest.json"
+        from .pact_campaign_io import readonly_files
+        readonly_files([manifest_path])
+        snapshot.watch(manifest_path)
+        manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
+        modules, assignment = deployed(plan, topo, manifest)
+        rank_frames = bind_export(checkpoint, plan, binding, modules=modules)
+        from .pact_campaign_prices import checkpoint_scales
+        scales = checkpoint_scales(checkpoint, loader_files, modules)
+        require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
+    expected_order = None
+    if stage == "stage2":
+        placement = spec["placement"]
+        require(placement["layout"] == "uniform" or "execution_order" in placement,
+                "mixed measurement needs the bootstrap execution order")
+        if "execution_order" in placement:
+            from .pact_campaign_jobs import execution_order
+            expected_order = execution_order(spec | {"execution_order": placement["execution_order"]}, base,
+                                             {b["module"] for b in topo["blocks"]})
+    for name, info in modules.items():
+        info["fixed"] = name in topo["fixed_wire_manifest"]
+        info["local_role_rows"], info["local_shape"] = local_geometry(info, plan["rank_shapes"])
+    names = {name: plan["runtime_modules"][name] for name in modules}
+    snapshot.require_unchanged()
+    llm = LLM(**options)
+    snapshot.require_unchanged()
+    degree = plan["tensor_parallel"]
+    require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
+    from .pact_campaign_gold import dispatch_labels
+    labels = dispatch_labels({m:v["format"] for m,v in modules.items()}, degree)
+    def call(action, **args):
+        return llm.apply_model(partial(worker, action=action, args=args))
+    from .pact_campaign_io import campaign_json
+    config = campaign_json((checkpoint/"config.json").read_bytes())
+    text_config = config.get("text_config", config)
+    rope = text_config.get("rope_parameters") or text_config.get("rope_scaling") or {}
+    channels = len(rope["mrope_section"]) if "mrope_section" in rope else 1
+    ranks = call("open", names=names, manifests=modules, expected_rank_count=degree, scratch=str(output),
+                 position_channels=channels)
+    require(list(ranks) == list(range(degree)), "incomplete or unordered local vLLM ranks")
+    def forward(prompts, *, mode, routes, stop_after=None):
+        call("begin", mode=mode, prompts=prompts, routes=routes, stop_after=stop_after)
+        generations = llm.generate([dict(prompt_token_ids=p) for p in prompts],
+            SamplingParams(temperature=0, max_tokens=1, logprobs=1, detokenize=False, ignore_eos=True), use_tqdm=False)
+        from tessera.serving.scheme import parse_eager_shape
+        rows = call("finish")
+        for row in rows:
+            for name, record in row["records"].items():
+                info = modules[name]
+                require(parse_eager_shape(record["shape"]) == (sum(map(len, prompts)), *info["local_shape"])
+                        and record["contract"] == info["contract"] and record["policy"] == info["family"] + ":resident",
+                        f"wrong native launch geometry or contract for {name}")
+        return rows, generations
+    try:
+        if stage == "stage4":
+            from .pact_campaign_gold import served_arm
+            served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope)
+            return
+        split = "gate" if spec["placement"]["layout"] == "alternating" else "fit"
+        ids_ref = spec[split+"_ids"]
+        ids = read_tensors(base, ids_ref)["input_ids"]
+        measurement = dict(source_files_sha256=spec["source_files"]["sha256"], split=split, ids_sha256=ids_ref["sha256"], routing_sha256=spec.get("routing_traces",{}).get("sha256"),
+            plan_inputs_sha256=spec["plan_inputs"]["sha256"], phases=spec["phases"], reps=spec["reps"])
+        if "source_token_spans" in spec:
+            measurement["source_token_spans_sha256"] = spec["source_token_spans"]["sha256"]
+        if expected_order is not None:
+            measurement["execution_order_sha256"] = placement["execution_order"]["sha256"]
+        if "environment" in spec:
+            measurement["environment"] = spec["environment"]
+        traces = read_tensors(base, spec["routing_traces"]) if plan["stacks"] else {}
+        require(spec["reps"] >= 8 and spec["isolated_stream_prime_cycles"] > 0 and spec["phases"],
+                "missing phase, repetitions or stream prime")
+        records = [{} for _ in ranks]
+        times = [{} for _ in ranks]
+        trials = [[] for _ in ranks]
+        for phase, coords in spec["phases"].items():
+            windows, length = coords["windows"], coords["context_length"]
+            require(windows and 0 < length <= ids.shape[1] and min(windows) >= 0 and max(windows) < len(ids),
+                    "phase exceeds available calibration windows")
+            prompts = ids[windows,:length].tolist()
+            routes = {}
+            for name, layout in plan["stacks"].items():
+                prefix = f"{split}.layers.{layout['layer']}."
+                routes[name] = [traces[prefix+k][windows,:length].flatten(0,1).tolist() for k in ("topk_ids", "topk_weights")]
+            captured, _ = forward(prompts, mode="capture", routes=routes)
+            order = captured[0]["order"]
+            require(expected_order in (None, order) and all(row["order"] == order for row in captured),
+                    "execution order differs from bootstrap or across TP ranks")
+            rng = Random(f"{spec['seed']}/{spec['arm']}/{phase}")
+            draws = [defaultdict(list) for _ in ranks]
+            for rep in range(spec["reps"]):
+                samples = [{side: {"left": {}} for side in ("A", "B")} for _ in ranks]
+                tasks = [(side, kind, None) for side in ("A", "B") for kind in ("joined", "isolated", "right", "whole")]
+                tasks.extend((side, "left", name) for side in ("A", "B") for name in order[:-1])
+                rng.shuffle(tasks)
+                for side, kind, left in tasks:
+                    if kind in ("isolated", "right"):
+                        shuffled = order.copy() if kind == "isolated" else order[1:]
+                        rng.shuffle(shuffled)
+                        rows = call("isolate", order=shuffled, cycles=spec["isolated_stream_prime_cycles"])
+                    else:
+                        rows, _ = forward(prompts, mode=kind, routes=routes, stop_after=left)
+                    for r, row in enumerate(rows):
+                        sample = samples[r][side]
+                        if kind in ("right", "isolated"):
+                            sample[kind] = row
+                            if kind == "isolated":
+                                for m, value in row.items():
+                                    draws[r][m].append(value)
+                        else:
+                            expected = order[:order.index(left)+1] if left else order
+                            require(row["order"] == expected and all(captured[r]["records"][m] == rec
+                                    for m, rec in row["records"].items()), "unstable native trace")
+                            if left:
+                                sample["left"][left] = row["elapsed"][left]
+                            else:
+                                sample[kind] = row[kind]
+                for r in ranks:
+                    trials[r].append(dict(phase=phase, rep=rep, order=order, **samples[r]))
+            for r in ranks:
+                records[r][phase] = captured[r]["records"]
+                times[r][phase] = {m:dict(mean_ms=mean(values)) for m,values in draws[r].items()}
+        inventories = call("inventory", labels=labels)
+        extensions = call("extensions")
+        wire = {m:info["container_bytes"] for m,info in modules.items()}
+        rank_files = []
+        for r in ranks:
+            operators = {}
+            for m,info in modules.items():
+                roles = info["source_roles"]
+                operators[labels[r][m]] = dict(rank=r, modules=[m], structure="routed_moe" if "source_layout" in info else "dense",
+                    family=info["format"].split("_R")[0], activation_contract=info["contract"], quantizer=info["contract"],
+                    role_order=info["member_order"], role_rows=info["local_role_rows"], columns=info["local_shape"][1],
+                    reference_rungs=[p["q256"] for p in roles], alias=m,
+                    launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
+            census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
+                isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
+                wire_container_bytes=wire, operative_scales=scales, isolated=times[r], launch_records=records[r], runtime=runtime)
+            if degree > 1:
+                frames = rank_frames[r]
+                census["rank_frames_sha256"] = codec.sha256(frames)
+                require(frames.keys() == wire.keys(), "incomplete producer rank frame roster")
+                census["export_binding_sha256"] = spec["export_binding"]["sha256"]
+                census["rank_wire_bytes"] = {m:sum(f["bytes"] for f in table.values()) for m,table in frames.items()}
+            census_ref = write(output,f"census-rank-{r}.json",codec.encoded(census))
+            trial_ref = write(output,f"trials-rank-{r}.json",codec.encoded(dict(census_sha256=census_ref["sha256"],measurement=measurement,prime_cycles=spec["isolated_stream_prime_cycles"],rows=trials[r])))
+            rank_files.append(dict(census=census_ref, trials=trial_ref))
+        if spec["placement"]["layout"] == "uniform":
+            write(output, "execution_order.json", codec.encoded(dict(manifest_sha256=manifest_ref["sha256"], ranks=rank_files)))
+    finally:
+        call("close")
+        snapshot.require_unchanged()
