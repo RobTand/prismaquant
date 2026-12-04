@@ -145,7 +145,7 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
     out = tmp_path / "out"
     pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
     assert teacher.reservations["before fit Hessian pass"] == ([240, 208, 112] if width == 1 else [368, 112])
-    assert teacher.reservations["before fit Hessian writes"] == [36] * 10 and teacher.calls == len(fit) * (3 if width == 1 else 2)
+    assert teacher.reservations["before fit Hessian writes"] == [72] * 10 and teacher.calls == len(fit) * (3 if width == 1 else 2)
     receipt = campaign_json((out / "hessians.json").read_bytes())
     pin = campaign_json((out / "hessian_capture.pin.json").read_bytes())
     assert pin == receipt["hessian_reference"]

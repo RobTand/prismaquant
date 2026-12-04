@@ -227,7 +227,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
             while grams:
                 names, gram = grams.popitem()
                 cols = gram.hessian.shape[0]
-                write_scratch = 4 * cols * (cols + min(gram.count, max_rows)) + cols * cols
+                # CPU copy/prefix cat + isfinite float32 abs()/bool masks (or tensor_identity byte copy).
+                write_scratch = 9 * cols * (cols + min(gram.count, max_rows))
                 guard.check("before fit Hessian writes", reserve_bytes=write_scratch)
                 size = _write_fit_group(output, names, gram, keys, entries, counts, maxima, identities)
                 del gram
