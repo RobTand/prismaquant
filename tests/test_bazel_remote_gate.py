@@ -575,7 +575,6 @@ def controller_manifest(mode='pr', selection='fallback'):
     return {'schema': 'prismaquant.bazel-shards.v1', 'mode': mode, 'base': BASE,
         'head': HEAD, 'selection': selection, 'scopes': ['//tests'],
         'all_scopes': selection == 'fallback' or mode == 'main', 'reason': [],
-        'rules': {'prismaquant/core.py': 'module-level, cycle member: 6 tests'},
         'hosted': [], 'hosted_arm64': [], 'architectures': architectures}
 
 
@@ -979,7 +978,7 @@ def test_controller_cli_publishes_scanned_results_and_readiness_only_after_own_p
             {'nodeid': 'test_one', 'seconds': 2, 'budget_seconds': 1}] * (1 if fault == 'fail' else 6)
         assert output.read_text() == 'scopes_ready=true\n'
         assert 'Bazel verdict: ' + result['verdict'] in summary.read_text()
-        assert ('Selection: fallback, 6 tests on amd64\n\n- `prismaquant/core.py`: module-level, cycle member: 6 tests\n'
+        assert ('Selection: fallback, 6 tests on amd64\n\nBudget warnings: '
                 in summary.read_text())
     assert annotations == (['::error::failed test //tests:test_0 on amd64'] if fault == 'fail' else [])
 

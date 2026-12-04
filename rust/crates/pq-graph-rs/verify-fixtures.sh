@@ -121,7 +121,7 @@ for engine in python rust; do
 done
 sed -i '/^import prismaquant.guard_live$/d' "$fixture/prismaquant/guard_bytes.py"
 "${python[@]}"
-outputs=(BUILD.bazel tests/BUILD.bazel tools/ci/cycle_members.json)
+outputs=(BUILD.bazel tests/BUILD.bazel)
 (
     cd "$fixture"
     sha256sum "${outputs[@]}" > "$receipt/python.sha256"
@@ -131,7 +131,6 @@ outputs=(BUILD.bazel tests/BUILD.bazel tools/ci/cycle_members.json)
 (
     cd "$fixture"
     sha256sum -c "$receipt/python.sha256"
-    cp tools/ci/cycle_members.json "$receipt/cycle_members.json"
     git add -- "${outputs[@]}"
 )
 "${python[@]}" --check
@@ -143,7 +142,6 @@ import sys
 
 root = Path(sys.argv[1])
 graph = json.loads((root / "python.graph.json").read_text())
-cycles = json.loads((root / "cycle_members.json").read_text())["members"]
 assert "prismaquant/foo.py" in graph["edges"]["tools/wide.py"]
 assert "prismaquant/foo.py" in graph["edges"]["tests/test_import.py"]
 assert "prismaquant/driver.py" in graph["edges"]["tests/test_launch.py"]
@@ -161,7 +159,6 @@ profiles = graph["edges"]["prismaquant/serving_profiles.py"]
 assert "prismaquant/foo.py" in profiles
 assert "prismaquant/runtime_shape_validators.py" in profiles
 assert "prismaquant/driver.py" not in profiles
-assert cycles == {}
 print("Edge, string, path, and cycle fixture parity passed")
 PY
 

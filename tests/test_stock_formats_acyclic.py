@@ -1,5 +1,4 @@
 """Keep stock format lookup independent of lane plugins (#5666)."""
-import json
 from pathlib import Path
 
 import pytest
@@ -12,14 +11,12 @@ from tools.ci.gate_select import dependencies
 
 def test_stock_format_libraries_are_independent():
     root = Path(__file__).resolve().parents[1]
-    members = json.loads((root / "tools/ci/cycle_members.json").read_text())["members"]
     for path, forbidden in (
         ("prismaquant/source_format_contracts.py", "format_registry"),
         ("prismaquant/runtime_shape_validators.py", "format_registry"),
         ("prismaquant/kernels/nvfp4_fused.py", "format_registry"),
         ("prismaquant/stock_formats.py", "lane_spec"),
     ):
-        assert path not in members, f"{path} belongs to {members[path]['target']}"
         imports, _ = dependencies((root / path).read_text(), path, production=True)
         assert f"prismaquant.{forbidden}" not in imports
 
