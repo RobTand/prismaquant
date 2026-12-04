@@ -1,0 +1,128 @@
+"""Promote served arms and select a measured PACT frontier."""
+from collections import Counter, defaultdict
+from contextlib import chdir
+from math import exp, isclose, sqrt
+from statistics import mean, stdev
+from pathlib import Path
+
+from .commingling_receipt import ComminglingScope
+from .digests import DIRECT_ASCII_STRICT as codec
+from .footprint import assignment_serialization_sha256
+from .pact_v2_promotion import admit_served_pact_v2_proposal, build_validated_frontier_row
+from .select_validated_frontier import main as select_frontier
+
+
+def select(spec, base, output, *, frontier_base=None):
+    from .kl_measurement import summarize_per_sequence_kl
+    from .pact_campaign_io import label, pin, read_pin, require, write
+
+    solved = read_pin(frontier_base or base, spec["frontier_summary"])
+    stage3 = pin(frontier_base or base, spec["frontier_summary"]).path.parent
+    scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
+    teacher = read_pin(base, spec["teacher"])
+    teacher_sha = teacher["metrics"]["teacher_logits_sha256"]
+    gate = teacher["metrics"]["gate_ids_sha256"]
+    require(teacher["kind"] == "teacher" and teacher["verdict"] == "pass"
+            and teacher["teacher_logits"]["sha256"] == teacher_sha
+            and teacher["model_sha256"] == scope.checkpoint_sha256
+            and teacher["stage2_scope_digest"] == scope.digest(), "teacher or Stage 2 scope differs")
+    require(teacher["runtime"]["tp"] == scope.tensor_parallel
+            and teacher["runtime"]["image_digest"] == scope.runtime_image_digest
+            and teacher["runtime"]["execution_mode"] == scope.execution_mode
+            and teacher["runtime"]["tessera_commit"] == scope.tessera_commit
+            and teacher["runtime"]["decode_once"] == scope.tessera_e4m3_decode_once, "teacher runtime differs")
+    roles = {unit: op.structure for op in scope.operators.values() if op.family != "stock" for unit in op.role_order}
+    rows, arms = {}, {}
+    promoted = 0
+    for ref in spec["arms"]:
+        arm = read_pin(base, ref)
+        arm_dir = pin(base, ref).path.parent
+        name = label(arm["arm_name"])
+        require(name not in rows and arm["verdict"] == "pass", f"duplicate or failed arm {name}")
+        arms[name] = arm
+        metrics = arm["metrics"]
+        require(arm["stage2_scope_digest"] == scope.digest()
+                and arm["runtime"]["contract_sha256"] == scope.contract_sha256
+                and all(arm["runtime"][key] == teacher["runtime"][key] for key in
+                        ("tp", "image_digest", "execution_mode", "tessera_commit", "decode_once"))
+                and metrics["gate_ids_sha256"] == gate and metrics["teacher_logits_sha256"] == teacher_sha
+                and metrics["kl_tail_domain"] == "sequence" and metrics["kl_max"] == max(metrics["kl_per_sample"])
+                and len(metrics["kl_per_sample"]) == metrics["eval_window_count"] == teacher["metrics"]["eval_window_count"]
+                and arm["native_dispatches"] > 0 and arm["fallback_dispatches"] == 0,
+                f"{name}: runtime, dispatch or held-out sequence KL differs")
+        samples = metrics["kl_per_sample"]
+        tails = summarize_per_sequence_kl(samples)
+        derived = dict(kl_mean=mean(samples), kl_stderr=stdev(samples) / sqrt(len(samples)),
+                       ppl=exp(mean(metrics["nll_per_sample"])), **{k: tails[k] for k in ("kl_p95", "kl_p99", "kl_max")})
+        require(len(samples) == len(metrics["nll_per_sample"]) and all(s >= 0 for s in samples)
+                and all(isclose(metrics[k], v, rel_tol=1e-12, abs_tol=1e-12) for k,v in derived.items()),
+                f"{name}: inconsistent held-out sequence metrics")
+        census = read_pin(arm_dir, arm["resident"])
+        unique = set()
+        totals = Counter()
+        for backing in census["backings"]:
+            key = backing["rank"], backing["backing"]
+            require(key not in unique and 0 <= key[0] < scope.tensor_parallel and backing["byte_count"] > 0,
+                    f"{name}: invalid resident backing {key}")
+            unique.add(key)
+            totals[key[0]] += backing["byte_count"]
+        resident = [totals[rank] for rank in range(scope.tensor_parallel)]
+        artifact = arm["artifact"]
+        require(arm["resident_bytes"] == census["resident_bytes"] == sum(resident) and all(resident)
+                and arm["resident_delta_bytes"] == census["resident_delta_bytes"] == 0
+                and arm["unmatched_or_missing_native_dispatches"] == 0
+                and artifact["exported_wire_sha256"] == codec.sha256(artifact["wire_digests"])
+                and artifact["wire_bytes"] == sum(artifact["container_bytes"].values()),
+                f"{name}: resident or wire evidence differs")
+        row = {"label": name, "bpp": artifact["payload_bpp"], "kl": metrics["kl_mean"],
+               **{key: metrics[key] for key in ("kl_stderr", "kl_max", "kl_p95", "kl_p99", "ppl")}}
+        if arm["kind"] == "uniform":
+            assignment = read_pin(arm_dir, arm["assignment"])
+            by_structure = defaultdict(set)
+            require(assignment.keys() == roles.keys(), f"{name}: control population differs")
+            for unit, fmt in assignment.items():
+                by_structure[roles[unit]].add(fmt)
+            require(all(len(formats) == 1 for formats in by_structure.values()), f"{name}: mixed control")
+            digest = assignment_serialization_sha256(assignment)
+            require(artifact["assignment_sha256"] == codec.sha256(assignment)
+                    and row["bpp"] == 8 * artifact["wire_bytes"] / artifact["quantizable_params"],
+                    f"{name}: control export differs")
+            rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest}
+            continue
+        require(arm["kind"] == "pact", f"{name}: unknown arm kind")
+        replay = arm["replay"]
+        case = solved["cases"][replay["case"]]
+        proposal = case["points"][replay["point_id"]]["proposal"]
+        receipt = arm["promotion_receipt"]
+        served = read_pin(arm_dir, receipt)
+        require(served["live_resident_bytes"] == resident and served["native_dispatches"] == arm["native_dispatches"]
+                and served["scope_digest"] == scope.digest() and served["assignment_sha256"] == artifact["assignment_sha256"],
+                f"{name}: receipt differs from the served arm")
+        path = output / name / "admitted.json"
+        path.parent.mkdir(parents=True)
+        admit_served_pact_v2_proposal(pin(stage3, proposal).path, pin(arm_dir, receipt).path, path,
+            proposal_config_sha256=proposal["sha256"], served_validation_receipt_sha256=receipt["sha256"],
+            frontier=pin(stage3, case["frontier"]).path, frontier_sha256=case["frontier"]["sha256"],
+            expected_teacher_sha256=teacher_sha, expected_runtime_contract_sha256=scope.contract_sha256,
+            expected_exported_wire_sha256=artifact["exported_wire_sha256"], max_resident_delta_bytes=0,
+            tessera_hessian=arm.get("hessian"), tessera_serving_scope=arm.get("tessera_serving_scope"))
+        admitted = build_validated_frontier_row(path, label=name, expected_receipt_sha256=receipt["sha256"])
+        require(all(admitted[key] == value for key, value in row.items()), f"{name}: served metrics differ")
+        rows[name] = admitted | {"path": str(path.relative_to(output))}
+        promoted += 1
+    require(0 < promoted < len(rows), "supply a served PACT point and a measured control")
+    write(output, "validation.json", codec.encoded({"results": list(rows.values())}))
+    flags = ["--validation-json", "validation.json", "--mode", spec["mode"], "--tail-veto", "kl_max",
+             "--output-layer-config", "selected_layer_config.json", "--output-assignment", "selected_assignment.json",
+             "--output-summary", "selection.json"]
+    if ack := spec.get("acknowledge_outstanding_uniform_control"):
+        flags += ["--acknowledge-outstanding-uniform-control", ack]
+    with chdir(output):
+        if select_frontier(flags):
+            raise ValueError("frontier selection failed")
+    if closure := spec.get("fill_control"):
+        from .pact_campaign_control import fill_control
+        from .pact_campaign_io import read_json
+
+        selected = read_json((output / "selection.json").read_bytes())["selected"]["label"]
+        fill_control(closure, base, output, selected, arms)

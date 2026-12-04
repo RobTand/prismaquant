@@ -1,0 +1,32 @@
+{
+  "schema": "prismaquant.pact_campaign.plan.v1",
+  "model": "/mnt/shared/models/Qwen4-35B-A3B",
+  "lane": "tessera",
+  "tensor_parallel": 1,
+  "packed_source_layout": "out_first_chunked",
+  "disk_offload": {
+    "index": {
+      "path": "/ram/prewarm/Qwen4-35B-A3B-c06f0c19/ngram/ngram.index.json",
+      "sha256": "88df127b5374327b51e653e00fb59241d6b7e4e66c93acfeb91fec8b0e2471e8"
+    },
+    "sha256sums": {
+      "path": "/ram/prewarm/Qwen4-35B-A3B-c06f0c19/ngram/SHA256SUMS.json",
+      "sha256": "6abb574147cbbfe7c2cbca93dbb83f89411451f7a627274350e9486109befcab"
+    }
+  },
+  "fixed_bf16": [
+    "model.language_model.layers.*.ple.ple_embedding.ngram_embedding.shard_*.weight"
+  ],
+  "candidate_formats": {
+    "dense": [
+      "TESSERA_BF16_K1_R1024",
+      "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2",
+      "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
+    ],
+    "routed_moe": [
+      "TESSERA_BF16_K1_R1024",
+      "TESSERA_E4M3_K1_R896",
+      "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
+    ]
+  }
+}

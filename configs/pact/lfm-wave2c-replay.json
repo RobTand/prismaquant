@@ -1,0 +1,276 @@
+{
+  "scope": {
+    "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage2/0-r1088-m1024/expected_scope.json",
+    "sha256": "d0d7b1f119a446951e39dd9ace05a3ea50cd07312a22539e3a06806f6e172406"
+  },
+  "receipt": {
+    "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage2/0-r1088-m1024/commingling_penalties.json",
+    "sha256": "1fa33f22173f78f9be83b7213a7bc2a43f7710c234854e44b12ffd906e5ec7a4"
+  },
+  "price": {
+    "candidate_formats": {
+      "dense": [
+        "TESSERA_BF16_K1_R832",
+        "TESSERA_BF16_K1_R1024",
+        "TESSERA_E4M3_K1_R832@e4m3_per_row_unfloored_t2",
+        "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2",
+        "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
+      ],
+      "routed_moe": [
+        "TESSERA_BF16_K1_R1024",
+        "TESSERA_E4M3_K1_R896",
+        "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
+      ]
+    },
+    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    "runtime_contract": {
+      "path": "/mnt/shared/tessera-pins/130ae7679d7f699a3898a2ec98ee16fb04a6db7f/src/tessera/serving/runtime_contract.json",
+      "sha256": "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
+    },
+    "sensitivity": [
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-20261202/stage1d_b2/lfm25_b2_costs_s24.json",
+        "sha256": "9e6ccd50eb6bbee73d4c9f2c248bf652541b470e5798a53462ca895432e9c24f"
+      },
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage1d_t2/lfm25_b2_t2_costs_s24.json",
+        "sha256": "8d2fef04891e9ca2a9c46a4891e2aa765e90b50a82e9d79f2f5857fbde6a6be9"
+      }
+    ],
+    "catalog": {
+      "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/shared_export_cache_130ae767/catalog.json",
+      "sha256": "97dec1ef75da819c7fa0ec6fcc40b7518bbd8521d25751493350b9cbb85cc669"
+    },
+    "trial_evidence": "trials/mix_all3_alt/M1024/M1024.json"
+  },
+  "solve": {
+    "cases": {
+      "compact-knee": {
+        "workload": {
+          "unit": "step",
+          "denominator": 1,
+          "phases": [
+            [
+              1024,
+              1
+            ]
+          ]
+        },
+        "caps": {
+          "wire": 3515695106,
+          "resident": [
+            5018173156
+          ],
+          "placement": null,
+          "latency_ms": "167022848346346633279/1400000000000000000"
+        },
+        "objective": "prefill_ms"
+      },
+      "compact-3774": {
+        "workload": {
+          "unit": "step",
+          "denominator": 1,
+          "phases": [
+            [
+              1024,
+              1
+            ]
+          ]
+        },
+        "caps": {
+          "wire": 3728038351,
+          "resident": [
+            5249384164
+          ],
+          "placement": null,
+          "latency_ms": "955088206401871588379/8400000000000000000"
+        },
+        "objective": "prefill_ms"
+      },
+      "mixed-385": {
+        "workload": {
+          "unit": "step",
+          "denominator": 1,
+          "phases": [
+            [
+              1024,
+              1
+            ]
+          ]
+        },
+        "caps": {
+          "wire": 3802870579,
+          "resident": [
+            5326454500
+          ],
+          "placement": null,
+          "latency_ms": "939333955786257270719/8400000000000000000"
+        },
+        "objective": "prefill_ms"
+      },
+      "lower-wire-3941": {
+        "workload": {
+          "unit": "step",
+          "denominator": 1,
+          "phases": [
+            [
+              1024,
+              1
+            ]
+          ]
+        },
+        "caps": {
+          "wire": 3893194083,
+          "resident": [
+            5429214948
+          ],
+          "placement": null,
+          "latency_ms": "183682605065133000191/1680000000000000000"
+        },
+        "objective": "prefill_ms"
+      },
+      "cross-engine-400": {
+        "workload": {
+          "unit": "step",
+          "denominator": 1,
+          "phases": [
+            [
+              1024,
+              1
+            ]
+          ]
+        },
+        "caps": {
+          "wire": 3951034368,
+          "resident": [
+            5491407732
+          ],
+          "placement": null,
+          "latency_ms": "913553600176419168259/8400000000000000000"
+        },
+        "objective": "prefill_ms"
+      },
+      "wave2b-wire-match": {
+        "workload": {
+          "unit": "step",
+          "denominator": 1,
+          "phases": [
+            [
+              1024,
+              1
+            ]
+          ]
+        },
+        "caps": {
+          "wire": 4009340806,
+          "resident": [
+            5553600516
+          ],
+          "placement": null,
+          "latency_ms": "907587703872224143543/8400000000000000000"
+        },
+        "objective": "prefill_ms"
+      },
+      "prefill-385": {
+        "workload": {
+          "unit": "step",
+          "denominator": 1,
+          "phases": [
+            [
+              1024,
+              1
+            ]
+          ]
+        },
+        "caps": {
+          "wire": 3802870579,
+          "resident": [
+            5326454500
+          ],
+          "placement": null,
+          "latency_ms": "167022848346346633279/1400000000000000000"
+        },
+        "objective": "prefill_ms"
+      }
+    },
+    "goal": "optimum",
+    "limits": {
+      "max_states": 3000000,
+      "max_transitions": 120000000,
+      "max_dominance_checks": 120000000,
+      "use_lagrangian": false
+    }
+  },
+  "report": {
+    "track": "full_3family_native_t2",
+    "summary_schema": "pact.lfm2_moe.wave2c.stage3.frontier.v1",
+    "recorded_producer": {
+      "files": {
+        "script": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/lfm_stage3_solve_t2.py",
+        "stage2_script": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/lfm_stage2_commingling_t2.py",
+        "b2": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage1d_t2/lfm25_b2_combined_t1_t2_s24.json",
+        "shared_catalog": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/shared_export_cache_130ae767/catalog.json",
+        "receipt": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage2/0-r1088-m1024/commingling_penalties.json",
+        "runtime_contract": "/mnt/shared/tessera-pins/130ae7679d7f699a3898a2ec98ee16fb04a6db7f/src/tessera/serving/runtime_contract.json",
+        "caps": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage3_caps_filled.json",
+        "receipt_pin": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage2/0-r1088-m1024/commingling_penalties.pin.json"
+      },
+      "b2_components": [
+        "wave2b_t1_sha256",
+        "wave2c_t2_sha256"
+      ],
+      "solver_sources": {
+        "pact_v2_schedule_builder": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/repo-snapshot-fa220a733/prismaquant/pact_v2_schedule_builder.py",
+        "pact_exact_v2": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/repo-snapshot-fa220a733/prismaquant/pact_exact_v2.py",
+        "pact_v2_binder": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/repo-snapshot-fa220a733/prismaquant/pact_v2_binder.py",
+        "pact_v2_cli": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/repo-snapshot-fa220a733/prismaquant/pact_v2_cli.py"
+      }
+    }
+  },
+  "select": {
+    "teacher": {
+      "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage4/bf16_teacher/stage4_arm_receipt.json",
+      "sha256": "84713208f0c4b2e37381184eaed77ba81c4bf21708533f4dee4cf29ae894ff26"
+    },
+    "arms": [
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage4/uniform_e4m3_r1088/stage4_arm_receipt.json",
+        "sha256": "1399d8de3fed783cd0e54722638f4a7154316a7d26f47265952ca2516a035005"
+      },
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage4/uniform_e2m1_r896_t2/stage4_arm_receipt.json",
+        "sha256": "2ab4d858a18bf314ab98772cc0f2981bf3ff58194cc2e32a8c9ab9b9d1493dbe"
+      },
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage4/uniform_bf16_r1024/stage4_arm_receipt.json",
+        "sha256": "5c4172d4bf9e86e6ad5cf607b449b029190cd398856ed68cd16e3a2f662219be"
+      },
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage4/compact-knee/stage4_arm_receipt.json",
+        "sha256": "a0b7cb30d401c19d32cc04922a5ec66fd9d0cf1bd36f9bae1f8b291b9123ef15"
+      },
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage4/compact-3774/stage4_arm_receipt.json",
+        "sha256": "4f207bada80bd17937709b987281b7af321bb644e7e5fd50e1336285b1b03e20"
+      },
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage4/mixed-385/stage4_arm_receipt.json",
+        "sha256": "5e0ea4d23c5a1c4988ce8c14696ccbcfc17633c2be842016c9b28ed7aa486c27"
+      },
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage4/lower-wire-3941/stage4_arm_receipt.json",
+        "sha256": "e9f2057f722ae4bd57ca8b54125b5b336d4a73281068c98baa3172f433ffc87a"
+      },
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage4/cross-engine-400/stage4_arm_receipt.json",
+        "sha256": "9369d3c4ae4cfb662989225ccafbfa73d92389d94604d721c0d55de8e8b2c703"
+      },
+      {
+        "path": "/mnt/shared/flux-jobs/pact-lfm-moe-t2-20261203/stage4/wave2b-wire-match/stage4_arm_receipt.json",
+        "sha256": "1233220b9fd429ee15a6c7b100660f633bd7f0d451b96206576542f4fc4937f9"
+      }
+    ],
+    "mode": "best-kl",
+    "acknowledge_outstanding_uniform_control": "pact-lfm-moe-t2-20261203-stage4-3uniform"
+  }
+}

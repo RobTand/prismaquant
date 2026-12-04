@@ -1,0 +1,124 @@
+"""Run the CPU stages of a PACT v2 campaign from pinned measurement inputs."""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict
+from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from .pact_campaign_io import label, pin, read_json, read_pin, write
+from .pact_campaign_select import select
+from .pact_campaign_plan import export_plan, plan
+from .pact_campaign_offload import arm_view, body_source
+from .pact_campaign_prices import price
+from .pact_campaign_report import report
+from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+from .pact_exact_v2 import Limits
+from .pact_v2_binder import WorkloadCaps, WorkloadSpec, replay_pareto_v2, solve_and_publish_v2
+from .pact_v2_cli import proposal_bytes
+
+
+def solve_case(item, *, root, inputs):
+    name, case = item
+    name = label(name)
+    original = dict(**inputs, workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
+                    objective=case["objective"])
+    doc = solve_and_publish_v2(**original)
+    if not doc["complete"]:
+        raise ValueError(f"{name}: {doc['status']} {doc['first_refusal']}")
+    raw = codec.encoded(doc)
+    frontier = write(root, Path(name) / "frontier.json", raw)
+    checks = replay_pareto_v2(doc, raw, frontier["sha256"], point_id=None, **original)
+    stamp = {key: doc[key] for key in ("scope_digest", "receipt_sha256", "schedule_sha256",
+                                       "workload_sha256", "workload_file_sha256", "time_claim")}
+    points = {}
+    for point, check in zip(doc["points"], checks, strict=True):
+        subdir = Path(name) / check.point_id
+        assignment = point["assignment"]
+        proposal = proposal_bytes(assignment, prefill_frontier_replay={
+            **stamp, **asdict(check), "schema": "prismaquant.prefill_frontier.replay.v1",
+            "selection_status": "proposal", "certifies_p95": False})
+        points[check.point_id] = {
+            "assignment": write(root, subdir / "assignment.json", codec.encoded(assignment)),
+            "proposal": write(root, subdir / "replay_proposal.json", proposal)}
+    print(f"{name} {doc['status']} {len(points)} replayed", flush=True)
+    return name, {"status": doc["status"], "frontier": frontier, "points": points}
+
+
+def solve(spec, base, output, workers, *, schedule_base=None):
+    receipt = pin(base, spec["receipt"])
+    scope = read_pin(base, spec["scope"])
+    cases = spec["cases"]
+    if not cases or workers < 1:
+        raise ValueError("specify cases and a positive worker count")
+    inputs = dict(receipt=receipt, expected_scope=scope, schedule=pin(schedule_base or base, spec["schedule"]),
+                  mode=scope["execution_mode"], goal=spec["goal"], limits=Limits(**spec["limits"]),
+                  backend=spec.get("backend", "python"))
+    case = partial(solve_case, root=output, inputs=inputs)
+    with ProcessPoolExecutor(max_workers=min(workers, len(cases))) as pool:
+        results = dict(pool.map(case, cases.items()))
+    write(output, "stage3_frontier_summary.json", codec.encoded({
+        "schema": "prismaquant.pact_campaign.frontier.v1", "inputs": spec, "cases": results}))
+
+
+def replay(spec, base, output, workers):
+    """Link measured prices, solve, replay proofs, and served selection in one transaction."""
+    def generated(name):
+        path = output / name
+        return dict(path=name, sha256=file_sha256hex(path))
+
+    shared = {key: spec[key] for key in ("scope", "receipt")}
+    price(shared | spec["price"], base, output / "prices")
+    solve(shared | spec["solve"] | {"schedule": generated("prices/schedule.json")},
+          base, output / "solve", workers, schedule_base=output)
+    solved = generated("solve/stage3_frontier_summary.json")
+    report(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
+           output, output / "report", spec_base=base)
+    select(spec["select"] | {"scope": spec["scope"], "frontier_summary": solved},
+           base, output / "select", frontier_base=output)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("plan", "export-plan", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
+    parser.add_argument("spec", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--workers", type=int, default=1)
+    args = parser.parse_args(argv)
+    try:
+        spec = read_json(args.spec.read_bytes())
+        base = args.spec.resolve().parent
+        output = args.output.absolute()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
+            staged = Path(tmp) / "result"
+            staged.mkdir()
+            if args.stage == "replay":
+                replay(spec, base, staged, args.workers)
+            elif args.stage == "solve":
+                solve(spec, base, staged, args.workers)
+            elif args.stage == "report":
+                report(spec, base, staged)
+            elif args.stage == "price":
+                price(spec, base, staged)
+            elif args.stage == "export-plan":
+                export_plan(spec, base, staged)
+            elif args.stage == "body-source":
+                body_source(spec, base, staged)
+            elif args.stage == "arm-view":
+                arm_view(spec, base, staged)
+            elif args.stage == "plan":
+                plan(spec, base, staged)
+            else:
+                select(spec, base, staged)
+            if output.exists() or output.is_symlink():
+                raise ValueError(f"output exists at {output}")
+            staged.rename(output)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        parser.exit(2, f"{parser.prog}: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

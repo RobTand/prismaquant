@@ -25650,6 +25650,24 @@ A decoded-copy census adds its measured backings to the option's declared non-de
 A whole-option resident price from the tuple pruner already includes those backings.
 The binder counts them once across all phases and blocks.
 
+**PACT v2 campaigns (#5774).** Run
+`python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT --workers 7`
+to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
+The driver prices the observed trace, solves and replays each cap, checks its wire
+and resident totals, admits the served proposals at 0 B per-rank tolerance, and
+runs the validated-frontier selector. The historical report retains the filenames
+and digests of its original producers. New campaigns can omit `recorded_producer`.
+
+Run `plan configs/pact/qwen4-35b-a3b.json OUT` with the same module to enumerate
+checkpoint tensors, profile fusion groups, producer-ordered expert leaves, and
+per-block candidate formats. The plan lists checkpoint-name `PASSTHROUGH`
+entries. `export-plan` expands an assignment into a producer plan.
+Stage 2 supplies physical execution order and unique resident storage by rank.
+The initial source-byte estimate includes immutable checkpoint tensors. A live
+census accounts for the actual stock buffers and deduplicates tied storage.
+A disk-offloaded BF16 table has fixed wire bytes. It contributes only its live
+buffers to CUDA residency. Both quantities stay outside quantizable bpp.
+
 **PACT v2 physical schedule builder (PQ #5576).** `prismaquant/pact_v2_schedule_builder.py` prices multi-layer dense and hybrid MoE traces from measured inputs.
 `BlockTopology` records the layer, group, module, members in role order, input alias, operator suffix, and optional shared-input readers and sites.
 `EdgeTopology` records the edge class, adjacent block indices, and multiplicity. `ModelTopology` holds the ordered trace and its fixed charges.

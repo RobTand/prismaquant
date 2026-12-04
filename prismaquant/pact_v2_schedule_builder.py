@@ -103,6 +103,7 @@ class ModelTopology:
     fixed_resident: tuple[int, ...] = (0,)
     fixed_families: tuple[str, ...] = ()
     fixed_wire_manifest: Mapping[str, str] = field(default_factory=dict)
+    disk_offload_bytes: Mapping[str, int] = field(default_factory=dict)
 
     def trace_edges(self):
         edges = []
@@ -187,14 +188,28 @@ class _MeasuredOptions:
     def frame_bytes(self, module, fmt):
         return check.integer(_price_entry(self.wire, (module, fmt), "wire bytes"), where="Tessera frame bytes", minimum=1)
 
-    def fixed_frame_bytes(self, manifest, modules):
-        """Join fixed quantizable modules to their attested formats, families, owners, and exact wire entries."""
+    def fixed_frame_bytes(self, manifest, modules, disk_offload):
+        """Bind fixed wire frames and stock passthroughs to the measured storage owners."""
         manifest = check.mapping(manifest, where="fixed_wire_manifest")
         check.require(manifest.keys().isdisjoint(modules), "fixed_wire_manifest overlaps a block module")
+        check.require(all(manifest.get(m) == "PASSTHROUGH" for m in disk_offload),
+                      "disk-offloaded entries must be fixed passthrough tensors")
         total = 0
         families = set()
         owners = []
         for module, fmt in manifest.items():
+            if module in disk_offload:
+                total += check.integer(disk_offload[module], where="disk-offloaded wire bytes", minimum=1)
+                continue
+            if fmt == "PASSTHROUGH":
+                matches = [(key, module) for key, op in self.scope.operators.items()
+                           if module in op.modules and op.family == "stock"]
+                ranks = [self.scope.operators[key].rank for key, _ in matches]
+                check.require(self.full_census and sorted(ranks) == list(range(self.scope.tensor_parallel)),
+                              f"missing or ambiguous stock census owner for {module}")
+                check.require(all(self.census(matches)), f"missing fixed resident storage for {module}")
+                owners.extend(matches)
+                continue
             parsed = parse_tessera_format_name(fmt)
             ranks = self.shards.get(module)
             check.require(parsed and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
@@ -356,7 +371,8 @@ def build_physical_schedule(
             row = check.mapping(b2_losses.get(member, {}), where=f"B2 losses for {member!r}")
             check.require(row.keys() <= formats, f"B2 loss for {member!r} outside candidate formats")
     prices = _MeasuredOptions(receipt, b2_losses, wire_bytes, isolated_phase_ms, resident_bytes)
-    fixed_wire, manifest_families, manifest_owners = prices.fixed_frame_bytes(topology.fixed_wire_manifest, modules)
+    fixed_wire, manifest_families, manifest_owners = prices.fixed_frame_bytes(
+        topology.fixed_wire_manifest, modules, topology.disk_offload_bytes)
     check.require(fixed_wire == topology.fixed_wire,
                   f"fixed_wire {topology.fixed_wire} differs from fixed_wire_manifest total {fixed_wire}")
     cells = {(reader.module, fmt) for reader, formats in readers for fmt in formats}
@@ -365,7 +381,7 @@ def build_physical_schedule(
     if resident_bytes is not None:
         check.require(not (resident_bytes.keys() - cells), "resident bytes outside topology or candidate formats")
     unlisted_fixed = [(k, m) for k, op in scope.operators.items() for m in op.modules
-                      if m not in modules and m not in topology.fixed_wire_manifest]
+                      if m not in modules and (m not in topology.fixed_wire_manifest or m in topology.disk_offload_bytes)]
     fixed_owners = [*manifest_owners, *unlisted_fixed]
     fixed_owner_families = {scope.operators[k].family for k, _ in fixed_owners if scope.operators[k].family != "stock"}
     fixed_families = tuple(sorted(set(topology.fixed_families) | manifest_families | fixed_owner_families))
@@ -392,7 +408,7 @@ def build_physical_schedule(
     schedule = dict(scope_digest=digest, byte_scope=byte_scope, blocks=blocks, edges=dict.fromkeys(scope.phases, edges),
                     fixed_wire=fixed_wire, fixed_resident=fixed, fixed_families=fixed_families,
                     placement={"fixed": (0,) * len(fixed)}, fixed_launches={p: {} for p in scope.phases}, tuple_extensions=0)
-    if manifest_owners:
+    if topology.fixed_wire_manifest:
         schedule["fixed_owners"] = [[k, m] for k, m in sorted(fixed_owners)]
     raw = DIRECT_ASCII_STRICT.encoded(schedule)
     return BuiltSchedule(json.loads(raw), raw, bytes_sha256hex(raw), uniform)
