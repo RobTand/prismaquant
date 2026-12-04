@@ -2651,6 +2651,7 @@ pq_py_library(
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/row_embedding",
         ":prismaquant/schemas",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/source_prefetch",
@@ -3613,7 +3614,6 @@ pq_py_library(
         ":prismaquant/streamed_model_identity",
         ":prismaquant/tensor_digests",
         "@pq_pip//torch",
-        "@pq_pip//transformers",
     ],
 )
 
@@ -9468,8 +9468,6 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
         ":prismaquant/model_profiles/qwen3_5",
-        ":prismaquant/row_embedding",
-        ":prismaquant/staged_tier_policy",
         ":prismaquant/walk_claims",
         "@pq_pip//torch",
         "@pq_pip//transformers",
@@ -11517,7 +11515,9 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/file_identity",
         ":prismaquant/mapped_weights",
+        ":prismaquant/ngram_source",
         ":prismaquant/residency_shard_reader",
+        ":prismaquant/staged_tier_policy",
         "@pq_pip//torch",
     ],
 )
@@ -13199,6 +13199,18 @@ pq_py_library(
         ":tools/prismaquant_runtime_snapshot",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/ngram_source",
+    srcs = [
+        "prismaquant/ngram_source.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/file_identity",
+        ":prismaquant/source_read_plan",
     ],
 )
 
@@ -17247,6 +17259,8 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",

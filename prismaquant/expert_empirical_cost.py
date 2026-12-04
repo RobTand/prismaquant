@@ -1560,12 +1560,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         build_source_model_binding(source_root, dtype=torch.bfloat16)
         if native_source else None
     )
-    staged, _cleanup = stage_multimodal(str(source_root))
+    # The streamed Qwen4 reader resolves the original index, including the row-only shards.
+    profile = detect_profile(str(source_root))
+    staged = str(source_root)
+    if not profile.file_backed_embedding:
+        staged, _cleanup = stage_multimodal(staged)
+        profile = detect_profile(staged)
     # Detection is the authority for routed-expert membership and also
     # installs any architecture-owned vendored modelling override. Resolve it
     # before constructing the model; a fallback-after-load would recreate the
     # silent wrong-topology failure this empirical path exists to prevent.
-    profile = detect_profile(staged)
     tok = load_calibration_tokenizer(staged, profile)
     _log(f"loading {args.model} (staged={staged}) bf16 ...")
     from prismaquant.cost_streaming import build_streamed_causal_lm
