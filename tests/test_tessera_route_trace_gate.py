@@ -206,7 +206,7 @@ def test_a_platform_with_no_native_route_for_the_price_refuses():
 
 
 def test_the_platform_comes_from_the_card_and_must_agree_with_the_caller():
-    build = {"tessera_serving_scope": {"target": {"platform": "sm_121"}}}
+    build = {"tessera_serving_target": {"platform": "sm_121"}}
     assert gate.resolve_platform(build, None) == "sm_121"
     assert gate.resolve_platform(None, "sm_121") == "sm_121"
     with pytest.raises(gate.TesseraRouteTraceError, match="differs"):

@@ -9,8 +9,9 @@ Model publication is deliberately stricter than a convenience ``hf upload``:
   matching README license metadata/TL;DR, checked again on frozen bytes;
 * real publication sets and reads back ``gated="auto"`` before uploading any
   bytes, then rechecks the setting before announcing success;
-* the complete local file set is frozen before the authoritative shipcard
-  replay. Small files are captured as bytes. Large files stay zero-copy, but
+* the release file set is frozen before the authoritative shipcard replay.
+  Only the census evidence named by the canonical card enters this set.
+  Small files are captured as bytes. Large files stay zero-copy, but
   are held by no-follow file descriptors and content-addressed blockwise.
   Their digests are replayed after the remote commit, before success is announced;
 * the remote file set is enumerated at one exact branch head and replaced in
@@ -54,9 +55,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from prismaquant.shipcard import (  # noqa: E402
     SCHEMA as SHIPCARD_SCHEMA,
     SHIPCARD_FILENAME,
+    card_route_census_evidence,
     compute_model_sha,
+    is_route_census_evidence_file,
     load_shipcard,
     required_slots,
+    route_census_evidence_name,
     unfilled_slots,
     uniform_control_summary,
     verify,
@@ -705,6 +709,13 @@ def _freeze_artifact(
     except OSError as exc:
         raise FrozenSnapshotError(f"artifact root is unreadable: {exc}") from exc
 
+    card_text = _policy_text(root / SHIPCARD_FILENAME)
+    if hashlib.sha256(card_text.encode("utf-8")).hexdigest() != expected_shipcard_sha256:
+        raise FrozenSnapshotError("canonical shipcard changed before snapshot")
+    canonical_card = json.loads(card_text)
+    census_name = card_route_census_evidence(canonical_card)
+    if census_name is not None and "route.census" not in required_slots(canonical_card, model_dir=root):
+        raise FrozenSnapshotError("canonical card names route census evidence outside its required slots")
     snapshot_root = Path(tempfile.mkdtemp(
         prefix=SNAPSHOT_PREFIX,
         dir=str(root.parent),
@@ -717,7 +728,6 @@ def _freeze_artifact(
     entries: list[_FrozenEntry] = []
     directory_records: list[tuple[int, tuple[int, int, int, int, int, int], str]] = []
     directory_fds: list[int] = []
-    retained_file_fds: list[int] = []
 
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
     file_flags = os.O_RDONLY | os.O_CLOEXEC
@@ -742,6 +752,9 @@ def _freeze_artifact(
                 raise FrozenSnapshotError(f"unsafe artifact entry name: {name!r}")
             relative = relative_dir / name
             relative_text = relative.as_posix()
+            is_census = is_route_census_evidence_file(relative_text)
+            if is_census and ".json.tmp" in name:
+                raise FrozenSnapshotError(f"incomplete route census evidence stage: {name}")
             try:
                 before = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
             except OSError as exc:
@@ -774,6 +787,8 @@ def _freeze_artifact(
                 raise FrozenSnapshotError(
                     f"artifact contains a non-regular file: {relative_text}"
                 )
+            if is_census and name != census_name:
+                continue
             try:
                 fd = os.open(name, file_flags, dir_fd=source_fd)
             except OSError as exc:
@@ -805,9 +820,8 @@ def _freeze_artifact(
                 if scanned.content is not None:
                     _write_snapshot_bytes(destination, scanned.content)
                 else:
-                    os.symlink(f"/proc/self/fd/{fd}", destination)
-                    retained_file_fds.append(fd)
                     fd = -1
+                    os.symlink(f"/proc/self/fd/{entry.fd}", destination)
             finally:
                 if fd >= 0:
                     os.close(fd)
@@ -840,6 +854,10 @@ def _freeze_artifact(
             raise FrozenSnapshotError(
                 "canonical shipcard changed between preflight and snapshot"
             )
+        if census_name is not None:
+            census_entry = by_path.get(census_name)
+            if census_entry is None or route_census_evidence_name(census_entry.sha256) != census_name:
+                raise FrozenSnapshotError("canonical route census evidence is missing or has the wrong digest")
 
         manifest_rows = [
             {
@@ -864,14 +882,10 @@ def _freeze_artifact(
             manifest_sha256=manifest_sha,
             total_bytes=sum(entry.size for entry in entries),
         )
-        retained_file_fds.clear()  # ownership transferred to entries/snapshot
         return snapshot
     except Exception:
         for entry in entries:
             entry.close()
-        for fd in retained_file_fds:
-            with contextlib.suppress(OSError):
-                os.close(fd)
         shutil.rmtree(snapshot_root, ignore_errors=True)
         raise
     finally:
@@ -1540,6 +1554,11 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if card_route_census_evidence(frozen_card) and any(
+            problem.startswith("route.census:") for problem in frozen_problems
+        ):
+            print("[publish] REFUSED: canonical route census evidence failed frozen replay", file=sys.stderr)
+            return 1
         # The non-forceable strict-snapshot replay and the whole-artifact byte
         # ceiling applied only to the RTX4090 FP8-CB publication, whose
         # Gridbook lane retired 2026-09-02 (see

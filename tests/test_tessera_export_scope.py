@@ -385,7 +385,9 @@ def test_export_cli_writes_existing_build_anchor_from_exact_raw_assignment(case,
     ]) == 0
     build = json.loads(output.read_text())
     assert build["layer_config_sha"] == hashlib.sha256(raw.encode()).hexdigest()
-    assert build["tessera_serving_scope"] == _scope(case)
+    from prismaquant.digests import canonical_json_sha256
+    assert build["tessera_serving_scope_sha256"] == canonical_json_sha256(_scope(case), where="scope")
+    assert build["tessera_serving_target"] == _scope(case)["target"]
     assert build["layer_config"] == str(case.assignment)
     assert build["source_model"] == str(case.model)
     # A recipe that carries no serving_lane_provenance stamps no histogram.

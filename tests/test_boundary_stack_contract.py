@@ -1,12 +1,15 @@
 """A declared native treatment changes only its exact extension residency."""
 from functools import cache
+import hashlib
 import json
 import sys
 
 import pytest
 
 from prismaquant import boundary_control as bc
-from prismaquant.shipcard import WEIGHT_CONTENT_MANIFEST_SCHEMA
+from prismaquant.shipcard import (
+    SHIPCARD_RESERVED_BYTES, WEIGHT_CONTENT_MANIFEST_SCHEMA, fill_slot, open_shipcard,
+)
 from tools import serve_fingerprint as sf
 
 
@@ -329,3 +332,49 @@ def test_shipcard_slots_serve_manifest_fingerprint_parity_with_serve_fingerprint
     manifest["serve_fingerprint"] = sf.fingerprint(manifest)
     assert ss._performance_stack_fingerprint(manifest) == sf.performance_stack_fingerprint(manifest)
     assert ss._serve_manifest_fingerprint(manifest) == sf.fingerprint(manifest)
+
+
+@pytest.mark.parametrize("damage,refusal", [
+    (None, None),
+    ("corrupt", "census evidence digest differs"),
+    ("unlisted", "files differ from finalized inventory"),
+    ("symlink", "contains symlink"),
+])
+def test_finalized_inventory_after_two_census_fills(tmp_path, damage, refusal):
+    root = tmp_path / "artifact"
+    root.mkdir()
+    card = root / "shipcard.json"
+    config = root / "quant_config.json"
+    sizes = {card.name: SHIPCARD_RESERVED_BYTES, config.name: 0}
+    for _ in range(8):
+        inventory = {"schema": "prismaquant.cb_export_artifact_inventory.v1",
+                     "scope": "all_regular_files_recursive", "file_bytes": sizes,
+                     "export_directory_bytes": sum(sizes.values())}
+        config.write_text(json.dumps({"provenance": {"artifact_inventory": inventory}}))
+        if config.stat().st_size == sizes[config.name]:
+            break
+        sizes[config.name] = config.stat().st_size
+    open_shipcard(root, lane="tessera")
+    before = sf.artifact_binding(root)
+    evidence = []
+    for raw in (b'{"checkpoint":"/first"}', b'{"checkpoint":"/second"}'):
+        digest = hashlib.sha256(raw).hexdigest()
+        path = root / f"shipcard.route-census-{digest}.json"
+        path.write_bytes(raw)
+        fill_slot(card, "route.census", {"census_evidence_sha256": digest})
+        evidence.append(path)
+    retained, current = evidence
+    assert retained.is_file() and current.is_file()
+    if damage == "corrupt":
+        retained.write_bytes(retained.read_bytes().replace(b"first", b"other"))
+    elif damage == "unlisted":
+        (root / "unlisted.json").write_bytes(retained.read_bytes())
+    elif damage == "symlink":
+        target = tmp_path / retained.name
+        retained.rename(target)
+        retained.symlink_to(target)
+    if refusal is None:
+        assert sf.artifact_binding(root) == before
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            sf.artifact_binding(root)

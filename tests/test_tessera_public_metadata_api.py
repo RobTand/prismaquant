@@ -153,7 +153,9 @@ assert declaration == before
 with MonkeyPatch.context() as patch:
     for structure in ('dense', 'routed_moe'):
         data = fixture(Path.cwd(), patch, structure=structure)
-        verdict = check_scoped_route_receipt(data[0], data[1], build=data[2], model_dir=data[3])
+        verdict = check_scoped_route_receipt(
+            data[0], data[1]["layer_config_json"], build=data[2],
+            read_artifact_file=lambda name: (data[3] / name).read_bytes())
         assert verdict['n_records'] == 2
         assert verdict['served_routes'] and verdict['served_decoders']
 for updates, target, reason in (

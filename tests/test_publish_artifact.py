@@ -1199,3 +1199,35 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
     open_shipcard(gguf_dir, build={"achieved_bpp": {"value": 4.5}})
     _close_all_slots(gguf_dir)
     assert publish_cli(_argv(gguf_dir)) == 0
+
+
+def test_census_stage_refusal_closes_each_held_descriptor_once(tmp_path, monkeypatch):
+    import os
+
+    model_dir = _artifact(tmp_path)
+    stage = model_dir / ("shipcard.route-census-" + "a" * 64 + ".json.tmp-writer")
+    stage.write_bytes(b"unfinished census")
+    owner = tmp_path / "new-owner"
+    owner.write_bytes(b"new owner")
+    reopened = []
+    close = publisher._FrozenEntry.close
+    with owner.open("rb") as source:
+        def transfer(entry):
+            fd = entry.fd
+            close(entry)
+            if fd is not None:
+                os.dup2(source.fileno(), fd)
+                reopened.append(fd)
+
+        monkeypatch.setattr(publisher, "SNAPSHOT_INLINE_BYTES", 1)
+        monkeypatch.setattr(publisher._FrozenEntry, "close", transfer)
+        card_sha = hashlib.sha256((model_dir / "shipcard.json").read_bytes()).hexdigest()
+        try:
+            with pytest.raises(publisher.FrozenSnapshotError, match="incomplete route census evidence stage"):
+                publisher._freeze_artifact(model_dir, expected_shipcard_sha256=card_sha)
+            assert reopened
+            assert all(os.pread(fd, 9, 0) == b"new owner" for fd in reopened)
+        finally:
+            for fd in reopened:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
