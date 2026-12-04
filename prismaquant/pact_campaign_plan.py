@@ -239,7 +239,10 @@ def build_campaign_plan(spec, base, output):
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
     # A tied head without a dedicated source tensor is already counted in the embedding.
-    unique_params = sum(prod(row["shape"]) for row in header.values())
+    buffers = {"inv_freq", "causal_mask", "position_ids", "cos_cached", "sin_cached",
+               "num_batches_tracked", "running_mean", "running_var"}
+    unique_params = sum(prod(row["shape"]) for k, row in header.items()
+                        if k.rsplit(".", 1)[-1] not in buffers and not k.endswith("_inv_freq"))
     quantizable_params = sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest)
     require(unique_params >= quantizable_params, "quantizable parameters exceed the checkpoint inventory")
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.

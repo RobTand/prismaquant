@@ -25824,8 +25824,8 @@ and digests of its original producers. New campaigns can omit `recorded_producer
 format names for the edition. Use the same scope, receipt, catalog and B2 pins
 for each edition. Stage 3 keeps only the specified choices in each block menu
 and rejects unknown names and empty menus. It rejects a fixed Tessera frame
-with a format outside the edition before pricing. Uniform controls that use an
-excluded format are available for comparison only.
+with a format outside the edition before pricing. Stage 5 keeps excluded
+uniform controls in its diagnostics and builds the frontier from eligible rows.
 
 Set the solve goal to `frontier` for a Pareto frontier. Supply the wire,
 resident, placement and latency caps. Set each unconstrained cap to null.
@@ -25838,19 +25838,21 @@ Each fresh `stage3_frontier_summary.json` lists a `pareto_curve` per case.
 include wire frames and the unchanged source tensor payload. Whole-model
 resident bytes sum the rank-local tensor census. Whole-model bpp uses the
 unique parameter count from the checkpoint inventory in the pinned plan.
-The Stage 2 scope pins that plan. A tied head without a source tensor shares
-the embedding count. Missing or inconsistent counts give null bpp and a
-reason. The report verifies each replay proposal and reprices each assignment
-against the pinned B2 costs, schedule and receipt.
+The planner counts serialized buffers in disk bytes. The Stage 2 scope pins
+the plan. A tied head without a source tensor shares the embedding count.
+Missing or inconsistent parameter counts give null whole-model bpp and a reason.
+The report includes the pinned solve summary. It replays the complete frontier
+and checks each point against the wire frames and rank census.
 `marginal_loss_per_gb` gives the B2 loss reduction per additional decimal GB,
 in wire and resident byte order. Each point uses the best loss at the preceding
 distinct byte budget. All points at the smallest budget give null.
 
 Run `python -m prismaquant.pact_campaign compare-variants SPEC OUT`. Give
 `SPEC` a `variants` map from edition names to pinned `prices` and `summary`
-files. The comparison verifies the Stage 0–2 files and reconstructs each curve
-from its pinned frontier and replay proposals. Each case requires a complete,
-nonempty frontier and the same solve policy in every edition. The policy
+files. The comparison verifies the Stage 0–2 files, replays the pinned solve,
+and checks each point's replay proof for exact wire and resident byte totals.
+Rust replays require a Spark host. Each case requires a complete, nonempty
+frontier and the same solve policy in every edition. The policy
 includes the selection rule and relative loss tolerance. A null tolerance
 and a zero tolerance are different policies.
 `variant_frontier_comparison.json` pairs each point with the lowest-loss point

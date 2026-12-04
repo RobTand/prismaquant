@@ -5,29 +5,28 @@ import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .pact_campaign_io import runtime_command, SPARK_STAGES, campaign_label, pin, campaign_json, read_pin, require, write, require_spark_host
+from .pact_campaign_io import (
+    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, pin, read_pin, require, require_spark_host,
+    runtime_command, write,
+)
 from .pact_campaign_select import select
 from .pact_campaign_plan import export_plan, build_campaign_plan
 from .pact_campaign_offload import arm_view, body_source
 from .pact_campaign_report import compare_variant_frontiers, report_campaign
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .pact_exact_v2 import Limits
-from .pact_v2_binder import WorkloadCaps, WorkloadSpec, replay_pareto_v2, solve_and_publish_v2
+from .pact_v2_binder import replay_pareto_v2, solve_and_publish_v2
 from .pact_v2_cli import replay_proposal_bytes
 
 
-def solve_case(item, *, root, inputs):
+def solve_case(name, *, root, inputs):
     require_spark_host()
-    name, case = item
     name = campaign_label(name)
-    original = dict(**inputs, workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
-                    objective=case["objective"], max_loss_rel=case.get("max_loss_rel"))
-    doc = solve_and_publish_v2(**original)
+    doc = solve_and_publish_v2(**inputs)
     if not doc["complete"]:
         raise ValueError(f"{name}: {doc['status']} {doc['first_refusal']}")
     raw = codec.encoded(doc)
     frontier = write(root, Path(name) / "frontier.json", raw)
-    checks = replay_pareto_v2(doc, raw, frontier["sha256"], point_id=None, **original)
+    checks = replay_pareto_v2(doc, raw, frontier["sha256"], point_id=None, **inputs)
     points = {}
     for point, check in zip(doc["points"], checks, strict=True):
         subdir = Path(name) / check.point_id
@@ -46,10 +45,10 @@ def solve_campaign(spec, base, output, *, schedule_base=None):
     scope = read_pin(base, spec["scope"])
     cases = spec["cases"]
     require(cases, "specify solve cases")
-    inputs = dict(receipt=receipt, expected_scope=scope, schedule=pin(schedule_base or base, spec["schedule"]),
-                  mode=scope["execution_mode"], goal=spec["goal"], limits=Limits(**spec["limits"]),
-                  backend=spec.get("backend", "python"))
-    results = dict(solve_case(case, root=output, inputs=inputs) for case in cases.items())
+    schedule = pin(schedule_base or base, spec["schedule"])
+    results = dict(solve_case(name, root=output,
+                   inputs=campaign_case_inputs(spec, case, receipt=receipt, schedule=schedule, scope=scope))
+                   for name, case in cases.items())
     write(output, "stage3_frontier_summary.json", codec.encoded({
         "schema": "prismaquant.pact_campaign.frontier.v1", "inputs": spec, "cases": results}))
 

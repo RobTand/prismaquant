@@ -17,7 +17,7 @@ from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
 from .fused_tuple_pruner import EnumeratedTupleCandidate
 from .pact_exact_v2 import (
-    Assignment, Caps, CoverageError, EdgeFactor, FrontierPoint, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
+    Assignment, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
     PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_latency_aware_frontier_point,
     solve_pact_v2,
 )
@@ -576,27 +576,6 @@ def _published_point(point, binding, fixed_launches):
                     edges=[edge_record(*entry) for entry in b.edges],
                     checkpoint_ticks=b.checkpoint_ticks, placement=asdict(b.placement)))
     return dict(point_id=DIRECT_ASCII_STRICT.sha256(body), **body)
-
-
-def verify_frontier_points(frontier, receipt, schedule):
-    """Reprice published assignments against the pinned physical menu and receipt."""
-    if not frontier["points"]:
-        return
-    workload = WorkloadSpec(**frontier["workload"])
-    if frontier["objective"] == "decode_ms":
-        workload = replace(workload, decode_only=True)
-    binding = _bind_problem(receipt, schedule, workload, WorkloadCaps(**frontier["caps"]),
-                            require_positive_times=bool(frontier.get("latency_selection")))
-    problem = binding.problem
-    coverage.require((frontier["loss_scale"], frontier["ticks_per_ms"], frontier["phase_labels"]) ==
-                     (problem.loss_scale, problem.ticks_per_ms, list(binding.phases)),
-                     "frontier price scales or phases differ")
-    for point in frontier["points"]:
-        assignment = tuple(sorted(point["assignment"].items()))
-        totals = price_assignment(problem.plan, assignment)
-        expected = _published_point(FrontierPoint(assignment, totals), binding, schedule.fixed_launches)
-        coverage.require(problem.caps.admits(totals) and DIRECT_ASCII_STRICT.encoded(expected) ==
-                         DIRECT_ASCII_STRICT.encoded(point), f"frontier point {point['point_id']} differs from pinned prices")
 
 
 def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,

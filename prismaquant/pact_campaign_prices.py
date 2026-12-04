@@ -74,7 +74,8 @@ def subset_priced_schedule(schedule, allowed, *, fixed_formats=()):
 
 
 def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, replay_recipe=None):
-    planned = ModelTopology.from_json(read_pin(base, spec["topology"])) if "topology" in spec else None
+    topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
+    planned = ModelTopology.from_json(topo_doc) if "topology" in spec else None
     pinned = {m: fmt for m, fmt in planned.fixed_wire_manifest.items() if fmt != "PASSTHROUGH"} if planned else {}
     if "allowed_formats" in spec:
         for module, fmt in pinned.items():
