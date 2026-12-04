@@ -136,14 +136,40 @@ class Remote:
         (self.output / filename.replace('.json', f'.{name}.json')).write_bytes(raw)
         return code, json.loads(raw)
 
+    def cancel(self, invocation):
+        bbrun.cancel(self.client, bbrun.parse_args(['cancel', invocation, '--expect-commit', self.head,
+                                                    '--expect-repo', URL]))
+
 
 def prequeue(base, head, output, remote, post):
     receipt = {'schema': 'prismaquant.prequeue.v1', 'base': base, 'head': head,
                'state': 'failure', 'runs': {}}
-    runs = receipt['runs']
+    runs, live = receipt['runs'], []
+
+    def start(mode, command):
+        live.append(remote.start(mode, command))
+        return live[-1]
+
+    def cancel(*invocations):
+        for invocation in invocations:
+            live.remove(invocation)
+            try:
+                remote.cancel(invocation)
+            except (*ERRORS, SystemExit):  # A failed cancellation never replaces the first error or interrupt.
+                pass
+
+    def finish(name, invocation, filename):
+        try:
+            result = remote.finish(name, invocation, filename)
+        except ERRORS:
+            cancel(invocation)
+            raise
+        live.remove(invocation)
+        return result
+
     try:
-        runs['plan'] = {'invocation': remote.start('step', ['python3', '-B', PROGRAM, 'plan', base, head])}
-        code, plan = remote.finish('plan', runs['plan']['invocation'], 'prequeue-plan.json')
+        runs['plan'] = {'invocation': start('step', ['python3', '-B', PROGRAM, 'plan', base, head])}
+        code, plan = finish('plan', runs['plan']['invocation'], 'prequeue-plan.json')
         runs['plan']['exit_code'] = code
         if code:
             raise bbrun.RemoteError('Prequeue planning failed')
@@ -154,7 +180,7 @@ def prequeue(base, head, output, remote, post):
             for name, mode, command, filename, selected in pair:
                 recorded = runs[name] = {'selected': selected, 'passed': False}
                 try:
-                    recorded['invocation'] = remote.start(mode, command)
+                    recorded['invocation'] = start(mode, command)
                 except ERRORS as error:
                     recorded['error'] = str(error)
             for name, mode, command, filename, selected in pair:
@@ -162,7 +188,7 @@ def prequeue(base, head, output, remote, post):
                 if 'invocation' not in recorded:
                     continue
                 try:
-                    code, evidence = remote.finish(name, recorded['invocation'], filename)
+                    code, evidence = finish(name, recorded['invocation'], filename)
                     recorded.update(exit_code=code, evidence=evidence,
                                     passed=code == 0 and bool(prequeue_result_passed(evidence, mode, selected, base, head)))
                     if mode != 'step':
@@ -174,6 +200,8 @@ def prequeue(base, head, output, remote, post):
             receipt['state'] = 'success'
     except ERRORS as error:
         receipt['error'] = str(error)
+    finally:
+        cancel(*live)  # An interrupt leaves no remote run behind.
     path = output / 'receipt.json'
     write_prequeue_json(path, receipt)
     print(f'Prequeue receipt: {path}', flush=True)

@@ -47,7 +47,8 @@ The command uses the merge gate's Remote Bazel planner and the full amd64
 hosted exception assignment. The repository's `tools/ci/bbrun.py` submits the
 runs. Each selected Bazel test needs its own fresh execution and a passing
 summary. Each selected build target must build. The hosted lane must pass
-with the exact file assignment.
+with the exact file assignment. If a run does not finish, or the command is
+interrupted, the command cancels its unfinished BuildBuddy runs.
 
 The command writes `receipt.json`, the planner output, and the run logs. Use
 `--output` to name a new output directory. The default directory is under
