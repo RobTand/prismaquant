@@ -1225,9 +1225,12 @@ def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, m
                 function(*args)
 
 
-def test_fresh_uniform_selection_requires_workload_in_addition_to_kl(tmp_path):
+@pytest.mark.parametrize("historical", [False, True])
+def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkeypatch, historical):
+    import json
+
     from prismaquant.commingling_receipt import ComminglingScope
-    from prismaquant.pact_campaign_select import select
+    from prismaquant import pact_campaign_io, pact_campaign_select as selection
     from tests.pact_v2_fixtures import BF, op_row, receipt_fixture
 
     def put(name, value):
@@ -1251,18 +1254,38 @@ def test_fresh_uniform_selection_requires_workload_in_addition_to_kl(tmp_path):
                     exported_wire_sha256=codec.sha256({"q":"c"*64}), workload_dispatch={})
     resident = put("resident", dict(resident_bytes=8, resident_delta_bytes=0,
                                     backings=[dict(rank=0, backing="q", byte_count=8)]))
-    arm = put("control", common | dict(kind="uniform", arm_name="control", artifact=artifact,
+    control = common | dict(kind="uniform", arm_name="control", artifact=artifact,
               assignment=put("assignment", assignment), native_dispatches=2, fallback_dispatches=0,
               unmatched_or_missing_native_dispatches=0, resident_bytes=8, resident_delta_bytes=0, resident=resident,
               metrics=metrics | dict(nll_per_sample=[0.,0.], kl_per_sample=[0.,0.], kl_mean=0., kl_stderr=0.,
-                                     kl_p95=0., kl_p99=0., kl_max=0., kl_tail_domain="sequence", ppl=1.)))
+                                     kl_p95=0., kl_p99=0., kl_max=0., kl_tail_domain="sequence", ppl=1.))
     schedule = put("schedule", {})
     prices = put("prices", dict(scope_digest=digest, schedule=schedule, input_directory=str(tmp_path),
                  inputs={"receipt":put("receipt", receipt)}, members={"q":["q"]}, fixed_frames={}, quantizable_params=64))
-    spec = dict(scope=put("scope", scope), prices=prices, arms=[arm], teacher=teacher,
+    spec = dict(scope=put("scope", scope), prices=prices, arms=[put("control", control)], teacher=teacher,
                 frontier_summary=put("solved", dict(inputs={"schedule":schedule})), mode="best-kl")
-    with pytest.raises(ValueError, match="missing served workload coverage"):
-        select(spec, tmp_path, tmp_path/"selection")
+    output = tmp_path / "selection"
+    if not historical:
+        with pytest.raises(ValueError, match="missing served workload coverage"):
+            selection.select(spec, tmp_path, output)
+        return
+
+    served = put("served", dict(live_resident_bytes=[8], native_dispatches=2,
+                              scope_digest=digest, assignment_sha256=artifact["assignment_sha256"]))
+    spec["arms"].append(put("pact", control | dict(kind="pact", arm_name="pact",
+        replay={"case": "fixture", "point_id": "point"}, promotion_receipt=served)))
+    spec["frontier_summary"] = put("pact-solved", dict(inputs={"schedule": schedule}, cases={"fixture": {
+        "points": {"point": {"proposal": control["assignment"]}}, "frontier": prices}}))
+    replay = {"scope": spec["scope"], "select": {k: spec[k] for k in ("arms", "teacher", "mode")}}
+    monkeypatch.setattr(pact_campaign_io, "recorded_wave2c", lambda value: value is replay)
+    monkeypatch.setattr(selection, "admit_served_pact_v2_proposal", lambda *args, **kwargs: None)
+    monkeypatch.setattr(selection, "build_validated_frontier_row", lambda *args, **kwargs: {
+        "label": "pact", "bpp": 1., "kl": 0., "kl_stderr": 0., "kl_max": 0.,
+        "kl_p95": 0., "kl_p99": 0., "ppl": 1., "quantizable_params": 64})
+    monkeypatch.setattr(selection, "select_frontier", lambda argv: 0)
+    selection.select(spec, tmp_path, output, replay_recipe=replay)
+    uniform, _ = json.loads((output / "validation.json").read_text())["results"]
+    assert uniform["label"] == "control" and uniform["quantizable_params"] == 64
 
 def test_routed_scale_refuses_another_campaign_reply(monkeypatch):
     import subprocess

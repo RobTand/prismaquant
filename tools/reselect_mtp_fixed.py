@@ -85,7 +85,7 @@ def main() -> int:
             not isinstance(body_lane.get("by_unit"), dict)):
         parser.error("body has no complete serving scope and route provenance")
     body_tp = serving_scope_tp_degree(body_scope)
-    if args.mtp_tensor_parallel != body_tp:
+    if args.mtp_tensor_parallel not in (None, body_tp):
         parser.error("--mtp-tensor-parallel differs from the body TP degree")
     fixed = json.loads(Path(args.fixed_formats).read_bytes())
     constants = json.loads(Path(args.mtp_serve_constants).read_bytes())
@@ -103,7 +103,7 @@ def main() -> int:
         fixed_formats=fixed, eligible=_mtp_rung_attestation(target, profile),
         stats=stats, context_by_unit=contexts, target_profile=args.target_profile,
         rung_allowability=allocation_rung_allowability(args), allowability_m=args.mtp_regime,
-        allowability_tensor_parallel=args.mtp_tensor_parallel)
+        allowability_tensor_parallel=body_tp)
     assignment = record.pop("assignment")
     if set(assignment) & set(body):
         parser.error("MTP selection overlaps the body assignment")

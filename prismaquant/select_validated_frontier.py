@@ -118,7 +118,7 @@ def _load_assignment(path: str | Path) -> dict[str, str]:
 
 
 def _destination_metadata_for_assignment(
-    path: Path, assignment: Mapping[str, str], *, served: bool = False,
+    path: Path, assignment: Mapping[str, str], *, selected_payload: Mapping, served: bool = False,
 ) -> dict:
     """Keep destination claims only for the exact assignment that owned them.
 
@@ -131,6 +131,16 @@ def _destination_metadata_for_assignment(
     payload = _load_json(path)
     receipt, _ = _checked_frontier_source(payload)
     metadata = layer_config_metadata(payload)
+    from .tessera_serving_scope import reconcile_explicit_tp
+
+    selected_meta = layer_config_metadata(selected_payload)
+    selected_tp = reconcile_explicit_tp(selected_payload, selected_meta)
+    if "tessera_serving_scope" in selected_payload or "tessera_serving_scope" in selected_meta:
+        selected_tp = selected_tp or 1
+    try:
+        reconcile_explicit_tp(payload, metadata, requested=selected_tp)
+    except ValueError as exc:
+        raise ValueError(f"destination TP conflicts with the selected assignment: {exc}") from exc
     if served and metadata and receipt is None:
         raise ValueError("use a new output layer config to preserve destination metadata")
     if not served and receipt is not None:
@@ -203,6 +213,7 @@ def _assignment_from_payload(
         )
         for name, fmt in raw.items()
         if str(name).strip() and not is_layer_config_meta_key(name)
+        and not (raw is payload and not flat and name in {"tp_degree", "tessera_serving_scope", "export_container"})
     }
 
 
@@ -731,7 +742,7 @@ def measured_rows(
                 if row.get(column) is not None
             },
         })
-    counts = {row["quantizable_params"] for row in rows if "quantizable_params" in row}
+    counts = {row.get("quantizable_params") for row in rows}
     if len({row["bpp_scope"] for row in rows}) > 1 or len(counts) > 1:
         raise ValueError("frontier comparison requires a common bpp measurement population")
     rows.sort(key=lambda r: (r["bpp"], r["kl"], r["label"]))
@@ -1547,11 +1558,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     # the allocator's reserved metadata forward — the exporter reads the
     # resolved serving profile from there (re-vet R11), and dropping it would
     # re-open the allocator/export profile split this run just closed.
-    carried = _destination_metadata_for_assignment(layer_config_path, assignment, served=served)
+    carried = _destination_metadata_for_assignment(
+        layer_config_path, assignment, selected_payload=selected_payload, served=served)
     serving = {}
     if not served and isinstance(resolved_payload, Mapping):
         for key in ("export_container", "tessera_serving_scope"):
-            if key in carried and carried[key] != resolved_payload.get(key):
+            existing, measured = carried.get(key), resolved_payload.get(key)
+            if key == "tessera_serving_scope" and isinstance(existing, Mapping) and isinstance(measured, Mapping):
+                existing, measured = ({k: v for k, v in scope.items() if k != "tp_degree"}
+                                      for scope in (existing, measured))
+            if key in carried and existing != measured:
                 raise ValueError(f"destination {key} conflicts with the measured assignment")
             if key in resolved_payload:
                 serving[key] = resolved_payload[key]

@@ -25221,10 +25221,15 @@ omit the head's quantization config. On Tessera, the pinned producer checks
 the complete tensor inventory. The menu checks the global vocabulary for
 padding and checks the row shard at the assignment's TP degree against the
 pinned runtime contract. Candidate and final allowability use the producer's
-vocabulary-parallel row count for the exact head. The format must match a qualified cell.
-Prepriced intake, direct allocation, and KL overlays compare explicit tensor
-parallel degrees before applying the TP1 default. Stage 4 promotion receipts,
-fixed MTP reselection, and frontier output preserve the measured serving degree.
+vocabulary-parallel row count for the checkpoint head, including when the
+recipe names a serving alias. The format must match a qualified cell.
+Prepriced intake, direct allocation, and KL overlays check explicit TP
+declarations before they apply the TP1 default. Direct allocation uses one TP
+degree for body and MTP. Stage 4 promotion receipts, fixed MTP reselection, and
+frontier output preserve the measured serving degree. Frontier publication
+refuses conflicting TP declarations in the destination before it writes files.
+Shipcard route census fill and replay require the recipe's TP degree to match
+the observed world. Multi-rank receipts must cover each rank in both phases.
 
 Streamed calibration collects a terminal head after the decoder layers.
 Selected pricing copies the terminal head from the resident source or reads
@@ -25237,10 +25242,14 @@ KL validation, frontier selection, and shipcards record
 They record `body_assignment_tensor_payload` for body-only measurements.
 Frontier selection uses the recorded parameter count to resolve a missing scope.
 It requires remeasurement when the count cannot identify the population.
-All comparison rows must use the same scope before the selector ranks them.
-PACT compares its measured container payloads on their own scope.
-The cache builder and KL validator check a quantized Tessera head's per-unit
-context before rendering or measurement. The exporter uses the same check.
+Comparison rows must have the same scope and parameter count. The selector
+also accepts legacy comparisons in which all counts are absent.
+PACT uniform controls carry their verified container payload denominator.
+Shipcards check measured counts against the body or body-plus-head population.
+The cache builder checks each requested Tessera head candidate against its
+recorded per-unit context in both render modes. KL validation and export check
+the assigned head context. Cache and KL intake refuse a Tessera serving scope
+paired with an explicit container other than Tessera.
 The non-head profile pin lift remains available for scoped campaigns.
 
 `allocator_solver.py`. Multi-choice knapsack DP over average-bits-per-parameter bins,

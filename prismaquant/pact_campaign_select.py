@@ -175,7 +175,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             require(artifact["assignment_sha256"] == codec.sha256(assignment),
                     f"{name}: control export differs")
             rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest,
-                                "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE}
+                                "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE,
+                                "quantizable_params": artifact["quantizable_params"]}
             continue
         path = output / name / "admitted.json"
         path.parent.mkdir(parents=True)

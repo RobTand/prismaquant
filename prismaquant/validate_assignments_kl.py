@@ -134,7 +134,7 @@ def _resolved_quantizable_population(payload, assignment, *, where):
 
 
 def _validation_serving_metadata(payload, *, where):
-    for parent in ("assignment", "provenance"):
+    for parent in ("assignment", "provenance", "meta"):
         block = payload.get(parent)
         if isinstance(block, Mapping) and {"tp_degree", "tessera_serving_scope"} & block.keys():
             raise ValueError(f"{where}: unsupported TP degree or scope in {parent}")
@@ -1299,8 +1299,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     bpp_by_row = {}
     for assignment, row in assignments:
         head_formats = fr.output_head_formats(
-            args.model, profile, export_container=row.get("export_container"),
-            tessera_scope=row.get("tessera_serving_scope"), assignment=assignment,
+            args.model, profile, tessera_scope=row.get("tessera_serving_scope"), assignment=assignment,
+            **({"export_container": row["export_container"]} if "export_container" in row else {}),
         )
         bpp_by_row[row["label"], row["path"]] = _assignment_bpp_details(
             stats, assignment, specs_by_name, profile=profile, head_formats=head_formats,
@@ -1433,8 +1433,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .output_head import output_head_shares_storage
 
         if output_head_shares_storage(model):
-            bpp_by_row = {(row["label"], row["path"]): assignment_bpp(assignment, row, frozenset())
-                          for assignment, row in assignments}
+            for assignment, row in assignments:
+                bpp_by_row[row["label"], row["path"]] = _assignment_bpp_details(
+                    stats, assignment, specs_by_name, profile=profile, head_formats=frozenset(),
+                    where=f"assignment {row['label']!r} ({row['path']})",
+                )
         model.eval()
         model_device = next(model.parameters()).device
         materialization_mode = args.assignment_materialization

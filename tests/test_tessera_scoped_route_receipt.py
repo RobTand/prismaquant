@@ -456,6 +456,42 @@ def test_installed_v12_scoped_census_fill_and_replay(tmp_path, monkeypatch):
         "route.census", record, card={"build": data[2]}, model_dir=data[3]) == []
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_census_binds_the_observed_tp_world_at_fill_and_replay(tmp_path, monkeypatch, tp):
+    from tessera.serving.census import rank_census_record
+
+    data = fixture(tmp_path, monkeypatch, structure="dense")
+    census, binding, build, root, _ = data
+    recipe = json.loads(binding["layer_config_json"])
+    scope = recipe["__prismaquant__"]["tessera_serving_scope"]
+    scope["tp_degree"] = tp
+    binding["layer_config_json"] = _text(recipe)
+    build.update(layer_config_sha=_sha(binding["layer_config_json"]), **_scope_fields(scope))
+
+    def world(size):
+        return census | {
+            "topology": {"observed_world_size": size, "requested_tensor_parallel_size": size},
+            "ranks": [rank_census_record(rank=rank, world_size=size, node="fixture",
+                        platform_token="sm_121", runtime_image=IMAGE, histogram={}, records=census["records"])
+                      for rank in range(size)],
+        }
+
+    valid = world(tp) if tp > 1 else census
+    record = make((valid, *data[1:]))
+    check = tessera_shipcard.verify_route_census_record
+    assert record["passed"] is True and check("route.census", record, card={"build": build}, model_dir=root) == []
+    invalid = [world(size) for size in (1, 2, 4) if size != tp]
+    if tp > 1:
+        invalid += [census, valid | {"ranks": valid["ranks"][:-1]},
+                    valid | {"ranks": valid["ranks"][:-1] + valid["ranks"][:1]}]
+    for bad in invalid:
+        with pytest.raises(receipt.TesseraRouteReceiptError, match="census TP"):
+            make((bad, *data[1:]))
+        changed = _changed_census(data, record, bad)
+        assert any("census TP" in problem for problem in check(
+            "route.census", changed, card={"build": build}, model_dir=root))
+
+
 
 @pytest.mark.parametrize("operation", ["fill", "replay"])
 @pytest.mark.parametrize("mutation", [

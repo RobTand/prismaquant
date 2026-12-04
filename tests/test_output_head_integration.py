@@ -78,8 +78,9 @@ def test_allocator_scopes_candidates_to_the_cost_world(tmp_path, monkeypatch, tp
 @pytest.mark.parametrize("unit,qualified_rows", [("lm_head", 32), ("lm_head", 64), ("language_model.lm_head", 32)])
 def test_tp2_lm_head_requires_rank_local_v3_cell(tmp_path, monkeypatch, unit, qualified_rows):
     from tessera import rung_allowability as producer
-    from prismaquant import allocator, allocator_candidates, format_registry
+    from prismaquant import allocator, allocator_candidates, format_registry, tessera_lane
     from prismaquant.lane_eligibility import load_published_formats
+    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
     from prismaquant.rung_allowability import load_rung_allowability
     from prismaquant.tessera_runtime_contract import contract_path
     from prismaquant.tessera_serving_scope import ServingTarget
@@ -103,9 +104,11 @@ def test_tp2_lm_head_requires_rank_local_v3_cell(tmp_path, monkeypatch, unit, qu
     owners = {family: owner}
     fmt = f"{family}_R1024"
     image = "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14"
-    contexts = {unit: ServingTarget("sm_121", image, "eager", "resident").context("dense")}
     stats = {unit: {"in_features": 256, "out_features": 64, "n_params": 16384, "h_trace": 1.0,
-                    "_tessera_tensor_name": "lm_head.weight"}}
+                    "router_path": None, "expert_id": None}}
+    contexts = tessera_lane.allocation_contexts(
+        ServingTarget("sm_121", image, "eager", "resident"), stats, Glm5NextProfile())
+    assert stats[unit]["_tessera_tensor_name"] == "lm_head.weight"
     costs = {unit: {fmt: _pr1b_signed_row(1024, (1, 0), (2, 0), family=family, unit=unit, shape=(64, 256)),
                     "BF16": {"predicted_dloss": 0.0}}}
     specs = [format_registry.get_format(name) for name in (fmt, "BF16")]
@@ -138,11 +141,12 @@ def test_selected_bpp_scope_survives_measured_frontier_publication(tmp_path, adm
 
     assignment = {"model.layers.0.mlp.down_proj": "BF16", "lm_head": "BF16"}
     source = tmp_path / "assignment.json"
-    population = {"body": {"params": 256}, "head": {"params": 256, "mode": "selectable"}} if admitted else {}
-    source.write_text(json.dumps({"assignment": assignment, **({
+    population = {"body": {"params": 256}, "head": {"params": 256 if admitted else 0,
+                  "mode": "selectable" if admitted else "fixed"}}
+    source.write_text(json.dumps({"assignment": assignment, **{
         "quantizable_population": population,
         "assignment_sha256": assignment_serialization_sha256(assignment),
-    } if admitted else {})}))
+    }}))
     stats = {name: {"n_params": 256, "in_features": 16, "out_features": 16} for name in assignment}
     _, row = validator._resolved_assignment_row("candidate", str(source), {}, [])
     head_measured = admitted and not legacy
@@ -178,3 +182,8 @@ def test_selected_bpp_scope_survives_measured_frontier_publication(tmp_path, adm
         assert "build.achieved_bpp.scope differs from the quantizable population" in verify(
             published, model_dir=model, required=(),
         )
+        published["build"]["achieved_bpp"].update(scope=scope, quantizable_params=256)
+        assert any("build.achieved_bpp" in problem for problem in verify(published, model_dir=model, required=()))
+    else:
+        published["build"]["achieved_bpp"]["quantizable_params"] = 512
+        assert any("build.achieved_bpp" in problem for problem in verify(published, model_dir=model, required=()))

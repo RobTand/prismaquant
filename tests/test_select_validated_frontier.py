@@ -709,7 +709,7 @@ def measured_head_row(tmp_path):
             "bpp": 10.0, "bpp_quantizable_params": 256, "kl": .01}
 
 
-@pytest.mark.parametrize("conflict", [None, "tp", "container"])
+@pytest.mark.parametrize("conflict", [None, "tp", "top_tp", "reserved_tp", "container"])
 def test_selector_publishes_hash_bound_serving_scope(tmp_path, measured_head_row, conflict):
     row = measured_head_row | {"export_container": "compressed-tensors", "tessera_serving_scope": {}}
     selected = row["resolved_assignment_payload"]
@@ -719,10 +719,15 @@ def test_selector_publishes_hash_bound_serving_scope(tmp_path, measured_head_row
     validation.write_text(json.dumps({"results": [row]}))
     args = _selector_args(validation, recipe, assignment, summary)
     if conflict:
-        recipe.write_text(json.dumps(selected["assignment"] | {"__prismaquant__": {
+        destination = selected["assignment"] | {"__prismaquant__": {
             "tessera_serving_scope": scope | {"tp_degree": 1} if conflict == "tp" else scope,
             "export_container": "compressed-tensors" if conflict == "container" else "tessera",
-        }}))
+        }}
+        if conflict == "top_tp":
+            destination["tp_degree"] = 1
+        elif conflict == "reserved_tp":
+            destination["__prismaquant__"] = {"tp_degree": 1}
+        recipe.write_text(json.dumps(destination))
         original = recipe.read_bytes()
         with pytest.raises(ValueError, match="destination.*conflict"):
             main(args)
@@ -755,6 +760,22 @@ def test_selector_refuses_mixed_bpp_populations_before_ranking(measured_head_row
         select_frontier_point([measured_head_row, head], mode=mode, budget_bytes=100)
     with pytest.raises(ValueError, match="common bpp"):
         measured_frontier([measured_head_row, head])
+
+
+def test_lowest_bpp_refuses_unknown_denominator_against_measured_control(tmp_path):
+    from prismaquant.pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE
+
+    source = tmp_path / "assignment.json"
+    source.write_text('{"body":"BF16"}')
+    common = {"path": str(source), "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE, "kl": .5,
+              "assignment_sha256": assignment_serialization_sha256({"body": "BF16"})}
+    known = common | {"label": "known", "bpp": 4.2, "quantizable_params": 512}
+    unknown = common | {"label": "unknown", "bpp": 4.1}
+    assert select_frontier_point([known], mode="lowest-bpp")[0]["quantizable_params"] == 512
+    with pytest.raises(ValueError, match="common bpp measurement population"):
+        select_frontier_point([known, unknown], mode="lowest-bpp")
+    assert select_frontier_point([known, unknown | {"quantizable_params": 512}],
+                                 mode="lowest-bpp")[0]["label"] == "unknown"
 
 
 def test_selector_rejects_spliced_resolved_assignment_payload(tmp_path):

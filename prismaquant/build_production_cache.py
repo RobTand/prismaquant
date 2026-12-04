@@ -141,14 +141,15 @@ def render_format_menu_packed_experts(
     return merged
 
 
-def _cache_head_formats(model_path, profile, layer_config, assignment):
+def _cache_head_formats(model_path, profile, layer_config, assignment, *, formats=()):
     from prismaquant import format_registry as fr
     from prismaquant.layer_config import read_layer_config_metadata
 
     meta = read_layer_config_metadata(layer_config) if layer_config else {}
     return fr.output_head_formats(
-        model_path, profile, export_container=meta.get("export_container"),
-        tessera_scope=meta.get("tessera_serving_scope"), assignment=assignment,
+        model_path, profile, tessera_scope=meta.get("tessera_serving_scope"),
+        assignment=assignment, requested_formats=formats,
+        **({"export_container": meta["export_container"]} if "export_container" in meta else {}),
     )
 
 
@@ -788,7 +789,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             recache_profile=profile,
             col_weights=col_weights,
             source_binding=source_binding,
-            head_formats=_cache_head_formats(args.model, profile, layer_config, render_assignment),
+            head_formats=_cache_head_formats(args.model, profile, layer_config, render_assignment, formats=formats),
         )
         # R14: stamp the calibration identity onto the cache so every artifact
         # derived from it can be checked

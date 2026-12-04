@@ -2400,15 +2400,20 @@ def _validate_build_bpp(build: Mapping[str, Any]) -> None:
     scope = claim.get("scope")
     population = build.get("quantizable_population")
     if scope in (BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE) and population is not None:
-        head = population.get("head") if isinstance(population, Mapping) else None
-        params = head.get("params") if isinstance(head, Mapping) else None
-        body = population.get("body") if isinstance(population, Mapping) else None
-        count = claim.get("quantizable_params")
-        measured_body = (scope == BODY_ASSIGNMENT_BPP_SCOPE and isinstance(body, Mapping)
-                         and type(count) is int and count > 0 and count == body.get("params"))
-        if (type(params) is not int or params < 0
-                or not (measured_body or bool(params) == (scope == HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE))):
-            raise ValueError("build.achieved_bpp.scope differs from the quantizable population")
+        body, head = (population.get(key) if isinstance(population, Mapping) else None for key in ("body", "head"))
+        body_params, head_params = (part.get("params") if isinstance(part, Mapping) else None for part in (body, head))
+        includes_head = scope == HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE
+        error = "build.achieved_bpp.scope differs from the quantizable population"
+        if type(head_params) is not int or head_params < 0 or (includes_head and not head_params):
+            raise ValueError(error)
+        if "quantizable_params" not in claim:
+            if bool(head_params) != includes_head:
+                raise ValueError(error)
+            return
+        count = claim["quantizable_params"]
+        if (type(body_params) is not int or body_params < 0 or type(count) is not int or count <= 0
+                or count != body_params + (head_params if includes_head else 0)):
+            raise ValueError(error)
 
 
 

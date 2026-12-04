@@ -2320,8 +2320,11 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             cost_data = pickle.load(f)
     validate_probe_payload(probe, args.probe)
     validate_cost_payload(cost_data, args.costs)
-    from .tessera_serving_scope import cost_input_tp_degree
+    from .tessera_serving_scope import cost_input_tp_degree, reconcile_explicit_tp
     tp_degree = cost_input_tp_degree(cost_data, requested=args.pact_tensor_parallel)
+    if args.mtp_joint_cost:
+        args.mtp_tensor_parallel = reconcile_explicit_tp(
+            {"tp_degree": tp_degree}, requested=args.mtp_tensor_parallel)
     require_no_research_exact_member_scalar(cost_data)
     from prismaquant.joint_aura_rows import prepare_joint_aura_identities
     prepare_joint_aura_identities(cost_data)

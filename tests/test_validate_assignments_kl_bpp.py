@@ -252,6 +252,10 @@ def test_kl_body_overlay_keeps_the_base_head_lane(tmp_path, head_context):
         assert not output.exists()
         return
     formats = fr.output_head_formats(tmp_path, Glm5NextProfile(), **head_admission)
+    assert fmt in fr.output_head_formats(tmp_path, Glm5NextProfile(), tessera_scope=scope, assignment=assignment)
+    for container in ("compressed_tensors", None):
+        with pytest.raises(ValueError, match="export_container.*tessera_serving_scope"):
+            fr.output_head_formats(tmp_path, Glm5NextProfile(), **(head_admission | {"export_container": container}))
     assert row["resolved_assignment_payload"]["tessera_serving_scope"] == scope
     assert assignment == {"lm_head": fmt, body: "BF16"}
     details = kl._assignment_bpp_details(stats, assignment, {f: fr.get_format(f) for f in assignment.values()},
@@ -264,7 +268,8 @@ def test_kl_body_overlay_keeps_the_base_head_lane(tmp_path, head_context):
             kl._validation_assignments(base, [str(overlay)])
 
 
-def test_wrapped_overlay_refuses_conflicting_or_misplaced_tp(tmp_path):
+@pytest.mark.parametrize("misplaced", ["provenance", "meta"])
+def test_wrapped_overlay_refuses_conflicting_or_misplaced_tp(tmp_path, misplaced):
     from prismaquant.validate_assignments_kl import _validation_assignments
 
     base, overlay = tmp_path / "base.json", tmp_path / "overlay.json"
@@ -278,10 +283,62 @@ def test_wrapped_overlay_refuses_conflicting_or_misplaced_tp(tmp_path):
     overlay.write_text(json.dumps(payload))
     _, [(_, row)] = _validation_assignments(base, [str(overlay)])
     assert row["resolved_assignment_payload"]["tessera_serving_scope"]["tp_degree"] == 2
-    payload["provenance"] = {"tp_degree": 2}
+    payload.pop("tp_degree")
+    payload["__prismaquant__"] = {"tessera_serving_scope": {}}
+    payload[misplaced] = {"tp_degree": 2}
     overlay.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="unsupported.*TP degree"):
         _validation_assignments(base, [str(overlay)])
+
+
+def test_tied_embeddings_complete_body_only_kl_validation(tmp_path, monkeypatch):
+    import pickle
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from prismaquant import validate_assignments_kl as kl
+
+    class TiedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = torch.nn.Embedding.from_pretrained(torch.arange(32, dtype=torch.float32).reshape(8, 4) / 32)
+            self.body = torch.nn.Linear(4, 4, bias=False)
+            self.body.weight = torch.nn.Parameter(torch.eye(4))
+
+        def get_input_embeddings(self):
+            return self.emb
+
+        get_output_embeddings = get_input_embeddings
+
+        def forward(self, tokens):
+            return SimpleNamespace(logits=self.body(self.emb(tokens)) @ self.emb.weight.T)
+
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3","tie_word_embeddings":true}')
+    recipe, probe, output = (tmp_path / name for name in ("recipe.json", "probe.pkl", "kl.json"))
+    recipe.write_text('{"body":"BF16","lm_head":"BF16"}')
+    probe.write_bytes(pickle.dumps({"stats": {
+        "body": {"n_params": 16, "in_features": 4, "out_features": 4},
+        "lm_head": {"n_params": 32, "in_features": 4, "out_features": 8},
+    }}))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5827)
+        model = TiedModel()
+    monkeypatch.setattr(kl, "require_cuda_hot_path", lambda *args: torch.device("cpu"))
+    monkeypatch.setattr(kl, "stage_multimodal", lambda *args, **kwargs: (str(tmp_path), None))
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *args, **kwargs: model)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
+    monkeypatch.setattr(kl.calibration_data, "load_validation_calibration",
+                        lambda *args: kl.calibration_data.CalibrationDraw((torch.tensor([[1, 2]]),)))
+    with TemporaryDirectory(dir="/var/tmp") as work:
+        kl.main(["--model", str(tmp_path), "--base-assignment", str(recipe), "--assignment", str(recipe),
+                 "--probe", str(probe), "--output", str(output), "--work-dir", work,
+                 "--formats", "BF16", "--local-files-only", "--source-prefetch", "off"])
+    row, = json.loads(output.read_text())["results"]
+    assert row["kl_mean"] == pytest.approx(0, abs=1e-7)
+    assert (row["bpp"], row["bpp_quantizable_params"], row["bpp_scope"]) == (
+        16, 16, "body_assignment_tensor_payload")
 
 
 @pytest.mark.parametrize("key,base_value,other_value", [

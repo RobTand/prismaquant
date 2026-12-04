@@ -572,7 +572,8 @@ def test_streamed_fill_keeps_one_weight_shard_and_two_scores(tmp_path, monkeypat
         assert cache.metadata["render_scores"]["records"][f"proj|{fmt}"]["format"] == fmt
 
 
-def test_tessera_cache_menu_uses_the_assignment_tp_degree(tmp_path):
+@pytest.mark.parametrize("render_scope", ["assignment", "format-menu"])
+def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_scope):
     import json
 
     from safetensors.torch import save_file
@@ -589,20 +590,24 @@ def test_tessera_cache_menu_uses_the_assignment_tp_degree(tmp_path):
         "runtime_image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
     }, "by_unit": {}}
     fmt = "TESSERA_E4M3_K1_R1024"
-    assignment = {"lm_head": fmt}
+    assignment = {"lm_head": fmt} if render_scope == "assignment" else None
     path = tmp_path / "allocation.json"
 
-    def write_config():
+    def head_menu():
         path.write_text(json.dumps({
             "lm_head": fmt, "__prismaquant__": {"export_container": "tessera", "tessera_serving_scope": scope},
         }))
+        return _cache_head_formats(tmp_path, Glm5NextProfile(), path, assignment, formats=[fmt])
 
-    write_config()
     with pytest.raises(ValueError, match="missing per-unit serving context"):
-        _cache_head_formats(tmp_path, Glm5NextProfile(), path, assignment)
-    scope["by_unit"]["lm_head"] = scope["target"] | {"structure": "dense"}
-    write_config()
-    assert fmt in _cache_head_formats(tmp_path, Glm5NextProfile(), path, assignment)
+        head_menu()
+    recorded = scope["target"] | {"structure": "dense", "activation_contract": "fp8_per_token_dynamic"}
+    for mismatch in ({"platform": "sm_120"}, {"structure": "routed_moe"},
+                     {"activation_contract": "e4m3_per_row_unfloored_t2"}):
+        scope["by_unit"]["lm_head"] = recorded | mismatch
+        with pytest.raises(ValueError, match="context disagrees"):
+            head_menu()
+    scope["by_unit"]["lm_head"] = recorded
+    assert fmt in head_menu()
     scope["tp_degree"] = 4
-    write_config()
-    assert _cache_head_formats(tmp_path, Glm5NextProfile(), path, assignment) == frozenset()
+    assert head_menu() == frozenset()
