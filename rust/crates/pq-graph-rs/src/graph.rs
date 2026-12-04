@@ -690,7 +690,6 @@ pub struct Graph {
     pub components: Vec<Vec<usize>>,
     pub tests: Vec<Test>,
     pub uncertain: BTreeMap<usize, BTreeSet<&'static str>>,
-    pub whole: Vec<Option<String>>,
     sys_paths: BTreeSet<String>,
     reach: Vec<Bits>,
 }
@@ -917,10 +916,6 @@ impl Graph {
             uncertain,
             sys_paths,
             reach,
-            whole: facts
-                .into_iter()
-                .map(|fact| fact.and_then(|f| f.whole))
-                .collect(),
         })
     }
 

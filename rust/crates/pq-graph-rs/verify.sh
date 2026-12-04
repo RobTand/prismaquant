@@ -63,12 +63,25 @@ for snapshot in base head; do
     cd "$scratch/$snapshot"
     receipt="$out/$snapshot"
     mkdir "$receipt"
-    timing python.check "${python[@]}" --check
-    timing rust.check "$rust" --check
     timing python.graph "${python[@]}" --uncertain --graph-json "$receipt/python.graph.json" > "$receipt/python.uncertain"
     timing rust.graph "$rust" --uncertain --graph-json "$receipt/rust.graph.json" > "$receipt/rust.uncertain"
     cmp "$receipt/python.graph.json" "$receipt/rust.graph.json"
     cmp "$receipt/python.uncertain" "$receipt/rust.uncertain"
+
+    if [[ $snapshot == base ]] && python3 -B -c \
+        'import json, sys; sys.exit(not json.load(open(sys.argv[1]))["cycles"])' "$receipt/python.graph.json"; then
+        timing python.check "${python[@]}" --check
+        status python.cycle python3 -B "$scratch/head/tools/bazel/build_files.py" --root "$PWD" --check
+        status rust.cycle "$rust" --check
+        for suffix in exit stdout stderr; do
+            cmp "$receipt/python.cycle.$suffix" "$receipt/rust.cycle.$suffix"
+        done
+        test "$(cat "$receipt/rust.cycle.exit")" = 1
+        cat "$receipt/rust.cycle.stderr"
+        continue
+    fi
+    timing python.check "${python[@]}" --check
+    timing rust.check "$rust" --check
 
     sha256sum "${outputs[@]}" > "$receipt/committed.sha256"
     for engine in python rust; do
