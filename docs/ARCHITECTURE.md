@@ -25659,6 +25659,9 @@ and digests of its original producers. New campaigns can omit `recorded_producer
 The LFM2 MoE profile declares the first routed layer at checkpoint index 2.
 The Wave 2C checkpoint has 24 layers and 32 top-4 experts in each routed layer.
 The recorded block objective supplies no layer-band width or TP cut.
+Fresh export plans retain the recorded file encoding. Tessera passes unselected
+routers through at source precision. Eligible pinned projections, including
+the LFM convolution inputs and outputs, have explicit checkpoint-name entries.
 
 Run `plan configs/pact/qwen4-35b-a3b.json OUT` with the same module to enumerate
 checkpoint tensors, profile fusion groups, producer-ordered expert leaves, and

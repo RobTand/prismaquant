@@ -152,7 +152,7 @@ class LiveProbe:
     def extensions(self):
         """Hash each mapped Tessera kernel from the worker that issued its launch."""
         from fnmatch import fnmatchcase
-        import hashlib
+        from .digests import file_digest_sha256hex
         import os
         from tessera.serving.contract import cached_serving_contract
 
@@ -171,7 +171,7 @@ class LiveProbe:
                 device = tuple(int(n, 16) for n in fields[3].split(":"))
                 require((os.major(st.st_dev), os.minor(st.st_dev)) == device and st.st_ino == int(fields[4]),
                         f"mapped Tessera extension changed: {path}")
-                digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                digest = file_digest_sha256hex(handle)
             require(found.setdefault(path.name, digest) == digest, "different builds of one mapped extension")
         require(found, "no mapped Tessera kernel")
         return found

@@ -13,7 +13,7 @@ from .tessera_export_surface import tessera_surface
 from .tessera_plan_writer import parse_entry
 
 from .pact_campaign_io import campaign_json, read_pin, require, write
-from .digests import DIRECT_ASCII_STRICT as codec
+from .digests import DIRECT_ASCII_STRICT as codec, indent2_json_file_bytes
 
 
 def format_entry(fmt):
@@ -103,7 +103,10 @@ def build_campaign_plan(spec, base, output):
     for tensor, shape in dense.items():
         name = tensor.removesuffix(".weight")
         recipe = profile.live_to_recipe_name(name)
-        if tensor in fixed or profile.is_pinned_name(recipe) or surface.MOE_ROUTER.fullmatch(tensor):
+        # Unselected routers stay BF16 in the producer even without a plan entry.
+        if surface.MOE_ROUTER.fullmatch(tensor):
+            continue
+        if tensor in fixed or profile.is_pinned_name(recipe):
             passthrough[tensor] = "PASSTHROUGH"
             continue
         group = structure.fused_group_for(recipe) or recipe
@@ -224,9 +227,9 @@ def export_plan(spec, base, output):
         else:
             entries.update({inputs["source_keys"][unit]: entry for unit in block["members"]})
     tessera_surface().validate_serving_plan(entries)
-    write(output, "plan.json", codec.encoded(entries))
+    write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
-        write(output, "body-plan.json", codec.encoded({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
+        write(output, "body-plan.json", indent2_json_file_bytes({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
 
 
 def deployed(plan, topo, manifest):
