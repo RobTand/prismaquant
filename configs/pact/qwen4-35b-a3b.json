@@ -3,6 +3,10 @@
   "model": "/mnt/shared/models/Qwen4-35B-A3B",
   "lane": "tessera",
   "tensor_parallel": 1,
+  "environment": {
+    "capture": {"image": null, "packages": {"transformers": "5.26.0.dev0", "fla-core": "0.6.1", "torch": "2.14.0+cu130"}},
+    "serving": {"image": null}
+  },
   "packed_source_layout": "out_first_chunked",
   "disk_offload": {
     "index": {

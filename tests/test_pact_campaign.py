@@ -168,7 +168,7 @@ def test_placement_and_job_specs_run_outside_spec_directory(tmp_path):
               {"module": "moe", "members": [a, b], "candidate_formats": [["b", "E"]]}]
     topo = write(tmp_path, "topo.json", codec.encoded(dict(blocks=blocks)))
     plan = write(tmp_path, "plan.json", codec.encoded(dict(topology_sha256=topo["sha256"], tensor_parallel=1,
-        stacks={"moe": {}}, expert_units={a: {"expert": 0}, b: {"expert": 1}})))
+        fixed_members={}, stacks={"moe": {}}, expert_units={a: {"expert": 0}, b: {"expert": 1}})))
     recipe = dict(topology=topo, arms=dict(endpoint=dict(layout="uniform", pattern=[0], run_length=1)))
     write(tmp_path, "recipe.json", codec.encoded(recipe))
     main(["placements", str(tmp_path/"recipe.json"), str(tmp_path/"placements")])

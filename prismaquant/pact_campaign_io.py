@@ -41,3 +41,22 @@ def campaign_label(value):
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def measured_environment(plan, spec, lane):
+    """Check the launcher image and installed packages before loading the model."""
+    import os
+    from importlib.metadata import version
+
+    if plan.get("environment") is None:
+        return
+    pins = spec["environment"]
+    for key, expected in plan["environment"].items():
+        require(expected.get("image") in (None, pins[key]["image"])
+                and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or "")
+                and expected.get("packages", {}) == pins[key].get("packages", {}), f"unbound {key} environment")
+    active = pins[lane]
+    require(spec["image"] == active["image"] and spec["image"].endswith("@" + os.environ["PACT_IMAGE_DIGEST"]),
+            "launcher image differs from campaign")
+    for package, wanted in active.get("packages", {}).items():
+        require(version(package) == wanted, f"different {package} in {lane} image")

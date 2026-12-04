@@ -133,6 +133,9 @@ def export_arm(spec, base, output):
     table = read_pin(base,spec["catalog"])
     require(table["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different shared wire catalog")
     assignment = read_pin(base,spec["assignment"])
+    topology = read_pin(base,spec["topology"])
+    for module, members in plan["fixed_members"].items():
+        assignment.update(dict.fromkeys(members, topology["fixed_wire_manifest"][module]))
     hessian = pin(base,spec["hessian_reference"])
     require(hessian.sha256 == table["hessian_reference"]["sha256"] == file_sha256hex(hessian.path), "different fit capture")
     source = Path(spec["body_source"] if plan["shared_files"] else plan["model"])

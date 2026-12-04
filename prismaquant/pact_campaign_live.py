@@ -41,7 +41,9 @@ class LiveProbe:
                 original(layer, record)
                 if self.mode:
                     name = self.prefixes.get(id(layer))
-                    require(name and record["state"] == "served" and record["reason"] is None, "unmatched native dispatch")
+                    if not name or record["state"] != "served" or record["reason"] is not None:
+                        self.unmatched += 1
+                        return
                     self.counts[name] += 1
                     self.records[name] = dict(record)
             self.stack.enter_context(patch.object(tracer, "count", count))
@@ -79,6 +81,7 @@ class LiveProbe:
         self.routes = {k: tuple(self.torch.as_tensor(x, device="cuda") for x in v) for k,v in routes.items()}
         self.handles, self.records = {}, {}
         self.counts.clear()
+        self.unmatched = 0
         self.hidden = None
 
     def before(self, model, args):
@@ -99,7 +102,7 @@ class LiveProbe:
     def finish(self):
         self.mode = None
         self.torch.cuda.synchronize()
-        require(self.hidden is not None and self.counts == Counter(dict.fromkeys(self.live, 1)),
+        require(self.hidden is not None and self.unmatched == 0 and self.counts == Counter(dict.fromkeys(self.live, 1)),
                 "native dispatch census differs from the measured forward")
         order = list(self.handles)
         isolated = {k: start.elapsed_time(end) for k,(start,end) in self.handles.items()}

@@ -45,6 +45,14 @@ def rank_shape(fmt, shape, degree, axis, structure):
     return shard_shape(shape, degree, axis)
 
 
+def producer_blocks(plan, topology):
+    """Fixed Tessera frames need the same cached wires as solver-selected frames."""
+    return [*topology["blocks"], *(
+        {"module": name, "members": members, "candidate_formats": [(fmt, fmt)]}
+        for name, members in plan["fixed_members"].items()
+        for fmt in [topology["fixed_wire_manifest"][name]])]
+
+
 def build_campaign_plan(spec, base, output):
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
@@ -173,7 +181,7 @@ def build_campaign_plan(spec, base, output):
     roster = write(output, "topology.json", codec.encoded(asdict(topology)))
     write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
         runtime_modules={module: profile.to_vllm_internal_name(module) for module in (*groups, *manifest)},
-        lane=lane.id, model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
+        lane=lane.id, environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=sum(sum(group.values()) for group in groups.values()))))
 

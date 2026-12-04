@@ -151,6 +151,7 @@ def assemble_stage2(spec, base, output):
             require((arm,r,records["manifest"]["sha256"]) == (census["arm"],census["rank"],census["checkpoint_manifest_sha256"])
                     and runtime in (None,census["runtime"]) and prime in (None,census["isolated_stream_prime_cycles"]), "different arm runtime")
             runtime,prime = census["runtime"],census["isolated_stream_prime_cycles"]
+            require(runtime["tp"] == len(ranks), "measured world size differs from topology")
             require(prime > 0 and trials["prime_cycles"] == prime and trials["measurement"] == inputs, "different trial calibration or stream prime")
             shapes = {k:dict(M=len(c["windows"])*c["context_length"],batch_size=len(c["windows"]),context_length=c["context_length"])
                       for k,c in inputs["phases"].items()}

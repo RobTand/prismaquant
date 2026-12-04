@@ -89,7 +89,8 @@ def price(spec, base, output):
     fixed_frames = {}
     inputs = read_pin(base, spec["plan_inputs"]) if planned else {}
     if planned:
-        require(inputs["topology_sha256"] == spec["topology"]["sha256"] and inputs["tensor_parallel"] == degree,
+        require(inputs["topology_sha256"] == spec["topology"]["sha256"] and inputs["tensor_parallel"] == degree
+                and receipt.scope.profile_sha256 == spec["plan_inputs"]["sha256"],
                 "price inputs differ from topology or tensor parallel degree")
     shared = inputs.get("shared_files", {}).get("payload_bytes", 0)
     names = {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}

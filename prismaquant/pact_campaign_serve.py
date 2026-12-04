@@ -8,7 +8,7 @@ import os
 
 from .pact_campaign_plan import deployed
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .pact_campaign_io import campaign_label, pin, campaign_json, read_pin, require, write
+from .pact_campaign_io import measured_environment, campaign_label, pin, campaign_json, read_pin, require, write
 from .pact_campaign_live import worker
 
 
@@ -29,6 +29,7 @@ def measure_arm(stage, spec, base, output):
     import torch
 
     plan = read_pin(base, spec["plan_inputs"])
+    measured_environment(plan, spec, "serving")
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different measurement topology")
     runtime_pin = load_tessera_serving_runtime_pin()
@@ -73,6 +74,8 @@ def measure_arm(stage, spec, base, output):
         ids = read_tensors(base, ids_ref)["input_ids"]
         measurement = dict(split=split, ids_sha256=ids_ref["sha256"], routing_sha256=spec.get("routing_traces",{}).get("sha256"),
             plan_inputs_sha256=spec["plan_inputs"]["sha256"], phases=spec["phases"], reps=spec["reps"])
+        if "environment" in spec:
+            measurement["environment"] = spec["environment"]
         traces = read_tensors(base, spec["routing_traces"]) if plan["stacks"] else {}
         require(spec["reps"] >= 8 and spec["isolated_stream_prime_cycles"] > 0 and spec["phases"],
                 "missing phase, repetitions or stream prime")

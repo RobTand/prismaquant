@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_io import pin, read_pin, require, write
+from .pact_campaign_io import measured_environment, pin, read_pin, require, write
 
 
 @contextmanager
@@ -127,9 +127,11 @@ def stage1(spec, base, output):
     from .pact_campaign_io import campaign_json
 
     plan = read_pin(base, spec["plan_inputs"])
+    measured_environment(plan, spec, "capture")
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different B2 topology")
-    block, = [b for b in topo["blocks"] if b["module"] == spec["block"]]
+    from .pact_campaign_plan import producer_blocks
+    block, = [b for b in producer_blocks(plan, topo) if b["module"] == spec["block"]]
     formats = [fmt for _, fmt in block["candidate_formats"]]
     members = block["members"][spec["start"]:spec["end"]]
     require(0 <= spec["start"] < spec["end"] <= len(block["members"]), "invalid Stage 1 shard bounds")
@@ -207,7 +209,8 @@ def stage1(spec, base, output):
             weights[name] = dense[name].weight
             projections[name] = plan["source_keys"][name]
     trace_ref = spec.get("routing_traces")
-    if packed:
+    fixed = block["module"] in plan["fixed_members"]
+    if packed and not fixed:
         route_path = pin(base, trace_ref).path
         require(file_sha256hex(route_path) == trace_ref["sha256"], "routing trace digest differs")
         prefix = f"fit.layers.{block['layer_index']}."
@@ -245,19 +248,22 @@ def stage1(spec, base, output):
                 cache[wfmt][name] = dict(record, rel_path=filename, source_wire_sha256=ref["sha256"])
                 renders[name, wfmt] = read_unit_artifact(wire, device=target).to(w.dtype)
             cells[name][fmt] = dict(shape=list(w.shape), wire_sha256=cache[wfmt][name]["source_wire_sha256"])
-    result, seen = measure_b2(model, fit, dense, packed, routes,
+    cost_ref = {}
+    if not fixed:
+        result, seen = measure_b2(model, fit, dense, packed, routes,
         {(n,f): renders[n,weight_format(f)] for n in members for f in formats},
         formats, maxima, spec["k_probes"], spec["seed_base"])
-    for (name, fmt), value in result.items():
-        cells[name][fmt]["b2"] = value
-    cost = dict(per_unit=cells, sequences_with_gradient=seen, total_seqs=len(fit), seq_len=fit.shape[1],
-        k_probes=spec["k_probes"], seed_base=spec["seed_base"], fit_ids_sha256=spec["fit_ids"]["sha256"],
-        weights_sha256=next(iter(source_files.values())) if len(source_files)==1 else codec.sha256(source_files),
-        routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope="all", temperature=1.0,
-        probe_distribution="rademacher", components=["W","A","WA"])
+        for (name, fmt), value in result.items():
+            cells[name][fmt]["b2"] = value
+        cost = dict(per_unit=cells, sequences_with_gradient=seen, total_seqs=len(fit), seq_len=fit.shape[1],
+            k_probes=spec["k_probes"], seed_base=spec["seed_base"], fit_ids_sha256=spec["fit_ids"]["sha256"],
+            weights_sha256=next(iter(source_files.values())) if len(source_files)==1 else codec.sha256(source_files),
+            routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope="all", temperature=1.0,
+            probe_distribution="rademacher", components=["W","A","WA"])
+        cost_ref["sensitivity"] = write(output,"sensitivity.json",codec.encoded(cost))
     manifest = dict(block=block["module"], start=spec["start"], end=spec["end"], inputs=spec,
         hessian_sha256=h_ref.sha256,
-        sensitivity=write(output,"sensitivity.json",codec.encoded(cost)),
+        **cost_ref,
         cache=write(output,"cache.json",codec.encoded(dict(catalog=cache))))
     ref = write(output, "shard.json", codec.encoded(manifest))
     write(output, "shard.pin.json", codec.encoded(ref))

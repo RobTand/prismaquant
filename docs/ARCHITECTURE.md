@@ -25662,6 +25662,10 @@ checkpoint tensors, profile fusion groups, producer-ordered expert leaves, and
 per-block candidate formats. The plan lists checkpoint-name `PASSTHROUGH`
 entries. `export-plan` expands an assignment into a producer plan.
 Stage 2 supplies physical execution order and unique resident storage by rank.
+The exact solver uses a block and its measured adjacent edges as its unit of
+optimization. This objective needs no layer-band width. TP1 has an identity
+split. TP above one needs a serving profile that declares placement. The
+driver checks the rank-local shapes against the pinned runtime contract.
 The initial source-byte estimate includes immutable checkpoint tensors. A live
 census accounts for the actual stock buffers and deduplicates tied storage.
 The physical schedule counts Tessera frames, including any fixed Tessera owners.
@@ -25677,7 +25681,13 @@ the exact dense or routed format. Pass the emitted assignments to `export-arm`,
 which calls Tessera with `--cached-units`, the fit Hessian and the scored wires.
 A producer that cannot adopt a row-sliced dense unit refuses the export.
 The `jobs` command emits one Stage 1 job per block or contiguous expert shard,
-and one single-host Stage 2 or Stage 4 job per arm. `join-stage2` assembles their
+and one single-host Stage 2 or Stage 4 job per arm.
+For Qwen4 the environment record binds a capture image for the native HF
+forward and a serving image for the qualified vLLM cells. Job generation
+requires both immutable image digests. Each job checks its launch digest.
+The capture job also checks the pinned Transformers, Torch and FLA versions.
+The Qwen4 plan accepts a SHA-256-pinned `environment` file with these digests
+when they become available. `join-stage2` assembles their
 rank-local censuses and matched A/A trials into the commingling receipt.
 The slowest rank sets the cost of each synchronous span. Each Stage 1 worker
 reads fit Hessians from the bounded Tessera calibration
