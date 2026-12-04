@@ -25822,6 +25822,47 @@ The driver prices the observed trace, solves and replays each cap, checks its wi
 and resident totals, admits the served proposals at 0 B per-rank tolerance, and
 runs the validated-frontier selector. The historical report retains the filenames
 and digests of its original producers. New campaigns can omit `recorded_producer`.
+
+**Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
+format names for the edition. Use the same scope, receipt, catalog and B2 pins
+for each edition. Stage 3 keeps only the specified choices in each block menu
+and rejects unknown names and empty menus. It rejects a fixed Tessera frame
+with a format outside the edition before pricing. Stage 5 keeps excluded
+uniform controls in its diagnostics and builds the frontier from eligible rows.
+
+Set the solve goal to `frontier` for a Pareto frontier. Supply the wire,
+resident, placement and latency caps. Set each unconstrained cap to null.
+For a weighted decode workload, use `workload_ms` with `decode_only: true`
+and `[M, count]` phases. A case can set `max_loss_rel` to select a latency
+proposal within a relative loss tolerance. The report still includes every Pareto point.
+
+Each fresh `stage3_frontier_summary.json` lists a `pareto_curve` per case.
+`payload_bpp` uses only quantizable parameters. Whole-model disk bytes
+include wire frames and the unchanged source tensor payload. Whole-model
+resident bytes sum the rank-local tensor census. Whole-model bpp uses the
+unique parameter count from the checkpoint inventory in the pinned plan.
+The planner counts serialized buffers in disk bytes. The Stage 2 scope pins
+the plan. A tied head without a source tensor shares the embedding count.
+Missing or inconsistent parameter counts give null whole-model bpp and a reason.
+The report includes the pinned solve summary. It replays the complete frontier
+and checks each point against the wire frames and rank census.
+`marginal_loss_per_gb` gives the B2 loss reduction per additional decimal GB,
+in wire and resident byte order. Each point uses the best loss at the preceding
+distinct byte budget. All points at the smallest budget give null.
+
+Run `python -m prismaquant.pact_campaign compare-variants SPEC OUT`. Give
+`SPEC` a `variants` map from edition names to pinned `prices` and `summary`
+files. The comparison verifies the Stage 0–2 files, replays the pinned solve,
+and checks each point's replay proof for exact wire and resident byte totals.
+Rust replays require a Spark host. Each case requires a complete, nonempty
+frontier and the same solve policy in every edition. The policy
+includes the selection rule and relative loss tolerance. A null tolerance
+and a zero tolerance are different policies.
+`variant_frontier_comparison.json` pairs each point with the lowest-loss point
+in each other edition that fits its resident byte budget on every rank.
+Ties favor lower workload latency, then point ID. The exact deltas are target
+minus source, as rational strings.
+
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
 Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.
