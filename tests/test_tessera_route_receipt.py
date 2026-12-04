@@ -225,6 +225,25 @@ def _passing_census_record(model_dir):
     )
 
 
+def test_a_census_record_requires_one_registered_slot_owner(tmp_path, monkeypatch):
+    from prismaquant import lane_spec
+
+    _no_runtime_installed(monkeypatch)
+    model_dir = _tessera_card(tmp_path)
+    assert _passing_census_record(model_dir)["passed"] is True
+    lane_hooks = lane_spec.lane_hooks
+
+    def duplicate_hooks(name):
+        hooks = lane_hooks(name)
+        if name == "shipcard_slot_verifiers":
+            return (*hooks, ("second", lambda: {"route.census": lambda *a, **kw: []}))
+        return hooks
+
+    monkeypatch.setattr(lane_spec, "lane_hooks", duplicate_hooks)
+    with pytest.raises(KeyError, match="route.census.*two replays"):
+        _passing_census_record(model_dir)
+
+
 def test_a_tessera_artifact_owes_a_route_census_receipt(tmp_path):
     from prismaquant.tessera_shipcard import ROUTE_CENSUS_SLOT
     from prismaquant.shipcard import (

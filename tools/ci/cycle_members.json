@@ -520,6 +520,7 @@
     "//tests:test_tessera_campaign_namespace_1986_lib",
     "//tests:test_tessera_lane_scc_shatter_5767_lib",
     "//tests:test_tessera_public_metadata_api_lib",
+    "//tests:test_tessera_route_receipt_lib",
     "//tests:test_tl3_harness_table_lib",
     "//tests:test_tp2_full_model_eager_smoke_manifest_2982_lib",
     "//tests:test_umbrella_acceptance_2768_lib",
