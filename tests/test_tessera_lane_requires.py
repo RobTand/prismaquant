@@ -45,9 +45,11 @@ CLAIMING_FAMILY = "TESSERA_E2M1_K2"
 CLAIMING_NAME = "TESSERA_E2M1_K2_R896"
 CLAIMING_RATE = 896
 WINDOW_LAUNCH = {"symbol": "tessera_window_gemv::gemv", "decoder": "window_gemv"}
-#: The current three routed extension lanes, including the E4M3 MMA variant.
+#: The current routed extension lanes, including E4M3 MMA and Order 6C regdirect T=2.
 FUSED_LANES = ("tessera_routed_fused_e4m3", "tessera_routed_fused_value",
                "tessera_routed_fused_mma_e4m3", "tessera_routed_fused_e2m1")
+REGDIRECT_LANE = "tessera_regdirect_routed"
+TWO_TERM_FP8_QUANT_LANE = "tessera_two_term_fp8_quant"
 #: Exact routed cells whose declared launches invoke a ``FUSED_LANES``
 #: extension decoder (IMG-G routed E4M3 and routed E2M1; contract v70 scoped
 #: IMG-N routed E4M3 exclusively to ``native_routed_window_classes_e4m3mma``).
@@ -167,20 +169,22 @@ def _canonical(requires):
 # ---------------------------------------------------------------------------
 def test_the_installed_predicate_is_read_closed_at_tesseras_vocabulary(table, payload):
     claims = {claim.extension: claim for claim in table.lanes}
-    assert set(claims) == {WINDOW_LANE, *FUSED_LANES}, (
-        "since the v32 withdrawals retired the span-2 decoder's row, the "
-        "window-GEMV row was the pinned table's only lane until contract v42 "
-        "added the two fused routed lanes")
-    for fused in FUSED_LANES:
-        assert claims[fused].decoder == _row(payload, fused)["lane"]["decoder"]
-        assert claims[fused].requires == _canonical(_row(payload, fused)["lane"]["requires"])
+    assert set(claims) == {
+        WINDOW_LANE, *FUSED_LANES, REGDIRECT_LANE, TWO_TERM_FP8_QUANT_LANE
+    }, (
+        "contract v76 publishes the window-GEMV lane, four fused routed lanes, "
+        "and the Order 6C regdirect routed + two-term FP8 quantizer lanes")
+    for lane_name in (*FUSED_LANES, REGDIRECT_LANE):
+        assert claims[lane_name].decoder == _row(payload, lane_name)["lane"]["decoder"]
+        assert claims[lane_name].requires == _canonical(_row(payload, lane_name)["lane"]["requires"])
+    # Contract v76's two_term_fp8_quant helper carries no ``requires`` predicate
+    # of its own -- a live witness of the no-predicate branch on the pinned table.
+    assert claims[TWO_TERM_FP8_QUANT_LANE].decoder == _row(payload, TWO_TERM_FP8_QUANT_LANE)["lane"]["decoder"]
+    assert claims[TWO_TERM_FP8_QUANT_LANE].requires is None
     window = claims[WINDOW_LANE]
     assert window.decoder == _row(payload, WINDOW_LANE)["lane"]["decoder"]
     assert window.requires == _canonical(_row(payload, WINDOW_LANE)["lane"]["requires"])
-    # A lane that publishes no predicate is the route's own eligibility, not
-    # an empty predicate.  The nvfp4 row witnessed it on the pinned table
-    # until its retirement; the branch is now witnessed by moving the window
-    # row's own lane to the no-``requires`` shape.
+    # Also verify moving a predicate-bearing lane to the no-``requires`` shape.
     bare = copy.deepcopy(payload)
     _row(bare, WINDOW_LANE)["lane"] = {"decoder": "window_gemv"}
     bare_claims = {claim.extension: claim for claim in _table(bare).lanes}
@@ -191,8 +195,8 @@ def test_the_installed_predicate_is_read_closed_at_tesseras_vocabulary(table, pa
     # PQ #1702).  A requirement a lane grows beyond that is refused by name
     # below, never skipped.
     published = set(window.requires)
-    for fused in FUSED_LANES:
-        published |= set(claims[fused].requires)
+    for lane_name in (*FUSED_LANES, REGDIRECT_LANE):
+        published |= set(claims[lane_name].requires)
     assert "column_rates_routed_moe" in published
     assert set(lane.LANE_REQUIREMENT_FIELDS) == published
     assert table.provenance()["lanes"] == [
@@ -471,7 +475,8 @@ def test_routed_e4m3_launches_keep_their_per_rung_scope(payload):
             assert set(launches) == expected, (cell_id, rung, launches)
     assert {claim.decoder for claim in table.lanes if claim.requires is not None} == {
         "window_gemv", "native_routed_fused_window", "native_routed_fused_window_bf16",
-        "native_routed_fused_window_e4m3mma", "native_routed_fused_window_e2m1"}
+        "native_routed_fused_window_e4m3mma", "native_routed_fused_window_e2m1",
+        "native_routed_regdirect_e4m3_t2"}
 
 
 def _lane_beside_compact(payload, rung):
@@ -647,8 +652,11 @@ def test_the_lane_predicate_is_part_of_the_reviewed_answer(payload):
         "requires": _row(payload, WINDOW_LANE)["lane"]["requires"]}
     # The retired nvfp4 row also carried {"decoder": "native_span2",
     # "requires": None} until the v32 withdrawals; the answer's rows are the
-    # published ones: the window row, and since v42 the two fused routed rows.
-    assert set(rows) == {WINDOW_LANE, *FUSED_LANES}
+    # published ones: the window row, the fused routed rows, and since v76
+    # the Order 6C regdirect routed and two-term FP8 quantizer rows.
+    assert set(rows) == {
+        WINDOW_LANE, *FUSED_LANES, REGDIRECT_LANE, TWO_TERM_FP8_QUANT_LANE
+    }
     moved = _mutate(payload, **{"requires.column_rates": [1, 2, 4, 8]})
     after = contract.contract_answer(
         contract._parse(moved, commit="fixture", sha="fixture", path="fixture"))

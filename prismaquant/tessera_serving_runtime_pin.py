@@ -384,12 +384,17 @@ TESSERA_SERVING_RUNTIME_CONTRACT_SHA256_PENDING = "PENDING_TESSERA_CONTRACT_SHA2
 #: and tessera.activation-quantizer.v3 row_terms_v1 vectors for sm_121 and
 #: bare-metal ROCm gfx1151/gfx1201 (v72-v75), and marks fused_module
 #: activation_contract shared (v74). Native extension rows are unchanged.
+#: Re-pinned 2026-12-04 to 304bcd5973 (contract v78, lane schema v12, 18 cells;
+#: #5602 Order 7): adds Order 6C routed FP8 T=2 extensions
+#: (tessera_regdirect_routed, tessera_two_term_fp8_quant; v76), below-sm_89
+#: FP16 E4M3 Triton stamps (v77), and per-(platform, family) arithmetic
+#: identities + non-sm_121 cell silicon_receipt requirements (v78, #1841).
 TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (
-    "130ae7679d7f699a3898a2ec98ee16fb04a6db7f"
+    "304bcd597387a3c7f34f31c0901b9bb20d2ffea6"
 )
 TESSERA_SERVING_RUNTIME_PINNED_VERSION = "0.1.0"
 TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
-    "649033447596afda37abbcb776527a40e80e3567b2042f59b7c294b1dda2bb67"
+    "dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa"
 )
 #: The v3 split (#1561).  ``TESSERA_SERVING_RUNTIME_PINNED_COMMIT`` above is
 #: the SERVING commit; the producer commit and the serving code digest are
@@ -399,7 +404,7 @@ TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
 #: which names the venv; ``tests/test_tessera_serving_code_identity.py``
 #: enforces that, because this module imports nothing from the package.
 TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT = (
-    "130ae7679d7f699a3898a2ec98ee16fb04a6db7f"
+    "304bcd597387a3c7f34f31c0901b9bb20d2ffea6"
 )
 TESSERA_SERVING_RUNTIME_PINNED_SERVING_SOURCE_SHA256: str | None = None
 

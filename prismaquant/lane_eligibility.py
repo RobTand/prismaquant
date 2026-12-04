@@ -485,6 +485,9 @@ EVIDENCE_GRADES = frozenset({
 #: Every receipt path is repository-relative under this root. A wheel ships no
 #: docs, so this reader checks the GRAMMAR and never the file.
 EVIDENCE_RECEIPT_ROOT = "docs/measurements/"
+#: Numerics receipts and per-platform silicon arithmetic receipts (v78, #1841).
+EVIDENCE_NUMERICS_ROOT = "docs/measurements/numerics/"
+ARITHMETIC_SCOPE = "measured_m_configurations_only"
 
 #: ``native_extensions[].lane`` (contract v20, Tessera #264): the decoder an
 #: extension serves and, optionally, ``requires`` -- the predicate a unit's
@@ -941,6 +944,53 @@ class SmokeRecord:
 
 
 @dataclass(frozen=True)
+class SiliconArithmeticReceipt:
+    """Per-platform silicon arithmetic receipt under ``evidence.arithmetic`` (v78, #1841)."""
+
+    schema: str
+    arithmetic_identity: str
+    receipt: str
+    sha256: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "schema": self.schema,
+            "arithmetic_identity": self.arithmetic_identity,
+            "receipt": self.receipt,
+            "sha256": self.sha256,
+        }
+
+    def answer(self) -> list[str]:
+        return [self.schema, self.arithmetic_identity, self.receipt, self.sha256]
+
+
+@dataclass(frozen=True)
+class CellArithmeticEvidence:
+    """Optional ``evidence.arithmetic`` block and optional v78 ``silicon_receipt``."""
+
+    receipt: str
+    sha256: str
+    scope: str
+    silicon_receipt: SiliconArithmeticReceipt | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "receipt": self.receipt,
+            "sha256": self.sha256,
+            "scope": self.scope,
+        }
+        if self.silicon_receipt is not None:
+            out["silicon_receipt"] = self.silicon_receipt.as_dict()
+        return out
+
+    def answer(self) -> list[Any]:
+        out: list[Any] = [self.scope, self.receipt, self.sha256]
+        if self.silicon_receipt is not None:
+            out.append(self.silicon_receipt.answer())
+        return out
+
+
+@dataclass(frozen=True)
 class CellEvidence:
     """A cell's ``evidence`` block: what its route claim actually rests on.
 
@@ -980,6 +1030,8 @@ class CellEvidence:
     #: inferred here. False on every pre-v9 table, where nothing could be
     #: derived because there was no record to derive from.
     smoke_status_is_derived: bool = False
+    #: Optional numerics/silicon arithmetic evidence block (v78, #1841).
+    arithmetic: CellArithmeticEvidence | None = None
 
     def as_dict(self) -> dict[str, Any]:
         smoke: dict[str, Any] = {"status": self.smoke_status,
@@ -993,12 +1045,15 @@ class CellEvidence:
             # Provenance says which cells' words were derived, so a shipcard
             # can tell an attested status from an asserted one (principle 12).
             smoke["status_is_derived"] = self.smoke_status_is_derived
-        return {
+        out: dict[str, Any] = {
             "grade": self.grade,
             "kl": [entry.as_dict() for entry in self.kl],
             "smoke": smoke,
             "artifact": self.artifact.as_dict() if self.artifact else None,
         }
+        if self.arithmetic is not None:
+            out["arithmetic"] = self.arithmetic.as_dict()
+        return out
 
     def answer(self) -> list[Any]:
         """The projection a re-review must see move (see ``contract_answer``).
@@ -1009,14 +1064,19 @@ class CellEvidence:
         that flips from identical to different, or an encoder scope that
         appears or vanishes, is a re-review, not a silent bump.
         """
-        return [self.grade, self.smoke_status,
-                sorted(entry.as_dict()["kind"] + f"@{entry.top_k}"
-                       + (f"@q{entry.q256}" if entry.q256 is not None else "")
-                       for entry in self.kl),
-                self.smoke_attribution,
-                self.smoke_control.outcome if self.smoke_control else None,
-                self.artifact.answer() if self.artifact else None,
-                self.smoke_record.answer() if self.smoke_record else None]
+        out: list[Any] = [
+            self.grade, self.smoke_status,
+            sorted(entry.as_dict()["kind"] + f"@{entry.top_k}"
+                   + (f"@q{entry.q256}" if entry.q256 is not None else "")
+                   for entry in self.kl),
+            self.smoke_attribution,
+            self.smoke_control.outcome if self.smoke_control else None,
+            self.artifact.answer() if self.artifact else None,
+            self.smoke_record.answer() if self.smoke_record else None,
+        ]
+        if self.arithmetic is not None:
+            out.append(self.arithmetic.answer())
+        return out
 
 
 def derive_evidence_grade(entries: Sequence[CellKlEvidence]) -> str:
@@ -1094,6 +1154,77 @@ def _parse_smoke_record(payload: Any, where: str, *,
         rows=tuple(SmokeRecordRow(**row) for row in parsed["rows"]))
 
 
+def _arithmetic_models_module(where: str):
+    """Require Tessera's pure-stdlib per-platform arithmetic registry (v78, #1841)."""
+    from importlib import import_module
+
+    try:
+        module = import_module("tessera.arithmetic_models")
+    except ImportError as exc:
+        raise LaneEligibilityError(
+            f"{where} needs Tessera's pure arithmetic registry; the installed "
+            "producer does not publish tessera.arithmetic_models") from exc
+    if (not isinstance(getattr(module, "ARITHMETIC_MODELS", None), Mapping)
+            or not isinstance(getattr(module, "NVIDIA_SM121_MXF4NVF4", None), str)
+            or not callable(getattr(module, "arithmetic_models_for", None))):
+        raise LaneEligibilityError(
+            f"{where}: tessera.arithmetic_models does not publish "
+            "ARITHMETIC_MODELS, NVIDIA_SM121_MXF4NVF4, and arithmetic_models_for")
+    return module
+
+
+def _legacy_arithmetic_exempt_platform(where: str) -> str:
+    module = _arithmetic_models_module(where)
+    return str(module.ARITHMETIC_MODELS[module.NVIDIA_SM121_MXF4NVF4].platform)
+
+
+def _regdirect_launch_pair() -> tuple[str, str] | None:
+    """Published Order 6C in-plugin regdirect class launch pair, if present."""
+    try:
+        from tessera.regdirect_launch import REGDIRECT_T2_PAIR
+    except ImportError:
+        return None
+    if (isinstance(REGDIRECT_T2_PAIR, tuple) and len(REGDIRECT_T2_PAIR) == 2
+            and all(isinstance(part, str) and part for part in REGDIRECT_T2_PAIR)):
+        return REGDIRECT_T2_PAIR
+    return None
+
+
+def _regdirect_platform() -> str | None:
+    """Published Order 6C regdirect target platform, if present."""
+    try:
+        from tessera.regdirect_launch import REGDIRECT_T2_PLATFORM
+    except ImportError:
+        return None
+    return REGDIRECT_T2_PLATFORM if isinstance(REGDIRECT_T2_PLATFORM, str) and REGDIRECT_T2_PLATFORM else None
+
+
+def _regdirect_library_name(where: str) -> str:
+    """Published Order 6C predicate owner extension name."""
+    name = getattr(_producer_metadata(where), "REGDIRECT_LIBRARY", None)
+    if not isinstance(name, str) or not name:
+        raise LaneEligibilityError(
+            f"{where}: tessera.metadata does not publish REGDIRECT_LIBRARY")
+    return name
+
+
+def _decoder_matches_platform(decoder: str, platform: str, where: str) -> bool:
+    """Delegate v77+ platform-decoder matching to Tessera's pure-stdlib helper."""
+    from importlib import import_module
+
+    try:
+        module = import_module("tessera.e4m3_operands")
+    except ImportError as exc:
+        raise LaneEligibilityError(
+            f"{where} needs Tessera's pure operand matcher; the installed "
+            "producer does not publish tessera.e4m3_operands") from exc
+    matcher = getattr(module, "decoder_matches_platform", None)
+    if not callable(matcher):
+        raise LaneEligibilityError(
+            f"{where}: tessera.e4m3_operands does not publish decoder_matches_platform")
+    return bool(matcher(decoder, platform))
+
+
 def _require_receipt(value: Any, where: str) -> str:
     if (not isinstance(value, str) or not value.startswith(EVIDENCE_RECEIPT_ROOT)
             or len(value) <= len(EVIDENCE_RECEIPT_ROOT)):
@@ -1102,6 +1233,80 @@ def _require_receipt(value: Any, where: str) -> str:
             f"{EVIDENCE_RECEIPT_ROOT!r} (the receipt that holds the number and "
             f"its caveats), got {value!r}")
     return value
+
+
+def _require_numerics_receipt(value: Any, where: str) -> str:
+    receipt = _require_receipt(value, where)
+    if (not receipt.startswith(EVIDENCE_NUMERICS_ROOT)
+            or not receipt.endswith(".json")
+            or any(part in ("", ".", "..") for part in receipt.split("/"))):
+        raise LaneEligibilityError(
+            f"{where}.receipt must name a numerics JSON receipt under "
+            f"{EVIDENCE_NUMERICS_ROOT!r}, got {value!r}")
+    return receipt
+
+
+def _parse_cell_arithmetic(
+    payload: Any,
+    where: str,
+    *,
+    cell_platform: str | None = None,
+    cell_family: str | None = None,
+) -> CellArithmeticEvidence:
+    """Parse ``evidence.arithmetic`` and optional v78 ``silicon_receipt``."""
+    if not isinstance(payload, Mapping):
+        raise LaneEligibilityError(f"{where} must be a JSON object")
+    _require_keys(payload, where, required={"receipt", "sha256", "scope"},
+                  optional={"silicon_receipt"})
+    scope = payload["scope"]
+    if scope != ARITHMETIC_SCOPE:
+        raise LaneEligibilityError(
+            f"{where}.scope must be {ARITHMETIC_SCOPE!r}, got {scope!r}")
+    receipt = _require_numerics_receipt(payload["receipt"], where)
+    digest = payload["sha256"]
+    if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None:
+        raise LaneEligibilityError(
+            f"{where}.sha256 must be 64 lowercase hex digits, got {digest!r}")
+    silicon: SiliconArithmeticReceipt | None = None
+    if "silicon_receipt" in payload:
+        sr = payload["silicon_receipt"]
+        spot = f"{where}.silicon_receipt"
+        if not isinstance(sr, Mapping):
+            raise LaneEligibilityError(f"{spot} must be a JSON object")
+        _require_keys(sr, spot,
+                      required={"schema", "arithmetic_identity", "receipt", "sha256"},
+                      optional=set())
+        models = _arithmetic_models_module(spot).ARITHMETIC_MODELS
+        ident = sr["arithmetic_identity"]
+        if not isinstance(ident, str) or ident not in models:
+            raise LaneEligibilityError(
+                f"{spot}.arithmetic_identity {ident!r} is not a registered arithmetic model")
+        model = models[ident]
+        if sr["schema"] != model.receipt_schema:
+            raise LaneEligibilityError(
+                f"{spot}.schema must be {model.receipt_schema!r} for {ident!r}, "
+                f"got {sr['schema']!r}")
+        if cell_platform is not None and model.platform != cell_platform:
+            raise LaneEligibilityError(
+                f"{spot}.arithmetic_identity {ident!r} is for platform "
+                f"{model.platform!r}, not {cell_platform!r}")
+        if cell_family is not None and cell_family not in model.families:
+            raise LaneEligibilityError(
+                f"{spot}.arithmetic_identity {ident!r} does not cover family "
+                f"{cell_family!r}")
+        sr_receipt = _require_numerics_receipt(sr["receipt"], spot)
+        sr_digest = sr["sha256"]
+        if not isinstance(sr_digest, str) or _SHA256.fullmatch(sr_digest) is None:
+            raise LaneEligibilityError(
+                f"{spot}.sha256 must be 64 lowercase hex digits, got {sr_digest!r}")
+        silicon = SiliconArithmeticReceipt(
+            schema=str(sr["schema"]),
+            arithmetic_identity=ident,
+            receipt=sr_receipt,
+            sha256=sr_digest,
+        )
+    return CellArithmeticEvidence(
+        receipt=receipt, sha256=digest, scope=str(scope), silicon_receipt=silicon)
 
 
 def _parse_smoke_control(payload: Any, where: str) -> SmokeControl | None:
@@ -1200,6 +1405,8 @@ def _parse_evidence_artifact(payload: Any, where: str) -> EvidenceArtifact | Non
 def parse_cell_evidence(payload: Any, where: str, *, cell_regime: str,
                         execution_modes: Sequence[str] = (),
                         cell_rungs: Sequence[int] | None = None,
+                        cell_platform: str | None = None,
+                        cell_family: str | None = None,
                         schema: str = LANE_ELIGIBILITY_SCHEMA_TESSERA) -> CellEvidence:
     """The ``evidence`` grammar at the table's schema.
 
@@ -1229,7 +1436,7 @@ def parse_cell_evidence(payload: Any, where: str, *, cell_regime: str,
     required = {"grade", "kl", "smoke"}
     if encoder_scoped:
         required.add("artifact")
-    _require_keys(payload, where, required=required, optional=set())
+    _require_keys(payload, where, required=required, optional={"arithmetic"})
     grade = payload["grade"]
     if grade not in EVIDENCE_GRADES:
         raise LaneEligibilityError(
@@ -1393,6 +1600,14 @@ def parse_cell_evidence(payload: Any, where: str, *, cell_regime: str,
     artifact: EvidenceArtifact | None = None
     if encoder_scoped:
         artifact = _parse_evidence_artifact(payload["artifact"], f"{where}.artifact")
+    arithmetic: CellArithmeticEvidence | None = None
+    if "arithmetic" in payload:
+        arithmetic = _parse_cell_arithmetic(
+            payload["arithmetic"],
+            f"{where}.arithmetic",
+            cell_platform=cell_platform,
+            cell_family=cell_family,
+        )
 
     derived = derive_evidence_grade(entries)
     if grade != derived:
@@ -1403,7 +1618,8 @@ def parse_cell_evidence(payload: Any, where: str, *, cell_regime: str,
                         smoke_receipt=receipt, smoke_attribution=str(attribution),
                         smoke_control=control, artifact=artifact,
                         smoke_record=record,
-                        smoke_status_is_derived=status_is_derived)
+                        smoke_status_is_derived=status_is_derived,
+                        arithmetic=arithmetic)
 
 
 def cell_evidence_admits(cell: Any) -> tuple[bool, str]:
@@ -2107,6 +2323,9 @@ class EligibilityCell:
     runtime_kernel_build: str = ""
     graph_mode: str = "none"
     legacy_activation_contract: str = ""
+    #: Optional per-platform arithmetic identity (Tessera contract v78, #1841).
+    #: Empty when a legacy sm_121 cell omits it.
+    arithmetic_identity: str = ""
 
     @classmethod
     def from_dict(
@@ -2151,8 +2370,10 @@ class EligibilityCell:
         if has_evidence:
             required.add("evidence")
         _require_keys(payload, where, required=required,
-                      optional=({"run_tables"} if schema in _RULE_COVERAGE_SCHEMAS
-                                else set()) if is_v4 else {"requires_plugin"})
+                      optional=({"run_tables", "arithmetic_identity"}
+                                if schema in _RULE_COVERAGE_SCHEMAS
+                                else {"arithmetic_identity"}) if is_v4
+                               else {"requires_plugin"})
 
         status = str(payload["route_status"])
         if status not in CELL_ROUTE_STATUSES:
@@ -2222,7 +2443,30 @@ class EligibilityCell:
                 payload["evidence"], where + ".evidence",
                 cell_regime=str(payload["regime"]),
                 execution_modes=execution_modes,
-                cell_rungs=rungs, schema=schema)
+                cell_rungs=rungs,
+                cell_platform=str(payload["platform"]),
+                cell_family=family,
+                schema=schema)
+        arithmetic_identity = ""
+        if "arithmetic_identity" in payload and payload["arithmetic_identity"] is not None:
+            raw_identity = payload["arithmetic_identity"]
+            models = _arithmetic_models_module(f"{where}.arithmetic_identity").ARITHMETIC_MODELS
+            if not isinstance(raw_identity, str) or raw_identity not in models:
+                raise LaneEligibilityError(
+                    f"{where}.arithmetic_identity {raw_identity!r} is not a registered arithmetic model")
+            model = models[raw_identity]
+            if model.platform != str(payload["platform"]) or family not in model.families:
+                raise LaneEligibilityError(
+                    f"{where}.arithmetic_identity {raw_identity!r} does not apply to "
+                    f"({str(payload['platform'])!r}, {family!r})")
+            arithmetic_identity = raw_identity
+            if (evidence is not None and evidence.arithmetic is not None
+                    and evidence.arithmetic.silicon_receipt is not None
+                    and evidence.arithmetic.silicon_receipt.arithmetic_identity != arithmetic_identity):
+                raise LaneEligibilityError(
+                    f"{where}.evidence.arithmetic.silicon_receipt.arithmetic_identity "
+                    f"{evidence.arithmetic.silicon_receipt.arithmetic_identity!r} differs from "
+                    f"cell.arithmetic_identity {arithmetic_identity!r}")
         flags = tuple(str(v) for v in payload["requires_serve_flags"])
         if flags and status != ROUTE_STATUS_BACKED_WITH_SERVE_FLAG:
             raise LaneEligibilityError(
@@ -2267,6 +2511,7 @@ class EligibilityCell:
             runtime_kernel_build=parse_kernel_build(payload.get("runtime", {}), where),
             graph_mode=payload.get("runtime", {}).get("graph_mode", "none"),
             legacy_activation_contract=legacy_activation_contract,
+            arithmetic_identity=arithmetic_identity,
         )
 
     @property
@@ -2365,6 +2610,8 @@ class EligibilityCell:
                 payload["runtime"]["tessera_commit"] = self.runtime_tessera_commit
                 payload["runtime"]["serving_source_sha256"] = (
                     self.runtime_serving_source_sha256)
+        if self.arithmetic_identity:
+            payload["arithmetic_identity"] = self.arithmetic_identity
         return payload
 
 
@@ -2392,6 +2639,7 @@ class PlatformEntry:
     serve_image: "str | None"
     executes: Mapping[str, "str | None"]
     activation_contracts: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    arithmetic_identities: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def backs(self, family: str) -> bool:
         """Does the pinned runtime execute ``family`` natively on this device?"""
@@ -2408,6 +2656,10 @@ class PlatformEntry:
         if self.activation_contracts:
             payload["activation_contracts"] = {
                 k: list(self.activation_contracts[k]) for k in sorted(self.activation_contracts)
+            }
+        if self.arithmetic_identities:
+            payload["arithmetic_identities"] = {
+                k: list(self.arithmetic_identities[k]) for k in sorted(self.arithmetic_identities)
             }
         return payload
 
@@ -2468,16 +2720,26 @@ def _parse_platform_entries(
             entry, at,
             required={"backend", arch_key, "serve_image", "executes"}
             | ({"activation_contracts"} if require_activations else set()),
-            optional=set(PLATFORM_OPTIONAL_KEYS) | {"activation_contracts"},
+            optional=set(PLATFORM_OPTIONAL_KEYS) | {"activation_contracts", "arithmetic_identities"},
         )
         arch = entry[arch_key]
+        if backend == "cuda":
+            if (not isinstance(arch, list) or len(arch) != 2
+                    or any(type(v) is not int or v < 0 for v in arch)):
+                raise LaneEligibilityError(f"{at}.compute_capability must contain two integers")
+            expected_key = f"sm_{arch[0]}{arch[1]}"
+            if str(key) != expected_key:
+                raise LaneEligibilityError(
+                    f"{at}.compute_capability {arch!r} names platform {expected_key!r}, "
+                    f"not {str(key)!r}")
+        if backend == "hip":
+            if not isinstance(arch, str) or not arch or ":" in arch:
+                raise LaneEligibilityError(f"{at}.gcn_arch must be a bare architecture name")
+            if str(key) != arch:
+                raise LaneEligibilityError(
+                    f"{at}.gcn_arch {arch!r} names platform {arch!r}, not {str(key)!r}")
         has_activations = "activation_contracts" in entry
         if has_activations:
-            if backend == "cuda" and (not isinstance(arch, list) or len(arch) != 2
-                                      or any(type(v) is not int or v < 0 for v in arch)):
-                raise LaneEligibilityError(f"{at}.compute_capability must contain two integers")
-            if backend == "hip" and (not isinstance(arch, str) or not arch or ":" in arch):
-                raise LaneEligibilityError(f"{at}.gcn_arch must be a bare architecture name")
             for name in PLATFORM_OPTIONAL_KEYS & entry.keys():
                 if type(entry[name]) is not int or entry[name] <= 0:
                     raise LaneEligibilityError(f"{at}.{name} must be a positive integer")
@@ -2521,6 +2783,29 @@ def _parse_platform_entries(
                 if (default in ids) != (executes[family] is not None):
                     raise LaneEligibilityError(f"{label} disagrees with executes about the legacy operator")
                 activations[family] = ids
+        arithmetic_identities: dict[str, tuple[str, ...]] = {}
+        if "arithmetic_identities" in entry:
+            raw_identities = entry["arithmetic_identities"]
+            spot = f"{at}.arithmetic_identities"
+            if not isinstance(raw_identities, Mapping) or raw_identities.keys() != contracts_by_family.keys():
+                raise LaneEligibilityError(f"{spot} must name every format family")
+            models_mod = _arithmetic_models_module(spot)
+            for family in contracts_by_family:
+                label = f"{spot}[{family!r}]"
+                ids = raw_identities[family]
+                allowed = models_mod.arithmetic_models_for(str(key), family)
+                if (not isinstance(ids, list)
+                        or any(not isinstance(item, str) or item not in allowed for item in ids)
+                        or len(set(ids)) != len(ids)):
+                    raise LaneEligibilityError(
+                        f"{label} must list distinct arithmetic identities from "
+                        f"{list(allowed)!r} for ({str(key)!r}, {family!r}), got {ids!r}")
+                backed = executes[family] is not None or bool(activations.get(family))
+                if ids and not backed:
+                    raise LaneEligibilityError(
+                        f"{label} declares {ids!r} for an unbacked family; "
+                        "back the family in executes or activation_contracts first")
+                arithmetic_identities[str(family)] = tuple(ids)
         entries[str(key)] = PlatformEntry(
             key=str(key),
             backend=str(backend),
@@ -2530,6 +2815,7 @@ def _parse_platform_entries(
             executes={str(f): (None if v is None else str(v))
                       for f, v in executes.items()},
             activation_contracts=activations,
+            arithmetic_identities=arithmetic_identities,
         )
     return entries
 
@@ -2611,6 +2897,18 @@ class EligibilityTable:
         """Fail-closed: only a published non-null contract is backing."""
         executed = self.platform_executes(family, platform, activation_contract=activation_contract)
         return executed is not None and executed != PLATFORM_EXECUTES_UNSTATED
+
+    def platform_arithmetic_identities(self, family: str, platform: str) -> tuple[str, ...]:
+        """Declared per-platform arithmetic identities for ``(platform, family)`` (v78)."""
+        if self.present and family not in self.families:
+            raise KeyError(
+                f"{family!r} is not a payload family this contract publishes; "
+                f"known: {sorted(self.families)}"
+            )
+        entry = self.platform_entries.get(platform)
+        if entry is None:
+            return ()
+        return tuple(entry.arithmetic_identities.get(family, ()))
 
     def provenance(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -3268,7 +3566,8 @@ def eligibility_table_from_contract(
     return _parse_table(
         block, contract.get("formats", ()), version, commit, sha256,
         native_extensions=contract.get("native_extensions"),
-        activation_axis=contract_version >= 72)
+        activation_axis=contract_version >= 72,
+        contract_version=contract_version)
 
 
 def load_eligibility_table(
@@ -3483,7 +3782,8 @@ def _published_families(formats: Any) -> tuple[frozenset[str], frozenset[str]]:
 
 
 def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
-                 *, native_extensions: Any, activation_axis: bool = False) -> EligibilityTable:
+                 *, native_extensions: Any, activation_axis: bool = False,
+                 contract_version: int = 0) -> EligibilityTable:
     """Read a ``lane_eligibility`` block beside the ``native_extensions`` it launches through.
 
     ``native_extensions`` is the contract's own table, or ``None`` when the
@@ -3627,6 +3927,29 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
                 f"{where}.cells[{cell.id!r}].activation_contract is outside the platform's supported IDs")
         if activation_axis:
             _check_derived_cell_id(cell, where)
+        if cell.arithmetic_identity:
+            declared = entry.arithmetic_identities.get(cell.family, ()) if entry else ()
+            if cell.arithmetic_identity not in declared:
+                raise LaneEligibilityError(
+                    f"{where}.cells[{cell.id!r}].arithmetic_identity "
+                    f"{cell.arithmetic_identity!r} is not declared in "
+                    f"platforms[{cell.platform!r}].arithmetic_identities[{cell.family!r}]")
+        if contract_version >= 78:
+            exempt = _legacy_arithmetic_exempt_platform(f"{where}.cells[{cell.id!r}]")
+            if cell.platform != exempt:
+                silicon_receipt = (
+                    cell.evidence.arithmetic.silicon_receipt
+                    if cell.evidence is not None and cell.evidence.arithmetic is not None
+                    else None
+                )
+                if not cell.arithmetic_identity:
+                    raise LaneEligibilityError(
+                        f"{where}.cells[{cell.id!r}].arithmetic_identity is required "
+                        f"before minting any non-{exempt} cell ({cell.platform!r})")
+                if silicon_receipt is None:
+                    raise LaneEligibilityError(
+                        f"{where}.cells[{cell.id!r}].evidence.arithmetic.silicon_receipt "
+                        f"is required before minting any non-{exempt} cell ({cell.platform!r})")
     ids = [cell.id for cell in cells]
     if len(set(ids)) != len(ids):
         raise LaneEligibilityError(f"{where}.cells ids must be unique")
@@ -3661,11 +3984,71 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
         # launched through an extension's symbol under another decoder name
         # would slip past the gate; that is a contract inconsistency and it
         # is refused here, once, where the two tables meet.
+        lane_claims_by_ext = {claim.extension: claim for claim in lanes}
         lane_decoders = {claim.extension: claim.decoder for claim in lanes}
-        served_by_a_lane = {
-            decoder: extension for extension, decoder in lane_decoders.items()}
+        served_by_a_lane: dict[str, str] = {}
+        for claim in lanes:
+            if claim.decoder not in served_by_a_lane or claim.requires is not None:
+                served_by_a_lane[claim.decoder] = claim.extension
+        regdirect_pair = _regdirect_launch_pair()
+        regdirect_platform = _regdirect_platform()
         for cell in cells:
             for symbol, decoder in cell.executes:
+                if contract_version >= 77 and not _decoder_matches_platform(
+                        decoder, cell.platform, f"{where}.cells[{cell.id!r}].executes"):
+                    raise LaneEligibilityError(
+                        f"{where}.cells[{cell.id!r}].executes launches {symbol!r} "
+                        f"under decoder {decoder!r}, which does not match platform "
+                        f"{cell.platform!r}")
+                if regdirect_pair is not None and (
+                        symbol == regdirect_pair[0] or decoder == regdirect_pair[1]):
+                    # Contract v76 (#2230, Order 6C): validate the in-plugin
+                    # regdirect custom op, its exact decoder, its predicate
+                    # owner (`tessera_regdirect_routed`), and its resident
+                    # routed TESSERA_E4M3_K1 FP8_T2 scope BEFORE generic
+                    # prefix handling so no extension named `tessera` can
+                    # bypass it.
+                    regdirect_lib = _regdirect_library_name(
+                        f"{where}.cells[{cell.id!r}].executes")
+                    if symbol != regdirect_pair[0]:
+                        raise LaneEligibilityError(
+                            f"{where}.cells[{cell.id!r}].executes launches "
+                            f"{symbol!r} under decoder {decoder!r}, which "
+                            f"native_extensions[{regdirect_lib!r}].lane serves "
+                            f"for {regdirect_pair[0]!r} only")
+                    if decoder != regdirect_pair[1]:
+                        raise LaneEligibilityError(
+                            f"{where}.cells[{cell.id!r}].executes launches "
+                            f"{symbol!r} under decoder {decoder!r}, expected "
+                            f"{regdirect_pair[1]!r}; relabeling the regdirect "
+                            "decoder would bypass its lane predicate")
+                    owner = lane_claims_by_ext.get(regdirect_lib)
+                    if (owner is None or owner.decoder != decoder
+                            or owner.requires is None):
+                        raise LaneEligibilityError(
+                            f"{where}.cells[{cell.id!r}].executes launches "
+                            f"{symbol!r} under decoder {decoder!r}, which "
+                            f"requires predicate-bearing native_extensions"
+                            f"[{regdirect_lib!r}].lane")
+                    expected_activation = getattr(
+                        _producer_metadata(f"{where}.cells[{cell.id!r}].executes"),
+                        "FP8_T2", None)
+                    if not regdirect_platform:
+                        raise LaneEligibilityError(
+                            f"{where}.cells[{cell.id!r}].executes launches "
+                            f"{symbol!r}, which requires tessera.regdirect_launch."
+                            "REGDIRECT_T2_PLATFORM to verify the target platform")
+                    if (cell.family != "TESSERA_E4M3_K1"
+                            or cell.structure != STRUCTURE_ROUTED_MOE
+                            or cell.residency_modes != ("resident",)
+                            or cell.activation_contract != expected_activation
+                            or cell.platform != regdirect_platform):
+                        raise LaneEligibilityError(
+                            f"{where}.cells[{cell.id!r}].executes launches "
+                            f"{symbol!r} outside its resident routed "
+                            f"TESSERA_E4M3_K1 {expected_activation!r} scope on "
+                            f"{regdirect_platform!r}")
+                    continue
                 prefix, sep, _rest = symbol.partition("::")
                 if not sep:
                     continue        # a torch/vLLM launch: the route's own path
@@ -4076,7 +4459,9 @@ def _require_keys(payload: Mapping[str, Any], where: str, *,
 
 
 __all__ = [
+    "ARITHMETIC_SCOPE",
     "ATTRIBUTED_SMOKE_LANE_SCHEMAS",
+    "CellArithmeticEvidence",
     "CellEvidence",
     "CellKlEvidence",
     "ENCODER_SCOPED_LANE_SCHEMAS",
@@ -4087,12 +4472,14 @@ __all__ = [
     "EVIDENCE_GRADES",
     "EVIDENCE_KL_KINDS",
     "EVIDENCE_LANE_SCHEMAS",
+    "EVIDENCE_NUMERICS_ROOT",
     "EVIDENCE_PAYLOAD_RELATIONS",
     "EVIDENCE_SMOKE_ATTRIBUTIONS",
     "EVIDENCE_SMOKE_REFUSALS",
     "EVIDENCE_SMOKE_STATUSES",
     "EVIDENCE_WEIGHT_ERROR_RELATIONS",
     "EvidenceArtifact",
+    "SiliconArithmeticReceipt",
     "LANE_ELIGIBILITY_SCHEMA_TESSERA",
     "LANE_ELIGIBILITY_SCHEMA_TESSERA_V10",
     "LANE_ELIGIBILITY_SCHEMA_TESSERA_LEGACY_V3",
