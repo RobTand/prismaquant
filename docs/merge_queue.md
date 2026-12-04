@@ -40,8 +40,8 @@ check to the batch draft, so keep required status checks out of classic protecti
 
 ## What happens to a PR
 
-Mergify checks up to eight PRs at a time, in `queue` label order. A PR with
-the `priority` label goes next after the running draft.
+Mergify checks up to eight PRs in a draft, and up to two drafts at a time, in
+`queue` label order. A PR with the `priority` label goes next after the running drafts.
 For each batch, Mergify opens a temporary draft on a `mergify/merge-queue/` branch.
 The draft contains the newest `main` and those PRs. Its `gate` must pass before merge.
 An external merge resets the check. Original PR heads stay unchanged.
