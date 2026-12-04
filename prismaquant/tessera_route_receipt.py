@@ -304,24 +304,25 @@ def _declared_projections(scheme, where):
 def _priced_projection_population(binding, build, formats):
     from dataclasses import replace
     from .activation_operators import candidate_activation, checkpoint_method, resolve_activation_contract
-    from .layer_config import canonicalize_assignment, layer_config_metadata, strip_weight
+    from .layer_config import canonicalize_assignment, layer_config_entries, strip_weight
     from .lane_eligibility import ServingContext, resolve_payload_rung
-    from .tessera_serving_scope import ServingTarget, reconcile_explicit_tp
+    from .tessera_serving_scope import ServingTarget, recipe_serving_metadata, serving_scope_tp_degree
     recipe = _object(parse_census_json(binding.get("layer_config_json"), where="layer_config_json"), "recipe")
     _require(build.get("layer_config_sha") == text_sha256hex(binding["layer_config_json"]),
              "exact recipe text differs from independent card.build.layer_config_sha")
-    names = [strip_weight(name) for name in recipe if name != "__prismaquant__"]
+    entries = layer_config_entries(recipe, where="receipt recipe")
+    names = [strip_weight(name) for name in entries if name != "__prismaquant__"]
     _require(len(names) == len(set(names)), "recipe has duplicate normalized price units")
-    assignment = canonicalize_assignment(recipe)
+    assignment = canonicalize_assignment(entries)
     selected = {name: fmt for name, fmt in assignment.items() if fmt.startswith("TESSERA_")}
     _require(bool(selected), "recipe has no Tessera-selected price units")
-    metadata = layer_config_metadata(recipe)
+    metadata = recipe_serving_metadata(recipe)
     scope = _object(metadata.get("tessera_serving_scope"), "recipe serving scope")
     _require(set(scope) - {"tp_degree"} == {"target", "by_unit"} and
              canonical_json_sha256_normalized(scope, where="Tessera serving scope") ==
              build.get("tessera_serving_scope_sha256") and scope["target"] == build.get("tessera_serving_target"),
              "recipe serving scope differs from independent card.build scope digest or target")
-    tp_degree = reconcile_explicit_tp(recipe, metadata) or 1
+    tp_degree = serving_scope_tp_degree(scope)
     target = ServingTarget(**_object(scope["target"], "scope.target"))
     contexts = _object(scope["by_unit"], "scope.by_unit")
     config = _object(parse_census_json(binding.get("config_json"), where="config_json"), "config")
@@ -466,6 +467,7 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, read_artifac
     explicit unsupported boundaries, never inferred from a similar name.
     """
     from . import lane_eligibility as lane
+    from .tessera_menu import tessera_tp_world_attested
     try:
         _object(census, "route census")
         _object(build, "card.build")
@@ -504,6 +506,8 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, read_artifac
         rank_records = _census_rank_observations(census, tp_degree, target, records)
         routes = {}
         for unit, row in units.items():
+            legal, reason = tessera_tp_world_attested(row["payload_family"], tp_degree)
+            _require(legal, f"{unit}: {reason}")
             facts = lane.unit_structural_facts(unit, row["format"], is_routed_moe=row["context"]["structure"] == "routed_moe",
                 role_split=False, in_features=row["columns"], out_features=row["rows"], published_formats=formats)
             operator = row["activation_contract"]

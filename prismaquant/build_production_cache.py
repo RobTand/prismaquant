@@ -29,6 +29,7 @@ into the configured streaming cache directory.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pickle
 import shutil
@@ -53,7 +54,8 @@ from prismaquant.mtp_production_cache import (
     fill_profile_mtp_production_cache,
 )
 from prismaquant.perturbed_x_cache import calibration_data_hash
-from prismaquant.production_recache import _load_assignment
+from prismaquant.layer_config import canonicalize_assignment, layer_config_entries
+from prismaquant.tessera_serving_scope import recipe_serving_metadata
 from prismaquant.production_weight_cache import (
     canonical_cache_candidate,
     fill_production_weight_cache, _load_col_weights,
@@ -141,11 +143,9 @@ def render_format_menu_packed_experts(
     return merged
 
 
-def _cache_head_formats(model_path, profile, layer_config, assignment, *, formats=()):
+def _cache_head_formats(model_path, profile, meta, assignment, *, formats=()):
     from prismaquant import format_registry as fr
-    from prismaquant.layer_config import read_layer_config_metadata
 
-    meta = read_layer_config_metadata(layer_config) if layer_config else {}
     return fr.output_head_formats(
         model_path, profile, tessera_scope=meta.get("tessera_serving_scope"),
         assignment=assignment, requested_formats=formats,
@@ -214,7 +214,7 @@ def _load_cache_calibration(tokenizer, args) -> torch.Tensor:
     )
 
 
-def _run_streaming(args, formats, levers, dtype) -> int:
+def _run_streaming(args, formats, levers, dtype, render_assignment, serving_metadata) -> int:
     """Streaming per-layer render path for models too large to load whole.
 
     No whole-model from_pretrained and no calibration forward: dense + packed
@@ -262,7 +262,6 @@ def _run_streaming(args, formats, levers, dtype) -> int:
     device = require_cuda_hot_path("build_production_cache")
     print(f"[build-prod-cache] streaming device={device}", flush=True)
 
-    render_assignment = _load_assignment(layer_config)
     non_bf16 = sum(
         1 for fmt in render_assignment.values()
         if str(fmt).strip().upper() != "BF16"
@@ -330,7 +329,7 @@ def _run_streaming(args, formats, levers, dtype) -> int:
         device=device,
         dtype=dtype,
         skip_tokens=skip_tokens,
-        head_formats=_cache_head_formats(args.model, profile, layer_config, render_assignment),
+        head_formats=_cache_head_formats(args.model, profile, serving_metadata, render_assignment),
         expert_render_mode=args.expert_render_mode,
         expert_module_token_budget=args.expert_token_budget,
         col_weights=col_weights,
@@ -594,6 +593,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         p.error("--layer-range requires --streaming and 0 <= a < b, written as a:b")
 
+    layer_config = args.render_layer_config
+    recipe = json.loads(Path(layer_config).read_bytes()) if layer_config else {}
+    serving_metadata = recipe_serving_metadata(recipe, where=str(layer_config))
+    render_assignment = (canonicalize_assignment(layer_config_entries(recipe, where=str(layer_config)))
+                         if layer_config and args.render_scope == "assignment" else None)
+
     # Opt-in deterministic CUDA path. The default lever ablations on small
     # models show ~2-4% per-Linear weight variance across re-runs of the
     # same configuration, driven by non-deterministic CUDA reduction order
@@ -638,7 +643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.model = str(resolve_source_checkpoint_path(args.model))
 
     if args.streaming:
-        return _run_streaming(args, formats, levers, dtype)
+        return _run_streaming(args, formats, levers, dtype, render_assignment, serving_metadata)
 
     source_digest_cache = None
     if args.cache_dir:
@@ -753,8 +758,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 flush=True,
             )
 
-        render_assignment = None
-        layer_config = args.render_layer_config
         if args.render_scope == "assignment":
             if not layer_config:
                 print(
@@ -763,7 +766,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     flush=True,
                 )
                 return 2
-            render_assignment = _load_assignment(layer_config)
             non_bf16 = sum(
                 1 for fmt in render_assignment.values()
                 if str(fmt).strip().upper() != "BF16"
@@ -789,7 +791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             recache_profile=profile,
             col_weights=col_weights,
             source_binding=source_binding,
-            head_formats=_cache_head_formats(args.model, profile, layer_config, render_assignment, formats=formats),
+            head_formats=_cache_head_formats(args.model, profile, serving_metadata, render_assignment, formats=formats),
         )
         # R14: stamp the calibration identity onto the cache so every artifact
         # derived from it can be checked

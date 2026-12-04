@@ -778,6 +778,51 @@ def test_lowest_bpp_refuses_unknown_denominator_against_measured_control(tmp_pat
                                  mode="lowest-bpp")[0]["label"] == "unknown"
 
 
+def test_mutable_source_cannot_supply_an_unmeasured_denominator(tmp_path):
+    source = tmp_path / "recipe.json"
+    rows = [
+        dict(label="known", path=str(source), bpp=4.2, kl=.01, bpp_scope=BODY_BPP, bpp_quantizable_params=512),
+        dict(label="unknown", path=str(source), bpp=4.1, kl=.02, bpp_scope=BODY_BPP),
+    ]
+    for count in ({}, {"quantizable_params": 512, "bpp_quantizable_params": 512}):
+        source.write_text(json.dumps({"assignment": {"body": "BF16"}, **count}))
+        with pytest.raises(ValueError, match="common bpp measurement population"):
+            select_frontier_point(rows, mode="lowest-bpp")
+    assert select_frontier_point(rows[1:], mode="lowest-bpp")[0].get("quantizable_params") is None
+
+
+@pytest.mark.parametrize("field", ["quantizable_params", "bpp_quantizable_params"])
+def test_body_scope_cannot_claim_the_head_inclusive_count(measured_head_row, field):
+    row = {k: v for k, v in measured_head_row.items() if k != "bpp_quantizable_params"}
+    assert select_frontier_point([row | {"bpp_scope": BODY_BPP, field: 256}])[0]["quantizable_params"] == 256
+    with pytest.raises(ValueError, match="differ from the quantizable population"):
+        select_frontier_point([row | {"bpp_scope": BODY_BPP, field: 512}], mode="lowest-bpp")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_frontier_refuses_unbound_serving_metadata_before_any_write(tmp_path, measured_head_row, legacy):
+    row = dict(measured_head_row)
+    resolved = row["resolved_assignment_payload"]
+    recipe, picked, summary, validation = (tmp_path / name for name in ("recipe", "picked", "summary", "kl"))
+    if legacy:
+        row = {k: v for k, v in row.items() if not k.startswith("resolved_assignment")}
+        row["bpp_scope"] = BODY_BPP
+        Path(row["path"]).write_text(json.dumps(resolved["assignment"] | {"__prismaquant__": {
+            "tessera_serving_scope": resolved["tessera_serving_scope"], "export_container": "tessera"}}))
+    else:
+        resolved.pop("tessera_serving_scope")
+        resolved["export_container"] = "compressed-tensors"
+        row["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(resolved)
+        recipe.write_text(json.dumps(resolved["assignment"] | {"__prismaquant__": {"tp_degree": 4}}))
+        picked.write_text("previous assignment")
+        summary.write_text("previous summary")
+    validation.write_text(json.dumps({"results": [row]}))
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    with pytest.raises(ValueError, match="authenticate.*scope; remeasure" if legacy else "TP degree requires"):
+        main(_selector_args(validation, recipe, picked, summary))
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
 def test_selector_rejects_spliced_resolved_assignment_payload(tmp_path):
     qname = "model.layers.0.self_attn.q_proj"
     assignment = {qname: "NVFP4"}

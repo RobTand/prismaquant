@@ -115,3 +115,23 @@ def test_rate_sources_preserve_valid_or_absent_claims(tmp_path, source, value):
     claim = allocator_achieved_bpp(recipe)
     assert claim['value'] == value
     assert claim['cross_check']['verdict'] == 'not_applicable'
+
+
+@pytest.mark.parametrize("head", [False, True])
+@pytest.mark.parametrize("with_population", [False, True])
+def test_counted_shipcard_requires_positive_integer_denominator(tmp_path, head, with_population):
+    from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE
+
+    claim = {"value": 4.75, "scope": HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE if head else BODY_ASSIGNMENT_BPP_SCOPE,
+             "quantizable_params": 512 if head else 256}
+    build = {"achieved_bpp": claim}
+    if with_population:
+        build["quantizable_population"] = {"body": {"params": 256}, "head": {"params": 256, "mode": "selectable"}}
+    card = open_shipcard(tmp_path, build=build)
+    assert verify(card, required=[]) == []
+    for bad in (-1, 0, True, 256.0, "256"):
+        tampered = build | {"achieved_bpp": claim | {"quantizable_params": bad}}
+        with pytest.raises(ValueError, match="quantizable_params must be a positive integer"):
+            open_shipcard(tmp_path, build=tampered)
+        assert any("quantizable_params must be a positive integer" in problem
+                   for problem in verify(card | {"build": tampered}, required=[]))

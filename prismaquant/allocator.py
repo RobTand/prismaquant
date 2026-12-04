@@ -2281,6 +2281,12 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     from .serving_profiles import load_serving_profile
     tessera_serving_target = lane.allocation_serving_target(
         args, target_platform=load_serving_profile(target_profile).target_platform)
+    from .tessera_serving_scope import cost_input_tp_degree, recipe_serving_metadata, reconcile_explicit_tp
+
+    serving_metadata = {"export_container": args.export_container} if args.export_container is not None else {}
+    if tessera_serving_target is not None:
+        serving_metadata.update(lane.allocation_scope_meta(tessera_serving_target, {}))
+    recipe_serving_metadata(serving_metadata, where="allocator arguments")
     rung_allowability = lane.allocation_rung_allowability(args)
     _mtp_selection_memo: list = []
 
@@ -2320,7 +2326,6 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             cost_data = pickle.load(f)
     validate_probe_payload(probe, args.probe)
     validate_cost_payload(cost_data, args.costs)
-    from .tessera_serving_scope import cost_input_tp_degree, reconcile_explicit_tp
     tp_degree = cost_input_tp_degree(cost_data, requested=args.pact_tensor_parallel)
     if args.mtp_joint_cost:
         args.mtp_tensor_parallel = reconcile_explicit_tp(
@@ -2405,6 +2410,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                                                  for fmt in requested_formats)
     ):
         export_container = "tessera"
+        serving_metadata["export_container"] = export_container
     from .output_head import native_output_head_formats
 
     head_formats = frozenset()
@@ -2464,6 +2470,10 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     accounting_stats = dict(stats)
     tessera_context_by_unit = lane.allocation_contexts(
         tessera_serving_target, accounting_stats, model_profile)
+    if tessera_serving_target is not None:
+        serving_metadata.update(lane.allocation_scope_meta(
+            tessera_serving_target, tessera_context_by_unit, tp_degree=tp_degree))
+    recipe_serving_metadata(serving_metadata, where="allocator serving metadata")
     if rung_allowability is not None:
         if any(owner.scoped for owner in rung_allowability.values()):
             for name, row in accounting_stats.items():
@@ -3710,10 +3720,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             "serving_lane_provenance": selection_serving_lane_provenance(
                 assignment_expanded, candidates, target_profile,
                 context_by_unit=tessera_context_by_unit),
-            **(lane.allocation_scope_meta(
-                    tessera_serving_target, tessera_context_by_unit, tp_degree=tp_degree)
-               if tessera_serving_target is not None else {}),
-            **({"export_container": export_container} if export_container is not None else {}),
+            **serving_metadata,
             "target_profile_requested": args.target_profile,
             "target_profile_default": str(args.target_profile_default or "research"),
             "target_bits": float(args.target_bits),
@@ -3830,6 +3837,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
         if args.mtp_joint_cost:
             cost, record = _mtp_selection()
             _stamp_mtp_selection(cost, layer_cfg, assignment_expanded, record)
+        recipe_serving_metadata(layer_cfg, where="allocator output layer config")
         selection_request = lane.allocation_selection_request_path(args)
         if selection_request:
             lane.write_allocation_selection_request(selection_request,
@@ -4634,9 +4642,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                     "whole_artifact_upper_bound_bytes"
                 ),
                 "target_profile": target_profile,
-                **({"export_container": export_container} if export_container is not None else {}),
-                **(lane.allocation_scope_meta(tessera_serving_target, tessera_context_by_unit, tp_degree=tp_degree)
-                   if tessera_serving_target is not None else {}),
+                **serving_metadata,
                 "assignment": dict(sorted(assignment.items())),
                 **_quantizable_population_metadata(assignment),
                 **({
@@ -4645,6 +4651,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
                 **({"serve_constraints": _serve_feasibility(assignment).as_dict()}
                    if measured_runtime_table is not None else {}),
             }
+            recipe_serving_metadata(payload, where=str(path))
             path.write_text(DIRECT_ASCII_INDENT2_LAX.text(payload) + "\n")
             manifest_rows.append({
                 "label": label,

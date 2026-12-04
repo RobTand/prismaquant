@@ -45,12 +45,14 @@ from prismaquant.gpu_guard import require_cuda_hot_path
 from prismaquant.layer_config import (
     BODY_ASSIGNMENT_BPP_SCOPE,
     HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE,
+    RECIPE_SERVING_FIELDS,
     assignment_standing,
     assignment_standing_fields,
     canonicalize_format,
     is_layer_config_meta_key,
     layer_config_metadata,
 )
+from prismaquant.tessera_serving_scope import recipe_serving_metadata
 from prismaquant.model_profiles import detect_profile_with_warning
 from prismaquant.footprint import (
     assignment_serialization_sha256,
@@ -107,16 +109,13 @@ def load_assignment_json(path: str | Path, base: Mapping[str, str] | None = None
     return _assignment_from_json(_load_json(path), path, base)
 
 
-_VALIDATION_SERVING_FIELDS = ("export_container", "tessera_serving_scope")
-
-
 def _assignment_from_json(payload, path, base=None) -> dict[str, str]:
     if not isinstance(payload, Mapping):
         raise ValueError(f"unsupported assignment JSON shape: {path}")
     raw = payload.get("assignment")
     if not isinstance(raw, Mapping):
         raw = payload
-    metadata = set(assignment_standing_fields(payload)).union(_VALIDATION_SERVING_FIELDS, {"tp_degree"}) if raw is payload else ()
+    metadata = RECIPE_SERVING_FIELDS | assignment_standing_fields(payload).keys() if raw is payload else ()
     merged = {str(k): canonicalize_format(v) for k, v in (base or {}).items()}
     merged.update((str(k), canonicalize_format(v)) for k, v in raw.items()
                   if not is_layer_config_meta_key(k) and k not in metadata)
@@ -133,46 +132,11 @@ def _resolved_quantizable_population(payload, assignment, *, where):
     return population
 
 
-def _validation_serving_metadata(payload, *, where):
-    for parent in ("assignment", "provenance", "meta"):
-        block = payload.get(parent)
-        if isinstance(block, Mapping) and {"tp_degree", "tessera_serving_scope"} & block.keys():
-            raise ValueError(f"{where}: unsupported TP degree or scope in {parent}")
-    return _merge_validation_serving_metadata(
-        payload, layer_config_metadata(payload), where=where, sources="between top-level and reserved metadata")
-
-
-def _merge_validation_serving_metadata(left, right, *, where, sources):
-    from .tessera_serving_scope import reconcile_explicit_tp
-
-    degree = reconcile_explicit_tp(left, right)
-    resolved = {}
-    for key in _VALIDATION_SERVING_FIELDS:
-        if key in left and key in right:
-            values = (left[key], right[key])
-            if key == "tessera_serving_scope":
-                values = tuple({k: v for k, v in scope.items() if k != "tp_degree"} for scope in values)
-            if values[0] != values[1]:
-                raise ValueError(f"{where}: {key} conflicts {sources}")
-        if key in left or key in right:
-            resolved[key] = right.get(key, left.get(key))
-    if degree is not None:
-        resolved["tp_degree"] = degree
-    return resolved
-
-
 def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *, base_metadata=None):
     """Bind the measured assignment and its source claims to the same file read."""
     payload = _load_json(path)
     where = f"assignment {label!r} ({path})"
-    metadata = _merge_validation_serving_metadata(
-        base_metadata or {}, _validation_serving_metadata(payload, where=where),
-        where=where, sources="with the base assignment")
-    if (degree := metadata.pop("tp_degree", None)) is not None:
-        scope = metadata.get("tessera_serving_scope")
-        if scope is None:
-            raise ValueError(f"{where}: explicit TP degree requires tessera_serving_scope")
-        metadata["tessera_serving_scope"] = {**scope, "tp_degree": degree}
+    metadata = recipe_serving_metadata(payload, base=base_metadata, where=where)
     assignment = _assignment_from_json(payload, path, base_assignment)
     budget = whole_artifact_budget_from_assignment_payload(payload, where=where, assignment=assignment)
     population = _resolved_quantizable_population(payload, assignment, where=where)
@@ -210,7 +174,7 @@ def _parse_labeled_path(value: str) -> tuple[str, Path]:
 
 def _validation_assignments(base_path, candidates):
     payload = _load_json(base_path)
-    metadata = _validation_serving_metadata(payload, where=f"base assignment ({base_path})")
+    metadata = recipe_serving_metadata(payload, where=f"base assignment ({base_path})")
     base = _assignment_from_json(payload, base_path)
     standing = list(assignment_standing(payload))
     return base, [_resolved_assignment_row(label, str(path), base, standing, base_metadata=metadata)
@@ -219,13 +183,21 @@ def _validation_assignments(base_path, candidates):
 
 def _measured_assignment_row(row, kl_summary, bpp_details, *, read_gb_per_token, kl_scope, mode, replay_runs):
     """Add the measured rates, KL and replay details to the resolved input row."""
+    count = bpp_details["quantizable_params"]
+    if count > 0 and "quantizable_population" not in row:
+        head = bpp_details.get("head_params", 0)
+        population = {"body": {"params": count - head},
+                      "head": {"params": head, "mode": "selectable" if head else "fixed"}}
+        resolved = row["resolved_assignment_payload"] | {"quantizable_population": population}
+        row = {**row, "quantizable_population": population, "resolved_assignment_payload": resolved,
+               "resolved_assignment_payload_sha256": DIRECT_UTF8_STRICT.sha256(resolved)}
     return {
         **row, **kl_summary,
         "bpp": float(bpp_details["bpp"]),
         "bpp_scope": bpp_details["scope"],
         "bpp_quantizable_entries": int(bpp_details["quantizable_entries"]),
         "bpp_excluded_entries": int(bpp_details["excluded_entries"]),
-        "bpp_quantizable_params": int(bpp_details["quantizable_params"]),
+        "bpp_quantizable_params": int(count),
         "read_gb_per_token": read_gb_per_token, "kl_scope": kl_scope,
         "assignment_materialization": mode, "replay": {"mode": mode, "repeats": replay_runs},
     }
@@ -275,10 +247,9 @@ def _assignment_bpp_details(
             f"tensor(s), sample={missing[:8]}. Rebuild the probe stats to cover "
             "the full mutable assignment before reporting bpp.")
     total_params = sum(int(stats[name].get("n_params", 0) or 0) for name in names)
-    scope = HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE if any(
-        is_lm_head_name(name, profile) and int(stats[name].get("n_params", 0) or 0) > 0
-        for name in names
-    ) else BODY_ASSIGNMENT_BPP_SCOPE
+    head_params = sum(int(stats[name].get("n_params", 0) or 0) for name in names
+                      if is_lm_head_name(name, profile))
+    scope = HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE if head_params else BODY_ASSIGNMENT_BPP_SCOPE
     if total_params <= 0:
         return {
             "bpp": 0.0,
@@ -302,6 +273,7 @@ def _assignment_bpp_details(
             if name in stats and name not in filtered_assignment
         ),
         "quantizable_params": total_params,
+        **({"head_params": head_params} if head_params else {}),
     }
 
 

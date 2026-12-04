@@ -268,6 +268,12 @@ def test_kl_body_overlay_keeps_the_base_head_lane(tmp_path, head_context):
             kl._validation_assignments(base, [str(overlay)])
 
 
+_SERVING_SCOPE = {"target": {
+    "platform": "sm_121", "execution_mode": "eager", "residency": "resident",
+    "runtime_image": "vllm@sha256:" + "a" * 64,
+}, "by_unit": {}}
+
+
 @pytest.mark.parametrize("misplaced", ["provenance", "meta"])
 def test_wrapped_overlay_refuses_conflicting_or_misplaced_tp(tmp_path, misplaced):
     from prismaquant.validate_assignments_kl import _validation_assignments
@@ -275,7 +281,7 @@ def test_wrapped_overlay_refuses_conflicting_or_misplaced_tp(tmp_path, misplaced
     base, overlay = tmp_path / "base.json", tmp_path / "overlay.json"
     base.write_text(json.dumps({"body": "BF16"}))
     payload = {"assignment": {"body": "FP8_E4M3"}, "tp_degree": 2,
-               "__prismaquant__": {"tp_degree": 1, "tessera_serving_scope": {}}}
+               "__prismaquant__": {"tp_degree": 1, "tessera_serving_scope": _SERVING_SCOPE}}
     overlay.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="conflicting.*TP degree"):
         _validation_assignments(base, [str(overlay)])
@@ -284,7 +290,7 @@ def test_wrapped_overlay_refuses_conflicting_or_misplaced_tp(tmp_path, misplaced
     _, [(_, row)] = _validation_assignments(base, [str(overlay)])
     assert row["resolved_assignment_payload"]["tessera_serving_scope"]["tp_degree"] == 2
     payload.pop("tp_degree")
-    payload["__prismaquant__"] = {"tessera_serving_scope": {}}
+    payload["__prismaquant__"] = {"tessera_serving_scope": _SERVING_SCOPE}
     payload[misplaced] = {"tp_degree": 2}
     overlay.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="unsupported.*TP degree"):
@@ -343,7 +349,7 @@ def test_tied_embeddings_complete_body_only_kl_validation(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("key,base_value,other_value", [
     ("export_container", "tessera", "compressed-tensors"),
-    ("tessera_serving_scope", {"tp_degree": 2}, {"tp_degree": 1}),
+    ("tessera_serving_scope", _SERVING_SCOPE | {"tp_degree": 2}, _SERVING_SCOPE | {"tp_degree": 1}),
 ])
 def test_overlay_resolves_both_serving_metadata_locations(tmp_path, key, base_value, other_value):
     from prismaquant.validate_assignments_kl import _validation_assignments

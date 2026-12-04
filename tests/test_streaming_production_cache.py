@@ -578,6 +578,7 @@ def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_s
 
     from safetensors.torch import save_file
     from prismaquant.build_production_cache import _cache_head_formats
+    from prismaquant.tessera_serving_scope import recipe_serving_metadata
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 
     (tmp_path / "config.json").write_text(json.dumps({
@@ -591,13 +592,11 @@ def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_s
     }, "by_unit": {}}
     fmt = "TESSERA_E4M3_K1_R1024"
     assignment = {"lm_head": fmt} if render_scope == "assignment" else None
-    path = tmp_path / "allocation.json"
+    metadata = {"export_container": "tessera", "tessera_serving_scope": scope}
 
     def head_menu():
-        path.write_text(json.dumps({
-            "lm_head": fmt, "__prismaquant__": {"export_container": "tessera", "tessera_serving_scope": scope},
-        }))
-        return _cache_head_formats(tmp_path, Glm5NextProfile(), path, assignment, formats=[fmt])
+        recipe = {"lm_head": fmt, "__prismaquant__": metadata}
+        return _cache_head_formats(tmp_path, Glm5NextProfile(), recipe_serving_metadata(recipe), assignment, formats=[fmt])
 
     with pytest.raises(ValueError, match="missing per-unit serving context"):
         head_menu()
@@ -609,5 +608,8 @@ def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_s
             head_menu()
     scope["by_unit"]["lm_head"] = recorded
     assert fmt in head_menu()
+    pareto = {"schema": "prismaquant.allocator.pareto_assignment.v2", "assignment": {"lm_head": fmt}, **metadata}
+    assert fmt in _cache_head_formats(
+        tmp_path, Glm5NextProfile(), recipe_serving_metadata(pareto), assignment, formats=[fmt])
     scope["tp_degree"] = 4
     assert head_menu() == frozenset()

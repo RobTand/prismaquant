@@ -95,7 +95,8 @@ def test_layer_range_cli_filters_render_names(monkeypatch, tmp_path, start, expe
     import transformers
     monkeypatch.setattr(b, "resolve_source_checkpoint_path", lambda path: path)
     monkeypatch.setattr(b, "require_cuda_hot_path", lambda *a: "cuda")
-    monkeypatch.setattr(b, "_load_assignment", lambda *a: dict.fromkeys(["model.layers.0.x", "model.layers.1.x", "lm_head"], "NVFP4"))
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text('{"model.layers.0.x":"NVFP4","model.layers.1.x":"NVFP4","lm_head":"NVFP4"}')
     monkeypatch.setattr(b, "_load_col_weights", lambda *a: None)
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: None)
     monkeypatch.setattr(b, "_load_cache_calibration", lambda *a: None)
@@ -108,5 +109,5 @@ def test_layer_range_cli_filters_render_names(monkeypatch, tmp_path, start, expe
     with pytest.raises(LookupError, match="range checked"):
         b.main(["--model", "unused", "--output", str(tmp_path / "out"), "--streaming",
                 "--layer-range", f"{start}:{start + 1}", "--render-scope", "assignment",
-                "--render-layer-config", "unused", "--cache-dir", str(tmp_path),
+                "--render-layer-config", str(recipe), "--cache-dir", str(tmp_path),
                 "--activation-cache-dir", str(tmp_path)])

@@ -29,6 +29,7 @@ def strip_weight(name: str) -> str:
 # debt D4: the allocator resolved `vllm_packed_moe` while export re-resolved
 # `gguf` from the spec, silently coercing 226 Hy3 FP8 Linears to BF16).
 LAYER_CONFIG_META_KEY = "__prismaquant__"
+RECIPE_SERVING_FIELDS = frozenset(("export_container", "tessera_serving_scope", "tp_degree"))
 BODY_ASSIGNMENT_BPP_SCOPE = "body_assignment_tensor_payload"
 HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE = "body_and_head_assignment_tensor_payload"
 PACT_V2_ASSIGNMENT_SCHEMA = "prismaquant.pact_v2_assignment.v1"
@@ -45,6 +46,22 @@ def layer_config_metadata(payload: Mapping) -> dict:
     """Return the reserved metadata block of a layer_config payload."""
     meta = payload.get(LAYER_CONFIG_META_KEY) if isinstance(payload, Mapping) else None
     return dict(meta) if isinstance(meta, Mapping) else {}
+
+
+def quantizable_population_counts(population: Mapping) -> tuple[int, int]:
+    parts = ("body", "head")
+    counts = [population.get(part, {}).get("params") if isinstance(population.get(part), Mapping)
+              else None for part in parts] if isinstance(population, Mapping) else [None, None]
+    body, head = counts
+    if (type(body) is not int or body <= 0 or type(head) is not int or head < 0
+            or (head == 0 and population["head"].get("mode") != "fixed")):
+        raise ValueError("invalid quantizable population counts")
+    if "selectable" in population:
+        selectable = population["selectable"]
+        total = selectable.get("params") if isinstance(selectable, Mapping) else None
+        if type(total) is not int or total != body + head:
+            raise ValueError("inconsistent quantizable population counts")
+    return body, head
 
 
 def assignment_standing_fields(payload: Mapping) -> dict:
@@ -322,6 +339,8 @@ def canonicalize_format(entry: dict | str | int) -> str:
             return "FP8_E5M2"
         if value in ("bf16", "bfloat16", "16"):
             return "BF16"
+        if value == "passthrough":
+            return "PASSTHROUGH"
         raise ValueError(f"unsupported format string: {entry!r}")
     if isinstance(entry, int):
         if entry <= 4:
@@ -343,8 +362,13 @@ def canonicalize_assignment(raw: Mapping) -> dict[str, str]:
 def load_assignment(path: str | Path) -> dict[str, str]:
     """Read a flat layer config or a Pareto v2 assignment envelope."""
     path = Path(path)
-    payload = json.loads(path.read_text())
-    if isinstance(payload, Mapping) and payload.get("schema") == "prismaquant.allocator.pareto_assignment.v2":
-        payload = payload.get("assignment")
-    validate_layer_config_payload(payload, str(path))
-    return canonicalize_assignment(payload)
+    return canonicalize_assignment(layer_config_entries(json.loads(path.read_text()), where=str(path)))
+
+
+def layer_config_entries(payload, *, where: str) -> Mapping:
+    if isinstance(payload, Mapping):
+        if payload.get("schema") == "prismaquant.allocator.pareto_assignment.v2":
+            payload = payload.get("assignment")
+        else:
+            payload = {key: value for key, value in payload.items() if key not in RECIPE_SERVING_FIELDS}
+    return validate_layer_config_payload(payload, where)

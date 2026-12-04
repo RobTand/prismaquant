@@ -728,7 +728,7 @@ def _selected_glm_vision(profile, names) -> set[str]:
 def _source_unit_shapes(model_path: str | Path, profile,
                         shards: dict[str, str] | None = None, *,
                         source_scope=None,
-                        source_names: set[str] | None = None,
+                        source_dtypes: dict | None = None,
                         selected_vision: frozenset[str] | set[str] = frozenset(),
                         ) -> dict[str, list[tuple[str, tuple]]]:
     """Read source headers and the shared name projection; never load weights.
@@ -748,9 +748,8 @@ def _source_unit_shapes(model_path: str | Path, profile,
 
     ``shards``, when given, is filled with ``{tensor: shard basename}`` for
     every mapped tensor, so a carried producer roster can be checked against
-    the shard each source tensor actually lives in. ``source_names`` receives
-    all exact header names, including passthrough tensors. It proves existence
-    only; it never adds those tensors to the body shape/admission map.
+    the shard each source tensor actually lives in. ``source_dtypes`` receives
+    all exact header names and dtypes, including passthrough tensors.
     """
     from .footprint import _read_safetensors_header
     from .name_projection import MAPPED, NameProjection, strip_weight_leaf
@@ -771,8 +770,8 @@ def _source_unit_shapes(model_path: str | Path, profile,
                 raise TesseraExportLaneError(
                     f"source checkpoint tensor {name!r} occurs in multiple shards")
             seen.add(name)
-            if source_names is not None:
-                source_names.add(name)
+            if source_dtypes is not None:
+                source_dtypes[name] = metadata.get('dtype') if isinstance(metadata, Mapping) else None
             unit = strip_weight_leaf(name)
             projected = projection.checkpoint_to_live(name, multimodal=unit in selected_vision)
             if (projected.outcome != MAPPED and
@@ -1303,6 +1302,16 @@ def require_fused_rung_coherence(assignment: Mapping[str, str], profile,
     return {"mixed_rung_groups": sorted(mixed), "licence": licence.answer()}
 
 
+def _check_head_passthrough(model_path, profile, source_dtypes) -> None:
+    from .output_head import checkpoint_config, config_declares_tied_embeddings
+
+    tensor = profile.lm_head_name() + ".weight"
+    if tensor not in source_dtypes and config_declares_tied_embeddings(checkpoint_config(model_path)):
+        tensor = profile.embedding_name() + ".weight"
+    if source_dtypes.get(tensor) != "BF16":
+        raise TesseraExportLaneError(f"{tensor}: output head passthrough requires a BF16 source tensor")
+
+
 def require_assignment_scope(model_path: str | Path, assignment_path: str | Path,
                              *, target=None, admit_research_routes: bool = False) -> dict | None:
     """Re-resolve selected Tessera units before the external translator runs.
@@ -1340,14 +1349,14 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         load_eligibility_table, load_published_formats, resolve_unit_route,
         unit_structural_facts,
     )
-    from .layer_config import load_assignment, read_layer_config_metadata
+    from .layer_config import canonicalize_assignment, layer_config_entries, layer_config_metadata
     from .model_profiles import detect_profile
     from .tessera_expert_projection import (
         POPULATION_KEY, PROJECTION_KEY, ExpertProjectionError, carried_units,
         expand_stack_decision_assignment,
     )
     from .tessera_serving_scope import (
-        ServingTarget, require_unit_serving_context, serving_scope_tp_degree, unit_structure_from_profile,
+        recipe_serving_metadata, require_unit_serving_context, serving_scope_tp_degree, unit_structure_from_profile,
     )
     from .activation_operators import candidate_activation
 
@@ -1355,30 +1364,23 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
     table = load_eligibility_table(contract_path=path)
     # An old context-free export remains the old export. Explicitly scoped
     # queries never borrow a legacy table's global runtime identity.
-    if target is None and table.schema not in SCOPED_LANE_SCHEMAS:
-        return None
-    if target is None:
-        require_serving_target(target, table=table)
     try:
-        assignment = load_assignment(assignment_path)
-        meta = read_layer_config_metadata(assignment_path)
+        payload = json.loads(Path(assignment_path).read_bytes())
+        meta = layer_config_metadata(payload) | recipe_serving_metadata(payload, where=str(assignment_path))
+        if target is None and table.schema not in SCOPED_LANE_SCHEMAS:
+            return None
+        target = require_serving_target(target, table=table)
+        assignment = canonicalize_assignment(layer_config_entries(payload, where=str(assignment_path)))
         scope = meta.get("tessera_serving_scope")
         if not isinstance(scope, Mapping):
             raise TesseraExportLaneError(
                 "allocation carries no tessera_serving_scope; re-allocate with an explicit target")
-        if set(scope) - {"tp_degree"} != {"target", "by_unit"} or not isinstance(scope["target"], Mapping):
-            raise TesseraExportLaneError(
-                "allocation tessera_serving_scope requires target and by_unit objects")
-        recorded_target = ServingTarget(**scope["target"])
-        if recorded_target.as_dict() != target.as_dict():
+        if scope["target"] != target.as_dict():
             raise TesseraExportLaneError(
                 "export target disagrees with the allocation target: "
-                f"export={target.as_dict()}, allocation={recorded_target.as_dict()}")
-        target = require_serving_target(target, table=table)
+                f"export={target.as_dict()}, allocation={scope['target']}")
         tp_degree = serving_scope_tp_degree(scope)
         by_unit = scope["by_unit"]
-        if not isinstance(by_unit, Mapping):
-            raise TesseraExportLaneError("allocation scope.by_unit must be an object")
         population = meta.get(POPULATION_KEY)
         member_owners = {}
         if isinstance(population, Mapping) and "stack_decisions" in population:
@@ -1394,6 +1396,15 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         selected = {name: fmt for name, fmt in assignment.items()
                     if fmt.startswith("TESSERA_")}
         profile = detect_profile(str(model_path))
+        from .output_head import is_lm_head_name
+        from .tessera_menu import tessera_output_head_formats
+
+        head = {name: fmt for name, fmt in assignment.items() if is_lm_head_name(name, profile)}
+        head_passthrough = bool(head) and all(fmt in ("BF16", "PASSTHROUGH") for fmt in head.values())
+        if len(head) > 1 or (head and not head_passthrough and next(iter(head.values())) not in
+                             tessera_output_head_formats(model_path, profile, target.context("dense"),
+                                                         tensor_parallel=tp_degree)):
+            raise TesseraExportLaneError(f"output head refused by pinned producer or serving contract: {head}")
         fused_module = require_fused_rung_coherence(assignment, profile, path)
         shards: dict[str, str] = {}
         mtp_meta = meta.get('mtp_selection', {})
@@ -1411,8 +1422,11 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                         body_projection.checkpoint_to_live(tensor).outcome == MAPPED):
                     raise TesseraExportLaneError(
                         f'{name}: MTP priced wire is outside the disjoint profile MTP source scope')
-        shapes = _source_unit_shapes(model_path, profile, shards, source_scope=mtp_scope,
+        source_dtypes = {} if head_passthrough else None
+        shapes = _source_unit_shapes(model_path, profile, shards, source_scope=mtp_scope, source_dtypes=source_dtypes,
                                      selected_vision=_selected_glm_vision(profile, selected))
+        if head_passthrough:
+            _check_head_passthrough(model_path, profile, source_dtypes)
         structures = {name: unit_structure_from_profile(name, profile) for name in selected}
         # The producer's projection first: it is the structural refusal, it is
         # cheaper than a route resolution, and it is what attests the executed
@@ -1435,19 +1449,10 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         formats = load_published_formats(contract_path=path)
         routes = {}
         admitted_research: dict[str, dict] = {}
-        from .output_head import is_lm_head_name
-        from .tessera_menu import tessera_output_head_formats
-
-        head = {name: fmt for name, fmt in assignment.items() if is_lm_head_name(name, profile)}
-        if head:
-            formats_for_head = tessera_output_head_formats(
-                model_path, profile, target.context("dense"), tensor_parallel=tp_degree)
-            if len(head) != 1 or any(fmt not in formats_for_head for fmt in head.values()):
-                raise TesseraExportLaneError(f"output head refused by pinned producer or serving contract: {head}")
         for name, fmt in sorted(selected.items()):
             geometry = attested.get(name)
             if geometry is None:
-                matches = shapes.get(name, ())
+                matches = shapes.get(profile.lm_head_name() if name in head else name, ())
                 if len(matches) != 1 or len(matches[0][1]) != 2:
                     raise TesseraExportLaneError(
                         f"{name}: scoped export needs one exact 2-D source checkpoint shape; "
@@ -2448,7 +2453,7 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
     """
     from .cost_stage_checkpoint import atomic_write_bytes
     from .layer_config import (
-        canonicalize_assignment, canonicalize_format, layer_config_metadata, strip_weight,
+        canonicalize_assignment, canonicalize_format, layer_config_entries, layer_config_metadata, strip_weight,
     )
     from .name_projection import DECLARED_OUT_OF_GRAPH, NameProjection
     from .output_head import is_lm_head_name
@@ -2461,27 +2466,29 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
     raw = source_path.read_bytes()
     if bytes_sha256hex(raw) != expected_sha256:
         raise TesseraExportLaneError("allocation changed before export assignment projection")
+    from .tessera_serving_scope import recipe_serving_metadata
+
     original = json.loads(raw)
-    metadata = layer_config_metadata(original)
+    metadata = layer_config_metadata(original) | recipe_serving_metadata(original, where=str(source_path))
     population = metadata.get(POPULATION_KEY)
-    entries = {strip_weight(name): entry for name, entry in original.items()
-               if name != "__prismaquant__"}
+    raw_entries = layer_config_entries(original, where=str(source_path))
+    entries = {strip_weight(name): entry for name, entry in raw_entries.items() if name != "__prismaquant__"}
     owners: dict = {}
     names = sorted(entries)
     if isinstance(population, Mapping) and population.get("stack_decisions"):
         try:
             _source, units, stack_of = carried_units(metadata.get(PROJECTION_KEY))
             expanded, owners = expand_stack_decision_assignment(
-                canonicalize_assignment(original), population, units=units, stack_of=stack_of)
+                canonicalize_assignment(raw_entries), population, units=units, stack_of=stack_of)
         except ExpertProjectionError as exc:
             raise TesseraExportLaneError(f"expert projection: {exc}") from exc
         names = sorted(expanded)
 
     name_projection = NameProjection(profile)
-    source_names: set[str] | None = None
+    source_dtypes = None
     if model_path is not None:
-        source_names = set()
-        _source_unit_shapes(model_path, profile, source_names=source_names)
+        source_dtypes = {}
+        _source_unit_shapes(model_path, profile, source_dtypes=source_dtypes)
     # Compare checkpoint assignment keys in the source namespace. Profiles
     # with recipe/source rewrites may retain the default recipe body prefix.
     # Existing serving-cell/geometry validation still owns admission within
@@ -2507,11 +2514,16 @@ def _write_plan_assignment(assignment_path: str | Path, *, expected_sha256: str,
                 raise TesseraExportLaneError("BF16 requires bf16_unquantized activation_contract")
             entry = "BF16"
         selected_vision = name in vision_names and fmt.startswith("TESSERA_")
-        selected_head = admitted_head and is_lm_head_name(name, profile)
+        is_head = is_lm_head_name(name, profile)
+        if is_head and fmt in ("BF16", "PASSTHROUGH") and source_dtypes is not None:
+            _check_head_passthrough(model_path, profile, source_dtypes)
+            continue
+        selected_head = admitted_head and is_head
         if selected_head:
+            name = profile.lm_head_name()
             head_names.append(name)
-        if (entry == "BF16" and source_names is not None
-                and name + ".weight" not in source_names and name not in source_names):
+        if (entry == "BF16" and source_dtypes is not None
+                and name + ".weight" not in source_dtypes and name not in source_dtypes):
             raise TesseraExportLaneError(
                 f"{name}: explicitly assigned BF16 source unit does not exist")
         if (name_projection.checkpoint_to_live(name + ".weight").outcome
@@ -2656,7 +2668,8 @@ def preflight(model_path: str | Path, *, target=None,
     in BF16, which is a decision the allocator emits and this gate refused
     until #229.
     """
-    from .layer_config import prefill_frontier_replay_claim, read_layer_config_metadata
+    from .layer_config import layer_config_metadata, prefill_frontier_replay_claim
+    from .tessera_serving_scope import recipe_serving_metadata
 
     if research_route_override is not None:
         if not str(research_route_override).strip():
@@ -2679,8 +2692,9 @@ def preflight(model_path: str | Path, *, target=None,
                 "it is not emulation_only, so its route gate admits nothing "
                 "unqualified (principle 9)")
     if assignment_path is not None:
-        allocation_meta = read_layer_config_metadata(assignment_path)
         try:
+            allocation = json.loads(Path(assignment_path).read_bytes())
+            allocation_meta = layer_config_metadata(allocation) | recipe_serving_metadata(allocation, where=str(assignment_path))
             prefill_frontier_replay_claim(allocation_meta)
         except ValueError as exc:
             raise TesseraExportLaneError(str(exc)) from exc
@@ -2707,7 +2721,6 @@ def preflight(model_path: str | Path, *, target=None,
     build = None
     priced_inputs = None
     if assignment_path is not None:
-        from .layer_config import read_layer_config_metadata
         from .shipcard import (
             file_sha256, research_route_override_claim, route_histogram_claim)
 
@@ -2727,7 +2740,7 @@ def preflight(model_path: str | Path, *, target=None,
             "source_model": str(model_path), "layer_config": str(Path(assignment_path).resolve()),
             "layer_config_sha": assignment_sha,
             "cached_encoder_source_proof_mode": cached_unit_encoder_source_proof_mode(),
-            **prefill_frontier_replay_claim(read_layer_config_metadata(assignment_path)),
+            **prefill_frontier_replay_claim(allocation_meta),
             "priced_inputs": {
                 "schema": ('tessera.priced_export_inputs.v2'
                            if priced_inputs.get('hessian_reference_binding') is not None
@@ -2742,7 +2755,7 @@ def preflight(model_path: str | Path, *, target=None,
         # counts travel on the card beside its bpp, and `lane_shipcard open
         # --build-json` stamps this anchor whole onto the card (#1377).
         route_histogram = route_histogram_claim(
-            read_layer_config_metadata(assignment_path).get("serving_lane_provenance"))
+            allocation_meta.get("serving_lane_provenance"))
         if route_histogram is not None:
             build["route_histogram"] = route_histogram
         if research_route_override is not None:
@@ -2787,7 +2800,7 @@ def preflight(model_path: str | Path, *, target=None,
         if scope is not None:
             from .digests import canonical_json_sha256_normalized
 
-            serving_scope = read_layer_config_metadata(assignment_path)["tessera_serving_scope"]
+            serving_scope = allocation_meta["tessera_serving_scope"]
             build["tessera_serving_scope_sha256"] = canonical_json_sha256_normalized(
                 serving_scope, where="Tessera serving scope")
             build["tessera_serving_target"] = serving_scope["target"]

@@ -11,8 +11,10 @@ from pact_signed_row_fixtures import _pr1b_signed_row
 from prismaquant.joint_aura_rows import JOINT_CURRENCY
 
 
-@pytest.mark.parametrize("tp_degree,nested_tp", [(1, None), (2, None), (2, 1), (2, 2)])
-def test_allocator_scopes_candidates_to_the_cost_world(tmp_path, monkeypatch, tp_degree, nested_tp):
+@pytest.mark.parametrize("tp_degree,nested_tp,container", [
+    (1, None, None), (2, None, None), (2, 1, None), (2, 2, None), (2, None, "compressed-tensors"),
+])
+def test_allocator_scopes_candidates_to_the_cost_world(tmp_path, monkeypatch, tp_degree, nested_tp, container):
     import pickle
     from functools import partial
 
@@ -60,7 +62,13 @@ def test_allocator_scopes_candidates_to_the_cost_world(tmp_path, monkeypatch, tp
             "--target-profile", "research", "--tessera-platform", "sm_121",
             "--tessera-residency", "resident", "--tessera-execution-mode", "eager",
             "--tessera-runtime-image", image]
-    if nested_tp is not None and nested_tp != tp_degree:
+    if container:
+        before = set(tmp_path.iterdir())
+        monkeypatch.setattr(allocator, "solve_scalar", lambda *a, **k: pytest.fail("allocator called solver"))
+        with pytest.raises(ValueError, match="export_container conflicts with tessera_serving_scope"):
+            allocator.main(argv + ["--export-container", container, "--pareto-output-dir", str(tmp_path / "points")])
+        assert set(tmp_path.iterdir()) == before
+    elif nested_tp is not None and nested_tp != tp_degree:
         with pytest.raises(ValueError, match="conflicting.*TP degree"):
             allocator.main(argv)
         assert not recipe.exists()
@@ -176,6 +184,7 @@ def test_selected_bpp_scope_survives_measured_frontier_publication(tmp_path, adm
     write_shipcard(path, card)
     published = load_shipcard(path)
     assert published["build"]["achieved_bpp"]["scope"] == scope
+    assert published["build"]["quantizable_population"] == population
     assert not any("achieved_bpp" in problem for problem in verify(published, model_dir=model, required=()))
     if head_measured:
         published["build"]["achieved_bpp"]["scope"] = "body_assignment_tensor_payload"

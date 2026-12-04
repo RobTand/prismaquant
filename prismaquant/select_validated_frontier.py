@@ -19,12 +19,14 @@ from prismaquant.layer_config import (
     LAYER_CONFIG_META_KEY,
     PACT_V2_RECEIPT_PIN,
     PACT_V2_SERVED_VALIDATION_SCHEMA,
+    RECIPE_SERVING_FIELDS,
     SERVED_VALIDATION_KEY,
     assignment_standing,
     assignment_standing_fields,
     canonicalize_format,
     is_layer_config_meta_key,
     layer_config_metadata,
+    quantizable_population_counts,
 )
 from prismaquant.saturation_select import find_saturation_bpp
 from prismaquant.saturation_select import log_error_values as _log_error_values
@@ -32,6 +34,7 @@ from prismaquant.footprint import (
     assignment_serialization_sha256,
     whole_artifact_budget_from_assignment_payload,
 )
+from .tessera_serving_scope import recipe_serving_metadata
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, text_sha256hex
 from .pact_v2_promotion import (
@@ -118,7 +121,7 @@ def _load_assignment(path: str | Path) -> dict[str, str]:
 
 
 def _destination_metadata_for_assignment(
-    path: Path, assignment: Mapping[str, str], *, selected_payload: Mapping, served: bool = False,
+    path: Path, assignment: Mapping[str, str], *, serving: Mapping, served: bool = False,
 ) -> dict:
     """Keep destination claims only for the exact assignment that owned them.
 
@@ -131,16 +134,19 @@ def _destination_metadata_for_assignment(
     payload = _load_json(path)
     receipt, _ = _checked_frontier_source(payload)
     metadata = layer_config_metadata(payload)
-    from .tessera_serving_scope import reconcile_explicit_tp
-
-    selected_meta = layer_config_metadata(selected_payload)
-    selected_tp = reconcile_explicit_tp(selected_payload, selected_meta)
-    if "tessera_serving_scope" in selected_payload or "tessera_serving_scope" in selected_meta:
-        selected_tp = selected_tp or 1
     try:
-        reconcile_explicit_tp(payload, metadata, requested=selected_tp)
+        destination_serving = recipe_serving_metadata(payload, base=serving, where="destination")
     except ValueError as exc:
-        raise ValueError(f"destination TP conflicts with the selected assignment: {exc}") from exc
+        raise ValueError(f"destination serving metadata conflicts with the selected assignment: {exc}") from exc
+    if scope := destination_serving.get("tessera_serving_scope"):
+        measured = serving.get("tessera_serving_scope")
+        if measured is None:
+            raise ValueError("destination carries an unmeasured Tessera serving scope; remeasure")
+        if scope.get("tp_degree", 1) != measured.get("tp_degree", 1):
+            raise ValueError("destination TP conflicts with the measured assignment")
+    metadata.update({key: destination_serving[key] for key in destination_serving
+                     if key in payload or key in metadata})
+    metadata.pop("tp_degree", None)
     if served and metadata and receipt is None:
         raise ValueError("use a new output layer config to preserve destination metadata")
     if not served and receipt is not None:
@@ -213,7 +219,7 @@ def _assignment_from_payload(
         )
         for name, fmt in raw.items()
         if str(name).strip() and not is_layer_config_meta_key(name)
-        and not (raw is payload and not flat and name in {"tp_degree", "tessera_serving_scope", "export_container"})
+        and not (raw is payload and not flat and name in RECIPE_SERVING_FIELDS)
     }
 
 
@@ -252,40 +258,31 @@ def _legacy_measured_digest(row: Mapping, source) -> str:
     return digest
 
 
-def _measured_bpp_scope(row: Mapping, source) -> str:
+def _measured_bpp_accounting(row: Mapping) -> tuple[str, int | None]:
     scope = row.get("bpp_scope")
+    fields = [row[key] for key in ("quantizable_params", "bpp_quantizable_params") if key in row]
+    if any(type(value) is not int or value <= 0 for value in fields) or len(set(fields)) > 1:
+        raise ValueError("invalid or conflicting measured quantizable_params; remeasure")
+    count = fields[0] if fields else None
     if scope == PACT_V2_PAYLOAD_BPP_SCOPE or PACT_V2_RECEIPT_PIN in row:
-        return PACT_V2_PAYLOAD_BPP_SCOPE
+        return PACT_V2_PAYLOAD_BPP_SCOPE, count
     if "bpp_scope" in row and scope not in (BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE):
         raise ValueError("measured bpp scope is unknown")
-    payload = row.get("resolved_assignment_payload")
-    if payload is not None:
-        population = payload.get("quantizable_population")
-    else:
-        population = row.get("quantizable_population")
-        metadata = layer_config_metadata(source) or source
-        if population is None and isinstance(metadata, Mapping) and (
-                row.get("assignment_sha256") is not None
-                and metadata.get("assignment_sha256") == row["assignment_sha256"]):
-            population = metadata.get("quantizable_population")
-    if scope is not None and (population is None or "bpp_quantizable_params" not in row):
-        return scope
-    params = row.get("bpp_quantizable_params")
-    if isinstance(population, Mapping) and type(params) is int and params >= 0:
-        body, head = (population.get(key) for key in ("body", "head"))
-        if isinstance(body, Mapping) and isinstance(head, Mapping):
-            body_params, head_params = body.get("params"), head.get("params")
-            if all(type(count) is int and count >= 0 for count in (body_params, head_params)):
-                total = body_params + head_params
-                if "selectable" in population and (
-                        not isinstance(population["selectable"], Mapping)
-                        or population["selectable"].get("params") != total):
-                    raise ValueError("inconsistent quantizable population counts; remeasure")
-                possible = {body_params: BODY_ASSIGNMENT_BPP_SCOPE}
-                if head_params:
-                    possible[total] = HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE
-                if params in possible and scope in (None, possible[params]):
-                    return possible[params]
+    measured = row.get("resolved_assignment_payload", row)
+    population = measured.get("quantizable_population")
+    if population is not None:
+        body, head = quantizable_population_counts(population)
+        if count is not None:
+            possible = {body: BODY_ASSIGNMENT_BPP_SCOPE}
+            if head:
+                possible[body + head] = HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE
+            if count not in possible or scope not in (None, possible[count]):
+                raise ValueError("measured quantizable_params differ from the quantizable population; remeasure")
+            return possible[count], count
+        if scope == HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE and not head:
+            raise ValueError("measured bpp scope differs from the quantizable population; remeasure")
+    if scope is not None:
+        return scope, count
     raise ValueError(f"{row.get('label') or row.get('path')}: cannot establish measured bpp scope; remeasure")
 
 
@@ -633,6 +630,8 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
             _resolved_measured_assignment(row)
         elif receipt is not None:
             raise ValueError("PACT v2 frontier row requires a receipt and assignment SHA-256")
+        elif "tessera_serving_scope" in row:
+            raise ValueError("legacy measured row cannot authenticate its Tessera serving scope; remeasure")
         return row
     if verified_standing is None:
         raise ValueError(_PROPOSAL_REFUSAL)
@@ -648,17 +647,18 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
             "assignment_sha256": receipt.assignment_sha256, **receipt.frontier_metrics()}
 
 
-def _report_observations(row: Mapping, source, bpp: float) -> dict:
+def _report_observations(row: Mapping, source, bpp: float, count: int | None) -> dict:
     values = {k: row[k] for k in (*DECODE_METRICS, "decode_workload") if row.get(k) is not None}
+    if count is not None:
+        values["quantizable_params"] = count
     accounting = (*ACCOUNTING_FIELDS, "resident_by_rank")
     for payload in _accounting_payloads(row, source):
         if not isinstance(payload, Mapping):
             continue
-        for field in (*accounting, "bpp_quantizable_params"):
-            if (value := payload.get(field)) is not None:
-                key = "quantizable_params" if field == "bpp_quantizable_params" else field
-                if values.setdefault(key, value) != value:
-                    raise ValueError(f"conflicting {key} in model accounting")
+        for field in accounting:
+            if field != "quantizable_params" and (value := payload.get(field)) is not None:
+                if values.setdefault(field, value) != value:
+                    raise ValueError(f"conflicting {field} in model accounting")
     observations = frontier_observations(values, resident_by_rank=values.get("resident_by_rank"))
     report = {"quantizable_bpp": bpp, **observations}
     for basis in ("disk", "resident"):
@@ -701,14 +701,18 @@ def measured_rows(
         digest = row.get("assignment_sha256")
         if _verify_identity and not served and "resolved_assignment_payload" not in row:
             digest = _legacy_measured_digest(row, source)
+        scope, count = _measured_bpp_accounting(row)
         rows.append({
             "label": str(label or Path(str(path)).stem),
             "path": str(path),
             "kl": kl_f,
             "bpp": bpp_f,
-            **_report_observations(row, source, bpp_f),
-            "bpp_scope": _measured_bpp_scope(row, source),
-            **({"bpp_quantizable_params": row["bpp_quantizable_params"]} if "bpp_quantizable_params" in row else {}),
+            **_report_observations(row, source, bpp_f, count),
+            "bpp_scope": scope,
+            **({"bpp_quantizable_params": count} if count is not None and scope != PACT_V2_PAYLOAD_BPP_SCOPE else {}),
+            **({"quantizable_population": row["quantizable_population"]}
+               if "resolved_assignment_payload" not in row and "quantizable_population" in row
+               and scope != PACT_V2_PAYLOAD_BPP_SCOPE else {}),
             "format_counts": dict(row.get("format_counts", {}) or {}),
             "changed_vs_base": int(row.get("changed_vs_base", 0) or 0),
             "assignment_hash": row.get("assignment_hash"),
@@ -1558,19 +1562,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     # the allocator's reserved metadata forward — the exporter reads the
     # resolved serving profile from there (re-vet R11), and dropping it would
     # re-open the allocator/export profile split this run just closed.
+    serving = recipe_serving_metadata(selected_payload, where="selected assignment")
+    if not served and resolved_payload is None and "tessera_serving_scope" in serving:
+        raise ValueError("legacy measured assignment cannot authenticate its Tessera serving scope; remeasure")
     carried = _destination_metadata_for_assignment(
-        layer_config_path, assignment, selected_payload=selected_payload, served=served)
-    serving = {}
-    if not served and isinstance(resolved_payload, Mapping):
-        for key in ("export_container", "tessera_serving_scope"):
-            existing, measured = carried.get(key), resolved_payload.get(key)
-            if key == "tessera_serving_scope" and isinstance(existing, Mapping) and isinstance(measured, Mapping):
-                existing, measured = ({k: v for k, v in scope.items() if k != "tp_degree"}
-                                      for scope in (existing, measured))
-            if key in carried and existing != measured:
-                raise ValueError(f"destination {key} conflicts with the measured assignment")
-            if key in resolved_payload:
-                serving[key] = resolved_payload[key]
+        layer_config_path, assignment, serving=serving, served=served)
+    if not served:
         carried.update(serving)
     # The selected payload, not the overwritten destination file, owns
     # assignment-coupled identities. A destination written by the retired
@@ -1583,15 +1580,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     carried.pop("assignment_sha256", None)
     carried.pop("selected_achieved_bits_scope", None)
     carried.pop("selected_bpp_quantizable_params", None)
-    metadata = layer_config_metadata(selected_payload) or selected_payload
-    population = None if served else metadata.get("quantizable_population")
+    population = None if served else (resolved_payload or selected).get("quantizable_population")
     population_metadata = {
         "quantizable_population": population,
         "assignment_sha256": assignment_serialization_sha256(assignment),
     } if population is not None else {}
     if population_metadata:
         carried.update(population_metadata)
-        if population["head"]["mode"] == "dp":
+        if population["head"].get("mode") == "dp":
             carried["lm_head_mode"] = "dp"
     if uniform_control_status is not None:
         if served:
@@ -1609,20 +1605,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         if selected_budget is not None:
             carried["whole_artifact_budget"] = dict(selected_budget)
         layer_config[LAYER_CONFIG_META_KEY] = carried
-    layer_config_path.parent.mkdir(parents=True, exist_ok=True)
-    layer_config_path.write_text(DIRECT_ASCII_INDENT2_LAX.text(layer_config) + "\n")
-
     assignment_payload = {
         "schema": "prismaquant.validated_frontier_assignment.v1",
         "selection_mode": args.mode,
         "selected": selected,
         "assignment": dict(sorted(assignment.items())),
         **population_metadata,
-        **serving,
+        **({} if served else serving),
         **({
             "whole_artifact_budget": dict(selected_budget),
         } if selected_budget is not None else {}),
     }
+    recipe_serving_metadata(layer_config, where=str(layer_config_path))
+    recipe_serving_metadata(assignment_payload, where=args.output_assignment)
+    layer_config_path.parent.mkdir(parents=True, exist_ok=True)
+    layer_config_path.write_text(DIRECT_ASCII_INDENT2_LAX.text(layer_config) + "\n")
+
     assignment_path = Path(args.output_assignment)
     assignment_path.parent.mkdir(parents=True, exist_ok=True)
     assignment_path.write_text(DIRECT_ASCII_INDENT2_LAX.text(assignment_payload) + "\n")

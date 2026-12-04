@@ -2389,32 +2389,29 @@ def _claimed_bpp(value: Any, *, where: str) -> float | None:
 
 
 def _validate_build_bpp(build: Mapping[str, Any]) -> None:
+    from .layer_config import (
+        BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE, quantizable_population_counts,
+    )
+
+    population = (quantizable_population_counts(build["quantizable_population"])
+                  if "quantizable_population" in build else None)
     claim = build.get("achieved_bpp")
     if claim is None:
         return
     if not isinstance(claim, Mapping):
         raise ValueError("build.achieved_bpp must be a mapping")
     _claimed_bpp(claim.get("value"), where="build.achieved_bpp.value")
-    from .layer_config import BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE
-
+    count = claim.get("quantizable_params")
+    if "quantizable_params" in claim and (type(count) is not int or count <= 0):
+        raise ValueError("build.achieved_bpp.quantizable_params must be a positive integer")
     scope = claim.get("scope")
-    population = build.get("quantizable_population")
     if scope in (BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE) and population is not None:
-        body, head = (population.get(key) if isinstance(population, Mapping) else None for key in ("body", "head"))
-        body_params, head_params = (part.get("params") if isinstance(part, Mapping) else None for part in (body, head))
+        body, head = population
         includes_head = scope == HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE
-        error = "build.achieved_bpp.scope differs from the quantizable population"
-        if type(head_params) is not int or head_params < 0 or (includes_head and not head_params):
-            raise ValueError(error)
-        if "quantizable_params" not in claim:
-            if bool(head_params) != includes_head:
-                raise ValueError(error)
-            return
-        count = claim["quantizable_params"]
-        if (type(body_params) is not int or body_params < 0 or type(count) is not int or count <= 0
-                or count != body_params + (head_params if includes_head else 0)):
-            raise ValueError(error)
-
+        if ((includes_head and not head)
+                or (count is None and bool(head) != includes_head)
+                or (count is not None and count != body + (head if includes_head else 0))):
+            raise ValueError("build.achieved_bpp.scope differs from the quantizable population")
 
 
 def _resolved_build(
@@ -2422,18 +2419,25 @@ def _resolved_build(
 ) -> tuple[dict[str, Any], str | None]:
     """Return the build block with its recipe claims and lane."""
     build_payload = dict(build or {})
-    from .layer_config import prefill_frontier_replay_claim, read_layer_config_metadata
+    from .footprint import assignment_serialization_sha256
+    from .layer_config import (
+        canonicalize_assignment, layer_config_entries, layer_config_metadata, prefill_frontier_replay_claim,
+    )
 
-    # Validate a supplied marker before adding claims; do not silently repair
-    # a build anchor whose research stamps were stripped.
     prefill_frontier_replay_claim(build_payload)
     recipe = build_payload.get("layer_config")
     if recipe and Path(recipe).is_file():
-        metadata = read_layer_config_metadata(recipe)
+        payload = json.loads(Path(recipe).read_bytes())
+        metadata = layer_config_metadata(payload)
         claim = prefill_frontier_replay_claim(metadata)
         if "quantizable_population" in metadata:
-            build_payload["quantizable_population"] = metadata["quantizable_population"]
-        if claim:
+            assignment = canonicalize_assignment(layer_config_entries(payload, where=str(recipe)))
+            if metadata.get("assignment_sha256") != assignment_serialization_sha256(assignment):
+                raise ValueError("recipe quantizable population differs from the assignment identity")
+            population = metadata["quantizable_population"]
+            if build_payload.setdefault("quantizable_population", population) != population:
+                raise ValueError("build quantizable population differs from the recipe")
+    if claim:
             for key, value in claim.items():
                 if key in build_payload and build_payload[key] != value:
                     raise ValueError(f"prefill frontier replay build.{key} differs from recipe")

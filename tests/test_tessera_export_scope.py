@@ -221,6 +221,48 @@ def test_export_does_not_change_plain_bf16_assignments(case):
     assert set(report["by_unit"]) == {EXPERT}
 
 
+@pytest.mark.parametrize("location", ["reserved", "meta"])
+def test_recipe_tp_conflicts_fail_cache_modes_and_export(case, location):
+    from prismaquant.build_production_cache import main as cache_main
+
+    _scope(case)["tp_degree"] = 2
+    case.payload.setdefault("__prismaquant__" if location == "reserved" else "meta", {})["tp_degree"] = 4
+    _save(case)
+    error = "conflicting Tessera TP degrees" if location == "reserved" else "unsupported TP degree.*meta"
+    output = case.model / "cache.pkl"
+    for mode in ("assignment", "format-menu"):
+        with pytest.raises(ValueError, match=error):
+            cache_main(["--model", str(case.model), "--output", str(output),
+                        "--render-layer-config", str(case.assignment), "--render-scope", mode])
+    with pytest.raises(export.TesseraExportLaneError, match=error):
+        export.require_assignment_scope(case.model, case.assignment, target=Target())
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("passthrough", ["BF16", "PASSTHROUGH"])
+def test_qwen_export_preserves_explicit_bf16_head(case, passthrough):
+    from prismaquant.model_profiles import detect_profile
+
+    path = case.model / "model.safetensors"
+    path.write_bytes(_source_header((DENSE, EXPERT, "lm_head")))
+    case.payload["lm_head"] = passthrough
+    _save(case)
+    source = case.assignment.read_bytes()
+    report = export.require_assignment_scope(case.model, case.assignment, target=Target())
+    plan = export._write_plan_assignment(
+        case.assignment, expected_sha256=hashlib.sha256(source).hexdigest(),
+        model_path=case.model, profile=detect_profile(str(case.model)), admitted_head=True)
+    assert set(report["by_unit"]) == {DENSE, EXPERT}
+    assert set(json.loads(Path(plan["plan_assignment"]).read_text())) == {DENSE, EXPERT, "__prismaquant__"}
+    path.write_bytes(_source_header((DENSE, EXPERT)))
+    with pytest.raises(export.TesseraExportLaneError, match="passthrough requires a BF16 source tensor"):
+        export.require_assignment_scope(case.model, case.assignment, target=Target())
+    case.payload["lm_head"] = FORMAT
+    _save(case)
+    with pytest.raises(export.TesseraExportLaneError, match="output head refused"):
+        export.require_assignment_scope(case.model, case.assignment, target=Target())
+
+
 def test_legacy_unscoped_export_keeps_its_existing_behavior(case):
     payload = _payload()
     payload["lane_eligibility"]["schema"] = "tessera.lane-eligibility.v4"
@@ -737,10 +779,11 @@ def test_current_pin_head_producer_and_cell_admission(tmp_path, rows, tp, tied, 
     )
     context = target.context("dense")
     fmt = "TESSERA_E4M3_K1_R1024"
-    scope = scope_provenance(target, {"lm_head": context}, tp_degree=tp)
+    head = "language_model.lm_head" if expected and tp == 2 else "lm_head"
+    scope = scope_provenance(target, {head: context}, tp_degree=tp)
     allocation = tmp_path / "layer_config.json"
     allocation.write_text(json.dumps({
-        "lm_head": fmt, "__prismaquant__": {
+        head: fmt, "__prismaquant__": {
             "export_container": "tessera", "tessera_serving_scope": scope,
         },
     }))
@@ -755,7 +798,14 @@ def test_current_pin_head_producer_and_cell_admission(tmp_path, rows, tp, tied, 
     if tp > 1:
         if expected:
             report = export.require_assignment_scope(tmp_path, allocation, target=target)
-            assert report["tp_degree"] == tp and set(report["by_unit"]) == {"lm_head"}
+            assert report["tp_degree"] == tp and set(report["by_unit"]) == {head}
+            original = allocation.read_bytes()
+            result = export._write_plan_assignment(
+                allocation, expected_sha256=hashlib.sha256(original).hexdigest(),
+                profile=profile, model_path=tmp_path, admitted_head=True)
+            plan = json.loads(Path(result["plan_assignment"]).read_bytes())
+            assert plan["lm_head"] == fmt and head not in plan
+            assert allocation.read_bytes() == original
         else:
             with pytest.raises(export.TesseraExportLaneError, match="output head refused"):
                 export.require_assignment_scope(tmp_path, allocation, target=target)
