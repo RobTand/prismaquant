@@ -26,6 +26,11 @@ SCHEMA = 'prismaquant.bazel-gate.v1'
 RESULT = 'gate-result.json'
 GIT_SHA = r'[0-9a-f]{40}'
 POLL_RETRIES = 3
+DONE = 'COMPLETE_INVOCATION_STATUS'
+LOST = 'DISCONNECTED_INVOCATION_STATUS'
+PARTIAL = 'PARTIAL_INVOCATION_STATUS'
+RECONCILE_SECONDS = 10
+RECONCILE_INTERVAL = 2
 
 
 def _require_git_sha(value):
@@ -150,7 +155,7 @@ def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic
     fail_fast, results = any(expected['mode'] == 'pr' for _, expected in planned), []
     for start in range(0, len(planned), concurrency):
         pending, error = [], None
-        poll_errors = {}
+        poll_errors, reconcile = {}, {}
         batch = planned[start:start + concurrency]
         for request, expected in batch:
             try:
@@ -176,7 +181,8 @@ def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic
                     try:
                         with _evidence_phase('shard-await', invocation_id):
                             record = poll_invocation(client, invocation_id, deadline, clock=clock,
-                                                     errors=poll_errors, retries=poll_retries)
+                                                     errors=poll_errors, retries=poll_retries,
+                                                     reconcile=reconcile)
                         if record is None:
                             continue
                         pending.remove(item)
@@ -190,7 +196,8 @@ def submit_shards(client, requests, head, *, concurrency=1, clock=time.monotonic
                 else:
                     if pending:
                         deadline = min(due for _, _, due in pending)
-                        sleep(min(3, max(0, deadline - clock())))
+                        sleep(_next_poll(3, deadline, [reconcile[invocation_id] for invocation_id, _, _
+                                                       in pending if invocation_id in reconcile], clock))
         finally:
             cancel_runs(client, [invocation_id for invocation_id, _, _ in pending])
         if error:
@@ -395,48 +402,103 @@ def verify_shard_result(record, invocation_id, expected, result):
 
 def succeeded(record):
     code = record.get('bazelExitCode', record.get('bazel_exit_code'))
-    return (record.get('invocationStatus') == 'COMPLETE_INVOCATION_STATUS'
+    return (record.get('invocationStatus') == DONE
             and record.get('success') is True and code in (None, 0, 'OK', 'SUCCESS'))
 
 
-def poll_invocation(client, invocation_id, deadline, *, clock=time.monotonic, errors=None, retries=0):
-    """Return the run's terminal record, or None when the caller should poll again."""
+def _execution_failure(reply, invocation_id):
+    """Name the failure that this run's one completed RemoteBazelRun execution proves, or None."""
+    rows = (reply.get('execution') if isinstance(reply, dict) and not reply.get('nextPageToken')
+            and not reply.get('next_page_token') else None)
+    row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+    execution_id, status = row.get('executionId'), row.get('status', {})
+    if (row.get('actionMnemonic') != 'RemoteBazelRun' or row.get('stage') not in ('COMPLETED', 4)
+            or not isinstance(execution_id, str) or not execution_id.strip()
+            or any(row.get(key, invocation_id) != invocation_id for key in ('invocationId', 'invocation_id'))):
+        return None
+    code, exit_code = status.get('code', 0) if isinstance(status, dict) else None, row.get('exitCode', 0)
+    if type(code) is not int or type(exit_code) is not int:
+        return None
+    if code:
+        return 'invocation cancelled' if code == 1 else f'RPC status {code}'
+    return f'exit code {exit_code}' if exit_code else None
+
+
+def poll_invocation(client, invocation_id, deadline, *, clock=time.monotonic, errors=None, retries=0,
+                    reconcile=None):
+    """Return the run's terminal record, or None when the caller should poll again.
+
+    Without reconcile, a disconnect fails at once. With it, the first disconnect opens the run's one
+    window, reconcile[id] = [until, open]. A partial status closes it; a later disconnect reopens it."""
+    window = None if reconcile is None else reconcile.get(invocation_id)
+
+    def bounded():
+        if (left := window[0] - clock()) <= 0:
+            raise RemoteError(f'remote run {invocation_id} disconnected')
+        return {'timeout': min(left, RECONCILE_INTERVAL)}
+
+    reconciling = bool(window and window[1])
+    timeout = bounded() if reconciling else {}
     try:
         response = client.call('GetInvocation', {'selector': {'invocation_id': invocation_id},
-                                                 'include_artifacts': True})
+                                                 'include_artifacts': True}, **timeout)
     except RemoteError:
-        if errors is None or retries <= 0:
-            raise
-        errors[invocation_id] = errors.get(invocation_id, 0) + 1
-        if errors[invocation_id] > retries or clock() >= deadline:
-            raise
-        return None
-    if errors is not None:
-        errors[invocation_id] = 0
+        if not reconciling:  # A blip during reconciliation waits for the window.
+            if errors is None or retries <= 0:
+                raise
+            errors[invocation_id] = errors.get(invocation_id, 0) + 1
+            if errors[invocation_id] > retries or clock() >= deadline:
+                raise
+            return None
+        response = {}
+    else:
+        if errors is not None:
+            errors[invocation_id] = 0
     records = response.get('invocation', [])
     if len(records) > 1:
         raise RemoteError('remote run evidence is ambiguous')
     record = records[0] if records else {}
-    identity = record.get('invocationId') or record.get('id', {}).get('invocationId')
-    if record and identity != invocation_id:
+    identities = {record.get('invocationId'), record.get('invocation_id'), record.get('id', {}).get('invocationId')}
+    if record and identities - {None} != {invocation_id}:
         raise RemoteError('remote run evidence has the wrong invocation ID')
     status = record.get('invocationStatus')
-    if status == 'COMPLETE_INVOCATION_STATUS':
+    if status == DONE:
         return record
-    if status == 'DISCONNECTED_INVOCATION_STATUS':
-        raise RemoteError(f'remote run {invocation_id} disconnected')
-    if clock() >= deadline:
+    if status == LOST:
+        if reconcile is None:
+            raise RemoteError(f'remote run {invocation_id} disconnected')
+        window = reconcile.setdefault(invocation_id, [min(deadline, clock() + RECONCILE_SECONDS), True])
+        window[1] = True
+    elif status == PARTIAL and window:
+        window[1] = False
+    if window and window[1]:
+        timeout = bounded()
+        try:
+            evidence = client.call('GetExecution', {'execution_lookup': {'invocation_id': invocation_id}},
+                                   **timeout)
+        except RemoteError:
+            evidence = {}
+        if failure := _execution_failure(evidence, invocation_id):
+            raise RemoteError(f'remote run {invocation_id} disconnected: {failure}')
+    elif clock() >= deadline:
         raise RemoteError(f'remote run {invocation_id} did not finish before its deadline')
     return None
+
+
+def _next_poll(seconds, deadline, windows, clock):
+    """Wait a normal interval, but never past the deadline or an open window's next poll."""
+    now = clock()
+    return max(0, min(seconds, deadline - now,
+                      *(min(RECONCILE_INTERVAL, until - now) for until, open_ in windows if open_)))
 
 
 def await_invocation(client, invocation_id, deadline, *, interval=15,
                      clock=time.monotonic, sleep=time.sleep, retries=POLL_RETRIES):
     _check_poll_retries(retries)
-    errors = {}
-    while (record := poll_invocation(client, invocation_id, deadline, clock=clock,
-                                     errors=errors, retries=retries)) is None:
-        sleep(min(interval, max(0, deadline - clock())))
+    errors, reconcile = {}, {}
+    while (record := poll_invocation(client, invocation_id, deadline, clock=clock, errors=errors,
+                                     retries=retries, reconcile=reconcile)) is None:
+        sleep(_next_poll(interval, deadline, reconcile.values(), clock))
     return record
 
 

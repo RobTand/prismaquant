@@ -30,6 +30,11 @@ Only selftests override the gate path and clocks through injected arguments.
 Exit 0 means terminal success, except detach and artifact operations;
 exit 1 means failure, and exit 2 means still running and safe to resume,
 or a local refusal of an oversized action before submission.
+A first disconnected status opens one 10-second reconciliation window, polled
+every 2 seconds; a partial status restores normal polling and a later
+disconnect reuses the window. The disconnect is a failure when GetExecution
+shows the completed run failed or the window ends; a wait deadline that comes
+first exits 2.
 Normal client modes never start a local child process. The offline selftest
 executes generated scanner steps using fake credentials only.
 Run requests whose estimated base64 workflow action exceeds 122880 bytes
@@ -62,6 +67,8 @@ API = 'https://app.buildbuddy.io/api/v1/'
 IMAGE = ('docker://gcr.io/flame-public/rbe-ubuntu24-04@sha256:'
          '5f0c01e5f6d79e58d7a996330de33aa38ce599bf8431eaf27521e7602daadf50')
 TERMINAL = {'COMPLETE_INVOCATION_STATUS', 'DISCONNECTED_INVOCATION_STATUS'}
+RECONCILE_SECONDS = 10
+RECONCILE_INTERVAL = 2
 GATE_WINDOW = Path('/home/rob/tmp/bazel-wave2/GATE_WINDOW')
 MAX_SERIALIZED_ACTION_BYTES = 122880
 
@@ -1025,28 +1032,45 @@ def status(client, invocation_id, *, timeout=120, artifacts=False, children=Fals
 
 
 def wait(client, invocation_id, deadline, *, clock=None, sleep=None):
-    """Return a terminal record, or None at the caller's resumable deadline."""
+    """Return a terminal record, or None at the caller's resumable deadline.
+
+    A disconnected record is terminal only when GetExecution proves failure or the run's one
+    reconciliation window, first disconnect + RECONCILE_SECONDS, ends."""
     clock = clock or time.monotonic
     sleep = sleep or time.sleep
-    errors = 0
+    errors, until, lost = 0, None, None
     while True:
-        remaining = deadline - clock()
-        if remaining <= 0:
+        if lost and clock() >= until:
+            return lost
+        if (remaining := min(deadline, until if lost else deadline) - clock()) <= 0:
             return None
         try:
-            record = status(client, invocation_id, timeout=min(120, remaining), children=True)
+            record = status(client, invocation_id, timeout=min(RECONCILE_INTERVAL if lost else 120, remaining),
+                            children=True)
             errors = 0
         except RemoteError:
-            errors += 1
-            if errors > 3:
+            if not lost and (errors := errors + 1) > 3:
                 raise
-        else:
-            if record.get('invocationStatus') in TERMINAL:
-                return record
-        remaining = deadline - clock()
-        if remaining <= 0:
-            return None
-        sleep(min(10, remaining))
+            record = {}  # A blip during reconciliation waits for the window.
+        state = record.get('invocationStatus')
+        if state == 'COMPLETE_INVOCATION_STATUS':
+            return record
+        if state == 'DISCONNECTED_INVOCATION_STATUS':
+            until, lost = clock() + RECONCILE_SECONDS if until is None else until, record
+        elif state == 'PARTIAL_INVOCATION_STATUS':
+            lost = None
+        if lost and (remaining := min(deadline, until) - clock()) > 0:
+            try:
+                execution, _, outcome = execution_evidence(client.call(
+                    'GetExecution', {'execution_lookup': {'invocation_id': invocation_id}},
+                    timeout=min(RECONCILE_INTERVAL, remaining), strict=True), invocation_id)
+            except RemoteError:  # Unbound or malformed evidence proves nothing.
+                execution, outcome = {}, None
+            if (execution.get('actionMnemonic') == 'RemoteBazelRun'
+                    and outcome in ('cancelled', 'already_terminal_failure')):
+                return lost
+        if (remaining := min(deadline, until if lost else deadline) - clock()) > 0:
+            sleep(min(RECONCILE_INTERVAL if lost else 10, remaining))
 
 
 def log(client, invocation_id):
@@ -1258,8 +1282,24 @@ def cancel_observe(client, args):
     state = cancel_field(invocation, 'invocationStatus', 'invocation_status')
     if state not in ('PARTIAL_INVOCATION_STATUS', *TERMINAL):
         raise RemoteError('unknown invocation state; cancellation refused')
-    execution = cancel_record(client.call('GetExecution', {
-        'execution_lookup': {'invocation_id': args.invocation_id}}, timeout=15, strict=True), 'execution')
+    _, fields, outcome = execution_evidence(client.call('GetExecution', {
+        'execution_lookup': {'invocation_id': args.invocation_id}}, timeout=15, strict=True), iid)
+    if fields['stage'] != 'COMPLETED' and state in TERMINAL:
+        success = invocation.get('success')
+        if state == 'COMPLETE_INVOCATION_STATUS' and type(success) is bool:
+            outcome = 'already_terminal_success' if success else 'already_terminal_failure'
+        else:
+            outcome = 'terminal_unknown'
+    # Compare ownership privately; arbitrary service fields never enter output.
+    ownership = {name: invocation.get(name) for name in
+                 ('user', 'userId', 'user_id', 'groupId', 'group_id', 'host', 'command')}
+    return {'invocation_id': iid, 'commit_sha': source, 'repo_url': repo,
+            'invocation_status': state, **fields}, ownership, outcome
+
+
+def execution_evidence(response, iid):
+    """Bind GetExecution's one record to iid; return it, its fields and a completed outcome or None."""
+    execution = cancel_record(response, 'execution')
     eid = cancel_field(execution, 'executionId', 'execution_id')
     if not isinstance(eid, str) or not eid or len(eid) > 2048 or not eid.isprintable():
         raise RemoteError('unbound execution evidence; cancellation refused')
@@ -1288,18 +1328,8 @@ def cancel_observe(client, args):
             raise RemoteError('malformed terminal execution status')
         outcome = ('cancelled' if code == 1 else 'already_terminal_failure'
                    if code or exit_code else 'already_terminal_success')
-    elif state in TERMINAL:
-        success = invocation.get('success')
-        if state == 'COMPLETE_INVOCATION_STATUS' and type(success) is bool:
-            outcome = 'already_terminal_success' if success else 'already_terminal_failure'
-        else:
-            outcome = 'terminal_unknown'
-    # Compare ownership privately; arbitrary service fields never enter output.
-    ownership = {name: invocation.get(name) for name in
-                 ('user', 'userId', 'user_id', 'groupId', 'group_id', 'host', 'command')}
-    return {'invocation_id': iid, 'commit_sha': source, 'repo_url': repo,
-            'invocation_status': state, 'execution_id': eid, 'stage': stage,
-            'status_code': code, 'exit_code': exit_code}, ownership, outcome
+    fields = {'execution_id': eid, 'stage': stage, 'status_code': code, 'exit_code': exit_code}
+    return execution, fields, outcome
 
 
 def cancel(client, args):
@@ -2313,8 +2343,23 @@ def selftest():
                     assert '"success": true' in output
                     failed = {**complete, 'success': False, 'bazelExitCode': 'Failed'}
                     run(['wait', 'offline-failed'], terminal_replies(failed), 1)
-                    disconnected = {'invocationStatus': 'DISCONNECTED_INVOCATION_STATUS'}
-                    run(['wait', 'offline-disconnected'], terminal_replies(disconnected), 1)
+                    lost = [('GetInvocation', {'invocation': [{'invocationStatus': 'DISCONNECTED_INVOCATION_STATUS'}]}),
+                            ('GetExecution', {})]
+                    cancelled = ('GetExecution', {'execution': [{'executionId': 'offline-execution', 'stage': 'COMPLETED',
+                                                                 'actionMnemonic': 'RemoteBazelRun', 'status': {'code': 1}}]})
+                    # One disconnect window: transient, proven cancel, expiry, reuse after partial, short wait.
+                    for max_wait, replies, code, seconds in (
+                            ('600', lost + terminal_replies(), 0, 2),
+                            ('600', lost[:1] + [cancelled] + terminal_replies()[1:], 1, 0),
+                            ('600', lost * 5 + terminal_replies()[1:], 1, 10),
+                            ('600', lost + [('GetInvocation', {'invocation': [running]})] + lost[:1]
+                             + terminal_replies()[1:], 1, 12),
+                            ('5', lost * 3, 2, 5)):
+                        before = now[0]
+                        _, calls = run(['wait', 'offline-disconnected', '--max-wait', max_wait], replies, code)
+                        assert now[0] - before == seconds, (replies, now[0] - before)
+                        assert all(timeout <= RECONCILE_INTERVAL for method, _, timeout in calls
+                                   if method == 'GetExecution')
                     # Remote Run API and Bazel child invocations use different
                     # successful exit-code names, including when success is omitted.
                     for exit_code in ('OK', 'SUCCESS'):
@@ -2402,7 +2447,7 @@ def selftest():
                     pass
                 else:
                     raise AssertionError('credential-bearing request body accepted')
-    print('selftest: PASS (test, query, step, wait, artifacts; header-only key; no local children outside offline scan simulations; scrubbed step env with artifacts directory; bounded resume/detach; complete log paging; raw/gzip artifact safety; OK/SUCCESS and child test verdicts)')
+    print('selftest: PASS (test, query, step, wait, artifacts; header-only key; no local children outside offline scan simulations; scrubbed step env with artifacts directory; bounded resume/detach; bounded disconnect reconciliation; complete log paging; raw/gzip artifact safety; OK/SUCCESS and child test verdicts)')
     return 0
 
 

@@ -139,24 +139,15 @@ def test_empty_refs_cannot_start_a_remote_gate():
         remote.run_request(args)
 
 
-@pytest.mark.parametrize('status,success,code', [
-    ('DISCONNECTED_INVOCATION_STATUS', None, None),
-    ('COMPLETE_INVOCATION_STATUS', True, 0),
-    ('COMPLETE_INVOCATION_STATUS', False, 3),
-    ('COMPLETE_INVOCATION_STATUS', False, 36),
-])
-def test_terminal_run_is_not_retried_and_completion_does_not_require_success(status, success, code):
-    record = {'invocationId': 'own-run', 'invocationStatus': status,
+@pytest.mark.parametrize('success,code', [(True, 0), (False, 3), (False, 36)])
+def test_terminal_run_is_not_retried_and_completion_does_not_require_success(success, code):
+    record = {'invocationId': 'own-run', 'invocationStatus': 'COMPLETE_INVOCATION_STATUS',
               'success': success, 'bazelExitCode': code}
     class Client:
         def call(self, method, body):
             assert method == 'GetInvocation' and body['selector']['invocation_id'] == 'own-run'
             return {'invocation': [record]}
-    if status == 'DISCONNECTED_INVOCATION_STATUS':
-        with pytest.raises(remote.RemoteError, match='disconnected'):
-            remote.await_invocation(Client(), 'own-run', 100, clock=lambda: 1)
-    else:
-        assert remote.await_invocation(Client(), 'own-run', 100, clock=lambda: 1) == record
+    assert remote.await_invocation(Client(), 'own-run', 100, clock=lambda: 1) == record
 
 
 def test_a_submission_acknowledgement_is_not_a_pass():
@@ -206,6 +197,15 @@ def shard_result(index=0):
                     'executed_by_label': {f'//tests:test_{index}': 1}}}
 
 
+def execution(invocation, **row):
+    return {'execution': [{'executionId': 'run', 'actionMnemonic': 'RemoteBazelRun', 'stage': 'COMPLETED',
+                           'invocationId': invocation, **row}]}
+
+
+def cancelled(body):
+    return execution(body['execution_lookup']['invocation_id'], status={'code': 1})
+
+
 def verified_shard(index):
     return {**shard_result(index), 'runner_invocation': f'parent-{index}',
             'invocation_status': 'COMPLETE_INVOCATION_STATUS'}
@@ -237,6 +237,8 @@ class ShardClient:
             return json.dumps(row).encode()
         if method == 'CancelExecutions':
             return {}
+        if method == 'GetExecution':
+            return cancelled(body)
         raise AssertionError(method)
 
 
@@ -339,6 +341,8 @@ class BoundedFallbackClient:
             self.active.remove(index)
             self.events.append(('cancel', index))
             return {}
+        if method == 'GetExecution':
+            return cancelled(body)
         raise AssertionError(method)
 
 
@@ -349,12 +353,18 @@ def fallback_requests(count=3, *, mode='pr', selection='fallback'):
 
 
 class PollClient(BoundedFallbackClient):
-    def __init__(self, *scripts):
+    def __init__(self, *scripts, executions=()):
         super().__init__()
         self.scripts = [iter(script) for script in scripts]
-        self.polls = []
+        self.executions, self.polls, self.timeouts = list(executions), [], []
 
     def call(self, method, body, **kwargs):
+        if method == 'GetExecution':
+            self.timeouts.append(kwargs['timeout'])
+            reply = self.executions.pop(0) if self.executions else {}
+            if reply == 'error':
+                raise remote.RemoteError('BuildBuddy GetExecution request failed')
+            return reply
         if method == 'GetInvocation' and body.get('include_artifacts'):
             invocation = body['selector']['invocation_id']
             self.polls.append(invocation)
@@ -367,6 +377,8 @@ class PollClient(BoundedFallbackClient):
 
 
 PARTIAL = {'invocation': [{'invocationId': 'parent-0', 'invocationStatus': 'PARTIAL_INVOCATION_STATUS'}]}
+LOST = {'invocation': [{'invocationId': 'parent-0', 'invocationStatus': 'DISCONNECTED_INVOCATION_STATUS'}]}
+CANCELLED = execution('parent-0', status={'code': 1})
 RECOVERY = ['error'] * 3 + [PARTIAL] + ['error'] * 3 + ['complete']
 
 
@@ -385,6 +397,54 @@ def test_plan_poll_refuses_consecutive_request_failures(deadline, waits):
         remote.await_invocation(client, 'parent-0', deadline, clock=lambda: sum(sleeps), sleep=sleeps.append)
     assert sleeps == waits
     assert client.polls == ['parent-0'] * (1 + len(waits))
+
+
+@pytest.mark.parametrize('script, executions, deadline, waits, failure', [
+    ([LOST, LOST, 'complete'], [], 3600, [2, 2], None),
+    ([LOST, PARTIAL, 'complete'], [], 3600, [2, 15], None),
+    ([LOST, 'complete'], [execution('parent-0')], 3600, [2], None),  # no status key proves nothing
+    ([LOST], [CANCELLED], 3600, [], 'disconnected: invocation cancelled$'),
+    ([LOST], [execution('parent-0', status={'code': 14})], 3600, [], 'disconnected: RPC status 14$'),
+    ([LOST], [execution('parent-0', exitCode=3)], 3600, [], 'disconnected: exit code 3$'),
+    ([LOST] * 5, [], 3600, [2] * 5, 'parent-0 disconnected$'),
+    ([LOST, PARTIAL, LOST], [], 3600, [2, 15], 'parent-0 disconnected$'),  # the first window is reused
+    ([LOST] * 3, [], 5, [2, 2, 1], 'parent-0 disconnected$'),
+    ([LOST] + ['error'] * 4, ['error'] * 5, 3600, [2] * 5, 'parent-0 disconnected$'),
+    ([LOST] * 5, [execution('other', status={'code': 1}), {'execution': CANCELLED['execution'] * 2},
+                  execution('parent-0', status={'code': 1}, stage='EXECUTING'),
+                  {**CANCELLED, 'nextPageToken': 'more'}, execution('parent-0', status={'code': True})],
+     3600, [2] * 5, 'parent-0 disconnected$'),
+    ([LOST, {'invocation': [{'invocationId': 'other'}]}], [], 3600, [2], 'wrong invocation ID'),
+])
+def test_a_disconnect_reconciles_within_one_bounded_window(script, executions, deadline, waits, failure):
+    client, sleeps = PollClient(script, executions=executions), []
+    def wait():
+        return remote.await_invocation(client, 'parent-0', deadline, clock=lambda: sum(sleeps), sleep=sleeps.append)
+    if failure:
+        with pytest.raises(remote.RemoteError, match=failure):
+            wait()
+    else:
+        assert wait()['invocationStatus'] == 'COMPLETE_INVOCATION_STATUS'
+    assert sleeps == waits
+    assert all(0 < timeout <= remote.RECONCILE_INTERVAL for timeout in client.timeouts)
+
+
+@pytest.mark.parametrize('recovers', [True, False])
+def test_each_shard_reconciles_its_own_disconnect_without_resubmitting(recovers):
+    lost = {'invocation': [{'invocationId': 'parent-1', 'invocationStatus': 'DISCONNECTED_INVOCATION_STATUS'}]}
+    client, sleeps = PollClient([{'invocation': []}] * (3 if recovers else 6) + ['complete'],
+                                [lost, lost, 'complete'] if recovers else [lost] * 5), []
+    def run():
+        return remote.submit_shards(client, fallback_requests(2), HEAD, concurrency=2,
+                                    clock=lambda: sum(sleeps), sleep=sleeps.append)
+    if recovers:
+        assert run() == [verified_shard(1), verified_shard(0)]
+        assert sleeps == [2, 2, 3]
+    else:
+        with pytest.raises(remote.RemoteError, match='parent-1 disconnected$'):
+            run()
+        assert sleeps == [2] * 5 and client.polls.count('parent-0') == 6
+    assert [event for event in client.events if event[0] == 'submit'] == [('submit', 0), ('submit', 1)]
 
 
 def test_shard_poll_recovers_independently_while_sibling_finishes():
@@ -420,8 +480,6 @@ def test_shard_poll_wait_stops_at_its_deadline():
 
 @pytest.mark.parametrize('shard', [False, True], ids=['plan', 'shard'])
 @pytest.mark.parametrize('reply, message', [
-    ({'invocation': [{'invocationId': 'parent-0', 'invocationStatus': 'DISCONNECTED_INVOCATION_STATUS'}]},
-     'disconnected'),
     ({'invocation': [{'invocationId': 'other'}]}, 'wrong invocation ID'),
     ({'invocation': [{}, {}]}, 'ambiguous'),
     (PARTIAL, 'deadline'),
@@ -521,9 +579,12 @@ def test_cancel_uses_the_buildbuddy_rpc_service_and_a_failure_never_hides_the_ve
     client = bazel_artifacts.BuildBuddy('cancel-sentinel')
     with pytest.raises(remote.RemoteError):
         client.call('CancelExecutions', {'invocation_id': 'parent-0'})
+    with pytest.raises(remote.RemoteError):
+        client.call('GetExecution', {'execution_lookup': {'invocation_id': 'parent-0'}})
     remote.cancel_runs(client, ['parent-0'])
-    assert urls[0] == 'https://app.buildbuddy.io/rpc/BuildBuddyService/CancelExecutions'
-    assert urls[1] == bazel_artifacts.API + 'GetInvocation'
+    assert urls[:2] == ['https://app.buildbuddy.io/rpc/BuildBuddyService/' + method
+                        for method in ('CancelExecutions', 'GetExecution')]
+    assert urls[2] == bazel_artifacts.API + 'GetInvocation'
     assert capsys.readouterr().out == 'Remote Bazel run not cancelled: parent-0\n'
 
 
@@ -621,6 +682,8 @@ class ManifestClient:
                     'executed_by_label': {label: executed for label in tests}}}).encode()
         if method == 'CancelExecutions':
             return {}
+        if method == 'GetExecution':
+            return cancelled(body)
         raise AssertionError(method)
 
 
@@ -697,6 +760,8 @@ class PlannedGateClient(ManifestClient):
         if method == 'CancelExecutions':
             self.cancelled.append(body['invocation_id'])
             return {}
+        if method == 'GetExecution':
+            return cancelled(body)
         if (method == 'GetInvocation' and body.get('include_child_invocations')
                 and body['selector']['invocation_id'] == 'plan-parent'):
             return {'invocation': [{'childInvocations': [{'invocationId': 'plan-bazel-child'}]}]}

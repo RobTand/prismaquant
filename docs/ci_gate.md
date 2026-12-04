@@ -74,6 +74,17 @@ The Remote Bazel planner runs small selections directly when both the test
 count and estimated time fit one shard. It submits only the required child
 shards for larger selections, up to six. See [Remote gate execution](bazel.md#remote-gate-execution).
 
+A run's first disconnected status opens one reconciliation window of up to 10
+seconds. The controller ends the window at the run's deadline if that comes
+first. A `tools/ci/bbrun.py` wait that reaches its own deadline first exits 2,
+and a resumed wait opens a new window. The controller and `bbrun.py` poll the
+run every 2 seconds during the window and read its execution status. A single completed
+`RemoteBazelRun` execution with a nonzero RPC status or exit code fails the run
+immediately. A partial status restores normal polling. A later disconnect
+continues the same window. A complete status proceeds to receipt verification.
+If the window ends first, the run fails as disconnected. Reconciliation submits
+no new run.
+
 `GATE_SHARDS` in `.github/workflows/gate.yml` is the full-population shard count.
 Both gates use the same duration-balanced matrix. Small selections can use one
 job; a large selection fans out. Measured nodes count toward the useful shard
