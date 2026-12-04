@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from prismaquant import allocator
+from prismaquant import allocator, format_registry
 from prismaquant import lane_spec
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +47,8 @@ def test_the_stock_lane_answers_without_a_lane(monkeypatch):
     args = parser.parse_args([])
     assert lane.allocation_serving_target(args, target_platform="sm_121") is None
     assert lane.allocation_contexts(None, {}, None) is None
-    menu = lane.allocation_menu(["NVFP4", "BF16"], ("NVFP4",), context_by_unit=None)
+    menu = lane.allocation_menu(["NVFP4", "BF16"], ("NVFP4",), context_by_unit=None,
+                                is_producer_eligible=format_registry.format_is_producer_eligible)
     assert (menu.formats, menu.widths, menu.refusal_cause) == (["NVFP4", "BF16"], {}, "")
     assert lane.allocation_hessian_identity({}, {}) == {}
     assert lane.allocation_runtime_identity() == {}

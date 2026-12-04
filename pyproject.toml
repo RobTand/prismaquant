@@ -74,6 +74,7 @@ include = ["prismaquant*"]
 [tool.setuptools.package-data]
 prismaquant = [
     "*.sh",
+    "joint_aura_*_transition_rewrites.json",
     "kernels/*.cpp",
     "kernels/*.cu",
     "kernels/*_qualification.json",

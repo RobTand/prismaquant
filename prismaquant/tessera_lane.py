@@ -546,46 +546,8 @@ def prepare_quality_resolver(*, fit_scope, costs, stats, context_by_unit, rung_a
     return _AllocationQualityResolver(prices, ucb_z, compose_tuples)
 
 
-def expand_menu_tokens(names, priced_formats=()) -> list[str]:
-    """Replace the ``TESSERA`` menu token with the rungs this run priced.
-
-    ``FORMATS=NVFP4,FP8_DYNAMIC,TESSERA`` is how a launcher asks for "the
-    stock two, plus Tessera". The token cannot expand to a static list: a
-    family's realisable rungs depend on the unit's column count, and a single
-    0.6B Linear carries thousands of them across the four families, so the menu
-    is a per-unit object and not a comma-separated string. What it expands to
-    instead is the set of Tessera columns the run's own cost table holds --
-    every rung an anchor campaign priced, and nothing else.
-
-    That is the honest expansion in both directions. Wider is impossible: a
-    rung with no cost row is dropped by ``build_candidates`` regardless.
-    Narrower would be a heuristic choosing the DP's candidate set, which
-    principle 1 vetoes.
-
-    One filter survives that veto, and it is principle 9's, not an exception:
-    **the token expands only to rungs the pinned runtime attests**. A cost
-    table is priced under whatever menu mode the campaign ran (``research``
-    prices the whole realisable axis on purpose), and the attested set is a
-    property of the *runtime*, not of the campaign. So a research-priced table
-    read back on the default path holds thousands of columns the pinned
-    contract does not publish. Expanding to them would only have
-    ``require_producer_formats`` refuse the entire run -- the whole menu, not
-    the unbacked part of it -- and the DP would never see the rungs that ARE
-    backed. The filter is the same predicate that guard refuses on, so the
-    token cannot expand to something the guard then rejects: one rule, two
-    uses, no second copy of the legality decision. An explicitly named
-    reader-only rung still refuses, exactly as before; only the token narrows,
-    and it reports what it narrowed so the run says out loud which axis it is
-    allocating over.
-
-    Order is preserved and duplicates removed, so a menu with no token is
-    returned unchanged (modulo de-duplication) and no caller needs to know
-    whether Tessera is in play.
-    """
-    return expand_menu_tokens_report(names, priced_formats)[0]
-
-
-def expand_menu_tokens_report(names, priced_formats=(), *, context_by_unit=None) -> tuple[list[str], list[str]]:
+def expand_menu_tokens_report(names, priced_formats=(), *, is_producer_eligible,
+                              context_by_unit=None) -> tuple[list[str], list[str]]:
     """``(menu, dropped)`` -- the expansion, and the priced-but-unattested rungs.
 
     Split out so the caller can *print* the narrowing rather than discover it
@@ -593,7 +555,6 @@ def expand_menu_tokens_report(names, priced_formats=(), *, context_by_unit=None)
     With explicit contexts the shared menu is their admitted union; unit-level
     candidate admission, not this union, decides which unit may use each rung.
     """
-    from . import format_registry as fr
     from .tessera_menu import MENU_TOKEN
 
     if context_by_unit is not None:
@@ -606,7 +567,7 @@ def expand_menu_tokens_report(names, priced_formats=(), *, context_by_unit=None)
     dropped: list[str] = []
     priced: list[str] = []
     for name in priced_all:
-        eligible = fr.format_is_producer_eligible(name, **(
+        eligible = is_producer_eligible(name, **(
             {"context_by_unit": context_by_unit} if context_by_unit is not None else {}))
         (priced if eligible else dropped).append(name)
     out: list[str] = []
@@ -620,7 +581,8 @@ def expand_menu_tokens_report(names, priced_formats=(), *, context_by_unit=None)
     return out, ([] if not any(str(n) == MENU_TOKEN for n in names) else dropped)
 
 
-def partition_attested(names, *, context_by_unit=None) -> tuple[list[str], list[str]]:
+def partition_attested(names, *, is_producer_eligible,
+                       context_by_unit=None) -> tuple[list[str], list[str]]:
     """``(admitted, refused)`` over the Tessera names actually on a menu.
 
     The menu token narrows itself through ``format_is_producer_eligible``
@@ -631,7 +593,6 @@ def partition_attested(names, *, context_by_unit=None) -> tuple[list[str], list[
     before refusing all three. Same predicate, third use; nothing here reads
     the contract a second way.
     """
-    from . import format_registry as fr
 
     if context_by_unit is not None:
         context_by_unit = {context.key(): context for context in context_by_unit.values()
@@ -642,13 +603,14 @@ def partition_attested(names, *, context_by_unit=None) -> tuple[list[str], list[
         name = str(name)
         if not name.startswith("TESSERA_"):
             continue
-        eligible = fr.format_is_producer_eligible(name, **(
+        eligible = is_producer_eligible(name, **(
             {"context_by_unit": context_by_unit} if context_by_unit is not None else {}))
         (admitted if eligible else refused).append(name)
     return admitted, refused
 
 
-def allocation_menu(fmt_names, priced_formats, *, context_by_unit, quality_resolver=None) -> AllocationMenu:
+def allocation_menu(fmt_names, priced_formats, *, context_by_unit, is_producer_eligible,
+                    quality_resolver=None) -> AllocationMenu:
     """Expand the menu token from priced columns or the union of the scoped menus."""
     from .tessera_menu import (
         menu_mode,
@@ -682,7 +644,7 @@ def allocation_menu(fmt_names, priced_formats, *, context_by_unit, quality_resol
         if isinstance(n, str) and n.startswith("TESSERA_")
     ]
     fmt_names, unattested = expand_menu_tokens_report(
-        fmt_names, priced_formats,
+        fmt_names, priced_formats, is_producer_eligible=is_producer_eligible,
         **({"context_by_unit": tessera_context_by_unit}
            if tessera_context_by_unit is not None else {}))
     tessera_menu_widths: dict = {}
@@ -693,7 +655,8 @@ def allocation_menu(fmt_names, priced_formats, *, context_by_unit, quality_resol
         # explicitly named rung stays on the menu so the eligibility gate can
         # refuse it out loud, and it is not "attested" until then (#278).
         admitted, explicit_unattested = partition_attested(
-            kept, **({"context_by_unit": tessera_context_by_unit}
+            kept, is_producer_eligible=is_producer_eligible,
+            **({"context_by_unit": tessera_context_by_unit}
                      if tessera_context_by_unit is not None else {}))
         # A refusal that cannot name its own cause costs an investigation
         # (#572: "0 of 16" was read three ways at once). Both causes the
@@ -1126,11 +1089,11 @@ def shipcard_slot_verifiers() -> dict:
     }
 
 
-def shipcard_cli_commands(subparsers) -> None:
+def shipcard_cli_commands(subparsers, *, shipcard, make_record) -> None:
     """Add ``fill-route-census`` and ``fill-route-trace`` to the shipcard CLI."""
     from .tessera_shipcard import register_cli
 
-    register_cli(subparsers)
+    register_cli(subparsers, shipcard=shipcard, make_record=make_record)
 
 
 def uniform_control_dominance(

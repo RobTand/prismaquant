@@ -88,6 +88,7 @@ from typing import Any, Callable, Iterable, Mapping
 from .source_read_plan import safetensors_prefix_length
 from .digests import IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
 from . import shipcard_rs
+from .shipcard_evidence import is_route_census_evidence_file, route_census_evidence_name
 from .shipcard_slots import (
     GOLD_SLOTS,
     OPTIONAL_SLOTS,
@@ -205,12 +206,6 @@ def __dir__() -> list[str]:
 #: Slots whose number is invalid if it was produced against a spec-decode serve.
 
 SHIPCARD_FILENAME = "shipcard.json"
-ROUTE_CENSUS_EVIDENCE_PREFIX = "shipcard.route-census-"
-_ROUTE_CENSUS_FILE = re.compile(r"shipcard\.route-census-[0-9a-f]{64}\.json(?:\.tmp[^/]*)?")
-
-
-def route_census_evidence_name(digest: str) -> str:
-    return f"{ROUTE_CENSUS_EVIDENCE_PREFIX}{digest}.json"
 
 
 def card_route_census_evidence(card: Mapping[str, Any]) -> str | None:
@@ -220,10 +215,6 @@ def card_route_census_evidence(card: Mapping[str, Any]) -> str | None:
     record = slots.get("route.census") if isinstance(slots, Mapping) else None
     digest = record.get("census_evidence_sha256") if isinstance(record, Mapping) else None
     return route_census_evidence_name(digest) if is_sha256hex(digest) else None
-
-
-def is_route_census_evidence_file(relative: str) -> bool:
-    return _ROUTE_CENSUS_FILE.fullmatch(relative) is not None
 
 
 SHIPCARD_RESERVED_BYTES = 256 * 1024

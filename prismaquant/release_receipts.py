@@ -18,6 +18,7 @@ from prismaquant.shipcard import (
     load_shipcard,
     verify,
 )
+from prismaquant.shipcard_slots import make_record
 from prismaquant.tessera_shipcard import make_route_trace_record
 
 _MAX_RECEIPT_BYTES = 128 * 1024 * 1024
@@ -54,6 +55,7 @@ def _window_trace(window: dict, card: dict, model: Path) -> dict | None:
     if Path(paths["rank0"]).resolve() == Path(paths["rank1"]).resolve():
         raise ValueError("TP2 trace paths must be distinct")
     return make_route_trace_record(
+        make_record=make_record,
         tool="prismaquant.release_receipts:U4-full-config-trace",
         model_sha=card["model_sha"],
         traces=[(rank, _read_release_receipt(Path(paths[rank]))) for rank in ("rank0", "rank1")],

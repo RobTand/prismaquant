@@ -119,7 +119,7 @@ def installed_contract_data():
     ``tessera_menu.tessera_runtime_contract`` is documented as the one place
     this module reads a serving contract, so substituting it is substituting
     the whole attestation and nothing else: ``route_admission``,
-    ``_producer_eligible``, ``expand_menu_tokens`` and the guard all run
+    ``format_is_producer_eligible``, ``expand_menu_tokens_report`` and the guard all run
     exactly as production runs them. ``read_tessera_contract`` verifies the
     declared bytes and shares the development reader's parsed-snapshot cache.
     """
@@ -186,27 +186,22 @@ def _assignment(config) -> dict[str, str]:
 
 @campaign_table
 def test_the_expansion_reads_the_guards_own_predicate(installed_contract, priced):
-    """Lesson 1 of issue #19, pinned behaviourally rather than by reading code.
-
-    The bug's shape was two functions that each looked right and disagreed
-    about which set they described.  The repair was to make the token's
-    expansion call the predicate the guard refuses on, so this asserts exactly
-    that coupling: move the predicate and the expansion moves with it.  A
-    second copy of the legality decision -- the thing that caused this -- would
-    leave the expansion unchanged here.
-    """
+    """The real table expands only to rungs the guard admits."""
     assert len(priced) > 100, f"expected the campaign's dense table, got {priced[:5]}"
 
     # The scoped table answers only at a scope; the token and the guard are
     # asked the same one, and context-free both refuse everything (the
     # expansion narrows to nothing, which the allocator reports by name).
     scope = {"unit": _dense_context()}
-    menu, dropped = tessera_lane.expand_menu_tokens_report([tm.MENU_TOKEN], priced, context_by_unit=scope)
+    menu, dropped = tessera_lane.expand_menu_tokens_report(
+        [tm.MENU_TOKEN], priced, context_by_unit=scope,
+        is_producer_eligible=fr.format_is_producer_eligible)
     assert menu and dropped, (menu[:3], len(dropped))
     assert len(menu) + len(dropped) == len(priced)
     # The expansion is never wider than what the guard accepts.
     fr.require_producer_formats(menu, where="the expanded token", context_by_unit=scope)
-    unscoped, all_dropped = tessera_lane.expand_menu_tokens_report([tm.MENU_TOKEN], priced)
+    unscoped, all_dropped = tessera_lane.expand_menu_tokens_report(
+        [tm.MENU_TOKEN], priced, is_producer_eligible=fr.format_is_producer_eligible)
     assert unscoped == [] and len(all_dropped) == len(priced)
 
 
@@ -214,14 +209,11 @@ def test_the_expansion_reads_the_guards_own_predicate(installed_contract, priced
 def test_the_expansion_narrows_with_the_predicate_it_shares(
     monkeypatch, installed_contract, priced,
 ):
-    """Refuse everything at the predicate and the token must expand to nothing.
-
-    This is the coupling test proper: it does not assert *which* rungs are
-    attested, only that the token's answer is the guard's answer.
-    """
+    """Expansion keeps explicit formats when its supplied predicate refuses every rung."""
     monkeypatch.setattr(fr, "format_is_producer_eligible", lambda name, **scope: False)
     menu, dropped = tessera_lane.expand_menu_tokens_report(
-        ["NVFP4", tm.MENU_TOKEN], priced, context_by_unit={"unit": _dense_context()})
+        ["NVFP4", tm.MENU_TOKEN], priced, context_by_unit={"unit": _dense_context()},
+        is_producer_eligible=fr.format_is_producer_eligible)
     assert menu == ["NVFP4"], menu
     assert len(dropped) == len(priced)
 

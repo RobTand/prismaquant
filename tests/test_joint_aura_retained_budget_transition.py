@@ -377,13 +377,13 @@ def test_the_sibling_contract_is_untouched_and_still_binds_one_plan():
         "source_sha256", "git_commit", "plan_sha256", "prepared_sha256",
         "production_cache_sha256", "campaign_identity_sha256", "measured_cells"}
     assert run_transition._NEW_FILES == frozenset({
-        "joint_aura_run_transition.py", "joint_aura_transitions.py"})
+        "joint_aura_run_transition.py", "joint_aura_transitions.py",
+        "joint_aura_run_transition_rewrites.json"})
     assert transition.VERSION != run_transition.VERSION
     assert transition.SCHEMA != run_transition.SCHEMA
     assert transition._CONTRACT["source_sha256"] == run_transition._CONTRACT["source_sha256"]
     assert transition._CONTRACT["prepared_plan_sha256"] == run_transition._CONTRACT["plan_sha256"]
-    # Its own literals, not a reference: an edit to the sibling's table cannot
-    # move this proof.
+    # Each verifier loads its own pinned rewrite table.
     assert transition._SOURCE_REWRITES is not run_transition._SOURCE_REWRITES
 
 
