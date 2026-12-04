@@ -52,6 +52,7 @@ def native_graph(tmp_path, monkeypatch):
 
         def __init__(self, **kwargs):
             calls.append(copy.deepcopy(kwargs))
+            config.model_config.model = kwargs["model"]
             if "compilation_config" in kwargs:
                 kwargs["compilation_config"]["mutated_by_engine"] = True
 
@@ -77,6 +78,138 @@ def native_graph(tmp_path, monkeypatch):
         shipcard=str(model / "shipcard.json"), route_sweep_out=None,
     )
     return native, args, model, config, observed_ranks, calls
+
+
+def test_native_smoke_refuses_load_environment(native_graph, monkeypatch):
+    native, args, model, _, _, calls = native_graph
+    monkeypatch.setenv("VLLM_MODEL_REDIRECT_PATH", "fixture")
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert not result["passed"] and not calls
+    assert "VLLM_MODEL_REDIRECT_PATH" in result["detail"]
+
+
+def test_native_smoke_refuses_external_draft(native_graph):
+    native, args, model, _, _, calls = native_graph
+    result = native._run_arm(args, model, {"model": str(model.parent / "other")}, enforce_eager=True)
+    assert not result["passed"] and not calls
+    assert "speculative model" in result["detail"]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_native_draft_uses_the_target_view(native_graph, explicit):
+    native, args, model, _, _, calls = native_graph
+    spec = {"num_speculative_tokens": 1}
+    if explicit:
+        spec["model"] = str(model)
+    result = native._run_arm(args, model, spec, enforce_eager=True)
+    assert result["passed"], result
+    assert calls[0]["speculative_config"]["model"] == calls[0]["model"] != str(model)
+    assert spec.get("model") == (str(model) if explicit else None)
+
+
+def test_native_refuses_an_in_place_view_write(native_graph, monkeypatch):
+    native, args, model, _, _, _ = native_graph
+    engine = sys.modules["vllm"].LLM
+    generate = engine.generate
+    load = engine.__init__
+
+    def capture_path(self, **kwargs):
+        self.loaded = Path(kwargs["model"])
+        load(self, **kwargs)
+
+    def write_weight(self, prompts, params):
+        assert self.loaded != model
+        weights = self.loaded / "model.safetensors"
+        with weights.open("r+b") as handle:
+            handle.write(b"X")
+        return generate(self, prompts, params)
+
+    monkeypatch.setattr(engine, "__init__", capture_path)
+    monkeypatch.setattr(engine, "generate", write_weight)
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert not result["passed"] and "checkpoint_identity" not in result
+    assert "weight container" in result["detail"]
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_native_engine_keeps_view_during_source_rename(native_graph, monkeypatch, eager):
+    native, args, model, _, _, calls = native_graph
+    engine = sys.modules["vllm"].LLM
+    start = engine.__init__
+    original = model.with_name("original")
+    expected = (model / "model.safetensors").read_bytes()
+
+    def load(self, **kwargs):
+        path = Path(kwargs["model"])
+        assert path != model
+        model.rename(original)
+        model.mkdir()
+        (model / "model.safetensors").write_bytes(b"replacement fixture weights")
+        try:
+            assert (path / "model.safetensors").read_bytes() == expected
+            start(self, **kwargs)
+        finally:
+            (model / "model.safetensors").unlink()
+            model.rmdir()
+            original.rename(model)
+
+    monkeypatch.setattr(engine, "__init__", load)
+    result = native._run_arm(args, model, None, enforce_eager=eager)
+    assert result["passed"], result
+    view_path = Path(calls[0]["model"])
+    assert not view_path.exists()
+
+
+@pytest.mark.parametrize("entry", ["symlink", "fifo", "nested weight", "manifest"])
+def test_native_smoke_refuses_unverified_files(native_graph, entry):
+    import json
+    import os
+    from prismaquant import shipcard
+
+    native, args, model, _, _, calls = native_graph
+    if entry == "symlink":
+        outside = model.with_name("outside")
+        outside.write_text("{}")
+        (model / "tokenizer.json").symlink_to(outside)
+    elif entry == "fifo":
+        os.mkfifo(model / "fifo")
+    elif entry == "nested weight":
+        (model / "subdir").mkdir()
+        (model / "subdir" / "extra.safetensors").write_bytes(b"fixture")
+    else:
+        path = model / shipcard.WEIGHT_CONTENT_MANIFEST_FILENAME
+        manifest = json.loads(path.read_bytes())
+        manifest["files"]["model.safetensors"]["sha256"] = "f" * 64
+        path.write_text(json.dumps(manifest))
+        assert load_shipcard(args.shipcard)["weight_stat_attestation"] == shipcard.weight_stat_attestation(model)
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert not result["passed"] and not calls
+
+
+def test_native_record_failure_prints_fail(native_graph, monkeypatch, capsys):
+    from prismaquant import shipcard
+
+    native, args, model, _, _, calls = native_graph
+    argv = ["validate", "--model", str(model), "--shipcard", args.shipcard,
+            "--no-flashinfer-upgrade"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert native.main() == 0
+    assert load_shipcard(args.shipcard)["slots"]["native_export.eager"]["passed"]
+    capsys.readouterr()
+    fill = shipcard.fill_slot
+
+    def fail_write(path, slot, record):
+        if record is not None:
+            raise OSError("fixture write failure")
+        return fill(path, slot, record)
+
+    monkeypatch.setattr(shipcard, "fill_slot", fail_write)
+    assert native.main() == 1
+    assert len(calls) == 2
+    assert load_shipcard(args.shipcard)["slots"]["native_export.eager"] is None
+    output = capsys.readouterr().out
+    assert "[validate] FAIL" in output and "[validate] PASS" not in output
+    assert "fixture write failure" in output
 
 
 def test_graph_native_observes_actual_engine_without_original_equality_link(native_graph):

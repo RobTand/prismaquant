@@ -31235,26 +31235,33 @@ completions is corrected too, and an unreadable `/metrics` raises `SpecDecodeUnd
 the perplexity check fails with `spec_decode_detected: None`. Regression tests drive the `/v1`
 spelling specifically; every pre-existing test passed the bare root, which is exactly why the
 gap survived. The lane spec's `ship_gate` runner now spells the server root explicitly, and its
-serve command names `gridbook:0.8.6-clean-dde15e0` — `vllm-fresh-b12x:latest` does not exist on
-this box (see §"serving image reality") — with `vllm serve` given explicitly, since the image
-ENTRYPOINT is `nvidia_entrypoint.sh` and passes argv through. The `gold.ppl` runner pointed at
+serve command uses `gridbook:0.8.6-clean-dde15e0` and runs
+`python3 -m prismaquant.serve_checkpoint`. The image entry point
+`nvidia_entrypoint.sh` passes this command through. The `gold.ppl` runner pointed at
 `tools/measure_wikitext_ppl.py`, which has never existed; the file is
 `tools/measure_vllm_wikitext_ppl.py`.
 
 To fill `ship_gate`, start vLLM through `python -m prismaquant.serve_checkpoint
-<artifact> --served-model-name <name>`. The launcher captures the checkpoint
-identity and file stats before it starts vLLM. After the server is ready,
+<artifact> --served-model-name <name>`. The launcher hardlinks the checkpoint
+files into a private directory on the same filesystem. Set `PQ_LOAD_VIEW_DIR`
+to select the parent directory for the load view. A read-only mount root can
+serve as the load view. The launcher hashes the load files, checks any weight
+manifest against the shard bytes, and keeps the view until vLLM exits. It
+refuses environment variables and flags that can select external model,
+tokenizer, configuration, or weight sources. Native export smokes and route
+sweeps use the same verified load view. After the server is ready,
 write the live fingerprint with `tools/serve_fingerprint.py write` and
 `--base-url`. Write the fingerprint outside the checkpoint directory.
 Run `python -m prismaquant.serve_checkpoint validate` in the server's PID namespace with
 `--shipcard`, `--serve-manifest`, `--base-url`, and `--model-name`. Use
 `--artifact-dir` to give the checkpoint path inside the container.
 The validator checks the live listener and the model endpoint before and
-after the quality checks. The `/v1/models` root must resolve to the local
-artifact directory. The live server processes must carry the same checkpoint
-identity and file stats as the local artifact. If the fingerprint contains a
-checkpoint identity, it must match the launch identity. The load stats cover
-the checkpoint files and permit shipcard and census evidence updates. The
+after the quality checks. The `/v1/models` root must be absolute and match the
+verified load view's device and inode. The validator hashes the local
+checkpoint files and checks the view's file stats against the launch binding.
+It also checks each serving process for prohibited environment overrides.
+If the fingerprint contains a checkpoint identity, it must match the launch
+identity. The load stats permit shipcard and census evidence updates. The
 report retains the launch identity, and the fill checks it against the card
 and local files. A validation attempt clears the previous `ship_gate` slot
 before it checks the server. A failed attempt can record a failure only if

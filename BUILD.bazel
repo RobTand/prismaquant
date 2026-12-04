@@ -5111,6 +5111,7 @@ pq_py_library(
         ":prismaquant/lane_spec",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/serve_checkpoint",
         ":prismaquant/serving_profiles",
         ":prismaquant/shipcard",
         ":prismaquant/shipcard_slots",

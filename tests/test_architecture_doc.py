@@ -24,6 +24,15 @@ def _pipeline() -> str:
     return (ROOT / "prismaquant" / "run-pipeline.sh").read_text(encoding="utf-8")
 
 
+def test_compressed_tensors_doc_names_its_verified_launcher():
+    lane = json.loads((ROOT / "prismaquant" / "lane_specs" / "compressed_tensors.json").read_text())
+    argv = lane["serve"]["command"]
+    i = argv.index("${MODEL}")
+    launcher = " ".join(argv[i - 3:i])
+    section = _doc().split("To fill `ship_gate`", 1)[0].rsplit("serve command", 1)[1]
+    assert f"`{launcher}`" in section
+
+
 def _shell_default(script: str, name: str) -> str:
     m = re.search(rf"\$\{{{name}:=([^}}]*)\}}", script)
     assert m, f"{name} has no ':=' default in run-pipeline.sh"

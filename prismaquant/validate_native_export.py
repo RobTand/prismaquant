@@ -17,7 +17,6 @@ on Blackwell. Pass `--no-flashinfer-upgrade` to skip.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import json
 import os
 import subprocess
@@ -370,7 +369,7 @@ def _graph_serve_scope(llm, model_dir: Path, supplied: dict, *, image: str,
     config = getattr(getattr(llm, "llm_engine", None), "vllm_config", None)
     model = getattr(config, "model_config", None)
     loaded = getattr(model, "model", None)
-    if not isinstance(loaded, str) or Path(loaded).resolve() != model_dir.resolve():
+    if not isinstance(loaded, str) or Path(loaded) != model_dir:
         raise ValueError("the observed loaded model differs from the requested artifact")
     if file_sha256hex(model_dir / "config.json") != config_sha256:
         raise ValueError("the artifact config.json bytes changed during load")
@@ -440,24 +439,68 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
         # archived Gridbook probe learned to do and it keeps the sweep's
         # objects the same objects the generate ran on.
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    llm = None
-    stack = ExitStack()
-    snapshot = checkpoint_identity = None
+    from .checkpoint_identity import checkpoint_identity_from_snapshot
+    from .serve_checkpoint import FORBIDDEN_LOAD_ENV_VARS, check_load_environment
+    from .shipcard import open_verified_load_view
+
     try:
-        import copy
-        from .checkpoint_identity import checkpoint_identity_from_snapshot
-        from .digests import bytes_sha256hex, canonical_json
-        from .shipcard import load_shipcard, open_checkpoint_snapshot
+        check_load_environment(os.environ)
+        for name in FORBIDDEN_LOAD_ENV_VARS:
+            os.environ.pop(name, None)
+        with open_verified_load_view(model_dir, require_weight_manifest=not enforce_eager) as view:
+            require_native_lane_artifact(view.path)
+            engine_spec = _bind_speculative_model(spec, model_dir, view.path)
+            identity = checkpoint_identity_from_snapshot(view.snapshot)
+            try:
+                verdict = _observe_arm(args, model_dir, view, engine_spec, identity,
+                                       enforce_eager=enforce_eager, arm=arm, sweep_path=sweep_path)
+            except Exception as exc:
+                view.check_unchanged()
+                verdict = _failed_arm(arm, enforce_eager, exc)
+                verdict["checkpoint_identity"] = identity
+        return verdict
+    except Exception as exc:
+        return _failed_arm(arm, enforce_eager, exc)
 
-        card_path = model_dir / "shipcard.json"
-        card = load_shipcard(card_path) if not enforce_eager or card_path.exists() else None
-        snapshot = stack.enter_context(open_checkpoint_snapshot(
-            model_dir, card=card, require_weight_manifest=not enforce_eager,
-        ))
-        checkpoint_identity = checkpoint_identity_from_snapshot(snapshot)
-        snapshot["load_stat_sha256"]()
-        model_sha = checkpoint_identity["model_sha"]
 
+def _failed_arm(arm, enforce_eager, exc):
+    print(f"[validate] {arm} arm FAILED: {exc!r}", flush=True)
+    return {
+        "passed": False,
+        "detail": f"{arm}: {type(exc).__name__}: {exc}",
+        "metrics": {"arm": arm, "enforce_eager": enforce_eager},
+    }
+
+
+def _bind_speculative_model(spec, model_dir, view_path):
+    if spec is None:
+        return None
+    overrides = {"target_model_config", "draft_model_config", "draft_load_config",
+                 "subfolder", "revision", "code_revision", "custom_method", "speculator_options"}
+    if not isinstance(spec, dict):
+        raise ValueError("speculative config must be a JSON object")
+    normalized = {key.replace("-", "_"): value for key, value in spec.items()}
+    if len(normalized) != len(spec) or overrides.intersection(normalized):
+        raise ValueError("speculative config contains an unsupported load override")
+    spec = normalized
+    draft = spec.get("model")
+    if draft is not None:
+        if not isinstance(draft, str) or Path(draft).absolute() != model_dir.absolute():
+            raise ValueError("speculative model must use the verified target checkpoint")
+        spec["model"] = str(view_path)
+    elif "model" not in spec and not _speculative_config_uses_embedded_mtp(spec):
+        spec["model"] = str(view_path)
+    return spec
+
+
+def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, enforce_eager, arm, sweep_path):
+    import copy
+
+    from .digests import bytes_sha256hex, canonical_json
+
+    llm = None
+    model_sha = checkpoint_identity["model_sha"]
+    try:
         graph_metrics = {}
         compilation = None
         if not enforce_eager:
@@ -477,13 +520,15 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
                 raise ValueError("compilation_config must be an explicit JSON object")
             image = _graph_image()
             source_sha256 = _graph_tessera_source_sha256()
-            config_sha256 = bytes_sha256hex(snapshot["config_bytes"])
-            if card.get("model_sha") != model_sha:
+            from .shipcard import load_shipcard
+
+            config_sha256 = bytes_sha256hex(view.snapshot["config_bytes"])
+            if load_shipcard(model_dir / "shipcard.json").get("model_sha") != model_sha:
                 raise ValueError("artifact identity differs from its shipcard before the graph smoke")
         from vllm import LLM, SamplingParams
 
         llm = LLM(
-            model=str(model_dir),
+            model=str(view.path),
             quantization=NATIVE_QUANTIZATION,
             trust_remote_code=True,
             enforce_eager=enforce_eager,
@@ -496,7 +541,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
         )
         if not enforce_eager:
             scope, resolved, ranks = _graph_serve_scope(
-                llm, model_dir, compilation, image=image,
+                llm, view.path, compilation, image=image,
                 source_sha256=source_sha256, config_sha256=config_sha256)
             graph_metrics["serve_scope"] = scope
             graph_metrics["graph_smoke_observation"] = {"resolved": resolved, "ranks": ranks,
@@ -512,7 +557,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
             print(f"  prompt: {o.prompt!r}", flush=True)
             print(f"  output: {text!r}", flush=True)
         produced = sum(len(t) for t in texts)
-        snapshot["load_stat_sha256"]()
+        view.check_unchanged()
         if not enforce_eager:
             graph_metrics["graph_smoke_observation"].update(
                 model_sha_after=model_sha,
@@ -522,7 +567,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
             model_dir=model_dir, spec=spec, enforce_eager=enforce_eager,
             args=args, prompt_ran=produced > 0,
             checkpoint_identity=checkpoint_identity,
-            check_load_unchanged=snapshot["load_stat_sha256"])
+            check_load_unchanged=view.check_unchanged)
         metrics = {"arm": arm, "generated_chars": produced,
                    "enforce_eager": enforce_eager,
                    "max_new_tokens": args.max_new_tokens}
@@ -536,23 +581,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
             "metrics": metrics,
             "checkpoint_identity": checkpoint_identity,
         }
-    except Exception as exc:
-        print(f"[validate] {arm} arm FAILED: {exc!r}", flush=True)
-        verdict = {
-            "passed": False,
-            "detail": f"{arm}: {type(exc).__name__}: {exc}",
-            "metrics": {"arm": arm, "enforce_eager": enforce_eager},
-        }
-        if snapshot is not None and checkpoint_identity is not None:
-            try:
-                snapshot["load_stat_sha256"]()
-            except (OSError, ValueError):
-                pass
-            else:
-                verdict["checkpoint_identity"] = checkpoint_identity
-        return verdict
     finally:
-        stack.close()
         # --both-arms holds two engines in one process otherwise; on a
         # unified-memory box the second load then profiles against a pool the
         # first one still owns.
@@ -570,10 +599,10 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
                 pass
 
 
-def _record_arm(args, model_dir: Path, spec: dict | None, verdict: dict) -> None:
+def _record_arm(args, model_dir: Path, spec: dict | None, verdict: dict) -> bool:
     """Close the matching `native_export.*` shipcard slot."""
     if not args.shipcard:
-        return
+        return True
     from .checkpoint_identity import parse_checkpoint_identity
     from .shipcard import fill_slot, git_provenance
     from .shipcard_slots import make_record
@@ -597,10 +626,14 @@ def _record_arm(args, model_dir: Path, spec: dict | None, verdict: dict) -> None
         )
         fill_slot(args.shipcard, slot, record)
     except (OSError, ValueError, KeyError) as exc:
-        fill_slot(args.shipcard, slot, None)
-        print(f"[shipcard] cleared {slot}: {exc}", flush=True)
-    else:
-        print(f"[shipcard] filled {slot} in {args.shipcard}", flush=True)
+        verdict["detail"] += f". Shipcard write failed for {slot}: {exc}"
+        try:
+            fill_slot(args.shipcard, slot, None)
+        except (OSError, ValueError, KeyError) as clear_exc:
+            verdict["detail"] += f". Shipcard clear failed: {clear_exc}"
+        return False
+    print(f"[shipcard] filled {slot} in {args.shipcard}", flush=True)
+    return True
 
 
 def main():
@@ -704,18 +737,13 @@ def main():
     spec = None
     if args.speculative_config:
         spec = json.loads(args.speculative_config)
-        # If caller omitted "model", default to the same checkpoint for
-        # draft-model style configs. MTP-family methods are the exception:
-        # their extra heads travel with the target checkpoint, and vLLM expects
-        # model to be absent/null so it can take the embedded-MTP path.
-        if "model" not in spec and not _speculative_config_uses_embedded_mtp(spec):
-            spec["model"] = str(model_dir)
         print(f"[validate] speculative config: {spec}", flush=True)
 
     verdicts = []
     for enforce_eager in arms:
         verdict = _run_arm(args, model_dir, spec, enforce_eager=enforce_eager)
-        _record_arm(args, model_dir, spec, verdict)
+        if not _record_arm(args, model_dir, spec, verdict):
+            verdict["passed"] = False
         verdicts.append(verdict)
 
     failed = [v for v in verdicts if not v["passed"]]

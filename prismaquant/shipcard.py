@@ -82,7 +82,9 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Iterable, Mapping
 
 from .source_read_plan import safetensors_prefix_length
@@ -439,9 +441,15 @@ def _hash_regular_in_dir_fd(
     return int(opened.st_size), digest.hexdigest(), sig
 
 
-def _aux_entries(dir_fd: int, root: Path, excluded: set[str], *,
-                 allow_symlinks: bool = False, prefix: str = ""):
-    """Yield ``(parent_fd, name, rel, stat)`` for every identity-bearing auxiliary file."""
+_WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".pqcb")
+
+
+def _is_load_evidence(name, rel):
+    return (name == SHIPCARD_FILENAME or name.startswith(".shipcard.")
+            or (rel == name and (_is_shipcard_stage_name(name) or is_route_census_evidence_file(name))))
+
+
+def _artifact_entries(dir_fd: int, *, allow_symlinks: bool = False, prefix: str = ""):
     dir_flags = (
         os.O_RDONLY
         | getattr(os, "O_CLOEXEC", 0)
@@ -449,22 +457,49 @@ def _aux_entries(dir_fd: int, root: Path, excluded: set[str], *,
         | (0 if allow_symlinks else getattr(os, "O_NOFOLLOW", 0))
     )
     for name in sorted(os.listdir(dir_fd)):
-        if not isinstance(name, str) or name in {".", ".."}:
-            continue
-        if not prefix and _is_shipcard_stage_name(name):
-            _require_not_shipcard_stage(root / name, root)
         rel = f"{prefix}/{name}" if prefix else name
-        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=allow_symlinks)
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=allow_symlinks)
+        except FileNotFoundError:
+            if _is_load_evidence(name, rel):
+                continue
+            raise
         if stat.S_ISDIR(st.st_mode):
+            yield dir_fd, name, rel, st
             child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
             try:
-                yield from _aux_entries(child_fd, root, excluded,
-                                        allow_symlinks=allow_symlinks, prefix=rel)
+                yield from _artifact_entries(child_fd, allow_symlinks=allow_symlinks, prefix=rel)
             finally:
                 os.close(child_fd)
-        elif stat.S_ISREG(st.st_mode) and name not in excluded and not is_route_census_evidence_file(rel) and (
-                PurePosixPath(name).suffix not in {".safetensors", ".pqcb"}):
+        elif stat.S_ISREG(st.st_mode):
+            if not allow_symlinks and prefix and name.endswith(_WEIGHT_SUFFIXES):
+                raise ValueError(f"nested weight container is unsupported: {rel}")
             yield dir_fd, name, rel, st
+        elif not allow_symlinks:
+            raise ValueError(f"checkpoint entry must be a regular file or real directory: {rel}")
+
+
+def _aux_entries(dir_fd: int, root: Path, excluded: set[str], *, allow_symlinks: bool = False):
+    for parent, name, rel, st in _artifact_entries(dir_fd, allow_symlinks=allow_symlinks):
+        _require_not_shipcard_stage(root / rel, root)
+        if (stat.S_ISREG(st.st_mode) and name not in excluded and not name.startswith(".shipcard.")
+                and not is_route_census_evidence_file(rel)
+                and not name.endswith((".safetensors", ".pqcb"))):
+            yield parent, name, rel, st
+
+
+def _load_entries(dir_fd: int):
+    for parent, name, rel, st in _artifact_entries(dir_fd):
+        if _is_load_evidence(name, rel):
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"excluded checkpoint entry must be a regular file: {rel}")
+            continue
+        yield parent, name, rel, st
+
+
+def _load_signatures(dir_fd: int):
+    return {rel: stat_signature(st) for _, _, rel, st in _load_entries(dir_fd)
+            if stat.S_ISREG(st.st_mode)}
 
 
 def _walk_dir_fd_auxiliary(
@@ -528,7 +563,7 @@ def _auxiliary_files(root: Path, excluded: set[str]):
     for path in sorted(root.rglob("*")):
         _require_not_shipcard_stage(path, root)
         if (not (path.parent == root and is_route_census_evidence_file(path.name))
-                and path.is_file() and path.name not in excluded
+                and path.is_file() and path.name not in excluded and not path.name.startswith(".shipcard.")
                 and path.suffix not in {".safetensors", ".pqcb"}):
             yield path
 
@@ -704,7 +739,7 @@ def _reference_model_sha(
         if frozen_files is not None:
             for rel, info in sorted(frozen_files.items()):
                 name = PurePosixPath(rel).name
-                if (name in excluded or is_route_census_evidence_file(rel)
+                if (name in excluded or name.startswith(".shipcard.") or is_route_census_evidence_file(rel)
                         or PurePosixPath(name).suffix in {".safetensors", ".pqcb"}):
                     continue
                 if rel in absent_auxiliary:
@@ -757,6 +792,9 @@ def _weight_filenames_in_dir_fd(
     frozen_files: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[str, list[str]]:
     if frozen_files is not None:
+        for rel in frozen_files:
+            if "/" in rel and rel.endswith(_WEIGHT_SUFFIXES):
+                raise ValueError(f"nested weight container is unsupported: {rel}")
         entries = sorted(rel for rel in frozen_files if "/" not in rel)
     else:
         entries = sorted(name for name in os.listdir(directory_fd) if isinstance(name, str))
@@ -804,11 +842,11 @@ def _weight_content_sha256_from_dir_fd(
     frozen_files: Mapping[str, Mapping[str, Any]] | None = None,
     allow_symlinks: bool = False,
     require_weight_manifest: bool = False,
+    verify_weight_content: bool = False,
 ) -> tuple[str | None, dict[str, tuple[Any, ...]]]:
     kind, names = _weight_filenames_in_dir_fd(directory_fd, frozen_files=frozen_files)
     if not names:
         return None, {}
-    verified_manifest: Mapping[str, Any] | None = None
     raw_stats: dict[str, tuple[int, int, int, int, int]] = {}
     if frozen_files is not None:
         frozen_manifest = {
@@ -845,7 +883,8 @@ def _weight_content_sha256_from_dir_fd(
             for name in names
         }
     else:
-        if kind == "safetensors":
+        existing = None
+        if kind == "safetensors" or verify_weight_content:
             existing = read_weight_content_manifest(
                 root, dir_fd=directory_fd, allow_symlinks=allow_symlinks
             )
@@ -853,36 +892,21 @@ def _weight_content_sha256_from_dir_fd(
                 raise ValueError(
                     "artifact carries no exact weight content manifest; re-attest and replay measurements"
                 )
-            if existing is not None:
-                if observed_weight_content is not None:
-                    if observed_weight_content != existing:
-                        raise ValueError(
-                            "observed weight content differs from the immutable export manifest"
-                        )
-                    verified_manifest = existing
-                elif card is not None:
-                    raw_stats = assert_weight_stat_attestation(
-                        card,
-                        root,
-                        _dir_fd=directory_fd,
-                        allow_symlinks=allow_symlinks,
-                        _return_signatures=True,
-                    ) or {}
-                    verified_manifest = existing
-                else:
-                    hashed, raw_stats = _hash_weight_files_from_dir_fd(
-                        directory_fd, names, where=where, allow_symlinks=allow_symlinks
-                    )
-                    if hashed != existing:
-                        raise ValueError(
-                            "weight content differs from the immutable export manifest"
-                        )
-                    verified_manifest = hashed
-        if verified_manifest is None:
-            hashed, raw_stats = _hash_weight_files_from_dir_fd(
+        if verify_weight_content or existing is None or (observed_weight_content is None and card is None):
+            verified_manifest, raw_stats = _hash_weight_files_from_dir_fd(
                 directory_fd, names, where=where, allow_symlinks=allow_symlinks
             )
-            verified_manifest = hashed
+            if existing is not None and verified_manifest != existing:
+                raise ValueError("weight content differs from the immutable export manifest")
+        elif observed_weight_content is not None:
+            if observed_weight_content != existing:
+                raise ValueError("observed weight content differs from the immutable export manifest")
+            verified_manifest = existing
+        else:
+            raw_stats = assert_weight_stat_attestation(
+                card, root, _dir_fd=directory_fd, allow_symlinks=allow_symlinks, _return_signatures=True,
+            ) or {}
+            verified_manifest = existing
         if not raw_stats:
             for name in names:
                 try:
@@ -919,12 +943,16 @@ def open_checkpoint_snapshot(
     compute_legacy_scopes: bool = False,
     allow_symlinks: bool = False,
     allow_identity_error: bool = False,
+    verify_weight_content: bool = False,
 ):
     """Hold one open directory descriptor across verification with zero ``/proc/self/fd`` reads."""
     root = Path(model_dir)
     opened_root = root.resolve(strict=True) if allow_symlinks else root
     directory_fd, root_identity = _open_artifact_directory(opened_root)
     try:
+        if verify_weight_content and (frozen_files is not None or allow_symlinks):
+            raise ValueError("direct weight verification requires a real checkpoint directory")
+        load_files = _load_signatures(directory_fd) if verify_weight_content else None
         cfg_entry = _read_top_file_bytes(
             opened_root,
             "config.json",
@@ -975,6 +1003,7 @@ def open_checkpoint_snapshot(
         weight_stats: dict[str, tuple[Any, ...]] = {}
         identity_signatures: dict[str, tuple[int, int, int, int, int]] = {}
         accepted: tuple[str, ...] = ()
+        load_content_sha256 = None
         try:
             weight_content_sha256, weight_stats = _weight_content_sha256_from_dir_fd(
                 directory_fd,
@@ -985,6 +1014,7 @@ def open_checkpoint_snapshot(
                 frozen_files=frozen_files,
                 allow_symlinks=allow_symlinks,
                 require_weight_manifest=require_weight_manifest,
+                verify_weight_content=verify_weight_content,
             )
             prehashed: dict[str, tuple[int, str]] = {}
             absent_set: set[str] = set()
@@ -1015,8 +1045,21 @@ def open_checkpoint_snapshot(
                     absent_auxiliary=frozenset(absent_set),
                     signatures=identity_signatures,
                 )
-                for index, scope in enumerate(scopes)
+                for scope in scopes
             )
+            if load_files is not None:
+                supplemental = {}
+                for parent, name, rel, st in _load_entries(directory_fd):
+                    if stat.S_ISREG(st.st_mode) and rel not in weight_stats and (
+                        rel not in identity_signatures or rel == "quant_config.json"
+                    ):
+                        size, digest, sig = _hash_regular_in_dir_fd(parent, name, where=str(root))
+                        if load_files.get(rel) != sig:
+                            raise ValueError(f"{rel} changed while hashing the load files")
+                        supplemental[rel] = (size, digest)
+                load_content_sha256 = canonical_json_sha256(
+                    [accepted[0], weight_content_sha256, supplemental], where="checkpoint load content"
+                )
         except Exception as exc:
             if not allow_identity_error:
                 raise
@@ -1117,6 +1160,8 @@ def open_checkpoint_snapshot(
                                 drift.append(
                                     f"{root}: weight container {wname!r} changed during snapshot"
                                 )
+            if load_files is not None and _load_signatures(directory_fd) != load_files:
+                drift.append(f"{root}: load files changed during snapshot")
             return drift
 
         def read_artifact_file(name: str) -> bytes:
@@ -1139,23 +1184,105 @@ def open_checkpoint_snapshot(
             "root_identity": root_identity,
             "dir_fd": directory_fd,
             "identity_error": identity_error,
+            "load_content_sha256": load_content_sha256,
+            "load_signatures": load_files,
             "check_unchanged": check_unchanged,
             "load_stat_sha256": lambda: _load_stat_sha256(
-                root_identity, identity_signatures, weight_stats, manifest_stat, check_unchanged,
+                root_identity,
+                load_files if load_files is not None else [identity_signatures, weight_stats, manifest_stat],
+                check_unchanged,
             ),
         }
     finally:
         os.close(directory_fd)
 
 
-def _load_stat_sha256(root_identity, identity_stats, weight_stats, manifest_stat, check_unchanged):
+def _load_stat_sha256(root_identity, load_files, check_unchanged):
     """Bind the file identities seen before a load and refuse later changes."""
     drift = check_unchanged()
     if drift:
         raise ValueError(drift[0])
-    return canonical_json_sha256(
-        [root_identity, identity_stats, weight_stats, manifest_stat], where="checkpoint load stats"
-    )
+    return _load_signatures_sha256(root_identity, load_files)
+
+
+def _load_signatures_sha256(root_identity, load_files):
+    return canonical_json_sha256([root_identity, load_files], where="checkpoint load stats")
+
+
+def _check_load_directory(path: Path, identity):
+    current = path.lstat()
+    if not stat.S_ISDIR(current.st_mode) or identity != {
+        "device": current.st_dev, "inode": current.st_ino,
+    }:
+        raise ValueError(f"checkpoint directory changed during snapshot: {path}")
+
+
+def load_view_stat_sha256(path: Path, identity) -> str:
+    """Verify the live directory identity and return its current file stat digest."""
+    if not path.is_absolute() or any(parent.is_symlink() for parent in path.parents):
+        raise ValueError(f"load view must have an absolute path through real directories: {path}")
+    fd, opened = _open_artifact_directory(path)
+    try:
+        if opened != identity:
+            raise ValueError(f"load view directory identity differs: {path}")
+        signatures = _load_signatures(fd)
+        _check_load_directory(path, identity)
+        return _load_signatures_sha256(identity, signatures)
+    finally:
+        os.close(fd)
+
+
+@dataclass(frozen=True)
+class VerifiedLoadView:
+    path: Path
+    snapshot: Mapping[str, Any]
+    source_stat_sha256: str
+    check_unchanged: Callable[[], None]
+
+
+@contextmanager
+def open_verified_load_view(model_dir: str | os.PathLike, *, require_weight_manifest: bool = False):
+    """Hold a private hardlink view for the engine and verify the bytes it can load."""
+    source = Path(model_dir).absolute()
+    source_fd, source_identity = _open_artifact_directory(source)
+    try:
+        root = source.parent.resolve(strict=True) / source.name
+        _check_load_directory(root, source_identity)
+        with ExitStack() as stack:
+            path = root
+            if not (os.path.ismount(root) and os.fstatvfs(source_fd).f_flag & os.ST_RDONLY):
+                parent = Path(os.environ.get("PQ_LOAD_VIEW_DIR") or root.parent).resolve(strict=True)
+                if parent.is_relative_to(root) or parent.stat().st_dev != source_identity["device"]:
+                    raise ValueError("load view parent must be outside the checkpoint on the same device")
+                path = Path(stack.enter_context(TemporaryDirectory(prefix=".pq-load-view-", dir=parent)))
+                dest_fd, _ = _open_artifact_directory(path)
+                try:
+                    for parent_fd, name, rel, st in _load_entries(source_fd):
+                        if stat.S_ISDIR(st.st_mode):
+                            os.mkdir(rel, 0o700, dir_fd=dest_fd)
+                        else:
+                            os.link(name, rel, src_dir_fd=parent_fd, dst_dir_fd=dest_fd,
+                                    follow_symlinks=False)
+                finally:
+                    os.close(dest_fd)
+
+            snapshot = stack.enter_context(open_checkpoint_snapshot(
+                path, require_weight_manifest=require_weight_manifest, verify_weight_content=True,
+            ))
+            source_files = snapshot["load_signatures"]
+            source_stat_sha256 = _load_signatures_sha256(source_identity, source_files)
+
+            def check_unchanged():
+                snapshot["load_stat_sha256"]()
+                _check_load_directory(source, source_identity)
+                if _load_signatures(source_fd) != source_files:
+                    raise ValueError(f"{root}: load files changed during snapshot")
+
+            check_unchanged()
+            yield VerifiedLoadView(path, snapshot, source_stat_sha256, check_unchanged)
+            check_unchanged()
+    finally:
+        os.close(source_fd)
 
 
 def snapshot_checkpoint_identity(
@@ -2664,7 +2791,9 @@ def fill_rank_slot(args, slot, lane, paths, make, not_verified, refused) -> int:
                   file=sys.stderr)
             return EXIT_NOT_VERIFIED
     try:
-        with open_checkpoint_snapshot(model_dir, card=card) as snapshot:
+        with open_checkpoint_snapshot(
+            model_dir, card=card, verify_weight_content=slot == "route.sweep",
+        ) as snapshot:
             record = make(rows, card=card, checkpoint_snapshot=snapshot)
             drift = snapshot["check_unchanged"]()
             if drift:

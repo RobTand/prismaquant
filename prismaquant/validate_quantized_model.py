@@ -908,7 +908,7 @@ def _fill_shipcard(args, rep: ValidationReport) -> bool:
         identity = parse_checkpoint_identity(rep.checkpoint_identity)
         if not model_dir or identity["model_sha"] != card.get("model_sha"):
             raise ValueError("validation report checkpoint differs from the shipcard")
-        with open_checkpoint_snapshot(model_dir, card=card) as snapshot:
+        with open_checkpoint_snapshot(model_dir, verify_weight_content=True) as snapshot:
             problems = _checkpoint_digest_problems(
                 "ship_gate", identity, snapshot, require_weight_binding=True,
             ) + snapshot["check_unchanged"]()
@@ -1039,7 +1039,7 @@ def main(argv=None, *, verify_checkpoint=None) -> int:
             if not model_dir or args.serve_manifest is None:
                 raise ValueError("--shipcard requires a local checkpoint and --serve-manifest")
             manifest = json.loads(args.serve_manifest.read_bytes())
-            with open_checkpoint_snapshot(model_dir, card=card) as snapshot:
+            with open_checkpoint_snapshot(model_dir, verify_weight_content=True) as snapshot:
                 check = partial(verify_checkpoint, manifest, model_dir=model_dir, checkpoint_snapshot=snapshot)
                 rep = run_validation(args.base_url, args.model_name, **options, verify_checkpoint=check)
         else:

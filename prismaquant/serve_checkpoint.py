@@ -4,20 +4,46 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
+import subprocess
 import sys
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 
 from .checkpoint_identity import checkpoint_identity_from_snapshot
-from .shipcard import load_shipcard, open_checkpoint_snapshot
+from .shipcard import load_view_stat_sha256, open_verified_load_view
 
 CHECKPOINT_LOAD_ENV = "PQ_CHECKPOINT_LOAD"
+FORBIDDEN_LOAD_ENV_VARS = (
+    "VLLM_MODEL_REDIRECT_PATH", "VLLM_USE_MODELSCOPE", "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
+    "VLLM_LORA_RESOLVER_CACHE_DIR", "VLLM_LORA_RESOLVER_HF_REPO_LIST", "VLLM_TEST_FORCE_LOAD_FORMAT",
+)
+FORBIDDEN_LOAD_FLAGS = (
+    "--model", "--config", "--config-format", "--hf-config-path", "--hf-overrides",
+    "--load-format", "--revision", "--code-revision", "--tokenizer", "--tokenizer-revision",
+    "--tokenizer-mode", "--download-dir", "--model-loader-extra-config", "--lora-modules",
+    "--enable-lora", "--qlora-adapter-name-or-path", "--override-neuron-config",
+    "--model-weights", "--generation-config", "--weight-transfer-config",
+    "--speculative-config", "--spec-model", "--spec-method", "--spec-tokens", "-sc",
+)
 
 
-def checkpoint_load_binding(snapshot):
+def check_load_environment(environment):
+    for name in FORBIDDEN_LOAD_ENV_VARS:
+        if environment.get(name):
+            raise ValueError(f"checkpoint load override is forbidden: {name}")
+
+
+def checkpoint_load_binding(view):
+    snapshot = view.snapshot
     return {
         "checkpoint_identity": checkpoint_identity_from_snapshot(snapshot),
         "stat_sha256": snapshot["load_stat_sha256"](),
+        "load_view_root": str(view.path),
+        "load_view_dir_identity": snapshot["root_identity"],
+        "source_stat_sha256": view.source_stat_sha256,
+        "load_content_sha256": snapshot["load_content_sha256"],
     }
 
 
@@ -36,23 +62,72 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, ch
     if session_error is not None:
         raise ValueError(session_error)
     pids = [row["pid"] for row in manifest["processes"]]
-    env = server_environment_snapshot(pids, names=(CHECKPOINT_LOAD_ENV,))
+    env = server_environment_snapshot(pids, names=(CHECKPOINT_LOAD_ENV, *FORBIDDEN_LOAD_ENV_VARS))
+    for process in env["processes"]:
+        check_load_environment(process["values"])
     raw = (env["values"] or {}).get(CHECKPOINT_LOAD_ENV)
     if not env["consistent"] or raw is None:
         raise ValueError("serve has no engine-load checkpoint binding; use python -m prismaquant.serve_checkpoint")
     binding = json.loads(raw)
-    if binding != checkpoint_load_binding(checkpoint_snapshot):
+    if not isinstance(binding, dict) or not isinstance(binding.get("load_view_root"), str):
+        raise ValueError("serve has no verified load view")
+    identity = checkpoint_identity_from_snapshot(checkpoint_snapshot)
+    if (binding.get("checkpoint_identity") != identity
+            or binding.get("load_content_sha256") != checkpoint_snapshot["load_content_sha256"]
+            or binding.get("source_stat_sha256") != checkpoint_snapshot["load_stat_sha256"]()):
         raise ValueError("live engine-load checkpoint identity or file stats differ from the artifact")
-    identity = binding["checkpoint_identity"]
+    view_root = Path(binding["load_view_root"])
+    view_identity = binding.get("load_view_dir_identity")
+    view_stats = load_view_stat_sha256(view_root, view_identity)
+    if view_stats != binding.get("stat_sha256"):
+        raise ValueError("live load view file stats differ from the engine-load binding")
     if "checkpoint_identity" in manifest and manifest["checkpoint_identity"] != identity:
         raise ValueError("serve manifest checkpoint identity differs from the live engine-load binding")
     live = query_models_endpoint_binding(base_url, expected_served_model=model_name)
     live_identity = models_endpoint_binding_identity(live)
-    if Path(live_identity["model"]["root"]).resolve() != Path(model_dir).resolve():
-        raise ValueError("live /v1/models root differs from the checkpoint directory")
+    live_root = Path(live_identity["model"]["root"])
+    if live_root != view_root:
+        try:
+            if load_view_stat_sha256(live_root, view_identity) != view_stats:
+                raise ValueError("file stats differ")
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"live /v1/models root differs from the verified load view: {exc}") from exc
     if live_identity != models_endpoint_binding_identity(manifest.get("models_endpoint_binding")):
         raise ValueError("live /v1/models binding differs from the serve manifest")
     return identity
+
+
+def _serve(model, vllm_args, env):
+    process = pending = None
+    starting = False
+
+    def forward(signum, _frame):
+        nonlocal pending
+        if process is not None:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signum)
+        elif starting:
+            pending = signum
+        else:
+            raise SystemExit(128 + signum)
+
+    handlers = {sig: signal.signal(sig, forward) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with open_verified_load_view(model) as view:
+            env[CHECKPOINT_LOAD_ENV] = json.dumps(checkpoint_load_binding(view))
+            starting = True
+            process = subprocess.Popen(
+                ["vllm", "serve", str(view.path), *vllm_args], env=env, start_new_session=True,
+            )
+            starting = False
+            with process:
+                if pending is not None:
+                    forward(pending, None)
+                code = process.wait()
+        return 128 - code if code < 0 else code
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
 
 
 def main(argv=None):
@@ -65,21 +140,22 @@ def main(argv=None):
     parser.add_argument("model", type=Path)
     parser.add_argument("vllm_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
-    load_overrides = {"--model", "--config", "--hf-config-path", "--hf-overrides", "--load-format"}
     for arg in args.vllm_args:
         flag = arg.partition("=")[0]
-        option = flag.partition(".")[0].replace("_", "-")
-        if option.startswith("--") and len(option) > 2 and any(
-            override.startswith(option) for override in load_overrides
+        option = flag.partition(".")[0].removesuffix("+").replace("_", "-")
+        if option in FORBIDDEN_LOAD_FLAGS or (
+            option.startswith("--") and len(option) > 2
+            and any(override.startswith(option) for override in FORBIDDEN_LOAD_FLAGS)
         ):
             parser.error(f"checkpoint load override is forbidden: {flag}")
-    model = args.model.resolve(strict=True)
-    card_path = model / "shipcard.json"
-    card = load_shipcard(card_path) if card_path.is_file() else None
-    with open_checkpoint_snapshot(model, card=card) as snapshot:
-        binding = checkpoint_load_binding(snapshot)
-    os.execvpe("vllm", ["vllm", "serve", str(model), *args.vllm_args],
-               {**os.environ, CHECKPOINT_LOAD_ENV: json.dumps(binding)})
+    env = dict(os.environ)
+    try:
+        check_load_environment(env)
+        for name in FORBIDDEN_LOAD_ENV_VARS:
+            env.pop(name, None)
+        return _serve(args.model, args.vllm_args, env)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":
