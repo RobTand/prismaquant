@@ -124,7 +124,17 @@ def _slot_records(model_dir, model_sha):
                 metrics=_GOLD_METRICS.get(slot) if is_gold else None,
                 serve_fingerprint=_FAKE_FINGERPRINT if is_gold else None,
                 git_commit=_FAKE_COMMIT if is_gold else None)
+        if slot in GOLD_SLOTS:
+            record.update(_digests(model_dir))
         yield slot, record
+
+
+def _digests(model_dir):
+    """The content digests a gold producer stamps from the artifact it measured."""
+    from prismaquant.shipcard import snapshot_checkpoint_identity
+    from prismaquant.shipcard_slots import _snapshot_digests
+
+    return _snapshot_digests(snapshot_checkpoint_identity(model_dir))
 
 
 def _fill_all(path, model_sha):
@@ -452,6 +462,8 @@ def test_shipcard_fixed_reservation_survives_every_slot_fill(tmp_path):
                 serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
                 git_commit=(_FAKE_COMMIT if is_gold else None),
             )
+        if is_gold:
+            record.update(_digests(model_dir))
         fill_slot(path, slot, record)
         assert path.stat().st_size == SHIPCARD_RESERVED_BYTES
 
@@ -610,7 +622,8 @@ def test_gold_slots_refuse_spec_decode_states(tmp_path, spec, expected):
         slot="gold.kl", tool="test", passed=True,
         model_sha=compute_model_sha(model_dir), spec_decode_detected=spec,
         metrics=_GOLD_METRICS["gold.kl"],
-        serve_fingerprint=_FAKE_FINGERPRINT, git_commit=_FAKE_COMMIT))
+        serve_fingerprint=_FAKE_FINGERPRINT, git_commit=_FAKE_COMMIT,
+        extra=_digests(model_dir)))
 
     problems = verify(load_shipcard(path), model_dir=model_dir)
     assert len(problems) == 1
@@ -792,11 +805,16 @@ def test_cli_verify_exit_codes(tmp_path, capsys):
 
 
 def test_cli_fill_from_a_gold_result_json(tmp_path, capsys):
+    from prismaquant.shipcard import snapshot_checkpoint_identity
+
     model_dir = _artifact(tmp_path)
     path = _open_card(tmp_path, model_dir)
+    snap = snapshot_checkpoint_identity(model_dir)
     result = tmp_path / "kl_student.json"
     result.write_text(json.dumps({
         "model": str(model_dir),
+        "model_sha": snap["model_sha"],
+        "weight_content_sha256": snap["weight_content_sha256"],
         "kl_confident_mean": 0.0143,
         "kl_mean": 0.0201,
         "n_samples": 8,

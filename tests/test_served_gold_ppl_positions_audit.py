@@ -18,12 +18,49 @@ def ppl_inputs(tmp_path_factory):
     artifact = tmp_path_factory.mktemp("ppl_inputs")
     (artifact / "config.json").write_text('{"vocab_size":2}')
     (artifact / "tokenizer.json").write_text('{"audit_tokenizer_double":true}')
-    manifest = dict(schema=gold.SERVE_MANIFEST_SCHEMA, served_model_name="tiny",
-                    speculative_config=None, quantization="compressed-tensors",
-                    performance_stack_fingerprint="7f2fd008ce6b77071cbeebec61a27f284af0b3628a9977648ac73b237ca7507b",
-                    serve_fingerprint="81037d5b721c35587040c090a0906b2688dfa579ccea89553933470d7be4d585")
+    ckpt_id = gold.checkpoint_identity(artifact)
+    models_identity = {
+        "response_object": "list",
+        "model_count": 1,
+        "model": {
+            "id": "tiny", "object": "model", "owned_by": "vllm",
+            "root": str(artifact), "max_model_len": 4096,
+        },
+    }
+    listener = {
+        "schema": "prismaquant.server_listener_binding/1",
+        "base_url": "http://audit.invalid",
+        "launch_host": "0.0.0.0",
+        "launch_port": 80,
+        "listeners": [{"address": "0.0.0.0", "port": 80}],
+    }
+    host_id = {"hostname": "audit-host", "boot_id": "audit-boot-id"}
+    manifest = dict(
+        schema=gold.SERVE_MANIFEST_SCHEMA,
+        served_model_name="tiny",
+        speculative_config=None,
+        quantization="compressed-tensors",
+        host_identity=host_id,
+        gpu_uuid=None,
+        processes=[],
+        listener_binding=listener,
+        checkpoint_identity=ckpt_id,
+        models_endpoint_binding={
+            "schema": "prismaquant.server_models_endpoint_binding/1",
+            "canonical_identity_sha256": gold._canonical_sha256(models_identity),
+            **models_identity,
+        },
+        serve_session_id=gold._canonical_sha256({
+            "host_identity": host_id,
+            "gpu_uuid": None,
+            "process_identity_sha256": [],
+            "listener": listener,
+        }),
+        performance_stack_fingerprint="7f2fd008ce6b77071cbeebec61a27f284af0b3628a9977648ac73b237ca7507b",
+        serve_fingerprint="81037d5b721c35587040c090a0906b2688dfa579ccea89553933470d7be4d585",
+    )
     (artifact / "serve_manifest.json").write_text(json.dumps(manifest))
-    corpus = artifact / "corpus.txt"
+    corpus = tmp_path_factory.mktemp("ppl_corpus") / "corpus.txt"
     corpus.write_text("zero one zero one zero one zero one")
     return artifact, corpus
 
@@ -32,10 +69,17 @@ def ppl_inputs(tmp_path_factory):
 def endpoint(ppl_inputs, tmp_path, monkeypatch):
     artifact, corpus = ppl_inputs
     state = SimpleNamespace(defect=None, requests=[], output=tmp_path / "ppl.json")
+    # The live-session check (PID namespace + socket inode) is covered by
+    # test_measure_served_gold.py; this audit is about scored positions.
+    monkeypatch.setattr(gold, "verify_live_listener_session", lambda manifest, *, base_url: None)
+    model_row = {
+        "id": "tiny", "object": "model", "created": 1700000001,
+        "root": str(artifact), "owned_by": "vllm", "max_model_len": 4096,
+    }
 
     def get(url, **kwargs):
         assert url == "http://audit.invalid/v1/models"
-        return SimpleNamespace(json=lambda: {"data": [{"id": "tiny"}]})
+        return SimpleNamespace(json=lambda: {"data": [dict(model_row)]})
 
     def urlopen(url, **kwargs):
         assert url == "http://audit.invalid/metrics"

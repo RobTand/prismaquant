@@ -12,7 +12,9 @@ RobTand/prismaquant#121 -- so the fixtures are a measurement, not a mock.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import os
 import pathlib
 
 import pytest
@@ -27,18 +29,37 @@ from prismaquant.shipcard import (
     GOLD_SLOTS,
     REQUIRED_SLOTS,
     ROUTE_HISTOGRAM_SCHEMA,
+    SHIPCARD_RESERVED_BYTES,
     UNIFORM_CONTROL_SLOT,
+    WEIGHT_CONTENT_MANIFEST_SCHEMA,
     assert_weight_stat_attestation,
+    open_checkpoint_snapshot,
     open_shipcard,
     compute_model_sha,
     fill_slot,
     load_shipcard,
     required_slots,
+    snapshot_checkpoint_identity,
     uniform_control_summary,
     verify,
+    verify_with_resolved_slots,
     write_shipcard,
 )
-from prismaquant.shipcard_slots import make_record, make_uniform_control_record
+from prismaquant.shipcard_slots import (
+    UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA,
+    expected_native_extension_status,
+    _decode_manifest_gzip_b64,
+    _encode_manifest_gzip_b64,
+    _gunzip_manifest_bytes,
+    _parse_serving_manifest_bytes,
+    _performance_stack_fingerprint,
+    _snapshot_digests,
+    _serve_manifest_fingerprint,
+    make_gold_record,
+    make_record,
+    make_uniform_control_record,
+    verify_gold_record,
+)
 from prismaquant.shipcard_cli import main as shipcard_cli
 from prismaquant.tessera_shipcard import ROUTE_CENSUS_SLOT, make_route_census_record
 from prismaquant import validate_quantized_model as vqm
@@ -59,8 +80,48 @@ from prismaquant.validate_quantized_model import (
 from tools.publish_artifact import check_shipcard, main as publish_cli
 from graph_lane_fixtures import synthetic_graph_lane
 
-_FAKE_FINGERPRINT = "f" * 64
-_CONTROL_FINGERPRINT = "e" * 64
+def _signed_serve_manifest(
+    session_id: str = "cand-sess",
+    *,
+    extra: dict | None = None,
+    **overrides,
+) -> dict:
+    manifest = {
+        "schema": "prismaquant.serve_manifest/1",
+        "image": "vllm-tessera@sha256:" + "d" * 64,
+        "gpu_name": "GB10",
+        "gpu_uuid": "gpu-0",
+        "gpu_count": 1,
+        "driver_version": "595.84",
+        "compute_capability": "12.1",
+        "gpu_compute_capabilities": ["12.1"],
+        "package_versions": {"vllm": "0.19.0"},
+        "vllm_compilation_provenance": {"source": "pinned"},
+        "resident_extensions": ["tessera.so"],
+        "residency_readable": True,
+        "normalized_performance_argv": ["vllm", "serve", "<arm>"],
+        "server_process_environment": {"values": {"OMP_NUM_THREADS": "1"}},
+        "listener_binding": {
+            "base_url": "http://127.0.0.1:8000",
+            "launch_host": "127.0.0.1",
+            "launch_port": "8000",
+        },
+        "serve_session_id": session_id,
+    }
+    if extra is not None:
+        manifest["extra"] = extra
+    manifest.update(overrides)
+    manifest["native_extension_status"] = list(
+        expected_native_extension_status(manifest["resident_extensions"]).values())
+    manifest["performance_stack_fingerprint"] = _performance_stack_fingerprint(manifest)
+    manifest["serve_fingerprint"] = _serve_manifest_fingerprint(manifest)
+    return manifest
+
+
+_CAND_SM = _signed_serve_manifest("cand-sess")
+_CTRL_SM = _signed_serve_manifest("ctrl-sess")
+_FAKE_FINGERPRINT = _CAND_SM["serve_fingerprint"]
+_CONTROL_FINGERPRINT = _CTRL_SM["serve_fingerprint"]
 _FAKE_COMMIT = "a" * 40
 _CONTROL_SHA = "b" * 64
 
@@ -83,6 +144,7 @@ def _no_current_scoped_table(monkeypatch):
     """
     import prismaquant.tessera_route_receipt as receipt
     import prismaquant.tessera_route_trace_gate as trace_gate
+    import prismaquant.tessera_shipcard as ts
 
     def _absent():
         raise ModuleNotFoundError("No module named 'tessera'", name="tessera")
@@ -95,6 +157,7 @@ def _no_current_scoped_table(monkeypatch):
     monkeypatch.setattr(trace_gate, "load_trace_contract", lambda: (
         {"sm_121": {"TESSERA_BF16_K1": "bf16_unquantized"}},
         {"TESSERA_BF16_K1": {"family": "TESSERA_BF16_K1", "grid": "BF16"}}))
+    monkeypatch.setattr(ts, "check_uniform_control_dominance", lambda *a, **k: None)
 
 #: The receipt's own arms: allocated 0.3485 against the byte-matched uniform
 #: 0.1746, 1.9959908361970216x, control 65.1 ppm the fatter arm.
@@ -148,26 +211,95 @@ def _block(*, candidate=_ALLOCATED_KL, control=_CONTROL_KL, measured=True):
     return block
 
 
-def _gold_metrics(candidate_kl):
+_TEACHER_SHA = "1" * 64
+_CORPUS_SHA = "2" * 64
+
+
+def _weight_sha(raw: bytes, filename: str = "model-00001-of-00001.safetensors") -> str:
+    payload = {
+        "schema": WEIGHT_CONTENT_MANIFEST_SCHEMA,
+        "algorithm": "sha256",
+        "files": {filename: {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}},
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+
+_DEFAULT_CAND_WSHA = _weight_sha(b"weights of exported")
+_DEFAULT_CTRL_WSHA = _weight_sha(b"weights of control")
+
+
+_DEFAULT_CAND_ROLES = [{"tensor": "model.layers.0.mlp.down_proj.weight", "rows": 107520, "cols": 4096, "grid": "E4M3", "q256": 1005, "wire_bytes": 220215296}]
+_DEFAULT_CTRL_ROLES = [{**_DEFAULT_CAND_ROLES[0], "q256": 1006, "wire_bytes": 220229632}]
+
+
+def _manifest_payload(roles):
+    return json.dumps({"modules": {"model.layers.0.mlp": {"roles": roles}}, "totals": {"quantized_params": sum(r["rows"] * r["cols"] for r in roles)}}).encode()
+
+def _sha256(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+def _write_manifest(model_dir, *, roles):
+    raw = _manifest_payload(roles); (model_dir / "tessera_serving_manifest.json").write_bytes(raw)
+    return _sha256(raw)
+
+_DEFAULT_CTRL_RAW = _manifest_payload(_DEFAULT_CTRL_ROLES)
+_DEFAULT_CAND_MSHA, _DEFAULT_CTRL_MSHA = _sha256(_manifest_payload(_DEFAULT_CAND_ROLES)), _sha256(_DEFAULT_CTRL_RAW)
+_DEFAULT_CTRL_GZIP = _encode_manifest_gzip_b64(_DEFAULT_CTRL_RAW)
+
+
+def _gold_metrics(
+    candidate_kl,
+    *,
+    weight_sha=_DEFAULT_CAND_WSHA,
+    manifest_sha=_DEFAULT_CAND_MSHA,
+    serve_manifest=None,
+):
+    sm = copy.deepcopy(_CAND_SM if serve_manifest is None else serve_manifest)
+    kl_metrics = {
+        "kl_mean": candidate_kl,
+        "kl_confident_mean": candidate_kl * 0.95,
+        "n_positions": 4088,
+        "n_samples": 8,
+        "seqlen": 512,
+        "score_positions": "all",
+        "teacher_payload_sha256": _TEACHER_SHA,
+        "corpus_sha256": _CORPUS_SHA,
+        "serve_manifest": sm,
+        "performance_stack_fingerprint": sm["performance_stack_fingerprint"],
+    }
+    if weight_sha is not None:
+        kl_metrics["weight_content_sha256"] = weight_sha
+    if manifest_sha is not None:
+        kl_metrics["tessera_serving_manifest_sha256"] = manifest_sha
     return {
-        "gold.kl": {
-            "kl_mean": candidate_kl,
-            "kl_confident_mean": candidate_kl * 0.95,
-            "n_positions": 4088,
-            "n_samples": 8,
-            "seqlen": 512,
-            "score_positions": "all",
-        },
+        "gold.kl": kl_metrics,
         "gold.ppl": {"ppl": 8.33, "mean_nll": 2.12, "n_tokens_scored": 8192},
+    }
+
+def _default_binding():
+    return {
+        "schema": UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA,
+        "candidate_manifest_sha256": _DEFAULT_CAND_MSHA,
+        "control_manifest_sha256": _DEFAULT_CTRL_MSHA,
+        "candidate_weight_content_sha256": _DEFAULT_CAND_WSHA,
+        "control_weight_content_sha256": _DEFAULT_CTRL_WSHA,
+        "control_manifest_gzip_b64": _DEFAULT_CTRL_GZIP,
+        "control_grid": "E4M3",
+        "control_q256": 1006,
+        "control_shape_multiset": [[107520, 4096, 1]],
+        "control_dominated_by": None,
     }
 
 
 def _control_arm(control_kl=_CONTROL_KL, **overrides):
+    sm = copy.deepcopy(_CTRL_SM)
     arm = {
         "tool": "test",
         "model_sha": _CONTROL_SHA,
         "git_commit": _FAKE_COMMIT,
-        "serve_fingerprint": _CONTROL_FINGERPRINT,
+        "serve_fingerprint": sm["serve_fingerprint"],
         "spec_decode_detected": False,
         "metrics": {
             "kl_mean": control_kl,
@@ -176,6 +308,12 @@ def _control_arm(control_kl=_CONTROL_KL, **overrides):
             "n_samples": 8,
             "seqlen": 512,
             "score_positions": "all",
+            "weight_content_sha256": _DEFAULT_CTRL_WSHA,
+            "tessera_serving_manifest_sha256": _DEFAULT_CTRL_MSHA,
+            "teacher_payload_sha256": _TEACHER_SHA,
+            "corpus_sha256": _CORPUS_SHA,
+            "serve_manifest": sm,
+            "performance_stack_fingerprint": sm["performance_stack_fingerprint"],
         },
     }
     metrics = overrides.pop("metrics", None)
@@ -185,7 +323,7 @@ def _control_arm(control_kl=_CONTROL_KL, **overrides):
     return arm
 
 
-def _artifact(tmp_path, *, name="exported", rate_axis=True):
+def _artifact(tmp_path, *, name="exported", rate_axis=True, manifest_roles=None):
     model_dir = tmp_path / name
     model_dir.mkdir()
     template = (pathlib.Path(__file__).resolve().parents[1] / "licenses"
@@ -212,6 +350,9 @@ def _artifact(tmp_path, *, name="exported", rate_axis=True):
     # one checkpoint, and the gate says so ("compared against itself").
     (model_dir / "model-00001-of-00001.safetensors").write_bytes(
         b"weights of " + name.encode())
+    roles_to_write = _DEFAULT_CAND_ROLES if (manifest_roles is None and rate_axis) else manifest_roles
+    if roles_to_write:
+        _write_manifest(model_dir, roles=roles_to_write)
     # A rate-axis artifact is a Tessera-lane card: the lane union (not a
     # rate-axis special case) is what opens and requires its route.census
     # slot, so the card under test carries the lane a real tessera export
@@ -323,7 +464,12 @@ def _close_base_slots(model_dir, candidate_kl=_ALLOCATED_KL):
     sha, slots = card["model_sha"], card["slots"]
     assert set(REQUIRED_SLOTS) <= slots.keys()
     assert_weight_stat_attestation(card, model_dir)
-    metrics = _gold_metrics(candidate_kl)
+    snap = snapshot_checkpoint_identity(model_dir, card=card)
+    metrics = _gold_metrics(
+        candidate_kl,
+        weight_sha=snap["weight_content_sha256"],
+        manifest_sha=snap["manifest_sha256"],
+    )
     slots["ship_gate"] = _ship_gate_record(sha, source=str(model_dir))
     slots["native_export.graph"], _ = graph_fixture(model_dir, model_sha=sha)
     for slot in REQUIRED_SLOTS:
@@ -343,11 +489,13 @@ def _close_base_slots(model_dir, candidate_kl=_ALLOCATED_KL):
             serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
             git_commit=(_FAKE_COMMIT if is_gold else None),
         )
+    slots["gold.ppl"].update(_snapshot_digests(snap))
     write_shipcard(path, card)
     return path
 
 
-def _fill_control(path, model_dir, *, block, arm=None, key="kl_mean"):
+def _fill_control(path, model_dir, *, block, arm=None, key="kl_mean", binding=None):
+    measured = isinstance(block.get("verdict"), dict) and block["verdict"].get("measured") is True
     record = make_uniform_control_record(
         tool="test",
         model_sha=compute_model_sha(model_dir),
@@ -355,6 +503,7 @@ def _fill_control(path, model_dir, *, block, arm=None, key="kl_mean"):
         control_arm=arm if arm is not None else _control_arm(),
         gold_metric_key=key,
         git_commit=_FAKE_COMMIT,
+        manifest_binding=binding if binding is not None else (_default_binding() if measured else None),
     )
     card = load_shipcard(path)
     card["slots"][UNIFORM_CONTROL_SLOT] = record
@@ -553,14 +702,23 @@ def test_a_format_menu_artifact_owes_no_uniform_control(tmp_path):
 # ---------------------------------------------------------------------------
 # The four ways to lie to it
 # ---------------------------------------------------------------------------
+def _write_tampered_block(tmp_path, block, *, candidate=0.1500):
+    with pytest.raises(ValueError):
+        make_uniform_control_record(tool="test", model_sha="0" * 64, control_block=block,
+                                    control_arm=_control_arm(), gold_metric_key="kl_mean", manifest_binding=_default_binding())
+    model_dir, path = _built(tmp_path, candidate=candidate)
+    card = load_shipcard(path)
+    card["slots"][UNIFORM_CONTROL_SLOT]["uniform_control"] = block
+    write_shipcard(path, card)
+    return model_dir, path
+
+
 def test_arms_that_are_not_byte_matched_refuse(tmp_path):
     block = _block(candidate=0.1500)
     block["control"]["match"]["control_bits"] = 1800000000
     block["control"]["match"]["slack_bits"] = 1800000000 - 1761722368
     block["control"]["match"]["control_bpp"] = 1800000000 / 440401920
-    model_dir = _artifact(tmp_path)
-    path = _close_base_slots(model_dir, candidate_kl=0.1500)
-    _fill_control(path, model_dir, block=block)
+    model_dir, path = _write_tampered_block(tmp_path, block)
 
     problems = _problems(model_dir, path)
     assert any("NOT byte-matched" in p for p in problems), problems
@@ -576,9 +734,7 @@ def test_a_block_cannot_widen_its_own_tolerance(tmp_path):
     match["control_bits"] = 1780000000
     match["slack_bits"] = 1780000000 - 1761722368
     match["control_bpp"] = 1780000000 / 440401920
-    model_dir = _artifact(tmp_path)
-    path = _close_base_slots(model_dir, candidate_kl=0.1500)
-    _fill_control(path, model_dir, block=block)
+    model_dir, path = _write_tampered_block(tmp_path, block)
 
     problems = _problems(model_dir, path)
     assert any("widened its own tolerance" in p for p in problems), problems
@@ -631,9 +787,7 @@ def test_the_control_must_be_a_second_checkpoint(tmp_path):
 def test_a_dominated_control_is_a_handicapped_arm(tmp_path):
     block = _block(candidate=0.1500)
     block["control"]["dominated_by"] = 1010
-    model_dir = _artifact(tmp_path)
-    path = _close_base_slots(model_dir, candidate_kl=0.1500)
-    _fill_control(path, model_dir, block=block)
+    model_dir, path = _write_tampered_block(tmp_path, block)
 
     problems = _problems(model_dir, path)
     assert any("handicapped uniform arm" in p for p in problems), problems
@@ -658,9 +812,7 @@ def test_a_falsy_non_boolean_control_arm_refuses(tmp_path, spec):
 def test_a_verdict_that_disagrees_with_its_own_two_kls_refuses(tmp_path):
     block = _block(candidate=0.1500)
     block["verdict"]["candidate_over_control"] = 0.5
-    model_dir = _artifact(tmp_path)
-    path = _close_base_slots(model_dir, candidate_kl=0.1500)
-    _fill_control(path, model_dir, block=block)
+    model_dir, path = _write_tampered_block(tmp_path, block)
 
     problems = _problems(model_dir, path)
     assert any("candidate_over_control=0.5 but" in p for p in problems), problems
@@ -669,9 +821,7 @@ def test_a_verdict_that_disagrees_with_its_own_two_kls_refuses(tmp_path):
 def test_the_gate_is_on_kl_vs_bf16_and_nothing_else(tmp_path):
     block = _block(candidate=0.1500)
     block["verdict"]["metric"] = "weight_mse"
-    model_dir = _artifact(tmp_path)
-    path = _close_base_slots(model_dir, candidate_kl=0.1500)
-    _fill_control(path, model_dir, block=block)
+    model_dir, path = _write_tampered_block(tmp_path, block)
 
     problems = _problems(model_dir, path)
     assert any("this gate is on the serving metric" in p
@@ -781,9 +931,7 @@ def test_an_override_does_not_forgive_a_control_that_is_not_byte_matched(
     block["control"]["match"]["control_bits"] = 1800000000
     block["control"]["match"]["slack_bits"] = 1800000000 - 1761722368
     block["control"]["match"]["control_bpp"] = 1800000000 / 440401920
-    model_dir = _artifact(tmp_path)
-    path = _close_base_slots(model_dir)
-    _fill_control(path, model_dir, block=block)
+    model_dir, path = _write_tampered_block(tmp_path, block, candidate=_ALLOCATED_KL)
     card = load_shipcard(path)
     card["slots"][UNIFORM_CONTROL_SLOT]["override"] = {
         "schema": "prismaquant.uniform_control_override/1",
@@ -860,20 +1008,27 @@ def test_the_override_survives_the_directory_being_renamed(tmp_path):
 def test_fill_control_closes_the_slot_from_two_measurements(tmp_path):
     model_dir = _artifact(tmp_path)
     path = _close_base_slots(model_dir, candidate_kl=0.1500)
-    control_dir = _artifact(tmp_path, name="control")
+    control_dir = _artifact(tmp_path, name="control", manifest_roles=_DEFAULT_CTRL_ROLES)
 
     block_path = tmp_path / "control_block.json"
     block_path.write_text(json.dumps(_block(candidate=0.1500)))
     record_path = tmp_path / "control_kl.json"
     record_path.write_text(json.dumps({
         "model": str(control_dir),
+        "model_sha": compute_model_sha(control_dir),
+        "weight_content_sha256": _DEFAULT_CTRL_WSHA,
         "kl_mean": _CONTROL_KL,
         "kl_confident_mean": _CONTROL_KL * 0.95,
         "n_positions": 4088, "n_samples": 8, "seqlen": 512,
         "score_positions": "all",
         "serve_fingerprint": _CONTROL_FINGERPRINT,
+        "performance_stack_fingerprint": _CTRL_SM["performance_stack_fingerprint"],
+        "serve_manifest": copy.deepcopy(_CTRL_SM),
         "git_commit": _FAKE_COMMIT,
         "spec_decode_detected": False,
+        "tessera_serving_manifest_sha256": _DEFAULT_CTRL_MSHA,
+        "teacher_payload_sha256": _TEACHER_SHA,
+        "corpus_sha256": _CORPUS_SHA,
     }))
 
     assert shipcard_cli([
@@ -892,11 +1047,16 @@ def test_fill_control_closes_the_slot_from_two_measurements(tmp_path):
 def test_fill_control_replays_registered_producer_records(tmp_path, schema):
     model_dir = _artifact(tmp_path)
     path = _close_base_slots(model_dir, candidate_kl=0.1500)
-    control_dir = _artifact(tmp_path, name="control")
+    control_dir = _artifact(tmp_path, name="control", manifest_roles=_DEFAULT_CTRL_ROLES)
     arm = make_record(
-        slot="gold.kl", tool="producer", passed=True,
+        slot="gold.kl", tool="test", passed=True,
         model_sha=compute_model_sha(control_dir),
-        metrics=_gold_metrics(_CONTROL_KL)["gold.kl"],
+        metrics={**_gold_metrics(
+            _CONTROL_KL,
+            weight_sha=_DEFAULT_CTRL_WSHA,
+            manifest_sha=_DEFAULT_CTRL_MSHA,
+            serve_manifest=_CTRL_SM,
+        )["gold.kl"]},
         spec_decode_detected=False, serve_fingerprint=_CONTROL_FINGERPRINT,
         git_commit=_FAKE_COMMIT,
         extra={"measurement_schema": schema, "measured_model": str(control_dir)},
@@ -958,11 +1118,16 @@ def test_generic_control_producer_refuses_invalid_evidence_without_writing(tmp_p
     from prismaquant.shipcard import GOLD_PRODUCER_RECORD_SCHEMA
     model_dir = _artifact(tmp_path)
     path = _close_base_slots(model_dir, candidate_kl=0.1500)
-    control_dir = _artifact(tmp_path, name="control")
+    control_dir = _artifact(tmp_path, name="control", manifest_roles=_DEFAULT_CTRL_ROLES)
     arm = make_record(
         slot="gold.kl", tool="test", passed=True,
         model_sha=compute_model_sha(control_dir),
-        metrics=_gold_metrics(_CONTROL_KL)["gold.kl"],
+        metrics={**_gold_metrics(
+            _CONTROL_KL,
+            weight_sha=_DEFAULT_CTRL_WSHA,
+            manifest_sha=_DEFAULT_CTRL_MSHA,
+            serve_manifest=_CTRL_SM,
+        )["gold.kl"]},
         spec_decode_detected=False, serve_fingerprint=_CONTROL_FINGERPRINT,
         git_commit=_FAKE_COMMIT,
         extra={"measurement_schema": GOLD_PRODUCER_RECORD_SCHEMA,
@@ -1027,3 +1192,576 @@ def test_override_rechecks_current_measurement_after_confirmation(tmp_path, monk
     stored = load_shipcard(path)
     assert not uniform_control_summary(stored, model_dir=model_dir)["measured"]
     assert "uniform_control_override" not in stored
+
+
+def _verify_report_block(cand_dir, ctrl_dir, *, candidate=_ALLOCATED_KL, control=_CONTROL_KL, cand_bits=32768, ctrl_bits=32768, params=8192):
+    slack, rel = ctrl_bits - cand_bits, abs(ctrl_bits - cand_bits) / cand_bits
+    return {"schema": "tessera.uniform_control.v1", "candidate_label": "allocated", "candidate_checkpoint": str(cand_dir), "control_checkpoint": str(ctrl_dir),
+            "match": {"candidate_bits": cand_bits, "control_bits": ctrl_bits, "varying_params": params, "candidate_bpp": cand_bits / params, "control_bpp": ctrl_bits / params, "slack_bits": slack, "relative_slack": rel, "relative_slack_ppm": rel * 1e6, "max_relative_slack": [0, 1], "byte_matched": True, "fatter_arm": "control" if slack > 0 else ("candidate" if slack < 0 else "neither"), "control_is_no_larger": ctrl_bits <= cand_bits},
+            "verdict": {"metric": "kl_vs_bf16", "measured": True, "candidate": candidate, "control": control, "candidate_over_control": (candidate / control if control > 0 else None), "candidate_over_control_status": "finite", "beat_control": (candidate < control if control > 0 else False)}}
+
+def _write_kl_json(path, model_dir, kl, *, fp=_CONTROL_FINGERPRINT, producer_tool=None, gold_tool=None, serve_manifest=None, **extra):
+    sm = (
+        copy.deepcopy(serve_manifest)
+        if serve_manifest is not None
+        else _signed_serve_manifest(
+            f"sess-{fp[:12]}",
+            extra={"producer_identity": {"measurement_tool": producer_tool}} if producer_tool else None,
+        )
+    )
+    payload = {
+        "model": str(model_dir), "kl_mean": kl, "kl_confident_mean": kl * 0.95, "n_positions": 4088, "n_samples": 8,
+        "seqlen": 512, "score_positions": "all",
+        "serve_fingerprint": sm["serve_fingerprint"],
+        "performance_stack_fingerprint": sm["performance_stack_fingerprint"],
+        "serve_manifest": sm,
+        "git_commit": _FAKE_COMMIT,
+        "spec_decode_detected": False, "teacher_payload_sha256": _TEACHER_SHA, "corpus_sha256": _CORPUS_SHA, **extra,
+    }
+    if gold_tool:
+        payload["gold_producer_identity"] = {"measurement_tool": gold_tool, "git_commit": _FAKE_COMMIT}
+    path.write_text(json.dumps(payload))
+
+
+def _snap_id(snap):
+    return {"model_sha": snap["model_sha"], "weight_content_sha256": snap["weight_content_sha256"],
+            "tessera_serving_manifest_sha256": snap["manifest_sha256"]}
+
+
+def test_verify_report_manifest_bound_win_loss_rename_and_zero_slack(tmp_path, monkeypatch, capsys):
+    import prismaquant.tessera_shipcard as ts
+
+    seen_dom = []
+    monkeypatch.setattr(ts, "check_uniform_control_dominance",
+                        lambda g, q, ms, *, expected_control_bits=None: (seen_dom.append((g, q, ms, expected_control_bits)), None)[1])
+    cand_roles = [{"tensor": "l0.a.weight", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1024, "wire_bytes": 2048},
+                  {"tensor": "l0.b.weight", "rows": 64, "cols": 64, "grid": "E2M1x2", "q256": 896, "wire_bytes": 2048}]
+    cand_dir, ctrl_dir = _artifact(tmp_path, name="cand", manifest_roles=cand_roles), _artifact(tmp_path, name="ctrl", manifest_roles=[dict(r, grid="E4M3", q256=1088) for r in cand_roles])
+    cand_id, ctrl_id = _snap_id(snapshot_checkpoint_identity(cand_dir)), _snap_id(snapshot_checkpoint_identity(ctrl_dir))
+    assert cand_id["model_sha"] == compute_model_sha(cand_dir) and len(ctrl_id["weight_content_sha256"]) == 64
+    path, cand_kl, ctrl_kl, block_path = _close_base_slots(cand_dir, candidate_kl=0.1500), tmp_path / "cand_a.json", tmp_path / "ctrl_b.json", tmp_path / "vr.json"
+    contract = {"measurement_fidelity": {"vocab": "full"}, "corpus_sha256": "c" * 64}
+    _write_kl_json(cand_kl, cand_dir, 0.1500, fp=_FAKE_FINGERPRINT, gold_tool="measure_served_gold", **cand_id, **contract)
+    _write_kl_json(ctrl_kl, ctrl_dir, _CONTROL_KL, gold_tool="measure_served_gold", **ctrl_id, **contract)
+    assert shipcard_cli(["fill", str(path), "--slot", "gold.kl", "--record", str(cand_kl)]) == 0
+    ctrl_moved = tmp_path / "ctrl-renamed"
+    ctrl_dir.rename(ctrl_moved)  # cryptographic model_sha + weight + manifest sha survive control rename
+    block_path.write_text(json.dumps(_verify_report_block(cand_dir, ctrl_moved, candidate=0.1500)))
+    assert shipcard_cli(["fill-control", str(path), "--control-block", str(block_path), "--control-record", str(ctrl_kl), "--control-model-dir", str(ctrl_moved)]) == 0
+    stdout, card = capsys.readouterr().out, load_shipcard(path)
+    rec, summary = card["slots"][UNIFORM_CONTROL_SLOT], uniform_control_summary(card, model_dir=cand_dir)
+    assert card["slots"]["gold.kl"]["tool"] == rec["control_arm"]["tool"] == "measure_served_gold"
+    assert card["slots"]["gold.kl"]["metrics"]["corpus_sha256"] == "c" * 64 and rec["control_arm"]["metrics"]["measurement_fidelity"] == {"vocab": "full"}
+    assert rec["manifest_binding"]["control_grid"] == "E4M3" and rec["manifest_binding"]["control_q256"] == 1088 and seen_dom == [("E4M3", 1088, [[64, 64, 2]], 32768)]
+    assert rec["detail"] == summary["detail"] and summary["detail"] in stdout and "BEAT" in summary["detail"] and "exact byte match" in summary["detail"]
+    _fill_census(path, cand_dir); _fill_trace(path, cand_dir)
+    assert _problems(cand_dir, path) == [] and _publish(cand_dir) == 0
+    moved = tmp_path / "cand-renamed"
+    cand_dir.rename(moved)
+    assert _problems(moved, moved / "shipcard.json") == [] and _publish(moved) == 0
+    _close_base_slots(moved, candidate_kl=_ALLOCATED_KL)
+    _write_kl_json(cand_kl, moved, _ALLOCATED_KL, fp=_FAKE_FINGERPRINT, producer_tool="measure_vllm_full_kl", **cand_id)
+    _write_kl_json(ctrl_kl, ctrl_moved, _CONTROL_KL, producer_tool="measure_vllm_full_kl", **ctrl_id)
+    assert shipcard_cli(["fill", str(moved / "shipcard.json"), "--slot", "gold.kl", "--record", str(cand_kl)]) == 0
+    block_path.write_text(json.dumps(_verify_report_block(moved, ctrl_moved)))
+    assert shipcard_cli(["fill-control", str(moved / "shipcard.json"), "--control-block", str(block_path), "--control-record", str(ctrl_kl), "--control-model-dir", str(ctrl_moved)]) == 0
+    _fill_census(moved / "shipcard.json", moved); _fill_trace(moved / "shipcard.json", moved)
+    probs = _problems(moved, moved / "shipcard.json")
+    assert any("LOST to its byte-matched uniform control" in p and str(ctrl_moved) in p for p in probs) and all("None RNone" not in p for p in probs)
+    assert shipcard_cli(["override-control", str(moved / "shipcard.json"), "--reason", "ok", "--authorized-by", "r", "--confirm-name", moved.name]) == 0
+    assert _problems(moved, moved / "shipcard.json") == []
+
+
+def test_verify_report_refuses_non_uniform_dominated_rounding_and_tampering(tmp_path, monkeypatch, capsys):
+    import prismaquant.tessera_shipcard as ts
+    from prismaquant.shipcard_slots import _finite_float, uniform_control_detail
+
+    dom_val = [None]
+    monkeypatch.setattr(ts, "check_uniform_control_dominance", lambda *a, **k: dom_val[0])
+    cand_roles = [{"tensor": "l0.a.weight", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1024, "wire_bytes": 2048},
+                  {"tensor": "l0.b.weight", "rows": 64, "cols": 64, "grid": "E2M1x2", "q256": 896, "wire_bytes": 2048}]
+    nonuni_roles = [{**cand_roles[0], "q256": 1088}, {**cand_roles[1], "grid": "E4M3"}]
+    cand_dir, ctrl_dir = _artifact(tmp_path, name="cand2", manifest_roles=cand_roles), _artifact(tmp_path, name="ctrl2", manifest_roles=nonuni_roles)
+    path, ctrl_kl, block_path = _close_base_slots(cand_dir, candidate_kl=0.1500), tmp_path / "c.json", tmp_path / "b.json"
+    block_path.write_text(json.dumps(_verify_report_block(cand_dir, ctrl_dir, candidate=0.1500)))
+    _write_kl_json(ctrl_kl, ctrl_dir, _CONTROL_KL, **_snap_id(snapshot_checkpoint_identity(ctrl_dir)))
+    fill_cmd = ["fill-control", str(path), "--control-block", str(block_path), "--control-record", str(ctrl_kl), "--control-model-dir", str(ctrl_dir)]
+    assert shipcard_cli(fill_cmd) == 2 and "NOT uniform" in capsys.readouterr().err
+    _write_manifest(ctrl_dir, roles=[dict(r, grid="E4M3", q256=1088) for r in cand_roles])
+    ctrl_id = _snap_id(snapshot_checkpoint_identity(ctrl_dir))
+    # Unbound legacy receipt, mismatched path/model_sha/weight/manifest all refuse at fill-control; relabel refuses in make_gold_record.
+    for m_dir, kw in ((ctrl_dir, {}), (tmp_path / "wrong-dir", {**ctrl_id, "model_sha": None}),
+                      (ctrl_dir, {**ctrl_id, "model_sha": "0" * 64}),
+                      (ctrl_dir, {**ctrl_id, "weight_content_sha256": "3" * 64}),
+                      (ctrl_dir, {**ctrl_id, "tessera_serving_manifest_sha256": "1" * 64})):
+        _write_kl_json(ctrl_kl, m_dir, _CONTROL_KL, **{k: v for k, v in kw.items() if v is not None})
+        assert shipcard_cli(fill_cmd) == 2
+    pytest.raises(ValueError, make_gold_record, {"model": str(ctrl_dir), "spec_decode_detected": False, "kl_mean": 0.1, "n_positions": 8, "score_positions": "all"}, slot="gold.kl", model_sha=compute_model_sha(cand_dir), record_path=ctrl_kl, model_dir=cand_dir)
+    _write_kl_json(ctrl_kl, ctrl_dir, _CONTROL_KL, **ctrl_id)
+    # Non-boolean measured string ("false") & rounding reversal refused at fill-control without writing.
+    str_blk = _verify_report_block(cand_dir, ctrl_dir, candidate=0.1500); str_blk["verdict"]["measured"] = "false"
+    block_path.write_text(json.dumps(str_blk))
+    assert shipcard_cli(fill_cmd) == 2
+    rev_blk = _verify_report_block(cand_dir, ctrl_dir, candidate=0.19999999995, control=0.20000000005)
+    block_path.write_text(json.dumps(rev_blk))
+    _close_base_slots(cand_dir, candidate_kl=0.2000000001)
+    _write_kl_json(ctrl_kl, ctrl_dir, 0.2000000000, **ctrl_id)
+    assert shipcard_cli(fill_cmd) == 2
+    _close_base_slots(cand_dir, candidate_kl=0.1500)
+    _write_kl_json(ctrl_kl, ctrl_dir, _CONTROL_KL, **ctrl_id)
+    block_path.write_text(json.dumps(_verify_report_block(cand_dir, ctrl_dir, candidate=0.1500)))
+    dom_val[0] = 1090
+    assert shipcard_cli(fill_cmd) == 2
+    dom_val[0] = None
+    assert shipcard_cli([*fill_cmd, "--tool", "test"]) == 0
+    _fill_census(path, cand_dir); _fill_trace(path, cand_dir)
+    # Symlink directory must fail closed in verify (Finding 7).
+    sym = tmp_path / "cand-link"; sym.symlink_to(cand_dir)
+    assert verify(load_shipcard(path), model_dir=sym)
+    for fn, needle in ((lambda *a, **k: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'tessera'", name="tessera")), "without installed tessera"),
+                       (lambda *a, **k: 1090, "handicapped uniform arm")):
+        monkeypatch.setattr(ts, "check_uniform_control_dominance", fn)
+        assert any(needle in p for p in _problems(cand_dir, path))
+    monkeypatch.setattr(ts, "check_uniform_control_dominance", lambda *a, **k: None)
+
+    base_card = load_shipcard(path)
+    nonuni_b64 = _encode_manifest_gzip_b64(_manifest_payload(nonuni_roles))
+    nonuni_sha = _sha256(_manifest_payload(nonuni_roles))
+    for mutate, needle in (
+        (lambda c: c["slots"][UNIFORM_CONTROL_SLOT]["manifest_binding"].pop("control_dominated_by"), "control_dominated_by"),
+        (lambda c: c["slots"][UNIFORM_CONTROL_SLOT]["manifest_binding"].__setitem__("control_manifest_gzip_b64", nonuni_b64), "!= control_manifest_sha256"),
+        (lambda c: (c["slots"][UNIFORM_CONTROL_SLOT]["manifest_binding"].update({"control_manifest_gzip_b64": nonuni_b64, "control_manifest_sha256": nonuni_sha}),
+                    c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["metrics"].__setitem__("tessera_serving_manifest_sha256", nonuni_sha)), "NOT uniform"),
+        (lambda c: c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["metrics"].pop("weight_content_sha256"), "carries no weight_content_sha256"),
+        (lambda c: c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["metrics"].pop("tessera_serving_manifest_sha256"), "carries no tessera_serving_manifest_sha256"),
+        (lambda c: c["slots"]["gold.kl"]["metrics"].__setitem__("tessera_serving_manifest_sha256", "9" * 64), "tessera_serving_manifest_sha256"),
+        (lambda c: c["slots"][UNIFORM_CONTROL_SLOT].pop("manifest_binding"), "carries no manifest_binding"),
+        (lambda c: (c["slots"]["gold.kl"]["metrics"].__setitem__("kl_mean", 0.2000000001), c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["metrics"].__setitem__("kl_mean", 0.2000000000),
+                    c["slots"][UNIFORM_CONTROL_SLOT]["uniform_control"]["verdict"].update({"candidate": 0.19999999995, "control": 0.20000000005, "candidate_over_control": 0.19999999995 / 0.20000000005, "beat_control": True})), "disagree with authoritative gold"),
+        (lambda c: c["slots"][UNIFORM_CONTROL_SLOT]["uniform_control"]["verdict"].__setitem__("measured", "false"), "JSON boolean"),
+        (lambda c: c["slots"][UNIFORM_CONTROL_SLOT]["uniform_control"].__setitem__("match", c["slots"][UNIFORM_CONTROL_SLOT]["uniform_control"]["match"] | {"candidate_bpp": "bad"}), "candidate_bpp='bad'"),
+        (lambda c: c["slots"][UNIFORM_CONTROL_SLOT].__setitem__("uniform_control", {"schema": "tessera.uniform_control.v1", "control": {"match": []}, "verdict": _block(candidate=0.1500)["verdict"]}), "'control.match' field is not an object"),
+        (lambda c: c["slots"][UNIFORM_CONTROL_SLOT]["uniform_control"].update({**_block(candidate=0.1500), "candidate_checkpoint": str(cand_dir)}), "ambiguous"),
+    ):
+        c = copy.deepcopy(base_card); mutate(c)
+        assert any(needle in p for p in verify(c, model_dir=cand_dir)), needle
+    # Equal-length weight tamper on disk refuses verify (Finding 1); override refuses unresolved non-loss problems (Finding 6).
+    tampered_dir = _artifact(tmp_path, name="cand3", manifest_roles=cand_roles)
+    t_path = _close_base_slots(tampered_dir, candidate_kl=_ALLOCATED_KL)
+    t_card = load_shipcard(t_path)
+    t_card["slots"][UNIFORM_CONTROL_SLOT] = copy.deepcopy(base_card["slots"][UNIFORM_CONTROL_SLOT])
+    t_card["slots"][UNIFORM_CONTROL_SLOT]["uniform_control"]["verdict"].update({"candidate": _ALLOCATED_KL, "candidate_over_control": _ALLOCATED_KL / _CONTROL_KL, "beat_control": False})
+    t_card["slots"][UNIFORM_CONTROL_SLOT]["passed"] = False
+    write_shipcard(t_path, t_card)
+    assert shipcard_cli(["override-control", str(t_path), "--reason", "r", "--authorized-by", "a", "--confirm-name", tampered_dir.name]) == 2
+    assert "uniform_control_override" not in load_shipcard(t_path)
+    eq_dir = _artifact(tmp_path, name="eqtamper", manifest_roles=cand_roles)
+    (eq_dir / "weight_content_manifest.json").unlink(missing_ok=True)
+    eq_orig = (eq_dir / "model-00001-of-00001.safetensors").read_bytes()
+    eq_card = copy.deepcopy(base_card)
+    eq_card.pop("weight_stat_attestation", None)
+    eq_wsha = _weight_sha(eq_orig)
+    eq_card["model_sha"] = compute_model_sha(eq_dir)
+    eq_card["slots"]["gold.kl"]["model_sha"] = eq_card["model_sha"]
+    eq_card["slots"]["gold.kl"]["metrics"]["weight_content_sha256"] = eq_wsha
+    eq_card["slots"][UNIFORM_CONTROL_SLOT]["manifest_binding"]["candidate_weight_content_sha256"] = eq_wsha
+    (eq_dir / "model-00001-of-00001.safetensors").write_bytes(b"X" * len(eq_orig))
+    assert any("weight_content_sha256" in p for p in verify(eq_card, model_dir=eq_dir, required=["uniform_control"]))
+    # control_kl == 0 (unbounded / undefined) is a valid measured loss & overridable (Finding 10).
+    for cand_v, status in ((0.14, "unbounded"), (0.0, "undefined")):
+        _close_base_slots(cand_dir, candidate_kl=cand_v)
+        _write_kl_json(ctrl_kl, ctrl_dir, 0.0, **ctrl_id)
+        zblk = _verify_report_block(cand_dir, ctrl_dir, candidate=cand_v, control=0.0)
+        zblk["verdict"].update({"candidate_over_control": None, "candidate_over_control_status": status, "beat_control": False})
+        block_path.write_text(json.dumps(zblk))
+        assert shipcard_cli([*fill_cmd, "--tool", "test"]) == 0
+        _fill_census(path, cand_dir); _fill_trace(path, cand_dir)
+        assert any("LOST to its byte-matched uniform control" in p and status in p for p in _problems(cand_dir, path))
+        assert shipcard_cli(["override-control", str(path), "--reason", "z", "--authorized-by", "a", "--confirm-name", cand_dir.name]) == 0
+        assert _problems(cand_dir, path) == []
+    # Oversized KL integer in verify_gold_record must not raise OverflowError (Finding 12).
+    huge_rec = copy.deepcopy(base_card["slots"]["gold.kl"]); huge_rec["metrics"]["kl_mean"] = 10 ** 400
+    assert any("finite non-negative" in p for p in verify_gold_record("gold.kl", huge_rec))
+    assert _finite_float(10 ** 400) is None
+    big = _block(candidate=0.1500); big["control"]["match"]["control_bits"] = 10 ** 400
+    assert "ppm (control arm fatter)" in uniform_control_detail(big)
+    for kind in ("symlink", "fifo"):
+        d = _artifact(tmp_path, name=kind, manifest_roles=False); target = d / "tessera_serving_manifest.json"
+        target.symlink_to(ctrl_dir / "tessera_serving_manifest.json") if kind == "symlink" else os.mkfifo(target)
+        block_path.write_text(json.dumps(_verify_report_block(cand_dir, d, candidate=0.1500)))
+        assert shipcard_cli([*fill_cmd[:-1], str(d)]) == 2
+
+
+def test_sliced_padded_dense_manifest_replay_and_real_dominance(tmp_path, monkeypatch):
+    from prismaquant.shipcard_slots import _read_serving_manifest_summary, build_uniform_control_manifest_binding
+
+    sliced_ctrl = [{"tensor": "l0.w.weight", "role": f"s{i}", "rows": 64, "cols": 256, "row_offset": i * 64, "source_rows": 128,
+                    "padding_rows": 0, "grid": "E4M3", "q256": 1024, "wire_bytes": 24704} for i in (0, 1)]
+    cand_dir, ctrl_dir = _artifact(tmp_path, name="sl-cand", manifest_roles=[dict(sliced_ctrl[0], q256=1023), dict(sliced_ctrl[1])]), _artifact(tmp_path, name="sl-ctrl", manifest_roles=sliced_ctrl)
+    summary = _read_serving_manifest_summary(ctrl_dir, where="ctrl")
+    assert summary["total_bits"] == 395264 and summary["total_params"] == 32768 and summary["shape_multiset"] == [[64, 256, 2]] and summary["tensor_shapes"] == {"l0.w.weight": (128, 256)}
+    pad_role = {"tensor": "l0.p.weight", "rows": 64, "cols": 256, "row_offset": 0, "source_rows": 60, "padding_rows": 4, "grid": "E4M3", "q256": 1024, "wire_bytes": 24704}
+    pad_dir = _artifact(tmp_path, name="pad", manifest_roles=[pad_role])
+    pad_s = _read_serving_manifest_summary(pad_dir, where="pad")
+    assert pad_s["encoded_params"] == 64 * 256 and pad_s["covered_source_params"] == 60 * 256 and pad_s["total_params"] == 60 * 256 and pad_s["tensor_shapes"] == {"l0.p.weight": (60, 256)}
+    # Missing source_rows on padded role & logical data-shape mismatch (60 vs 64) refuse (Finding 9).
+    pytest.raises(ValueError, _read_serving_manifest_summary, _artifact(tmp_path, name="bad-pad", manifest_roles=[{k: v for k, v in pad_role.items() if k != "source_rows"}]), where="bad-pad")
+    unpad_dir = _artifact(tmp_path, name="unpad", manifest_roles=[{"tensor": "l0.p.weight", "rows": 64, "cols": 256, "grid": "E4M3", "q256": 1023, "wire_bytes": 24704}])
+    pytest.raises(ValueError, build_uniform_control_manifest_binding, _verify_report_block(unpad_dir, pad_dir, cand_bits=197632, ctrl_bits=197632, params=16384),
+                  model_dir=unpad_dir, control_model_dir=pad_dir,
+                  candidate_weight_content_sha256=snapshot_checkpoint_identity(unpad_dir)["weight_content_sha256"],
+                  control_weight_content_sha256=snapshot_checkpoint_identity(pad_dir)["weight_content_sha256"])
+    pytest.raises(ValueError, _read_serving_manifest_summary, _artifact(tmp_path, name="bad-sl", manifest_roles=[dict(sliced_ctrl[0]), dict(sliced_ctrl[1], row_offset=32)]), where="bad")
+    import importlib.util
+
+    monkeypatch.undo()
+    blk = _verify_report_block(cand_dir, ctrl_dir, cand_bits=395264, ctrl_bits=395264, params=32768)
+    cw, rw = snapshot_checkpoint_identity(cand_dir)["weight_content_sha256"], snapshot_checkpoint_identity(ctrl_dir)["weight_content_sha256"]
+    if importlib.util.find_spec("tessera") is None:
+        pytest.raises(ValueError, build_uniform_control_manifest_binding, blk, model_dir=cand_dir, control_model_dir=ctrl_dir, candidate_weight_content_sha256=cw, control_weight_content_sha256=rw)
+    else:
+        bound = build_uniform_control_manifest_binding(blk, model_dir=cand_dir, control_model_dir=ctrl_dir, candidate_weight_content_sha256=cw, control_weight_content_sha256=rw)
+        assert bound["control_shape_multiset"] == [[64, 256, 2]] and bound["control_dominated_by"] is None and bound["control_manifest_gzip_b64"]
+
+
+def test_round5_serving_stack_parity_and_tamper_refusal(tmp_path):
+    """Finding 4: candidate & control arms must run on the same validated serving stack & image."""
+    model_dir, path = _built(tmp_path, candidate=0.1500)
+    base = load_shipcard(path)
+    assert verify(base, model_dir=model_dir) == []
+
+    # Mismatched performance_stack_fingerprint (different serve argv)
+    diff_sm = _signed_serve_manifest("ctrl-diff", normalized_performance_argv=["vllm", "serve", "<arm>", "--enforce-eager"])
+    c = copy.deepcopy(base)
+    c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["serve_fingerprint"] = diff_sm["serve_fingerprint"]
+    c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["metrics"]["serve_manifest"] = diff_sm
+    c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["metrics"]["performance_stack_fingerprint"] = diff_sm["performance_stack_fingerprint"]
+    assert any("serving stack mismatch" in p for p in verify(c, model_dir=model_dir))
+
+    # Mismatched serving image
+    img_sm = _signed_serve_manifest("ctrl-img", image="vllm-tessera@sha256:" + "9" * 64)
+    c = copy.deepcopy(base)
+    c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["serve_fingerprint"] = img_sm["serve_fingerprint"]
+    c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["metrics"]["serve_manifest"] = img_sm
+    c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["metrics"]["performance_stack_fingerprint"] = img_sm["performance_stack_fingerprint"]
+    probs = verify(c, model_dir=model_dir)
+    assert any("serving image mismatch" in p for p in probs)
+
+    # Tampered serve_manifest field (stale serve_fingerprint / performance_stack_fingerprint)
+    c = copy.deepcopy(base)
+    c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["metrics"]["serve_manifest"]["gpu_name"] = "TAMPERED"
+    probs = verify(c, model_dir=model_dir)
+    assert any("stale or tampered" in p for p in probs)
+
+    # Missing embedded serve_manifest
+    c = copy.deepcopy(base)
+    c["slots"]["gold.kl"]["metrics"].pop("serve_manifest")
+    assert any("missing embedded serve_manifest" in p for p in verify(c, model_dir=model_dir))
+
+    # Tampered native_extension_status disagrees with resident_extensions
+    bad_ext = copy.deepcopy(_CTRL_SM)
+    bad_ext["native_extension_status"] = [{"module_name_prefix": "unknown.ext", "resident": True}]
+    bad_ext["serve_fingerprint"] = _serve_manifest_fingerprint(bad_ext)
+    c = copy.deepcopy(base)
+    c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["serve_fingerprint"] = bad_ext["serve_fingerprint"]
+    c["slots"][UNIFORM_CONTROL_SLOT]["control_arm"]["metrics"]["serve_manifest"] = bad_ext
+    assert any("native_extension_status" in p for p in verify(c, model_dir=model_dir))
+
+
+def test_round5_failed_candidate_gold_kl_refused_at_fill_and_override(tmp_path):
+    """Finding 7: failed/invalid candidate gold.kl cannot enter fill-control or override-control."""
+    cand_roles = [{"tensor": "l0.a.weight", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1024, "wire_bytes": 2048}]
+    cand_dir = _artifact(tmp_path, name="f7-cand", manifest_roles=cand_roles)
+    ctrl_dir = _artifact(tmp_path, name="f7-ctrl", manifest_roles=[dict(cand_roles[0], q256=1088)])
+    path = _close_base_slots(cand_dir, candidate_kl=0.1500)
+    cand_id = _snap_id(snapshot_checkpoint_identity(cand_dir))
+    ctrl_id = _snap_id(snapshot_checkpoint_identity(ctrl_dir))
+    cand_kl = tmp_path / "cand_kl.json"
+    ctrl_kl = tmp_path / "ctrl_kl.json"
+    block_path = tmp_path / "block.json"
+    _write_kl_json(cand_kl, cand_dir, 0.1500, fp=_FAKE_FINGERPRINT, **cand_id)
+    _write_kl_json(ctrl_kl, ctrl_dir, _CONTROL_KL, fp=_CONTROL_FINGERPRINT, **ctrl_id)
+    block_path.write_text(json.dumps(_verify_report_block(cand_dir, ctrl_dir, candidate=0.1500, cand_bits=16384, ctrl_bits=16384, params=4096)))
+
+    # Mark candidate gold.kl failed via `shipcard_cli fill --failed`
+    assert shipcard_cli(["fill", str(path), "--slot", "gold.kl", "--record", str(cand_kl), "--failed"]) == 0
+    assert load_shipcard(path)["slots"]["gold.kl"]["passed"] is False
+    assert shipcard_cli([
+        "fill-control", str(path), "--control-block", str(block_path),
+        "--control-record", str(ctrl_kl), "--control-model-dir", str(ctrl_dir),
+    ]) == 2
+    assert load_shipcard(path)["slots"].get(UNIFORM_CONTROL_SLOT) is None
+
+    # Now build a losing card, then flip gold.kl passed=False -> override-control and verify MUST refuse
+    loss_root = tmp_path / "loss"
+    loss_root.mkdir()
+    loss_dir, loss_path = _built(loss_root)
+    card = load_shipcard(loss_path)
+    card["slots"]["gold.kl"]["passed"] = False
+    write_shipcard(loss_path, card)
+    assert any("candidate gold.kl did not pass" in p for p in _problems(loss_dir, loss_path))
+    assert shipcard_cli([
+        "override-control", str(loss_path), "--reason", "r",
+        "--authorized-by", "a", "--confirm-name", loss_dir.name,
+    ]) == 2
+    assert "uniform_control_override" not in load_shipcard(loss_path)
+
+
+#: The Tessera planner's match for a GLM NoPE ``kv_a_proj_with_mqa`` of 60 x 256
+#: at E4M3 R1024 (pinned by test_tessera_plan_writer): wire bits of the padded
+#: 64 x 256 encode, bpp over the 15,360 source parameters.
+PADDED_PLANNER_MATCH = {"candidate_bits": 197632, "control_bits": 197632, "varying_params": 15360}
+
+
+def test_round5_padded_dense_end_to_end_fill_and_verify(tmp_path):
+    """Finding 8: padded 60->64 x 256 separates encoded_params (16384) from covered_source_params (15360).
+
+    Round 6 item 8: ``PADDED_PLANNER_MATCH`` is the planner's own block for
+    this role (test_tessera_plan_writer pins it), so the planner's numbers are
+    the ones fill-control and verify accept.
+    """
+    planned = PADDED_PLANNER_MATCH
+    tensor = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight"
+    cand_role = {"tensor": tensor, "rows": 64, "cols": 256, "row_offset": 0,
+                 "source_rows": 60, "padding_rows": 4, "grid": "E4M3", "q256": 1023, "wire_bytes": 24704}
+    ctrl_role = {**cand_role, "q256": 1024}
+    cand_dir = _artifact(tmp_path, name="pad-cand", manifest_roles=[cand_role])
+    ctrl_dir = _artifact(tmp_path, name="pad-ctrl", manifest_roles=[ctrl_role])
+    path = _close_base_slots(cand_dir, candidate_kl=0.1400)
+    cand_id = _snap_id(snapshot_checkpoint_identity(cand_dir))
+    ctrl_id = _snap_id(snapshot_checkpoint_identity(ctrl_dir))
+    cand_kl, ctrl_kl, block_path = tmp_path / "p_cand.json", tmp_path / "p_ctrl.json", tmp_path / "p_blk.json"
+    _write_kl_json(cand_kl, cand_dir, 0.1400, fp=_FAKE_FINGERPRINT, gold_tool="measure_served_gold", **cand_id)
+    _write_kl_json(ctrl_kl, ctrl_dir, _CONTROL_KL, fp=_CONTROL_FINGERPRINT, gold_tool="measure_served_gold", **ctrl_id)
+    assert shipcard_cli(["fill", str(path), "--slot", "gold.kl", "--record", str(cand_kl)]) == 0
+
+    # Wrong varying_params=16384 (encoded_params) must be refused; 15360 (source_rows*cols) passes!
+    block_path.write_text(json.dumps(_verify_report_block(
+        cand_dir, ctrl_dir, candidate=0.1400, cand_bits=197632, ctrl_bits=197632, params=64 * 256)))
+    assert shipcard_cli([
+        "fill-control", str(path), "--control-block", str(block_path),
+        "--control-record", str(ctrl_kl), "--control-model-dir", str(ctrl_dir),
+    ]) == 2
+
+    block_path.write_text(json.dumps(_verify_report_block(
+        cand_dir, ctrl_dir, candidate=0.1400, cand_bits=planned["candidate_bits"],
+        ctrl_bits=planned["control_bits"], params=planned["varying_params"])))
+    assert shipcard_cli([
+        "fill-control", str(path), "--control-block", str(block_path),
+        "--control-record", str(ctrl_kl), "--control-model-dir", str(ctrl_dir),
+    ]) == 0
+    _fill_census(path, cand_dir)
+    _fill_trace(path, cand_dir)
+    assert _problems(cand_dir, path) == []
+
+
+def test_round5_snapshot_required_slots_single_stat_and_no_proc_fd(tmp_path, monkeypatch):
+    """Findings 11, 12, and zero /proc/self/fd in shipcard.py / shipcard_slots.py."""
+    import ast
+    import prismaquant.shipcard as sc
+
+    model_dir, path = _built(tmp_path, candidate=0.1500)
+    card = load_shipcard(path)
+    problems, resolved = verify_with_resolved_slots(card, model_dir=model_dir)
+    assert problems == []
+    assert UNIFORM_CONTROL_SLOT in resolved and set(REQUIRED_SLOTS) <= set(resolved)
+
+    # Finding 12: _weight_content_sha256_from_dir_fd reuses signatures from assert_weight_stat_attestation
+    dir_fd, _root_id = sc._open_artifact_directory(model_dir)
+    try:
+        sigs = assert_weight_stat_attestation(card, model_dir, _dir_fd=dir_fd, _return_signatures=True)
+        assert isinstance(sigs, dict) and "model-00001-of-00001.safetensors" in sigs
+        saw_return_flag = []
+        orig_attest = sc.assert_weight_stat_attestation
+
+        def spy_attest(*args, **kwargs):
+            saw_return_flag.append(kwargs.get("_return_signatures"))
+            return orig_attest(*args, **kwargs)
+
+        monkeypatch.setattr(sc, "assert_weight_stat_attestation", spy_attest)
+        wsha, wstats = sc._weight_content_sha256_from_dir_fd(
+            dir_fd, model_dir, where=str(model_dir), card=card, require_weight_manifest=True
+        )
+        assert saw_return_flag == [True]
+        assert wsha and wstats["model-00001-of-00001.safetensors"] == ("reg", sigs["model-00001-of-00001.safetensors"])
+    finally:
+        os.close(dir_fd)
+
+    # Zero /proc/self/fd string literals in executable AST of shipcard.py and shipcard_slots.py
+    import prismaquant.shipcard_slots as sc_slots
+
+    for mod in (sc, sc_slots):
+        src_path = pathlib.Path(mod.__file__)
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+                # Skip docstring expression node
+                if (
+                    node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    node.body[0].value.value = ""
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert "/proc/self/fd" not in node.value, f"forbidden /proc/self/fd in {src_path.name}: {node.value!r}"
+                assert "/proc/" not in node.value, f"forbidden /proc/ in {src_path.name}: {node.value!r}"
+
+
+def test_round5_malformed_gzip_unhashable_rung_and_forged_detail(tmp_path):
+    """Findings 13 & 14: corrupt zlib / bad rung types raise ValueError; forged verdict detail is ignored."""
+    import base64
+    from prismaquant.shipcard_slots import uniform_control_detail
+
+    # Corrupt / truncated gzip -> ValueError (never raw zlib.error / EOFError / BadGzipFile)
+    for bad_raw in (b"not-gzip", b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x01\xff"):
+        with pytest.raises(ValueError):
+            _gunzip_manifest_bytes(bad_raw, where="test")
+        with pytest.raises(ValueError):
+            _decode_manifest_gzip_b64(base64.b64encode(bad_raw).decode("ascii"), where="test")
+
+    # Corrupt inline gzip in a card produces a clean verify problem, never an unhandled exception
+    model_dir, path = _built(tmp_path, candidate=0.1500)
+    card = load_shipcard(path)
+    card["slots"][UNIFORM_CONTROL_SLOT]["manifest_binding"]["control_manifest_gzip_b64"] = (
+        base64.b64encode(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x01\xff").decode("ascii")
+    )
+    probs = verify(card, model_dir=model_dir)
+    assert any("cannot gunzip" in p for p in probs), probs
+
+    # Non-hashable / invalid grid or q256 raises ValueError (never TypeError: unhashable type)
+    for bad_grid, bad_q256 in ((["E4M3"], 1024), ({"g": 1}, 1024), ("", 1024), ("E4M3", True), ("E4M3", ["1024"]), ("E4M3", 0)):
+        raw = json.dumps({
+            "modules": {"m": {"roles": [{"tensor": "w.weight", "rows": 64, "cols": 64,
+                                         "grid": bad_grid, "q256": bad_q256, "wire_bytes": 2048}]}},
+            "totals": {"quantized_params": 4096},
+        }).encode()
+        with pytest.raises(ValueError):
+            _parse_serving_manifest_bytes(raw, where="test")
+
+    # Finding 14: forged verdict["detail"] on a measured losing block is never trusted
+    losing = _block(candidate=_ALLOCATED_KL, control=_CONTROL_KL)
+    losing["verdict"]["detail"] = "FORGED BEAT control by 100x"
+    detail = uniform_control_detail(losing)
+    assert "FORGED" not in detail
+    assert "DID NOT BEAT" in detail
+
+
+def test_round6_unresolvable_lane_slots_and_foreign_gold_fail_closed(tmp_path, monkeypatch):
+    """Items 1 and 4a: verify never drops to the base slots; fill never trusts the receipt's path."""
+    import prismaquant.shipcard as sc
+
+    model_dir, path = _built(tmp_path, candidate=0.1500)
+    with monkeypatch.context() as m:
+        m.setattr(sc, "lane_slot_verifiers", lambda: {})
+        assert shipcard_cli(["verify", str(path)]) == 1
+    other = _artifact(tmp_path, name="other")
+    receipt = tmp_path / "foreign.json"
+    _write_kl_json(receipt, other, 0.1, **_snap_id(snapshot_checkpoint_identity(other)))
+    before = load_shipcard(path)["slots"]["gold.kl"]
+    assert shipcard_cli(["fill", str(path), "--slot", "gold.kl", "--record", str(receipt)]) == 2
+    assert shipcard_cli(["fill", str(path), "--slot", "gold.kl", "--record", str(receipt),
+                         "--model-dir", str(other)]) == 2
+    assert load_shipcard(path)["slots"]["gold.kl"] == before
+
+
+def test_round6_gold_replay_binds_every_content_digest_of_the_open_snapshot(tmp_path):
+    """Item 4c: a gold record names every digest of the weights it measured."""
+    from prismaquant.shipcard_slots import _checkpoint_digest_problems
+
+    model_dir, path = _built(tmp_path, candidate=0.1500)
+    card = load_shipcard(path)
+    snap = snapshot_checkpoint_identity(model_dir, card=card)
+    record = card["slots"]["gold.kl"]
+    stripped = {**record, "metrics": {k: v for k, v in record["metrics"].items() if k != "weight_content_sha256"}}
+    assert any("weight_content_sha256 None" in p for p in _checkpoint_digest_problems("gold.kl", stripped, snap))
+    assert _checkpoint_digest_problems("gold.kl", record, snap) == []
+    assert any("weight_content_sha256" in p for p in _checkpoint_digest_problems(
+        "gold.kl", record, {**snap, "weight_content_sha256": "0" * 64}))
+
+
+def test_round6_arm_manifests_require_residency_and_every_pinned_extension_row():
+    """Item 7: an unreadable residency or a partial extension table is not a serving stack."""
+    from prismaquant.shipcard_slots import _replay_native_extension_status, _validate_arm_serve_manifest
+
+    blind = _signed_serve_manifest("blind", residency_readable=False)
+    problems = _validate_arm_serve_manifest("candidate", {"serve_fingerprint": blind["serve_fingerprint"],
+                                                          "serve_manifest": blind})[2]
+    assert any("residency_readable" in p for p in problems)
+    assert _replay_native_extension_status(_CAND_SM) is None
+    for rows in ([], _CAND_SM["native_extension_status"][1:], _CAND_SM["native_extension_status"] * 2):
+        assert "not exactly the pinned runtime rows" in _replay_native_extension_status(
+            {**_CAND_SM, "native_extension_status": rows})
+
+
+def test_round6_snapshot_tracks_auxiliary_files_with_one_stat_per_shard(tmp_path, monkeypatch):
+    """Items 11 and 13."""
+    import prismaquant.shipcard as sc
+
+    model_dir, path = _built(tmp_path, candidate=0.1500)
+    card = load_shipcard(path)
+    (model_dir / "tokenizer.json").write_text('{"v": 1}')
+    with open_checkpoint_snapshot(model_dir, card=card) as snap:
+        assert snap["check_unchanged"]() == []
+        (model_dir / "tokenizer.json").write_text('{"v": 2}')
+        (model_dir / "added.txt").write_text("x")
+        drift = snap["check_unchanged"]()
+    assert any("tokenizer.json" in p for p in drift) and any("added.txt" in p for p in drift)
+    shard = "model-00001-of-00001.safetensors"
+    fd, _ = sc._open_artifact_directory(model_dir)
+    calls, real = [], os.stat
+    monkeypatch.setattr(os, "stat", lambda p, *a, **k: (calls.append(p) if p == shard else None) or real(p, *a, **k))
+    try:
+        assert shard in sc.assert_weight_stat_attestation(card, model_dir, _dir_fd=fd, _return_signatures=True)
+    finally:
+        os.close(fd)
+    assert calls == [shard]
+
+
+def test_round7_default_gold_fill_reads_an_external_cards_declared_root(tmp_path):
+    """Round 7 E: with no --model-dir, fill resolves the artifact the card names."""
+    root = tmp_path / "work"
+    root.mkdir()
+    (root / "config.json").write_text("{}")
+    (root / "a.safetensors").write_bytes(b"model")
+    card = tmp_path / "cards" / "external.json"
+    open_shipcard(root, shipcard_path=card)
+    receipt = tmp_path / "gold.json"
+    _write_kl_json(receipt, root, 0.02, **_snap_id(snapshot_checkpoint_identity(root)))
+    assert shipcard_cli(["fill", str(card), "--slot", "gold.kl", "--record", str(receipt)]) == 0
+    assert load_shipcard(card)["slots"]["gold.kl"]["passed"] is True
+
+
+@pytest.mark.parametrize("name,legacy", [("quant_config.json", False), ("README.md", True)])
+def test_round7_snapshot_drift_covers_every_accepted_identity_input(tmp_path, name, legacy):
+    """#5810 / Round 7 G2: an input of any identity the snapshot accepts is re-checked."""
+    (tmp_path / "config.json").write_text("{}")
+    target = tmp_path / name
+    target.write_text('{"revision": 1}')
+    with open_checkpoint_snapshot(tmp_path, compute_legacy_scopes=legacy) as snap:
+        assert snap["check_unchanged"]() == []
+        target.write_text('{"revision": 2}')
+        assert any(name in problem for problem in snap["check_unchanged"]())
+
+
+def test_round7_a_file_that_changes_between_scope_reads_refuses(tmp_path, monkeypatch):
+    """Round 7 review 1: the first observation stands; two scopes that saw different bytes refuse."""
+    import prismaquant.shipcard as sc
+
+    (tmp_path / "config.json").write_text("{}")
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text('{"version": 1}')
+    original, reads = sc._reference_model_sha, []
+
+    def read_then_edit(*args, **kwargs):
+        digest = original(*args, **kwargs)
+        reads.append(digest)
+        if len(reads) == 1:
+            tokenizer.write_text('{"version": 2, "longer": true}')
+        return digest
+
+    monkeypatch.setattr(sc, "_reference_model_sha", read_then_edit)
+    with pytest.raises(ValueError, match="tokenizer.json changed between identity scope reads"):
+        with open_checkpoint_snapshot(tmp_path, compute_legacy_scopes=True):
+            pass
