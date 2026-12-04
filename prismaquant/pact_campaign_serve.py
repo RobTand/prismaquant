@@ -55,11 +55,22 @@ def measure_arm(stage, spec, base, output):
     checkpoint = Path(spec["checkpoint"])
     modules, assignment = {}, {}
     manifest_ref = None
-    if not is_teacher:
-        if shared := plan["shared_files"]:
-            from .pact_campaign_offload import bind_shared_view
-            index = campaign_json((checkpoint / "model.safetensors.index.json").read_bytes())
-            bind_shared_view(shared, checkpoint, index["weight_map"])
+    if is_teacher:
+        from tessera.checkpoint_identity import source_identity
+        from .pact_campaign_offload import bind_source, bind_teacher_view
+        source = source_identity(Path(plan["model"]), workers=1)
+        bind_source(plan, source, read_pin(base, spec["source_files"]))
+        if plan["shared_files"]:
+            bind_teacher_view(plan, checkpoint, source["files"])
+        else:
+            require(checkpoint.samefile(plan["model"]), "teacher differs from authenticated source")
+    else:
+        from .pact_campaign_offload import bind_export
+        binding = read_pin(base, spec["export_binding"])
+        require(binding["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                and binding["source_files_sha256"] == spec["source_files"]["sha256"]
+                and binding["manifest_sha256"] == spec["manifest_sha256"], "different body export binding")
+        bind_export(checkpoint, plan, binding)
         manifest_path = checkpoint / "tessera_serving_manifest.json"
         manifest_ref = dict(path=manifest_path.name, sha256=spec["manifest_sha256"])
         manifest = read_pin(checkpoint, manifest_ref)
@@ -108,7 +119,7 @@ def measure_arm(stage, spec, base, output):
         split = "gate" if spec["placement"]["layout"] == "alternating" else "fit"
         ids_ref = spec[split+"_ids"]
         ids = read_tensors(base, ids_ref)["input_ids"]
-        measurement = dict(split=split, ids_sha256=ids_ref["sha256"], routing_sha256=spec.get("routing_traces",{}).get("sha256"),
+        measurement = dict(source_files_sha256=spec["source_files"]["sha256"], split=split, ids_sha256=ids_ref["sha256"], routing_sha256=spec.get("routing_traces",{}).get("sha256"),
             plan_inputs_sha256=spec["plan_inputs"]["sha256"], phases=spec["phases"], reps=spec["reps"])
         if "environment" in spec:
             measurement["environment"] = spec["environment"]

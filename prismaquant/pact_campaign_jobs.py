@@ -156,5 +156,5 @@ def join_stage1(spec, base, output):
 
     require(seen == units.keys() and all(all(n in catalog[f] for f in fmts) for n, fmts in units.items()),
             "incomplete Stage 1 measurements")
-    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"))))
+    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, source_files=inputs["source_files"], hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"))))
     write(output, "sensitivity.json", codec.encoded(sensitivity))

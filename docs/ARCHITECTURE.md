@@ -25650,6 +25650,8 @@ A whole-option resident price from the tuple pruner already includes those backi
 The binder counts them once across all phases and blocks.
 
 **PACT v2 campaigns (#5774).** Run
+Body preparation authenticates the source config, index and shards. The exporter checks the complete mounted body and the dtype, shape and SHA-256 of each passthrough tensor. Stage 2 and Stage 4 verify the exported config, tensor mapping and all body shard hashes before vLLM opens the checkpoint.
+
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT --workers 7`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
 The driver prices the observed trace, solves and replays each cap, checks its wire

@@ -95,15 +95,13 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     require(ComminglingScope.parse(stage2["scope"]).digest() == scope.digest()
             and gate == stage2["evidence"]["gate_ids"]["sha256"], "gate windows differ from Stage 2 evidence")
     if teacher:
-        from tessera.serving_parts import source_identity
-        from .pact_campaign_offload import bind_teacher_view
-        checkpoint = Path(spec["checkpoint"])
-        source = source_identity(Path(plan["model"]) if plan["shared_files"] else checkpoint)["files"]
-        if plan["shared_files"]:
-            bind_teacher_view(plan, checkpoint, source)
+        source = read_pin(base, spec["source_files"])
         require((next(iter(source.values())) if len(source) == 1 else codec.sha256(source)) == scope.checkpoint_sha256,
                 "teacher differs from Stage 2 source")
     else:
+        files = read_pin(base, spec["source_files"])
+        require((next(iter(files.values())) if len(files)==1 else codec.sha256(files)) == scope.checkpoint_sha256,
+                "served source differs from Stage 2")
         priced = read_pin(base,spec["prices"])
         require(priced["scope_digest"] == scope.digest(), "different price scope")
         gold = read_pin(base,spec["teacher_logits"])

@@ -64,7 +64,10 @@ def test_offload_split_source_and_arm_view(tmp_path):
     sums = write(shared, "sums.json", codec.encoded({shard.name: file_sha256hex(shard)}))
     mapping, files = shared_files(dict(index=index, sha256sums=sums), shared, dict(ngram=dict(shape=[3, 4])))
     plan = dict(model=str(src), shared_files=dict(files=files, weight_map=mapping, payload_bytes=24))
-    spec = dict(plan_inputs=write(tmp_path, "plan.json", codec.encoded(plan)))
+    write(src, "config.json", b'{"model_type":"fixture"}')
+    plan.update(index_sha256=file_sha256hex(src/"model.safetensors.index.json"), fixed_source_bytes={"weight":4, "ngram":24}, config_sha256=file_sha256hex(src/"config.json"))
+    spec = dict(plan_inputs=write(tmp_path, "plan.json", codec.encoded(plan)), source_files=write(
+        tmp_path, "source-files.json", codec.encoded({"mixed.safetensors":file_sha256hex(src/"mixed.safetensors")})))
     body_source(spec, tmp_path, body)
     idx = "model.safetensors.index.json"
     body_index = campaign_json((body / idx).read_bytes())
@@ -73,8 +76,14 @@ def test_offload_split_source_and_arm_view(tmp_path):
     assert campaign_json((view / idx).read_bytes()) == dict(metadata=dict(total_size=28),
         weight_map=dict(weight="mixed.safetensors",ngram="rows.safetensors"))
     assert Path(campaign_json((view / "mounts.json").read_bytes())[shard.name]).samefile(shard)
+    # The serving head has the same shape and byte count after substitution.
+    save_file(dict(weight=x.flip(0)), body/"mixed.safetensors")
+    with pytest.raises(ValueError, match="body|passthrough"):
+        arm_view(dict(**spec, body=str(body), shared_proof=dict(path=str(body/"shared_proof.json"),
+            sha256=file_sha256hex(body/"shared_proof.json")), body_index=dict(path=idx,
+            sha256=file_sha256hex(body/idx))), tmp_path, tmp_path/"changed")
     save_file(dict(ngram=ngram+1, weight=x), src / "mixed.safetensors")
-    with pytest.raises(ValueError, match="shared BF16 values differ"):
+    with pytest.raises(ValueError, match="original body source identity differs"):
         body_source(spec, tmp_path, body)
 
 
