@@ -237,5 +237,47 @@ def test_kl_propagates_student_checkpoint_identity_and_manifest_sha(tmp_path, mo
     (art / "model.safetensors").write_bytes(b"weights")
     (art / "tessera_serving_manifest.json").write_text(json.dumps({"modules": {"m": {"roles": [{"tensor": "m.w", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1024, "wire_bytes": 2048}]}}, "totals": {"quantized_params": 4096}}))
     cid = gold.checkpoint_identity(art)
-    rec = _run_kl(tmp_path, _dump(tmp_path, "t.json"), _dump(tmp_path, "s.json", **cid), monkeypatch)
-    assert len(cid["model_sha"]) == 64 and rec["model_sha"] == cid["model_sha"] and rec["tessera_serving_manifest_sha256"] == cid["tessera_serving_manifest_sha256"]
+    rec = _run_kl(tmp_path, _dump(tmp_path, "t.json"), _dump(tmp_path, "s.json", serve_session_id="s" * 64, models_endpoint_row={"id": "qwen", "created": 123}, **cid), monkeypatch)
+    assert len(cid["model_sha"]) == 64 and len(cid["weight_content_sha256"]) == 64
+    assert rec["model_sha"] == cid["model_sha"] and rec["weight_content_sha256"] == cid["weight_content_sha256"]
+    assert rec["tessera_serving_manifest_sha256"] == cid["tessera_serving_manifest_sha256"] and rec["serve_session_id"] == "s" * 64
+    # Empty confident set must emit strict JSON null, never NaN (Finding 11).
+    low_conf = [{"1": math.log(0.4), "2": math.log(0.4), "3": math.log(0.2)}, {"1": math.log(0.35), "2": math.log(0.35), "3": math.log(0.3)}]
+    out_raw = tmp_path / "strict_out.json"
+    monkeypatch.setattr(gold, "_producer_identity", lambda: {"git_commit": "e" * 40})
+    gold.main(["kl", "--teacher", str(_dump(tmp_path, "tl.json", positions=low_conf)), "--student", str(_dump(tmp_path, "sl.json", positions=low_conf)), "--out", str(out_raw)])
+    text = out_raw.read_text()
+    assert "NaN" not in text and json.loads(text)["kl_confident_mean"] is None
+
+
+def test_serve_manifest_binding_and_mid_run_session_or_weight_drift_refuse(tmp_path, monkeypatch):
+    art = tmp_path / "ckpt_live"
+    art.mkdir()
+    (art / "config.json").write_text('{"model_type":"qwen3"}')
+    (art / "model.safetensors").write_bytes(b"weights-A")
+    cid = gold.checkpoint_identity(art)
+    row = {"id": "qwen", "object": "model", "created": 1700000001, "root": str(art), "owned_by": "vllm"}
+    raw_models = json.dumps({"object": "list", "data": [row]}).encode()
+    from tools.serve_fingerprint import _models_endpoint_session_from_bytes, models_endpoint_binding_from_bytes
+    base_manifest = {
+        "schema": gold.SERVE_MANIFEST_SCHEMA, "serve_fingerprint": "a" * 64, "served_model_name": "qwen",
+        "speculative_config": None, "listener_binding": {"launch_port": 8000},
+        "models_endpoint_binding": models_endpoint_binding_from_bytes(
+            raw_models, request_url="http://127.0.0.1:8000/v1/models", expected_served_model="qwen"),
+        "models_endpoint_session": _models_endpoint_session_from_bytes(
+            raw_models, expected_served_model="qwen"),
+        "checkpoint_identity": cid, "model": str(art),
+    }
+    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: row)
+    assert gold._check_manifest_describes_this_serve(base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art) == row
+    # Port mismatch, /v1/models swap, and equal-length weight tamper all refuse.
+    with pytest.raises(SystemExit, match="port"):
+        gold._check_manifest_describes_this_serve(base_manifest, base_url="http://127.0.0.1:9000", served_model_name="qwen", artifact_dir=art)
+    swapped_row = {**row, "created": 1700000099}
+    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: swapped_row)
+    with pytest.raises(SystemExit, match="/v1/models"):
+        gold._check_manifest_describes_this_serve(base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art)
+    monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: row)
+    (art / "model.safetensors").write_bytes(b"weights-B")  # equal length!
+    with pytest.raises(SystemExit, match="checkpoint_identity"):
+        gold._check_manifest_describes_this_serve(base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art)

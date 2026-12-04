@@ -50,7 +50,7 @@ from experiments.build_glm_tr3_teacher import producer_identity
 from tools.full_kl_teacher_payload import atomic_json_write, canonical_sha256, tokenizer_identity
 from tools.gold_engine_options import add_gold_engine_arguments, gold_engine_kwargs
 from tools.gold_measurement_fidelity import tr3_kl_fidelity
-from tools.serve_fingerprint import self_manifest
+from tools.serve_fingerprint import checkpoint_guard, checkpoint_identity, self_manifest
 from tools.spec_decode_guard import refuse_if_spec_decode
 
 
@@ -704,7 +704,15 @@ def scorer_engine_kwargs(args, *, model, topology):
     return kwargs
 
 
-def _tr3_gold_record(result, *, model_sha, model, spec_decode_detected):
+def _tr3_gold_record(
+    result,
+    *,
+    model_sha,
+    model,
+    spec_decode_detected,
+    weight_content_sha256=None,
+    tessera_serving_manifest_sha256=None,
+):
     """Called only by the completed measurement, never by a saved-result importer."""
     from prismaquant.shipcard_slots import make_record
 
@@ -727,6 +735,16 @@ def _tr3_gold_record(result, *, model_sha, model, spec_decode_detected):
     manifest = result["serve_manifest"]
     if producer["git_dirty"] is not False:
         raise ValueError("gold producer must be an independently frozen clean source")
+    ckpt_metrics = {}
+    if weight_content_sha256 is None and tessera_serving_manifest_sha256 is None:
+        if isinstance(model, (str, os.PathLike)) and Path(model).is_dir():
+            observed = checkpoint_identity(model)
+            weight_content_sha256 = observed.get("weight_content_sha256")
+            tessera_serving_manifest_sha256 = observed.get("tessera_serving_manifest_sha256")
+    if isinstance(weight_content_sha256, str) and len(weight_content_sha256) == 64:
+        ckpt_metrics["weight_content_sha256"] = weight_content_sha256
+    if isinstance(tessera_serving_manifest_sha256, str) and len(tessera_serving_manifest_sha256) == 64:
+        ckpt_metrics["tessera_serving_manifest_sha256"] = tessera_serving_manifest_sha256
     return make_record(
         slot="gold.kl", tool="experiments/measure_glm_tr3_vllm.py", passed=True,
         model_sha=model_sha, spec_decode_detected=spec_decode_detected,
@@ -739,7 +757,8 @@ def _tr3_gold_record(result, *, model_sha, model, spec_decode_detected):
                  "calibration_contract_sha256": result["calibration_contract_sha256"],
                  "teacher_evidence": {"teacher_sha256": binding["teacher_sha256"],
                                       "source_execution": result["teacher_source_execution"]},
-                 "serve_manifest": manifest},
+                 "serve_manifest": manifest,
+                 **ckpt_metrics},
         detail="Measured sealed TR3 final panel; no-spec full-vocabulary FP64 KL",
         extra={"measured_model": str(model), "runtime_binding": binding,
                "measurement_schema": "prismaquant.glm_tr3_gold_record.v1"})
@@ -771,9 +790,12 @@ def measure(args):
     if teacher2 is not None and token_identity != teacher2["tokenizer_identity"]:
         raise ValueError("candidate tokenizer files differ from teacher2")
     candidate_identity = cached_checkpoint_identity(model, args.candidate_digest_cache)
+    gold_ckpt_before = None
+    gold_root_before = None
     if gold_output is not None:
         from prismaquant.shipcard import compute_model_sha
         gold_model_sha = compute_model_sha(model)
+        gold_ckpt_before, gold_root_before = checkpoint_guard(model)
     producer = producer_identity()
     topology = gold_engine_kwargs(args)
     compilation = declared_compilation(args)
@@ -851,8 +873,18 @@ def measure(args):
                 raise ValueError("teacher/tokenizer/producer changed while scoring")
             if teacher2 is not None and bound_json(t2_path, t2_sha) != teacher2:
                 raise ValueError("teacher2 changed while scoring")
-            if gold_output is not None and compute_model_sha(model) != gold_model_sha:
-                raise ValueError("shipcard artifact identity changed while scoring")
+            if gold_output is not None:
+                try:
+                    gold_guard_now = checkpoint_guard(model)
+                except (OSError, ValueError) as exc:
+                    raise ValueError(
+                        f"shipcard artifact identity changed while scoring: {exc}"
+                    ) from exc
+                if compute_model_sha(model) != gold_model_sha or gold_guard_now != (
+                    gold_ckpt_before,
+                    gold_root_before,
+                ):
+                    raise ValueError("shipcard artifact identity changed while scoring")
             if refuse_if_spec_decode(llm=llm, context="TR3 full-vocabulary") is not False:
                 raise ValueError("speculative decoding changed while scoring")
             load_panel(args.panel, arrays_root=args.arrays_root)
@@ -956,7 +988,10 @@ def measure(args):
         if gold_output is not None:
             atomic_json_write(_tr3_gold_record(
                 result, model_sha=gold_model_sha, model=model,
-                spec_decode_detected=spec_decode_detected), gold_output)
+                spec_decode_detected=spec_decode_detected,
+                weight_content_sha256=(gold_ckpt_before or {}).get("weight_content_sha256"),
+                tessera_serving_manifest_sha256=(gold_ckpt_before or {}).get("tessera_serving_manifest_sha256"),
+            ), gold_output)
         return result
     finally:
         if installed:

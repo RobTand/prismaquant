@@ -733,6 +733,11 @@ _FINGERPRINT_EXCLUDED = frozenset({
     # refuses a manifest whose projection is stale, so the exclusion hides
     # nothing: a tampered block fails validation rather than passing quietly.
     "native_extension_status",
+    # Session-scoped live `/v1/models` observation (`created` timestamp) and
+    # local checkpoint digests identify the served artifact/session rather than
+    # the numeric serving stack, matching `model` and `created` above.
+    "models_endpoint_session",
+    "checkpoint_identity",
 })
 
 _IN_PROCESS_OBSERVED_FIELDS = frozenset({
@@ -1848,19 +1853,38 @@ def artifact_binding(
     }
 
 
-def checkpoint_identity(artifact_dir: str | os.PathLike) -> dict[str, str]:
-    """Bind ``model_sha`` (and ``tessera_serving_manifest_sha256`` if present) from one snapshot."""
+def checkpoint_guard(
+    artifact_dir: str | os.PathLike,
+) -> tuple[dict[str, str], tuple[int, int] | None]:
+    """Return ``(checkpoint_identity_dict, (dev, ino))`` from one directory snapshot."""
     root = Path(artifact_dir)
     if not root.is_dir():
-        return {}
+        return {}, None
     from prismaquant.shipcard import snapshot_checkpoint_identity
 
     snap = snapshot_checkpoint_identity(root.resolve(), require_serving_manifest=False)
     out = {"model_sha": snap["model_sha"]}
-    manifest = snap["manifest_summary"]
-    if manifest is not None:
-        out["tessera_serving_manifest_sha256"] = manifest["manifest_sha256"]
-    return out
+    weight_sha = snap.get("weight_content_sha256")
+    if isinstance(weight_sha, str) and len(weight_sha) == 64:
+        out["weight_content_sha256"] = weight_sha
+    manifest = snap.get("manifest_summary")
+    manifest_sha = snap.get("manifest_sha256") or (
+        manifest.get("manifest_sha256") if isinstance(manifest, Mapping) else None
+    )
+    if isinstance(manifest_sha, str) and len(manifest_sha) == 64:
+        out["tessera_serving_manifest_sha256"] = manifest_sha
+    root_id = snap.get("root_identity")
+    dev_ino = (
+        (int(root_id["device"]), int(root_id["inode"]))
+        if isinstance(root_id, Mapping)
+        else None
+    )
+    return out, dev_ino
+
+
+def checkpoint_identity(artifact_dir: str | os.PathLike) -> dict[str, str]:
+    """Bind ``model_sha``, ``weight_content_sha256``, and ``tessera_serving_manifest_sha256``."""
+    return checkpoint_guard(artifact_dir)[0]
 
 
 def gpu_identity() -> dict[str, Any]:
@@ -2219,13 +2243,11 @@ def models_endpoint_binding_identity(
     }
 
 
-def query_models_endpoint_binding(
+def _fetch_models_endpoint_bytes(
     base_url: str,
     *,
-    expected_served_model: str,
     timeout: float = 30.0,
-) -> dict[str, Any]:
-    """Read and bind the exact `/v1/models` response from a live endpoint."""
+) -> tuple[str, bytes]:
     request_url = _models_endpoint_url(base_url)
     request = urllib.request.Request(
         request_url,
@@ -2241,6 +2263,32 @@ def query_models_endpoint_binding(
             raw = response.read(16 * 1024 * 1024 + 1)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ValueError(f"GET {request_url} failed: {exc}") from exc
+    return request_url, raw
+
+
+def _models_endpoint_session_from_bytes(
+    raw: bytes,
+    *,
+    expected_served_model: str,
+) -> dict[str, Any]:
+    payload = json.loads(raw.decode("utf-8", "strict"))
+    row = payload["data"][0]
+    return {
+        "id": expected_served_model,
+        "root": row["root"],
+        "created": row["created"],
+        "owned_by": row["owned_by"],
+    }
+
+
+def query_models_endpoint_binding(
+    base_url: str,
+    *,
+    expected_served_model: str,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Read and bind the exact `/v1/models` response from a live endpoint."""
+    request_url, raw = _fetch_models_endpoint_bytes(base_url, timeout=timeout)
     return models_endpoint_binding_from_bytes(
         raw,
         request_url=request_url,
@@ -2350,16 +2398,21 @@ def collect_manifest(
     bound_listener = listener_binding(
         launch_argv, listener_census, base_url=base_url
     )
-    endpoint_models = (
-        models_endpoint_binding_identity(query_models_endpoint_binding(
-            base_url,
-            expected_served_model=str(
-                _flag_value(launch_argv, "--served-model-name") or ""
-            ),
-        ))
-        if base_url is not None
-        else None
-    )
+    endpoint_models = None
+    endpoint_session = None
+    if base_url is not None:
+        expected_served = str(_flag_value(launch_argv, "--served-model-name") or "")
+        request_url, raw_models = _fetch_models_endpoint_bytes(base_url)
+        bound_models = models_endpoint_binding_from_bytes(
+            raw_models,
+            request_url=request_url,
+            expected_served_model=expected_served,
+        )
+        endpoint_models = models_endpoint_binding_identity(bound_models)
+        endpoint_session = _models_endpoint_session_from_bytes(
+            raw_models,
+            expected_served_model=expected_served,
+        )
     gpu = gpu_identity()
     installed_packages = package_versions()
     if vllm_pin_attestation is not None and "vllm" not in installed_packages:
@@ -2410,6 +2463,8 @@ def collect_manifest(
         "listener_binding": bound_listener,
         "models_endpoint_binding": endpoint_models,
     }
+    if endpoint_session is not None:
+        manifest["models_endpoint_session"] = endpoint_session
     if vllm_compilation is not None:
         manifest["vllm_compilation_provenance"] = vllm_compilation
     manifest.update(gpu)
@@ -2417,6 +2472,16 @@ def collect_manifest(
         manifest["artifact_binding"] = artifact_binding(
             artifact_dir, launch_model=launch_model
         )
+        cid = checkpoint_identity(artifact_dir)
+        if cid:
+            manifest["checkpoint_identity"] = cid
+    elif isinstance(launch_model, str) and launch_model and Path(launch_model).is_dir():
+        try:
+            cid = checkpoint_identity(launch_model)
+        except ModuleNotFoundError:
+            cid = {}
+        if cid:
+            manifest["checkpoint_identity"] = cid
     if extra:
         annotations = dict(extra)
         if any(

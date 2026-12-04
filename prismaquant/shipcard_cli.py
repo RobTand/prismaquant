@@ -31,6 +31,7 @@ from prismaquant.shipcard import (
     ensure_optional_slot,
     fill_rank_slot,
     fill_slot,
+    fill_uniform_control_slot,
     load_shipcard,
     record_uniform_control_override,
     required_slots,
@@ -144,40 +145,26 @@ def _cmd_fill(args: argparse.Namespace) -> int:
               "--model-dir", file=sys.stderr)
         return 2
     try:
-        cand_snap = snapshot_checkpoint_identity(model_dir, require_serving_manifest=False)
+        cand_snap = snapshot_checkpoint_identity(
+            model_dir, card=card, require_serving_manifest=False
+        )
     except (OSError, ValueError) as exc:
         print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
         return 2
     model_sha = cand_snap["model_sha"]
-    rec_model_sha, rec_manifest_sha, rec_bind_err = extract_receipt_checkpoint_binding(payload)
-    if rec_bind_err is not None:
-        print(f"[shipcard] REFUSED: {rec_bind_err}", file=sys.stderr)
-        return 2
-    if rec_model_sha is not None and rec_model_sha != model_sha:
-        print(
-            f"[shipcard] REFUSED: record model_sha {rec_model_sha[:12]} != "
-            f"target artifact {model_sha[:12]}",
-            file=sys.stderr,
-        )
-        return 2
-    if rec_manifest_sha is not None and cand_snap["manifest_summary"] is not None:
-        if rec_manifest_sha != cand_snap["manifest_summary"]["manifest_sha256"]:
-            print(
-                f"[shipcard] REFUSED: record tessera_serving_manifest_sha256 "
-                f"{rec_manifest_sha[:12]} != target manifest "
-                f"{cand_snap['manifest_summary']['manifest_sha256'][:12]}",
-                file=sys.stderr,
-            )
-            return 2
 
     try:
         draft = make_gold_record(
             payload, slot=args.slot, model_sha=model_sha, record_path=args.record,
-            model_dir=model_dir, tool=args.tool, detail=args.detail, passed=args.passed,
+            model_dir=model_dir, checkpoint_snapshot=cand_snap,
+            tool=args.tool, detail=args.detail, passed=args.passed,
             allow_spec_decode=args.allow_spec_decode)
     except GoldSpecDecodeRefusal as refusal:
         print(f"[shipcard] REFUSED: {refusal} Pass --allow-spec-decode to record "
               "it anyway (verify will still refuse).", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
         return 2
     if payload.get("spec_decode_detected") is not False:
         print("[shipcard] WARN recording a spec-decode-tainted gold number on "
@@ -245,8 +232,19 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
     if layout_error is not None:
         print(f"[shipcard] REFUSED: {layout_error}", file=sys.stderr)
         return 2
-    verdict = block.get("verdict") if isinstance(block.get("verdict"), dict) else {}
-    if not verdict.get("measured") and not args.allow_unserved:
+    verdict = block.get("verdict")
+    if not isinstance(verdict, dict):
+        print("[shipcard] REFUSED: control block verdict must be an object", file=sys.stderr)
+        return 2
+    measured = verdict.get("measured")
+    if type(measured) is not bool:
+        print(
+            f"[shipcard] REFUSED: control block verdict.measured must be a JSON "
+            f"boolean, got {measured!r}",
+            file=sys.stderr,
+        )
+        return 2
+    if not measured and not args.allow_unserved:
         print(
             f"[shipcard] REFUSED: {args.control_block} carries an UNSERVED "
             "verdict — the control was built and priced but neither arm was "
@@ -269,10 +267,10 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
         return 2
 
     has_control_layout = "control" in block or "match" in block
-    require_manifests = has_control_layout and verdict.get("measured") is True
+    require_manifests = has_control_layout and measured is True
     try:
         cand_snap = snapshot_checkpoint_identity(
-            model_dir, require_serving_manifest=require_manifests
+            model_dir, card=card, require_serving_manifest=require_manifests
         )
         ctrl_snap = snapshot_checkpoint_identity(
             control_model_dir, require_serving_manifest=require_manifests
@@ -290,12 +288,16 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
                 control_model_dir=control_model_dir,
                 candidate_summary=cand_snap["manifest_summary"],
                 control_summary=ctrl_snap["manifest_summary"],
+                candidate_weight_content_sha256=cand_snap["weight_content_sha256"],
+                control_weight_content_sha256=ctrl_snap["weight_content_sha256"],
             )
         except ValueError as exc:
             print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
             return 2
 
-    receipt_model_sha, receipt_manifest_sha, bind_err = extract_receipt_checkpoint_binding(payload)
+    receipt_model_sha, receipt_weight_sha, receipt_manifest_sha, bind_err = (
+        extract_receipt_checkpoint_binding(payload)
+    )
     if bind_err is not None:
         print(f"[shipcard] REFUSED: control record: {bind_err}", file=sys.stderr)
         return 2
@@ -303,6 +305,17 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
         print(
             f"[shipcard] REFUSED: control record model_sha {receipt_model_sha[:12]} != "
             f"control checkpoint {ctrl_snap['model_sha'][:12]}",
+            file=sys.stderr,
+        )
+        return 2
+    if (
+        receipt_weight_sha is not None
+        and receipt_weight_sha != ctrl_snap["weight_content_sha256"]
+    ):
+        print(
+            f"[shipcard] REFUSED: control record weight_content_sha256 "
+            f"{receipt_weight_sha[:12]} != control checkpoint "
+            f"{str(ctrl_snap['weight_content_sha256'])[:12]}",
             file=sys.stderr,
         )
         return 2
@@ -321,14 +334,37 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
 
     if producer_record:
         problems = verify_gold_producer_record(
-            payload, slot="gold.kl", model_dir=control_model_dir,
+            payload,
+            slot="gold.kl",
+            model_dir=control_model_dir,
+            checkpoint_snapshot=ctrl_snap,
         )
         if problems:
             print("[shipcard] REFUSED: " + "; ".join(problems), file=sys.stderr)
             return 2
+        if require_manifests and (receipt_weight_sha is None or receipt_manifest_sha is None):
+            print(
+                "[shipcard] REFUSED: control producer record lacks cryptographic "
+                "weight_content_sha256 and tessera_serving_manifest_sha256 binding",
+                file=sys.stderr,
+            )
+            return 2
         control_arm = payload
     else:
-        if receipt_model_sha is None:
+        if require_manifests:
+            if (
+                receipt_model_sha is None
+                or receipt_weight_sha is None
+                or receipt_manifest_sha is None
+            ):
+                print(
+                    "[shipcard] REFUSED: measured uniform_control control record "
+                    "must carry cryptographic model_sha, weight_content_sha256, "
+                    "and tessera_serving_manifest_sha256",
+                    file=sys.stderr,
+                )
+                return 2
+        elif receipt_model_sha is None:
             measured_path = payload.get("model")
             if (
                 not isinstance(measured_path, str)
@@ -343,8 +379,19 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
                 )
                 return 2
         carried_metrics = {k: payload[k] for k in CARRIED_METRIC_KEYS if k in payload}
+        if receipt_weight_sha is not None:
+            carried_metrics.setdefault("weight_content_sha256", receipt_weight_sha)
         if receipt_manifest_sha is not None:
             carried_metrics.setdefault("tessera_serving_manifest_sha256", receipt_manifest_sha)
+        if "calibration_contract_sha256" not in carried_metrics:
+            te = payload.get("teacher_evidence")
+            if isinstance(te, dict) and isinstance(te.get("calibration_contract_sha256"), str):
+                carried_metrics["calibration_contract_sha256"] = te["calibration_contract_sha256"]
+        if "corpus_sha256" not in carried_metrics:
+            for container in (payload.get("corpus"), payload.get("calibration_contract")):
+                if isinstance(container, dict) and isinstance(container.get("corpus_sha256"), str):
+                    carried_metrics["corpus_sha256"] = container["corpus_sha256"]
+                    break
         control_arm = {
             "tool": infer_gold_tool(
                 payload, tool=args.tool, record_path=args.control_record
@@ -358,24 +405,35 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
             "measured_model": payload.get("model"),
             "record_path": str(Path(args.control_record).resolve()),
         }
+
+    def _build_locked(live_card):
+        live_gold = (live_card.get("slots") or {}).get("gold.kl")
+        if require_manifests and not isinstance(live_gold, dict):
+            raise ValueError(
+                "card carries no gold.kl record; fill gold.kl before fill-control"
+            )
+        kwargs = {
+            "tool": args.tool or f"uniform_control:{Path(args.control_block).name}",
+            "model_sha": cand_snap["model_sha"],
+            "control_block": block,
+            "control_arm": control_arm,
+            "gold_metric_key": args.gold_metric_key,
+            "git_commit": (payload.get("git_commit")
+                           or (payload.get("git") or {}).get("commit")),
+            "manifest_binding": manifest_binding,
+        }
+        if isinstance(live_gold, dict):
+            kwargs["gold_record"] = live_gold
+        return make_uniform_control_record(**kwargs)
+
     try:
-        record = make_uniform_control_record(
-            tool=args.tool or f"uniform_control:{Path(args.control_block).name}",
-            model_sha=cand_snap["model_sha"],
-            control_block=block,
-            control_arm=control_arm,
-            gold_metric_key=args.gold_metric_key,
-            git_commit=(payload.get("git_commit")
-                        or (payload.get("git") or {}).get("commit")),
-            manifest_binding=manifest_binding,
+        updated_card, record = fill_uniform_control_slot(
+            args.shipcard, build_record=_build_locked
         )
     except ValueError as exc:
         print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
         return 2
-    ensure_optional_slot(args.shipcard, UNIFORM_CONTROL_SLOT)
-    fill_slot(args.shipcard, UNIFORM_CONTROL_SLOT, record)
-    summary = uniform_control_summary(
-        load_shipcard(args.shipcard), model_dir=model_dir)
+    summary = uniform_control_summary(updated_card, model_dir=model_dir)
     print(f"[shipcard] filled {UNIFORM_CONTROL_SLOT} from "
           f"{args.control_block} (passed={record['passed']})")
     print(f"[shipcard]   {summary['detail']}")
@@ -464,18 +522,25 @@ def _cmd_override_control(args: argparse.Namespace) -> int:
             reason=args.reason,
             authorized_by=args.authorized_by,
             confirmed_artifact_name=typed,
+            model_dir=model_dir,
         )
 
     try:
-        card = update_shipcard(args.shipcard, override)
+        card = update_shipcard(args.shipcard, override, artifact_dir=Path(model_dir))
     except ValueError as exc:
         print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
         return 2
     summary = uniform_control_summary(card, model_dir=model_dir)
+    ratio = summary["candidate_over_control"]
+    override_rec = ((card.get("slots") or {}).get(UNIFORM_CONTROL_SLOT) or {}).get("override") or {}
+    ratio_desc = (
+        f"{ratio!r}x worse"
+        if ratio is not None
+        else f"({override_rec.get('candidate_over_control_status') or 'non-finite'})"
+    )
     print(f"[shipcard] stamped uniform_control_override=true into "
           f"{args.shipcard}: this artifact ships an allocation "
-          f"{summary['candidate_over_control']!r}x worse than spending the "
-          "same bytes at one rung")
+          f"{ratio_desc} than spending the same bytes at one rung")
     problems = verify(card, model_dir=model_dir)
     print(f"[shipcard] remaining problems: {problems or 'none'}")
     return 0

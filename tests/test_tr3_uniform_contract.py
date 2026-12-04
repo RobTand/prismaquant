@@ -86,4 +86,16 @@ def test_legacy_candidate_without_new_fields_keeps_its_original_comparison(arms)
     for field in ("measurement_fidelity", "calibration_contract_sha256", "teacher_evidence"):
         candidate["metrics"].pop(field)
         control["metrics"].pop(field)
+    # Missing all teacher + calibration identity refuses even on legacy records.
+    probs = _problems(candidate, control)
+    assert any("teacher identity" in p for p in probs) and any("calibration identity" in p for p in probs)
+    # Non-TR3 records carrying teacher_payload_sha256 + corpus_sha256 (+ symmetric teacher_model) pass.
+    for rec in (candidate, control):
+        rec["metrics"].update({"teacher_payload_sha256": "1" * 64, "corpus_sha256": "2" * 64, "teacher_model": "qwen-bf16"})
     assert _problems(candidate, control) == []
+    # Asymmetric or differing teacher_payload_sha256 / teacher_model refuses.
+    control["metrics"]["teacher_payload_sha256"] = "3" * 64
+    assert any("teacher_payload_sha256" in p for p in _problems(candidate, control))
+    control["metrics"]["teacher_payload_sha256"] = "1" * 64
+    control["metrics"].pop("teacher_model")
+    assert any("teacher_model" in p for p in _problems(candidate, control))

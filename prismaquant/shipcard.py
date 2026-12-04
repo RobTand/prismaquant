@@ -86,7 +86,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from .source_read_plan import safetensors_prefix_length
-from .digests import file_sha256hex
+from .digests import IncrementalSha256, canonical_json_sha256, file_sha256hex
 from . import shipcard_rs
 from .shipcard_slots import (
     GOLD_SLOTS,
@@ -95,10 +95,13 @@ from .shipcard_slots import (
     TESSERA_SERVING_MANIFEST_FILENAME,
     UNIFORM_CONTROL_OVERRIDE_SCHEMA,
     UNIFORM_CONTROL_SLOT,
+    compute_kl_ratio,
+    extract_receipt_checkpoint_binding,
     gold_arm_kls,
     lane_slot_verifiers,
     parse_uniform_control_block,
     read_serving_manifest_from_dir_fd,
+    replay_uniform_control_for_override,
     ship_slot_registry,
     stat_signature,
     uniform_control_detail,
@@ -487,82 +490,333 @@ def _reference_model_sha(
     return text_sha256hex(_canonical_json(payload))
 
 
-def snapshot_checkpoint_identity(
+def _weight_filenames_in_dir_fd(directory_fd: int) -> tuple[str, list[str]]:
+    entries = sorted(name for name in os.listdir(directory_fd) if isinstance(name, str))
+    safetensors = [name for name in entries if name.endswith(".safetensors")]
+    if safetensors:
+        return "safetensors", safetensors
+    gguf = [name for name in entries if name.endswith(".gguf")]
+    if gguf:
+        return "gguf", gguf
+    return "none", []
+
+
+def _hash_weight_files_from_dir_fd(
+    directory_fd: int,
+    names: list[str],
+    *,
+    where: str,
+) -> tuple[dict[str, Any], dict[str, tuple[int, int, int, int, int]]]:
+    files: dict[str, dict[str, Any]] = {}
+    stats: dict[str, tuple[int, int, int, int, int]] = {}
+    for name in names:
+        fd, opened = _open_regular_nofollow(directory_fd, name)
+        sig = stat_signature(opened)
+        digest = IncrementalSha256()
+        total = 0
+        try:
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total += len(chunk)
+            final_st = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if stat_signature(final_st) != sig or total != int(opened.st_size):
+            raise ValueError(f"{where}: weight container {name!r} changed while hashing")
+        try:
+            cur_st = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise ValueError(f"{where}: weight container {name!r} disappeared: {exc}") from exc
+        if not stat.S_ISREG(cur_st.st_mode) or stat_signature(cur_st) != sig:
+            raise ValueError(f"{where}: weight container {name!r} replaced while hashing")
+        files[name] = {"bytes": int(opened.st_size), "sha256": digest.hexdigest()}
+        stats[name] = sig
+    return (
+        {
+            "schema": WEIGHT_CONTENT_MANIFEST_SCHEMA,
+            "algorithm": "sha256",
+            "files": files,
+        },
+        stats,
+    )
+
+
+def _weight_content_sha256_from_dir_fd(
+    directory_fd: int,
+    snapshot_root: Path,
+    *,
+    where: str,
+    card: Mapping[str, Any] | None = None,
+    observed_weight_content: Mapping[str, Any] | None = None,
+) -> tuple[str | None, dict[str, tuple[int, int, int, int, int]]]:
+    kind, names = _weight_filenames_in_dir_fd(directory_fd)
+    if not names:
+        return None, {}
+    verified_manifest: Mapping[str, Any] | None = None
+    weight_stats: dict[str, tuple[int, int, int, int, int]] = {}
+    if kind == "safetensors":
+        existing = read_weight_content_manifest(snapshot_root)
+        if existing is not None:
+            if observed_weight_content is not None:
+                if observed_weight_content != existing:
+                    raise ValueError(
+                        "observed weight content differs from the immutable export manifest"
+                    )
+                verified_manifest = existing
+            elif card is not None and card.get("weight_stat_attestation") is not None:
+                assert_weight_stat_attestation(
+                    card, snapshot_root, _dir_fd=directory_fd
+                )
+                verified_manifest = existing
+            else:
+                hashed, weight_stats = _hash_weight_files_from_dir_fd(
+                    directory_fd, names, where=where
+                )
+                if hashed != existing:
+                    raise ValueError(
+                        "weight content differs from the immutable export manifest"
+                    )
+                verified_manifest = hashed
+    if verified_manifest is None:
+        hashed, weight_stats = _hash_weight_files_from_dir_fd(
+            directory_fd, names, where=where
+        )
+        verified_manifest = hashed
+    if not weight_stats:
+        for name in names:
+            try:
+                st = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise ValueError(f"{where}: weight container {name!r} unreadable: {exc}") from exc
+            if stat.S_ISREG(st.st_mode):
+                weight_stats[name] = ("reg", stat_signature(st))
+            elif observed_weight_content is not None and stat.S_ISLNK(st.st_mode):
+                try:
+                    target = os.readlink(name, dir_fd=directory_fd)
+                    followed = os.stat(name, dir_fd=directory_fd, follow_symlinks=True)
+                except OSError as exc:
+                    raise ValueError(
+                        f"{where}: frozen weight link {name!r} unreadable: {exc}"
+                    ) from exc
+                if (
+                    not target.startswith("/proc/self/fd/")
+                    or not target.removeprefix("/proc/self/fd/").isdigit()
+                    or not stat.S_ISREG(followed.st_mode)
+                ):
+                    raise ValueError(
+                        f"{where}: weight container {name!r} is not a regular file"
+                    )
+                weight_stats[name] = ("proc_fd", target, stat_signature(followed))
+            else:
+                raise ValueError(f"{where}: weight container {name!r} is not a regular file")
+    else:
+        weight_stats = {
+            name: (sig if isinstance(sig, tuple) and sig and sig[0] in {"reg", "proc_fd"} else ("reg", sig))
+            for name, sig in weight_stats.items()
+        }
+    canonical_manifest = {
+        "schema": WEIGHT_CONTENT_MANIFEST_SCHEMA,
+        "algorithm": "sha256",
+        "files": {
+            name: {
+                "bytes": int(row["bytes"]),
+                "sha256": str(row["sha256"]),
+            }
+            for name, row in sorted(verified_manifest["files"].items())
+        },
+    }
+    return canonical_json_sha256(canonical_manifest, where=where), weight_stats
+
+
+@contextmanager
+def open_checkpoint_snapshot(
     model_dir: str | os.PathLike,
     *,
+    card: Mapping[str, Any] | None = None,
+    observed_weight_content: Mapping[str, Any] | None = None,
     require_serving_manifest: bool = False,
-) -> dict[str, Any]:
-    """Bind ``model_sha`` and ``tessera_serving_manifest.json`` from one open directory."""
+    compute_legacy_scopes: bool = False,
+):
+    """Hold one ``O_DIRECTORY | O_NOFOLLOW`` checkpoint snapshot across verification."""
     root = Path(model_dir)
     directory_fd, root_identity = _open_artifact_directory(root)
     try:
-        manifest_summary = read_serving_manifest_from_dir_fd(
+        manifest_entry = read_serving_manifest_from_dir_fd(
             directory_fd,
             where=str(root),
             missing_ok=not require_serving_manifest,
+            allow_unparsed=not require_serving_manifest,
+        )
+        manifest_summary = (
+            manifest_entry
+            if isinstance(manifest_entry, Mapping) and manifest_entry.get("parsed", True)
+            else None
+        )
+        manifest_sha256 = (
+            manifest_entry["manifest_sha256"]
+            if isinstance(manifest_entry, Mapping)
+            else None
+        )
+        manifest_parse_error = (
+            manifest_entry.get("parse_error")
+            if isinstance(manifest_entry, Mapping)
+            else None
         )
         proc_dir = Path(f"/proc/self/fd/{directory_fd}")
         snapshot_root = proc_dir if proc_dir.is_dir() else root
-        if manifest_summary is not None:
+        weight_content_sha256, weight_stats = _weight_content_sha256_from_dir_fd(
+            directory_fd,
+            snapshot_root,
+            where=str(root),
+            card=card,
+            observed_weight_content=observed_weight_content,
+        )
+        if manifest_entry is not None:
             prehashed: dict[str, tuple[int, str]] | None = {
                 TESSERA_SERVING_MANIFEST_FILENAME: (
-                    manifest_summary["manifest_bytes"],
-                    manifest_summary["manifest_sha256"],
+                    manifest_entry["manifest_bytes"],
+                    manifest_entry["manifest_sha256"],
                 )
             }
             absent: frozenset[str] = frozenset()
         else:
             prehashed = None
             absent = frozenset({TESSERA_SERVING_MANIFEST_FILENAME})
-        model_sha = _reference_model_sha(
-            snapshot_root,
-            False,
-            False,
-            False,
-            prehashed_auxiliary=prehashed,
-            absent_auxiliary=absent,
+        scopes = (
+            ((False, False, False), (False, True, False), (False, False, True))
+            if compute_legacy_scopes
+            else ((False, False, False),)
         )
-        current_root = root.lstat()
-        if (
-            not stat.S_ISDIR(current_root.st_mode)
-            or int(current_root.st_dev) != root_identity["device"]
-            or int(current_root.st_ino) != root_identity["inode"]
-        ):
-            raise ValueError(f"checkpoint directory changed during snapshot: {root}")
-        if manifest_summary is not None:
+        accepted = tuple(
+            _reference_model_sha(
+                snapshot_root,
+                *scope,
+                prehashed_auxiliary=prehashed,
+                absent_auxiliary=absent,
+            )
+            for scope in scopes
+        )
+        expected_weight_names = sorted(weight_stats)
+
+        def check_unchanged() -> list[str]:
+            drift: list[str] = []
             try:
-                cur = os.stat(
-                    TESSERA_SERVING_MANIFEST_FILENAME,
-                    dir_fd=directory_fd,
-                    follow_symlinks=False,
-                )
+                current_root = root.lstat()
             except OSError as exc:
-                raise ValueError(
-                    f"{root}: {TESSERA_SERVING_MANIFEST_FILENAME} disappeared during snapshot: {exc}"
-                ) from exc
-            if not stat.S_ISREG(cur.st_mode) or stat_signature(cur) != manifest_summary["manifest_stat"]:
-                raise ValueError(
-                    f"{root}: {TESSERA_SERVING_MANIFEST_FILENAME} changed during snapshot"
-                )
-        else:
-            try:
-                os.stat(
-                    TESSERA_SERVING_MANIFEST_FILENAME,
-                    dir_fd=directory_fd,
-                    follow_symlinks=False,
-                )
-            except FileNotFoundError:
-                pass
+                drift.append(f"checkpoint directory disappeared during snapshot: {exc}")
             else:
-                raise ValueError(
-                    f"{root}: {TESSERA_SERVING_MANIFEST_FILENAME} appeared during snapshot"
-                )
-        return {
-            "model_sha": model_sha,
+                if (
+                    not stat.S_ISDIR(current_root.st_mode)
+                    or int(current_root.st_dev) != root_identity["device"]
+                    or int(current_root.st_ino) != root_identity["inode"]
+                ):
+                    drift.append(f"checkpoint directory changed during snapshot: {root}")
+            if manifest_entry is not None:
+                try:
+                    cur = os.stat(
+                        TESSERA_SERVING_MANIFEST_FILENAME,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                except OSError as exc:
+                    drift.append(
+                        f"{root}: {TESSERA_SERVING_MANIFEST_FILENAME} disappeared during snapshot: {exc}"
+                    )
+                else:
+                    if not stat.S_ISREG(cur.st_mode) or stat_signature(cur) != manifest_entry["manifest_stat"]:
+                        drift.append(
+                            f"{root}: {TESSERA_SERVING_MANIFEST_FILENAME} changed during snapshot"
+                        )
+            else:
+                try:
+                    os.stat(
+                        TESSERA_SERVING_MANIFEST_FILENAME,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError:
+                    pass
+                else:
+                    drift.append(
+                        f"{root}: {TESSERA_SERVING_MANIFEST_FILENAME} appeared during snapshot"
+                    )
+            _kind, current_weight_names = _weight_filenames_in_dir_fd(directory_fd)
+            if current_weight_names != expected_weight_names:
+                drift.append(f"{root}: weight file set changed during snapshot")
+            else:
+                for wname, expected_sig in weight_stats.items():
+                    try:
+                        wst = os.stat(wname, dir_fd=directory_fd, follow_symlinks=False)
+                    except OSError as exc:
+                        drift.append(f"{root}: weight container {wname!r} disappeared: {exc}")
+                    else:
+                        if expected_sig[0] == "proc_fd":
+                            try:
+                                cur_target = os.readlink(wname, dir_fd=directory_fd)
+                                cur_followed = os.stat(wname, dir_fd=directory_fd, follow_symlinks=True)
+                            except OSError as exc:
+                                drift.append(f"{root}: frozen weight link {wname!r} unreadable: {exc}")
+                            else:
+                                if (
+                                    not stat.S_ISLNK(wst.st_mode)
+                                    or cur_target != expected_sig[1]
+                                    or not stat.S_ISREG(cur_followed.st_mode)
+                                    or stat_signature(cur_followed) != expected_sig[2]
+                                ):
+                                    drift.append(
+                                        f"{root}: weight container {wname!r} changed during snapshot"
+                                    )
+                        elif not stat.S_ISREG(wst.st_mode) or stat_signature(wst) != expected_sig[1]:
+                            drift.append(
+                                f"{root}: weight container {wname!r} changed during snapshot"
+                            )
+            return drift
+
+        yield {
+            "model_sha": accepted[0],
+            "accepted_model_shas": accepted,
+            "weight_content_sha256": weight_content_sha256,
+            "manifest_sha256": manifest_sha256,
             "manifest_summary": manifest_summary,
+            "manifest_parse_error": manifest_parse_error,
+            "root_identity": root_identity,
+            "snapshot_root": snapshot_root,
+            "dir_fd": directory_fd,
+            "check_unchanged": check_unchanged,
         }
     finally:
         os.close(directory_fd)
+
+
+def snapshot_checkpoint_identity(
+    model_dir: str | os.PathLike,
+    *,
+    card: Mapping[str, Any] | None = None,
+    observed_weight_content: Mapping[str, Any] | None = None,
+    require_serving_manifest: bool = False,
+) -> dict[str, Any]:
+    """Bind ``model_sha``, ``weight_content_sha256``, and serving manifest from one open directory."""
+    with open_checkpoint_snapshot(
+        model_dir,
+        card=card,
+        observed_weight_content=observed_weight_content,
+        require_serving_manifest=require_serving_manifest,
+        compute_legacy_scopes=False,
+    ) as snap:
+        drift = snap["check_unchanged"]()
+        if drift:
+            raise ValueError(drift[0])
+        return {
+            "model_sha": snap["model_sha"],
+            "weight_content_sha256": snap["weight_content_sha256"],
+            "manifest_sha256": snap["manifest_sha256"],
+            "manifest_summary": snap["manifest_summary"],
+            "manifest_parse_error": snap["manifest_parse_error"],
+            "root_identity": snap["root_identity"],
+        }
 
 
 def accepted_model_shas(model_dir: str | os.PathLike) -> tuple[str, ...]:
@@ -1357,6 +1611,7 @@ def assert_weight_stat_attestation(
     model_dir: str | os.PathLike,
     *,
     observed_weight_content: Mapping[str, Any] | None = None,
+    _dir_fd: int | None = None,
 ) -> None:
     """Fail if a weight changed after the card bound its exact content claim."""
     root = Path(model_dir)
@@ -1367,9 +1622,17 @@ def assert_weight_stat_attestation(
         if observed_weight_content != manifest:
             raise ValueError("observed weight content differs from the immutable export manifest")
         return
+
+    def _rehash() -> dict[str, Any]:
+        if _dir_fd is not None:
+            names = _current_safetensors_names(_dir_fd)
+            hashed, _stats = _hash_weight_files_from_dir_fd(_dir_fd, names, where=str(root))
+            return hashed
+        return build_weight_content_manifest(root)
+
     expected = card.get("weight_stat_attestation")
     if expected is None:
-        if manifest is not None and build_weight_content_manifest(root) != manifest:
+        if manifest is not None and _rehash() != manifest:
             raise ValueError("weight content differs from the immutable export manifest")
         return
     if not isinstance(expected, Mapping) or expected.get(
@@ -1378,7 +1641,7 @@ def assert_weight_stat_attestation(
         raise ValueError("shipcard carries an invalid weight stat attestation")
     observed = weight_stat_attestation(model_dir)
     if observed != expected:
-        if manifest is None or build_weight_content_manifest(root) != manifest:
+        if manifest is None or _rehash() != manifest:
             raise ValueError("weight file stats changed and content differs from the immutable export manifest")
 
 
@@ -1983,6 +2246,32 @@ def fill_slot(
     return update_shipcard(target, fill, artifact_dir=root)
 
 
+def fill_uniform_control_slot(
+    path: str | os.PathLike,
+    *,
+    build_record: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build and write ``uniform_control`` under the card and artifact locks."""
+    target = Path(path)
+    root = _slot_artifact_dir(target, load_shipcard(target))
+    written: list[dict[str, Any]] = []
+
+    def fill(card):
+        if _slot_artifact_dir(target, card) != root:
+            raise ValueError("shipcard artifact location changed during slot update")
+        if card.get("weight_stat_attestation") is not None:
+            assert_weight_stat_attestation(card, root)
+        if root != target.resolve().parent and card.get("model_sha") not in accepted_model_shas(root):
+            raise ValueError("external artifact model_sha differs from the shipcard")
+        record = dict(build_record(card))
+        card["slots"][UNIFORM_CONTROL_SLOT] = record
+        card["updated"] = _now()
+        written.append(record)
+
+    updated = update_shipcard(target, fill, artifact_dir=root)
+    return updated, written[0]
+
+
 def ensure_optional_slot(
     path: str | os.PathLike,
     slot: str,
@@ -2037,47 +2326,43 @@ def verify(
     """Return the list of reasons this artifact is not shippable (empty = OK)."""
     problems: list[str] = []
     expected_sha = card.get("model_sha")
-    verify_dir_fd: int | None = None
-    verify_root_id: dict[str, int] | None = None
-    verify_manifest_sig: tuple[int, int, int, int, int] | None = None
-    verify_manifest_present = False
-    if model_dir is not None:
-        root_path = Path(model_dir)
-        try:
-            st_before = root_path.lstat()
-        except OSError:
-            st_before = None
-        if st_before is not None and stat.S_ISDIR(st_before.st_mode):
+    with ExitStack() as stack:
+        snap: dict[str, Any] | None = None
+        effective_dir: str | os.PathLike | None = model_dir
+        if model_dir is not None:
             try:
-                verify_dir_fd, verify_root_id = _open_artifact_directory(root_path)
-                try:
-                    m_st = os.stat(
-                        TESSERA_SERVING_MANIFEST_FILENAME,
-                        dir_fd=verify_dir_fd,
-                        follow_symlinks=False,
+                snap = stack.enter_context(
+                    open_checkpoint_snapshot(
+                        model_dir,
+                        card=card,
+                        observed_weight_content=observed_weight_content,
+                        require_serving_manifest=False,
+                        compute_legacy_scopes=True,
                     )
-                except FileNotFoundError:
-                    verify_manifest_present = False
-                else:
-                    verify_manifest_present = True
-                    if stat.S_ISREG(m_st.st_mode):
-                        verify_manifest_sig = stat_signature(m_st)
-            except (OSError, ValueError):
-                if verify_dir_fd is not None:
-                    os.close(verify_dir_fd)
-                    verify_dir_fd = None
+                )
+            except Exception as exc:
+                problems.append(
+                    "artifact changed since the shipcard was opened or its "
+                    f"model_sha is not computable: {exc!r}"
+                )
+                effective_dir = None
+            else:
+                effective_dir = snap["snapshot_root"]
 
-    try:
         try:
-            artifact_lane(card, model_dir=model_dir)
+            artifact_lane(card, model_dir=effective_dir)
         except (KeyError, ValueError, OSError) as exc:
             problems.append(f"artifact lane is not resolvable: {exc}")
 
-        if model_dir is not None:
+        if snap is not None and effective_dir is not None:
             try:
-                assert_weight_stat_attestation(card, model_dir,
-                                               observed_weight_content=observed_weight_content)
-                accepted = accepted_model_shas(model_dir)
+                assert_weight_stat_attestation(
+                    card,
+                    effective_dir,
+                    observed_weight_content=observed_weight_content,
+                    _dir_fd=snap["dir_fd"],
+                )
+                accepted = snap["accepted_model_shas"]
                 on_disk = accepted[0]
                 if expected_sha and on_disk != expected_sha:
                     # A card written under a superseded scope still describes its
@@ -2119,12 +2404,12 @@ def verify(
         # The exporter stamps ten build-lane keys; the cross-check above read one.
         # The rest of the forensic block is replayed here (#158).
         problems.extend(_verify_build_block(card))
-        problems.extend(_verify_route_histogram(card, model_dir=model_dir))
+        problems.extend(_verify_route_histogram(card, model_dir=effective_dir))
         problems.extend(_verify_research_route_override(card))
 
         if required is None:
             try:
-                required = required_slots(card, model_dir=model_dir)
+                required = required_slots(card, model_dir=effective_dir)
             except (KeyError, ValueError, OSError):
                 required = REQUIRED_SLOTS
         registry = ship_slot_registry()
@@ -2151,47 +2436,26 @@ def verify(
             if adapter is None:
                 problems.append(f"{slot}: no registered replay")
             else:
-                problems.extend(adapter.replay(record, card=card, model_dir=model_dir))
-
-        if verify_dir_fd is not None and verify_root_id is not None and model_dir is not None:
-            try:
-                after_root = Path(model_dir).lstat()
-            except OSError as exc:
-                problems.append(f"artifact directory disappeared during verify: {exc}")
-            else:
-                if (
-                    not stat.S_ISDIR(after_root.st_mode)
-                    or int(after_root.st_dev) != verify_root_id["device"]
-                    or int(after_root.st_ino) != verify_root_id["inode"]
-                ):
-                    problems.append(f"artifact directory changed during verify: {model_dir}")
-            try:
-                after_m = os.stat(
-                    TESSERA_SERVING_MANIFEST_FILENAME,
-                    dir_fd=verify_dir_fd,
-                    follow_symlinks=False,
+                problems.extend(
+                    adapter.replay(
+                        record,
+                        card=card,
+                        model_dir=effective_dir,
+                        checkpoint_snapshot=snap,
+                    )
                 )
-            except FileNotFoundError:
-                if verify_manifest_present:
-                    problems.append(
-                        f"{TESSERA_SERVING_MANIFEST_FILENAME} disappeared during verify"
-                    )
-            else:
-                if not verify_manifest_present or (
-                    verify_manifest_sig is not None
-                    and (not stat.S_ISREG(after_m.st_mode) or stat_signature(after_m) != verify_manifest_sig)
-                ):
-                    problems.append(
-                        f"{TESSERA_SERVING_MANIFEST_FILENAME} changed during verify"
-                    )
+
+        if snap is not None:
+            problems.extend(snap["check_unchanged"]())
         return problems
-    finally:
-        if verify_dir_fd is not None:
-            os.close(verify_dir_fd)
 
 
 def verify_gold_producer_record(
-    record: Mapping[str, Any], *, slot: str, model_dir: str | os.PathLike,
+    record: Mapping[str, Any],
+    *,
+    slot: str,
+    model_dir: str | os.PathLike,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Replay a supported producer record before attaching it to a card."""
     problems = []
@@ -2201,11 +2465,56 @@ def verify_gold_producer_record(
         problems.append("gold producer record slot differs")
     if record.get("passed") is not True or record.get("spec_decode_detected") is not False:
         problems.append("gold producer record did not observe a passing no-spec serve")
-    if record.get("model_sha") != compute_model_sha(model_dir):
+    snap = (
+        checkpoint_snapshot
+        if checkpoint_snapshot is not None
+        else snapshot_checkpoint_identity(model_dir, require_serving_manifest=False)
+    )
+    rec_sha, rec_weight_sha, rec_manifest_sha, bind_err = extract_receipt_checkpoint_binding(record)
+    if bind_err is not None:
+        problems.append(f"gold producer record: {bind_err}")
+    if record.get("model_sha") != snap["model_sha"]:
         problems.append("gold producer record artifact identity differs")
+    snap_weight_sha = snap.get("weight_content_sha256")
+    if rec_weight_sha is not None and rec_weight_sha != snap_weight_sha:
+        problems.append("gold producer record weight_content_sha256 differs")
+    snap_manifest = snap.get("manifest_summary")
+    snap_manifest_sha = snap.get("manifest_sha256") or (
+        snap_manifest.get("manifest_sha256")
+        if isinstance(snap_manifest, Mapping)
+        else None
+    )
+    if rec_manifest_sha is not None and rec_manifest_sha != snap_manifest_sha:
+        problems.append("gold producer record tessera_serving_manifest_sha256 differs")
     measured = record.get("measured_model")
-    if not isinstance(measured, str) or Path(measured).resolve() != Path(model_dir).resolve():
+    if not isinstance(measured, str) or not measured.strip():
         problems.append("gold producer record measured_model differs from the control path")
+    elif Path(measured).resolve() != Path(model_dir).resolve():
+        crypto_bound = (
+            bind_err is None
+            and rec_sha == snap["model_sha"]
+            and (snap_weight_sha is None or rec_weight_sha == snap_weight_sha)
+            and (snap_manifest_sha is None or rec_manifest_sha == snap_manifest_sha)
+        )
+        points_elsewhere = False
+        measured_path = Path(measured)
+        if measured_path.exists():
+            if not measured_path.is_dir():
+                points_elsewhere = True
+            else:
+                try:
+                    other_snap = snapshot_checkpoint_identity(
+                        measured_path, require_serving_manifest=False
+                    )
+                except (OSError, ValueError):
+                    points_elsewhere = True
+                else:
+                    if other_snap["model_sha"] != snap["model_sha"] or (
+                        other_snap.get("weight_content_sha256") != snap_weight_sha
+                    ):
+                        points_elsewhere = True
+        if not crypto_bound or points_elsewhere:
+            problems.append("gold producer record measured_model differs from the control path")
     problems.extend(verify_gold_record(slot, record))
     return problems
 
@@ -2313,7 +2622,8 @@ def uniform_control_summary(
     binding_map = binding if isinstance(binding, Mapping) else {}
     verdict = block.get("verdict")
     verdict = verdict if isinstance(verdict, Mapping) else {}
-    summary["measured"] = bool(verdict.get("measured"))
+    raw_measured = verdict.get("measured")
+    summary["measured"] = raw_measured if type(raw_measured) is bool else None
     summary["control"] = {
         "grid": control.get("grid") if "grid" in control else binding_map.get("control_grid"),
         "q256": control.get("q256") if "q256" in control else binding_map.get("control_q256"),
@@ -2322,10 +2632,12 @@ def uniform_control_summary(
         "relative_slack_ppm": match_map.get("relative_slack_ppm"),
         "byte_matched": match_map.get("byte_matched"),
     }
-    if not summary["measured"]:
+    if summary["measured"] is not True:
         summary["detail"] = (
             "NOT MEASURED: the control was built and priced; neither arm was "
             "served"
+            if summary["measured"] is False
+            else f"INVALID: verdict.measured={raw_measured!r} is not a JSON boolean"
         )
         return summary
     gold_value, arm_value = gold_arm_kls(record, card)
@@ -2333,20 +2645,18 @@ def uniform_control_summary(
         gold_value is not None
         and gold_value >= 0
         and arm_value is not None
-        and arm_value > 0
+        and arm_value >= 0
     ):
-        try:
-            gold_ratio = gold_value / arm_value
-        except OverflowError:
-            gold_ratio = math.inf
-        summary["beat_control"] = gold_value < arm_value
-        summary["candidate_over_control"] = (
-            gold_ratio if math.isfinite(gold_ratio) else verdict.get("candidate_over_control")
+        gold_ratio, _gold_status, gold_beat = compute_kl_ratio(gold_value, arm_value)
+        summary["beat_control"] = gold_beat
+        summary["candidate_over_control"] = gold_ratio
+        summary["detail"] = uniform_control_detail(
+            block, candidate_kl=gold_value, control_kl=arm_value
         )
     else:
         summary["beat_control"] = verdict.get("beat_control")
         summary["candidate_over_control"] = verdict.get("candidate_over_control")
-    summary["detail"] = uniform_control_detail(block)
+        summary["detail"] = uniform_control_detail(block)
     return summary
 
 
@@ -2356,6 +2666,7 @@ def record_uniform_control_override(
     reason: str,
     authorized_by: str,
     confirmed_artifact_name: str,
+    model_dir: str | os.PathLike | None = None,
 ) -> dict[str, Any]:
     """Stamp a deliberate, bound override onto an already-filled record.
 
@@ -2376,30 +2687,49 @@ def record_uniform_control_override(
     ):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"override {name} must be a non-empty string")
-    verdict = ((record.get("uniform_control") or {}).get("verdict") or {})
-    gold_value, arm_value = gold_arm_kls(record, card)
-    forgiven_ratio = verdict.get("candidate_over_control")
-    if (
-        gold_value is not None
-        and gold_value >= 0
-        and arm_value is not None
-        and arm_value > 0
-    ):
-        try:
-            computed = gold_value / arm_value
-        except OverflowError:
-            computed = math.inf
-        if math.isfinite(computed):
-            forgiven_ratio = computed
-    override = {
+    with ExitStack() as stack:
+        snap = None
+        effective_dir: str | os.PathLike | None = model_dir
+        if model_dir is not None:
+            snap = stack.enter_context(
+                open_checkpoint_snapshot(
+                    model_dir, card=card, require_serving_manifest=False
+                )
+            )
+            effective_dir = snap["snapshot_root"]
+        state = replay_uniform_control_for_override(
+            record, card=card, model_dir=effective_dir, checkpoint_snapshot=snap
+        )
+        if snap is not None:
+            drift = snap["check_unchanged"]()
+            if drift:
+                raise ValueError(drift[0])
+    if not state["measured"]:
+        raise ValueError(
+            "this control was never SERVED. An override forgives a measured loss; "
+            "it is not a way to skip the measurement."
+        )
+    if state["fatal"] or state["problems"] or not state["byte_matched"] or not state["authoritative"]:
+        detail = "; ".join(state["problems"]) or "unresolved uniform_control validity problems"
+        raise ValueError(
+            f"cannot override uniform_control with unresolved validity problems: {detail}"
+        )
+    if state["beat"]:
+        raise ValueError(
+            "this allocation BEAT its uniform control "
+            f"({state['ratio']!r}x); there is nothing to override."
+        )
+    override: dict[str, Any] = {
         "schema": UNIFORM_CONTROL_OVERRIDE_SCHEMA,
         "reason": reason,
         "authorized_by": authorized_by,
         "confirmed_artifact_name": confirmed_artifact_name,
         "model_sha": card.get("model_sha"),
-        "candidate_over_control": forgiven_ratio,
+        "candidate_over_control": state["ratio"],
         "stamped_at": _now(),
     }
+    if state["ratio"] is None:
+        override["candidate_over_control_status"] = state["ratio_status"]
     record = dict(record)
     record["override"] = override
     card["slots"][UNIFORM_CONTROL_SLOT] = record
