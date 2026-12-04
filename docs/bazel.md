@@ -151,7 +151,7 @@ time. It uses the median for untimed tests and distributes build-only targets by
 count. Without matching file times, the planner uses test counts and distributes
 targets by count.
 
-Mergify's `max_parallel_checks: 1` and per-PR workflow concurrency
+Mergify's `max_parallel_checks: 2` and per-PR workflow concurrency
 bound gate overlap. There is no shared GitHub job concurrency group, because
 GitHub cancels an older pending job when a newer one queues, causing Mergify
 to see a failed check and dequeue it. For Bazel, lock or workflow changes, one

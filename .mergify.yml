@@ -1,7 +1,7 @@
-# FIFO queue: one draft at a time checks up to 8 PRs on the newest main, in queue-label order.
+# FIFO queue: up to two drafts check in parallel, each up to 8 PRs on the newest main, in queue-label order.
 # Each draft requires a passing "gate". A failed batch is split until the failing PR is found.
 # Original PRs also require "prequeue": the author's run of the gate's test selection (docs/ci_gate.md).
-# No parallel checks or automatic retries. One priority lane: the label "priority" (below).
+# No automatic retries. One priority lane: the label "priority" (below).
 # Add "queue" to queue. Remove it to dequeue. After failure, use "@mergifyio queue".
 # Original PRs name their issue in the body and the branch; keep the TL3b App command allowance.
 
@@ -19,7 +19,7 @@ commands_restrictions:
 
 merge_queue:
   mode: serial
-  max_parallel_checks: 1
+  max_parallel_checks: 2
   reset_on_external_merge: always
   status_comments: outcomes
   queue_controls_comment: false
@@ -48,7 +48,7 @@ queue_rules:
 
 # Only a lead puts the label "priority", on the global lead's ruling, for a named PR; never TL3b's App (#4276).
 priority_rules:
-  - name: a named PR goes next, after the running draft
+  - name: a named PR goes next, after the running drafts
     conditions:
       - label = priority
     priority: high
