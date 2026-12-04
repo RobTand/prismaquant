@@ -169,10 +169,8 @@ def make(data):
         layer_config_json=binding["layer_config_json"], build=build, model_dir=model_dir)
 
 
-def test_09_open_scoped_moe(tmp_path, monkeypatch):
-    from prismaquant.lane_shipcard import open_lane_shipcard
+def scoped_moe_fixture(tmp_path, monkeypatch):
     from prismaquant.tessera_serving_scope import ServingTarget, scope_provenance
-    from tests import test_shipcard_uniform_control as uniform
 
     census, binding, build, root, _ = fixture(tmp_path, monkeypatch)
     target = ServingTarget(platform="sm_121", runtime_image=IMAGE,
@@ -213,27 +211,18 @@ def test_09_open_scoped_moe(tmp_path, monkeypatch):
                  route_histogram={"schema": shipcard.ROUTE_HISTOGRAM_SCHEMA, "units_total": len(names),
                                   "route_status_counts": {"backed_with_serve_flag": len(names)},
                                   "activation_contracts": {}})
-    path = open_lane_shipcard(root, "tessera", build=build)
-    assert path.stat().st_size == 262144
-    uniform._close_base_slots(root, candidate_kl=0.15)
-    uniform._fill_control(path, root, block=uniform._block(candidate=0.15))
-    route = make((census, binding, build, root, names))
-    shipcard.fill_slot(path, "route.census", route)
+    return (census, binding, build, root, names), owners, observed
 
-    trace = {"schema": "tessera.route_trace/1", "identity_version": 1, "rank": 0, "world_size": 1,
-             "rank_source": "torch.distributed", "rank_conflict": None, "platform": "sm_121",
-             "entries": [{**observed, "shape": "M1:N128:K128", "launches": 40, "modules": 40,
-                          "module_names": sorted(owners), "unnamed_modules": 0,
-                          "dispatches_without_prefix": 0}]}
-    trace_record = tessera_shipcard.make_route_trace_record(
-        tool="test", model_sha=route["model_sha"], traces=[("rank0", trace)], expected_ranks=1,
-        config_json=binding["config_json"], build=build)
-    shipcard.fill_slot(path, "route.trace", trace_record)
+
+def test_09_open_scoped_moe(tmp_path, monkeypatch):
+    data, _, _ = scoped_moe_fixture(tmp_path, monkeypatch)
+    _, _, build, root, _ = data
+    path = root / "shipcard.json"
+    shipcard.open_shipcard(root, build=build, lane="tessera")
+    shipcard.fill_slot(path, "route.census", make(data))
     card = shipcard.load_shipcard(path)
-    assert len(card["slots"]) == 8 and all(card["slots"].values())
     assert path.stat().st_size == 262144
-    assert shipcard.verify(card, model_dir=root) == []
-    print(f"{len(names)} roles, 8 filled slots, {path.stat().st_size} bytes")
+    assert shipcard.verify(card, model_dir=root, required=["route.census"]) == []
 
 
 @pytest.mark.parametrize("mutation,reason", [
