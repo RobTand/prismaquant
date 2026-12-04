@@ -27,6 +27,7 @@ import pytest
 from prismaquant.model_profiles import registry as _registry
 from prismaquant.model_profiles.spec_profile import SpecMatchProfile
 from prismaquant.model_profiles.structure import (
+    PactScopeSpec,
     SPEC_DEFAULT_PRIORITY,
     SpecMatch,
     iter_structure_specs,
@@ -92,6 +93,9 @@ CONFIGS: list[tuple[str, list[str]]] = [
     ("qwen4_exp", ["Qwen4ExpForConditionalGeneration"]),
     ("qwen4_exp_text", ["Qwen4ExpForCausalLM"]),
     ("", ["Qwen4ExpForCausalLM"]),
+    ("qwen4_moe", ["Qwen4MoeForConditionalGeneration"]),
+    ("qwen4_moe_text", []),
+    ("", ["Qwen4MoeForCausalLM"]),
     ("glm5_next", ["Glm5NextForConditionalGeneration"]),
     ("glm5_next_text", ["Glm5NextForCausalLM"]),
     ("", ["Glm5NextTextModel"]),
@@ -322,3 +326,28 @@ def test_laguna_checkpoint_routes_expert_bias_to_gate():
     assert profile.checkpoint_to_live_name(
         "model.layers.3.mlp.experts.7.down_proj.weight"
     ) == "model.layers.3.mlp.experts.7.down_proj.weight"
+
+@pytest.mark.parametrize("model_type,family", [("qwen4_moe", "Qwen4Moe"), ("qwen4_exp", "Qwen4Exp")])
+def test_qwen4_routed_scope_and_walk(model_type, family):
+    profile = _registry.profile_from_config({"model_type": model_type})
+    assert (profile.pact_dense_layer_end(), profile.pact_hidden_streams()) == (0, 4)
+    rules = {rule.module_class: rule.disposition for rule in profile.walk_claim_rules()
+             if rule.module_class}
+    assert rules[family + "TextExperts"] == "decide"
+    assert rules[family + "TextTopKRouter"] == "pin"
+
+
+@pytest.mark.parametrize("scope", [{"dense_layer_end": -1}, {"hidden_streams": 0}])
+def test_invalid_pact_dimensions(scope):
+    with pytest.raises(ValueError, match=next(iter(scope))):
+        PactScopeSpec.from_dict(scope)
+
+def test_qwen4_ple_fusion_and_separate_indexer():
+    p = _registry.profile_from_config({"model_type": "qwen4_moe"})
+    prefix = "model.layers.1.ple."
+    assert tuple(p.fused_sibling_group(prefix + leaf) for leaf in ("key_proj", "value_proj")) == (
+        prefix + "kv_proj", prefix + "kv_proj")
+    assert p.fused_sibling_leaf_mapping()["kv_proj"] == ("key_proj", "value_proj")
+    indexer = "model.layers.3.self_attn.indexer.index_qk_proj"
+    assert p.is_pinned_name(indexer)
+    assert p.fused_sibling_group(indexer) is None

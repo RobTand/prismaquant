@@ -27805,6 +27805,7 @@ pq_py_library(
         "//:prismaquant/allocator_candidates_cycle",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/gemma4",
+        "//:prismaquant/model_profiles/registry",
     ],
 )
 

@@ -164,7 +164,7 @@ def test_a_naming_variant_must_declare_a_condition_and_a_map():
             "when": {"architectures": ["X"]}, "nameing": {}})
 
 
-def test_qwen3_5_dense_and_moe_are_the_only_specs_with_naming_variants():
+def test_only_the_qwen3_5_and_qwen4_families_use_naming_variants():
     """The DSv4 W8A16 handoff freezes `base.py` and `registry.py` because all
     other profiles use their shipped specs without calling `for_config`.
     """
@@ -183,6 +183,7 @@ def test_qwen3_5_dense_and_moe_are_the_only_specs_with_naming_variants():
     assert with_variants == [
         "qwen3_5.json",
         "qwen3_5_dense.json",
+        "qwen4_exp.json",
     ], with_variants
 
 
