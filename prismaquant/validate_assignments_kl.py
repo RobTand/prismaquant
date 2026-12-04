@@ -186,8 +186,8 @@ def _measured_assignment_row(row, kl_summary, bpp_details, *, read_gb_per_token,
     count = bpp_details["quantizable_params"]
     if count > 0 and "quantizable_population" not in row:
         head = bpp_details.get("head_params", 0)
-        population = {"body": {"params": count - head},
-                      "head": {"params": head, "mode": "selectable" if head else "fixed"}}
+        population = {"body": {"params": count - head}, "head": (
+            {"params": head, "mode": "selectable"} if head else {"mode": "fixed"})}
         resolved = row["resolved_assignment_payload"] | {"quantizable_population": population}
         row = {**row, "quantizable_population": population, "resolved_assignment_payload": resolved,
                "resolved_assignment_payload_sha256": DIRECT_UTF8_STRICT.sha256(resolved)}

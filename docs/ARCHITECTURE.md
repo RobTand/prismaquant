@@ -25252,8 +25252,9 @@ also accepts legacy comparisons in which all counts are absent.
 PACT promotion receipts and uniform controls carry their verified container payload denominator.
 The digest-pinned Wave 2C replay verifies each arm's count against Stage 2 pricing
 and preserves the historical selection bytes.
-Shipcards require positive integer denominators. They check measured counts
-against the body or body-plus-head population when the card carries it.
+Shipcards require positive integer denominators and population counts.
+A fixed head has no count. The card checks each measured count against its
+body or body-plus-head population when that population is available.
 The cache builder checks each requested Tessera head candidate against its
 recorded per-unit context in both render modes. KL validation and export check
 the assigned head context. Tessera export resolves head aliases to the

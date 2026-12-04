@@ -43,19 +43,23 @@ def layer_config_metadata(payload: Mapping) -> dict:
 
 
 def quantizable_population_counts(population: Mapping) -> tuple[int, int]:
-    parts = ("body", "head")
-    counts = [population.get(part, {}).get("params") if isinstance(population.get(part), Mapping)
-              else None for part in parts] if isinstance(population, Mapping) else [None, None]
-    body, head = counts
-    if (type(body) is not int or body <= 0 or type(head) is not int or head < 0
-            or (head == 0 and population["head"].get("mode") != "fixed")):
+    blocks = (population.get(key) for key in ("body", "head")) if isinstance(population, Mapping) else (None, None)
+    body, head = blocks
+    body_count = body.get("params") if isinstance(body, Mapping) else None
+    if type(body_count) is not int or body_count <= 0 or not isinstance(head, Mapping):
         raise ValueError("invalid quantizable population counts")
+    if head.get("mode") == "fixed" and "params" not in head:
+        head_count = 0
+    else:
+        head_count = head.get("params")
+        if type(head_count) is not int or head_count <= 0 or head.get("mode") == "fixed":
+            raise ValueError("invalid quantizable population counts")
     if "selectable" in population:
         selectable = population["selectable"]
         total = selectable.get("params") if isinstance(selectable, Mapping) else None
-        if type(total) is not int or total != body + head:
+        if type(total) is not int or total != body_count + head_count:
             raise ValueError("inconsistent quantizable population counts")
-    return body, head
+    return body_count, head_count
 
 
 def assignment_standing_fields(payload: Mapping) -> dict:

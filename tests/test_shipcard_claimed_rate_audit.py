@@ -134,3 +134,12 @@ def test_counted_shipcard_requires_positive_integer_denominator(tmp_path, head, 
             open_shipcard(tmp_path, build=tampered)
         assert any("quantizable_params must be a positive integer" in problem
                    for problem in verify(card | {"build": tampered}, required=[]))
+        if with_population:
+            population = build["quantizable_population"]
+            for part in ("body", "head"):
+                bad_population = population | {part: population[part] | {"params": bad}}
+                tampered = build | {"quantizable_population": bad_population}
+                with pytest.raises(ValueError, match="invalid quantizable population counts"):
+                    open_shipcard(tmp_path, build=tampered)
+                assert "invalid quantizable population counts" in verify(
+                    card | {"build": tampered}, required=[])

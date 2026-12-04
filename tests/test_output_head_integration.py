@@ -149,8 +149,8 @@ def test_selected_bpp_scope_survives_measured_frontier_publication(tmp_path, adm
 
     assignment = {"model.layers.0.mlp.down_proj": "BF16", "lm_head": "BF16"}
     source = tmp_path / "assignment.json"
-    population = {"body": {"params": 256}, "head": {"params": 256 if admitted else 0,
-                  "mode": "selectable" if admitted else "fixed"}}
+    population = {"body": {"params": 256}, "head": (
+        {"params": 256, "mode": "selectable"} if admitted else {"mode": "fixed"})}
     source.write_text(json.dumps({"assignment": assignment, **{
         "quantizable_population": population,
         "assignment_sha256": assignment_serialization_sha256(assignment),
