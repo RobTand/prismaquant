@@ -83,7 +83,8 @@ def price(spec, base, output):
     require(edges and all(a[2] == b[1] for a, b in zip(edges, edges[1:])), "disconnected measured trace")
     order = [edges[0][1], *(e[2] for e in edges)]
     require(len(set(order)) == len(order), "repeated block in measured trace")
-    planned = ModelTopology.from_json(read_pin(base, spec["topology"])) if "topology" in spec else None
+    topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
+    planned = ModelTopology.from_json(topo_doc) if topo_doc else None
     pinned = {m: fmt for m, fmt in planned.fixed_wire_manifest.items() if fmt != "PASSTHROUGH"} if planned else {}
     fixed_frames = {}
     inputs = read_pin(base, spec["plan_inputs"]) if planned else {}
@@ -102,9 +103,13 @@ def price(spec, base, output):
     for (arm, rank), census_key in sorted(wanted.items()):
         census = evidence(census_key)
         manifest = evidence(f"manifest/{arm}")
+        modules = manifest["modules"]
+        if planned:
+            from .pact_campaign_plan import deployed
+            modules, _ = deployed(inputs, topo_doc, manifest)
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
-                and set(manifest["modules"]) == set(order) | pinned.keys(), f"manifest or census differs for {arm}")
+                and set(modules) == set(order) | pinned.keys(), f"manifest or census differs for {arm}")
         arm_formats = {}
         for key, operator in census["operators"].items():
             op = receipt.scope.operators[key]
@@ -112,14 +117,16 @@ def price(spec, base, output):
             fmt = op.candidate(op.reference_rungs[0])
             label = f"{fmt}/{module}"
             require(op.rank == rank and key == (f"rank{rank}/{label}" if rank else label) and operator["role_order"] == list(op.role_order), f"wrong operator {key}")
-            info = manifest["modules"][module]
+            info = modules[module]
             if module in pinned:
                 frame = info["container_bytes"]
                 require(fmt == pinned[module] and frame > 0 and census["wire_container_bytes"][module] == frame
                         and fixed_frames.setdefault(module, frame) == frame, f"fixed frame differs for {key}")
+                local = frame if degree == 1 else census["rank_wire_bytes"][module]
+                require(local > 0 and rank_wire[label].setdefault(rank, local) == local, "fixed local wire differs")
                 continue
             roles = info["roles"]
-            units = tuple(r["tensor"].removesuffix(".weight") for r in roles)
+            units = tuple(info["member_order"]) if planned else tuple(r["tensor"].removesuffix(".weight") for r in roles)
             require(units == op.role_order and members.setdefault(module, units) == units, f"role order differs at {module}")
             structures[module] = op.structure
             projected = defaultdict(int)
@@ -189,8 +196,15 @@ def price(spec, base, output):
         require(all(tuple(b.members) == members[b.module] for b in ordered), "producer role order differs from plan")
         topology = replace(planned, blocks=ordered, edges=topology.edges, fixed_resident=live_fixed)
         wire.update({(m, pinned[m]): n for m, n in fixed_frames.items()})
+    # The schedule charges each synchronous operator once, at its slowest rank.
+    isolated = {}
+    for (phase, key), observations in times.items():
+        rank = receipt.scope.operators[key].rank
+        label = key.removeprefix(f"rank{rank}/")
+        average = sum(observations) / len(observations)
+        isolated[phase, label] = max(average, isolated.get((phase, label), 0))
     priced = build_physical_schedule(topology, receipt, losses, wire,
-        {k: str(sum(v) / len(v)) for k,v in times.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",
+        {k: str(v) for k, v in isolated.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",
         expected_scope_digest=receipt.scope_digest)
     schedule = write(output, "schedule.json", priced.raw_bytes)
     write(output, "prices.json", codec.encoded(dict(schedule=schedule, scope_digest=receipt.scope_digest,

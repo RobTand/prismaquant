@@ -12,6 +12,10 @@
     "sha256sums": {
       "path": "/ram/prewarm/Qwen4-35B-A3B-c06f0c19/ngram/SHA256SUMS.json",
       "sha256": "6abb574147cbbfe7c2cbca93dbb83f89411451f7a627274350e9486109befcab"
+    },
+    "row_binding": {
+      "path": "/ram/prewarm/Qwen4-35B-A3B-c06f0c19/ngram/row-binding.json",
+      "sha256": "25dab44c50f958856ad84c59bbaadd63582aab5480a952a33f55842e91b6a110"
     }
   },
   "fixed_bf16": [

@@ -3,10 +3,48 @@ from itertools import groupby
 from pathlib import Path
 
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_io import label, pin, read_pin, require, write
+from .pact_campaign_io import campaign_label, pin, read_pin, require, write
 
 
-def jobs(spec, base, output):
+def plan_placements(spec, base, output):
+    """Expand cyclic runs of menu choices into complete Stage 2 assignments."""
+    topology = read_pin(base, spec["topology"])
+    blocks = topology["blocks"]
+    arms = {}
+    for name, policy in spec["arms"].items():
+        campaign_label(name)
+        pattern = policy["pattern"]
+        width = policy["run_length"]
+        require(pattern and type(width) is int and width > 0, "empty placement or invalid run length")
+        layout = policy["layout"]
+        require(layout in ("uniform", "blocked", "alternating"), "unknown placement")
+        assignment = {}
+        for i, block in enumerate(blocks):
+            choice = pattern[(i // width) % len(pattern)]
+            menu = block["candidate_formats"]
+            if type(choice) is int:
+                require(0 <= choice < len(menu), f"placement menu index outside {block['module']}")
+                fmt = menu[choice][1]
+            else:
+                fmt = dict(menu)[choice]
+            assignment.update(dict.fromkeys(block["members"], fmt))
+        arms[name] = dict(placement=dict(layout=layout),
+                          assignment=write(output, f"{name}.json", codec.encoded(assignment)))
+    require(arms, "empty placement set")
+    write(output, "placements.json", codec.encoded(arms))
+
+
+def job_pins(value, base):
+    if isinstance(value, list):
+        return [job_pins(item, base) for item in value]
+    if isinstance(value, dict):
+        if "path" in value and "sha256" in value:
+            return dict(value, path=str(pin(base, value).path.resolve()))
+        return {key: job_pins(item, base) for key, item in value.items()}
+    return value
+
+
+def jobs(spec, base, output, published):
     stage = spec["stage"]
     plan = read_pin(base, spec["plan_inputs"])
     topology = read_pin(base, spec["topology"])
@@ -20,9 +58,9 @@ def jobs(spec, base, output):
     common.update(spec["measurement"], image=image)
     rows = []
     def add(name, inputs, ranks):
-        job = write(output, f"{name}.json", codec.encoded(common | inputs))
+        job = write(output, f"{name}.json", codec.encoded(job_pins(common | inputs, base)))
         rows.append(dict(name=name, spec=job, image=image, hosts=1, tensor_parallel=ranks,
-            argv=["python", "-m", "prismaquant.pact_campaign", stage, job["path"], str(root / name)]))
+            argv=["python", "-m", "prismaquant.pact_campaign", stage, str(published / job["path"]), str(root / name)]))
     if stage == "stage1":
         width = spec["experts_per_shard"]
         require(type(width) is int and width >= 1, "invalid experts_per_shard")
@@ -33,11 +71,11 @@ def jobs(spec, base, output):
             start = 0
             for offset in range(0, len(sizes), width):
                 end = start + sum(sizes[offset:offset+width])
-                add(f"b2-{label(b['module'])}-{start}-{end}", dict(block=b["module"], start=start, end=end), 1)
+                add(f"b2-{campaign_label(b['module'])}-{start}-{end}", dict(block=b["module"], start=start, end=end), 1)
                 start = end
     elif stage in ("stage2", "stage4"):
         for name, arm in spec["arms"].items():
-            add(f"{stage}-{label(name)}", dict(arm=name, **arm), plan["tensor_parallel"])
+            add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"])
     else:
         raise ValueError(f"unknown measurement stage {stage}")
     require(rows, "empty measurement job set")
@@ -60,7 +98,7 @@ def join_stage1(spec, base, output):
         inputs = shard["inputs"]
         require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
         identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "routing_traces",
-                                            "activation_maxima", "source_files", "k_probes", "seed_base")]
+                                            "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base")]
         require(draw in (None, identity), "shards used different calibration or source")
         draw = identity
         table = read_pin(root, shard["cache"])["catalog"]
@@ -79,5 +117,5 @@ def join_stage1(spec, base, output):
         sensitivity.append(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path)))
     require(seen == units.keys() and all(all(n in catalog[f] for f in fmts) for n, fmts in units.items()),
             "incomplete Stage 1 measurements")
-    write(output, "catalog.json", codec.encoded(dict(catalog=catalog)))
+    write(output, "catalog.json", codec.encoded(dict(catalog=catalog, hessian_reference=inputs["hessian_reference"], plan_inputs=inputs["plan_inputs"], input_scales=inputs.get("input_scales"))))
     write(output, "sensitivity.json", codec.encoded(sensitivity))

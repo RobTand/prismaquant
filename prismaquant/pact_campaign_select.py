@@ -13,7 +13,7 @@ from .select_validated_frontier import main as select_frontier
 
 def select(spec, base, output, *, frontier_base=None):
     from .kl_measurement import summarize_per_sequence_kl
-    from .pact_campaign_io import label, pin, read_pin, require, write
+    from .pact_campaign_io import campaign_label, pin, read_pin, require, write
 
     solved = read_pin(frontier_base or base, spec["frontier_summary"])
     stage3 = pin(frontier_base or base, spec["frontier_summary"]).path.parent
@@ -40,7 +40,7 @@ def select(spec, base, output, *, frontier_base=None):
     for ref in spec["arms"]:
         arm = read_pin(base, ref)
         arm_dir = pin(base, ref).path.parent
-        name = label(arm["arm_name"])
+        name = campaign_label(arm["arm_name"])
         require(name not in rows and arm["verdict"] == "pass", f"duplicate or failed arm {name}")
         arms[name] = arm
         metrics = arm["metrics"]
@@ -129,7 +129,7 @@ def select(spec, base, output, *, frontier_base=None):
             raise ValueError("frontier selection failed")
     if closure := spec.get("fill_control"):
         from .pact_campaign_control import fill_control
-        from .pact_campaign_io import read_json
+        from .pact_campaign_io import campaign_json
 
-        selected = read_json((output / "selection.json").read_bytes())["selected"]["label"]
+        selected = campaign_json((output / "selection.json").read_bytes())["selected"]["label"]
         fill_control(closure, base, output, selected, arms)

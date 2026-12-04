@@ -1,0 +1,246 @@
+"""Assemble the signed boundary and checkpoint prices measured by Stage 2."""
+from collections import Counter, defaultdict
+from functools import lru_cache
+from math import ceil, isfinite, sqrt
+from statistics import mean, stdev
+
+from .commingling_receipt import ComminglingScope, load_commingling_penalties
+from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_campaign_io import campaign_label, campaign_json, pin, read_pin, require, write
+from .pact_v2_schedule_builder import assemble_commingling_receipt
+
+
+def canonical_owners(row):
+    return tuple(sorted((owner["operator"], owner["module"], owner["tensor"]) for owner in row["owners"]))
+
+
+def combined_backings(censuses, phases, rank):
+    stock = f"rank{rank}/stock" if rank else "stock"
+    operators, by_owner, observed = {}, {}, []
+    for census in censuses:
+        local = {key: {**op, "launches": {p: op["launches"][p] for p in phases}}
+                 for key, op in census["operators"].items()}
+        local[stock] = {
+            "rank": rank, "modules": census["fixed_modules"], "family": "stock", "structure": "dense",
+            "quantizer": "stock", "role_order": ["storage"], "role_rows": [1], "columns": 1,
+            "reference_rungs": [1], "alias": "stock",
+            "launches": {p: ["stock.storage_inventory", "stock"] for p in phases},
+        }
+        local_rows = []
+        local_owners = set()
+        for row in census["backings"]:
+            owners = canonical_owners(row)
+            size = row["byte_count"]
+            require(owners and not local_owners.intersection(owners), "Duplicate or empty live backing")
+            local_owners.update(owners)
+            local_rows.append((size, owners))
+            merged = set(owners)
+            for owner in owners:
+                if owner in by_owner:
+                    previous_size, previous_owners = by_owner[owner]
+                    require(previous_size == size, f"Live storage size differs across censuses for {owner}")
+                    merged.update(previous_owners)
+            for owner in merged:
+                by_owner[owner] = (size, merged)
+        require({owner[0] for owner in local_owners} == local.keys(),
+                "Resident inventory has a missing operator")
+        require(sum(row["byte_count"] for row in census["backings"]) == census["resident_cuda_bytes"],
+                "Census total differs from its backings")
+        for label, op in local.items():
+            require(operators.setdefault(label, op) == op, f"Operator geometry or launch differs for {label}")
+        observed.append((census["arm"], set(local), sorted(local_rows)))
+    merged_rows = sorted({(size, tuple(sorted(owners))) for size, owners in by_owner.values()})
+    for arm, labels, expected in observed:
+        projection = [(size, tuple(owner for owner in owners if owner[0] in labels))
+                      for size, owners in merged_rows]
+        require(sorted(row for row in projection if row[1]) == expected,
+                f"Logical storage projection differs from the live census for {arm}")
+    rows = []
+    for size, owners in merged_rows:
+        rows.append({"rank": rank, "backing": f"census-{len(rows):05d}", "byte_count": size,
+                     "owners": [dict(zip(("operator", "module", "tensor"), owner, strict=True))
+                                for owner in owners]})
+    return operators, rows
+
+
+@lru_cache(maxsize=32)
+def paired_critical_value(df):
+    from tools.full_kl_teacher_payload import student_t_upper_tail
+
+    # The 97.5th percentile is below 3 for the required eight or more pairs.
+    lo, hi = 0., 3.
+    for _ in range(54):
+        mid = (lo + hi) / 2
+        if student_t_upper_tail(mid, df) > .025:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def paired_observation(pairs):
+    ab, aa = zip(*pairs, strict=True)
+    n = len(aa)
+    require(n >= 8 and all(isfinite(x) for x in (*ab,*aa)), "invalid paired trial population")
+    center = mean(ab)
+    half = paired_critical_value(n-1) * stdev(ab) / sqrt(n)
+    return dict(mean_ms=center,ci95_ms=[center-half,center+half],matched_aa_q95_ms=sorted(map(abs,aa))[ceil(.95*n)-1])
+
+
+def slowest_rank_trials(rank_trials):
+    """Take the slowest measured rank for each synchronous event span."""
+    combined = []
+    for ranks in zip(*rank_trials, strict=True):
+        first = ranks[0]
+        require(all((r["phase"], r["rep"], r["order"]) ==
+                    (first["phase"], first["rep"], first["order"]) for r in ranks),
+                "different trial order across ranks")
+        draw = dict(first)
+        for side in ("A", "B"):
+            values = [row[side] for row in ranks]
+            for value in values:
+                order = first["order"]
+                require(value["joined"].keys() == set(order[1:])
+                        and value["left"].keys() == value["isolated"].keys() == set(order)
+                        and all(isfinite(n) and n > 0 for n in [value["whole"], *value["joined"].values(),
+                            *value["left"].values(), *value["isolated"].values()]), "invalid CUDA event draw")
+            draw[side] = {key: {m: max(v[key][m] for v in values) for m in values[0][key]}
+                          for key in ("joined", "left", "isolated")}
+            draw[side]["whole"] = max(v["whole"] for v in values)
+        combined.append(draw)
+    return combined
+
+
+def assemble_stage2(spec, base, output):
+    evidence = {}
+    def copy(key, ref):
+        raw = pin(base,ref).path.read_bytes()
+        bound = write(output, key + ".data", raw)
+        require(bound["sha256"] == ref["sha256"], f"changed measurement at {key}")
+        evidence[key] = bound
+        return raw
+    plan = read_pin(base,spec["plan_inputs"])
+    topo = read_pin(base,spec["topology"])
+    require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Stage 2 topology")
+    blocks = {b["module"]:b for b in topo["blocks"]}
+    for key in ("fit_ids","gate_ids","routing_traces"):
+        if key in spec:
+            copy(key,spec[key])
+    require(evidence["fit_ids"]["sha256"] != evidence["gate_ids"]["sha256"], "fit and gate draws coincide")
+    ranks = range(plan["tensor_parallel"])
+    censuses = defaultdict(list)
+    boundaries, checkpoints = defaultdict(list), defaultdict(lambda:defaultdict(list))
+    runtime, phases, prime, order, phase_shapes = None,None,None,None,None
+    for arm, records in spec["arms"].items():
+        campaign_label(arm)
+        copy(f"manifest/{arm}",records["manifest"])
+        rank_trials = []
+        arm_inputs = None
+        arm_launches = None
+        for r in ranks:
+            suffix = f"/rank-{r}" if len(ranks)>1 else ""
+            census = campaign_json(copy(f"census/{arm}{suffix}",records["census"][r]))
+            trials = campaign_json(copy(f"trials/{arm}{suffix}",records["trials"][r]))
+            inputs = census["measurement"]
+            layout = census["placement"]["layout"]
+            split = "gate" if layout == "alternating" else "fit"
+            require(inputs["split"] == split and inputs["ids_sha256"] == evidence[split+"_ids"]["sha256"]
+                    and inputs["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                    and inputs["routing_sha256"] == (evidence["routing_traces"]["sha256"] if "routing_traces" in evidence else None),
+                    "different arm calibration or topology")
+            require((arm,r,records["manifest"]["sha256"]) == (census["arm"],census["rank"],census["checkpoint_manifest_sha256"])
+                    and runtime in (None,census["runtime"]) and prime in (None,census["isolated_stream_prime_cycles"]), "different arm runtime")
+            runtime,prime = census["runtime"],census["isolated_stream_prime_cycles"]
+            require(prime > 0 and trials["prime_cycles"] == prime and trials["measurement"] == inputs, "different trial calibration or stream prime")
+            shapes = {k:dict(M=len(c["windows"])*c["context_length"],batch_size=len(c["windows"]),context_length=c["context_length"])
+                      for k,c in inputs["phases"].items()}
+            require(phase_shapes in (None,shapes), "phase coordinates differ")
+            phases,phase_shapes = tuple(shapes),shapes
+            censuses[r].append(census)
+            rank_trials.append(trials["rows"])
+            require(arm_inputs in (None, inputs), "different trials across ranks")
+            arm_inputs = inputs
+            by_name = {op["modules"][0]:op for op in census["operators"].values()}
+            launches = {name: (op["family"], op["launches"]) for name, op in by_name.items()}
+            require(arm_launches in (None, launches), "different native launches across ranks")
+            arm_launches = launches
+        combined = slowest_rank_trials(rank_trials)
+        families = tuple(sorted({op["family"] for op in by_name.values()}))
+        require(layout in ("blocked","alternating") if len(families)>1 else layout=="uniform", "wrong placement class")
+        for phase in phases:
+            rows = [v for v in combined if v["phase"]==phase]
+            require([v["rep"] for v in rows]==list(range(inputs["reps"])) and len(rows)>=8,"incomplete paired trials")
+            pairs,whole = defaultdict(list),[]
+            for row in rows:
+                trace = row["order"]
+                require(order in (None,trace) and set(trace)==by_name.keys() and len(trace)==len(by_name), "different live order")
+                order = trace
+                prices=defaultdict(list)
+                for left,right in zip(trace,trace[1:]):
+                    edge=(f"{left}->{right}",tuple(by_name[left]["launches"][phase]),tuple(by_name[right]["launches"][phase]))
+                    a,b=(d["joined"][right]-d["left"][left]-d["isolated"][right] for d in (row["A"],row["B"]))
+                    prices[edge].append(((a+b)/2,b-a))
+                for edge,v in prices.items():
+                    pairs[edge].append(tuple(map(mean,zip(*v,strict=True))))
+                a,b=(d["whole"]-sum(d["isolated"].values()) for d in (row["A"],row["B"]))
+                whole.append(((a+b)/2,b-a))
+            if layout!="alternating":
+                for edge,values in pairs.items():
+                    boundaries[phase,*edge].append(values)
+            checkpoints[phase,families][layout].append((whole,list(pairs),Counter(op["family"] for op in by_name.values())))
+    require(order and set(blocks) <= set(order), "missing block trace")
+    solver_order = [n for n in order if n in blocks]
+    evidence["trace"] = write(output,"trace.json",codec.encoded(dict(edges=[[f"{l}->{r}",l,r] for l,r in zip(solver_order,solver_order[1:])])))
+    evidence["protocol"] = write(output,"protocol.json",codec.encoded(dict(census_isolated_stream_prime_cycles=prime,
+                        trial_isolated_stream_prime_cycles=prime,arms=spec["arms"])))
+    operators,backings = {},[]
+    for rank in ranks:
+        ops,rows=combined_backings(censuses[rank],phases,rank)
+        operators.update(ops)
+        backings.extend(rows)
+    scope = dict(spec["scope"],tensor_parallel=len(ranks),phases=phase_shapes,operators=operators,
+        runtime_image_digest=runtime["image_digest"],tessera_commit=runtime["tessera_commit"],contract_sha256=runtime["contract_sha256"],
+        execution_mode=runtime["execution_mode"],tessera_serve_mode="resident",tessera_e4m3_decode_once=runtime["decode_once"],
+        forward_compiled=False,profile_sha256=spec["plan_inputs"]["sha256"],protocol_sha256=evidence["protocol"]["sha256"],
+        routing_trace_sha256=evidence.get("routing_traces",{}).get("sha256"),required_fused_strata=[])
+    parsed=ComminglingScope.parse(scope)
+    evidence["resident_tensors"]=write(output,"backings.json",codec.encoded(dict(scope_sha256=parsed.digest(),
+                                     modules={k:v["modules"] for k,v in operators.items()},backings=backings)))
+    def pooled(cases):
+        return [tuple(map(mean,zip(*values,strict=True))) for values in zip(*cases,strict=True)]
+    boundary_rows = [dict(phase=ph,edge=edge,left=left,right=right,observation=dict(**paired_observation(pooled(v)),
+                     evidence="protocol",aa_evidence="protocol")) for (ph,edge,left,right),v in boundaries.items()]
+    args=dict(scope=scope,ticks_per_ms=1_000_000,evidence=evidence,inventory_basis="resident_tensors",
+              resident_inventory=[dict(b,evidence="resident_tensors") for b in backings],boundary_rows=boundary_rows)
+    frozen=assemble_commingling_receipt(**args).receipt["boundary_rows"]
+    costs={(v["phase"],v["edge"],tuple(v["left"]),tuple(v["right"])):v["price"]["admitted_ticks"] for v in frozen}
+    checkpoint_rows=[]
+    for (phase,families),layouts in checkpoints.items():
+        fit=layouts["uniform" if len(families)==1 else "blocked"]
+        require(fit and (len(families)==1 or len(layouts["alternating"])==1), "missing warm or held-out placement")
+        if len(families) > 1:
+            held = layouts["alternating"]
+            fit = [case for case in fit if case[2] == held[0][2]]
+            require(fit, "held-out family counts differ")
+        def residual(cases):
+            corrected=[]
+            for rows,edges,counts in cases:
+                offsets=[costs.get((phase,*k)) for k in edges]
+                if None in offsets:
+                    return None
+                offset=sum(offsets)/args["ticks_per_ms"]
+                corrected.append([(ab-offset,aa) for ab,aa in rows])
+            return pooled(corrected)
+        fit_values=residual(fit)
+        obs=dict(mean_ms=0,ci95_ms=None,matched_aa_q95_ms=None,evidence="protocol",aa_evidence=None)
+        if fit_values is not None:
+            obs.update(paired_observation(fit_values),aa_evidence="protocol")
+            if len(families)>1:
+                if (held_values:=residual(held)) is not None:
+                    obs["held_out"]=paired_observation([(a-b,c-d) for (a,c),(b,d) in zip(held_values,fit_values,strict=True)])
+        checkpoint_rows.append(dict(phase=phase,active_set=families,observation=obs))
+    built=assemble_commingling_receipt(**args,checkpoint_rows=checkpoint_rows)
+    rec=write(output,"commingling_penalties.json",built.raw_bytes)
+    write(output,"scope.json",codec.encoded(scope))
+    load_commingling_penalties(output/rec["path"],expected_sha256=rec["sha256"],expected_scope=scope,evidence_root=output)
+    write(output,"receipt.pin.json",codec.encoded(rec))

@@ -6,7 +6,7 @@ import torch
 from safetensors.torch import save_file
 
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from prismaquant.pact_campaign_io import read_json, write
+from prismaquant.pact_campaign_io import campaign_json, write
 from prismaquant.pact_campaign_offload import arm_view, body_source, shared_files
 from prismaquant.pact_campaign_probe import measure_b2
 
@@ -67,12 +67,123 @@ def test_offload_split_source_and_arm_view(tmp_path):
     spec = dict(plan_inputs=write(tmp_path, "plan.json", codec.encoded(plan)))
     body_source(spec, tmp_path, body)
     idx = "model.safetensors.index.json"
-    body_index = read_json((body / idx).read_bytes())
+    body_index = campaign_json((body / idx).read_bytes())
     assert body_index == dict(metadata=dict(total_size=4), weight_map=dict(weight="mixed.safetensors"))
-    arm_view(dict(**spec, body=str(body), body_index=dict(path=idx, sha256=file_sha256hex(body / idx))), tmp_path, view)
-    assert read_json((view / idx).read_bytes()) == dict(metadata=dict(total_size=28),
+    arm_view(dict(**spec, body=str(body), shared_proof=dict(path=str(body/"shared_proof.json"), sha256=file_sha256hex(body/"shared_proof.json")), body_index=dict(path=idx, sha256=file_sha256hex(body / idx))), tmp_path, view)
+    assert campaign_json((view / idx).read_bytes()) == dict(metadata=dict(total_size=28),
         weight_map=dict(weight="mixed.safetensors",ngram="rows.safetensors"))
-    assert Path(read_json((view / "mounts.json").read_bytes())[shard.name]).samefile(shard)
+    assert Path(campaign_json((view / "mounts.json").read_bytes())[shard.name]).samefile(shard)
     save_file(dict(ngram=ngram+1, weight=x), src / "mixed.safetensors")
     with pytest.raises(ValueError, match="shared BF16 values differ"):
         body_source(spec, tmp_path, body)
+
+
+def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    from tests.pact_v2_fixtures import BF, op_row, receipt_fixture
+
+    def put(name, value):
+        return write(tmp_path, name, codec.encoded(value))
+
+    order = ["qkv", "out"]
+    scope = receipt_fixture(tmp_path, ranks=2)["scope"] | {"fixed_launches": {"decode": []}}
+    topo = put("topology.json",dict(blocks=[dict(module=n) for n in order]))
+    plan = put("plan.json",dict(tensor_parallel=2,topology_sha256=topo["sha256"]))
+    fit, gate = put("fit", [17]), put("gate", [23])
+    manifest = put("manifest", {"modules":{}})
+    refs = dict(manifest=manifest, census=[], trials=[])
+    inputs = dict(split="fit", ids_sha256=fit["sha256"],routing_sha256=None,
+        plan_inputs_sha256=plan["sha256"],phases={"decode":dict(windows=[0],context_length=1)},reps=8)
+    for rank in range(2):
+        ops,backings={},[]
+        prefix = f"rank{rank}/" if rank else ""
+        for n,size in [("qkv",100+rank),("out",121+rank),("norm",8)]:
+            key = prefix + (f"{BF}_R1024/{n}" if n != "norm" else "stock")
+            if n != "norm":
+                ops[key] = op_row(BF,n,[n],[1024],rank=rank) | {"launches":{"decode":["bf16.kernel","resident"]}}
+            backings.append(dict(rank=rank,backing=n,byte_count=size,owners=[dict(operator=key,module=n,tensor="weight")]))
+        census = dict(arm="uniform",rank=rank,runtime=dict(image_digest=scope["runtime_image_digest"],tp=2,
+            tessera_commit=scope["tessera_commit"],contract_sha256=scope["contract_sha256"],decode_once="0",execution_mode="eager"),
+            placement=dict(layout="uniform"),isolated_stream_prime_cycles=2000,measurement=inputs,
+            checkpoint_manifest_sha256=manifest["sha256"],resident_cuda_bytes=229+2*rank,
+            backings=backings,operators=ops,fixed_modules=["norm"])
+        refs["census"].append(put(f"c{rank}",census))
+        samples = []
+        for i in range(8):
+            # The two joined draws have a mean residual of 0.5 ms on rank 0 and 0.625 ms on rank 1.
+            sample = dict(phase="decode",rep=i,order=order)
+            for side,delta in (("A",-0.01),("B",0.01)):
+                x = 1.0+i/100
+                sample[side] = dict(left=dict(qkv=x,out=1.),isolated=dict(qkv=x,out=1.),
+                                    joined=dict(out=x+1.5+rank/8+delta),whole=x+1.75+rank/4+delta)
+            samples.append(sample)
+        refs["trials"].append(put(f"t{rank}",dict(prime_cycles=2000,measurement=inputs,rows=samples)))
+    spec = dict(plan_inputs=plan, topology=topo,fit_ids=fit,gate_ids=gate,scope=scope,arms=dict(uniform=refs))
+    out = tmp_path/"result"
+    assemble_stage2(spec,tmp_path,out)
+    receipt = campaign_json((out/"commingling_penalties.json").read_bytes())
+    assert [row["price"]["admitted_ticks"] for row in receipt["boundary_rows"]] == [625_000]
+    assert [row["price"]["admitted_ticks"] for row in receipt["checkpoint_rows"]] == [375_000]
+    assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == [
+        (0,8),(0,100),(0,121),(1,8),(1,101),(1,122)]
+    damaged = campaign_json((tmp_path/"t1").read_bytes()) | {"prime_cycles":0}
+    refs["trials"][1] = put("unprimed",damaged)
+    with pytest.raises(ValueError, match="stream prime"):
+        assemble_stage2(spec,tmp_path,tmp_path/"refused")
+
+
+def test_export_plan_uses_checkpoint_passthrough_and_contract_suffix(tmp_path):
+    from prismaquant.pact_campaign import main
+    fmt = "TESSERA_E4M3_K1_R832@e4m3_per_row_unfloored_t2"
+    entry = dict(grid="E4M3",q256=832,activation_contract="e4m3_per_row_unfloored_t2")
+    topology = write(tmp_path,"topology.json",codec.encoded(dict(blocks=[
+        dict(module="ple.kv_proj", members=["k","v"],candidate_formats=[[fmt,fmt]])])))
+    inputs = dict(passthrough={"model.indexer.weight":"PASSTHROUGH"}, fixed_entries={}, format_entries={fmt:entry},
+        source_keys=dict(k="model.ple.key_proj.weight",v="model.ple.value_proj.weight"),stacks={}, shared_files={},
+        topology_sha256=topology["sha256"])
+    assignment=write(tmp_path,"a.json",codec.encoded(dict(k=fmt,v=fmt)))
+    spec=dict(plan_inputs=write(tmp_path,"inputs.json",codec.encoded(inputs)),topology=topology,assignment=assignment)
+    write(tmp_path,"spec.json",codec.encoded(spec))
+    main(["export-plan",str(tmp_path/"spec.json"),str(tmp_path/"export")])
+    assert campaign_json((tmp_path/"export/plan.json").read_bytes()) == {
+        "model.ple.key_proj.weight":entry, "model.ple.value_proj.weight":entry, "model.indexer.weight":"PASSTHROUGH"}
+
+
+def test_tp2_menu_reads_the_pinned_contract():
+    from prismaquant.pact_campaign_plan import rank_shape
+    shape = (2048,2048)
+    fmt = "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"
+    assert rank_shape(fmt,shape,2,"column","dense") == (1024,2048)
+    with pytest.raises(ValueError):
+        rank_shape(fmt,shape,2,"row","dense")
+    with pytest.raises(ValueError):
+        rank_shape("TESSERA_BF16_K1_R1024",shape,2,"column","dense")
+
+
+def test_placement_and_job_specs_run_outside_spec_directory(tmp_path):
+    from prismaquant.pact_campaign import main
+
+    dense, a, b = "dense", "moe.0", "moe.1"
+    blocks = [{"module": dense, "members": [dense], "candidate_formats": [["a", "D"]]},
+              {"module": "moe", "members": [a, b], "candidate_formats": [["b", "E"]]}]
+    topo = write(tmp_path, "topo.json", codec.encoded(dict(blocks=blocks)))
+    plan = write(tmp_path, "plan.json", codec.encoded(dict(topology_sha256=topo["sha256"], tensor_parallel=1,
+        stacks={"moe": {}}, expert_units={a: {"expert": 0}, b: {"expert": 1}})))
+    recipe = dict(topology=topo, arms=dict(endpoint=dict(layout="uniform", pattern=[0], run_length=1)))
+    write(tmp_path, "recipe.json", codec.encoded(recipe))
+    main(["placements", str(tmp_path/"recipe.json"), str(tmp_path/"placements")])
+    assert campaign_json((tmp_path/"placements/endpoint.json").read_bytes()) == {dense:"D", a:"E", b:"E"}
+    fit = write(tmp_path, "fit", b"draws")
+    jobs = dict(stage="stage1", image="local/test@sha256:" + "2"*64, experts_per_shard=1,
+                measurement=dict(fit_ids=fit), work_dir=str(tmp_path/"run"), topology=topo, plan_inputs=plan)
+    write(tmp_path, "jobspec.json", codec.encoded(jobs))
+    main(["jobs", str(tmp_path/"jobspec.json"), str(tmp_path/"jobs")])
+    descriptors = campaign_json((tmp_path/"jobs/jobs.json").read_bytes())
+    actual = []
+    for descriptor in descriptors:
+        spec_path, output_path = map(Path, descriptor["argv"][-2:])
+        assert spec_path.is_file() and output_path.parent == tmp_path/"run"
+        job = campaign_json(spec_path.read_bytes())
+        assert job["fit_ids"]["path"] == str(tmp_path/"fit")
+        actual.append((job["block"], job["start"], job["end"]))
+    assert actual == [(dense,0,1), ("moe",0,1), ("moe",1,2)]

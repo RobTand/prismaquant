@@ -8,9 +8,9 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .pact_campaign_io import label, pin, read_json, read_pin, require, write
+from .pact_campaign_io import campaign_label, pin, campaign_json, read_pin, require, write
 from .pact_campaign_select import select
-from .pact_campaign_plan import export_plan, plan
+from .pact_campaign_plan import export_plan, build_campaign_plan
 from .pact_campaign_offload import arm_view, body_source
 from .pact_campaign_prices import price
 from .pact_campaign_report import report
@@ -22,7 +22,7 @@ from .pact_v2_cli import proposal_bytes
 
 def solve_case(item, *, root, inputs):
     name, case = item
-    name = label(name)
+    name = campaign_label(name)
     original = dict(**inputs, workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
                     objective=case["objective"])
     doc = solve_and_publish_v2(**original)
@@ -47,7 +47,7 @@ def solve_case(item, *, root, inputs):
     return name, {"status": doc["status"], "frontier": frontier, "points": points}
 
 
-def solve(spec, base, output, workers, *, schedule_base=None):
+def solve_campaign(spec, base, output, workers, *, schedule_base=None):
     receipt = pin(base, spec["receipt"])
     scope = read_pin(base, spec["scope"])
     cases = spec["cases"]
@@ -63,7 +63,7 @@ def solve(spec, base, output, workers, *, schedule_base=None):
         "schema": "prismaquant.pact_campaign.frontier.v1", "inputs": spec, "cases": results}))
 
 
-def replay(spec, base, output, workers):
+def replay_campaign(spec, base, output, workers):
     """Link measured prices, solve, replay proofs, and served selection in one transaction."""
     def generated(name):
         path = output / name
@@ -71,7 +71,7 @@ def replay(spec, base, output, workers):
 
     shared = {key: spec[key] for key in ("scope", "receipt")}
     price(shared | spec["price"], base, output / "prices")
-    solve(shared | spec["solve"] | {"schedule": generated("prices/schedule.json")},
+    solve_campaign(shared | spec["solve"] | {"schedule": generated("prices/schedule.json")},
           base, output / "solve", workers, schedule_base=output)
     solved = generated("solve/stage3_frontier_summary.json")
     report(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
@@ -84,39 +84,49 @@ def replay(spec, base, output, workers):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("jobs", "join-stage1", "stage1", "stage2", "stage4", "plan", "export-plan", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
+    parser.add_argument("stage", choices=("placements", "jobs", "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan", "export-plan", "export-arm", "body-source", "arm-view", "price", "report", "solve", "select", "replay"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args(argv)
     try:
-        spec = read_json(args.spec.read_bytes())
+        spec = campaign_json(args.spec.read_bytes())
         base = args.spec.resolve().parent
         output = args.output.absolute()
         output.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
             staged = Path(tmp) / "result"
             staged.mkdir()
-            if args.stage == "jobs":
+            if args.stage == "placements":
+                from .pact_campaign_jobs import plan_placements
+                plan_placements(spec, base, staged)
+            elif args.stage == "jobs":
                 from .pact_campaign_jobs import jobs
-                jobs(spec, base, staged)
+                jobs(spec, base, staged, output)
             elif args.stage == "join-stage1":
                 from .pact_campaign_jobs import join_stage1
                 join_stage1(spec, base, staged)
+            elif args.stage == "join-stage2":
+                from .pact_campaign_receipt import assemble_stage2
+                assemble_stage2(spec, base, staged)
             elif args.stage in ("stage2", "stage4"):
-                from .pact_campaign_serve import measure
-                measure(args.stage, spec, base, staged)
+                from .pact_campaign_serve import measure_arm
+                measure_arm(args.stage, spec, base, staged)
             elif args.stage == "stage1":
                 from .pact_campaign_probe import stage1
                 stage1(spec, base, staged)
             elif args.stage == "replay":
-                replay(spec, base, staged, args.workers)
+                replay_campaign(spec, base, staged, args.workers)
             elif args.stage == "solve":
-                solve(spec, base, staged, args.workers)
+                solve_campaign(spec, base, staged, args.workers)
             elif args.stage == "report":
                 report(spec, base, staged)
             elif args.stage == "price":
                 price(spec, base, staged)
+            elif args.stage == "export-arm":
+                from .pact_campaign_offload import export_arm
+                export_plan(spec, base, staged)
+                export_arm(spec, base, staged)
             elif args.stage == "export-plan":
                 export_plan(spec, base, staged)
             elif args.stage == "body-source":
@@ -124,7 +134,7 @@ def main(argv=None):
             elif args.stage == "arm-view":
                 arm_view(spec, base, staged)
             elif args.stage == "plan":
-                plan(spec, base, staged)
+                build_campaign_plan(spec, base, staged)
             else:
                 select(spec, base, staged)
             if output.exists() or output.is_symlink():

@@ -25671,9 +25671,17 @@ outside quantizable bpp. `body-source` prepares the mixed shard once. `arm-view`
 composes the body export index with the shared BF16 shard index. Its OCI file
 mounts present flat, read-only regular files to the native loader.
 
+For Stage 2, `placements` expands each arm's cyclic `pattern` of menu indices
+or format tags in runs of `run_length` adjacent blocks. The block menu supplies
+the exact dense or routed format. Pass the emitted assignments to `export-arm`,
+which calls Tessera with `--cached-units`, the fit Hessian and the scored wires.
+A producer that cannot adopt a row-sliced dense unit refuses the export.
 The `jobs` command emits one Stage 1 job per block or contiguous expert shard,
-and one single-host Stage 2 or Stage 4 job per arm. Each Stage 1 worker captures
-fit Hessians, encodes its wires, and requests the cotangent of each tapped
+and one single-host Stage 2 or Stage 4 job per arm. `join-stage2` assembles their
+rank-local censuses and matched A/A trials into the commingling receipt.
+The slowest rank sets the cost of each synchronous span. Each Stage 1 worker
+reads fit Hessians from the bounded Tessera calibration
+capture, encodes its wires, and requests the cotangent of each tapped
 projection output. This includes frozen projections of integer-indexed rows.
 A missing gradient refuses the shard. `join-stage1` checks the published shard
 and wire digests before it emits the shared catalog. Stage 2 measures the

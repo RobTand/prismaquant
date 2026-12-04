@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .activation_operators import weight_format
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .pact_campaign_io import label, pin, read_pin, require, write
+from .pact_campaign_io import campaign_label, pin, read_pin, require, write
 
 
 def file_ref(path):
@@ -15,7 +15,7 @@ def report(spec, base, output, *, spec_base=None):
     price_dir = pin(base, spec["prices"]).path.parent
     solved = read_pin(base, spec["solved"])
     solved_dir = pin(base, spec["solved"]).path.parent
-    track = Path(label(spec["track"]))
+    track = Path(campaign_label(spec["track"]))
     inputs = priced["inputs"]
     inputs_dir = Path(priced["input_directory"])
     receipt = read_pin(inputs_dir, inputs["receipt"])
@@ -40,14 +40,14 @@ def report(spec, base, output, *, spec_base=None):
             owner_index.setdefault((key.removeprefix(f"rank{op['rank']}/"), module), []).append((key, module))
     cases = {}
     for name, case in solved["cases"].items():
-        label(name)
+        campaign_label(name)
         frontier = read_pin(solved_dir, case["frontier"])
         front = publish(solved_dir, case["frontier"], Path(name) / "frontier.json")
         require(frontier["schedule_sha256"] == schedule["sha256"] and frontier["scope_digest"] == priced["scope_digest"],
                 f"{name}: different solve scope")
         points = {}
         for point in frontier["points"]:
-            point_id = label(point["point_id"])
+            point_id = campaign_label(point["point_id"])
             sub = Path(name) / point_id
             replay = case["points"][point_id]
             assign = publish(solved_dir, replay["assignment"], sub / "assignment.json")
@@ -78,6 +78,12 @@ def report(spec, base, output, *, spec_base=None):
                 routed_container_bytes_by_projection=projections,
                 cached_blob_sha256={u: catalogue[weight_format(fmt)][u]["blob_sha256"] for u, fmt in mapping.items()},
                 source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
+            if len(live) > 1:
+                frame_tags = {m: mapping[members[0]] for m,members in priced["members"].items()}
+                frame_tags.update({m: receipt["scope"]["operators"][k]["family"] + "_R" + str(receipt["scope"]["operators"][k]["reference_rungs"][0])
+                                   for k,m in priced["stock"] if m in priced["fixed_frames"]})
+                proof["wire_bytes_by_rank"] = [sum(priced["rank_wire_bytes"][f"{fmt}/{m}"][str(rank)] for m,fmt in frame_tags.items())
+                                               for rank in range(len(live))]
             if priced["shared_bf16_bytes"]:
                 proof["shared_bf16_bytes"] = priced["shared_bf16_bytes"]
                 proof["wire_bytes_including_shared_bf16"] = point["wire_bytes"] + priced["shared_bf16_bytes"]

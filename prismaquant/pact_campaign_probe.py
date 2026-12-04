@@ -124,7 +124,7 @@ def stage1(spec, base, output):
     from .memory_management import CaptureMemoryGuard
     from .model_profiles import detect_profile
     from .streaming_model import load_resident_source_model
-    from .pact_campaign_io import read_json
+    from .pact_campaign_io import campaign_json
 
     plan = read_pin(base, spec["plan_inputs"])
     topo = read_pin(base, spec["topology"])
@@ -134,24 +134,55 @@ def stage1(spec, base, output):
     members = block["members"][spec["start"]:spec["end"]]
     require(0 <= spec["start"] < spec["end"] <= len(block["members"]), "invalid Stage 1 shard bounds")
     source = Path(plan["model"])
-    config = read_json((source / "config.json").read_bytes())
+    config = campaign_json((source / "config.json").read_bytes())
     profile = detect_profile(str(source), config=config)
     fit = read_tensors(base, spec["fit_ids"])["input_ids"].long().cuda()
-    maxima = read_pin(base, spec["activation_maxima"]) if "activation_maxima" in spec else {}
+    from .activation_operators import grid_activation_contract, requires_input_global_scale
+    static = any(requires_input_global_scale(grid_activation_contract(plan["format_entries"][fmt]["grid"],
+                 plan["format_entries"][fmt].get("activation_contract"))) for fmt in formats)
+    maxima = {}
+    if static:
+        from .nvfp4_activation_contract import NVFP4_SERVED_ACTIVATION_CONTRACT as contract
+        from tessera.fused import shared_input_global_scale
+        from tessera.serving.nvfp4_moe_route import _static_input_global
+        scales = read_tensors(base, spec["input_scales"])
+        grouped = defaultdict(list)
+        for name in block["members"]:
+            unit = plan["expert_units"].get(name)
+            grouped[unit["group"] if unit else block["module"]].append(name)
+        for roster in grouped.values():
+            raw = torch.stack([scales[n+".input_global_scale"].reshape(()) for n in roster])
+            operative = (_static_input_global(raw.cuda(),"cuda").item() if block["module"] in plan["stacks"]
+                         else shared_input_global_scale(raw.tolist(),roster))
+            for n in roster:
+                maxima[n] = contract.input_global_scale_from_max_abs(1.0) / operative
     calibration = read_pin(base, spec["calibration"])
     require(calibration["fit_ids_sha256"] == spec["fit_ids"]["sha256"] and calibration["fit_tokens"] == fit.numel(),
             "Hessian and B2 draws differ")
     source_files = read_pin(base, spec["source_files"])
     from tessera.serving_parts import source_identity
-    require(source_identity(source)["files"] == source_files, "teacher checkpoint files differ")
+    from tessera.source_digest_cache import SourceDigestCache
+    cache_path = Path(spec["source_digest_cache"])
+    cache_path.mkdir(exist_ok=True, parents=True)
+    source_cache = SourceDigestCache(cache_path, source=source)
+    require(source_identity(source, workers=1, digest_cache=source_cache)["files"] == source_files, "teacher checkpoint files differ")
+    write(output, "source_digest_receipt.json", codec.encoded(source_cache.receipt()))
     if shared := plan["shared_files"]:
+        require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
+                "offloaded teacher requires a native-only profile with file-backed row loading")
         directories = {str(Path(row["source"]).parent) for row in shared["files"].values()}
         directory, = directories
         os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
     target = torch.device("cuda")
     model = load_resident_source_model(str(source), device=target, dtype=torch.bfloat16,
         offload_folder=str(output / "source"), resource_check=CaptureMemoryGuard(target).check,
-        attn_implementation="eager").eval()
+        attn_implementation="eager").eval().requires_grad_(False)
+    if shared:
+        from .row_embedding import RowEmbedding
+        table, = [m for name,m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
+        require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
+                and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
+                "native teacher did not load the pinned file-backed table")
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
     desc = plan["expert_units"]
     weights, dense, groups = {}, {}, defaultdict(dict)
@@ -186,26 +217,13 @@ def stage1(spec, base, output):
     def routes(i):
         return trace["topk_ids"][i], trace["topk_weights"][i] if "topk_weights" in trace else None
 
-    hessians, counts = {}, Counter()
-    def capture(names, x, weights, out):
-        rows = x.detach().reshape(-1, x.shape[-1]).float()
-        k = names[0]
-        if k not in hessians:
-            hessians[k] = rows.T @ rows
-        else:
-            hessians[k].addmm_(rows.T, rows)
-        counts[k] += len(rows)
-        for name in names[1:]:
-            hessians[name] = hessians[k]
-            counts[name] = counts[k]
-    with torch.no_grad(), projection_taps(dense, packed, capture, lambda: routes(i)):
-        for i, ids in enumerate(fit):
-            model(input_ids=ids.unsqueeze(0), use_cache=False)
-    require(hessians.keys() == weights.keys(), "fit draw missed a priced projection")
-    h = {projections[n].removesuffix(".weight"): mat.div(counts[n]).cpu() for n, mat in hessians.items()}
-    del hessians
-    activation = ActivationSource(hessians=h, provenance=calibration)
-    torch.save({"H": h, "provenance": calibration}, output / "fit_hessians.pt")
+    from .tessera_reuse_authority import CANONICAL_CAPTURE
+    h_ref = pin(base, spec["hessian_reference"])
+    require(h_ref.path.name.endswith(".references.json") and file_sha256hex(h_ref.path) == h_ref.sha256,
+            "Stage 1 needs a pinned, bounded fit Hessian reference")
+    activation = ActivationSource.from_capture(h_ref.path, canonical_capture=CANONICAL_CAPTURE)
+    require(all(activation.provenance[k] == calibration[k] for k in ("text_sha256", "fit_ids_sha256", "fit_tokens")),
+            "wire capture and native B2 calibration differ")
     renders, cache, cells = {}, defaultdict(dict), defaultdict(dict)
     for name, w in weights.items():
         tensor = projections[name]
@@ -238,7 +256,7 @@ def stage1(spec, base, output):
         routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope="all", temperature=1.0,
         probe_distribution="rademacher", components=["W","A","WA"])
     manifest = dict(block=block["module"], start=spec["start"], end=spec["end"], inputs=spec,
-        hessian_sha256=file_sha256hex(output / "fit_hessians.pt"),
+        hessian_sha256=h_ref.sha256,
         sensitivity=write(output,"sensitivity.json",codec.encoded(cost)),
         cache=write(output,"cache.json",codec.encoded(dict(catalog=cache))))
     ref = write(output, "shard.json", codec.encoded(manifest))

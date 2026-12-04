@@ -4,7 +4,7 @@ from pathlib import Path
 import stat
 
 from .digests import DIRECT_ASCII_STRICT as codec, file_range_sha256hex, file_sha256hex
-from .pact_campaign_io import read_json, read_pin, require, write
+from .pact_campaign_io import campaign_json, pin, read_pin, require, write
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 
 
@@ -56,7 +56,7 @@ def body_source(spec, base, output):
     model = Path(plan["model"])
     shared = plan["shared_files"]
     skip = set(shared["weight_map"])
-    src = read_json((model / "model.safetensors.index.json").read_bytes())["weight_map"]
+    src = campaign_json((model / "model.safetensors.index.json").read_bytes())["weight_map"]
     require(skip and skip <= src.keys(), "offloaded tensors differ from source")
     verify_shared_source(model, src, shared)
     by_file = defaultdict(set)
@@ -84,12 +84,18 @@ def body_source(spec, base, output):
         if path.suffix in (".json", ".txt", ".jinja", ".model") and path.name != "model.safetensors.index.json":
             mounts[path.name] = str(path)
     write(output, "mounts.json", codec.encoded(mounts))
+    write(output, "shared_proof.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
+          authenticated_shared_files={k:r["sha256"] for k,r in shared["files"].items()})))
 
 
 def arm_view(spec, base, output):
     """Add shared shard mounts to an exported body without copying a tensor per arm."""
     plan = read_pin(base, spec["plan_inputs"])
     shared = plan["shared_files"]
+    proof = read_pin(base,spec["shared_proof"])
+    require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+            and proof["authenticated_shared_files"] == {k:r["sha256"] for k,r in shared["files"].items()},
+            "shared shards do not match the authenticated body-source preparation")
     body = (base / spec["body"]).resolve()
     body_index = read_pin(body, spec["body_index"])
     mapping = dict(body_index["weight_map"])
@@ -109,3 +115,52 @@ def arm_view(spec, base, output):
                  weight_map=mapping)
     write(output, "model.safetensors.index.json", codec.encoded(index))
     write(output, "mounts.json", codec.encoded(mounts))
+
+
+def export_arm(spec, base, output):
+    """Adopt the exact scored wires in a normal Tessera checkpoint export."""
+    import os
+    import subprocess
+    import sys
+    from tempfile import TemporaryDirectory
+    from tessera.cached_unit import CACHE_SCHEMA
+    from tessera.serving_parts import source_identity
+    from tessera.source_digest_cache import SourceDigestCache
+    from .activation_operators import weight_format
+    from .tessera_reuse_authority import AUTHORITY_PATH
+
+    plan = read_pin(base,spec["plan_inputs"])
+    table = read_pin(base,spec["catalog"])
+    require(table["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different shared wire catalog")
+    assignment = read_pin(base,spec["assignment"])
+    hessian = pin(base,spec["hessian_reference"])
+    require(hessian.sha256 == table["hessian_reference"]["sha256"] == file_sha256hex(hessian.path), "different fit capture")
+    source = Path(spec["body_source"] if plan["shared_files"] else plan["model"])
+    plan_path = output / ("body-plan.json" if plan["shared_files"] else "plan.json")
+    cache_path = Path(spec["source_digest_cache"])
+    cache_path.mkdir(exist_ok=True, parents=True)
+    source_cache = SourceDigestCache(cache_path,source=source)
+    source_id = source_identity(source,workers=1,digest_cache=source_cache)
+    if plan["shared_files"]:
+        require(set(source_id["tensors"]).isdisjoint(plan["shared_files"]["weight_map"]), "export includes shared BF16 rows")
+    with TemporaryDirectory(dir=output,prefix=".cache-") as tmp:
+        directory = Path(tmp)
+        units = {}
+        for name,fmt in assignment.items():
+            row = table["catalog"][weight_format(fmt)][name]
+            path = Path(row["rel_path"])
+            target = f"unit-{len(units)}.tessera"
+            os.link(path,directory / target)
+            identity = row["identity"]
+            require(identity["unit"] not in units, "repeated producer unit")
+            units[identity["unit"]] = dict(file=target,blob_sha256=row["blob_sha256"],blob_bytes=row["blob_bytes"],identity=identity)
+        manifest = write(directory,"manifest.json",codec.encoded(dict(schema=CACHE_SCHEMA,source=source_id,units=units)))
+        cmd = [sys.executable,"-m","tessera.export_serving",str(source),str(output/"checkpoint"),"--plan-json",str(plan_path),
+               "--device","cpu","--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian.path),
+               "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path),"--cached-intake-threads","1"]
+        if ref := table["input_scales"]:
+            scales = pin(base,ref)
+            require(file_sha256hex(scales.path) == scales.sha256,"export input scales differ")
+            cmd.extend(("--input-scales",str(scales.path)))
+        subprocess.run(cmd,check=True)
+    write(output,"source_digest_receipt.json",codec.encoded(source_cache.receipt()))

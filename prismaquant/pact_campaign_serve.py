@@ -6,9 +6,9 @@ from random import Random
 from statistics import mean
 import os
 
-from .activation_operators import candidate_format
+from .pact_campaign_plan import deployed
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .pact_campaign_io import label, pin, read_json, read_pin, require, write
+from .pact_campaign_io import campaign_label, pin, campaign_json, read_pin, require, write
 from .pact_campaign_live import worker
 
 
@@ -22,35 +22,7 @@ def serving_options(plan, spec):
         trust_remote_code=False, **({"engram_config": {"disk_offload": True}} if plan["shared_files"] else {}))
 
 
-def deployed(plan, topo, manifest):
-    """Bind producer module and role names to profile units in producer order."""
-    expected = {b["module"]: b["members"] for b in topo["blocks"]}
-    source_keys = {v: k for k,v in plan["source_keys"].items()}
-    source_keys.update({v["tensor"]: k for k,v in plan["expert_units"].items()})
-    modules, assignment = {}, {}
-    for native, info in manifest["modules"].items():
-        roles = [source_keys[r["tensor"]] for r in info["roles"]]
-        grouped = list(dict.fromkeys(roles))
-        if native in topo["fixed_wire_manifest"]:
-            module = native
-        else:
-            module, = [m for m, members in expected.items() if members == grouped]
-        require(module not in modules, "ambiguous producer module")
-        from tessera.serving import scheme
-        from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
-        contract = info.get("activation_contract") or scheme.ROUTES[info["family"]]["activation_contract"]
-        family = PAYLOAD_FAMILY_BY_ROUTE[info["family"]]
-        fmt, = {candidate_format(f"{family}_R{r['q256']}", contract) for r in info["roles"]}
-        modules[module] = info | dict(source_module=native, member_order=grouped, format=fmt, contract=contract)
-        if module in expected:
-            assignment.update(dict.fromkeys(grouped, fmt))
-        else:
-            require(fmt == topo["fixed_wire_manifest"][module], f"wrong fixed format for {module}")
-    require(modules.keys() == expected.keys() | topo["fixed_wire_manifest"].keys(), "incomplete export roster")
-    return modules, assignment
-
-
-def measure(stage, spec, base, output):
+def measure_arm(stage, spec, base, output):
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
     from .pact_campaign_probe import read_tensors
     from vllm import LLM, SamplingParams
@@ -96,7 +68,11 @@ def measure(stage, spec, base, output):
             from .pact_campaign_gold import served_arm
             served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref)
             return
-        ids = read_tensors(base, spec["fit_ids"])["input_ids"]
+        split = "gate" if spec["placement"]["layout"] == "alternating" else "fit"
+        ids_ref = spec[split+"_ids"]
+        ids = read_tensors(base, ids_ref)["input_ids"]
+        measurement = dict(split=split, ids_sha256=ids_ref["sha256"], routing_sha256=spec.get("routing_traces",{}).get("sha256"),
+            plan_inputs_sha256=spec["plan_inputs"]["sha256"], phases=spec["phases"], reps=spec["reps"])
         traces = read_tensors(base, spec["routing_traces"]) if plan["stacks"] else {}
         require(spec["reps"] >= 8 and spec["isolated_stream_prime_cycles"] > 0 and spec["phases"],
                 "missing phase, repetitions or stream prime")
@@ -111,7 +87,7 @@ def measure(stage, spec, base, output):
             prompts = ids[windows,:length].tolist()
             routes = {}
             for name in plan["stacks"].keys() & by_name.keys():
-                prefix = f"fit.layers.{by_name[name]['layer_index']}."
+                prefix = f"{split}.layers.{by_name[name]['layer_index']}."
                 routes[name] = [traces[prefix+k][windows,:length].flatten(0,1).tolist() for k in ("topk_ids", "topk_weights")]
             captured, _ = forward(prompts, mode="capture", routes=routes)
             order = captured[0]["order"]
@@ -154,7 +130,7 @@ def measure(stage, spec, base, output):
                     role_order=info["member_order"], role_rows=[p["rows"] for p in roles], columns=info["cols"],
                     reference_rungs=[p["q256"] for p in roles], alias=m,
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
-            census = dict(**inventories[r], operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
+            census = dict(**inventories[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
                 wire_container_bytes=wire, isolated=times[r], launch_records=records[r], runtime=runtime)
             if degree > 1:
@@ -164,6 +140,6 @@ def measure(stage, spec, base, output):
                     require(file_sha256hex(pin(base,ref).path) == ref["sha256"], "rank frame digest differs")
                 census["rank_wire_bytes"] = {m:pin(base,ref).path.stat().st_size for m,ref in frames.items()}
             write(output,f"census-rank-{r}.json",codec.encoded(census))
-            write(output,f"trials-rank-{r}.json",codec.encoded(trials[r]))
+            write(output,f"trials-rank-{r}.json",codec.encoded(dict(measurement=measurement,prime_cycles=spec["isolated_stream_prime_cycles"],rows=trials[r])))
     finally:
         call("close")
