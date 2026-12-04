@@ -439,8 +439,9 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
         # archived Gridbook probe learned to do and it keeps the sweep's
         # objects the same objects the generate ran on.
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    from .checkpoint_identity import checkpoint_identity_from_snapshot
-    from .serve_checkpoint import FORBIDDEN_LOAD_ENV_VARS, check_load_environment
+    from .checkpoint_identity import (
+        FORBIDDEN_LOAD_ENV_VARS, check_load_environment, checkpoint_identity_from_snapshot,
+    )
     from .shipcard import open_verified_load_view
 
     try:

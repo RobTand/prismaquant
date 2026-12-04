@@ -11,14 +11,12 @@ from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 
-from .checkpoint_identity import checkpoint_identity_from_snapshot
+from .checkpoint_identity import (
+    FORBIDDEN_LOAD_ENV_VARS, check_load_environment, checkpoint_identity_from_snapshot,
+)
 from .shipcard import load_view_stat_sha256, open_verified_load_view
 
 CHECKPOINT_LOAD_ENV = "PQ_CHECKPOINT_LOAD"
-FORBIDDEN_LOAD_ENV_VARS = (
-    "VLLM_MODEL_REDIRECT_PATH", "VLLM_USE_MODELSCOPE", "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
-    "VLLM_LORA_RESOLVER_CACHE_DIR", "VLLM_LORA_RESOLVER_HF_REPO_LIST", "VLLM_TEST_FORCE_LOAD_FORMAT",
-)
 FORBIDDEN_LOAD_FLAGS = (
     "--model", "--config", "--config-format", "--hf-config-path", "--hf-overrides",
     "--load-format", "--revision", "--code-revision", "--tokenizer", "--tokenizer-revision",
@@ -27,12 +25,6 @@ FORBIDDEN_LOAD_FLAGS = (
     "--model-weights", "--generation-config", "--weight-transfer-config",
     "--speculative-config", "--spec-model", "--spec-method", "--spec-tokens", "-sc",
 )
-
-
-def check_load_environment(environment):
-    for name in FORBIDDEN_LOAD_ENV_VARS:
-        if environment.get(name):
-            raise ValueError(f"checkpoint load override is forbidden: {name}")
 
 
 def checkpoint_load_binding(view):

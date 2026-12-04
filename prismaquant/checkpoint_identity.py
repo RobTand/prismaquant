@@ -1,4 +1,4 @@
-"""Digest fields shared by engine-load checkpoint records."""
+"""Checkpoint identity and environment checks shared by engine loads."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -9,6 +9,16 @@ from .digests import is_sha256hex
 CHECKPOINT_IDENTITY_FIELDS = (
     "model_sha", "weight_content_sha256", "tessera_serving_manifest_sha256",
 )
+FORBIDDEN_LOAD_ENV_VARS = (
+    "VLLM_MODEL_REDIRECT_PATH", "VLLM_USE_MODELSCOPE", "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
+    "VLLM_LORA_RESOLVER_CACHE_DIR", "VLLM_LORA_RESOLVER_HF_REPO_LIST", "VLLM_TEST_FORCE_LOAD_FORMAT",
+)
+
+
+def check_load_environment(environment):
+    for name in FORBIDDEN_LOAD_ENV_VARS:
+        if environment.get(name):
+            raise ValueError(f"checkpoint load override is forbidden: {name}")
 
 
 def parse_checkpoint_identity(identity: object) -> dict[str, str]:
