@@ -122,25 +122,25 @@ def test_saturation_single_point_frontier_does_not_crash(tmp_path):
     assert sel["bpp"] == 6.0 and len(frontier) == 1
 
 
-def test_measured_frontier_drops_dominated_points():
-    results = [
+def test_measured_frontier_drops_dominated_points(tmp_path):
+    results = _with_verified_allocations(tmp_path, [
         {"label": "a", "path": "a.json", "bpp": 4.5, "last_token_kl": 0.20},
         {"label": "b", "path": "b.json", "bpp": 4.6, "last_token_kl": 0.30},
         {"label": "c", "path": "c.json", "bpp": 5.0, "last_token_kl": 0.10},
         {"label": "d", "path": "d.json", "bpp": 5.5, "last_token_kl": 0.09},
-    ]
+    ])
 
     frontier = measured_frontier(results)
 
     assert [row["label"] for row in frontier] == ["a", "c", "d"]
 
 
-def test_measured_rows_keep_dominated_points_for_diagnostics():
-    results = [
+def test_measured_rows_keep_dominated_points_for_diagnostics(tmp_path):
+    results = _with_verified_allocations(tmp_path, [
         {"label": "a", "path": "a.json", "bpp": 4.5, "last_token_kl": 0.10},
         {"label": "b", "path": "b.json", "bpp": 4.6, "last_token_kl": 0.30},
         {"label": "c", "path": "c.json", "bpp": 5.0, "last_token_kl": 0.05},
-    ]
+    ])
 
     assert [row["label"] for row in measured_rows(results)] == ["a", "b", "c"]
     assert [row["label"] for row in measured_frontier(results)] == ["a", "c"]
@@ -248,6 +248,69 @@ def test_selector_checks_legacy_totals_against_model_accounting(tmp_path, counts
         measured_rows([row | totals | counts])
 
 
+def test_selector_rejects_resident_total_below_fixed_floor_without_ranks(tmp_path):
+    row = dict(
+        label="floor-only", path="floor.json", bpp=4.25, kl=0.03,
+        fixed_resident_bytes=100, total_resident_bytes=1, total_unique_params=100,
+    )
+    with pytest.raises(ValueError, match="below the fixed floor"):
+        measured_frontier(_with_verified_allocations(tmp_path, [row]))
+
+
+def test_measured_frontier_verifies_identity_before_tail_veto(tmp_path):
+    valid = _with_verified_allocations(
+        tmp_path,
+        [{"label": "valid", "path": "valid.json", "bpp": 5.0, "last_token_kl": 0.10, "kl_max": 0.50}],
+    )[0]
+    unverified = {
+        "label": "unverified", "path": str(tmp_path / "missing.json"),
+        "bpp": 4.5, "last_token_kl": 0.12, "kl_max": 0.10,
+    }
+    with pytest.raises(ValueError, match="requires a readable assignment"):
+        measured_frontier([unverified, valid], tail_veto="kl_max")
+
+
+def test_resolved_payload_ignores_replaced_source_accounting(tmp_path):
+    replaced = tmp_path / "replaced.json"
+    replaced.write_text(json.dumps({
+        "assignment": {"other": "NVFP4"},
+        "total_disk_bytes": 800,
+        "total_unique_params": 80,
+        "whole_artifact_upper_bound_bytes": 999,
+    }))
+    assignment = {"layer": "BF16"}
+    digest = assignment_serialization_sha256(assignment)
+    resolved_payload = {"assignment": assignment, "assignment_sha256": digest}
+    row = {
+        "label": "resolved",
+        "path": str(replaced),
+        "bpp": 4.5,
+        "last_token_kl": 0.10,
+        "assignment_sha256": digest,
+        "resolved_assignment_payload": resolved_payload,
+        "resolved_assignment_payload_sha256": _canonical_payload_sha256(resolved_payload),
+    }
+    measured, = measured_frontier([row])
+    assert measured["whole_model_disk_bpp"] is None
+    assert measured["whole_model_disk_bpp_reason"] == "missing total_unique_params, total_disk_bytes"
+    assert measured["artifact_bytes"] is None
+
+    bound_payload = {
+        "assignment": assignment,
+        "assignment_sha256": digest,
+        "total_disk_bytes": 280,
+        "total_unique_params": 400,
+        "whole_artifact_upper_bound_bytes": 320,
+    }
+    bound_row = row | {
+        "resolved_assignment_payload": bound_payload,
+        "resolved_assignment_payload_sha256": _canonical_payload_sha256(bound_payload),
+    }
+    bound_measured, = measured_frontier([bound_row])
+    assert bound_measured["whole_model_disk_bpp"] == 5.6
+    assert bound_measured["artifact_bytes"] == 320
+
+
 def test_budget_filters_bytes_before_kl_envelope(tmp_path):
     rows = _budget_rows(tmp_path, (4, 1, 101), (5, 2, 100))
 
@@ -305,8 +368,8 @@ def test_budget_requires_integer_caps_and_row_bytes(tmp_path, cap, size, error):
         select_frontier_point(_budget_rows(tmp_path, (4, 1, size)), mode="budget", budget_bytes=cap)
 
 
-def test_measured_frontier_can_use_ucb_metric():
-    results = [
+def test_measured_frontier_can_use_ucb_metric(tmp_path):
+    results = _with_verified_allocations(tmp_path, [
         {
             "label": "a",
             "path": "a.json",
@@ -321,7 +384,7 @@ def test_measured_frontier_can_use_ucb_metric():
             "last_token_kl": 0.12,
             "kl_ucb": 0.20,
         },
-    ]
+    ])
 
     frontier = measured_frontier(results, metric="ucb")
 
@@ -372,11 +435,11 @@ def test_select_frontier_reports_rank_and_leave_one_out_helpers():
     assert diagnostic["stability_tolerance_source"] == "repeat_stderr"
 
 
-def test_measured_frontier_extracts_surrogate_from_nested_mse():
+def test_measured_frontier_extracts_surrogate_from_nested_mse(tmp_path):
     # Real validate_assignments_kl rows carry the surrogate nested as
     # mse.predicted_dloss_sum, NOT a top-level surrogate_loss. This is the data
     # path that previously left surrogate_spearman silently None on every run.
-    results = [
+    results = _with_verified_allocations(tmp_path, [
         {"label": "a", "path": "a.json", "bpp": 4.5, "last_token_kl": 0.30,
          "mse": {"predicted_dloss_sum": 3.0}},
         {"label": "b", "path": "b.json", "bpp": 5.0, "last_token_kl": 0.20,
@@ -385,7 +448,7 @@ def test_measured_frontier_extracts_surrogate_from_nested_mse():
          "mse": {"predicted_dloss_sum": 1.0}},
         {"label": "d", "path": "d.json", "bpp": 6.0, "last_token_kl": 0.09,
          "mse": {"predicted_dloss_sum": 0.5}},
-    ]
+    ])
     frontier = measured_frontier(results)
     for row in frontier:
         assert row["surrogate_loss"] is not None
@@ -394,12 +457,12 @@ def test_measured_frontier_extracts_surrogate_from_nested_mse():
     assert corr > 0.9
 
 
-def test_measured_frontier_top_level_surrogate_loss_takes_precedence():
+def test_measured_frontier_top_level_surrogate_loss_takes_precedence(tmp_path):
     # Backward compat: an explicit top-level surrogate_loss still wins.
-    results = [
+    results = _with_verified_allocations(tmp_path, [
         {"label": "a", "path": "a.json", "bpp": 4.5, "last_token_kl": 0.30,
          "surrogate_loss": 9.0, "mse": {"predicted_dloss_sum": 3.0}},
-    ]
+    ])
     frontier = measured_frontier(results)
     assert frontier[0]["surrogate_loss"] == 9.0
 
@@ -438,10 +501,10 @@ def test_measured_rows_carry_the_surrogate_basis():
     assert explicit[0]["surrogate_basis"] is None
 
 
-def test_mixed_era_surrogates_are_not_pooled_but_stay_measurements():
+def test_mixed_era_surrogates_are_not_pooled_but_stay_measurements(tmp_path):
     from prismaquant import select_validated_frontier as svf
 
-    results = _mixed_era_results()
+    results = _with_verified_allocations(tmp_path, _mixed_era_results())
     rows = measured_rows(results)
     assert [row["label"] for row in rows] == ["a", "b", "c", "legacy"]
     assert [row["label"] for row in measured_frontier(results)] == ["a", "b", "c", "legacy"]

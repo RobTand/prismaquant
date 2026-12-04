@@ -511,6 +511,15 @@ def _row_metric(row: Mapping, metric: str) -> float | None:
     return None
 
 
+def _accounting_payloads(row: Mapping, source) -> tuple[Mapping, ...]:
+    if PACT_V2_RECEIPT_PIN in row:
+        return (row,)
+    if "resolved_assignment_payload" in row or "resolved_assignment_payload_sha256" in row:
+        resolved = row.get("resolved_assignment_payload")
+        return (row, resolved) if isinstance(resolved, Mapping) else (row,)
+    return (row, source) if isinstance(source, Mapping) else (row,)
+
+
 def _artifact_bytes_for_row(row: Mapping, source) -> int | None:
     """Conservative whole-artifact selection bound, or None when unpriced.
 
@@ -519,7 +528,7 @@ def _artifact_bytes_for_row(row: Mapping, source) -> int | None:
     ``whole_artifact_upper_bound_bytes`` (tensor spans + operator reserve) and
     keep ``artifact_bytes`` only as a scope-stamped compatibility alias.
     """
-    for payload in (row, source):
+    for payload in _accounting_payloads(row, source):
         if not isinstance(payload, Mapping):
             continue
         value = payload.get("whole_artifact_upper_bound_bytes")
@@ -578,7 +587,7 @@ def _bind_served_row(row: Mapping, source) -> Mapping:
 def _report_observations(row: Mapping, source, bpp: float) -> dict:
     values = {k: row[k] for k in (*DECODE_METRICS, "decode_workload") if row.get(k) is not None}
     accounting = (*ACCOUNTING_FIELDS, "resident_by_rank")
-    for payload in (row, source) if PACT_V2_RECEIPT_PIN not in row else (row,):
+    for payload in _accounting_payloads(row, source):
         if not isinstance(payload, Mapping):
             continue
         for field in (*accounting, "bpp_quantizable_params"):
@@ -775,7 +784,7 @@ def measured_frontier(
     not on noisy interior points. See ``_frontier_from_rows`` for ``tail_veto``.
     """
     return _frontier_from_rows(
-        measured_rows(results, metric=metric),
+        measured_rows(results, metric=metric, _verify_identity=True),
         kl_noise_floor=kl_noise_floor,
         tail_veto=tail_veto,
         tail_eta=tail_eta,

@@ -90,6 +90,8 @@ def frontier_observations(payload: Mapping, *, resident_by_rank=None) -> dict:
     if resident_by_rank is not None:
         resident_by_rank = _validation_rank_bytes(resident_by_rank, "resident_by_rank")
     reconciled = sum(resident_by_rank) if resident_by_rank is not None else None
+    if total is not None and "fixed_resident_bytes" in observed:
+        _check.require(total >= observed["fixed_resident_bytes"], "total_resident_bytes is below the fixed floor")
     if total is not None and reconciled is not None:
         _check.require(total >= reconciled, "total_resident_bytes is below the reconciled rank sum")
         if "fixed_resident_bytes" in observed:
