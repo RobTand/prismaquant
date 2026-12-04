@@ -10,6 +10,29 @@ from .pact_campaign_io import catalog_record, pin, read_pin, require, role_diges
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
+def bind_static_costs(info, units, costs, scale_ref):
+    from .activation_operators import requires_input_global_scale
+    if not requires_input_global_scale(info["contract"]):
+        return
+    if "source_layout" in info:
+        import torch
+        from tessera.serving.nvfp4_moe_route import _static_input_global
+
+        grouped = defaultdict(list)
+        for role in info["source_roles"]:
+            grouped[role["group"]].append(role["input_global_scale"])
+        shared = {k:_static_input_global(torch.tensor(values,dtype=torch.float32), "cpu").item()
+                  for k,values in grouped.items()}
+        served = [shared[role["group"]] for role in info["source_roles"]]
+    else:
+        served = [info["input_global_scale"]] * len(units)
+    for unit, scale in zip(units, served, strict=True):
+        cell = costs[unit][info["format"]]
+        require(scale_ref and cell.get("input_scales_sha256") == scale_ref["sha256"]
+                and isfinite(scale) and scale > 0 and cell.get("input_global_scale") == scale,
+                f"B2 activation scale differs from catalog or served export at {unit}")
+
+
 def cost_table(spec, base, receipt):
     costs = defaultdict(dict)
     protocol = None
@@ -89,7 +112,8 @@ def price(spec, base, output):
     from .digests import file_sha256hex
     require(file_sha256hex(contract_path()) == scope["contract_sha256"], "installed runtime contract differs")
     costs = cost_table(spec, base, receipt)
-    catalog = read_pin(base, spec["catalog"])["catalog"]
+    catalog_doc = read_pin(base, spec["catalog"])
+    catalog = catalog_doc["catalog"]
     protocol = evidence("protocol")
     cycles = protocol["trial_isolated_stream_prime_cycles"]
     require(cycles == protocol["census_isolated_stream_prime_cycles"] and int(cycles) > 0, "invalid stream priming")
@@ -173,6 +197,8 @@ def price(spec, base, output):
                 local = frame if degree == 1 else census["rank_wire_bytes"][module]
                 require(local > 0 and rank_wire[label].setdefault(rank, local) == local, "fixed local wire differs")
                 continue
+            if planned:
+                bind_static_costs(info, units, costs, catalog_doc.get("input_scales"))
             require(members.setdefault(module, units) == units, f"arm role orders differ at {module}")
             structures[module] = op.structure
             projected = defaultdict(int)

@@ -6,7 +6,7 @@ from statistics import mean, stdev
 
 from .commingling_receipt import ComminglingScope, load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_io import campaign_label, campaign_json, pin, read_pin, require, write
+from .pact_campaign_io import campaign_label, campaign_json, placement_layout, pin, read_pin, require, write
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 
 
@@ -190,6 +190,7 @@ def assemble_stage2(spec, base, output):
     censuses = defaultdict(list)
     boundaries, checkpoints = defaultdict(list), defaultdict(lambda:defaultdict(list))
     runtime, phases, prime, order, phase_shapes = None,None,None,None,None
+    assignments = {"fit":set(), "gate":set()}
     for arm, records in spec["arms"].items():
         campaign_label(arm)
         copy(f"manifest/{arm}",records["manifest"])
@@ -252,11 +253,12 @@ def assemble_stage2(spec, base, output):
         combined = slowest_rank_trials(rank_trials)
         variable = {k: op for k, op in by_name.items() if k in blocks}
         families = tuple(sorted({op["family"] for op in by_name.values()}))
-        if len({op["family"] for op in variable.values()}) > 1:
-            require(layout in ("blocked", "alternating"), "wrong mixed placement class")
-        else:
-            require(layout == "uniform" or (layout == "alternating" and len(families) > 1),
-                    "wrong uniform placement class")
+        trace = combined[0]["order"]
+        require(set(trace) == variable.keys() and placement_layout([variable[m]["family"] for m in trace]) == layout,
+                "placement layout differs from the measured operator order")
+        identity = tuple((m, by_name[m]["family"], by_name[m]["reference_rungs"], by_name[m].get("activation_contract")) for m in trace)
+        assignments[split].add(codec.sha256(identity))
+        require(assignments["fit"].isdisjoint(assignments["gate"]), "held-out assignment duplicates fit")
         for phase in phases:
             rows = [v for v in combined if v["phase"]==phase]
             require([v["rep"] for v in rows]==list(range(inputs["reps"])) and len(rows)>=8,"incomplete paired trials")
@@ -285,7 +287,7 @@ def assemble_stage2(spec, base, output):
     evidence["synchronous_isolated"] = write(output,"isolated.json",codec.encoded(synchronous))
     evidence["trace"] = write(output,"trace.json",codec.encoded(dict(edges=[[f"{l}->{r}",l,r] for l,r in zip(solver_order,solver_order[1:])])))
     evidence["protocol"] = write(output,"protocol.json",codec.encoded(dict(census_isolated_stream_prime_cycles=prime,
-                        trial_isolated_stream_prime_cycles=prime,arms=spec["arms"],native_extensions=binaries)))
+                        trial_isolated_stream_prime_cycles=prime,gate_phases=coordinates.get("gate", coordinates["fit"]),arms=spec["arms"],native_extensions=binaries)))
     operators,backings = {},[]
     for rank in ranks:
         ops,rows=combined_backings(censuses[rank],phases,rank)
@@ -294,8 +296,8 @@ def assemble_stage2(spec, base, output):
     histogram = {}
     require(bool(plan["stacks"]) == ("routing_traces" in evidence), "routing evidence differs from topology")
     if plan["stacks"]:
-        histogram = fit_histogram(plan, load_file(output/evidence["routing_traces"]["path"]),
-                                  load_file(output/evidence["fit_ids"]["path"])["input_ids"])
+        from safetensors.torch import load_file
+        histogram = fit_histogram(plan, load_file(output/evidence["routing_traces"]["path"]), populations["fit"])
     files = read_pin(base, spec["source_files"])
     measured = dict(checkpoint_sha256=next(iter(files.values())) if len(files)==1 else codec.sha256(files),
         kernel_build_sha256=codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)),

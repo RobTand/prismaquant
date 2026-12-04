@@ -74,13 +74,51 @@ def audit_wires(checkpoint, modules):
     return digests
 
 
-def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref):
+def stage4_scope(spec, base):
     from .commingling_receipt import ComminglingScope
+
+    scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
+    require(scope.profile_sha256 == spec["plan_inputs"]["sha256"], "Stage 4 plan differs from Stage 2 scope")
+    stage2 = read_pin(base, spec["receipt"])
+    require(ComminglingScope.parse(stage2["scope"]).digest() == scope.digest()
+            and spec["gate_ids"]["sha256"] == stage2["evidence"]["gate_ids"]["sha256"],
+            "gate windows or receipt differ from Stage 2")
+    return scope
+
+
+def run_workload(phases, gate_coords, ids, scope, labels, checks, forward):
+    coverage, platforms = {}, set()
+    for phase in phases:
+        shape = scope.phases[phase]
+        coords = gate_coords[phase]
+        windows, length = coords["windows"], coords["context_length"]
+        require(len(windows) == shape.batch_size and length == shape.context_length
+                and len(windows)*length == shape.M and windows and length > 0
+                and len(set(windows)) == len(windows)
+                and all(type(i) is int and 0 <= i < len(ids) and length <= len(ids[i]) for i in windows),
+                f"held-out workload coordinates differ at {phase}")
+        rows, _ = forward([ids[i][:length] for i in windows], mode="trial", routes={})
+        coverage[phase] = []
+        for rank, (row, owners) in enumerate(zip(rows, labels, strict=True)):
+            require(row["rank"] == rank and row["records"].keys() == owners.keys(), "incomplete workload dispatch")
+            for name, record in row["records"].items():
+                operator = owners[name]
+                op = scope.operators[operator]
+                check = checks[operator][phase]
+                require(op.launches[phase] == (record["symbol"],record["decoder"])
+                        and check["agreement"]["agrees"] is True and not check["problems"]
+                        and record["platform"] == check["platform"] and record["contract"] == op.activation_contract,
+                        f"unqualified served launch at {name}/{phase}")
+                platforms.add(record["platform"])
+            coverage[phase].append(sorted(owners))
+    return coverage, platforms
+
+
+def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope):
     from .kl_measurement import summarize_per_sequence_kl
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
     from .pact_campaign_probe import read_tensors
 
-    scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
     require(runtime["contract_sha256"] == scope.contract_sha256 and runtime["tp"] == scope.tensor_parallel
             and runtime["image_digest"] == scope.runtime_image_digest and runtime["tessera_commit"] == scope.tessera_commit
             and runtime["flags"] == scope.runtime_flags and runtime["execution_mode"] == scope.execution_mode
@@ -91,8 +129,6 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     require(len(ids) >= 2 and all(len(row) > 1 for row in ids), "need at least two gate windows")
     receipt_pin = spec["receipt"]
     stage2 = read_pin(base, receipt_pin)
-    require(ComminglingScope.parse(stage2["scope"]).digest() == scope.digest()
-            and gate == stage2["evidence"]["gate_ids"]["sha256"], "gate windows differ from Stage 2 evidence")
     if teacher:
         source = read_pin(base, spec["source_files"])
         require((next(iter(source.values())) if len(source) == 1 else codec.sha256(source)) == scope.checkpoint_sha256,
@@ -105,26 +141,40 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require(priced["scope_digest"] == scope.digest(), "different price scope")
         gold = read_pin(base,spec["teacher_logits"])
         gold_dir = pin(base,spec["teacher_logits"]).path.parent
-        require(gold["gate_ids_sha256"] == gate and gold["model_sha256"] == scope.checkpoint_sha256
+        require(gold["scope_digest"] == scope.digest() and gold["gate_ids_sha256"] == gate and gold["model_sha256"] == scope.checkpoint_sha256
                 and len(gold["windows"]) == len(ids), "wrong held-out teacher")
     windows, losses, kl = [], [], []
     native = 0
-    platforms = set()
+    if not teacher:
+        receipt_dir = pin(base, receipt_pin).path.parent
+        protocol_ref = stage2["evidence"]["protocol"]
+        require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
+        protocol = read_pin(receipt_dir, protocol_ref)
+        phases = tuple(scope.phases)
+        if spec["kind"] == "pact":
+            frontier = read_pin(base,spec["frontier"])
+            require(frontier["scope_digest"] == scope.digest(), "different workload scope")
+            phases = frontier["phase_labels"]
+            require(phases and len(phases) == len(set(phases)) and
+                    [scope.phases[p].M for p in phases] == [m for m,n in frontier["workload"]["phases"] if n],
+                    "frontier workload phases differ from scope")
+        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, labels,
+                                            priced["cell_launch_agreement"], forward)
+        native = sum(len(ops) for ranks in coverage.values() for ops in ranks)
     for i,tokens in enumerate(ids):
         rows,generations = forward([tokens], mode="logits", routes={})
-        for r,row in enumerate(rows):
-            for name,record in row["records"].items():
-                op = scope.operators[labels[r][name]]
-                phases = [p for p,coords in scope.phases.items() if coords.M == len(tokens)]
-                require(phases and all(op.launches[p] == (record["symbol"],record["decoder"]) for p in phases),
-                        "served launch differs from Stage 2")
-                for phase in phases:
-                    check = priced["cell_launch_agreement"][labels[r][name]][phase]
-                    require(check["agreement"]["agrees"] is True and not check["problems"]
-                            and record["platform"] == check["platform"] and record["contract"] == op.activation_contract,
-                            f"unqualified Stage 4 launch at {name}/{phase}")
-                    platforms.add(record["platform"])
-            native += len(row["records"])
+        if not teacher:
+            matches = [p for p,c in scope.phases.items() if (c.batch_size,c.context_length) == (1,len(tokens))]
+            require(matches, "no Stage 2 phase for KL window")
+            for row, owners in zip(rows, labels, strict=True):
+                require(row["records"].keys() == owners.keys(), "incomplete KL dispatch")
+                for name, rec in row["records"].items():
+                    key = owners[name]
+                    require(all(scope.operators[key].launches[p] == (rec["symbol"],rec["decoder"])
+                                and priced["cell_launch_agreement"][key][p]["agreement"]["agrees"] is True
+                                and priced["cell_launch_agreement"][key][p]["platform"] == rec["platform"] for p in matches),
+                            "KL dispatch differs from qualified phase")
+            native += sum(len(row["records"]) for row in rows)
         path = output / f"window-{i}.npy"
         ref = None if teacher else dict(gold["windows"][i],path=str(pin(gold_dir,gold["windows"][i]).path))
         value = call("logits",tokens=tokens,destination=str(path),teacher=ref)[0]
@@ -137,7 +187,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             windows.append(dict(path=path.name,sha256=file_sha256hex(path)))
         else:
             kl.append(value["kl"])
-    teacher_ref = (write(output,"teacher_logits.json",codec.encoded(dict(windows=windows,gate_ids_sha256=gate,
+    teacher_ref = (write(output,"teacher_logits.json",codec.encoded(dict(windows=windows,gate_ids_sha256=gate,scope_digest=scope.digest(),
                    model_sha256=scope.checkpoint_sha256))) if teacher else spec["teacher_logits"])
     metrics = dict(eval_window_count=len(ids), teacher_logits_sha256=teacher_ref["sha256"], gate_ids_sha256=gate,
                    ppl=exp(mean(losses)), nll_per_sample=losses)
@@ -148,8 +198,6 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         return
     metrics.update(kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
                    **{k:v for k,v in summarize_per_sequence_kl(kl).items() if k in ("kl_p95","kl_p99","kl_max")})
-    receipt_dir = pin(base, receipt_pin).path.parent
-    protocol = read_pin(receipt_dir, stage2["evidence"]["protocol"])
     binaries = protocol["native_extensions"]
     require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,
             "serving toolchain differs from Stage 2")
@@ -164,12 +212,13 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require(codec.sha256(info["roles"]) == frame["roles_sha256"], f"served roles differ from priced wires at {name}")
     digests = audit_wires(checkpoint,modules)
     wire = sum(containers.values())
-    artifact = dict(quantizable_params=priced["quantizable_params"],wire_bytes=wire,container_bytes=containers,
+    from .pact_campaign_control import served_weight_digest
+    artifact = dict(weight_content_sha256=served_weight_digest(checkpoint),quantizable_params=priced["quantizable_params"],wire_bytes=wire,container_bytes=containers,
         payload_bpp=8*(wire-sum(priced["fixed_frames"].values()))/priced["quantizable_params"],
         wire_digests=digests, exported_wire_sha256=codec.sha256(digests), assignment_sha256=codec.sha256(assignment),
         manifest=dict(manifest_ref,path=str(checkpoint/manifest_ref["path"])))
+    artifact["workload_dispatch"] = coverage
     if arm["kind"] == "pact":
-        frontier = read_pin(base,spec["frontier"])
         point, = [p for p in frontier["points"] if p["point_id"] == spec["point_id"]]
         require(frontier["schedule_sha256"] == priced["schedule"]["sha256"] and point["assignment"] == assignment
                 and point["resident_by_rank"] == resident and point["wire_bytes"] == wire, "PACT point differs from live arm")

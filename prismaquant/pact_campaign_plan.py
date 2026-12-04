@@ -270,9 +270,19 @@ def local_geometry(info, rank_shapes):
     return [rows for rows,_ in shapes], (sum(rows for rows,_ in launch), columns)
 
 
+def manifest_format(info):
+    from .activation_operators import candidate_format
+    from tessera.serving import scheme
+    from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
+
+    contract = info.get("activation_contract") or scheme.ROUTES[info["family"]]["activation_contract"]
+    family = PAYLOAD_FAMILY_BY_ROUTE[info["family"]]
+    fmt, = {candidate_format(f"{family}_R{r['q256']}", contract) for r in info["roles"]}
+    return fmt, contract
+
+
 def deployed(plan, topo, manifest):
     """Bind producer module and role names to profile units in producer order."""
-    from .activation_operators import candidate_format
 
     expected = {b["module"]: b["members"] for b in topo["blocks"]}
     by_roster = {tuple(members):m for m,members in (expected | plan["fixed_members"]).items()}
@@ -284,11 +294,7 @@ def deployed(plan, topo, manifest):
         grouped = list(dict.fromkeys(roles))
         module = by_roster[tuple(grouped)]
         require(module not in modules, "ambiguous producer module")
-        from tessera.serving import scheme
-        from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
-        contract = info.get("activation_contract") or scheme.ROUTES[info["family"]]["activation_contract"]
-        family = PAYLOAD_FAMILY_BY_ROUTE[info["family"]]
-        fmt, = {candidate_format(f"{family}_R{r['q256']}", contract) for r in info["roles"]}
+        fmt, contract = manifest_format(info)
         source_roles = []
         for tensor, parts in groupby(info["roles"], key=lambda r: r["tensor"]):
             parts = list(parts)

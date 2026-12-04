@@ -5,7 +5,7 @@ import re
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_plan import producer_blocks
-from .pact_campaign_io import qualified_image, wire_roles
+from .pact_campaign_io import placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
 
 
@@ -21,7 +21,7 @@ def plan_placements(spec, base, output):
         require(pattern and type(width) is int and width > 0, "empty placement or invalid run length")
         layout = policy["layout"]
         require(layout in ("uniform", "blocked", "alternating"), "unknown placement")
-        assignment = {}
+        assignment, families = {}, []
         for i, block in enumerate(blocks):
             choice = pattern[(i // width) % len(pattern)]
             menu = block["candidate_formats"]
@@ -31,6 +31,8 @@ def plan_placements(spec, base, output):
             else:
                 fmt = dict(menu)[choice]
             assignment.update(dict.fromkeys(block["members"], fmt))
+            families.append(fmt.split("_R")[0])
+        require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
         arms[name] = dict(placement=dict(layout=layout),
                           assignment=write(output, f"{name}.json", codec.encoded(assignment)))
     require(arms, "empty placement set")
@@ -81,6 +83,14 @@ def jobs(spec, base, output, published):
         payload = job_pins(common | inputs, base)
         job = write(output, f"{name}.json", codec.encoded(payload))
         mounts = []
+        def mount(source, target):
+            mounts.append(dict(type="bind", source=str(source), destination=str(target), options=["bind","ro"]))
+        if stage in ("wire-shard", "stage1", "capture-routes") or (stage == "stage4" and payload.get("kind") == "teacher"):
+            source = Path(plan["model"]).resolve(strict=True)
+            mount(source, source)
+            if stage in ("stage1", "capture-routes") and plan["shared_files"]:
+                replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
+                mount(replica, replica)
         if stage in ("export-arm", "stage2", "stage4") and plan["shared_files"]:
             view = payload["checkpoint_mounts"]
             target = Path(payload["body_source" if stage == "export-arm" else "checkpoint"])
@@ -91,7 +101,10 @@ def jobs(spec, base, output, published):
             for filename, entry in table.items():
                 require(Path(filename).name == filename and entry["read_only"] is True, "invalid checkpoint mount")
                 source = (source_dir/entry["source"]).resolve(strict=True)
-                mounts.append(dict(type="bind", source=str(source), destination=str(target/filename), options=["bind","ro"]))
+                mount(source, target/filename)
+        elif stage in ("export-arm", "stage2", "stage4") and not mounts:
+            target = Path(plan["model"] if stage == "export-arm" else payload["checkpoint"]).resolve(strict=True)
+            mount(target, target)
         rows.append(dict(name=name, spec=job, image=image, hosts=1, tensor_parallel=ranks, mounts=mounts,
             argv=["python", "-m", "prismaquant.pact_campaign", stage, str(published / job["path"]), str(root / name)]))
     if stage == "capture-routes":

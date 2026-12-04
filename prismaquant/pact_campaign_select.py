@@ -22,6 +22,10 @@ def select(spec, base, output, *, frontier_base=None, recorded_selection=None):
     priced = read_pin(frontier_base or base, spec["prices"])
     require(priced["scope_digest"] == scope.digest()
             and priced["schedule"]["sha256"] == solved["inputs"]["schedule"]["sha256"], "different price schedule")
+    receipt_ref = priced["inputs"]["receipt"]
+    price_root = pin(frontier_base or base, spec["prices"]).path.parent
+    receipt_root = pin(price_root, receipt_ref).path.parent
+    evidence = read_pin(price_root, receipt_ref)["evidence"]
     teacher = read_pin(base, spec["teacher"])
     teacher_sha = teacher["metrics"]["teacher_logits_sha256"]
     gate = teacher["metrics"]["gate_ids_sha256"]
@@ -107,7 +111,13 @@ def select(spec, base, output, *, frontier_base=None, recorded_selection=None):
         if arm["kind"] == "uniform":
             assignment = read_pin(arm_dir, arm["assignment"])
             require(assignment.keys() == roles.keys(), f"{name}: control population differs")
-            if len(set(assignment.values())) != 1:
+            from .pact_campaign_plan import manifest_format
+            ref = artifact["manifest"]
+            evidence_ref = next((v for k,v in evidence.items() if k.startswith("manifest/") and v["sha256"] == ref["sha256"]), None)
+            manifest = read_pin(receipt_root, evidence_ref) if evidence_ref else read_pin(arm_dir, ref)
+            uniform = {manifest_format(info)[0] for info in manifest["modules"].values()}
+            require(set(assignment.values()) <= uniform, f"{name}: control differs from served formats")
+            if len(uniform) != 1:
                 require(recorded_selection is not None, f"{name}: mixed reference requires served PACT promotion")
                 row["comparison_only"] = True
             digest = assignment_serialization_sha256(assignment)

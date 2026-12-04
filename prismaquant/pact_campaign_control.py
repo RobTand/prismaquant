@@ -5,6 +5,13 @@ from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import read_pin, require, write
 
 
+def served_weight_digest(checkpoint):
+    from .digests import canonical_json_sha256
+    from .shipcard import build_weight_content_manifest
+
+    return canonical_json_sha256(build_weight_content_manifest(checkpoint), where="served weight content")
+
+
 def fill_control(spec, base, output, selected, arms):
     from tessera.uniform_control import main as verify_bytes
 
@@ -20,6 +27,8 @@ def fill_control(spec, base, output, selected, arms):
     # The verify CLI compares actual exported roles. Its report has no search bracket.
     # Retain the producer plan's rung, dominance and slack contract for the shipcard.
     for arm, path in zip((candidate, control), paths, strict=True):
+        require(arm["artifact"]["weight_content_sha256"] == served_weight_digest(path),
+                "shipcard checkpoint differs from the served weight content")
         ref = arm["artifact"]["manifest"]
         manifest = read_pin(path, dict(ref, path="tessera_serving_manifest.json"))
         if arm is control:
@@ -49,3 +58,8 @@ def fill_control(spec, base, output, selected, arms):
             "shipcard refused the control gold record")
     require(shipcard(["verify", str(card_path), "--model-dir", str(paths[0])]) == 0,
             "shipcard verification failed after fill-control")
+    from .pact_campaign_io import campaign_json
+    binding = campaign_json(card_path.read_bytes())["slots"]["uniform_control"]["manifest_binding"]
+    for prefix, arm in (("candidate",candidate), ("control",control)):
+        require(binding[prefix+"_weight_content_sha256"] == arm["artifact"]["weight_content_sha256"],
+                "closed shipcard differs from the served weight content")

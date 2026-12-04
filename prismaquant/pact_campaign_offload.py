@@ -28,10 +28,15 @@ def verify_shared_source(model, src, shared):
             require(digests[0] == digests[1], f"shared BF16 values differ for {key}")
 
 
+def readonly_files(paths):
+    for path in paths:
+        require(path.is_file() and not path.is_symlink() and os.statvfs(path).f_flag & os.ST_RDONLY,
+                f"loader requires a regular read-only mount: {path}")
+
+
 def bind_shared_view(shared, checkpoint, active):
     for filename, ref in shared["files"].items():
-        require(stat.S_ISREG((checkpoint/filename).lstat().st_mode), f"expected a regular shared shard: {filename}")
-        require(os.statvfs(checkpoint / filename).f_flag & os.ST_RDONLY, f"shared shard requires a read-only mount: {filename}")
+        readonly_files([checkpoint/filename])
         require(file_sha256hex(checkpoint / filename) == ref["sha256"], f"changed served BF16 rows in {filename}")
     for key, filename in shared["weight_map"].items():
         require(active[key] == filename and (checkpoint / filename).samefile(shared["files"][filename]["source"]),
@@ -89,11 +94,22 @@ def composed_index(body, mapping, shared):
     return dict(metadata=dict(total_size=payload+shared["payload_bytes"]), weight_map=mapping | shared["weight_map"])
 
 
+def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
+    from tessera.checkpoint_identity import source_inventory
+    mapping = source_inventory(checkpoint, snapshot=snapshot)
+    require(set(mapping.values()) == {p.name for p in checkpoint.glob("*.safetensors")},
+            "safetensors loader inventory differs from the checkpoint index")
+    if readonly:
+        files = set(mapping.values()) | {"config.json"}
+        if (checkpoint/INDEX).exists():
+            files.add(INDEX)
+        readonly_files(checkpoint/n for n in files)
+    return mapping
+
+
 def bind_export(checkpoint, plan, binding, *, composed=True, modules=None):
     """Check the files that the loader will open against the completed export."""
-    from tessera.checkpoint_identity import source_inventory
-
-    mapping = source_inventory(checkpoint)
+    mapping = loader_inventory(checkpoint)
     index = checkpoint/INDEX
     shared = plan["shared_files"] if composed else {}
     expected_index = binding["index_sha256" if composed else "body_index_sha256"]
@@ -232,6 +248,8 @@ def export_arm(spec, base, output):
     cache_path.mkdir(exist_ok=True, parents=True)
     source_cache = SourceDigestCache(cache_path,source=source)
     snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
+    if plan["shared_files"]:
+        loader_inventory(source, snapshot=snapshot, readonly=True)
     source_id = source_identity(source,workers=1,digest_cache=source_cache,snapshot=snapshot)
     if plan["shared_files"]:
         proof = read_pin(base, spec["shared_proof"])

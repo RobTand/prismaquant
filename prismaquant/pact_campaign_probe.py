@@ -124,6 +124,8 @@ def native_teacher(plan, spec, base, output, *, device="cuda"):
     from .pact_campaign_io import campaign_json
 
     source = Path(plan["model"])
+    from .pact_campaign_offload import bind_shared_view, loader_inventory, readonly_files
+    loader_inventory(source, readonly=True)
     config = campaign_json((source / "config.json").read_bytes())
     profile = detect_profile(str(source), config=config)
     from .pact_campaign_wire import campaign_source
@@ -133,6 +135,13 @@ def native_teacher(plan, spec, base, output, *, device="cuda"):
                 "offloaded teacher requires a native-only profile with file-backed row loading")
         directories = {str(Path(row["source"]).parent) for row in shared["files"].values()}
         directory, = directories
+        from .ngram_source import open_replica
+        replica = Path(directory)
+        readonly_files([replica/"ngram.index.json", replica/"row-binding.json"])
+        mapping, binding = open_replica(source, replica)
+        require(binding == shared["row_binding"] and mapping == shared["weight_map"],
+                "native replica differs from authenticated index or binding")
+        bind_shared_view(shared, replica, mapping)
         os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
     target = torch.device(device)
     model = load_resident_source_model(str(source), device=target, dtype=torch.bfloat16,
@@ -201,8 +210,9 @@ def stage1(spec, base, output):
     block, members, formats = shard_roster(plan, read_pin(base, spec["topology"]), spec)
     fit = read_tensors(base, spec["fit_ids"])["input_ids"].long().cuda()
     from .activation_operators import grid_activation_contract, requires_input_global_scale
-    static = any(requires_input_global_scale(grid_activation_contract(plan["format_entries"][fmt]["grid"],
-                 plan["format_entries"][fmt].get("activation_contract"))) for fmt in formats)
+    static = {fmt for fmt in formats if requires_input_global_scale(grid_activation_contract(
+        plan["format_entries"][fmt]["grid"], plan["format_entries"][fmt].get("activation_contract")))}
+    input_globals = {}
     maxima = {}
     if static:
         from .nvfp4_activation_contract import NVFP4_SERVED_ACTIVATION_CONTRACT as contract
@@ -218,6 +228,7 @@ def stage1(spec, base, output):
             operative = (_static_input_global(raw.cuda(),"cuda").item() if block["module"] in plan["stacks"]
                          else shared_input_global_scale(raw.tolist(),roster))
             for n in roster:
+                input_globals[n] = operative
                 maxima[n] = contract.input_global_scale_from_max_abs(1.0) / operative
     calibration = read_pin(base, spec["calibration"])
     from .tensor_digests import token_ids_int32_sha256
@@ -264,6 +275,9 @@ def stage1(spec, base, output):
             formats, maxima, spec["k_probes"], spec["seed_base"])
         for (name, fmt), value in result.items():
             cells[name][fmt]["b2"] = value
+            if fmt in static:
+                cells[name][fmt].update(input_scales_sha256=spec["input_scales"]["sha256"],
+                                        input_global_scale=input_globals[name])
         cost = dict(per_unit=cells, sequences_with_gradient=seen, total_seqs=len(fit), seq_len=fit.shape[1],
             k_probes=spec["k_probes"], seed_base=spec["seed_base"], fit_ids_sha256=spec["fit_ids"]["sha256"],
             weights_sha256=next(iter(source_files.values())) if len(source_files)==1 else codec.sha256(source_files),

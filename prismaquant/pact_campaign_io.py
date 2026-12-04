@@ -33,6 +33,12 @@ def write(root, name, raw):
     return {"path": str(name), "sha256": bytes_sha256hex(raw), "byte_count": len(raw)}
 
 
+def placement_layout(families):
+    if len(set(families)) == 1:
+        return "uniform"
+    return "alternating" if all(a != b for a,b in zip(families, families[1:])) else "blocked"
+
+
 def campaign_label(value):
     if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", value):
         raise ValueError(f"invalid campaign label {value!r}")

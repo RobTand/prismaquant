@@ -246,15 +246,15 @@ def test_placement_and_job_specs_run_outside_spec_directory(tmp_path):
     from prismaquant.pact_campaign import main
 
     dense, a, b = "dense", "moe.0", "moe.1"
-    blocks = [{"module": dense, "members": [dense], "candidate_formats": [["a", "D"]]},
-              {"module": "moe", "members": [a, b], "candidate_formats": [["b", "E"]]}]
+    blocks = [{"module": dense, "members": [dense], "candidate_formats": [["a", "D_R832"]]},
+              {"module": "moe", "members": [a, b], "candidate_formats": [["b", "D_R1024"]]}]
     topo = write(tmp_path, "topo.json", codec.encoded(dict(blocks=blocks)))
     plan = write(tmp_path, "plan.json", codec.encoded(dict(topology_sha256=topo["sha256"], tensor_parallel=1,
-        fixed_members={}, stacks={"moe": {}}, expert_units={a: {"expert": 0}, b: {"expert": 1}})))
+        model=str(tmp_path),shared_files={},fixed_members={}, stacks={"moe": {}}, expert_units={a: {"expert": 0}, b: {"expert": 1}})))
     recipe = dict(topology=topo, arms=dict(endpoint=dict(layout="uniform", pattern=[0], run_length=1)))
     write(tmp_path, "recipe.json", codec.encoded(recipe))
     main(["placements", str(tmp_path/"recipe.json"), str(tmp_path/"placements")])
-    assert campaign_json((tmp_path/"placements/endpoint.json").read_bytes()) == {dense:"D", a:"E", b:"E"}
+    assert campaign_json((tmp_path/"placements/endpoint.json").read_bytes()) == {dense:"D_R832", a:"D_R1024", b:"D_R1024"}
     fit = write(tmp_path, "fit", b"draws")
     jobs = dict(stage="wire-shard", image="local/test@sha256:" + "2"*64, experts_per_shard=1,
                 measurement=dict(fit_ids=fit), work_dir=str(tmp_path/"run"), topology=topo, plan_inputs=plan)
@@ -589,3 +589,77 @@ def test_rank_frames_bind_the_mounted_wire_and_role_order(tmp_path):
     forged["rank_frames"][0][module][key]["roles"].reverse()
     with pytest.raises(ValueError, match="served rank frames"):
         bind_export(tmp_path, plan, forged, modules=modules)
+
+
+@pytest.mark.parametrize("loader", ["pt","auto"])
+def test_serving_only_opens_authenticated_safetensors(loader):
+    from prismaquant.pact_campaign_serve import serving_options
+    plan = dict(shared_files={}, tensor_parallel=1)
+    with pytest.raises(ValueError, match="safetensors"):
+        serving_options(plan, dict(checkpoint="/weights", engine_options=dict(load_format=loader)))
+    assert serving_options(plan, dict(checkpoint="/weights"))["load_format"] == "safetensors"
+
+
+def test_export_refuses_an_unindexed_safetensor(tmp_path):
+    from prismaquant.pact_campaign_offload import bind_export
+    shard = tmp_path/"model.safetensors"
+    save_file({"head":torch.ones(2)},shard)
+    mapping = {"head":shard.name}
+    config = write(tmp_path,"config.json",b"{}")
+    index = write(tmp_path,"model.safetensors.index.json",codec.encoded({"weight_map":mapping}))
+    binding = dict(tensors=mapping, files={shard.name:file_sha256hex(shard)}, config_sha256=config["sha256"],
+                   index_sha256=index["sha256"])
+    save_file({"hidden":torch.zeros(2)},tmp_path/"extra.safetensors")
+    with pytest.raises(ValueError, match="inventory"):
+        bind_export(tmp_path,dict(tensor_parallel=1,shared_files={}),binding)
+
+
+def test_held_out_layout_comes_from_assignment(tmp_path):
+    from prismaquant.pact_campaign_jobs import plan_placements
+    blocks = [dict(module=n,members=[n],candidate_formats=[[f,f] for f in ("A_R8","B_R8")]) for n in "abcdefgh"]
+    topo = write(tmp_path,"topology.json",codec.encoded({"blocks":blocks}))
+    arms = {k:dict(pattern=[0,1],run_length=2,layout=k) for k in ("blocked","alternating")}
+    with pytest.raises(ValueError, match="layout|duplicate"):
+        plan_placements(dict(topology=topo,arms=arms),tmp_path,tmp_path/"out")
+
+
+def test_stage4_plan_precedes_model_load(tmp_path):
+    from prismaquant.pact_campaign_gold import stage4_scope
+    from tests.pact_v2_fixtures import receipt_fixture
+    scope = receipt_fixture(tmp_path)["scope"]
+    spec = dict(scope=write(tmp_path, "measured.json", codec.encoded(scope)),plan_inputs={"sha256":"f"*64})
+    with pytest.raises(ValueError, match="plan differs"):
+        stage4_scope(spec,tmp_path)
+
+
+def test_workload_checks_batch_context_and_all_ranks():
+    from prismaquant.pact_campaign_gold import run_workload
+    phase = "M4"
+    scope = SimpleNamespace(phases={phase:SimpleNamespace(M=4,batch_size=2,context_length=2)},
+        operators={"op":SimpleNamespace(launches={phase:("kernel","native")},activation_contract="BF16")})
+    labels = [{"module":"op"}]*2
+    check = {"op":{phase:dict(agreement=dict(agrees=True),problems=[],platform="chip")}}
+    windows = [[10,11,12,13],[20,21,22,23]]
+    coords = {phase:dict(windows=[1,0],context_length=2)}
+    record = dict(symbol="kernel",decoder="native",platform="chip",contract="BF16")
+    def forward(prompts, **kwargs):
+        assert prompts == [[20,21],[10,11]]
+        return [dict(rank=i, records={"module":record}) for i in range(2)], None
+    assert run_workload([phase],coords,windows,scope,labels,check,forward)[0] == {phase:[["module"],["module"]]}
+    with pytest.raises(ValueError, match="coordinates"):
+        run_workload([phase], {phase:dict(windows=[0],context_length=4)}, windows,scope,labels,check,forward)
+    with pytest.raises(ValueError, match="incomplete workload dispatch"):
+        run_workload([phase],coords,windows,scope,labels,check,
+            lambda *a,**k: ([dict(rank=0,records={"module":record}),dict(rank=1,records={})],None))
+
+
+def test_static_cost_uses_the_served_scale_and_calibration():
+    from prismaquant.pact_campaign_prices import bind_static_costs
+    fmt = "TESSERA_E2M1_K2_R896"
+    info = dict(format=fmt,contract="e2m1_group16_ue4m3_static",input_global_scale=2.0)
+    scales = {"sha256":"a"*64}
+    entry = dict(b2=0.125,input_global_scale=2.,input_scales_sha256=scales["sha256"])
+    bind_static_costs(info, ["up"], {"up":{fmt:entry}}, scales)
+    for change in ({"input_global_scale":1.}, {"input_scales_sha256":"b"*64}):
+        with pytest.raises(ValueError,match="B2 activation scale"):
+            bind_static_costs(info, ["up"], {"up":{fmt:entry|change}}, scales)

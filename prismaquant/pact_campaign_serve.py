@@ -17,6 +17,7 @@ def serving_options(plan, spec):
     pinned = plan.get("engine_options", {})
     options = pinned | spec.get("engine_options", {})
     require(all(options[k] == v for k, v in pinned.items()), "engine option differs from the plan")
+    require(options.setdefault("load_format", "safetensors") == "safetensors", "campaign requires the safetensors loader")
     require(options.keys() <= {"max_model_len", "max_num_seqs", "max_num_batched_tokens",
                                "gpu_memory_utilization", "kv_cache_memory_bytes", "language_model_only",
                                "moe_backend", "load_format", "safetensors_load_strategy"}, "unknown campaign engine option")
@@ -53,13 +54,17 @@ def measure_arm(stage, spec, base, output):
     kind = spec.get("kind")
     is_teacher = stage == "stage4" and kind == "teacher"
     checkpoint = Path(spec["checkpoint"])
-    from tessera.checkpoint_identity import SourceSnapshot, source_inventory
+    from tessera.checkpoint_identity import SourceSnapshot
     from tessera.source_digest_cache import SourceDigestCache
     snapshot = SourceSnapshot(checkpoint, SourceDigestCache.fingerprint)
-    source_inventory(checkpoint, snapshot=snapshot)
+    from .pact_campaign_offload import loader_inventory
+    loader_inventory(checkpoint, snapshot=snapshot, readonly=True)
     snapshot.watch(checkpoint/"config.json")
     modules, assignment = {}, {}
     manifest_ref = None
+    if stage == "stage4":
+        from .pact_campaign_gold import stage4_scope
+        scope = stage4_scope(spec, base)
     if is_teacher:
         from tessera.checkpoint_identity import source_identity
         from .pact_campaign_io import bind_source
@@ -80,6 +85,8 @@ def measure_arm(stage, spec, base, output):
                 and binding["source_files_sha256"] == spec["source_files"]["sha256"]
                 and binding["manifest_sha256"] == spec["manifest_sha256"], "different body export binding")
         manifest_path = checkpoint / "tessera_serving_manifest.json"
+        from .pact_campaign_offload import readonly_files
+        readonly_files([manifest_path])
         snapshot.watch(manifest_path)
         manifest_ref = dict(path=manifest_path.name, sha256=spec["manifest_sha256"])
         manifest = read_pin(checkpoint, manifest_ref)
@@ -116,7 +123,7 @@ def measure_arm(stage, spec, base, output):
     try:
         if stage == "stage4":
             from .pact_campaign_gold import served_arm
-            served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref)
+            served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope)
             return
         split = "gate" if spec["placement"]["layout"] == "alternating" else "fit"
         ids_ref = spec[split+"_ids"]
