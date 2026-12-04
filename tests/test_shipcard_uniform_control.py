@@ -152,7 +152,7 @@ def _no_current_scoped_table(monkeypatch):
     def _refuse_connection(*args, **kwargs):
         raise ConnectionRefusedError("fixture has no server")
 
-    monkeypatch.setattr(vqm.urllib.request, "urlopen", _refuse_connection)
+    monkeypatch.setattr(vqm, "open_direct_loopback", _refuse_connection)
     monkeypatch.setattr(receipt, "_current_scoped_contract", _absent)
     monkeypatch.setattr(trace_gate, "load_trace_contract", lambda: (
         {"sm_121": {"TESSERA_BF16_K1": "bf16_unquantized"}},

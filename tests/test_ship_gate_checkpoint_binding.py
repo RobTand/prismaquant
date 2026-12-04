@@ -7,9 +7,12 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import HTTPError
 
 import pytest
 
@@ -50,7 +53,7 @@ def served_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda: [row])
     monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: [27])
     monkeypatch.setattr(serve_fingerprint, "_read_process_ppid", lambda pid, **_: {27: 1}.get(pid, 27))
-    monkeypatch.setattr(serve_fingerprint, "_process_socket_inodes", lambda pids: ({"10": {27} & set(pids)}, []))
+    monkeypatch.setattr(serve_fingerprint, "_process_socket_inodes", lambda pids, **_: ({"10": {27} & set(pids)}, []))
     monkeypatch.setattr(serve_fingerprint, "_read_cmdline", lambda pid: (
         ["/venv/bin/python3", "/venv/bin/vllm", *binding["vllm_argv"][1:]] if pid == 27 else ["VLLM::EngineCore"]
     ))
@@ -104,6 +107,78 @@ def test_ship_gate_binds_report_to_artifact(served_checkpoint, monkeypatch):
     assert validate(second) == 1
     assert reports == [report]
     assert shipcard.load_shipcard(args.shipcard)["slots"]["ship_gate"] is None
+
+
+def test_live_binding_refuses_valid_stats_for_different_checkpoint(served_checkpoint, monkeypatch, capsys):
+    first, second, validate, manifest_path, binding = served_checkpoint
+    assert validate(first) == 0
+    manifest = json.loads(manifest_path.read_bytes())
+    with shipcard.open_verified_load_view(second) as other:
+        other_binding = serve_checkpoint.checkpoint_load_binding(other, binding["vllm_argv"][3:])
+        for key in ("load_view_root", "load_view_dir_identity", "stat_sha256", "vllm_argv"):
+            binding[key] = other_binding[key]
+        models = serve_fingerprint.models_endpoint_binding_from_bytes(
+            json.dumps({"object": "list", "data": [{
+                **manifest["models_endpoint_binding"]["model"], "root": str(other.path), "created": 1,
+            }]}).encode(),
+            request_url="http://127.0.0.1:8000/v1/models", expected_served_model="any",
+        )
+        manifest["models_endpoint_binding"] = models
+        manifest_path.write_text(json.dumps(manifest))
+        monkeypatch.setattr(serve_fingerprint, "query_models_endpoint_binding", lambda *a, **kw: models)
+        assert validate(first) == 1
+    assert "live load view content differs" in capsys.readouterr().err
+    assert shipcard.load_shipcard(first / "shipcard.json")["slots"]["ship_gate"] is None
+
+
+@pytest.mark.parametrize(("proxy_name", "redirect"), [
+    ("HTTP_PROXY", 0), ("http_proxy", 0), ("http_proxy", 301), ("http_proxy", 302),
+    ("http_proxy", 307), ("http_proxy", 308),
+])
+def test_fingerprint_and_quality_requests_use_direct_loopback(monkeypatch, proxy_name, redirect):
+    paths = []
+
+    class LocalServer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            if self.path.startswith("/") and self.path != "/other" and redirect:
+                self.send_response(redirect)
+                self.send_header("Location", base_url + "/other")
+            else:
+                self.send_response(200 if self.path.startswith("/") else 502)
+            self.end_headers()
+            self.wfile.write(b'{"direct": true}')
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.do_GET()
+
+    for name in ("HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "REQUEST_METHOD"):
+        monkeypatch.delenv(name, raising=False)
+    with HTTPServer(("127.0.0.1", 0), LocalServer) as server:
+        base_url = f"http://localhost:{server.server_port}"
+        monkeypatch.setenv(proxy_name, f"http://127.0.0.1:{server.server_port}")
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            fetch = serve_fingerprint._fetch_models_endpoint_bytes
+            if redirect:
+                with pytest.raises(ValueError, match="refused an HTTP redirect"):
+                    fetch(base_url)
+                assert not vqm._health_ok(base_url)
+                with pytest.raises(HTTPError, match="refused an HTTP redirect"):
+                    vqm._get_text(base_url + "/metrics")
+                with pytest.raises(HTTPError, match="refused an HTTP redirect"):
+                    vqm._post_json(base_url + "/v1/completions", {"prompt": "fixture"})
+            else:
+                assert fetch(base_url) == (base_url + "/v1/models", b'{"direct": true}')
+                assert vqm._health_ok(base_url)
+                assert vqm._get_text(base_url + "/metrics") == '{"direct": true}'
+                assert vqm._post_json(base_url + "/v1/completions", {"prompt": "fixture"}) == {"direct": True}
+        finally:
+            server.shutdown()
+            worker.join()
+    assert paths == ["/v1/models", "/health", "/metrics", "/v1/completions"]
 
 
 @pytest.mark.parametrize(("failure", "detail"), [
@@ -234,7 +309,7 @@ def test_live_binding_refuses_changed_launch_or_process_membership(served_checkp
         reason = "serve argv differs"
     elif change == "listener owner":
         monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: [27, 29])
-        monkeypatch.setattr(serve_fingerprint, "_process_socket_inodes", lambda pids: ({"10": {29} & set(pids)}, []))
+        monkeypatch.setattr(serve_fingerprint, "_process_socket_inodes", lambda pids, **_: ({"10": {29} & set(pids)}, []))
         reason = "live TCP listener owners differ"
     else:
         if change == "replaced worker":
@@ -516,22 +591,55 @@ def test_load_view_copies_across_devices_with_buffered_fallback(tmp_path, monkey
     assert not list(parent.iterdir())
 
 
-def test_read_only_mount_is_its_own_load_view(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("superblock", "nested"), [("ro", False), ("rw", False), ("ro", True)])
+def test_load_view_distinguishes_read_only_superblock_from_bind_mount(tmp_path, monkeypatch, superblock, nested):
     root = tmp_path / "model mount\twith\nback\\slash"
     root.mkdir(mode=0o755)
     (root / "model.safetensors").write_bytes(b"fixture")
     mountinfo = tmp_path / "mountinfo"
     encoded = os.fsencode(tmp_path) + br"/model\040mount\011with\012back\134slash"
-    mountinfo.write_bytes(b"50 30 8:1 /source " + encoded + b" ro - ext4 /dev/sda ro\n")
-    monkeypatch.setattr(os.path, "ismount", lambda path: False)
-    is_mountpoint = shipcard._is_mountpoint
-    assert is_mountpoint(root, mountinfo_path=mountinfo)
-    assert not is_mountpoint(root / "subdir", mountinfo_path=mountinfo)
-    monkeypatch.setattr(shipcard, "_is_mountpoint", lambda path: is_mountpoint(path, mountinfo_path=mountinfo))
-    monkeypatch.setattr(os, "fstatvfs", lambda fd: SimpleNamespace(f_flag=os.ST_RDONLY))
+    mount_rows = b"50 30 8:1 /source " + encoded + b" ro - ext4 /dev/sda " + superblock.encode() + b"\n"
+    if nested:
+        (root / "subdir").mkdir()
+        (root / "subdir/tokenizer.json").write_text('{"fixture": 1}')
+        mount_rows += b"51 50 8:2 / " + encoded + b"/subdir rw - ext4 /dev/sdb rw\n"
+    mountinfo.write_bytes(mount_rows)
+    monkeypatch.setattr(shipcard, "MOUNTINFO_PATH", mountinfo)
+    original_fstatvfs = os.fstatvfs
+    root_stat = root.stat()
+    def mount_flags(fd):
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) == (root_stat.st_dev, root_stat.st_ino):
+            return SimpleNamespace(f_flag=os.ST_RDONLY)
+        return original_fstatvfs(fd)
+    monkeypatch.setattr(os, "fstatvfs", mount_flags)
+    staging = tmp_path / "staging"
+    staging.mkdir(mode=0o700)
+    monkeypatch.delenv("PQ_LOAD_VIEW_DIR", raising=False)
+    monkeypatch.setattr(shipcard, "gettempdir", lambda: str(staging))
+    if superblock == "rw" or nested:
+        with pytest.raises(ValueError, match="load files changed"):
+            with shipcard.open_verified_load_view(root) as view:
+                assert view.path.is_relative_to(staging)
+                assert stat.S_IMODE(view.path.parent.stat().st_mode) == 0o700
+                relative = "subdir/tokenizer.json" if nested else "model.safetensors"
+                source, loaded = root / relative, view.path / relative
+                expected = source.read_bytes()
+                assert (source.stat().st_dev, source.stat().st_ino) != (loaded.stat().st_dev, loaded.stat().st_ino)
+                source.write_bytes(b"new fixture bytes")
+                assert loaded.read_bytes() == expected
+        assert not list(staging.iterdir())
+        return
     with shipcard.open_verified_load_view(root) as view:
         assert view.path == root
         assert shipcard.load_view_stat_sha256(root, view.snapshot["root_identity"]) == view.stat_sha256
+    with pytest.raises(ValueError, match="load files changed"):
+        with shipcard.open_verified_load_view(root):
+            stamp = root.stat()
+            entry = root / "tokenizer.json"
+            entry.write_text("{}")
+            entry.unlink()
+            os.utime(root, ns=(stamp.st_atime_ns, stamp.st_mtime_ns - 1_000_000_000))
     tmp_path.chmod(0o777)
     try:
         with pytest.raises(ValueError, match="unsafe rename"):

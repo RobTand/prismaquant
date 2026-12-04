@@ -85,7 +85,6 @@ import math
 import os
 import sys
 import time
-import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field, asdict
@@ -94,6 +93,7 @@ from pathlib import Path
 
 from prismaquant import digests
 
+from .loopback_http import open_direct_loopback
 from .shipcard_slots import (
     BOUNDARY_ENDPOINT,
     BOUNDARY_REQUEST_SCHEMA,
@@ -230,12 +230,12 @@ def _post_json(url: str, payload: dict, timeout: float = 300.0) -> dict:
     body = digests.INSERTION_ASCII_SPACED_LAX.text(payload).encode("utf-8")
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with open_direct_loopback(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 def _get_text(url: str, timeout: float = 30.0) -> str:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+    with open_direct_loopback(url, timeout=timeout) as resp:
         return resp.read().decode("utf-8")
 
 
@@ -263,7 +263,7 @@ def _server_root(base_url: str) -> str:
 
 def _health_ok(base_url: str) -> bool:
     try:
-        with urllib.request.urlopen(
+        with open_direct_loopback(
             f"{_server_root(base_url)}/health", timeout=5.0
         ) as r:
             return r.status == 200

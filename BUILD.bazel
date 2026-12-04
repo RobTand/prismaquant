@@ -9960,6 +9960,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/checkpoint_identity",
         ":prismaquant/digests",
+        ":prismaquant/loopback_http",
         ":prismaquant/shipcard",
         ":prismaquant/shipcard_slots",
     ],
@@ -12817,6 +12818,7 @@ pq_py_library(
     data = [
         "README.md",
         "prismaquant/container_runtime_identity.py",
+        "prismaquant/loopback_http.py",
         "prismaquant/measurement_fidelity.py",
         "prismaquant/shipcard.py",
         "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
@@ -12835,6 +12837,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/loopback_http",
         ":prismaquant/shipcard",
     ],
 )
@@ -18170,6 +18173,13 @@ pq_py_library(
 filegroup(
     name = "files/archive/union_cache_2026-07-30",
     srcs = glob(["archive/union_cache_2026-07-30/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+pq_py_library(
+    name = "prismaquant/loopback_http",
+    srcs = [
+        "prismaquant/loopback_http.py",
+    ],
 )
 
 pq_py_library(

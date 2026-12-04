@@ -26,7 +26,7 @@
 
 write_serve_manifest() {
   local name="$1" model="$2" image="${3:-vllm-node:latest}" base_url="${4:-http://127.0.0.1:${PORT:-8000}}"
-  if docker exec "$name" python3 /repo/tools/serve_fingerprint.py write \
+  if docker exec "$name" python3 -P /repo/tools/prismaquant_source_bootstrap.py run-tool serve-fingerprint write \
        --out "${model}/serve_manifest.json" --image "$image" \
        --base-url "$base_url" --artifact-dir "${model}" 2>&1; then
     echo "[serve] serve_manifest.json written beside the artifact"

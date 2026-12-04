@@ -194,9 +194,29 @@ def summarize_quantization_config(cfg_path: Path) -> None:
     print(f"[validate]   ignore: {len(qc.get('ignore', []))} entries")
 
 
+# vLLM 0.26 normalizes MTPModelTypes to "mtp" in SpeculativeConfig.
+_MTP_METHOD_ALIASES = frozenset("""
+    deepseek_mtp mimo_mtp mimo_v2_mtp glm4_moe_mtp glm4_moe_lite_mtp glm_ocr_mtp ernie_mtp
+    nemotron_h_mtp exaone_moe_mtp exaone4_5_mtp qwen3_next_mtp qwen3_5_mtp longcat_flash_mtp
+    minimax_m3_mtp bailing_hybrid_mtp mtp pangu_ultra_moe_mtp step3p5_mtp hy_v3_mtp gemma4_mtp inkling_mtp
+""".split())
+_NATIVE_SPECULATIVE_METHODS = _MTP_METHOD_ALIASES | frozenset("""
+    ngram [ngram] ngram_gpu medusa mlp_speculator draft_model suffix custom_class
+    eagle eagle3 extract_hidden_states dflash dspark
+""".split())
+_NATIVE_DISTRIBUTED_ENV = (
+    "RAY_ADDRESS", "RAY_HEAD_IP", "RAY_PLACEMENT_GROUP", "RAY_PLACEMENT_GROUP_ID",
+    "VLLM_RAY_BUNDLE_INDICES", "VLLM_RAY_DP_PLACEMENT_NODE_IPS",
+    "VLLM_DP_SIZE", "VLLM_DP_RANK", "VLLM_DP_RANK_LOCAL", "VLLM_DP_MASTER_IP", "VLLM_DP_MASTER_PORT",
+)
+
+
+def _canonical_native_speculative_method(method):
+    return "mtp" if isinstance(method, str) and method in _MTP_METHOD_ALIASES else method
+
+
 def _speculative_config_uses_embedded_mtp(spec: dict) -> bool:
-    method = str(spec.get("method") or "").lower()
-    return method == "mtp" or method.endswith("_mtp")
+    return _canonical_native_speculative_method(spec.get("method")) == "mtp"
 
 
 def _install_route_sweep_hooks(llm, sweep_path: Path | None):
@@ -439,6 +459,12 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
 
     try:
         check_load_environment(os.environ)
+        backend = "uni" if getattr(args, "tensor_parallel_size", 1) == 1 else "mp"
+        for name in _NATIVE_DISTRIBUTED_ENV:
+            if os.environ.get(name):
+                raise ValueError(f"native smoke refuses a distributed executor override: {name}")
+        if os.environ.get("VLLM_DISTRIBUTED_EXECUTOR_BACKEND", backend) not in ("", backend):
+            raise ValueError("native smoke refuses a distributed executor override: VLLM_DISTRIBUTED_EXECUTOR_BACKEND")
         for name in FORBIDDEN_LOAD_ENV_VARS:
             os.environ.pop(name, None)
         context = (nullcontext(view) if view is not None else
@@ -449,7 +475,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
             identity = checkpoint_identity_from_snapshot(view.snapshot)
             try:
                 verdict = _observe_arm(args, model_dir, view, engine_spec, identity,
-                                       enforce_eager=enforce_eager, arm=arm, sweep_path=sweep_path)
+                                       backend=backend, enforce_eager=enforce_eager, arm=arm, sweep_path=sweep_path)
             except Exception as exc:
                 view.check_unchanged()
                 verdict = _failed_arm(arm, enforce_eager, exc)
@@ -489,11 +515,21 @@ def _bind_speculative_model(spec, model_dir, view_path):
     return spec
 
 
-def _verify_loaded_engine_binding(llm, view, spec):
+def _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size):
     engine = getattr(llm, "llm_engine", None)
     config = getattr(engine, "vllm_config", None)
     if config is None or not hasattr(config, "speculative_config"):
         raise ValueError("missing resolved vLLM engine configuration")
+    parallel = getattr(config, "parallel_config", None)
+    topology = {
+        "distributed_executor_backend": backend, "placement_group": None,
+        "nnodes": 1, "node_rank": 0, "data_parallel_size": 1, "data_parallel_rank": 0,
+        "pipeline_parallel_size": 1, "tensor_parallel_size": tensor_parallel_size,
+        "world_size": tensor_parallel_size, "local_world_size": tensor_parallel_size,
+    }
+    for name, expected in topology.items():
+        if getattr(parallel, name, None) != expected:
+            raise ValueError(f"resolved vLLM {name} differs from the local worker topology")
 
     def check_path(value, label):
         if not isinstance(value, str) or Path(value) != view.path:
@@ -521,9 +557,15 @@ def _verify_loaded_engine_binding(llm, view, spec):
     if (resolved is None) != (spec is None):
         raise ValueError("resolved vLLM speculative configuration differs from the request")
     if resolved is not None:
-        for name in ("method", "num_speculative_tokens"):
-            if name in spec and getattr(resolved, name, None) != spec[name]:
-                raise ValueError(f"resolved vLLM speculative {name} differs from the request")
+        method = getattr(resolved, "method", None)
+        if (not isinstance(method, str) or method not in _NATIVE_SPECULATIVE_METHODS
+                or ("method" in spec and _canonical_native_speculative_method(method)
+                    != _canonical_native_speculative_method(spec["method"]))):
+            raise ValueError("resolved vLLM speculative method differs from the request")
+        if "num_speculative_tokens" in spec:
+            requested = spec["num_speculative_tokens"]
+            if type(requested) is not int or getattr(resolved, "num_speculative_tokens", None) != requested:
+                raise ValueError("resolved vLLM speculative num_speculative_tokens differs from the request")
         target = getattr(resolved, "target_model_config", None)
         if target is not None:
             check_model(target, "speculative target model")
@@ -535,14 +577,14 @@ def _verify_loaded_engine_binding(llm, view, spec):
             check_model(draft, "speculative draft model")
         if model is None and draft is None and not (
             _speculative_config_uses_embedded_mtp(spec)
-            and _speculative_config_uses_embedded_mtp({"method": getattr(resolved, "method", None)})
+            and _canonical_native_speculative_method(method) == "mtp"
         ):
             raise ValueError("missing resolved vLLM speculative model or embedded MTP")
     view.check_unchanged()
     return config
 
 
-def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, enforce_eager, arm, sweep_path):
+def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, enforce_eager, arm, sweep_path):
     import copy
 
     from .digests import bytes_sha256hex, canonical_json
@@ -577,6 +619,7 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, enforce_ea
                 raise ValueError("artifact identity differs from its shipcard before the graph smoke")
         from vllm import LLM, SamplingParams
 
+        tensor_parallel_size = getattr(args, "tensor_parallel_size", 1)
         llm = LLM(
             model=str(view.path),
             quantization=NATIVE_QUANTIZATION,
@@ -585,11 +628,12 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, enforce_ea
             gpu_memory_utilization=args.gpu_memory_utilization,
             max_model_len=args.max_model_len,
             max_num_seqs=getattr(args, "max_num_seqs", 1),
-            tensor_parallel_size=getattr(args, "tensor_parallel_size", 1),
+            tensor_parallel_size=tensor_parallel_size,
+            distributed_executor_backend=backend,
             speculative_config=copy.deepcopy(spec),
             **({"compilation_config": copy.deepcopy(compilation)} if not enforce_eager else {}),
         )
-        config = _verify_loaded_engine_binding(llm, view, spec)
+        config = _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size)
         if not enforce_eager:
             scope, resolved, ranks = _graph_serve_scope(
                 llm, config, view.path, compilation, image=image,
@@ -759,23 +803,27 @@ def main():
             ap.error(f"invalid --compilation-config: {exc}")
 
     arms = [True, False] if args.both_arms else [not args.no_enforce_eager]
-    from .shipcard import open_verified_load_view
+    from .shipcard import fill_slot, open_verified_load_view
 
     model_dir = Path(args.model)
     try:
+        if args.shipcard:
+            for enforce_eager in arms:
+                fill_slot(args.shipcard, "native_export.eager" if enforce_eager else "native_export.graph", None)
         with open_verified_load_view(model_dir, require_weight_manifest=not all(arms)) as view:
-            return _validate_view(args, model_dir, arms, view)
-    except (OSError, ValueError) as exc:
+            spec, verdicts = _validate_view(args, model_dir, arms, view)
+    except (OSError, ValueError, KeyError) as exc:
         print(f"[validate] REFUSED: {exc}", file=sys.stderr)
         return 1
 
+    for verdict in verdicts:
+        if not _record_arm(args, model_dir, spec, verdict):
+            verdict["passed"] = False
+        print(f"[validate] {'PASS' if verdict['passed'] else 'FAIL'} {verdict['detail']}", flush=True)
+    return 0 if all(verdict["passed"] for verdict in verdicts) else 1
+
 
 def _validate_view(args, model_dir, arms, view):
-    if args.shipcard:
-        from .shipcard import fill_slot
-
-        for enforce_eager in arms:
-            fill_slot(args.shipcard, "native_export.eager" if enforce_eager else "native_export.graph", None)
     require_native_lane_artifact(view.path)
     target_profile = _resolve_validation_target_profile(view.path, args.target_profile)
     print(f"[validate] target profile: {target_profile}", flush=True)
@@ -794,18 +842,8 @@ def _validate_view(args, model_dir, arms, view):
         spec = json.loads(args.speculative_config)
         print(f"[validate] speculative config: {spec}", flush=True)
 
-    verdicts = []
-    for enforce_eager in arms:
-        verdict = _run_arm(args, model_dir, spec, enforce_eager=enforce_eager, view=view)
-        if not _record_arm(args, model_dir, spec, verdict):
-            verdict["passed"] = False
-        verdicts.append(verdict)
-
-    failed = [v for v in verdicts if not v["passed"]]
-    for verdict in verdicts:
-        print(f"[validate] {'PASS' if verdict['passed'] else 'FAIL'} "
-              f"{verdict['detail']}", flush=True)
-    return 1 if failed else 0
+    return spec, [_run_arm(args, model_dir, spec, enforce_eager=enforce_eager, view=view)
+                  for enforce_eager in arms]
 
 
 if __name__ == "__main__":

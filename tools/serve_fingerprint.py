@@ -70,6 +70,8 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
+from prismaquant.loopback_http import open_direct_loopback
+
 MANIFEST_SCHEMA = "prismaquant.serve_manifest/1"
 MANIFEST_FILENAME = "serve_manifest.json"
 VLLM_COMPILATION_PROVENANCE_SCHEMA = (
@@ -92,6 +94,7 @@ MODELS_ENDPOINT_BINDING_SCHEMA = (
 # container-side tool decides on. It is the one non-`.py` member;
 # `gold_producer_identity` hashes bytes, not language.
 _GOLD_PRODUCER_COMMON_FILES = (
+    "prismaquant/loopback_http.py",
     "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
     "tools/dsv4_wikitext_inputs.py",
     "tools/prepare_dsv4_wikitext_inputs.py",
@@ -789,10 +792,28 @@ def _process_parent_pid(pid: str | int) -> int | None:
     return parent if parent >= 0 else None
 
 
+def _census_pid_exited(directory: Path, error: OSError) -> bool:
+    if not isinstance(error, (FileNotFoundError, ProcessLookupError)):
+        return False
+    try:
+        directory.stat()
+    except (FileNotFoundError, ProcessLookupError):
+        if directory.parent != Path("/proc"):
+            return True
+        try:
+            os.kill(int(directory.name), 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+    return False
+
+
 def _read_process_ppid(
     pid: int,
     *,
     proc_root: str | os.PathLike = "/proc",
+    strict: bool = False,
 ) -> int | None:
     """Read one kernel-authored ``PPid`` field fail-closed.
 
@@ -800,30 +821,25 @@ def _read_process_ppid(
     malformed, duplicated, or negative fields are therefore treated as
     unreadable, never as proof that the process belongs to a measurement.
     """
+    directory = Path(proc_root) / str(pid)
     try:
-        lines = (Path(proc_root) / str(pid) / "status").read_text(
-            encoding="utf-8", errors="strict"
-        ).splitlines()
-    except (OSError, UnicodeError):
+        lines = (directory / "status").read_text(encoding="utf-8").splitlines()
+        values = [line.removeprefix("PPid:").strip() for line in lines if line.startswith("PPid:")]
+        if len(values) != 1 or re.fullmatch(r"[0-9]+", values[0]) is None:
+            raise ValueError("expected a single numeric PPid field")
+        return int(values[0])
+    except (OSError, ValueError) as exc:
+        if strict and not (isinstance(exc, OSError) and _census_pid_exited(directory, exc)):
+            raise ValueError(f"unreadable ancestry for PID {pid}: {exc}") from exc
         return None
-    values: list[str] = []
-    for line in lines:
-        key, separator, value = line.partition(":")
-        if separator and key == "PPid":
-            values.append(value.strip())
-    if len(values) != 1 or re.fullmatch(r"[0-9]+", values[0]) is None:
-        return None
-    try:
-        ppid = int(values[0])
-    except ValueError:
-        return None
-    return ppid if ppid >= 0 else None
 
 
-def _proc_pids(*, proc_root: str | os.PathLike = "/proc") -> list[int]:
+def _proc_pids(*, proc_root: str | os.PathLike = "/proc", strict: bool = False) -> list[int]:
     try:
         names = os.listdir(proc_root)
-    except OSError:
+    except OSError as exc:
+        if strict:
+            raise ValueError(f"unreadable PID census: {exc}") from exc
         return []
     return sorted(int(name) for name in names if name.isdigit())
 
@@ -844,24 +860,32 @@ def descendant_process_pids(
     if parent_pid <= 0:
         raise ValueError("parent_pid must be positive")
 
+    children = _process_children(_proc_pids(proc_root=proc_root), proc_root=proc_root)
+    return sorted(_walk_process_children([parent_pid], children))
+
+
+def _process_children(pids, *, proc_root, strict=False):
     children: dict[int, list[int]] = {}
-    for pid in _proc_pids(proc_root=proc_root):
-        if pid == parent_pid:
-            continue
-        ppid = _read_process_ppid(pid, proc_root=proc_root)
+    for pid in pids:
+        ppid = _read_process_ppid(pid, proc_root=proc_root, strict=strict)
+        if strict and ppid == pid:
+            raise ValueError(f"invalid ancestry for PID {pid}")
         if ppid is None or ppid == pid:
             continue
         children.setdefault(ppid, []).append(pid)
+    return children
 
-    descendants: set[int] = set()
-    pending = list(children.get(parent_pid, ()))
+
+def _walk_process_children(roots, children):
+    descendants = set(roots)
+    pending = [child for root in roots for child in children.get(root, ())]
     while pending:
         pid = pending.pop()
-        if pid == parent_pid or pid in descendants:
+        if pid in descendants:
             continue
         descendants.add(pid)
         pending.extend(children.get(pid, ()))
-    return sorted(descendants)
+    return descendants.difference(roots)
 
 
 def argv_identifies_vllm_engine(argv: Sequence[str]) -> bool:
@@ -1181,21 +1205,26 @@ def find_in_process_server_pids(root_pid: int | None = None) -> list[int]:
     return sorted(selected)
 
 
-def _process_socket_inodes(pids: Sequence[int]) -> tuple[dict[str, set[int]], list[int]]:
+def _process_socket_inodes(
+    pids: Sequence[int], *, proc_root="/proc",
+) -> tuple[dict[str, set[int]], list[int]]:
     owners: dict[str, set[int]] = {}
     unreadable: list[int] = []
     for pid in sorted(set(pids)):
-        directory = Path(f"/proc/{pid}/fd")
+        directory = Path(proc_root) / str(pid)
         try:
-            entries = list(directory.iterdir())
-        except Exception:
-            unreadable.append(pid)
+            inodes = set()
+            with os.scandir(directory / "fd") as entries:
+                for entry in entries:
+                    match = re.fullmatch(r"socket:\[([0-9]+)\]", os.readlink(entry.path))
+                    if match:
+                        inodes.add(match.group(1))
+        except OSError as exc:
+            if not _census_pid_exited(directory, exc):
+                unreadable.append(pid)
             continue
-        for entry in entries:
-            target = _readlink(str(entry))
-            match = re.fullmatch(r"socket:\[([0-9]+)\]", target or "")
-            if match:
-                owners.setdefault(match.group(1), set()).add(pid)
+        for inode in inodes:
+            owners.setdefault(inode, set()).add(pid)
     return owners, unreadable
 
 
@@ -2405,7 +2434,7 @@ def _fetch_models_endpoint_bytes(
         headers={"Accept": "application/json", "Accept-Encoding": "identity"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_direct_loopback(request, timeout=timeout) as response:
             if response.status < 200 or response.status >= 300:
                 raise ValueError(
                     f"GET {request_url} returned HTTP {response.status}"
@@ -2543,20 +2572,24 @@ def _listening_socket_inodes_for_port(port: int) -> set[str] | None:
         return None
 
 
-def live_listener_process_tree(listener):
+def live_listener_process_tree(listener, *, proc_root="/proc"):
     """Discover listener owners and their descendants in the current PID namespace."""
     port = listener["launch_port"]
     rows = [row for row in _tcp_listen_rows() if row["port"] == port]
-    owners, unreadable = _process_socket_inodes(_proc_pids())
+    census = _proc_pids(proc_root=proc_root, strict=True)
+    owners, unreadable = _process_socket_inodes(census, proc_root=proc_root)
+    if unreadable:
+        raise ValueError(f"live listener census contains unreadable descriptors for PIDs {unreadable}")
     live = {row["socket_inode"]: sorted(owners.get(row["socket_inode"], ())) for row in rows}
     recorded = {str(row["socket_inode"]): row.get("pids") for row in listener["listeners"]
                 if row.get("port") == port}
     if not live or not all(live.values()) or live != recorded:
         raise ValueError("live TCP listener owners differ from the serve manifest or are unreadable")
     owner_pids = {pid for group in live.values() for pid in group}
-    pids = owner_pids | {child for pid in owner_pids for child in descendant_process_pids(pid)}
-    if pids.intersection(unreadable):
-        raise ValueError("live listener process tree contains unreadable PIDs")
+    children = _process_children(census, proc_root=proc_root, strict=True)
+    pids = owner_pids | _walk_process_children(owner_pids, children)
+    if set(_proc_pids(proc_root=proc_root, strict=True)).difference(census):
+        raise ValueError("PID census changed during listener owner discovery")
     if _listening_socket_inodes_for_port(port) != live.keys():
         raise ValueError("live TCP listener set changed during owner discovery")
     return {"listeners": rows}, owner_pids, sorted(pids)

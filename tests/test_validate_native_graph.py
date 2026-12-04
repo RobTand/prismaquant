@@ -1,5 +1,6 @@
 """Native smoke observations never construct original equality-measurement evidence."""
 import copy
+import errno
 import json
 import os
 import subprocess
@@ -40,7 +41,10 @@ def native_graph(tmp_path, monkeypatch):
     config = types.SimpleNamespace(
         model_config=types.SimpleNamespace(model=str(model), max_model_len=8448),
         scheduler_config=types.SimpleNamespace(max_num_seqs=4),
-        parallel_config=types.SimpleNamespace(tensor_parallel_size=1),
+        parallel_config=types.SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1, data_parallel_rank=0,
+            nnodes=1, node_rank=0, placement_group=None,
+        ),
         speculative_config=None, compilation_config=Compilation(),
         kernel_config=types.SimpleNamespace(ir_op_priority={"rms_norm": ["native"]}),
     )
@@ -58,11 +62,17 @@ def native_graph(tmp_path, monkeypatch):
             config.model_config.model = kwargs["model"]
             config.model_config.tokenizer = kwargs["model"]
             config.model_config.hf_config_path = None
+            tp = kwargs["tensor_parallel_size"]
+            config.parallel_config.tensor_parallel_size = tp
+            config.parallel_config.world_size = config.parallel_config.local_world_size = tp
+            config.parallel_config.distributed_executor_backend = kwargs["distributed_executor_backend"]
             spec = kwargs["speculative_config"]
             if spec is not None:
                 draft = spec.get("model")
+                method = spec.get("method", "draft_model")
                 config.speculative_config = types.SimpleNamespace(
-                    **spec, target_model_config=config.model_config,
+                    **{**spec, "method": "mtp" if method == "qwen3_5_mtp" else method},
+                    target_model_config=config.model_config,
                     draft_model_config=types.SimpleNamespace(model=draft, tokenizer=kwargs["model"]) if draft else None,
                 )
             else:
@@ -87,19 +97,37 @@ def native_graph(tmp_path, monkeypatch):
     args = types.SimpleNamespace(
         graph_receipt=producer["metrics"]["graph_receipt_path"],
         compilation_config='{"mode":3,"cudagraph_capture_sizes":[1,2]}',
-        max_model_len=9000, max_num_seqs=8, tensor_parallel_size=2,
+        max_model_len=9000, max_num_seqs=8, tensor_parallel_size=1,
         gpu_memory_utilization=0.5, max_new_tokens=16, prompt="native prompt",
         shipcard=str(model / "shipcard.json"), route_sweep_out=None,
     )
     return native, args, model, config, observed_ranks, calls
 
 
-def test_native_smoke_refuses_load_environment(native_graph, monkeypatch):
+@pytest.mark.parametrize(("name", "value"), [
+    ("VLLM_MODEL_REDIRECT_PATH", "fixture"),
+    ("VLLM_DISTRIBUTED_EXECUTOR_BACKEND", "ray"),
+    ("RAY_ADDRESS", "auto"),
+    ("RAY_HEAD_IP", "192.0.2.1"),
+    ("RAY_PLACEMENT_GROUP_ID", "fixture"),
+    ("VLLM_RAY_BUNDLE_INDICES", "0,1"),
+    ("VLLM_DP_SIZE", "2"),
+])
+def test_native_smoke_refuses_load_environment(native_graph, monkeypatch, name, value):
     native, args, model, _, _, calls = native_graph
-    monkeypatch.setenv("VLLM_MODEL_REDIRECT_PATH", "fixture")
+    monkeypatch.setenv(name, value)
     result = native._run_arm(args, model, None, enforce_eager=True)
     assert not result["passed"] and not calls
-    assert "VLLM_MODEL_REDIRECT_PATH" in result["detail"]
+    assert name in result["detail"]
+
+
+@pytest.mark.parametrize(("tp", "backend"), [(1, "uni"), (2, "mp")])
+def test_native_smoke_requests_local_executor(native_graph, tp, backend):
+    native, args, model, _, _, calls = native_graph
+    args.tensor_parallel_size = tp
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert result["passed"], result
+    assert calls[0]["distributed_executor_backend"] == backend
 
 
 def test_native_smoke_refuses_external_draft(native_graph):
@@ -122,11 +150,41 @@ def test_native_draft_uses_the_target_view(native_graph, explicit):
 
 
 def test_native_uses_embedded_mtp(native_graph):
-    native, args, model, _, _, calls = native_graph
+    native, args, model, config, _, calls = native_graph
     spec = {"method": "qwen3_5_mtp", "num_speculative_tokens": 1}
     result = native._run_arm(args, model, spec, enforce_eager=True)
     assert result["passed"], result
     assert calls[0]["speculative_config"] == spec
+    assert config.speculative_config.method == "mtp"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("distributed_executor_backend", "ray"),
+    ("distributed_executor_backend", "external_launcher"),
+    ("placement_group", "fixture"),
+    ("nnodes", 2),
+    ("data_parallel_size", 2),
+    ("local_world_size", 0),
+    ("method", "ngram"),
+    ("method", "eagle"),
+    ("method", "unknown_mtp"),
+    ("num_speculative_tokens", 2),
+])
+def test_native_refuses_resolved_worker_or_mtp_mismatch(native_graph, monkeypatch, field, value):
+    native, args, model, config, _, _ = native_graph
+    engine = sys.modules["vllm"].LLM
+    original = engine.__init__
+
+    def load(self, **kwargs):
+        original(self, **kwargs)
+        target = config.speculative_config if field in {"method", "num_speculative_tokens"} else config.parallel_config
+        setattr(target, field, value)
+
+    monkeypatch.setattr(engine, "__init__", load)
+    monkeypatch.setattr(engine, "generate", lambda *a: pytest.fail("generation used an unverified engine"))
+    spec = {"method": "qwen3_5_mtp", "num_speculative_tokens": 1}
+    verdict = native._run_arm(args, model, spec, enforce_eager=True)
+    assert not verdict["passed"] and field in verdict["detail"]
 
 
 @pytest.mark.parametrize("field", [
@@ -345,6 +403,45 @@ def test_native_record_failure_prints_fail(native_graph, monkeypatch, capsys):
     assert "fixture write failure" in output
 
 
+@pytest.mark.parametrize("failure", ["copy", "final verification"])
+def test_native_cli_clears_both_arms_before_load_and_waits_to_publish(native_graph, monkeypatch, capsys, failure):
+    from prismaquant import shipcard
+
+    native, args, model, _, _, calls = native_graph
+    monkeypatch.setattr(sys, "argv", [
+        "validate", "--model", str(model), "--shipcard", args.shipcard, "--no-flashinfer-upgrade",
+        "--both-arms", "--graph-receipt", args.graph_receipt, "--compilation-config", args.compilation_config,
+    ])
+    slots = ("native_export.eager", "native_export.graph")
+    assert native.main() == 0
+    assert all(load_shipcard(args.shipcard)["slots"][slot]["passed"] for slot in slots)
+    capsys.readouterr()
+    original = native._run_arm
+
+    if failure == "copy":
+        def fail_copy(*args):
+            raise OSError(errno.ENOSPC, "fixture staging filesystem is full")
+
+        monkeypatch.setattr(shipcard, "_materialize_load_file", fail_copy)
+        reason = "fixture staging filesystem is full"
+    else:
+        def finish_arm(*arm_args, **kwargs):
+            verdict = original(*arm_args, **kwargs)
+            assert verdict["passed"], verdict
+            assert all(load_shipcard(args.shipcard)["slots"][slot] is None for slot in slots)
+            if not kwargs["enforce_eager"]:
+                (model / "tokenizer.json").write_text("{}")
+            return verdict
+
+        monkeypatch.setattr(native, "_run_arm", finish_arm)
+        reason = "load files changed"
+    assert native.main() == 1
+    assert len(calls) == (2 if failure == "copy" else 4)
+    assert all(load_shipcard(args.shipcard)["slots"][slot] is None for slot in slots)
+    output = capsys.readouterr()
+    assert reason in output.err and "[validate] PASS" not in output.out
+
+
 def test_graph_native_observes_actual_engine_without_original_equality_link(native_graph):
     native, args, model, config, ranks, calls = native_graph
     result = native._run_arm(args, model, None, enforce_eager=False)
@@ -352,7 +449,7 @@ def test_graph_native_observes_actual_engine_without_original_equality_link(nati
     assert calls[0]["quantization"] == "compressed-tensors"
     assert calls[0]["compilation_config"] == {"mode": 3, "cudagraph_capture_sizes": [1, 2]}
     assert calls[0]["max_num_seqs"] == 8
-    assert calls[0]["tensor_parallel_size"] == 2
+    assert calls[0]["tensor_parallel_size"] == 1
     metrics = result["metrics"]
     assert metrics["serve_scope"]["max_model_len"] == 8448
     assert metrics["serve_scope"]["max_num_seqs"] == 4
@@ -498,8 +595,8 @@ def test_graph_native_missing_observations_refuse(native_graph, monkeypatch, mis
 
 
 def test_graph_native_rank_transport_disagreement_refuses(native_graph):
-    native, args, model, config, ranks, calls = native_graph
-    config.parallel_config.tensor_parallel_size = 2
+    native, args, model, _, ranks, _ = native_graph
+    args.tensor_parallel_size = 2
     ranks[0].update(tensor_parallel_size=2, fabric="socket")
     ranks.append({**ranks[0], "rank": 1, "fabric": "roce"})
     result = native._run_arm(args, model, None, enforce_eager=False)

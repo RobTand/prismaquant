@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import errno
 import os
 from pathlib import Path
 
@@ -205,6 +206,66 @@ def test_descendant_census_is_transitive_and_ppid_fail_closed(tmp_path):
     ) == [101, 102]
 
 
+@pytest.mark.parametrize(("failure", "error"), [
+    ("directory", PermissionError(errno.EACCES, "directory denied")),
+    ("descriptor", PermissionError(errno.EACCES, "descriptor denied")),
+    ("descriptor", OSError(errno.EIO, "descriptor read failed")),
+    ("descriptor", FileNotFoundError(errno.ENOENT, "descriptor vanished")),
+    ("ancestry", PermissionError(errno.EACCES, "ancestry denied")),
+    ("exited", FileNotFoundError(errno.ENOENT, "process exited")),
+    ("exited", ProcessLookupError(errno.ESRCH, "process exited")),
+])
+def test_listener_census_refuses_unobserved_live_processes(tmp_path, monkeypatch, failure, error):
+    row = {"port": 8000, "address": "127.0.0.1", "socket_inode": "10"}
+    listener = {"launch_port": 8000, "listeners": [{**row, "pids": [101]}]}
+    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda: [row])
+    _write_status(tmp_path, 101, "PPid:\t1\n")
+    owner_fd = tmp_path / "101/fd"
+    owner_fd.mkdir()
+    (owner_fd / "3").symlink_to("socket:[10]")
+    expected = ({"listeners": [row]}, {101}, [101])
+    assert serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path) == expected
+
+    _write_status(tmp_path, 102, "PPid:\t101\n")
+    process = tmp_path / "102"
+    fd = process / "fd"
+    fd.mkdir()
+    if failure != "ancestry":
+        (fd / "3").symlink_to("socket:[10]")
+
+    scan, readlink, read_text = os.scandir, os.readlink, Path.read_text
+
+    def scan_pid(path):
+        if path == fd:
+            if failure == "exited":
+                (fd / "3").unlink()
+                fd.rmdir()
+                (process / "status").unlink()
+                process.rmdir()
+            if failure in {"directory", "exited"}:
+                raise error
+        return scan(path)
+
+    def read_descriptor(path):
+        if failure == "descriptor" and Path(path) == fd / "3":
+            raise error
+        return readlink(path)
+
+    def read_status(path, *args, **kwargs):
+        if failure == "ancestry" and path == process / "status":
+            raise error
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", scan_pid)
+    monkeypatch.setattr(os, "readlink", read_descriptor)
+    monkeypatch.setattr(Path, "read_text", read_status)
+    if failure == "exited":
+        assert serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path) == expected
+    else:
+        with pytest.raises(ValueError, match=r"unreadable .*102"):
+            serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path)
+
+
 def test_self_manifest_censuses_parent_and_all_descendants_only(monkeypatch):
     parent = os.getpid()
     helper = 8_100_001
@@ -232,7 +293,7 @@ def test_self_manifest_censuses_parent_and_all_descendants_only(monkeypatch):
     monkeypatch.setattr(
         serve_fingerprint,
         "_read_process_ppid",
-        lambda pid, *, proc_root="/proc": parents.get(pid),
+        lambda pid, **_: parents.get(pid),
     )
 
     def read_cmdline(pid):
@@ -341,7 +402,7 @@ def test_required_engine_descendant_fails_closed(monkeypatch):
     monkeypatch.setattr(
         serve_fingerprint,
         "_read_process_ppid",
-        lambda pid, *, proc_root="/proc": {parent: 1, child: parent}.get(pid),
+        lambda pid, **_: {parent: 1, child: parent}.get(pid),
     )
     monkeypatch.setattr(
         serve_fingerprint,

@@ -151,7 +151,7 @@ def _producer_check_names() -> frozenset:
     """Get the ledger keys from the validator with a refused HTTP request."""
     from prismaquant import validate_quantized_model as vqm
 
-    with patch.object(vqm.urllib.request, "urlopen", side_effect=ConnectionRefusedError):
+    with patch.object(vqm, "open_direct_loopback", side_effect=ConnectionRefusedError):
         return frozenset({
             vqm.check_serve_ready(_REFUSED_URL).name,
             vqm.check_generation_sanity(

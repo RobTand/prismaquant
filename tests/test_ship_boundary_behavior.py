@@ -33,7 +33,7 @@ _REFUSED_URL = "http://127.0.0.1:1"
 def producer_check_names() -> frozenset[str]:
     """Get the ledger names from the producer with a refused connection."""
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(vqm.urllib.request, "urlopen", Mock(side_effect=ConnectionRefusedError))
+        patch.setattr(vqm, "open_direct_loopback", Mock(side_effect=ConnectionRefusedError))
         return frozenset({
             vqm.check_serve_ready(_REFUSED_URL).name,
             vqm.check_generation_sanity(_REFUSED_URL, "probe", vqm.DEFAULT_MIN_GEN_LEN).name,

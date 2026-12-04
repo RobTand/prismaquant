@@ -85,7 +85,7 @@ import time
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from typing import Any, Callable, Iterable, Mapping
 
 from .source_read_plan import safetensors_prefix_length
@@ -1247,25 +1247,20 @@ def _require_protected_path_chain(path: Path, *, as_parent: bool = False) -> os.
     return info
 
 
-def _is_mountpoint(path: Path, *, mountinfo_path: Path = MOUNTINFO_PATH) -> bool:
-    if os.path.ismount(path):
-        return True
-    mount = find_mount(path, table=mountinfo_path)
-    return mount is not None and mount.point == os.path.abspath(path)
+def _has_read_only_superblock(path: Path) -> bool:
+    mount = find_mount(path, table=MOUNTINFO_PATH)
+    return mount is not None and mount.superblock_read_only and not mount.has_nested_mounts
 
 
-def _is_read_only_mount(path: Path, fd: int) -> bool:
-    return bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY) and _is_mountpoint(path)
-
-
-def _require_load_view_root(path: Path, fd: int, identity) -> bool:
+def _require_load_view_root(path: Path, fd: int, identity) -> None:
     info = _require_protected_path_chain(path)
     _check_load_directory(path, identity)
-    if _is_read_only_mount(path, fd):
-        return False
-    if info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o500:
-        return True
-    raise ValueError(f"load view directory must be private or a read-only mount. {_LOAD_VIEW_LOCATION}")
+    if os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+        protected = _has_read_only_superblock(path)
+    else:
+        protected = info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o500
+    if not protected:
+        raise ValueError(f"load view directory must be private or on a read-only filesystem. {_LOAD_VIEW_LOCATION}")
 
 
 def load_view_stat_sha256(path: Path, identity) -> str:
@@ -1274,11 +1269,11 @@ def load_view_stat_sha256(path: Path, identity) -> str:
     try:
         if opened != identity:
             raise ValueError(f"load view directory identity differs: {path}")
-        private = _require_load_view_root(path, fd, identity)
-        root_stat = stat_signature(os.fstat(fd)) if private else None
+        _require_load_view_root(path, fd, identity)
+        root_stat = stat_signature(os.fstat(fd))
         signatures = _load_signatures(fd)
-        if (_require_load_view_root(path, fd, identity) != private
-                or (private and stat_signature(os.fstat(fd)) != root_stat)):
+        _require_load_view_root(path, fd, identity)
+        if stat_signature(os.fstat(fd)) != root_stat:
             raise ValueError(f"load view directory changed during snapshot: {path}")
         return _load_signatures_sha256(identity, [root_stat, signatures])
     finally:
@@ -1371,17 +1366,22 @@ def open_verified_load_view(model_dir: str | os.PathLike, *, require_weight_mani
     source_fd, source_identity = _open_artifact_directory(source)
     try:
         _check_load_directory(source, source_identity)
+        _require_no_shipcard_stages(source, dir_fd=source_fd)
         source_files = _load_signatures(source_fd)
         with ExitStack() as stack:
             path = source
-            if not _is_read_only_mount(source, source_fd):
-                parent = Path(os.environ.get("PQ_LOAD_VIEW_DIR") or source.parent).absolute()
+            read_only = bool(os.fstatvfs(source_fd).f_flag & os.ST_RDONLY)
+            if not (read_only and _has_read_only_superblock(source)):
+                parent = os.environ.get("PQ_LOAD_VIEW_DIR")
+                if not parent:
+                    parent = gettempdir() if read_only else source.parent
+                parent = Path(parent).absolute()
                 _require_protected_path_chain(parent, as_parent=True)
                 if parent.is_relative_to(source):
                     raise ValueError(f"load view parent must be outside the checkpoint. {_LOAD_VIEW_LOCATION}")
                 path = stack.enter_context(_private_load_view(source_fd, source_files, parent))
 
-            private_root_stat = stat_signature(path.lstat()) if path != source else None
+            root_stat = stat_signature(path.lstat())
             snapshot = stack.enter_context(open_checkpoint_snapshot(
                 path, require_weight_manifest=require_weight_manifest, verify_weight_content=True,
             ))
@@ -1390,13 +1390,14 @@ def open_verified_load_view(model_dir: str | os.PathLike, *, require_weight_mani
             view_id = snapshot["root_identity"]
             stat_sha256 = load_view_stat_sha256(path, view_id)
             snapshot["load_stat_sha256"]()
-            if private_root_stat is not None and stat_signature(path.lstat()) != private_root_stat:
+            if stat_signature(path.lstat()) != root_stat:
                 raise ValueError(f"load view directory changed while hashing: {path}")
 
             def check_unchanged():
                 if load_view_stat_sha256(path, view_id) != stat_sha256:
                     raise ValueError(f"{path}: load files changed during snapshot")
                 _check_load_directory(source, source_identity)
+                _require_no_shipcard_stages(source, dir_fd=source_fd)
                 if _load_signatures(source_fd) != source_files:
                     raise ValueError(f"{source}: load files changed during snapshot")
 

@@ -91,7 +91,7 @@ def _producer_report():
         raise ConnectionRefusedError(request)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(vqm.urllib.request, "urlopen", serve)
+        patch.setattr(vqm, "open_direct_loopback", serve)
         return vqm.run_validation("http://fixture.invalid", "probe")
 
 

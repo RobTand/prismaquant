@@ -150,8 +150,11 @@ def test_an_unquantized_checkpoint_keeps_its_legacy_behavior(tmp_path):
     assert require_native_lane_artifact(tmp_path) is None
 
 
-@pytest.mark.parametrize("name", ["config.json", "shipcard.json"])
-def test_native_cli_refuses_fifo_before_preflight(tmp_path, name):
+@pytest.mark.parametrize(("name", "reason"), [
+    ("config.json", "checkpoint entry must be a regular file or real directory"),
+    ("shipcard.json", "shipcard is not a regular file"),
+])
+def test_native_cli_refuses_fifo_before_preflight(tmp_path, name, reason):
     os.mkfifo(tmp_path / name)
     card = ["--shipcard", str(tmp_path / name)] if name == "shipcard.json" else []
     result = subprocess.run([
@@ -159,4 +162,4 @@ def test_native_cli_refuses_fifo_before_preflight(tmp_path, name):
         "--no-flashinfer-upgrade", *card,
     ], capture_output=True, text=True, timeout=20, check=False)
     assert result.returncode == 1
-    assert f"regular file or real directory: {name}" in result.stderr
+    assert reason in result.stderr and name in result.stderr

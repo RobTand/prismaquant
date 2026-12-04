@@ -15,7 +15,7 @@ from pathlib import Path
 from .checkpoint_identity import (
     FORBIDDEN_LOAD_ENV_VARS, check_load_environment, checkpoint_identity_from_snapshot,
 )
-from .shipcard import load_view_stat_sha256, open_verified_load_view
+from .shipcard import load_view_stat_sha256, open_checkpoint_snapshot, open_verified_load_view
 
 CHECKPOINT_LOAD_ENV = "PQ_CHECKPOINT_LOAD"
 _EXECUTOR_BACKEND = "--distributed-executor-backend"
@@ -117,6 +117,13 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, ch
     view_stats = load_view_stat_sha256(view_root, view_identity)
     if view_stats != binding.get("stat_sha256"):
         raise ValueError("live load view file stats differ from the engine-load binding")
+    with open_checkpoint_snapshot(view_root, verify_weight_content=True) as live_view:
+        if (checkpoint_identity_from_snapshot(live_view) != identity
+                or live_view["load_content_sha256"] != checkpoint_snapshot["load_content_sha256"]):
+            raise ValueError("live load view content differs from the artifact")
+        live_view["load_stat_sha256"]()
+        if load_view_stat_sha256(view_root, view_identity) != view_stats:
+            raise ValueError("live load view file stats differ from the engine-load binding")
     if "checkpoint_identity" in manifest and manifest["checkpoint_identity"] != identity:
         raise ValueError("serve manifest checkpoint identity differs from the live engine-load binding")
     live = query_models_endpoint_binding(base_url, expected_served_model=model_name)

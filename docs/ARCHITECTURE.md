@@ -31381,23 +31381,32 @@ supported and copies the bytes otherwise. The files have mode `0400` and the
 directories have mode `0500` during the load. Set `PQ_LOAD_VIEW_DIR` to select
 a parent outside the checkpoint, on any filesystem. The path must use real
 directories with trusted owners. A writable ancestor needs the sticky bit and
-a trusted owner for its child. A protected read-only mount root can serve
-as the view. The launcher checks the read-only mount flag and uses Linux
-mountinfo to recognize bind mounts on the same filesystem.
+a trusted owner for its child. The launcher checks the read-only mount
+flag and the superblock options in Linux mountinfo. It uses the source
+directly only on a read-only superblock with no nested mounts. When a
+read-only mount needs a private view, the default parent is the system
+temporary directory. The launcher checks the source for incomplete
+shipcard publication before staging. Ordinary `.shipcard.*` files remain
+part of the checkpoint.
 
 The launcher hashes the load files in the view and checks any weight
 manifest against the shard bytes. It keeps the view until vLLM exits.
 It refuses alternate configuration files, adapter configurations, and
 external config redirects. It accepts only the `mp` and `uni` distributed
 executor backends and passes `mp` when the command omits the option.
-Native export uses one verified view for
-preflight and both smoke arms. Each arm checks the resolved model,
-required tokenizer, configuration path, and speculative settings before
-generation or route observation. Shipcard reads check for a regular file
+Native export clears the requested shipcard slots before it opens a load
+view. It shares the view across preflight and both smoke arms. Each arm
+uses `uni` for TP1 and `mp` for TP greater than one. It refuses distributed
+environment overrides and checks the resolved worker topology before
+generation. It also checks the resolved model, required tokenizer,
+configuration path, and speculative settings. It accepts the MTP aliases
+that vLLM 0.26 resolves to `mtp` and checks the requested token count.
+Native export writes the slot records after the shared view passes its
+final integrity check. Shipcard reads check for a regular file
 before reading, so a FIFO cannot block the graph smoke or slot updates.
-After the server is ready,
-write the live fingerprint with `tools/serve_fingerprint.py write` and
-`--base-url`. Write the fingerprint outside the checkpoint directory.
+After the server is ready, write the live fingerprint outside the checkpoint
+directory. Run `python3 -P tools/prismaquant_source_bootstrap.py run-tool
+serve-fingerprint write` with `--base-url`.
 Run `python -m prismaquant.serve_checkpoint validate` in the server's PID namespace with
 `--shipcard`, `--serve-manifest`, `--base-url`, and `--model-name`. Use
 `--artifact-dir` to give the checkpoint path inside the container.
@@ -31405,11 +31414,14 @@ The validator checks the live listener and the model endpoint before and
 after the quality checks. The `/v1/models` root must be absolute and match the
 verified load view's device and inode. The validator compares the local
 checkpoint's content digest and file stats with the launch binding. It
-checks the live view against its separate launch-time stats, including
-file change time. It reads both IPv4 and IPv6 TCP tables and refuses a
-missing, unreadable, or incomplete table. It discovers the listener owners
+hashes the live view and compares its content with the checkpoint. It also
+checks the live view against its launch-time directory and file stamps.
+Fingerprint and validation requests connect directly to loopback and
+refuse HTTP redirects. The validator reads both IPv4 and IPv6 TCP tables.
+It refuses a missing, unreadable, or incomplete table. It discovers the listener owners
 and their descendants in the current PID namespace. The manifest must
-match those owners and the complete process set. The validator checks the
+match those owners and the complete process set. Unreadable descriptors
+or ancestry for a live PID invalidate the census. The validator checks the
 live `vllm serve` command and each process's environment.
 If the fingerprint contains a checkpoint identity, it must match the launch
 identity. The load stats permit shipcard and census evidence updates. The

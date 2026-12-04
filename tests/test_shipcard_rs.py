@@ -386,20 +386,25 @@ needs_engine = pytest.mark.skipif(not os.environ.get(shipcard_rs.ENGINE), reason
 
 
 @needs_engine
-def test_hidden_checkpoint_files_bind_load_snapshot_and_rust_identity(tmp_path):
+def test_hidden_checkpoint_files_bind_load_snapshot_and_rust_identity(tmp_path, monkeypatch):
     engine = os.environ[shipcard_rs.ENGINE]
+    monkeypatch.delenv(shipcard_rs.ENGINE)
+    monkeypatch.delenv(shipcard_rs.PIN)
     root = tmp_path / "checkpoint"
     root.mkdir()
     (root / "model.safetensors").write_bytes(b"regular shard")
     (root / ".shipcard.extra.safetensors").write_bytes(b"hidden shard")
-    note = root / ".shipcard.note.json"
+    note = root / ".shipcard.note"
     note.write_text('{"revision":1}')
 
-    def rust_result(op, **options):
+    def rust_reply(op, **options):
         request = {"op": op, "root": str(root), "threads": 1, "int_max_str_digits": 0, **options}
         run = subprocess.run([engine], input=json.dumps(request), text=True,
                              capture_output=True, check=True, timeout=20)
-        reply = json.loads(run.stdout)
+        return json.loads(run.stdout)
+
+    def rust_result(op, **options):
+        reply = rust_reply(op, **options)
         assert reply["status"] == "ok", reply
         return reply["result"]
 
@@ -422,6 +427,14 @@ def test_hidden_checkpoint_files_bind_load_snapshot_and_rust_identity(tmp_path):
                 assert snapshot["weight_content_sha256"] == weight_digest
             assert (view.path / note.name).read_bytes() == note.read_bytes()
     assert models[0] != models[1]
+    stage = root / "shipcard.json.tmpStage123"
+    stage.write_text("{}")
+    for reader in (shipcard.open_checkpoint_snapshot, shipcard.open_verified_load_view):
+        with pytest.raises(ValueError, match="shipcard publication incomplete"), reader(root):
+            pytest.fail("reader admitted a checkpoint with an incomplete publication")
+    assert rust_reply("identity", scopes=[[False] * 3]) == {
+        "status": "declined", "reason": f"{stage.name}: shipcard publication stage",
+    }
 
 
 @needs_engine
