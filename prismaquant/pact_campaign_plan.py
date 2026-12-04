@@ -137,7 +137,9 @@ def build_campaign_plan(spec, base, output):
     layouts, expert_units = {}, {}
     for stack, record in projected.items():
         group = profile.live_to_recipe_name(stack)
-        layouts[group] = {"source": stack, "source_layout": record["source_layout"]}
+        layouts[group] = {"source": stack, "source_layout": record["source_layout"],
+                          "layer": int(group.removeprefix(profile.body_layer_prefix()+".").split(".", 1)[0]),
+                          "experts": len({u["expert"] for u in record["units"]})}
         for unit in record["units"]:
             name = profile.live_to_recipe_name(unit["tensor"].removesuffix(".weight"))
             expert_units[name] = unit
@@ -202,7 +204,7 @@ def build_campaign_plan(spec, base, output):
     roster = write(output, "topology.json", codec.encoded(asdict(topology)))
     write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
         producer_modules=producer_modules, runtime_modules={module: profile.to_vllm_internal_name(module) for module in (*groups, *manifest)},
-        lane=lane.id, architectures=config["architectures"], environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
+        lane=lane.id, architectures=config["architectures"], engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=sum(sum(group.values()) for group in groups.values()))))
 

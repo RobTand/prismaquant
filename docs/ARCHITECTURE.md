@@ -25695,7 +25695,11 @@ when they become available. `join-stage2` assembles their
 rank-local censuses and matched A/A trials into the commingling receipt.
 `capture-routes` records the native teacher's top-k indices and weights for
 each routed layer on the fit and gate IDs. Stage 1 checks native routing
-against the fit trace. Stage 2 replays the appropriate split.
+against the fit trace. Stage 2 replays the appropriate split and derives the
+fit histogram from the pinned route IDs. It checks expected scope fields
+against the census. Each worker hashes its mapped Tessera extensions. Stage 4
+checks their digests against the Stage 2 binaries for its rank. Qwen4 binds the text-only Triton MoE and lazy safetensors
+options used in the BF16 smoke to the plan and serving receipts.
 The slowest rank sets the cost of each synchronous span. Each Stage 1 worker
 reads the exact producer wire, checks its digest and native source weight,
 and requests the cotangent of each tapped

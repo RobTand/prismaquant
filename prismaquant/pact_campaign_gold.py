@@ -84,6 +84,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
     require(runtime["contract_sha256"] == scope.contract_sha256 and runtime["tp"] == scope.tensor_parallel
             and runtime["image_digest"] == scope.runtime_image_digest and runtime["tessera_commit"] == scope.tessera_commit
+            and runtime["flags"] == scope.runtime_flags and runtime["execution_mode"] == scope.execution_mode
             and runtime["decode_once"] == scope.tessera_e4m3_decode_once, "different Stage 2 runtime")
     teacher = spec["kind"] == "teacher"
     ids = read_tensors(base, spec["gate_ids"])["input_ids"].tolist()
@@ -150,6 +151,13 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         return
     metrics.update(kl_per_sample=kl,kl_tail_domain="sequence",kl_mean=mean(kl),kl_stderr=stdev(kl)/sqrt(len(kl)),
                    **{k:v for k,v in summarize_per_sequence_kl(kl).items() if k in ("kl_p95","kl_p99","kl_max")})
+    receipt_dir = pin(base, receipt_pin).path.parent
+    protocol = read_pin(receipt_dir, stage2["evidence"]["protocol"])
+    binaries = protocol["native_extensions"]
+    require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,
+            "serving toolchain differs from Stage 2")
+    for rank, loaded in enumerate(call("extensions")):
+        require(loaded and loaded.items() <= binaries[str(rank)].items(), "served kernel differs from Stage 2")
     rows = call("inventory",labels=labels)
     resident = [row["resident_cuda_bytes"] for row in rows]
     containers = {n:v["container_bytes"] for n,v in modules.items()}

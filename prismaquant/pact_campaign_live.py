@@ -123,6 +123,33 @@ class LiveProbe:
         self.torch.cuda.synchronize()
         return {name: a.elapsed_time(b) for name,(a,b) in events.items()}
 
+    def extensions(self):
+        """Hash each mapped Tessera kernel from the worker that issued its launch."""
+        from fnmatch import fnmatchcase
+        import hashlib
+        import os
+        from tessera.serving.contract import cached_serving_contract
+
+        patterns = [row["filename_glob"] for row in cached_serving_contract()["native_extensions"]]
+        found = {}
+        for line in Path("/proc/self/maps").read_text().splitlines():
+            fields = line.split(None, 5)
+            if len(fields) != 6 or "x" not in fields[1]:
+                continue
+            path = Path(fields[5].removesuffix(" (deleted)"))
+            if not any(fnmatchcase(path.name, pattern) for pattern in patterns):
+                continue
+            require(fields[5] == str(path), f"mapped Tessera extension was deleted: {path}")
+            with path.open("rb") as handle:
+                st = os.fstat(handle.fileno())
+                device = tuple(int(n, 16) for n in fields[3].split(":"))
+                require((os.major(st.st_dev), os.minor(st.st_dev)) == device and st.st_ino == int(fields[4]),
+                        f"mapped Tessera extension changed: {path}")
+                digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            require(found.setdefault(path.name, digest) == digest, "different builds of one mapped extension")
+        require(found, "no mapped Tessera kernel")
+        return found
+
     def inventory(self, labels):
         by_storage = {}
         fixed = set()

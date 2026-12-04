@@ -7,6 +7,7 @@
     "capture": {"image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:9ac6aa7cf7b7e49de82b1f36ab5e432cdc084b6f2625fc01c449bbeaab29eab7", "packages": {"transformers": "5.26.0.dev0", "fla-core": "0.6.1", "torch": "2.14.0+cu130"}},
     "serving": {"image": null}
   },
+  "engine_options": {"language_model_only": true, "moe_backend": "triton", "load_format": "safetensors", "safetensors_load_strategy": "lazy"},
   "packed_source_layout": "out_first_chunked",
   "disk_offload": {
     "index": {

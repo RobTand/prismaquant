@@ -176,7 +176,7 @@ def route_capture_job(spec, base, output):
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different route topology")
     model, profile, _ = native_teacher(plan, spec, base, output)
     modules = {profile.live_to_recipe_name(n): m for n, m in model.named_modules()}
-    stacks = {b["layer_index"]: modules[b["module"]] for b in topo["blocks"] if b["module"] in plan["stacks"]}
+    stacks = {layout["layer"]: modules[name] for name, layout in plan["stacks"].items()}
     require(len(stacks) == len(plan["stacks"]) > 0, "route capture needs one expert stack per routed layer")
     splits = {k: read_tensors(base, spec[k+"_ids"])["input_ids"].long().cuda() for k in ("fit", "gate")}
     path = output / "routing_traces.safetensors"

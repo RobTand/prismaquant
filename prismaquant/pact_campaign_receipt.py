@@ -111,6 +111,19 @@ def slowest_rank_trials(rank_trials):
     return combined
 
 
+def fit_histogram(plan, trace, fit):
+    """Count fit-token routes for every expert, including experts with zero draws."""
+    histogram = {}
+    for layout in plan["stacks"].values():
+        layer, experts = layout["layer"], layout["experts"]
+        ids = trace[f"fit.layers.{layer}.topk_ids"]
+        require(ids.ndim == 3 and ids.shape[:2] == fit.shape and not ids.is_floating_point()
+                and 0 <= int(ids.min()) <= int(ids.max()) < experts, "invalid fit routing trace")
+        counts = ids.flatten().long().bincount(minlength=experts).tolist()
+        histogram.update({f"{layer}/{expert}": count for expert, count in enumerate(counts)})
+    return histogram
+
+
 def assemble_stage2(spec, base, output):
     evidence = {}
     def copy(key, ref):
@@ -128,6 +141,7 @@ def assemble_stage2(spec, base, output):
             copy(key,spec[key])
     require(evidence["fit_ids"]["sha256"] != evidence["gate_ids"]["sha256"], "fit and gate draws coincide")
     ranks = range(plan["tensor_parallel"])
+    binaries = {str(r): {} for r in ranks}
     censuses = defaultdict(list)
     boundaries, checkpoints = defaultdict(list), defaultdict(lambda:defaultdict(list))
     runtime, phases, prime, order, phase_shapes = None,None,None,None,None
@@ -151,6 +165,8 @@ def assemble_stage2(spec, base, output):
             require((arm,r,records["manifest"]["sha256"]) == (census["arm"],census["rank"],census["checkpoint_manifest_sha256"])
                     and runtime in (None,census["runtime"]) and prime in (None,census["isolated_stream_prime_cycles"]), "different arm runtime")
             runtime,prime = census["runtime"],census["isolated_stream_prime_cycles"]
+            for filename, digest in census["native_extensions"].items():
+                require(binaries[str(r)].setdefault(filename, digest) == digest, "different mapped kernel build")
             require(runtime["tp"] == len(ranks), "measured world size differs from topology")
             require(prime > 0 and trials["prime_cycles"] == prime and trials["measurement"] == inputs, "different trial calibration or stream prime")
             shapes = {k:dict(M=len(c["windows"])*c["context_length"],batch_size=len(c["windows"]),context_length=c["context_length"])
@@ -168,7 +184,11 @@ def assemble_stage2(spec, base, output):
         combined = slowest_rank_trials(rank_trials)
         variable = {k: op for k, op in by_name.items() if k in blocks}
         families = tuple(sorted({op["family"] for op in by_name.values()}))
-        require(layout in ("blocked","alternating") if len({op["family"] for op in variable.values()})>1 else layout=="uniform", "wrong placement class")
+        if len({op["family"] for op in variable.values()}) > 1:
+            require(layout in ("blocked", "alternating"), "wrong mixed placement class")
+        else:
+            require(layout == "uniform" or (layout == "alternating" and len(families) > 1),
+                    "wrong uniform placement class")
         for phase in phases:
             rows = [v for v in combined if v["phase"]==phase]
             require([v["rep"] for v in rows]==list(range(inputs["reps"])) and len(rows)>=8,"incomplete paired trials")
@@ -194,17 +214,34 @@ def assemble_stage2(spec, base, output):
     solver_order = [n for n in order if n in blocks]
     evidence["trace"] = write(output,"trace.json",codec.encoded(dict(edges=[[f"{l}->{r}",l,r] for l,r in zip(solver_order,solver_order[1:])])))
     evidence["protocol"] = write(output,"protocol.json",codec.encoded(dict(census_isolated_stream_prime_cycles=prime,
-                        trial_isolated_stream_prime_cycles=prime,arms=spec["arms"])))
+                        trial_isolated_stream_prime_cycles=prime,arms=spec["arms"],native_extensions=binaries)))
     operators,backings = {},[]
     for rank in ranks:
         ops,rows=combined_backings(censuses[rank],phases,rank)
         operators.update(ops)
         backings.extend(rows)
-    scope = dict(spec["scope"],tensor_parallel=len(ranks),phases=phase_shapes,operators=operators,
+    histogram = {}
+    require(bool(plan["stacks"]) == ("routing_traces" in evidence), "routing evidence differs from topology")
+    if plan["stacks"]:
+        from safetensors.torch import load_file
+
+        histogram = fit_histogram(plan, load_file(output/evidence["routing_traces"]["path"]),
+                                  load_file(output/evidence["fit_ids"]["path"])["input_ids"])
+    files = read_pin(base, spec["source_files"])
+    measured = dict(checkpoint_sha256=next(iter(files.values())) if len(files)==1 else codec.sha256(files),
+        kernel_build_sha256=codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)),
+        rank_ownership=[f"rank{r}" for r in ranks], fixed_launches={p: [] for p in phases},
+        timing_rule="slowest_rank_paired_cuda_events", workload_denominator="input_tokens_per_operator_invocation",
+        tensor_parallel=len(ranks), phases=phase_shapes, operators=operators,
+        routing_histogram=histogram, structure="routed_moe" if histogram else "dense", runtime_flags=runtime["flags"],
         runtime_image_digest=runtime["image_digest"],tessera_commit=runtime["tessera_commit"],contract_sha256=runtime["contract_sha256"],
         execution_mode=runtime["execution_mode"],tessera_serve_mode="resident",tessera_e4m3_decode_once=runtime["decode_once"],
         forward_compiled=False,profile_sha256=spec["plan_inputs"]["sha256"],protocol_sha256=evidence["protocol"]["sha256"],
         routing_trace_sha256=evidence.get("routing_traces",{}).get("sha256"),required_fused_strata=[])
+    expected = spec["scope"]
+    for field in expected.keys() & measured.keys():
+        require(expected[field] == measured[field], f"requested {field} differs from measurement")
+    scope = expected | measured
     parsed=ComminglingScope.parse(scope)
     evidence["resident_tensors"]=write(output,"backings.json",codec.encoded(dict(scope_sha256=parsed.digest(),
                                      modules={k:v["modules"] for k,v in operators.items()},backings=backings)))
@@ -218,8 +255,8 @@ def assemble_stage2(spec, base, output):
     costs={(v["phase"],v["edge"],tuple(v["left"]),tuple(v["right"])):v["price"]["admitted_ticks"] for v in frozen}
     checkpoint_rows=[]
     for (phase,families),layouts in checkpoints.items():
-        mixed = bool(layouts["blocked"])
-        fit = layouts["blocked"] if mixed else layouts["uniform"]
+        mixed = len(families) > 1
+        fit = layouts["blocked"] + layouts["uniform"]
         require(fit and (not mixed or len(layouts["alternating"])==1), "missing warm or held-out placement")
         if mixed:
             held = layouts["alternating"]

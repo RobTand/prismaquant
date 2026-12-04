@@ -13,9 +13,12 @@ from .pact_campaign_live import worker
 
 
 def serving_options(plan, spec):
-    options = dict(spec.get("engine_options", {}))
+    pinned = plan.get("engine_options", {})
+    options = pinned | spec.get("engine_options", {})
+    require(all(options[k] == v for k, v in pinned.items()), "engine option differs from the plan")
     require(options.keys() <= {"max_model_len", "max_num_seqs", "max_num_batched_tokens",
-                               "gpu_memory_utilization", "kv_cache_memory_bytes"}, "unknown campaign engine option")
+                               "gpu_memory_utilization", "kv_cache_memory_bytes", "language_model_only",
+                               "moe_backend", "load_format", "safetensors_load_strategy"}, "unknown campaign engine option")
     return dict(options, model=spec["checkpoint"], dtype="bfloat16", enforce_eager=True,
         tensor_parallel_size=plan["tensor_parallel"], distributed_executor_backend="mp" if plan["tensor_parallel"] > 1 else "uni",
         skip_tokenizer_init=True, enable_prefix_caching=False, async_scheduling=False, enable_chunked_prefill=False,
@@ -38,7 +41,12 @@ def measure_arm(stage, spec, base, output):
     require_pinned_tessera_runtime(runtime_pin)
     require(os.environ["TESSERA_GIT"] == runtime_pin.commit and os.environ["TESSERA_SERVE_MODE"] == "resident"
             and spec["image"].endswith("@" + os.environ["PACT_IMAGE_DIGEST"]), "different runtime or serving image")
-    runtime = dict(tp=plan["tensor_parallel"], image_digest=os.environ["PACT_IMAGE_DIGEST"],
+    options = serving_options(plan, spec)
+    flags = {k: os.environ.get(k, "unset") for k in ("TESSERA_DENSE_FUSED", "TESSERA_FUSED_E4M3_MMA",
+             "VLLM_ENABLE_V1_MULTIPROCESSING", "VLLM_PLUGINS")}
+    flags["engine_options"] = codec.encoded({k: v for k, v in options.items() if k != "model"}).decode()
+    from importlib.metadata import version
+    runtime = dict(packages={k:version(k) for k in ("vllm", "torch", "transformers")}, flags=flags, tp=plan["tensor_parallel"], image_digest=os.environ["PACT_IMAGE_DIGEST"],
         execution_mode="eager", tessera_commit=runtime_pin.commit, contract_sha256=runtime_pin.contract_sha256,
         decode_once=os.environ.get("TESSERA_E4M3_DECODE_ONCE", "unset"))
     kind = spec.get("kind")
@@ -66,7 +74,7 @@ def measure_arm(stage, spec, base, output):
         columns, = {cols for _, cols in geometry}
         info["local_shape"] = sum(rows for rows, _ in geometry), columns
     names = {name: plan["runtime_modules"][name] for name in modules}
-    llm = LLM(**serving_options(plan,spec))
+    llm = LLM(**options)
     degree = plan["tensor_parallel"]
     require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
     labels = [{m: (f"rank{r}/" if r else "") + f"{v['format']}/{m}" for m,v in modules.items()} for r in range(degree)]
@@ -105,15 +113,14 @@ def measure_arm(stage, spec, base, output):
         records = [{} for _ in ranks]
         times = [{} for _ in ranks]
         trials = [[] for _ in ranks]
-        by_name = {b["module"]: b for b in topo["blocks"]}
         for phase, coords in spec["phases"].items():
             windows, length = coords["windows"], coords["context_length"]
             require(windows and 0 < length <= ids.shape[1] and min(windows) >= 0 and max(windows) < len(ids),
                     "phase exceeds available calibration windows")
             prompts = ids[windows,:length].tolist()
             routes = {}
-            for name in plan["stacks"].keys() & by_name.keys():
-                prefix = f"{split}.layers.{by_name[name]['layer_index']}."
+            for name, layout in plan["stacks"].items():
+                prefix = f"{split}.layers.{layout['layer']}."
                 routes[name] = [traces[prefix+k][windows,:length].flatten(0,1).tolist() for k in ("topk_ids", "topk_weights")]
             captured, _ = forward(prompts, mode="capture", routes=routes)
             order = captured[0]["order"]
@@ -146,6 +153,7 @@ def measure_arm(stage, spec, base, output):
                 records[r][phase] = captured[r]["records"]
                 times[r][phase] = {m:dict(mean_ms=mean(values)) for m,values in draws[r].items()}
         inventories = call("inventory", labels=labels)
+        extensions = call("extensions")
         wire = {m:info["container_bytes"] for m,info in modules.items()}
         for r in ranks:
             operators = {}
@@ -156,7 +164,7 @@ def measure_arm(stage, spec, base, output):
                     role_order=info["member_order"], role_rows=[p["rows"] for p in roles], columns=info["cols"],
                     reference_rungs=[p["q256"] for p in roles], alias=m,
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})
-            census = dict(**inventories[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
+            census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
                 wire_container_bytes=wire, isolated=times[r], launch_records=records[r], runtime=runtime)
             if degree > 1:

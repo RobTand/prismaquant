@@ -88,7 +88,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
     order = ["qkv", "out"]
     scope = receipt_fixture(tmp_path, ranks=2)["scope"] | {"fixed_launches": {"decode": []}}
     topo = put("topology.json",dict(blocks=[dict(module=n) for n in order]))
-    plan = put("plan.json",dict(tensor_parallel=2,topology_sha256=topo["sha256"]))
+    plan = put("plan.json",dict(tensor_parallel=2,topology_sha256=topo["sha256"],stacks={}))
     fit, gate = put("fit", [17]), put("gate", [23])
     manifest = put("manifest", {"modules":{}})
     refs = dict(manifest=manifest, census=[], trials=[])
@@ -102,7 +102,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
             if n != "norm":
                 ops[key] = op_row(BF,n,[n],[1024],rank=rank) | {"launches":{"decode":["bf16.kernel","resident"]}}
             backings.append(dict(rank=rank,backing=n,byte_count=size,owners=[dict(operator=key,module=n,tensor="weight")]))
-        census = dict(arm="uniform",rank=rank,runtime=dict(image_digest=scope["runtime_image_digest"],tp=2,
+        census = dict(arm="uniform",rank=rank,native_extensions={"bf16.so":"6"*64},runtime=dict(packages={"vllm":"fixture"},image_digest=scope["runtime_image_digest"],tp=2,flags={},
             tessera_commit=scope["tessera_commit"],contract_sha256=scope["contract_sha256"],decode_once="0",execution_mode="eager"),
             placement=dict(layout="uniform"),isolated_stream_prime_cycles=2000,measurement=inputs,
             checkpoint_manifest_sha256=manifest["sha256"],resident_cuda_bytes=229+2*rank,
@@ -118,7 +118,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
                                     joined=dict(out=x+1.5+rank/8+delta),whole=x+1.75+rank/4+delta)
             samples.append(sample)
         refs["trials"].append(put(f"t{rank}",dict(prime_cycles=2000,measurement=inputs,rows=samples)))
-    spec = dict(plan_inputs=plan, topology=topo,fit_ids=fit,gate_ids=gate,scope=scope,arms=dict(uniform=refs))
+    spec = dict(plan_inputs=plan, topology=topo,fit_ids=fit,gate_ids=gate,
+                source_files=put("files", {"model.safetensors":"1"*64}), scope={"checkpoint_kind":"operator_fixture"},arms=dict(uniform=refs))
     out = tmp_path/"result"
     assemble_stage2(spec,tmp_path,out)
     receipt = campaign_json((out/"commingling_penalties.json").read_bytes())
@@ -126,6 +127,9 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
     assert [row["price"]["admitted_ticks"] for row in receipt["checkpoint_rows"]] == [375_000]
     assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == [
         (0,8),(0,100),(0,121),(1,8),(1,101),(1,122)]
+    with pytest.raises(ValueError, match="runtime_image_digest differs"):
+        assemble_stage2(spec | {"scope": spec["scope"] | {"runtime_image_digest": "sha256:"+"f"*64}},
+                        tmp_path, tmp_path/"wrong-image")
     damaged = campaign_json((tmp_path/"t1").read_bytes()) | {"prime_cycles":0}
     refs["trials"][1] = put("unprimed",damaged)
     with pytest.raises(ValueError, match="stream prime"):
@@ -210,6 +214,9 @@ def test_native_expert_routes_and_weights_retain_the_input_split():
                             {"fit": torch.tensor([[2, 3], [4, 5]]), "gate": torch.tensor([[1, 6]])})
     assert traces["fit.layers.7.topk_ids"].tolist() == [[[2], [0]], [[1], [2]]]
     assert traces["gate.layers.7.topk_weights"].tolist() == [[[.125], [.75]]]
+    from prismaquant.pact_campaign_receipt import fit_histogram
+    assert fit_histogram({"stacks": {"moe": {"layer": 7, "experts": 4}}}, traces, torch.tensor([[2,3],[4,5]])) == {
+        "7/0": 1, "7/1": 1, "7/2": 2, "7/3": 0}
 
 
 def test_teacher_mount_and_split_tensor_contents(tmp_path):
