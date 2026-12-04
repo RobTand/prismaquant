@@ -1204,8 +1204,9 @@ Queue admission requires a successful `prequeue` commit status on the original
 PR head. `tools/ci/prequeue.py` fetches `origin/main` and runs the Remote Bazel
 planner on that head and its merge base with `origin/main`. It refuses any other
 `--base`, because a later ancestor would select fewer tests. It runs the planned
-amd64 targets uncached on BuildBuddy (`--noremote_accept_cached`, with the gate's test flags, so the fresh result
-is written to the remote action cache that the queue gate reads) and runs the full amd64 hosted exception
+amd64 targets uncached on BuildBuddy (`--noremote_accept_cached`, with the
+gate's test flags, so the fresh result is written to the remote action cache
+that the queue gate reads) and runs the full amd64 hosted exception
 assignment. It records both verdicts in a receipt with the base and head SHAs,
 and the status description names the tested `base..head` range. `prequeue` is
 BuildBuddy evidence that the PR author runs. The batch draft's own `gate`
