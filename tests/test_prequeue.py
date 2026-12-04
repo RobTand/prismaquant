@@ -149,3 +149,25 @@ def test_status_names_the_tested_range(monkeypatch, capsys):
     assert capsys.readouterr().out == 'Dry run: prequeue = failure (PrismaQuant merge gate selection 0123456789ab..fedcba987654)\n'
     assert len(posted) == 1
 
+
+def test_cached_bazel_result_fails_prequeue():
+    import json
+
+    from tools.ci import bazel_gate, prequeue
+
+    base, head, label = 'b' * 40, 'a' * 40, '//tests:test_a'
+
+    def receipt(second_cached):
+        def result(shard, cached):
+            return {'id': {'testResult': {'label': label, 'shard': shard}},
+                    'testResult': {'status': 'PASSED', 'executionInfo': {'cachedRemotely': cached}}}
+        events = [{'id': {'started': {}}, 'started': {'uuid': 'invocation'}}, result(0, False), result(1, second_cached),
+                  {'id': {'testSummary': {'label': label}}, 'testSummary': {'overallStatus': 'PASSED'}}]
+        run = bazel_gate.bep_run('\n'.join(map(json.dumps, events)), returncode=0)
+        return {**run, 'head': head}
+
+    assert prequeue.prequeue_result_passed(receipt(False), 'test', [label], base, head)
+    # The label also has a fresh shard, so only the cached shard can fail the run.
+    cached = receipt(True)
+    assert (cached['cached_labels'], cached['executed_by_label']) == ([label], {label: 1})
+    assert not prequeue.prequeue_result_passed(cached, 'test', [label], base, head)

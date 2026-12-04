@@ -44734,6 +44734,7 @@ pq_py_library(
     ],
     deps = [
         "//:tools/__init__",
+        "//:tools/ci/bazel_gate",
         "//:tools/ci/bbrun",
         "//:tools/ci/prequeue",
     ],
