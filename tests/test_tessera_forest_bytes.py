@@ -248,7 +248,7 @@ def test_every_realisable_rung_of_every_family_prices_what_tessera_prices(monkey
     The encoder tests separately check the research recipe. No comparison
     grants a serving cell or a tensor-parallel receipt.
     """
-    from prismaquant.tessera_menu import menu_families
+    from prismaquant.tessera_wire_plan import menu_families
     from tessera import layout
 
     # The control calculator repeats this scalar operation for each column.

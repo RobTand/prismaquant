@@ -93,7 +93,7 @@ loader refuses a unit that fails it, so a producer that selected such a unit
 would ship bytes whose serve substitutes or refuses.  This reader parses the
 predicate closed at Tessera's own vocabulary (:func:`parse_lane_claim`) and
 :func:`cell_lane_admits` decides it for a cell -- by handing THIS producer's
-planned wire (``tessera_render.planned_wire_facts``) to Tessera's own
+planned wire (``tessera_wire_plan.planned_wire_facts``) to Tessera's own
 decision core (``tessera.metadata.decide_lane_requirements``).  The
 rule has one home and it is not in this repository; what lives here is the
 facts and the refusal.  A lane launch is made only at a rung the lane admits:
@@ -143,12 +143,14 @@ from __future__ import annotations
 
 import json
 import re
+from copy import deepcopy
+from functools import cached_property, lru_cache
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping, Protocol, Sequence
 
 from . import record_fields
-from .digests import canonical_json_sha256
+from .digests import bytes_sha256hex, canonical_json_sha256
 from .activation_operators import (
     FAMILY_ACTIVATIONS as _FAMILY_ACTIVATIONS, candidate_activation, weight_format,
 )
@@ -1988,7 +1990,7 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
     (``native_extensions[].lane.requires``) and owns the decision
     (``tessera.metadata.decide_lane_requirements``, the one home its
     loader, its byte-side report and its plan-time gate all call); this
-    function supplies the FACTS -- ``tessera_render.planned_wire_facts``, the
+    function supplies the FACTS -- ``tessera_wire_plan.planned_wire_facts``, the
     wire this producer will encode for the cell's family at this rung, read
     off the same recipe and decoration the render encodes with -- and turns
     the refusals into a reason that names the cell, the lane and the launch.
@@ -2044,11 +2046,11 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
         return False, (
             f"{head(claims[0])} cannot be decided against: the unit's rung was "
             "not read, and the lane reads a rate set that depends on it"), ()
-    from . import tessera_render
+    from .tessera_wire_plan import planned_wire_facts
     from .tessera_formats import TesseraFormatError
 
     try:
-        facts = tessera_render.planned_wire_facts(
+        facts = planned_wire_facts(
             family, int(rate_q256), structure=getattr(cell, "structure", None))
     except TesseraFormatError as exc:
         return False, (
@@ -3570,6 +3572,63 @@ def eligibility_table_from_contract(
         contract_version=contract_version)
 
 
+def _copy_lane_view(value, cells):
+    # Parsed rate tuples contain only integers, tuples and None.
+    memo = {id(rates): rates for cell in cells for rates in (
+        cell.rungs, cell.rungs_q256, cell.covered_rungs_q256,
+        cell.run_tables, cell.launch_rungs_q256, cell.launch_covered_rungs_q256,
+    )}
+    return deepcopy(value, memo)
+
+
+@dataclass(frozen=True)
+class LaneContractSnapshot:
+    """Lane facts and published formats from one capture of the contract."""
+
+    raw: bytes
+    path: str
+
+    @cached_property
+    def sha256(self) -> str:
+        return bytes_sha256hex(self.raw)
+
+    @cached_property
+    def _payload(self) -> Mapping[str, Any]:
+        return json.loads(self.raw)
+
+    @cached_property
+    def _eligibility(self) -> EligibilityTable:
+        version = str(self._payload.get("versions", {}).get("tessera", ""))
+        return eligibility_table_from_contract(
+            self._payload, version=version, commit="", sha256=self.sha256,
+            path=self.path)
+
+    @property
+    def eligibility(self) -> EligibilityTable:
+        """A query's own lane facts, including requirement and platform maps."""
+        return _copy_lane_view(self._eligibility, self._eligibility.cells)
+
+    @cached_property
+    def _format_rows(self) -> dict[str, dict[str, Any]]:
+        return {
+            str(entry["family"]): dict(entry)
+            for entry in self._payload.get("formats", ())
+            if isinstance(entry, Mapping) and entry.get("family")
+        }
+
+    @property
+    def published_formats(self) -> dict[str, dict[str, Any]]:
+        """A query's own JSON-shaped format rows, without cached list aliases."""
+        return deepcopy(self._format_rows)
+
+    @classmethod
+    @lru_cache(maxsize=8)
+    def from_bytes(cls, raw: bytes, path: str):
+        snapshot = cls(raw, path)
+        snapshot._payload  # Report invalid JSON at the read boundary.
+        return snapshot
+
+
 def load_eligibility_table(
     version: str | None = None,
     *,
@@ -3610,9 +3669,8 @@ def load_eligibility_table(
             ),
         )
 
-    from .tessera_runtime_contract import read_runtime_snapshot
     try:
-        snapshot = read_runtime_snapshot(path)
+        snapshot = LaneContractSnapshot.from_bytes(path.read_bytes(), str(path))
     except (OSError, json.JSONDecodeError) as exc:
         raise LaneEligibilityError(
             f"cannot read {path}: {exc}") from exc
@@ -3641,8 +3699,7 @@ def load_published_formats(
     path = Path(contract_path) if contract_path is not None else None
     if path is None or not path.exists():
         return {}
-    from .tessera_runtime_contract import read_runtime_snapshot
-    return read_runtime_snapshot(path).published_formats
+    return LaneContractSnapshot.from_bytes(path.read_bytes(), str(path)).published_formats
 
 
 def _name_prefix(entry: Mapping[str, Any]) -> str:

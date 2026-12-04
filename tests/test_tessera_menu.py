@@ -14,6 +14,7 @@ afterwards are the exact ones (dominance, never a hull), and pin that a menu
 with no Tessera rung on it behaves exactly as it did before any of this
 existed.
 """
+from prismaquant import tessera_formats, tessera_wire_plan
 import hashlib
 import json
 from fractions import Fraction
@@ -133,7 +134,7 @@ def test_families_are_the_serialisable_set_tessera_declares():
 
     expected = []
     for base in sorted(_HARDWARE_BASES):
-        for arity in range(1, tm._MAX_ARITY_SEARCH + 1):
+        for arity in range(1, tessera_formats._MAX_ARITY_SEARCH + 1):
             try:
                 spec = tessera_family(base, arity)
             except TesseraFormatError:
@@ -141,7 +142,7 @@ def test_families_are_the_serialisable_set_tessera_declares():
             if grid_digest(spec.payload_grid()) in SERIALISABLE_GRIDS:
                 expected.append(spec.name)
 
-    names = sorted(f.name for f in tm.menu_families())
+    names = sorted(f.name for f in tessera_wire_plan.menu_families())
     assert names == sorted(expected), (names, sorted(expected))
     # Non-vacuity: an emptied menu and an emptied crossing would agree.
     assert len(names) >= 2, names
@@ -153,7 +154,7 @@ def test_families_are_the_serialisable_set_tessera_declares():
     # this gate's -- that is what the attested-menu tests below read.
     from prismaquant.tessera_formats import realisable_rungs
 
-    for family in tm.menu_families():
+    for family in tessera_wire_plan.menu_families():
         assert family.base in _HARDWARE_BASES, family.name
         assert grid_digest(family.payload_grid()) in SERIALISABLE_GRIDS, family.name
         assert len(realisable_rungs(family)) >= 1, family.name
@@ -320,7 +321,7 @@ def test_tp_degree_is_a_per_unit_legality_input_and_knows_the_direction():
 
 def test_tp_shape_refuses_a_fractional_output_shard_without_changes():
     shape = [15, 24]
-    with pytest.raises(tm.TesseraMenuError) as exc:
+    with pytest.raises(tessera_wire_plan.TesseraMenuError) as exc:
         tm.shard_shape(shape, tp_degree=2, parallel_kind=tm.PARALLEL_COLUMN)
     assert str(exc.value) == "shape (15, 24) is not divisible by tp_degree 2 on the column-parallel axis"
     assert shape == [15, 24]
@@ -346,7 +347,7 @@ def test_w_n_le_a_compares_the_body_rate_not_the_bytes_on_disk():
     A4 menu the day the forest was charged (#126): every family's cap rung
     would leave its own route the same way.
     """
-    fam = next(f for f in tm.menu_families() if f.name == "TESSERA_E2M1_K1")
+    fam = next(f for f in tessera_wire_plan.menu_families() if f.name == "TESSERA_E2M1_K1")
     rungs = tm.expand_tessera_menu(
         SHAPE, mode=tm.MENU_RESEARCH, families=[fam], max_act_bits=2,
     )
@@ -1033,7 +1034,7 @@ def test_research_menu_is_dense_and_stamps_its_status(research_menu):
 
 
 def test_menu_mode_refuses_an_unknown_spelling():
-    with pytest.raises(tm.TesseraMenuError):
+    with pytest.raises(tessera_wire_plan.TesseraMenuError):
         tm.menu_mode("sortof")
 
 
@@ -1460,11 +1461,11 @@ def _menu_memos():
 def test_the_menu_rung_count_is_asked_of_the_families_not_listed(menu_passes):
     expected = sum(
         spec.mathematical_q256_bounds[1] - spec.mathematical_q256_bounds[0] + 1
-        for spec in tm.menu_families()
+        for spec in tessera_wire_plan.menu_families()
     )
-    assert tm.menu_rungs_per_shape() == expected
+    assert tessera_wire_plan.menu_rungs_per_shape() == expected
     _, cold, _ = menu_passes
-    assert 0 < cold.misses <= tm.menu_rungs_per_shape()
+    assert 0 < cold.misses <= tessera_wire_plan.menu_rungs_per_shape()
 
 
 def test_every_menu_memo_survives_one_shapes_widest_menu(monkeypatch):
@@ -1474,7 +1475,7 @@ def test_every_menu_memo_survives_one_shapes_widest_menu(monkeypatch):
     entries while that shape is still being priced, which is tessera#46
     exactly: 6764 rungs into a 4096-entry memo, cold 10.06 s and warm 9.958 s.
     """
-    floor = tm.menu_rungs_per_shape()
+    floor = tessera_wire_plan.menu_rungs_per_shape()
     for name, memo in _menu_memos().items():
         assert memo.cache_info().maxsize >= floor, (
             f"{name} holds {memo.cache_info().maxsize} entries against a "
@@ -1484,16 +1485,16 @@ def test_every_menu_memo_survives_one_shapes_widest_menu(monkeypatch):
     # number of shapes and at least one, so no setting of the knob can put it
     # under a shape.
     for shapes in ("1", "3", "25", "512"):
-        monkeypatch.setenv(tm.MENU_CACHE_SHAPES_ENV, shapes)
-        assert tm.menu_cache_bound() == floor * int(shapes)
-        assert tm.menu_cache_bound() >= floor
+        monkeypatch.setenv(tessera_wire_plan.MENU_CACHE_SHAPES_ENV, shapes)
+        assert tessera_wire_plan.menu_cache_bound() == floor * int(shapes)
+        assert tessera_wire_plan.menu_cache_bound() >= floor
     for refused in ("0", "-4", "", "  ", "lots", "1.5"):
-        monkeypatch.setenv(tm.MENU_CACHE_SHAPES_ENV, refused)
+        monkeypatch.setenv(tessera_wire_plan.MENU_CACHE_SHAPES_ENV, refused)
         if refused.strip() == "":
-            assert tm.menu_cache_shapes() == tm.DEFAULT_MENU_CACHE_SHAPES
+            assert tessera_wire_plan.menu_cache_shapes() == tessera_wire_plan.DEFAULT_MENU_CACHE_SHAPES
             continue
-        with pytest.raises(tm.TesseraMenuError):
-            tm.menu_cache_shapes()
+        with pytest.raises(tessera_wire_plan.TesseraMenuError):
+            tessera_wire_plan.menu_cache_shapes()
 
 
 @pytest.fixture(scope="module")
@@ -1524,7 +1525,7 @@ def test_the_geometry_memo_is_keyed_by_family_name_not_by_the_family():
     answer and disagree on the key -- which halves the hit rate against a bound
     that was sized in rungs, without changing a single number.
     """
-    spec = tm.menu_families()[0]
+    spec = tessera_wire_plan.menu_families()[0]
     lo, _hi = spec.mathematical_q256_bounds
     tm._shard_geometry.cache_clear()
     by_name = tm._shard_geometry(spec.name, lo, 2048, 1024)
@@ -1532,7 +1533,7 @@ def test_the_geometry_memo_is_keyed_by_family_name_not_by_the_family():
     assert after_one.misses == 1 and after_one.currsize == 1
     assert tm._shard_geometry(spec.name, lo, 2048, 1024) is by_name
     assert tm._shard_geometry.cache_info().hits == 1
-    with pytest.raises(tm.TesseraMenuError):
+    with pytest.raises(tessera_wire_plan.TesseraMenuError):
         tm._shard_geometry(spec, lo, 2048, 1024)
 
 
@@ -1658,7 +1659,7 @@ def test_readable_menu_sits_between_attested_and_research(monkeypatch):
     """
     _synthetic_contract(monkeypatch, reader=(1024, 1200), attested=(1024,))
     families = tuple(
-        f for f in tm.menu_families() if f.name == "TESSERA_E4M3_K1")
+        f for f in tessera_wire_plan.menu_families() if f.name == "TESSERA_E4M3_K1")
     assert families, "the fixture family must be on the menu"
 
     def names(mode):
@@ -1676,7 +1677,7 @@ def test_readable_menu_sits_between_attested_and_research(monkeypatch):
 def test_menu_mode_accepts_the_third_spelling_and_still_refuses_others():
     assert tm.menu_mode("readable") == tm.MENU_READABLE
     assert tm.MENU_READABLE in tm.MENU_MODES
-    with pytest.raises(tm.TesseraMenuError) as excinfo:
+    with pytest.raises(tessera_wire_plan.TesseraMenuError) as excinfo:
         tm.menu_mode("decodable")
     assert "readable" in str(excinfo.value)
 

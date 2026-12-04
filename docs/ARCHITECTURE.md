@@ -6131,7 +6131,7 @@ A8 traces (`tests/fixtures/tessera_route_trace_union/`, see its
 Re-stamped 2026-09-28 (PQ #1618, `claude/pq-1618-routed-rates`): the lane
 roster mirror learns Tessera v45's structure-scoped `column_rates_routed_moe`
 requirement. `lane_eligibility.parse_lane_claim` reads it (an ascending subset
-of `column_rates`), `tessera_render.planned_wire_facts` states the unit's
+of `column_rates`), `tessera_wire_plan.planned_wire_facts` states the unit's
 structure from the eligibility cell, and Tessera's decision core decides it for
 `routed_moe` units only; a unit with no structure fact is refused by name. No
 pipeline default, stage, format or ship gate changes and the Tessera pin does
@@ -20184,7 +20184,7 @@ requires}`, the predicate its kernel gates on; the reader parses it closed
 (`lane_eligibility.parse_lane_claim`), binds every `extension::symbol`
 launch a cell names to that extension's lane, and at every admission leg
 (menu, dev pin, export) decides it over the wire THIS producer plans at the
-rung (`tessera_render.planned_wire_facts`) by calling Tessera's own
+rung (`tessera_wire_plan.planned_wire_facts`) by calling Tessera's own
 `tessera.serving.scheme.decide_lane_requirements` — the rule's one home;
 nothing here restates it. Nothing on the pinned table is refused by it today
 (only the two streamed dense E4M3 cells launch through the window-GEMV lane,
@@ -21677,7 +21677,7 @@ described, not only where the defect was found.
 Re-stamped (2026-09-03, `claude/pq134-memo-key-space`) for the **rung-keyed
 memo bounds** (§4.10; RobTand/prismaquant#134). The two memos next to the ones
 below were sized by round numbers against the wrong space:
-`tessera_render.tessera_rung_is_serialisable` at 4096 and
+`tessera_wire_plan.tessera_rung_is_serialisable` at 4096 and
 `tessera_formats._recipe_for` at 512, both keyed on a rung of *any* family a
 name can name -- 13,068 over the twelve `enumerate_grid_space()` builds, not
 the 6916 of the four the menu admits. Measured before: the serialisable memo
@@ -26412,7 +26412,7 @@ Bresenham schedule — so "which rungs are on the menu" is a question with a
 per-unit answer in the thousands, not a comma-separated string. This section is
 the seam that lets the production allocator ask it.
 
-**The four families, and why not five.** `tessera_menu.menu_families()` asks
+**The four families, and why not five.** `tessera_wire_plan.menu_families()` asks
 Tessera, and gets `TESSERA_BF16_K1`, `TESSERA_E2M1_K1`, `TESSERA_E2M1_K2`,
 `TESSERA_E4M3_K1`. E2M1 arity 2 exists because it fills the rungs between arity
 1's and is what makes 4.0 bpp addressable at all.
@@ -26445,7 +26445,7 @@ message re-raised as a `TesseraFormatError`.
 
 **One map, not two.** Admitting the base to `tessera_formats._HARDWARE_BASES`
 made the family namable, priceable and enumerable, and left it *unallocatable*:
-`tessera_render._grid_for` held a second base→grid map, still listing E2M1 and
+The old grid resolver held a second base→grid map, still listing E2M1 and
 E4M3 only, so it called BF16 a free Lloyd-Max base —
 `tessera_rung_is_serialisable` went False, `_producer_eligible` went False, and
 the menu dropped every rung of the family in **both** modes while nothing
@@ -26500,7 +26500,7 @@ an `lru_cache` sized 64 against menus of thousands of names, so the cache
 thrashed and one 2048x1024 unit's **attested** menu -- which then drops every
 BF16 rung as unattested -- went from 0.19 s to 52 s. A profile put 234.0 of
 234.5 s in `grid_digest`: 6916 calls at 34 ms, computing an answer that cannot
-vary with the rate. `tessera_render.family_grid_is_serialisable` now asks it of
+vary with the rate. `tessera_wire_plan.family_grid_is_serialisable` now asks it of
 the family, and `menu_families` reads the same predicate instead of digesting
 again; the attested menu costs 0.082 s, below where it started. The guard counts
 digest calls rather than seconds, because the defect is a quantity of work and a
@@ -26523,7 +26523,7 @@ pins, reading `maxsize` off the live memo instead of restating a number.
 
 **A rung-keyed memo is sized over the grid space, which is not the menu.** Two
 more memos on the same call graph are keyed on a *rung* rather than on a
-(rung, shape): `tessera_render.tessera_rung_is_serialisable` on the full format
+(rung, shape): `tessera_wire_plan.tessera_rung_is_serialisable` on the full format
 name, and `tessera_formats._recipe_for` on `(base, base_size, arity, rung)`.
 Both carried round numbers -- 4096 and 512 -- and the count that bounds them is
 **not** `menu_rungs_per_shape()`. A name is admitted by
@@ -26553,8 +26553,8 @@ is the reuse these two exist for -- their answers are shape-independent and
 over 25 distinct shapes asks the same 6916 names ~37,861 times.
 
 The lazy-sizing mechanism now lives once, in the leaf module
-(`tessera_formats.lazily_sized_cache`); `menu_scaled_cache` is the *bound*,
-which is the part only the menu knows. A bound that asks the memo it is sizing
+(`tessera_formats.lazily_sized_cache`); `tessera_wire_plan.menu_scaled_cache`
+supplies the *bound* computed from the wire planner's menu families. A bound that asks the memo it is sizing
 is refused rather than answered uncached, because that is a design error in the
 bound and a fallback would hide it.
 
@@ -26632,7 +26632,7 @@ each is a separate function so a refusal names which one:
 
 | Gate | Function | Question |
 |---|---|---|
-| wire | `tessera_render.tessera_rung_is_serialisable` | can these bytes be written at all? |
+| wire | `tessera_wire_plan.tessera_rung_is_serialisable` | can these bytes be written at all? |
 | shape + TP | `tessera_menu.tessera_shape_legal` / `tessera_tp_legal` | does the rung tile the shard each rank will hold? |
 | route | `tessera_menu.route_admission` | does a pinned runtime execute it? |
 
@@ -28886,7 +28886,7 @@ all five checks below pass, each independently refusing on failure:
    A cell's `executes` names a lane launch only for the rungs the ATTESTED
    wire stamp reaches, and that stamp is not this producer's plan.
    `lane_eligibility.cell_lane_admits(cell, rung, table.lanes)` therefore
-   reads the plan off `tessera_render.planned_wire_facts(family, rung, structure=...)` — the
+   reads the plan off `tessera_wire_plan.planned_wire_facts(family, rung, structure=...)` — the
    rate set (`tessera.grammar.rate_set` over the family's root and cap), the
    recipe's window width, body and plane, and the render's own decoration
    constants (`TESSERA_PLANNED_ROTATION / _DIAGONALS / _RELEASE_OVERRIDES`,
@@ -32720,8 +32720,9 @@ plus a plugin module.
 
 Pure metadata callers read lane JSON through `lane_declarations`.
 The Tessera lane expands priced menu tokens. `joint_served_activation` verifies
-the selected static scales. These dependencies split the 21-module Tessera
-cycle into groups of seven and six (#5767).
+the selected static scales. The pin reader and wire planner supply lane eligibility.
+The runtime contract adds admission data. Footprint, menu, and render consume these libraries in that order.
+The remaining import cycles contain six, five, and three modules (#5773).
 
 - **Declared as data** (`lane_specs/<lane>.json`): `plugin`, the dotted
   module that holds the lane's hooks; `format_families`, each with an `id`, a
@@ -33198,11 +33199,13 @@ batch, at `q256 = 1792`) and its `serve_image` is no longer `null`, while
 table rather than leading it: **the RDNA3.5 lane is Tessera-16 WnA16 only.**
 
 Three consequences, each in code rather than here. `tessera_serving_route(...,
-target_platform=...)` answers `unbacked` for a family whose entry is `null` and
-is byte-identical to the blind route otherwise, and `platform_backs` replaced a
-`min_capability_sm` regex that parsed a capability out of the *string*
-`"sm_121"` — an assertion about a runtime, which principle 14 does not allow
-(`tessera_formats.py`, `tessera_allocator.py::_capability_gate`). A platform the
+target_platform=..., table=...)` reads the supplied `EligibilityTable` (refusing
+`table=None` with `ValueError`), answers `unbacked` for a family whose entry is
+`null`, and is byte-identical to the blind route otherwise; `platform_backs`
+queries the pinned contract and replaced a `min_capability_sm` regex that parsed
+a capability out of the *string* `"sm_121"` — an assertion about a runtime,
+which principle 14 does not allow (`tessera_formats.py`,
+`tessera_runtime_contract.py`, `tessera_allocator.py::_capability_gate`). A platform the
 contract does not mention is a third state, `unstated`, and fails closed
 separately from `null`: silence is not permission. And the lane spec's
 `served_activation_quantization.executes_by_platform` is derived from
