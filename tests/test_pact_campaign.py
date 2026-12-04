@@ -638,14 +638,19 @@ def test_packed_cotangent_is_checked_after_splitting():
 
 
 def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
+    from prismaquant.pact_campaign_select import uniform_control_standing
     from prismaquant.select_validated_frontier import main
     source = tmp_path/"reference.json"
-    source.write_text('{"q":"TESSERA_E4M3_K1_R1088","moe":"TESSERA_E4M3_K1_R896"}')
+    assignment = {"q": "TESSERA_E4M3_K1_R1088"}
+    source.write_bytes(codec.encoded(assignment))
     from prismaquant.footprint import assignment_serialization_sha256
-    digest = assignment_serialization_sha256(campaign_json(source.read_bytes()))
+    digest = assignment_serialization_sha256(assignment)
+    served = set(assignment.values())
+    assert uniform_control_standing(served, list(served), historical=False, name="reference") == {}
+    standing = uniform_control_standing(served, ["TESSERA_E4M3_K1_R896"], historical=False, name="reference")
     validation=write(tmp_path,"validation",codec.encoded({"results":[dict(label="reference",path=str(source),
-        assignment_sha256=digest,bpp=4.0,kl=.1,comparison_only=True)]}))
-    with pytest.raises(ValueError, match="mixed reference"):
+        assignment_sha256=digest,bpp=4.0,kl=.1,**standing)]}))
+    with pytest.raises(ValueError, match="comparison-only control"):
         main(["--validation-json",str(tmp_path/validation["path"]),"--mode","best-kl",
               "--output-layer-config",str(tmp_path/"selected"),"--output-assignment",str(tmp_path/"assignment"),
               "--output-summary",str(tmp_path/"summary")])
@@ -1288,14 +1293,34 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     from prismaquant import pact_campaign
     from prismaquant.commingling_receipt import ComminglingScope
     from prismaquant.pact_campaign_io import read_pin
-    from prismaquant.pact_campaign_prices import subset_priced_schedule
+    from prismaquant.pact_campaign_plan import build_campaign_plan
+    from prismaquant.pact_campaign_prices import assemble_prices, subset_priced_schedule
     from prismaquant.pact_campaign_report import compare_variant_frontiers, report_campaign
-    from prismaquant.pact_v2_binder import BlockOption, OperatorUse
+    from prismaquant.pact_v2_binder import BlockOption, OperatorUse, WorkloadCaps
     from tests.pact_v2_fixtures import BF, D, FP4, FP8, P, census_row, one_block, op_row, price, receipt_fixture
 
     monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+    with pytest.raises(TypeError, match="required"):
+        WorkloadCaps()
+    model = tmp_path / "model"
+    write(model, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
+                                                 num_hidden_layers=1, hidden_size=20, tie_word_embeddings=True)))
+    save_file({f"model.{name}.weight": torch.zeros(20, 20, dtype=torch.bfloat16)
+               for name in ("embed_tokens", "layers.0.self_attn.o_proj")}, model / "model.safetensors")
+    model_plan = tmp_path / "model-plan"
+    build_campaign_plan(dict(model="model", lane="tessera", tensor_parallel=1,
+                             candidate_formats={"dense": [BF + "_R1024"]}), tmp_path, model_plan)
+    plan_path = model_plan / "plan_inputs.json"
+    plan_pin = dict(path=str(plan_path), sha256=file_sha256hex(plan_path))
+    plan = read_pin(tmp_path, plan_pin)
+    assert (plan["quantizable_params"], plan["unquantizable_unique_params"], plan["total_unique_params"]) == (400, 400, 800)
+    topology = campaign_json((model_plan / "topology.json").read_bytes())
+    fixed = write(tmp_path, "fixed.json", codec.encoded(topology | {"fixed_wire_manifest": {"y": BF + "_R1024"}}))
+    with pytest.raises(ValueError, match="fixed Tessera frame y uses excluded format"):
+        assemble_prices(dict(topology=fixed, allowed_formats=[FP4 + "_R896"]), tmp_path, tmp_path / "prices", None, None)
     receipt = receipt_fixture(tmp_path)
     scope = receipt["scope"]
+    scope["profile_sha256"] = plan_pin["sha256"]
     scope["phases"] = scope["phases"] | {P: scope["phases"][P] | {"batch_size": scope["phases"][P]["M"]}}
     scope["tessera_e4m3_decode_once"] = "0"
     menu, records, catalog, b2, frames = [], [], {}, {}, {}
@@ -1312,7 +1337,7 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         menu.append(BlockOption({"x": fmt}, loss, wire, dict(zip((D, P), times)), (OperatorUse(key, "x", ("x",)),),
                                 None, (0,), (0,)))
         catalog[fmt] = {"x": {"blob_sha256": "a" * 64}}
-        b2[fmt] = {"wire_sha256": "b" * 64}
+        b2[fmt] = {"wire_sha256": "b" * 64, "b2": loss}
         frames[key] = dict(container_bytes=wire, projections={})
 
     scope_digest = ComminglingScope.parse(scope).digest()
@@ -1327,35 +1352,37 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     shared["sensitivity"] = [write(tmp_path, "b2.json", codec.encoded({"per_unit": {"x": b2}}))]
     full = list(catalog)
     universal = full[1:]
-    variants = {}
-    for name, allowed in (("blackwell", full), ("universal", universal)):
+    case = dict(workload=dict(unit="step", denominator=3, phases=[[1, 1], [2048, 2]], decode_only=True),
+                caps=dict(wire=None, resident=None, placement=None, latency_ms=None),
+                objective="workload_ms", max_loss_rel=2)
+
+    def edition(name, allowed, settings):
         output = tmp_path / name
-        plan = dict(fixed_source_bytes={"stock": 180}, total_unique_params=800)
-        plan_pin = write(output, "plan.json", codec.encoded(plan))
         priced_schedule = subset_priced_schedule(schedule, allowed)
         schedule_pin = write(output, "schedule.json", codec.encoded(priced_schedule))
-        inputs = shared | {"plan_inputs": plan_pin | {"path": str(output / plan_pin["path"])}, "allowed_formats": allowed}
+        inputs = shared | {"plan_inputs": plan_pin, "allowed_formats": allowed}
         prices = dict(scope_digest=scope_digest, inputs=inputs, input_directory=str(tmp_path), schedule=schedule_pin,
                       stock=[], fixed_frames={}, shared_bf16_bytes=0, quantizable_params=400, uniform_endpoints={},
                       members={"x": ["x"]}, frames=frames, cell_launch_agreement={}, decode_once="0", allowed_formats=allowed)
         price_pin = write(output, "prices.json", codec.encoded(prices))
-        case = dict(workload=dict(unit="step", denominator=3, phases=[[1, 1], [2048, 2]], decode_only=True),
-                    caps=dict(wire=None, resident=None, placement=None, latency_ms=None),
-                    objective="workload_ms", max_loss_rel=2)
-        pact_campaign.solve_campaign(shared | dict(schedule=schedule_pin, cases={"decode": case}, goal="frontier", limits={}),
+        pact_campaign.solve_campaign(shared | dict(schedule=schedule_pin, cases={"decode": settings}, goal="frontier", limits={}),
                                      tmp_path, output, schedule_base=output)
         solved = output / "stage3_frontier_summary.json"
         raw_solved = file_sha256hex(solved)
         frontier = campaign_json((output / "decode/frontier.json").read_bytes())
+        report_spec = dict(prices=price_pin, solved=dict(path=solved.name, sha256=raw_solved), track=name, summary_schema="test")
+        report_campaign(report_spec, output, output / "report")
+        files = {"prices": output / "prices.json", "summary": output / "report/stage3_frontier_summary.json"}
+        return {k: dict(path=str(p), sha256=file_sha256hex(p)) for k, p in files.items()}, frontier, report_spec
+
+    variants = {}
+    for name, allowed in (("blackwell", full), ("universal", universal)):
+        variants[name], frontier, report_spec = edition(name, allowed, case)
         expected = [(100, 3, 3), (200, 4, 1.5), (400, 1, 4)] if name == "blackwell" else [(200, 4, 1.5), (400, 1, 4)]
         assert sorted((p["wire_bytes"], p["loss"] / frontier["loss_scale"], p["workload_ticks"] / frontier["ticks_per_ms"])
                       for p in frontier["points"]) == expected
         selected = next(p for p in frontier["points"] if p["point_id"] == frontier["selected_point_id"])
         assert selected["assignment"] == {"x": (full[0] if name == "blackwell" else full[-1])}
-        report_spec = dict(prices=price_pin, solved=dict(path=solved.name, sha256=raw_solved), track=name, summary_schema="test")
-        report_campaign(report_spec, output, output / "report")
-        files = {"prices": output / "prices.json", "summary": output / "report/stage3_frontier_summary.json"}
-        variants[name] = {k: dict(path=str(p), sha256=file_sha256hex(p)) for k, p in files.items()}
 
     comparison = compare_variant_frontiers(variants, tmp_path)
     comparison_spec = tmp_path / "variants.json"
@@ -1364,7 +1391,7 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     assert (tmp_path / "comparison/variant_frontier_comparison.json").read_bytes() == codec.encoded(comparison)
     curve = comparison["variants"]["universal"]["cases"]["decode"]["pareto_curve"]
     assert [(p["payload_bpp"], p["whole_model_disk_bpp"], p["whole_model_resident_bpp"]) for p in curve] == [
-        (4, 3.8, 1.1), (8, 5.8, 1.5)]
+        (4, 10, 1.1), (8, 12, 1.5)]
     assert [p["marginal_loss_per_gb"] for p in curve] == [
         {"wire": None, "resident": None}, {"wire": 15_000_000, "resident": 75_000_000}]
     matched, _ = comparison["matched_resident_budgets"]["universal"]["blackwell"]["decode"]
@@ -1372,8 +1399,42 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     assert (matched["delta_surrogate_loss"], matched["delta_workload_latency_ms"]) == ("-1", "3/2")
     assert comparison["matched_resident_budgets"]["blackwell"]["universal"]["decode"][0]["matched_point_id"] is None
 
+    def compare_one(name, refs):
+        return compare_variant_frontiers({"blackwell": variants["blackwell"], name: refs}, tmp_path)
+
+    zero, _, _ = edition("zero", universal, case | {"max_loss_rel": None, "caps": case["caps"] | {"max_loss_rel": 0}})
+    absent, _, _ = edition("absent", universal, case | {"max_loss_rel": None})
+    too_small, infeasible, _ = edition("small", universal, case | {"caps": case["caps"] | {"wire": 1}})
+    assert infeasible["status"] == "infeasible" and infeasible["points"] == []
+    with pytest.raises(ValueError, match="small/decode: requires a complete, nonempty frontier"):
+        compare_one("small", too_small)
+    with pytest.raises(TypeError, match="required"):
+        edition("omitted", universal, case | {"caps": {}})
+    with pytest.raises(ValueError, match="zero: solve cases differ"):
+        compare_one("zero", zero)
+    with pytest.raises(ValueError, match="zero: solve cases differ"):
+        compare_variant_frontiers({"absent": absent, "zero": zero}, tmp_path)
+
     prices = read_pin(tmp_path, variants["universal"]["prices"])
     report = read_pin(tmp_path, variants["universal"]["summary"])
+    report_dir = Path(variants["universal"]["summary"]["path"]).parent
+    report_case = report["tracks"]["universal"]["cases"]["decode"]
+    report_case["pareto_curve"][0]["loss_ticks"] = -123
+    edited = write(report_dir, "edited-summary.json", codec.encoded(report)) | {"path": str(report_dir / "edited-summary.json")}
+    verified = compare_one("universal", variants["universal"] | {"summary": edited})
+    assert verified["variants"]["universal"]["cases"]["decode"]["pareto_curve"] == curve
+    output = tmp_path / "universal"
+    solve_doc = read_pin(output, report_spec["solved"])
+    frontier["points"][0]["loss"] = -123
+    solve_doc["cases"]["decode"]["frontier"] = write(output, "changed-frontier.json", codec.encoded(frontier))
+    changed = write(output, "changed-solve.json", codec.encoded(solve_doc))
+    with pytest.raises(ValueError, match="differs from pinned prices"):
+        report_campaign(report_spec | {"solved": changed}, output, output / "changed-report")
+    report_case["frontier"] = write(report_dir, "changed-frontier.json", codec.encoded(frontier))
+    changed = write(report_dir, "changed-summary.json", codec.encoded(report)) | {"path": str(report_dir / "changed-summary.json")}
+    with pytest.raises(ValueError, match="differs from pinned prices"):
+        compare_one("universal", variants["universal"] | {"summary": changed})
+
     for key in ("scope_digest", "receipt", "catalog", "sensitivity"):
         changed = {**shared, key: [{"sha256": "c" * 64}] if key == "sensitivity" else {"sha256": "c" * 64}}
         diff = ({"scope_digest": "c" * 64} if key == "scope_digest" else
@@ -1382,6 +1443,10 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         summary_pin = write(tmp_path, f"report-{key}.json", codec.encoded(report | diff | {"prices_sha256": price_pin["sha256"]}))
         with pytest.raises(ValueError, match="Stage 0-2 provenance differs"):
             compare_variant_frontiers(variants | {"universal": {"prices": price_pin, "summary": summary_pin}}, tmp_path)
+    receipt_path = tmp_path / shared["receipt"]["path"]
+    receipt_path.write_bytes(receipt_path.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="SHA-256 mismatch.*receipt"):
+        compare_variant_frontiers(variants, tmp_path)
 
     for value, message in (([], "non-empty"), ([full[0], full[0]], "unique"), (["typo"], "unknown")):
         with pytest.raises(ValueError, match=message):
@@ -1390,13 +1455,41 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         subset_priced_schedule(schedule | {"blocks": [schedule["blocks"][0], [schedule["blocks"][0][0]]]}, universal)
 
 
-def test_stage3_bpp_requires_pinned_model_counts():
+@pytest.mark.parametrize("total,fixed", [(None, None), (401, 100), (399, 100)])
+def test_stage3_bpp_requires_consistent_pinned_model_counts(total, fixed):
     from prismaquant.pact_campaign_report import _stage3_curve_point
 
     row = _stage3_curve_point(
-        dict(point_id="x", loss=2, workload_ticks=3), dict(wire_bytes=50, resident_by_rank=[50], payload_bpp=4),
-        dict(loss_scale=2, ticks_per_ms=4), dict(total_unique_params=None, fixed_source_bytes_total=None, quantizable_params=100))
-    assert row["workload_latency_ms"] == .75
+        dict(point_id="x", loss=2, workload_ticks=3, wire_bytes=50, resident_by_rank=[50]),
+        dict(loss_scale=2, ticks_per_ms=4), dict(total_unique_params=total, fixed_source_bytes_total=fixed,
+            unquantizable_unique_params=fixed, quantizable_params=400), 0)
+    assert (row["workload_latency_ms"], row["payload_bpp"]) == (.75, 1)
     assert row["whole_model_disk_bpp"] is row["whole_model_resident_bpp"] is None
-    assert row["whole_model_disk_bpp_reason"] == "missing total_unique_params, total_disk_bytes"
-    assert row["whole_model_resident_bpp_reason"] == "missing total_unique_params"
+    assert row["whole_model_disk_bpp_reason"] == ("inconsistent_model_accounting" if fixed else
+                                                  "missing total_unique_params, total_disk_bytes")
+    assert row["whole_model_resident_bpp_reason"] == ("inconsistent_model_accounting" if fixed else
+                                                      "missing total_unique_params")
+
+
+def test_stage3_marginal_loss_uses_best_loss_at_distinct_budget():
+    from prismaquant.pact_campaign_report import _pareto_curve
+
+    rows = [dict(point_id=name, wire_bytes=size, total_resident_bytes=size, loss_ticks=loss, workload_ticks=latency)
+            for name, size, loss, latency in (("fast", 1, 9, 1), ("small", 1, 2, 2), ("large", 2, 1, 2))]
+    assert [(p["point_id"], p["marginal_loss_per_gb"]) for p in _pareto_curve(rows, 1)] == [
+        ("small", {"wire": None, "resident": None}), ("fast", {"wire": None, "resident": None}),
+        ("large", {"wire": 10**9, "resident": 10**9})]
+
+
+def test_stage3_budget_matches_each_rank():
+    from prismaquant.pact_campaign_report import _matched_resident_budgets
+
+    def frontier(*points):
+        return dict(loss_scale=1, ticks_per_ms=1, pareto_curve=[
+            dict(point_id=name, resident_by_rank=ranks, loss_ticks=loss, workload_ticks=1) for name, ranks, loss in points])
+
+    source = frontier(("first", [50, 50], 4), ("second", [85, 20], 4))
+    target = frontier(("balanced", [40, 40], 3), ("skewed", [80, 20], 1))
+    assert [p["matched_point_id"] for p in _matched_resident_budgets(source, target)] == ["balanced", "skewed"]
+    with pytest.raises(ValueError, match="rank counts differ"):
+        _matched_resident_budgets(source, frontier(("single", [80], 1)))

@@ -238,6 +238,10 @@ def build_campaign_plan(spec, base, output):
     ordered = [sorted(layers[i], key=lambda b: b.module) for i in range(count)]
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
+    # A tied head without a dedicated source tensor is already counted in the embedding.
+    unique_params = sum(prod(row["shape"]) for row in header.values())
+    quantizable_params = sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest)
+    require(unique_params >= quantizable_params, "quantizable parameters exceed the checkpoint inventory")
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
     resident = (sum(fixed_source.values()) - shared.get("payload_bytes", 0),) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"]))
     require(len(resident) == degree and all(type(n) is int and n >= 0 for n in resident), "invalid rank placement")
@@ -250,7 +254,8 @@ def build_campaign_plan(spec, base, output):
         lane=lane.id, architectures=config["architectures"], engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
-        source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest))))
+        source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,
+        total_unique_params=unique_params, unquantizable_unique_params=unique_params - quantizable_params)))
 
 
 def export_plan(spec, base, output):

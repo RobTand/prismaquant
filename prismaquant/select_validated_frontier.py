@@ -1437,7 +1437,7 @@ def main(argv: Sequence[str] | None = None, *, _recorded_wave2c: bool = False) -
                 "source": eta_source,
             })
     if any(isinstance(row, Mapping) and row.get("comparison_only") and row.get("path") == selected["path"] for row in results):
-        raise ValueError("mixed reference requires served PACT promotion")
+        raise ValueError("comparison-only control cannot be selected")
     resolved_payload = selected.get("resolved_assignment_payload")
     served = PACT_V2_RECEIPT_PIN in selected
     selected_payload = dict(resolved_payload) if isinstance(resolved_payload, Mapping) else source_cache[selected["path"]]

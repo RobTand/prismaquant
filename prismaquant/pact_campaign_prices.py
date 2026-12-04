@@ -6,7 +6,9 @@ from math import isfinite, prod
 
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_io import catalog_record, pin, read_pin, require, role_digest, source_model_accounting, wire_roles, write
+from .pact_campaign_io import (
+    catalog_record, pin, read_pin, recorded_wave2c, require, role_digest, source_model_accounting, wire_roles, write,
+)
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
@@ -28,7 +30,6 @@ def bind_static_costs(info, units, costs, scale_ref, scales):
 
 def cost_table(spec, base, receipt, *, replay_recipe=None):
     from .joint_served_activation import static_activation_contract_for
-    from .pact_campaign_io import recorded_wave2c
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
     costs = defaultdict(dict)
@@ -57,14 +58,14 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
     return costs
 
 
-def subset_priced_schedule(schedule, allowed):
+def subset_priced_schedule(schedule, allowed, *, fixed_formats=()):
     require(isinstance(allowed, list) and allowed and all(isinstance(fmt, str) for fmt in allowed),
             "allowed_formats requires a non-empty list of strings")
     allowed_set = set(allowed)
     require(len(allowed_set) == len(allowed), "allowed_formats requires unique strings")
     menus = schedule["blocks"]
     universe = {fmt for menu in menus for option in menu for fmt in option["assignment"].values()}
-    unknown = allowed_set - universe
+    unknown = allowed_set - universe - set(fixed_formats)
     require(not unknown, f"unknown allowed_formats: {sorted(unknown)}")
     blocks = [[option for option in menu if allowed_set.issuperset(option["assignment"].values())] for menu in menus]
     for menu, subset in zip(menus, blocks, strict=True):
@@ -73,6 +74,11 @@ def subset_priced_schedule(schedule, allowed):
 
 
 def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, replay_recipe=None):
+    planned = ModelTopology.from_json(read_pin(base, spec["topology"])) if "topology" in spec else None
+    pinned = {m: fmt for m, fmt in planned.fixed_wire_manifest.items() if fmt != "PASSTHROUGH"} if planned else {}
+    if "allowed_formats" in spec:
+        for module, fmt in pinned.items():
+            require(fmt in spec["allowed_formats"], f"fixed Tessera frame {module} uses excluded format {fmt}")
     source = pin(base, spec["receipt"])
     scope = read_pin(base, spec["scope"])
     receipt = load_commingling_penalties(source.path, expected_sha256=source.sha256, expected_scope=scope,
@@ -101,14 +107,12 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     require(edges and all(a[2] == b[1] for a, b in zip(edges, edges[1:])), "disconnected measured trace")
     order = [edges[0][1], *(e[2] for e in edges)]
     require(len(set(order)) == len(order), "repeated block in measured trace")
-    topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
-    planned = ModelTopology.from_json(topo_doc) if topo_doc else None
-    pinned = {m: fmt for m, fmt in planned.fixed_wire_manifest.items() if fmt != "PASSTHROUGH"} if planned else {}
     fixed_frames = {}
-    inputs = read_pin(base, spec["plan_inputs"]) if planned else {}
+    inputs = read_pin(base, spec["plan_inputs"]) if "plan_inputs" in spec else {}
+    if "plan_inputs" in spec:
+        require(receipt.scope.profile_sha256 == spec["plan_inputs"]["sha256"], "price plan differs from Stage 2")
     if planned:
-        require(inputs["topology_sha256"] == spec["topology"]["sha256"] and inputs["tensor_parallel"] == degree
-                and receipt.scope.profile_sha256 == spec["plan_inputs"]["sha256"],
+        require(inputs["topology_sha256"] == spec["topology"]["sha256"] and inputs["tensor_parallel"] == degree,
                 "price inputs differ from topology or tensor parallel degree")
     shared = inputs.get("shared_files", {}).get("payload_bytes", 0)
     names = {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}
@@ -251,11 +255,11 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     priced = build_physical_schedule(topology, receipt, losses, wire,
         {k: str(v) for k, v in isolated.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",
         expected_scope_digest=receipt.scope_digest)
-    accounting = {}
+    accounting = dict(source_model_accounting(inputs), fixed_source_bytes=inputs.get("fixed_source_bytes")) if inputs else {}
     raw_schedule = priced.raw_bytes
     if "allowed_formats" in spec:
-        raw_schedule = codec.encoded(subset_priced_schedule(priced.schedule, spec["allowed_formats"]))
-        accounting = source_model_accounting(inputs) | {"allowed_formats": spec["allowed_formats"]}
+        raw_schedule = codec.encoded(subset_priced_schedule(priced.schedule, spec["allowed_formats"], fixed_formats=pinned.values()))
+        accounting["allowed_formats"] = spec["allowed_formats"]
     schedule = write(output, "schedule.json", raw_schedule)
     write(output, "prices.json", codec.encoded(dict(schedule=schedule, scope_digest=receipt.scope_digest,
         inputs=spec, input_directory=str(base), fixed_frames=fixed_frames, shared_bf16_bytes=shared, quantizable_params=sum(prod(s) for s in geometry.values()), uniform_endpoints=endpoints,

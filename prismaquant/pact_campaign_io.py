@@ -68,7 +68,9 @@ def read_pin(root, record):
 def source_model_accounting(plan):
     fixed = plan.get("fixed_source_bytes")
     return dict(total_unique_params=plan.get("total_unique_params"),
-                fixed_source_bytes_total=None if fixed is None else sum(fixed.values()))
+                unquantizable_unique_params=plan.get("unquantizable_unique_params"),
+                fixed_source_bytes_total=sum(fixed.values()) if isinstance(fixed, dict) and all(
+                    type(n) is int and n >= 0 for n in fixed.values()) else None)
 
 
 def write(root, name, raw):

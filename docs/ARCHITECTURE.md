@@ -25823,11 +25823,12 @@ and digests of its original producers. New campaigns can omit `recorded_producer
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins
 for each edition. Stage 3 keeps only the specified choices in each block menu
-and rejects unknown names and empty menus. The verified uniform endpoints
-remain available as controls. Each edition uses the same fixed frames and census.
+and rejects unknown names and empty menus. It rejects a fixed Tessera frame
+with a format outside the edition before pricing. Uniform controls that use an
+excluded format are available for comparison only.
 
-Set the solve goal to `frontier` and set the wire, resident, placement and latency
-caps to null for the full Pareto frontier. A physical cap can limit the search.
+Set the solve goal to `frontier` for a Pareto frontier. Supply the wire,
+resident, placement and latency caps. Set each unconstrained cap to null.
 For a weighted decode workload, use `workload_ms` with `decode_only: true`
 and `[M, count]` phases. A case can set `max_loss_rel` to select a latency
 proposal within a relative loss tolerance. The report still includes every Pareto point.
@@ -25836,18 +25837,26 @@ Each fresh `stage3_frontier_summary.json` lists a `pareto_curve` per case.
 `payload_bpp` uses only quantizable parameters. Whole-model disk bytes
 include wire frames and the unchanged source tensor payload. Whole-model
 resident bytes sum the rank-local tensor census. Whole-model bpp uses the
-unique parameter count from the pinned plan. Missing counts give null bpp and
-a reason. The report divides the loss and workload ticks by their exact scales.
+unique parameter count from the checkpoint inventory in the pinned plan.
+The Stage 2 scope pins that plan. A tied head without a source tensor shares
+the embedding count. Missing or inconsistent counts give null bpp and a
+reason. The report verifies each replay proposal and reprices each assignment
+against the pinned B2 costs, schedule and receipt.
 `marginal_loss_per_gb` gives the B2 loss reduction per additional decimal GB,
-in wire and resident byte order. The first point and equal byte steps give null.
+in wire and resident byte order. Each point uses the best loss at the preceding
+distinct byte budget. All points at the smallest budget give null.
 
 Run `python -m prismaquant.pact_campaign compare-variants SPEC OUT`. Give
 `SPEC` a `variants` map from edition names to pinned `prices` and `summary`
-files. The comparison checks the report's price pin, shared Stage 0–2 pins and
-solve case settings. `variant_frontier_comparison.json` lists the complete
-curves and compares each point with the lowest-loss point in each other
-edition within its resident byte budget. Ties favor lower workload latency,
-then point ID. The exact deltas are target minus source, as rational strings.
+files. The comparison verifies the Stage 0–2 files and reconstructs each curve
+from its pinned frontier and replay proposals. Each case requires a complete,
+nonempty frontier and the same solve policy in every edition. The policy
+includes the selection rule and relative loss tolerance. A null tolerance
+and a zero tolerance are different policies.
+`variant_frontier_comparison.json` pairs each point with the lowest-loss point
+in each other edition that fits its resident byte budget on every rank.
+Ties favor lower workload latency, then point ID. The exact deltas are target
+minus source, as rational strings.
 
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.

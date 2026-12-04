@@ -21,6 +21,13 @@ def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, w
             "incomplete or different served workload coverage")
 
 
+def uniform_control_standing(served_formats, allowed_formats, *, historical, name):
+    from .pact_campaign_io import require
+    require(len(served_formats) == 1 or historical, f"{name}: mixed reference requires served PACT promotion")
+    excluded = allowed_formats is not None and not served_formats <= set(allowed_formats)
+    return {"comparison_only": True} if len(served_formats) != 1 or excluded else {}
+
+
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
     from .pact_campaign_io import campaign_label, pin, read_pin, require, write
@@ -168,9 +175,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 manifest = read_pin(receipt_root, evidence_ref) if evidence_ref else read_pin(arm_dir, ref)
             uniform = {manifest_format(info)[0] for info in manifest["modules"].values()}
             require(set(assignment.values()) <= uniform, f"{name}: control differs from served formats")
-            if len(uniform) != 1:
-                require(historical, f"{name}: mixed reference requires served PACT promotion")
-                row["comparison_only"] = True
+            row.update(uniform_control_standing(uniform, priced.get("allowed_formats"), historical=historical, name=name))
             digest = assignment_serialization_sha256(assignment)
             require(artifact["assignment_sha256"] == codec.sha256(assignment),
                     f"{name}: control export differs")

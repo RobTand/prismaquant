@@ -17,7 +17,7 @@ from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
 from .fused_tuple_pruner import EnumeratedTupleCandidate
 from .pact_exact_v2 import (
-    Assignment, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
+    Assignment, Caps, CoverageError, EdgeFactor, FrontierPoint, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
     PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_latency_aware_frontier_point,
     solve_pact_v2,
 )
@@ -203,10 +203,11 @@ class PhysicalSchedule:
 
 @dataclass(frozen=True)
 class WorkloadCaps:
-    wire: int | None = None
-    resident: RankBytes | None = None
-    placement: RankBytes | None = None
-    latency_ms: Number | None = None
+    wire: int | None
+    resident: RankBytes | None
+    placement: RankBytes | None
+    latency_ms: Number | None
+    max_loss_rel: Number | None = None
 
 
 def _bind_resource_caps(plan, caps, cap_ticks):
@@ -577,6 +578,27 @@ def _published_point(point, binding, fixed_launches):
     return dict(point_id=DIRECT_ASCII_STRICT.sha256(body), **body)
 
 
+def verify_frontier_points(frontier, receipt, schedule):
+    """Reprice published assignments against the pinned physical menu and receipt."""
+    if not frontier["points"]:
+        return
+    workload = WorkloadSpec(**frontier["workload"])
+    if frontier["objective"] == "decode_ms":
+        workload = replace(workload, decode_only=True)
+    binding = _bind_problem(receipt, schedule, workload, WorkloadCaps(**frontier["caps"]),
+                            require_positive_times=bool(frontier.get("latency_selection")))
+    problem = binding.problem
+    coverage.require((frontier["loss_scale"], frontier["ticks_per_ms"], frontier["phase_labels"]) ==
+                     (problem.loss_scale, problem.ticks_per_ms, list(binding.phases)),
+                     "frontier price scales or phases differ")
+    for point in frontier["points"]:
+        assignment = tuple(sorted(point["assignment"].items()))
+        totals = price_assignment(problem.plan, assignment)
+        expected = _published_point(FrontierPoint(assignment, totals), binding, schedule.fixed_launches)
+        coverage.require(problem.caps.admits(totals) and DIRECT_ASCII_STRICT.encoded(expected) ==
+                         DIRECT_ASCII_STRICT.encoded(point), f"frontier point {point['point_id']} differs from pinned prices")
+
+
 def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
                     caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
                     backend="python", max_loss_rel: Number | None = None) -> tuple[dict, _Binding | None, SolveResult]:
@@ -585,6 +607,10 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         raise ValueError(f"unsupported PACT objective or goal: {objective}/{goal}")
     if backend not in ("python", "rust"):
         raise ValueError(f"unknown PACT solver backend {backend!r}")
+    if caps.max_loss_rel is not None:
+        if max_loss_rel is not None and Fraction(max_loss_rel) != Fraction(caps.max_loss_rel):
+            raise ValueError("conflicting max_loss_rel values")
+        max_loss_rel = caps.max_loss_rel
     selection = {}
     if max_loss_rel is not None:
         (ticks,), scale = exact_column((max_loss_rel,))
@@ -619,6 +645,8 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
     workload_spec = asdict(spec)
     if objective == "decode_ms" or not spec.decode_only:
         del workload_spec["decode_only"]
+    resource_caps = asdict(replace(caps, latency_ms=None if caps.latency_ms is None else str(Fraction(caps.latency_ms))))
+    del resource_caps["max_loss_rel"]  # Published v2 documents carry the tolerance in latency_selection.
     document = canonical_json(dict(
         schema=SCHEMA, objective=objective, goal=goal, status=result.status, complete=result.complete,
         selection_status="proposal", time_claim="operator_sum_proposal", research_only=True,
@@ -626,8 +654,7 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         mode=prices.scope.execution_mode, scope_digest=prices.scope_digest, receipt_sha256=receipt.sha256,
         schedule_sha256=schedule.sha256, workload=workload_spec, workload_sha256=DIRECT_ASCII_STRICT.sha256(workload_spec),
         workload_file_sha256=workload.sha256 if isinstance(workload, PinnedFile) else None,
-        byte_scope=bound.byte_scope, caps=asdict(replace(caps, latency_ms=None if caps.latency_ms is None
-                                                       else str(Fraction(caps.latency_ms)))),
+        byte_scope=bound.byte_scope, caps=resource_caps,
         phase_labels=binding.phases if binding else (), loss_scale=binding.problem.loss_scale if binding else None,
         ticks_per_ms=binding.problem.ticks_per_ms if binding else None,
         points=points, selected_point_id=selected_point_id,
