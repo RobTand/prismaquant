@@ -51,16 +51,21 @@ def served_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(serve_fingerprint, "_read_process_environment", process_environment)
     monkeypatch.setattr(serve_fingerprint, "verify_live_listener_session", lambda *a, **kw: None)
     real_stat = os.stat
+    real_open = os.open
 
     def same_filesystem(path, *args, **kwargs):
         parts = Path(path).parts if isinstance(path, (str, Path)) else ()
-        if parts[:2] == ("/", "proc") and parts[2:3] in {("27",), ("28",)} and parts[3:] in {
-            ("ns", "mnt"), ("root",),
-        }:
-            path = Path("/proc/self").joinpath(*parts[3:])
+        if parts[:2] == ("/", "proc") and parts[2:3] in {("27",), ("28",)} and parts[3:] == ("ns", "mnt"):
+            path = Path("/proc/self/ns/mnt")
         return real_stat(path, *args, **kwargs)
 
+    def same_root(path, *args, **kwargs):
+        if str(path) in {"/proc/27/root", "/proc/28/root"}:
+            path = "/proc/self/root"
+        return real_open(path, *args, **kwargs)
+
     monkeypatch.setattr(os, "stat", same_filesystem)
+    monkeypatch.setattr(os, "open", same_root)
     row = {"port": 8000, "address": "0.0.0.0", "socket_inode": "10"}
     monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda: [row])
     monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: [27])
@@ -319,6 +324,7 @@ def test_live_binding_checks_filesystem_view_of_each_worker(
     monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: [27, 28])
     assert validate(first) == 0
     stat_path = os.stat
+    open_path = os.open
 
     def worker_stat(path, *args, **kwargs):
         if path == Path(f"/proc/28/{field}"):
@@ -327,11 +333,69 @@ def test_live_binding_checks_filesystem_view_of_each_worker(
             return stat_path(first)
         return stat_path(path, *args, **kwargs)
 
+    def worker_open(path, *args, **kwargs):
+        if field == "root" and path == Path("/proc/28/root"):
+            if unreadable:
+                raise PermissionError(errno.EACCES, "fixture")
+            path = first
+        return open_path(path, *args, **kwargs)
+
     monkeypatch.setattr(os, "stat", worker_stat)
+    monkeypatch.setattr(os, "open", worker_open)
     monkeypatch.setattr(shipcard, "load_view_stat_sha256", lambda *_: pytest.fail("read local load view"))
     assert validate(first) == 1
     reason = f"cannot read {label}" if unreadable else f"{label} differs"
     assert f"{reason} for serving PID 28" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mount_id", [51, None])
+@pytest.mark.parametrize("checkpoint", ["before", "after"])
+def test_live_binding_requires_the_same_root_mount_at_both_checks(
+    served_checkpoint, monkeypatch, capsys, mount_id, checkpoint,
+):
+    first, _, validate, manifest_path, _ = served_checkpoint
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["processes"].append({"pid": 28})
+    manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(serve_fingerprint, "_proc_pids", lambda **_: [27, 28])
+    assert validate(first) == 0
+
+    real_open = os.open
+    scans = 0
+    worker_fd = None
+
+    def open_root(path, flags, *args, **kwargs):
+        nonlocal scans, worker_fd
+        if str(path) == "/proc/28/root":
+            scans += 1
+            assert flags & os.O_PATH and flags & os.O_DIRECTORY
+            worker_fd = real_open("/proc/self/root", flags)
+            return worker_fd
+        return real_open(path, flags, *args, **kwargs)
+
+    real_mount_id = file_identity.descriptor_mount_id
+    real_close = os.close
+
+    def close_root(fd):
+        nonlocal worker_fd
+        if fd == worker_fd:
+            worker_fd = None
+        real_close(fd)
+
+    def read_mount_id(fd):
+        if os.path.samestat(os.fstat(fd), os.stat("/")):
+            if fd == worker_fd and (checkpoint == "before" or scans == 2):
+                return mount_id
+            return 50
+        return real_mount_id(fd)
+
+    monkeypatch.setattr(os, "open", open_root)
+    monkeypatch.setattr(os, "close", close_root)
+    monkeypatch.setattr(file_identity, "descriptor_mount_id", read_mount_id)
+    assert validate(first) == 1
+    assert scans == (1 if checkpoint == "before" else 2)
+    assert "filesystem root" in capsys.readouterr().err
+    assert shipcard.load_shipcard(first / "shipcard.json")["slots"]["ship_gate"] is None
 
 
 def test_shared_helper_writes_verified_staged_manifest_outside_checkpoint(served_checkpoint, monkeypatch, tmp_path):
@@ -367,11 +431,43 @@ def test_shared_helper_writes_verified_staged_manifest_outside_checkpoint(served
     collected = json.loads(output.read_bytes())
     assert collected["model"] == binding["load_view_root"]
     assert collected["checkpoint_identity"] == binding["checkpoint_identity"]
+    original = output.read_bytes()
+    with pytest.raises(ValueError, match="--out already exists"):
+        serve_fingerprint.main(args)
+    assert output.read_bytes() == original
+    assert list(output.parent.iterdir()) == [output]
     with pytest.raises(ValueError, match="file stats differ from the artifact"):
         serve_fingerprint.main([*args, "--source-checkpoint", str(second)])
     assert sorted(path.relative_to(first) for path in first.rglob("*")) == before
     assert validate(first, check_view=True, serve_manifest=output) == 0
     assert sorted(path.relative_to(first) for path in first.rglob("*")) == before
+
+
+@pytest.mark.parametrize("relative", ["", "nested"])
+def test_source_manifest_output_refuses_directory_alias_before_creation(tmp_path, monkeypatch, relative):
+    source, alias = tmp_path / "source", tmp_path / "alias"
+    source.mkdir()
+    (source / "nested").mkdir()
+    alias.mkdir()
+    alias_stat = alias.stat()
+    checkpoint_stat = (source / relative).stat()
+    fstat = os.fstat
+
+    def aliased_fstat(fd):
+        observed = fstat(fd)
+        return checkpoint_stat if os.path.samestat(observed, alias_stat) else observed
+
+    monkeypatch.setattr(os, "fstat", aliased_fstat)
+    monkeypatch.setattr(serve_fingerprint, "collect_manifest", lambda **_: {
+        "serve_fingerprint": "a" * 64, "resident_extensions": [], "residency_readable": True,
+    })
+    with pytest.raises(ValueError, match="outside the source checkpoint"):
+        serve_fingerprint.main([
+            "write", "--source-checkpoint", str(source), "--base-url", "http://127.0.0.1:8000",
+            "--out", str(alias / "missing" / "serve_manifest.json"),
+        ])
+    assert list(alias.iterdir()) == []
+    assert list((source / "nested").iterdir()) == []
 
 
 @pytest.mark.parametrize("change", ["flag", "model", "new worker", "replaced worker", "listener owner"])
@@ -684,6 +780,7 @@ def test_load_view_copies_across_devices_with_buffered_fallback(tmp_path, monkey
     ("squashfs", "ro", "rw", "match", False),
     ("squashfs", "rw", "ro", "match", False),
     ("squashfs", "ro", "ro", "nested", False),
+    ("squashfs", "ro", "ro", "nested under root", False),
     ("squashfs", "ro", "ro", "wrong ID", False),
     ("squashfs", "ro", "ro", "duplicate ID", False),
     ("squashfs", "ro", "ro", "no statx ID", False),
@@ -699,7 +796,9 @@ def test_direct_load_requires_a_verified_immutable_mount(
     encoded = os.fsencode(tmp_path / "model\u00a0mount") + br"\011with\012back\134slash"
     row = b"50 30 8:1 /source " + encoded + f" {mount_flags} - {filesystem} /dev/sda {superblock}\n".encode()
     mount_rows = b"30 1 8:0 / / rw - ext4 /dev/root rw\n" + row
-    if mount_case == "nested":
+    if mount_case.startswith("nested"):
+        if mount_case == "nested under root":
+            mount_rows = b"50 1 8:1 / / ro - squashfs /dev/sda ro\n"
         (root / "nested\u00a0mount").mkdir()
         (root / "nested\u00a0mount/tokenizer.json").write_text('{"fixture": 1}')
         mount_rows += b"51 50 8:2 / " + encoded + b"/nested\xc2\xa0mount rw - ext4 /dev/sdb rw\n"
@@ -734,10 +833,11 @@ def test_direct_load_requires_a_verified_immutable_mount(
     monkeypatch.setattr(shipcard, "gettempdir", lambda: str(staging))
     if not direct:
         with pytest.raises(ValueError, match="load files changed"):
-            with shipcard.open_verified_load_view(root) as view:
+            checkpoint = "//" + str(root).lstrip("/") if mount_case == "nested under root" else root
+            with shipcard.open_verified_load_view(checkpoint) as view:
                 assert view.path.is_relative_to(staging)
                 assert stat.S_IMODE(view.path.parent.stat().st_mode) == 0o700
-                relative = "nested\u00a0mount/tokenizer.json" if mount_case == "nested" else "model.safetensors"
+                relative = "nested\u00a0mount/tokenizer.json" if mount_case.startswith("nested") else "model.safetensors"
                 source, loaded = root / relative, view.path / relative
                 expected = source.read_bytes()
                 assert (source.stat().st_dev, source.stat().st_ino) != (loaded.stat().st_dev, loaded.stat().st_ino)

@@ -191,6 +191,8 @@ def _write_status(root: Path, pid: int, text: str) -> None:
     directory = root / str(pid)
     directory.mkdir()
     (directory / "status").write_text(text, encoding="utf-8")
+    parent = next(line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("PPid:"))
+    (directory / "stat").write_text(f"{pid} (fixture) S {parent} " + "0 " * 18)
 
 
 @pytest.fixture
@@ -227,7 +229,7 @@ def test_listener_census_requires_unfiltered_procfs(proc_mount_table, monkeypatc
     table = write(options)
     if options in {"", ",hidepid=0", ",hidepid=off"}:
         assert serve_fingerprint.live_listener_process_tree(listener, proc_root=proc, mountinfo_path=table) == (
-            {"listeners": [row]}, {101}, [101],
+            {"listeners": [row]}, {101}, [101], {1: [101]},
         )
     else:
         with pytest.raises(ValueError, match="procfs visibility is restricted"):
@@ -241,6 +243,34 @@ def test_listener_census_refuses_unverified_proc_mount(proc_mount_table):
         table.write_text(contents)
         with pytest.raises(ValueError, match="cannot verify procfs mount"):
             serve_fingerprint.live_listener_process_tree({}, proc_root=proc, mountinfo_path=table)
+
+
+@pytest.mark.parametrize("covered", ["102", "102/fd", "102/status", "102/stat"])
+@pytest.mark.parametrize("missing_id", [False, True])
+def test_listener_census_refuses_unverified_entries(proc_mount_table, monkeypatch, covered, missing_id):
+    proc, write = proc_mount_table
+    row = {"port": 8000, "address": "127.0.0.1", "socket_inode": "10"}
+    listener = {"launch_port": 8000, "listeners": [{**row, "pids": [101]}]}
+    monkeypatch.setattr(serve_fingerprint, "_tcp_listen_rows", lambda: [row])
+    for pid, ppid in ((101, 1), (102, 101)):
+        _write_status(proc, pid, f"PPid:\t{ppid}\n")
+        (proc / str(pid) / "fd").mkdir()
+    (proc / "101/fd/3").symlink_to("socket:[10]")
+    table = write()
+    assert serve_fingerprint.live_listener_process_tree(listener, proc_root=proc, mountinfo_path=table)[2] == [101, 102]
+
+    covered_stat = (proc / covered).stat()
+
+    def mount_id(fd):
+        actual = descriptor_mount_id(fd)
+        if os.path.samestat(os.fstat(fd), covered_stat):
+            return None if missing_id else actual + 1
+        return actual
+
+    with pytest.raises(ValueError, match="mount ID"):
+        serve_fingerprint.live_listener_process_tree(
+            listener, proc_root=proc, mountinfo_path=table, read_mount_id=mount_id,
+        )
 
 
 def test_descendant_census_is_transitive_and_ppid_fail_closed(tmp_path):
@@ -276,7 +306,7 @@ def test_listener_census_refuses_unobserved_live_processes(proc_mount_table, mon
     owner_fd = tmp_path / "101/fd"
     owner_fd.mkdir()
     (owner_fd / "3").symlink_to("socket:[10]")
-    expected = ({"listeners": [row]}, {101}, [101])
+    expected = ({"listeners": [row]}, {101}, [101], {1: [101]})
     assert serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path, mountinfo_path=mountinfo) == expected
 
     _write_status(tmp_path, 102, "PPid:\t101\n")
@@ -286,32 +316,36 @@ def test_listener_census_refuses_unobserved_live_processes(proc_mount_table, mon
     if failure != "ancestry":
         (fd / "3").symlink_to("socket:[10]")
 
-    scan, readlink, read_text = os.scandir, os.readlink, Path.read_text
+    listdir, readlink, open_entry = os.listdir, os.readlink, os.open
+    process_stat, fd_stat = process.stat(), fd.stat()
 
-    def scan_pid(path):
-        if path == fd:
+    def scan_pid(directory):
+        if isinstance(directory, int) and os.path.samestat(os.fstat(directory), fd_stat):
             if failure == "exited":
                 (fd / "3").unlink()
                 fd.rmdir()
                 (process / "status").unlink()
+                (process / "stat").unlink()
                 process.rmdir()
             if failure in {"directory", "exited"}:
                 raise error
-        return scan(path)
+        return listdir(directory)
 
-    def read_descriptor(path):
-        if failure == "descriptor" and Path(path) == fd / "3":
+    def read_descriptor(path, *, dir_fd=None):
+        if (failure == "descriptor" and path == "3" and dir_fd is not None
+                and os.path.samestat(os.fstat(dir_fd), fd_stat)):
             raise error
-        return readlink(path)
+        return readlink(path, dir_fd=dir_fd)
 
-    def read_status(path, *args, **kwargs):
-        if failure == "ancestry" and path == process / "status":
+    def open_status(path, *args, dir_fd=None, **kwargs):
+        if (failure == "ancestry" and path == "status" and dir_fd is not None
+                and os.path.samestat(os.fstat(dir_fd), process_stat)):
             raise error
-        return read_text(path, *args, **kwargs)
+        return open_entry(path, *args, dir_fd=dir_fd, **kwargs)
 
-    monkeypatch.setattr(os, "scandir", scan_pid)
+    monkeypatch.setattr(os, "listdir", scan_pid)
     monkeypatch.setattr(os, "readlink", read_descriptor)
-    monkeypatch.setattr(Path, "read_text", read_status)
+    monkeypatch.setattr(os, "open", open_status)
     if failure == "exited":
         assert serve_fingerprint.live_listener_process_tree(listener, proc_root=tmp_path, mountinfo_path=mountinfo) == expected
     else:

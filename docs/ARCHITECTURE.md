@@ -31448,6 +31448,9 @@ final integrity check. Shipcard reads check for a regular file
 before reading, so a FIFO cannot block the graph smoke or slot updates.
 After the server is ready, call `write_serve_manifest NAME MODEL OUT` in
 `scripts/lib/serve_manifest.sh`. Use a new output path outside the checkpoint.
+The writer checks the output directory and its ancestors against all source
+directory identities before it creates output directories. It publishes the
+manifest with a no-replace rename through the verified directory descriptor.
 For direct invocation, pass `--source-checkpoint`, `--out`, and `--base-url` to
 the `serve-fingerprint write` tool. The source path and the live load view can
 refer to different directories.
@@ -31466,11 +31469,13 @@ It refuses a missing, unreadable, or incomplete table. It discovers the listener
 and their descendants in the current PID namespace. Procfs must expose its full
 process tree. The validator accepts an absent `hidepid`, `hidepid=0`, or
 `hidepid=off`, and requires `subset` to be absent. The manifest must match the
-listener owners and the complete process set. Unreadable descriptors or ancestry
-for a live PID invalidate the census. Before it hashes the live view, the
-validator compares its mount namespace and filesystem root with those of every
-serving process. An unreadable or different identity causes a refusal. The validator checks the
-live `vllm serve` command and each process's environment.
+listener owners and the complete process set. The validator reads PID directories,
+descriptor directories, and ancestry files through descriptors on the admitted
+procfs mount. An unreadable entry for a live PID invalidates the census.
+Before and after the load view check, the validator checks each serving process's
+mount namespace and filesystem root. The root device, inode, and mount ID must
+match the validator's root. The validator checks the live `vllm serve` command
+and each process's environment.
 If the fingerprint contains a checkpoint identity, it must match the launch
 identity. The load stats permit shipcard and census evidence updates. The
 report retains the launch identity, and the fill checks it against the card

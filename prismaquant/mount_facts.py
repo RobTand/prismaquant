@@ -31,7 +31,7 @@ def find_mount(
     path: str | Path, *, table: str | Path = MOUNTINFO_PATH, mount_id: int | None = None,
 ) -> MountFacts | None:
     """Require an exact mountinfo match when the caller supplies a kernel mount ID."""
-    target = os.path.abspath(path)
+    target = "/" + os.path.abspath(path).lstrip("/")
     strict = mount_id is not None
     id_field = str(mount_id).encode() if strict else None
     try:

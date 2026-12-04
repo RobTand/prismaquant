@@ -406,13 +406,23 @@ def copy_extent(source_fd, destination_fd, source_offset, length, *, chunk_bytes
 
 
 
-def open_nofollow_directory(filename, *, create=False, identity=None):
+def rename_new_at(directory_fd: int, source: str, target: str) -> None:
+    """Rename within one directory and refuse an existing target."""
+    rename_noreplace = 1
+    if _libc.renameat2(directory_fd, os.fsencode(source), directory_fd, os.fsencode(target), rename_noreplace):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
+
+
+def open_nofollow_directory(filename, *, create=False, identity=None, check=None):
     """Hold a canonical directory without following any symlink component."""
     filename = os.fspath(filename)
     if not isinstance(filename, str) or not filename.startswith('/') or '\0' in filename or os.path.normpath(filename) != filename:
         raise ValueError('path must be normalized and absolute')
     directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
+        if check is not None:
+            check(directory)
         for part in Path(filename).parts[1:]:
             if create:
                 try:
@@ -424,6 +434,8 @@ def open_nofollow_directory(filename, *, create=False, identity=None):
             # releases the child once and never closes the parent twice.
             parent, directory = directory, child
             os.close(parent)
+            if check is not None:
+                check(directory)
         if identity is not None:
             current = os.fstat(directory)
             if (current.st_dev, current.st_ino) != tuple(identity):

@@ -50,6 +50,7 @@ from contextlib import contextmanager
 import csv
 import fcntl
 import fnmatch
+from functools import partial
 import hashlib
 import importlib
 import importlib.metadata as importlib_metadata
@@ -70,14 +71,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
-
-from prismaquant.checkpoint_identity import (
-    CHECKPOINT_LOAD_ENV, FORBIDDEN_LOAD_ENV_VARS, LOCAL_EXECUTOR_FLAG,
-    check_load_environment, check_serve_flags, checkpoint_identity_from_snapshot,
-)
-from prismaquant.file_identity import descriptor_mount_id
-from prismaquant.loopback_http import open_direct_loopback
-from prismaquant.mount_facts import MOUNTINFO_PATH, find_mount
 
 MANIFEST_SCHEMA = "prismaquant.serve_manifest/1"
 MANIFEST_FILENAME = "serve_manifest.json"
@@ -782,28 +775,56 @@ def _read_process_name(pid: str | int) -> str:
         return ""
 
 
+def _process_stat_field(text: str, field: int) -> int | None:
+    close = text.rfind(")")
+    if close < 0:
+        return None
+    try:
+        value = int(text[close + 2:].split()[field - 3])
+    except (IndexError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
 def _process_parent_pid(pid: str | int) -> int | None:
     """Parent PID from ``/proc/<pid>/stat``, whose comm may contain spaces."""
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except Exception:
+        return _process_stat_field(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8"), 4)
+    except (OSError, ValueError):
         return None
-    close = stat.rfind(")")
-    if close < 0:
-        return None
-    fields = stat[close + 2:].split()
+
+
+_CENSUS_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+@contextmanager
+def _opened_proc_entry(path, flags, *, dir_fd=None, mount_id=None, read_mount_id=None):
+    fd = os.open(path, flags, dir_fd=dir_fd)
     try:
-        parent = int(fields[1])  # field 4; fields starts at field 3 (state)
-    except (IndexError, ValueError):
-        return None
-    return parent if parent >= 0 else None
+        if read_mount_id is not None:
+            try:
+                observed = read_mount_id(fd)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"cannot read procfs mount ID for {path}: {exc}") from exc
+            if observed != mount_id:
+                raise ValueError(f"procfs mount ID differs or is unavailable for {path}")
+        yield fd
+    finally:
+        os.close(fd)
 
 
-def _census_pid_exited(directory: Path, error: OSError) -> bool:
+def _read_census_text(name, pid_fd, open_entry):
+    with open_entry(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pid_fd) as fd:
+        with open(fd, encoding="utf-8", closefd=False) as handle:
+            return handle.read()
+
+
+def _census_pid_exited(directory: Path, error: OSError, proc_fd=None) -> bool:
     if not isinstance(error, (FileNotFoundError, ProcessLookupError)):
         return False
     try:
-        directory.stat()
+        os.stat(directory.name if proc_fd is not None else directory,
+                dir_fd=proc_fd, follow_symlinks=False)
     except (FileNotFoundError, ProcessLookupError):
         if directory.parent != Path("/proc"):
             return True
@@ -821,6 +842,8 @@ def _read_process_ppid(
     *,
     proc_root: str | os.PathLike = "/proc",
     strict: bool = False,
+    proc_fd=None,
+    open_entry=_opened_proc_entry,
 ) -> int | None:
     """Read one kernel-authored ``PPid`` field fail-closed.
 
@@ -830,18 +853,24 @@ def _read_process_ppid(
     """
     directory = Path(proc_root) / str(pid)
     try:
-        lines = (directory / "status").read_text(encoding="utf-8").splitlines()
+        path = directory.name if proc_fd is not None else directory
+        with open_entry(path, _CENSUS_DIRECTORY_FLAGS, dir_fd=proc_fd) as pid_fd:
+            lines = _read_census_text("status", pid_fd, open_entry).splitlines()
+            stat_parent = _process_stat_field(_read_census_text("stat", pid_fd, open_entry), 4) if strict else None
         values = [line.removeprefix("PPid:").strip() for line in lines if line.startswith("PPid:")]
         if len(values) != 1 or re.fullmatch(r"[0-9]+", values[0]) is None:
             raise ValueError("expected a single numeric PPid field")
-        return int(values[0])
+        parent = int(values[0])
+        if strict and parent != stat_parent:
+            raise ValueError("stat and status disagree on parent PID")
+        return parent
     except (OSError, ValueError) as exc:
-        if strict and not (isinstance(exc, OSError) and _census_pid_exited(directory, exc)):
+        if strict and not (isinstance(exc, OSError) and _census_pid_exited(directory, exc, proc_fd)):
             raise ValueError(f"unreadable ancestry for PID {pid}: {exc}") from exc
         return None
 
 
-def _proc_pids(*, proc_root: str | os.PathLike = "/proc", strict: bool = False) -> list[int]:
+def _proc_pids(*, proc_root: str | os.PathLike | int = "/proc", strict: bool = False) -> list[int]:
     try:
         names = os.listdir(proc_root)
     except OSError as exc:
@@ -871,10 +900,10 @@ def descendant_process_pids(
     return sorted(_walk_process_children([parent_pid], children))
 
 
-def _process_children(pids, *, proc_root, strict=False):
+def _process_children(pids, *, strict=False, **proc_options):
     children: dict[int, list[int]] = {}
     for pid in pids:
-        ppid = _read_process_ppid(pid, proc_root=proc_root, strict=strict)
+        ppid = _read_process_ppid(pid, strict=strict, **proc_options)
         if strict and ppid == pid:
             raise ValueError(f"invalid ancestry for PID {pid}")
         if ppid is None or ppid == pid:
@@ -1000,21 +1029,14 @@ def server_environment_snapshot(
     }
 
 
-def _process_start_time_ticks(pid: int) -> int | None:
+def _process_start_time_ticks(pid: int, *, proc_fd=None, open_entry=_opened_proc_entry) -> int | None:
+    if proc_fd is not None:
+        with open_entry(str(pid), _CENSUS_DIRECTORY_FLAGS, dir_fd=proc_fd) as pid_fd:
+            return _process_stat_field(_read_census_text("stat", pid_fd, open_entry), 22)
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except Exception:
+        return _process_stat_field(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8"), 22)
+    except (OSError, ValueError):
         return None
-    close = stat.rfind(")")
-    if close < 0:
-        return None
-    fields = stat[close + 2:].split()
-    # /proc/<pid>/stat field 22; ``fields`` starts at field 3.
-    try:
-        value = int(fields[19])
-    except (IndexError, ValueError):
-        return None
-    return value if value >= 0 else None
 
 
 def _readlink(path: str) -> str | None:
@@ -1046,12 +1068,14 @@ def host_identity() -> dict[str, Any]:
     }
 
 
-def process_identities(pids: Sequence[int], *, boot_id: str | None) -> list[dict[str, Any]]:
+def process_identities(
+    pids: Sequence[int], *, boot_id: str | None, read_start_time=_process_start_time_ticks,
+) -> list[dict[str, Any]]:
     """PID-reuse-safe identities for the exact inspected process set."""
     rows: list[dict[str, Any]] = []
     for pid in sorted(set(pids)):
         argv = _read_cmdline(pid)
-        start_time = _process_start_time_ticks(pid)
+        start_time = read_start_time(pid)
         namespace = _readlink(f"/proc/{pid}/ns/pid")
         executable = _readlink(f"/proc/{pid}/exe")
         if not argv or start_time is None or namespace is None or executable is None:
@@ -1213,7 +1237,7 @@ def find_in_process_server_pids(root_pid: int | None = None) -> list[int]:
 
 
 def _process_socket_inodes(
-    pids: Sequence[int], *, proc_root="/proc",
+    pids: Sequence[int], *, proc_root="/proc", proc_fd=None, open_entry=_opened_proc_entry,
 ) -> tuple[dict[str, set[int]], list[int]]:
     owners: dict[str, set[int]] = {}
     unreadable: list[int] = []
@@ -1221,13 +1245,15 @@ def _process_socket_inodes(
         directory = Path(proc_root) / str(pid)
         try:
             inodes = set()
-            with os.scandir(directory / "fd") as entries:
-                for entry in entries:
-                    match = re.fullmatch(r"socket:\[([0-9]+)\]", os.readlink(entry.path))
+            path = directory.name if proc_fd is not None else directory
+            with open_entry(path, _CENSUS_DIRECTORY_FLAGS, dir_fd=proc_fd) as pid_fd, \
+                    open_entry("fd", _CENSUS_DIRECTORY_FLAGS, dir_fd=pid_fd) as fd:
+                for name in os.listdir(fd):
+                    match = re.fullmatch(r"socket:\[([0-9]+)\]", os.readlink(name, dir_fd=fd))
                     if match:
                         inodes.add(match.group(1))
         except OSError as exc:
-            if not _census_pid_exited(directory, exc):
+            if not _census_pid_exited(directory, exc, proc_fd):
                 unreadable.append(pid)
             continue
         for inode in inodes:
@@ -1283,9 +1309,9 @@ def _tcp_listen_rows() -> list[dict[str, Any]]:
     return rows
 
 
-def process_tcp_listeners(pids: Sequence[int]) -> dict[str, Any]:
+def process_tcp_listeners(pids: Sequence[int], **proc_options) -> dict[str, Any]:
     """TCP LISTEN sockets actually held by the inspected process set."""
-    owners, unreadable_pids = _process_socket_inodes(pids)
+    owners, unreadable_pids = _process_socket_inodes(pids, **proc_options)
     try:
         rows = _tcp_listen_rows()
         tables_readable = True
@@ -2434,6 +2460,8 @@ def _fetch_models_endpoint_bytes(
     *,
     timeout: float = 30.0,
 ) -> tuple[str, bytes]:
+    from prismaquant.loopback_http import open_direct_loopback
+
     request_url = _models_endpoint_url(base_url)
     request = urllib.request.Request(
         request_url,
@@ -2579,44 +2607,58 @@ def _listening_socket_inodes_for_port(port: int) -> set[str] | None:
         return None
 
 
-def require_unfiltered_procfs(proc_root="/proc", *, mountinfo_path=MOUNTINFO_PATH):
+@contextmanager
+def _admitted_procfs(proc_root="/proc", *, mountinfo_path=None, read_mount_id=None):
+    from prismaquant.file_identity import descriptor_mount_id
+    from prismaquant.mount_facts import MOUNTINFO_PATH, find_mount
+
+    if read_mount_id is None:
+        read_mount_id = descriptor_mount_id
+    if mountinfo_path is None:
+        mountinfo_path = MOUNTINFO_PATH
     try:
-        fd = os.open(proc_root, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            mount = find_mount(proc_root, table=mountinfo_path, mount_id=descriptor_mount_id(fd))
-        finally:
-            os.close(fd)
-    except (OSError, ValueError) as exc:
+        fd = os.open(proc_root, _CENSUS_DIRECTORY_FLAGS)
+    except OSError as exc:
         raise ValueError(f"cannot verify procfs mount at {proc_root}: {exc}") from exc
-    if (mount is None or mount.filesystem != "proc" or mount.root != "/"
-            or mount.point != os.path.abspath(proc_root)):
-        raise ValueError(f"cannot verify procfs mount at {proc_root}")
-    if "subset" in mount.options or mount.options.get("hidepid", "0") not in {"0", "off"}:
-        raise ValueError(f"procfs visibility is restricted at {proc_root}")
+    try:
+        try:
+            mount_id = read_mount_id(fd)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"cannot verify procfs mount at {proc_root}: {exc}") from exc
+        mount = find_mount(proc_root, table=mountinfo_path, mount_id=mount_id) if mount_id else None
+        if (mount is None or mount.filesystem != "proc" or mount.root != "/"
+                or mount.point != "/" + os.path.abspath(proc_root).lstrip("/")):
+            raise ValueError(f"cannot verify procfs mount at {proc_root}")
+        if "subset" in mount.options or mount.options.get("hidepid", "0") not in {"0", "off"}:
+            raise ValueError(f"procfs visibility is restricted at {proc_root}")
+        yield fd, partial(_opened_proc_entry, mount_id=mount_id, read_mount_id=read_mount_id)
+    finally:
+        os.close(fd)
 
 
-def live_listener_process_tree(listener, *, proc_root="/proc", mountinfo_path=MOUNTINFO_PATH):
+def live_listener_process_tree(listener, *, proc_root="/proc", mountinfo_path=None, read_mount_id=None):
     """Discover listener owners and their descendants in the current PID namespace."""
-    require_unfiltered_procfs(proc_root, mountinfo_path=mountinfo_path)
-    port = listener["launch_port"]
-    rows = [row for row in _tcp_listen_rows() if row["port"] == port]
-    census = _proc_pids(proc_root=proc_root, strict=True)
-    owners, unreadable = _process_socket_inodes(census, proc_root=proc_root)
-    if unreadable:
-        raise ValueError(f"live listener census contains unreadable descriptors for PIDs {unreadable}")
-    live = {row["socket_inode"]: sorted(owners.get(row["socket_inode"], ())) for row in rows}
-    recorded = {str(row["socket_inode"]): row.get("pids") for row in listener["listeners"]
-                if row.get("port") == port}
-    if not live or not all(live.values()) or live != recorded:
-        raise ValueError("live TCP listener owners differ from the serve manifest or are unreadable")
+    with _admitted_procfs(proc_root, mountinfo_path=mountinfo_path, read_mount_id=read_mount_id) as (proc_fd, open_entry):
+        port = listener["launch_port"]
+        rows = [row for row in _tcp_listen_rows() if row["port"] == port]
+        census = _proc_pids(proc_root=proc_fd, strict=True)
+        proc_options = dict(proc_root=proc_root, proc_fd=proc_fd, open_entry=open_entry)
+        owners, unreadable = _process_socket_inodes(census, **proc_options)
+        if unreadable:
+            raise ValueError(f"live listener census contains unreadable descriptors for PIDs {unreadable}")
+        live = {row["socket_inode"]: sorted(owners.get(row["socket_inode"], ())) for row in rows}
+        recorded = {str(row["socket_inode"]): row.get("pids") for row in listener["listeners"]
+                    if row.get("port") == port}
+        if not live or not all(live.values()) or live != recorded:
+            raise ValueError("live TCP listener owners differ from the serve manifest or are unreadable")
+        children = _process_children(census, strict=True, **proc_options)
+        if set(_proc_pids(proc_root=proc_fd, strict=True)).difference(census):
+            raise ValueError("PID census changed during listener owner discovery")
+        if _listening_socket_inodes_for_port(port) != live.keys():
+            raise ValueError("live TCP listener set changed during owner discovery")
     owner_pids = {pid for group in live.values() for pid in group}
-    children = _process_children(census, proc_root=proc_root, strict=True)
     pids = owner_pids | _walk_process_children(owner_pids, children)
-    if set(_proc_pids(proc_root=proc_root, strict=True)).difference(census):
-        raise ValueError("PID census changed during listener owner discovery")
-    if _listening_socket_inodes_for_port(port) != live.keys():
-        raise ValueError("live TCP listener set changed during owner discovery")
-    return {"listeners": rows}, owner_pids, sorted(pids)
+    return {"listeners": rows}, owner_pids, sorted(pids), children
 
 
 def verify_live_listener_session(
@@ -2658,11 +2700,17 @@ def verify_live_listener_session(
     if not cur_pid_ns or {row.get("pid_namespace") for row in processes} != {cur_pid_ns}:
         return ("live server session is unverifiable: serve_manifest.json PID namespace "
                 "differs from this process's; run the scorer inside the serving container")
-    live_by_pid = {
-        row["pid"]: row.get("identity_sha256")
-        for row in process_identities([row["pid"] for row in processes], boot_id=current_boot)
-        if isinstance(row, Mapping)
-    }
+    pids = [row["pid"] for row in processes]
+    if require_complete_listener_set:
+        try:
+            with _admitted_procfs() as (proc_fd, open_entry):
+                read_start = partial(_process_start_time_ticks, proc_fd=proc_fd, open_entry=open_entry)
+                live_processes = process_identities(pids, boot_id=current_boot, read_start_time=read_start)
+        except (OSError, ValueError) as exc:
+            return f"live server session cannot verify process identity: {exc}"
+    else:
+        live_processes = process_identities(pids, boot_id=current_boot)
+    live_by_pid = {row["pid"]: row.get("identity_sha256") for row in live_processes if isinstance(row, Mapping)}
     for row in processes:
         observed = live_by_pid.get(row["pid"])
         if observed is None or observed != row.get("identity_sha256"):
@@ -2749,23 +2797,47 @@ def listener_binding(
 
 def require_process_filesystem_view(pids, *, proc_root="/proc"):
     """Require every serving process to resolve paths in the validator's filesystem view."""
+    from prismaquant.file_identity import descriptor_mount_id
+
     proc_root = Path(proc_root)
-    for field, label in (("ns/mnt", "mount namespace"), ("root", "filesystem root")):
+    try:
+        local_ns = os.stat(proc_root / "self/ns/mnt")
+    except OSError as exc:
+        raise ValueError(f"cannot read local mount namespace: {exc}") from exc
+    for pid in pids:
         try:
-            local = os.stat(proc_root / "self" / field)
+            remote_ns = os.stat(proc_root / str(pid) / "ns/mnt")
         except OSError as exc:
-            raise ValueError(f"cannot read local {label}: {exc}") from exc
+            raise ValueError(f"cannot read mount namespace for serving PID {pid}: {exc}") from exc
+        if not os.path.samestat(local_ns, remote_ns):
+            raise ValueError(f"mount namespace differs for serving PID {pid}")
+
+    flags = os.O_PATH | os.O_DIRECTORY
+    with _opened_proc_entry(proc_root / "self/root", flags) as local_fd:
+        local_root = os.fstat(local_fd)
+        local_mount = descriptor_mount_id(local_fd)
+        if not local_mount:
+            raise ValueError("local filesystem root mount ID is unavailable")
         for pid in pids:
             try:
-                remote = os.stat(proc_root / str(pid) / field)
-            except OSError as exc:
-                raise ValueError(f"cannot read {label} for serving PID {pid}: {exc}") from exc
-            if not os.path.samestat(local, remote):
-                raise ValueError(f"{label} differs for serving PID {pid}")
+                with _opened_proc_entry(proc_root / str(pid) / "root", flags) as remote_fd:
+                    remote_root = os.fstat(remote_fd)
+                    remote_mount = descriptor_mount_id(remote_fd)
+                    matches = os.path.samestat(local_root, remote_root) and local_mount == remote_mount
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"cannot read filesystem root for serving PID {pid}: {exc}") from exc
+            if not remote_mount:
+                raise ValueError(f"filesystem root mount ID is unavailable for serving PID {pid}")
+            if not matches:
+                raise ValueError(f"filesystem root differs for serving PID {pid}")
 
 
 def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, checkpoint_snapshot):
     """Read the pre-load binding from the processes that serve this endpoint."""
+    from prismaquant.checkpoint_identity import (
+        CHECKPOINT_LOAD_ENV, FORBIDDEN_LOAD_ENV_VARS, LOCAL_EXECUTOR_FLAG,
+        check_load_environment, check_serve_flags, checkpoint_identity_from_snapshot,
+    )
     from prismaquant.shipcard import load_view_stat_sha256, open_checkpoint_snapshot
 
     if not isinstance(manifest, Mapping) or manifest.get("schema") != MANIFEST_SCHEMA:
@@ -2775,7 +2847,7 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, ch
     session_error = verify_live_listener_session(manifest, base_url=base_url, require_complete_listener_set=True)
     if session_error is not None:
         raise ValueError(session_error)
-    listeners, owners, pids = live_listener_process_tree(manifest["listener_binding"])
+    listeners, owners, pids, children = live_listener_process_tree(manifest["listener_binding"])
     if pids != sorted(row["pid"] for row in manifest["processes"]):
         raise ValueError("live vLLM serving process set differs from the serve manifest")
     require_process_filesystem_view(pids)
@@ -2805,7 +2877,7 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, ch
         raise ValueError("live vLLM serve argv differs from the engine-load binding")
     api_pid = next(iter(commands))
     listener_binding(argv, listeners, base_url=base_url)
-    if not owners <= {api_pid, *descendant_process_pids(api_pid)}:
+    if not owners <= {api_pid, *_walk_process_children([api_pid], children)}:
         raise ValueError("live vLLM serve command differs from the listener process tree")
     view_identity = binding.get("load_view_dir_identity")
     view_stats = load_view_stat_sha256(view_root, view_identity)
@@ -2857,8 +2929,6 @@ def collect_manifest(
         raise ValueError("attestation_phase must be snapshot, pre, or post")
     if source_checkpoint is not None and (artifact_dir is not None or base_url is None or source != "server"):
         raise ValueError("--source-checkpoint requires a live server and --base-url")
-    if source == "server" and base_url is not None:
-        require_unfiltered_procfs()
     if pids is None:
         pids = find_server_pids()
     elif source == "server" and (
@@ -2892,11 +2962,17 @@ def collect_manifest(
         "--enforce_eager" in launch_argv)
     extensions, readable_pids, unreadable_pids = residency_scan(pids)
     host = host_identity()
-    processes = process_identities(pids, boot_id=host.get("boot_id"))
+    if source == "server" and base_url is not None:
+        with _admitted_procfs() as (proc_fd, open_entry):
+            read_start = partial(_process_start_time_ticks, proc_fd=proc_fd, open_entry=open_entry)
+            processes = process_identities(pids, boot_id=host.get("boot_id"), read_start_time=read_start)
+            listener_census = process_tcp_listeners(pids, proc_fd=proc_fd, open_entry=open_entry)
+    else:
+        processes = process_identities(pids, boot_id=host.get("boot_id"))
+        listener_census = process_tcp_listeners(pids)
     process_environment = server_environment_snapshot(
         pids, names=server_environment_names
     )
-    listener_census = process_tcp_listeners(pids)
     bound_listener = listener_binding(
         launch_argv, listener_census, base_url=base_url
     )
@@ -3134,6 +3210,35 @@ def find_manifest(model_dir: str | os.PathLike | None) -> Path | None:
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+def _publish_external_serve_manifest(out: Path, source: Path, payload: bytes) -> None:
+    from prismaquant.cost_stage_checkpoint import publish_new_bytes
+    from prismaquant.io_buffers import open_nofollow_directory
+
+    def refuse_unreadable_directory(error):
+        raise error
+
+    source_directories = set()
+    source_fd = open_nofollow_directory(source)
+    try:
+        for _, _, _, fd in os.fwalk(".", dir_fd=source_fd, onerror=refuse_unreadable_directory):
+            info = os.fstat(fd)
+            source_directories.add((info.st_dev, info.st_ino))
+    finally:
+        os.close(source_fd)
+
+    def refuse_checkpoint_directory(fd):
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) in source_directories:
+            raise ValueError("--out must be outside the source checkpoint directory")
+
+    parent_fd = open_nofollow_directory(out.parent, create=True, check=refuse_checkpoint_directory)
+    try:
+        if not publish_new_bytes(out, payload, parent_fd=parent_fd):
+            raise ValueError(f"--out already exists: {out}")
+    finally:
+        os.close(parent_fd)
+
+
 def _cmd_write(args: argparse.Namespace) -> int:
     if args.pid is not None:
         raise ValueError(
@@ -3187,6 +3292,7 @@ def _cmd_write(args: argparse.Namespace) -> int:
                 "strict vLLM runtime pin is unreadable or invalid"
             ) from exc
     out = Path(args.out)
+    source = None
     if args.source_checkpoint is not None:
         source = Path(args.source_checkpoint).resolve(strict=True)
         if out.resolve().is_relative_to(source):
@@ -3201,11 +3307,8 @@ def _cmd_write(args: argparse.Namespace) -> int:
         vllm_pin_attestation=vllm_pin_attestation,
     )
     payload = json.dumps(manifest, indent=2, default=str) + "\n"
-    if args.source_checkpoint is not None:
-        from prismaquant.cost_stage_checkpoint import publish_new_bytes
-
-        if not publish_new_bytes(out.absolute(), payload.encode(), nofollow=True):
-            raise ValueError(f"--out already exists: {out}")
+    if source is not None:
+        _publish_external_serve_manifest(out.absolute(), source, payload.encode())
     else:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(payload)
