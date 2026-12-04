@@ -636,7 +636,8 @@ _SERVING_SPEC_OWNERS: dict[str, str] = {
 def _serving_field_reader_modules(cls_name: str) -> tuple[pathlib.Path, ...]:
     """Modules that can reach `cls_name`: owning/re-exporting parsers plus
     consumers that import one of those parsers and touch a nested spec's
-    parent accessor (or reference the dataclass directly)."""
+    parent accessor (as an attribute or string literal, e.g. `getattr`) or
+    reference the dataclass directly."""
     owner_stem = _SERVING_SPEC_OWNERS[cls_name]
     parsers = tuple(
         parser for parser in SERVING_PARSERS
@@ -650,7 +651,7 @@ def _serving_field_reader_modules(cls_name: str) -> tuple[pathlib.Path, ...]:
         if not any(_imports_module(path, parser.stem) for parser in parsers):
             continue
         if accessors is not None and not (
-            (accessors & _attribute_names(path))
+            (accessors & (_attribute_names(path) | _string_constants(path)))
             or cls_name in _referenced_names(path)
         ):
             continue
@@ -757,6 +758,48 @@ def test_serving_field_reader_scope_excludes_unrelated_consumers():
     assert "serving_profile_data.py" in tp_readers
     assert "serving_profiles.py" in tp_readers
     assert "pact_campaign_plan.py" in tp_readers
+
+
+def test_serving_field_reader_catches_dynamic_parent_getattr(tmp_path, monkeypatch):
+    """Dynamic parent access (`getattr(profile, "runtime_packages")[0].module`)
+    still trips the xfail ratchet, while an unrelated `.module` access in a
+    `serving_profiles` consumer stays excluded."""
+    dynamic_reader = tmp_path / "dynamic_reader.py"
+    dynamic_reader.write_text(
+        "from prismaquant.serving_profiles import load_serving_profile\n"
+        "def read_mod(name):\n"
+        "    profile = load_serving_profile(name)\n"
+        '    return getattr(profile, "runtime_packages")[0].module\n',
+        encoding="utf-8",
+    )
+    unrelated_reader = tmp_path / "unrelated_reader.py"
+    unrelated_reader.write_text(
+        "from prismaquant.serving_profiles import load_serving_profile\n"
+        "def read_block(block):\n"
+        '    return (load_serving_profile("research"), block.module)\n',
+        encoding="utf-8",
+    )
+    import sys
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_package_sources",
+        lambda: (dynamic_reader, unrelated_reader),
+    )
+    _serving_field_reader_modules.cache_clear()
+    try:
+        with pytest.raises(AssertionError) as exc_info:
+            test_every_serving_spec_field_has_a_reader("RuntimePackageSpec", "module")
+        message = str(exc_info.value)
+        assert "RuntimePackageSpec.module now HAS a reader (['dynamic_reader.py'])" in message
+        assert "unrelated_reader.py" not in message
+
+        monkeypatch.setattr(sys.modules[__name__], "_package_sources", lambda: (unrelated_reader,))
+        _serving_field_reader_modules.cache_clear()
+        with pytest.raises(pytest.xfail.Exception):
+            test_every_serving_spec_field_has_a_reader("RuntimePackageSpec", "module")
+    finally:
+        monkeypatch.undo()
+        _serving_field_reader_modules.cache_clear()
 
 
 def test_doc_only_convention_holds():
