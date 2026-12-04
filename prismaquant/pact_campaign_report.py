@@ -10,7 +10,7 @@ def file_ref(path):
     return dict(path=str(path.resolve()), byte_count=path.stat().st_size, sha256=file_sha256hex(path))
 
 
-def report(spec, base, output, *, spec_base=None):
+def report_campaign(spec, base, output, *, spec_base=None):
     priced = read_pin(base, spec["prices"])
     price_dir = pin(base, spec["prices"]).path.parent
     solved = read_pin(base, spec["solved"])

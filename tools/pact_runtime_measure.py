@@ -10,7 +10,7 @@ from prismaquant.pact_campaign_plan import deployed, local_geometry
 from prismaquant.pact_campaign_io import captured_trace, qualified_image, require_spark_host, runtime_result, serve_runtime_request
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, write
-from tools.pact_runtime_live import worker
+from tools.pact_runtime_live import live_probe_worker
 
 
 def serving_options(plan, spec):
@@ -131,7 +131,7 @@ def measure_arm(stage, spec, base, output):
         nonlocal sequence
         sequence += 1
         request = dict(campaign_sha256=campaign, sequence=sequence, action=action, args=args)
-        replies = llm.apply_model(partial(worker, request=request))
+        replies = llm.apply_model(partial(live_probe_worker, request=request))
         require(len(replies) == degree, "incomplete live worker replies")
         return [runtime_result(codec.sha256(dict(request, rank=r)), reply) for r, reply in enumerate(replies)]
     from prismaquant.pact_campaign_io import campaign_json

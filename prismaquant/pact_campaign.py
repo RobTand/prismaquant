@@ -10,7 +10,7 @@ from .pact_campaign_io import runtime_command, SPARK_STAGES, campaign_label, pin
 from .pact_campaign_select import select
 from .pact_campaign_plan import export_plan, build_campaign_plan
 from .pact_campaign_offload import arm_view, body_source
-from .pact_campaign_report import report
+from .pact_campaign_report import report_campaign
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import WorkloadCaps, WorkloadSpec, replay_pareto_v2, solve_and_publish_v2
@@ -76,7 +76,7 @@ def replay_campaign(spec, base, output):
     solve_campaign(shared | spec["solve"] | {"schedule": generated("prices/schedule.json")},
           base, output / "solve", schedule_base=output)
     solved = generated("solve/stage3_frontier_summary.json")
-    report(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
+    report_campaign(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
            output, output / "report", spec_base=base)
     select(spec["select"] | {"scope": spec["scope"], "frontier_summary": solved, "prices": generated("prices/prices.json")},
            base, output / "select", frontier_base=output, replay_recipe=spec)
@@ -126,7 +126,7 @@ def main(argv=None):
             elif args.stage == "solve":
                 solve_campaign(spec, base, staged)
             elif args.stage == "report":
-                report(spec, base, staged)
+                report_campaign(spec, base, staged)
             elif args.stage == "price":
                 price(spec, base, staged)
             elif args.stage == "export-arm":

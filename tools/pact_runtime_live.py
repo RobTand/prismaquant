@@ -214,7 +214,7 @@ class LiveProbe:
                     resident_cuda_bytes=sum(row["byte_count"] for row in by_storage.values()))
 
 
-def worker(model, request):
+def live_probe_worker(model, request):
     from vllm.distributed import get_tensor_model_parallel_rank
     return runtime_reply(dict(request, rank=get_tensor_model_parallel_rank()),
                          lambda: worker_action(model, request["action"], request["args"]))
