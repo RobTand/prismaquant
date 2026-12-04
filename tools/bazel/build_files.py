@@ -711,6 +711,351 @@ class Facts:
         self.child_pytest = child_pytest
 
 
+SERVING_PROFILE_SPEC_FIELDS = (
+    ('export_lane', 'ExportLaneSpec', ('codec_formats_from',)),
+    ('format_rules', 'ServingFormatRule', ('allow_formats_from', 'deny_formats_from')),
+    ('shape_rules', 'ShapeRule', ('formats_from',)),
+    ('serving_lanes', 'ServingLaneSpec', ('formats_from',)),
+    ('runtime_shape_validators', 'RuntimeShapeValidatorRule', ('callable', 'callable_path')),
+)
+
+
+def profile_module(ref):
+    return ref.split(':', 1)[0] if ':' in ref else ref.rsplit('.', 1)[0]
+
+
+def _profile_empty_default(expr):
+    match expr:
+        case ast.Tuple(elts=[]) | ast.List(elts=[]) | ast.Dict(keys=[]) | ast.Constant(value=None | ''):
+            return True
+    return False
+
+
+def _profile_payload_key(expr, payload_name):
+    """Return literal key for `payload.get('k'[, <empty>])` or `payload['k']`, else None."""
+    match expr:
+        case ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr='get'),
+                      args=[ast.Constant(value=str() as key)], keywords=[]) if name == payload_name:
+            return key
+        case ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr='get'),
+                      args=[ast.Constant(value=str() as key), default], keywords=[]) if name == payload_name and _profile_empty_default(default):
+            return key
+        case ast.Subscript(value=ast.Name(id=name), slice=ast.Constant(value=str() as key),
+                           ctx=ast.Load()) if name == payload_name:
+            return key
+    return None
+
+
+def _profile_enclosing_iters(root, target_call, var_name):
+    """Return iter expressions of loops/comprehensions in `root` enclosing `target_call` and binding `var_name`."""
+    iters = []
+    for node in walk(root).of(ast.For, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp):
+        if target_call not in walk(node).of(ast.Call):
+            continue
+        items = [node] if isinstance(node, ast.For) else node.generators
+        for item in items:
+            if isinstance(item.target, ast.Name) and item.target.id == var_name:
+                iters.append(item.iter)
+    return iters
+
+
+def _profile_single_def(body, kind, name):
+    matches = [node for node in body if isinstance(node, kind) and node.name == name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _serving_profile_call_chain_ok(tree, functions):
+    """Check that in-module loader wrappers and spec parsers read only SERVING_PROFILE_SPEC_FIELDS."""
+    for node in walk(tree).of(ast.Import, ast.ImportFrom):
+        if isinstance(node, ast.Import):
+            if any(alias.name.split('.')[0] in {'importlib', 'pkgutil', 'runpy', 'builtins'} for alias in node.names):
+                return False
+        else:
+            mod = node.module or ''
+            root = mod.split('.')[0]
+            if root in {'pkgutil', 'runpy', 'builtins'}:
+                return False
+            if root == 'importlib':
+                allowed = {('importlib', 'import_module'), ('importlib.resources', 'as_file')}
+                if any((mod, alias.name) not in allowed for alias in node.names):
+                    return False
+
+    wrappers = {name: _profile_single_def(tree.body, ast.FunctionDef, name)
+                for name in ('_declared_formats', '_declared_exporter_formats', '_runtime_shape_validator_accepts')}
+    classes = {name: _profile_single_def(tree.body, ast.ClassDef, name)
+               for name in ('ServingProfile', *(cls for _, cls, _ in SERVING_PROFILE_SPEC_FIELDS))}
+    if any(value is None for value in (*wrappers.values(), *classes.values())):
+        return False
+
+    methods = {
+        ('ServingProfile', '_from_spec'): _profile_single_def(classes['ServingProfile'].body, ast.FunctionDef, '_from_spec'),
+        ('ExportLaneSpec', 'emittable_formats'): _profile_single_def(classes['ExportLaneSpec'].body, ast.FunctionDef, 'emittable_formats'),
+        ('RuntimeShapeValidatorRule', 'check'): _profile_single_def(classes['RuntimeShapeValidatorRule'].body, ast.FunctionDef, 'check'),
+        **{(cls, 'from_dict'): _profile_single_def(classes[cls].body, ast.FunctionDef, 'from_dict')
+           for _, cls, _ in SERVING_PROFILE_SPEC_FIELDS},
+    }
+    if any(fn is None for fn in methods.values()):
+        return False
+
+    # Every reference to the loaders/wrappers must be a direct Call (no aliasing/passing).
+    loader_names = {'_declared_format_source', '_load_runtime_validator', *wrappers}
+    call_funcs = {id(call.func): call for call in walk(tree).of(ast.Call) if isinstance(call.func, ast.Name)}
+    for node in walk(tree).of(ast.Name):
+        if node.id in loader_names and id(node) not in call_funcs:
+            return False
+
+    # Map every Call node inside each top-level function or class method to its owner.
+    owner = {}
+    for name, fn in (*((f.name, f) for f in functions), *wrappers.items()):
+        for call in walk(fn).of(ast.Call):
+            owner[id(call)] = name
+    for key, fn in methods.items():
+        for call in walk(fn).of(ast.Call):
+            owner[id(call)] = key
+
+    spec_by_cls = {cls: (section, set(fields)) for section, cls, fields in SERVING_PROFILE_SPEC_FIELDS}
+    format_classes = {'ServingFormatRule', 'ShapeRule', 'ServingLaneSpec'}
+
+    for call in walk(tree).of(ast.Call):
+        who = owner.get(id(call))
+        if isinstance(call.func, ast.Name):
+            callee = call.func.id
+            if callee == '_declared_format_source':
+                if who == '_declared_formats' and len(wrappers['_declared_formats'].args.args) >= 2 and call.args:
+                    sources_param = wrappers['_declared_formats'].args.args[1].arg
+                    arg = call.args[0]
+                    if isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) and arg.func.id == 'str' and len(arg.args) == 1 and not arg.keywords:
+                        arg = arg.args[0]
+                    iters = _profile_enclosing_iters(wrappers['_declared_formats'], call, arg.id) if isinstance(arg, ast.Name) else []
+                    if not (iters and all(isinstance(it, ast.Name) and it.id == sources_param for it in iters)):
+                        return False
+                elif who == '_declared_exporter_formats' and wrappers['_declared_exporter_formats'].args.args and call.args:
+                    path_param = wrappers['_declared_exporter_formats'].args.args[0].arg
+                    if not (isinstance(call.args[0], ast.Name) and call.args[0].id == path_param):
+                        return False
+                else:
+                    return False
+            elif callee == '_load_runtime_validator':
+                fn = wrappers['_runtime_shape_validator_accepts']
+                if who != '_runtime_shape_validator_accepts' or len(call.args) != 1 or call.keywords:
+                    return False
+                if not isinstance(call.args[0], ast.Name):
+                    return False
+                var = call.args[0].id
+                assigns = [stmt.value for stmt in walk(fn).of(ast.Assign)
+                           if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == var]
+                if len(assigns) != 1:
+                    return False
+                match assigns[0]:
+                    case ast.BoolOp(op=ast.Or(), values=[
+                        ast.Name(id='callable_path'),
+                        ast.Call(func=ast.Attribute(value=ast.Name(id='_LEGACY_RUNTIME_VALIDATORS'), attr='get'),
+                                 args=[ast.Name()], keywords=[]),
+                    ]):
+                        pass
+                    case _:
+                        return False
+            elif callee == '_declared_exporter_formats':
+                if who != ('ExportLaneSpec', 'emittable_formats') or not call.args or not isinstance(call.args[0], ast.Name):
+                    return False
+                iters = _profile_enclosing_iters(methods[who], call, call.args[0].id)
+                if not iters or not all(isinstance(it, ast.Attribute) and isinstance(it.value, ast.Name)
+                                        and it.value.id == 'self' and it.attr == 'codec_formats_from' for it in iters):
+                    return False
+            elif callee == '_runtime_shape_validator_accepts':
+                if who != ('RuntimeShapeValidatorRule', 'check'):
+                    return False
+                kw = {item.arg: item.value for item in call.keywords}
+                if (len(call.args) > 2 or None in kw
+                        or not isinstance(kw.get('callable_path'), ast.Attribute)
+                        or not isinstance(kw['callable_path'].value, ast.Name)
+                        or kw['callable_path'].value.id != 'self'
+                        or kw['callable_path'].attr != 'callable_path'):
+                    return False
+            elif callee == '_declared_formats':
+                if not (isinstance(who, tuple) and who[1] == 'from_dict' and who[0] in format_classes):
+                    return False
+                fn = methods[who]
+                if len(fn.args.args) < 2:
+                    return False
+                payload_param = fn.args.args[1].arg
+                sources = call.args[1] if len(call.args) >= 2 else next(
+                    (kw.value for kw in call.keywords if kw.arg == 'sources'), None)
+                key = _profile_payload_key(sources, payload_param)
+                if key not in spec_by_cls[who[0]][1]:
+                    return False
+            elif callee in {'ExportLaneSpec', 'RuntimeShapeValidatorRule'}:
+                return False
+        elif isinstance(call.func, ast.Attribute) and call.func.attr == 'from_dict' and isinstance(call.func.value, ast.Name):
+            cls_name = call.func.value.id
+            if cls_name in spec_by_cls:
+                if who != ('ServingProfile', '_from_spec') or len(call.args) != 1 or call.keywords:
+                    return False
+                section = spec_by_cls[cls_name][0]
+                fn = methods[('ServingProfile', '_from_spec')]
+                if len(fn.args.args) < 2:
+                    return False
+                payload_param = fn.args.args[1].arg
+                if section == 'export_lane':
+                    if _profile_payload_key(call.args[0], payload_param) != section:
+                        return False
+                else:
+                    if not isinstance(call.args[0], ast.Name):
+                        return False
+                    iters = _profile_enclosing_iters(fn, call, call.args[0].id)
+                    if not iters or not all(_profile_payload_key(it, payload_param) == section for it in iters):
+                        return False
+
+    # Prove ExportLaneSpec.from_dict and RuntimeShapeValidatorRule.from_dict field extraction + no mutation.
+    for attr in walk(tree).of(ast.Attribute):
+        if attr.attr in {'codec_formats_from', 'callable_path'} and not isinstance(attr.ctx, ast.Load):
+            return False
+
+    for cls_name, field_name in (('ExportLaneSpec', 'codec_formats_from'),
+                                 ('RuntimeShapeValidatorRule', 'callable_path')):
+        fn = methods[(cls_name, 'from_dict')]
+        if len(fn.args.args) < 2:
+            return False
+        payload_param = fn.args.args[1].arg
+        cls_calls = [c for c in walk(fn).of(ast.Call) if isinstance(c.func, ast.Name) and c.func.id == fn.args.args[0].arg]
+        if len(cls_calls) != 1:
+            return False
+        kw_val = next((kw.value for kw in cls_calls[0].keywords if kw.arg == field_name), None)
+        if kw_val is None:
+            return False
+        allowed_keys = spec_by_cls[cls_name][1]
+        if cls_name == 'ExportLaneSpec':
+            match kw_val:
+                case ast.Call(func=ast.Name(id='tuple'), args=[ast.GeneratorExp(
+                    elt=elt,
+                    generators=[ast.comprehension(target=ast.Name(id=var), iter=iter_expr, ifs=[])])], keywords=[]):
+                    if _profile_payload_key(iter_expr, payload_param) not in allowed_keys:
+                        return False
+                    match elt:
+                        case ast.Name(id=elt_var) if elt_var == var:
+                            pass
+                        case ast.Call(func=ast.Name(id='str'), args=[ast.Name(id=elt_var)], keywords=[]) if elt_var == var:
+                            pass
+                        case _:
+                            return False
+                case _:
+                    return False
+        else:
+            expr = kw_val
+            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == '_optional_str' and len(expr.args) == 1 and not expr.keywords:
+                expr = expr.args[0]
+            items = expr.values if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or) else [expr]
+            if not items or not all(_profile_payload_key(item, payload_param) in allowed_keys for item in items):
+                return False
+
+    return True
+
+
+def profile_loader_call(fn):
+    """Match the split and the import at the start of a profile loader."""
+    body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+    if len(body) < 2 or not fn.args.args:
+        return None
+    param = fn.args.args[0].arg
+    split, load = body[:2]
+    colon, dot = f"{param}.split(':', 1)", f"{param}.rsplit('.', 1)"
+    if isinstance(split, ast.If):
+        if ast.unparse(split.test) != f"':' in {param}":
+            return None
+        branches = [(split.body, (colon,)), (split.orelse, (dot,))]
+    else:
+        branches = [([split], (colon, dot))]
+    for branch, allowed in branches:
+        match branch:
+            case [ast.Assign(targets=[ast.Tuple(elts=[ast.Name(id='module_name'), ast.Name(id=attr)])], value=value)]:
+                if attr == 'module_name' or ast.unparse(value) not in allowed:
+                    return None
+            case _:
+                return None
+    if isinstance(load, ast.Try):
+        load = load.body[0]
+    if isinstance(load, (ast.Assign, ast.Return)):
+        call = load.value
+        match call:
+            case ast.Call(func=ast.Name(id='getattr'), args=[first, ast.Name()], keywords=[]):
+                call = first
+        match call:
+            case ast.Call(args=[ast.Name(id='module_name')], keywords=[]):
+                return call
+    return None
+
+
+def serving_profile_modules(tree, unnamed, bindings):
+    """Return static validators if the two profile loaders explain every computed import."""
+    loaders = {'_declared_format_source', '_load_runtime_validator'}
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in loaders]
+    if {fn.name for fn in functions} != loaders or len(functions) != 2:
+        return None
+    calls = {profile_loader_call(fn) for fn in functions}
+    if None in calls or {call.args[0] for call in calls} != set(unnamed):
+        return None
+    for call in walk(tree).of(ast.Call):
+        meanings = bindings.meanings(call.func)
+        if call in calls:
+            if meanings != {'importlib.import_module'}:
+                return None
+        elif meanings & {'importlib.import_module', '__import__', 'builtins.__import__'}:
+            # The general loader scan can have no operand for a **kwargs call.
+            return None
+    if not _serving_profile_call_chain_ok(tree, functions):
+        return None
+
+    table = '_LEGACY_RUNTIME_VALIDATORS'
+    uses = {node for node in walk(tree).of(ast.Name) if node.id == table}
+    for attr in walk(tree).of(ast.Attribute):
+        if attr.attr == 'get' and isinstance(attr.ctx, ast.Load):
+            uses.discard(attr.value)
+    modules, defs = set(), 0
+    for stmt in tree.body:
+        match stmt:
+            case (ast.Assign(targets=[ast.Name(id=name) as target])
+                  | ast.AnnAssign(target=ast.Name(id=name) as target)) if name == table:
+                defs += 1
+                if defs > 1 or not isinstance(stmt.value, ast.Dict):
+                    return None
+                uses.discard(target)
+                for key, value in zip(stmt.value.keys, stmt.value.values):
+                    if not all(isinstance(n, ast.Constant) and isinstance(n.value, str) for n in (key, value)):
+                        return None
+                    modules.add(profile_module(value.value))
+    return None if (uses or defs != 1) else sorted(modules)
+
+
+def serving_profile_spec_modules(text):
+    """Fall back to all dotted names if the spec has an unknown shape."""
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return DATA_MODULE_NAME.findall(text)
+    if not isinstance(payload, dict):
+        return DATA_MODULE_NAME.findall(text)
+    refs = []
+    for section, _, fields in SERVING_PROFILE_SPEC_FIELDS:
+        rows = payload.get(section)
+        if rows is None:
+            continue
+        if section == 'export_lane':
+            rows = [rows]
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return DATA_MODULE_NAME.findall(text)
+        for row in rows:
+            for field in fields:
+                value = row.get(field)
+                if value is None:
+                    continue
+                if section == 'runtime_shape_validators':
+                    value = [value]
+                if not isinstance(value, list) or not all(isinstance(ref, str) for ref in value):
+                    return DATA_MODULE_NAME.findall(text)
+                refs.extend(value)
+    return [profile_module(ref) for ref in refs]
+
+
 def source_facts(path, source, paths):
     tree = parse(source)
     if tree is None:
@@ -732,6 +1077,7 @@ def source_facts(path, source, paths):
     snippets = (snippet for node in strings if 'import ' in node.value for snippet in parse_snippets(node.value))
     names, loaders, references, launched_modules = set(), set(), set(), set()
     dynamic, child_pytest, lane_plugins = False, False, False
+    profile_modules = None
     for each in chain((tree,), snippets):
         names |= statement_imports(each, path)
         found, loaded, unnamed = loader_evidence(each, path, paths, bindings if each is tree else None)
@@ -739,6 +1085,8 @@ def source_facts(path, source, paths):
         loaders |= loaded
         if each is tree:
             dynamic = bool(unnamed)
+            if dynamic and path == 'prismaquant/serving_profiles.py':
+                profile_modules = serving_profile_modules(tree, unnamed, bindings)
             lane_plugins = (path == 'prismaquant/lane_spec.py' and dynamic
                             and all(paths.dotted(node) == 'spec.plugin' for node in unnamed))
         references |= paths.references(each, path, child_nodes=walk(each).children.__getitem__)
@@ -748,6 +1096,8 @@ def source_facts(path, source, paths):
     return {
         'facts': [*map(sorted, (names, loaders, references, siblings, launched, launched_modules)), child_pytest],
         'dynamic': dynamic, 'lane_plugins': lane_plugins, 'uncertain_launch': uncertain, 'built_names': sorted(built_names),
+        'serving_profile_loaders': profile_modules is not None,
+        'serving_profile_static_modules': profile_modules or [],
         'sys_paths': [[sorted(values), opaque] for values, opaque in sys_paths],
         'named_paths': sorted({name for node in strings if '.py' in node.value and id(node) not in text
                                for name in EMBEDDED_PY_PATH.findall(node.value)}),
@@ -1001,8 +1351,13 @@ class Evidence:
             data = self.production_reads(path, facts.references, facts.siblings)
             if DYNAMIC_IMPORT_NOT_FOLLOWED in self.uncertain.get(path, ()):
                 # A module that imports a name it computes may take it from the
-                # data it reads: lane_spec imports each lane_specs/*.json plugin.
-                modules |= self.data_named_modules(data, lane_plugins=self.syntax[path]['lane_plugins'])
+                # data it reads: lane_spec imports each lane_specs/*.json plugin,
+                # and serving_profiles imports declared fields from serving_profile_specs/*.json.
+                syntax = self.syntax[path]
+                for name in syntax['serving_profile_static_modules']:
+                    modules |= self.imported(name)
+                modules |= self.data_named_modules(data, lane_plugins=syntax['lane_plugins'],
+                                                   serving_profile_loaders=syntax['serving_profile_loaders'])
         modules.discard(path)
         return modules, data
 
@@ -1017,8 +1372,9 @@ class Evidence:
         return set().union(*(self.files_by_directory.get(reference.rstrip('/'), ())
                              for reference in references if reference not in self.file_set))
 
-    def data_named_modules(self, data, test_side=False, *, lane_plugins=False):
-        """Repository modules named in structured data files: by a dotted string,
+    def data_named_modules(self, data, test_side=False, *, lane_plugins=False, serving_profile_loaders=False):
+        """Repository modules named in structured data files: by a dotted string
+        (narrowed to proved fields for lane_specs and serving_profile_specs),
         or, for a test's own data, by a .py path."""
         found = set()
         for file in data:
@@ -1026,6 +1382,9 @@ class Evidence:
                 text = (self.root / file).read_text(errors='replace')
                 if lane_plugins and PurePosixPath(file).parent == PurePosixPath('prismaquant/lane_specs') and file.endswith('.json'):
                     names = [str(json.loads(text).get('plugin') or '').strip()]
+                elif (serving_profile_loaders and file.endswith('.json')
+                      and PurePosixPath(file).parent == PurePosixPath('prismaquant/serving_profile_specs')):
+                    names = serving_profile_spec_modules(text)
                 else:
                     names = DATA_MODULE_NAME.findall(text)
                 for name in names:
