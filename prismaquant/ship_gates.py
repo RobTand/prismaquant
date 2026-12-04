@@ -296,16 +296,20 @@ def _replay_quality(stage: dict, output: Path, *, preflight: bool, artifact: str
 
 
 def _replay_slot(stage: dict, context: dict, output: Path, *, produced: bool) -> dict:
-    from prismaquant.shipcard import compute_model_sha, fill_slot
+    from prismaquant.shipcard import fill_slot, snapshot_checkpoint_identity
     from prismaquant.shipcard_slots import make_gold_record
     artifact = Path(context["artifact"])
     card_path = artifact / "shipcard.json"
     identity = stage["id"]
     if produced and identity in GOLD_TOOLS:
         payload = _read_gate_document(output)
+        snap = snapshot_checkpoint_identity(
+            artifact, card=load_shipcard(card_path), require_serving_manifest=False
+        )
         draft = make_gold_record(
-            payload, slot=identity, model_sha=compute_model_sha(artifact),
-            record_path=output, model_dir=artifact, tool=GOLD_TOOLS[identity])
+            payload, slot=identity, model_sha=snap["model_sha"],
+            record_path=output, model_dir=artifact, checkpoint_snapshot=snap,
+            tool=GOLD_TOOLS[identity])
         record = draft.record
         if draft.problems:
             record["passed"] = False

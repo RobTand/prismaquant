@@ -101,6 +101,7 @@ def _surface(*, dense=None, routed=None, stacks=None, scheme=None):
         packed_expert_stacks=lambda packed: {},
         project_expert_plan=lambda *a, **k: {"stacks": {}},
         fused_module=fused_module,
+        source_padding_rows=lambda module, members, config: {},
         body_layer=lambda tensor: int(tensor.split(".")[2]),
         family_for=lambda grid: {"E4M3": "TESSERA_E4M3",
                                  "E2M1x2": "TESSERA_NVFP4"}[grid],
@@ -665,3 +666,80 @@ def test_legacy_e2m1_k1_scale_is_counted_in_a_mixed_plan():
         "static_input_scale_bytes_per_rank": 4,
         "resident_bytes_delta_from_legacy_per_rank": -4,
     }
+
+
+def test_mixed_family_control_grid_activation_and_routed_stack(tmp_path, monkeypatch):
+    from prismaquant.activation_operators import FP8_T2, NVFP4_T2
+
+    surface = _stack_surface()
+    surface.units_from_plan = lambda plan, shapes: [
+        SimpleNamespace(tensor=t, grid=v["grid"] if isinstance(v, dict) else "BF16",
+                        q256=v["q256"] if isinstance(v, dict) else None, is_tessera=isinstance(v, dict))
+        for t, v in sorted(plan.items())]
+
+    def _ctrl(units, rule="nearest", assert_match=False, grid=None):
+        grids = sorted({u.grid for u in units if u.is_tessera})
+        if grid is None and len(grids) != 1:
+            raise surface.TesseraError(f"spans {len(grids)} grids ({', '.join(grids)})")
+        chosen = grid or grids[0]
+        return SimpleNamespace(grid=chosen, q256=1088, plan={
+            u.tensor: ({"grid": chosen, "q256": 1088} if u.is_tessera else "BF16") for u in units})
+
+    surface.uniform_control = _ctrl
+    monkeypatch.setattr(writer, "tessera_surface", lambda: surface)
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}")
+    e4m3 = {"tessera_format": "TESSERA_E4M3_K1_R1024", "activation_contract": FP8_T2}
+    e2m1 = {"tessera_format": "TESSERA_E2M1_K2_R896", "activation_contract": NVFP4_T2}
+    assignment = tmp_path / "layer_config.json"
+    assignment.write_text(json.dumps({
+        **{n.removesuffix(".weight"): e4m3 for n in QKV},
+        **{n.removesuffix(".weight"): e2m1 for n in GATE_UP},
+        **{f"{STACK}.expert_0.{r}": e2m1 for r in ("w1", "w3", "w2")},
+        "model.layers.0.mlp.down_proj": "BF16"}))
+
+    out_plain = tmp_path / "plain.json"
+    assert writer.main([str(assignment), str(model_dir), str(out_plain)]) == 0
+    assert json.loads(out_plain.with_suffix(".json.provenance.json").read_text())["uniform_control"]["built"] is False
+    for idx, extra in enumerate((
+        ["--control-grid", "E4M3", "--control-activation-contract", NVFP4_T2],
+        ["--control-grid", "E4M3", "--control-activation-contract", NVFP4_T2, "--write-uniform-plan", str(tmp_path / "u.json")],
+        ["--control-activation-contract", FP8_T2],
+    )):
+        bad_out = tmp_path / f"bad_{idx}.json"
+        pytest.raises(writer.PlanError, writer.main, [str(assignment), str(model_dir), str(bad_out), *extra])
+        assert not bad_out.exists() and not bad_out.with_suffix(".json.provenance.json").exists() and not (tmp_path / "u.json").exists()
+
+    out_mixed, uniform_out = tmp_path / "mixed.json", tmp_path / "uniform.json"
+    assert writer.main([str(assignment), str(model_dir), str(out_mixed), "--control-grid", "E4M3",
+                        "--control-activation-contract", FP8_T2, "--write-uniform-plan", str(uniform_out)]) == 0
+    sidecar = json.loads(out_mixed.with_suffix(".json.provenance.json").read_text())
+    uniform_plan, expected = json.loads(uniform_out.read_text()), {"grid": "E4M3", "q256": 1088, "activation_contract": FP8_T2}
+    assert sidecar["uniform_control"]["built"] is True and sidecar["uniform_control"]["control"]["grid"] == "E4M3"
+    assert all(uniform_plan[t] == expected for t in (*QKV, *GATE_UP)) and uniform_plan[STACK] == {**expected, "source_layout": "unpacked_per_expert"}
+    assert uniform_plan["model.layers.0.mlp.down_proj.weight"] == "BF16"
+
+
+def test_padded_role_is_priced_at_its_wire_shape_over_source_params():
+    """Round 6/7 item 8 / C: a GLM NoPE kv_a_proj_with_mqa of 60 x 256 encodes 64 x 256.
+
+    The unit, the plan total and the uniform control all charge the wire;
+    bpp stays over the 15,360 source parameters.  The match equals
+    test_shipcard_uniform_control.PADDED_PLANNER_MATCH, the block fill-control
+    and verify accept for the exported role.
+    """
+    pytest.importorskip("tessera.serving.dense_ownership")
+    name = "model.layers.0.self_attn.kv_a_proj_with_mqa"
+    glm = {"mla_use_nope": True, "qk_rope_head_dim": 4, "q_lora_rank": None}
+    surface = writer.tessera_surface()
+    assert writer.wire_shapes({name + ".weight": (60, 256)}, surface, config=glm) == {name + ".weight": (64, 256)}
+    _plan, provenance = writer.build_serving_plan(
+        {name: "TESSERA_E4M3_K1_R1024"}, {name + ".weight": (60, 256)}, cover="as-allocated",
+        allow_disagreement=False, surface=surface, model_config=glm)
+    match = provenance["uniform_control"]["control"]["match"]
+    assert {key: match[key] for key in ("candidate_bits", "control_bits", "varying_params")} == {
+        "candidate_bits": 197632, "control_bits": 197632, "varying_params": 15360}
+    assert provenance["totals"]["prismaquant_charged_bits"] == 197632
+    assert [unit["prismaquant_charged_bits"] for unit in provenance["units"]] == [197632]
+    assert match["candidate_bpp"] == 197632 / 15360

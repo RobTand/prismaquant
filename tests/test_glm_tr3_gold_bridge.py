@@ -33,6 +33,28 @@ def _open_card(model):
     return model / shipcard.SHIPCARD_FILENAME
 
 
+def _signed_serve_manifest(*, image="img@sha256:" + "b" * 64, **extra):
+    manifest = {
+        "schema": "prismaquant.serve_manifest/1",
+        "image": image,
+        "gpu_name": "NVIDIA GB10",
+        "gpu_uuid": "GPU-fixture",
+        "gpu_count": 1,
+        "driver_version": "580.00",
+        "compute_capability": [12, 1],
+        "gpu_compute_capabilities": [[12, 1]],
+        "package_versions": {"vllm": "0.28.0"},
+        "resident_extensions": [],
+        "residency_readable": True,
+        "normalized_performance_argv": ["vllm", "serve", "<arm-model>"],
+        "native_extension_status": list(shipcard_slots.expected_native_extension_status([]).values()),
+        **extra,
+    }
+    manifest["performance_stack_fingerprint"] = shipcard_slots._performance_stack_fingerprint(manifest)
+    manifest["serve_fingerprint"] = shipcard_slots._serve_manifest_fingerprint(manifest)
+    return manifest
+
+
 def _completed_result():
     fidelity = tr3_kl_fidelity(vocab_size=served.VOCAB_SIZE, n_windows=served.WINDOW_COUNT,
                               seqlen=served.CONTEXT_LENGTH)
@@ -45,8 +67,7 @@ def _completed_result():
             "runtime_binding": {"teacher_sha256": "a" * 64,
                                 "producer_identity": {"gold_source": {"tools": {
                                     "git_commit": "b" * 40, "git_dirty": False}}}},
-            "serve_manifest": {"schema": "prismaquant.serve_manifest/1",
-                               "serve_fingerprint": "c" * 64},
+            "serve_manifest": _signed_serve_manifest(),
             "summary": {"mean": 0.125, "windows": [
                 {"window_id": f"final-{index:04d}", "positions": served.CONTEXT_LENGTH - 1}
                 for index in range(served.WINDOW_COUNT)]}}
@@ -229,7 +250,7 @@ class _FakeLLM:
         return [SimpleNamespace(prompt_token_ids=list(prompts[0]["prompt_token_ids"]))]
 
 
-@pytest.mark.parametrize("damage", [None, "artifact_drift", "spec_drift"])
+@pytest.mark.parametrize("damage", [None, "artifact_drift", "weight_drift", "spec_drift"])
 def test_actual_scorer_path_emits_a_record_only_after_its_owned_fences(monkeypatch, tmp_path, damage):
     """CPU engine/identity stand-ins, but the real scorer and ingestion owners."""
     model = tmp_path / "model"
@@ -271,6 +292,14 @@ def test_actual_scorer_path_emits_a_record_only_after_its_owned_fences(monkeypat
     monkeypatch.setattr(served, "observed_engine_configuration", lambda llm, **kw: {"observed": 1})
     monkeypatch.setattr(served, "verify_prompt_alignment", lambda output, tokens, reports: {"aligned": 1})
     engine = _FakeLLM()
+    if damage == "weight_drift":
+        real_gen = engine.generate
+
+        def mutate_then_generate(*a, **k):
+            (model / "model.safetensors").write_bytes(b"tampered weight")  # equal length!
+            return real_gen(*a, **k)
+
+        engine.generate = mutate_then_generate
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(
         LLM=lambda **kwargs: engine, SamplingParams=lambda **kwargs: kwargs))
     observations = []
@@ -306,9 +335,38 @@ def test_actual_scorer_path_emits_a_record_only_after_its_owned_fences(monkeypat
     assert result["measurement_fidelity"]["vocabulary"] == "full"
     assert result["measurement_fidelity"]["accumulation_dtype"] == "float64"
     assert record["metrics"]["n_positions"] == 51175 and record["metrics"]["n_samples"] == 25
+    assert len(record["metrics"]["weight_content_sha256"]) == 64
     assert record["runtime_binding"] == result["runtime_binding"]
     assert observations and engine.generated == 25 and engine.removed
     report = release_receipts.ingest_receipts(card, records_dir=records, apply=True)
     assert report["applied_slots"] == ["gold.kl"]
     assert shipcard.load_shipcard(card)["slots"]["gold.kl"] == record
     assert report["problems"] and not (model / "serve_manifest.json").exists()
+
+
+def test_unchanged_tr3_gold_records_flow_through_fill_control_and_verify(tmp_path, monkeypatch):
+    monkeypatch.setattr(shipcard_slots, "_check_uniform_control_dominance", lambda *a, **k: (None, None))
+    cand, ctrl = _artifact(tmp_path, name="tr3-cand", weight_bytes=b"cand-weights"), _artifact(tmp_path, name="tr3-ctrl", weight_bytes=b"ctrl-weights")
+    base_role = {"tensor": "l0.w.weight", "rows": 64, "cols": 64, "grid": "E4M3", "q256": 1024, "wire_bytes": 2048}
+    (cand / "tessera_serving_manifest.json").write_text(json.dumps({"modules": {"l0": {"roles": [dict(base_role, q256=1023)]}}, "totals": {"quantized_params": 4096}}))
+    (ctrl / "tessera_serving_manifest.json").write_text(json.dumps({"modules": {"l0": {"roles": [base_role]}}, "totals": {"quantized_params": 4096}}))
+    card = _open_card(cand)
+    cand_rec = served._tr3_gold_record(_completed_result(), model_sha=shipcard.compute_model_sha(cand), model=cand, spec_decode_detected=False)
+    ctrl_res = _completed_result(); ctrl_res["summary"]["mean"] = 0.25
+    ctrl_rec = served._tr3_gold_record(ctrl_res, model_sha=shipcard.compute_model_sha(ctrl), model=ctrl, spec_decode_detected=False)
+    shipcard.fill_slot(card, "gold.kl", cand_rec)
+    ctrl_moved = tmp_path / "tr3-ctrl-renamed"
+    ctrl.rename(ctrl_moved)  # registered producer survives rename via full digests!
+    block = tmp_path / "block.json"
+    block.write_text(json.dumps({
+        "schema": "tessera.uniform_control.v1", "candidate_checkpoint": str(cand), "control_checkpoint": str(ctrl_moved),
+        "match": {"candidate_bits": 16384, "control_bits": 16384, "varying_params": 4096, "candidate_bpp": 4.0, "control_bpp": 4.0,
+                  "slack_bits": 0, "relative_slack_ppm": 0.0, "fatter_arm": "neither", "control_is_no_larger": True,
+                  "max_relative_slack": [0, 1], "byte_matched": True},
+        "verdict": {"metric": "kl_vs_bf16", "measured": True, "candidate": 0.125, "control": 0.25, "candidate_over_control": 0.5,
+                    "candidate_over_control_status": "finite", "beat_control": True},
+    }))
+    ctrl_path = tmp_path / "ctrl_tr3.json"
+    ctrl_path.write_text(json.dumps(ctrl_rec))
+    assert shipcard_cli.main(["fill-control", str(card), "--control-block", str(block), "--control-record", str(ctrl_path), "--control-model-dir", str(ctrl_moved)]) == 0
+    assert shipcard.verify(shipcard.load_shipcard(card), model_dir=cand, required=["gold.kl", "uniform_control"]) == []

@@ -27,7 +27,13 @@ from tools.gold_engine_options import (
     validate_gold_engine_arguments,
 )
 from tools.gold_measurement_fidelity import full_kl_fidelity
-from tools.serve_fingerprint import gold_producer_identity, self_manifest
+from tools.serve_fingerprint import (
+    checkpoint_guard,
+    checkpoint_identity,
+    gold_producer_identity,
+    self_manifest,
+    staged_checkpoint_view,
+)
 from tools.spec_decode_guard import refuse_if_spec_decode
 
 
@@ -205,8 +211,12 @@ def _load_llm(args, *, max_model_len: int) -> "LLM":
         # max_num_batched_tokens >= their chunk-alignment floor (~2096);
         # the seqlen+16 max_model_len alone can drive it below that.
         kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
+    staged_model = getattr(args, "_staged_model_path", None)
+    if staged_model is not None:
+        kwargs["model"] = staged_model
     # Captured before the engine exists, so a multi-node receipt states the
-    # peer argv these very kwargs imply rather than one retyped elsewhere.
+    # peer argv these very kwargs imply (the same staged checkpoint view rank 0
+    # loads) rather than one retyped elsewhere.
     global _ENGINE_KWARGS
     _ENGINE_KWARGS = dict(kwargs)
     # Environment/bootstrap above must precede the first vLLM import.
@@ -431,6 +441,7 @@ def _teacher(args) -> int:
             "topk_lps": topk_lps.to(torch.float32),
             "calib_ids": torch.tensor(prompts, dtype=torch.long),
             "starts": starts,
+            "corpus": corpus,
             "model": args.model,
             "n_samples": int(args.n_samples),
             "seqlen": int(args.seqlen),
@@ -588,6 +599,21 @@ def _position_kl(t_ids_row, t_lps_row, s_ids_row, s_lps_row) -> tuple[float, flo
 # check never ran on another lane.
 
 
+def _teacher_calibration_fields(payload: dict, teacher_evidence) -> dict:
+    extra: dict = {}
+    cal_sha = None
+    if isinstance(teacher_evidence, dict):
+        cal_sha = teacher_evidence.get("calibration_contract_sha256")
+    if not isinstance(cal_sha, str):
+        cal_sha = payload.get("calibration_contract_sha256")
+    if isinstance(cal_sha, str) and len(cal_sha) == 64:
+        extra["calibration_contract_sha256"] = cal_sha
+    corpus = payload.get("corpus")
+    if isinstance(corpus, dict) and isinstance(corpus.get("corpus_sha256"), str) and len(corpus["corpus_sha256"]) == 64:
+        extra["corpus_sha256"] = corpus["corpus_sha256"]
+    return extra
+
+
 def _student_all_positions(args, payload, teacher_evidence=None) -> int:
     started = time.monotonic()
     prompts = payload["calib_ids"].tolist()
@@ -600,22 +626,32 @@ def _student_all_positions(args, payload, teacher_evidence=None) -> int:
         f"seqlen={int(payload['seqlen'])} top_k={top_k}",
         flush=True,
     )
-    llm = _load_llm(args, max_model_len=int(payload["seqlen"]) + 16)
-    s_ids, s_lps = _measure_prompt_topk(llm, prompts, top_k=top_k)
+    import copy
 
-    n, pm1, k = t_ids.shape
-    torch = _this.torch
-    kl_pos = torch.zeros((n, pm1), dtype=torch.float64)
-    t_top1 = torch.zeros((n, pm1), dtype=torch.float64)
-    for i in range(n):
-        for j in range(pm1):
-            kl, top1 = _position_kl(
-                t_ids[i, j], t_lps[i, j], s_ids[i, j], s_lps[i, j],
-            )
-            kl_pos[i, j] = kl
-            t_top1[i, j] = top1
-    if not torch.isfinite(kl_pos).all() or not torch.isfinite(t_top1).all():
-        raise RuntimeError("non-finite all-position KL output")
+    with staged_checkpoint_view(args.model) as (staged_model, ckpt_before, verify_ckpt):
+        load_args = copy.copy(args)
+        load_args._staged_model_path = staged_model
+        llm = _load_llm(
+            load_args,
+            max_model_len=int(payload["seqlen"]) + 16,
+        )
+        s_ids, s_lps = _measure_prompt_topk(llm, prompts, top_k=top_k)
+
+        n, pm1, k = t_ids.shape
+        torch = _this.torch
+        kl_pos = torch.zeros((n, pm1), dtype=torch.float64)
+        t_top1 = torch.zeros((n, pm1), dtype=torch.float64)
+        for i in range(n):
+            for j in range(pm1):
+                kl, top1 = _position_kl(
+                    t_ids[i, j], t_lps[i, j], s_ids[i, j], s_lps[i, j],
+                )
+                kl_pos[i, j] = kl
+                t_top1[i, j] = top1
+        if not torch.isfinite(kl_pos).all() or not torch.isfinite(t_top1).all():
+            raise RuntimeError("non-finite all-position KL output")
+        verify_ckpt()
+        provenance = _provenance(args)
     confident = t_top1 > 0.5
     flat = kl_pos.flatten()
     result = {
@@ -623,6 +659,8 @@ def _student_all_positions(args, payload, teacher_evidence=None) -> int:
         "score_positions": "all",
         "prompt_top_k": top_k,
         "model": args.model,
+        **ckpt_before,
+        **_teacher_calibration_fields(payload, teacher_evidence),
         "teacher_model": payload.get("model"),
         "teacher_payload": str(args.teacher_payload),
         "teacher_payload_sha256": args.teacher_payload_sha256,
@@ -644,8 +682,8 @@ def _student_all_positions(args, payload, teacher_evidence=None) -> int:
             vocab_size=int(vocab_size),
         ),
         "elapsed_s": time.monotonic() - started,
-        "teacher_evidence": teacher_evidence,
-        **_provenance(args),
+        **({"teacher_evidence": teacher_evidence} if teacher_evidence is not None else {}),
+        **provenance,
     }
     result_text = _strict_json_text(result)
     Path(args.output).write_text(result_text)
@@ -738,16 +776,28 @@ def _student(args) -> int:
         f"seqlen={int(payload['seqlen'])} vocab={vocab_size}",
         flush=True,
     )
-    llm = _load_llm(args, max_model_len=int(payload["seqlen"]) + 16)
-    student = _measure_logprobs(llm, prompts, vocab_size=vocab_size)
-    from prismaquant.kl_fisher import forward_kl_per_token
+    import copy
 
-    per_sample = forward_kl_per_token(student, teacher)
-    if not torch.isfinite(per_sample).all():
-        raise RuntimeError(f"non-finite KL values: {per_sample.tolist()}")
+    with staged_checkpoint_view(args.model) as (staged_model, ckpt_before, verify_ckpt):
+        load_args = copy.copy(args)
+        load_args._staged_model_path = staged_model
+        llm = _load_llm(
+            load_args,
+            max_model_len=int(payload["seqlen"]) + 16,
+        )
+        student = _measure_logprobs(llm, prompts, vocab_size=vocab_size)
+        from prismaquant.kl_fisher import forward_kl_per_token
+
+        per_sample = forward_kl_per_token(student, teacher)
+        if not torch.isfinite(per_sample).all():
+            raise RuntimeError(f"non-finite KL values: {per_sample.tolist()}")
+        verify_ckpt()
+        provenance = _provenance(args)
     result = {
         "mode": "student",
         "model": args.model,
+        **ckpt_before,
+        **_teacher_calibration_fields(payload, teacher_evidence),
         "teacher_model": payload.get("model"),
         "teacher_payload": str(args.teacher_payload),
         "teacher_payload_sha256": teacher_payload_sha256,
@@ -766,8 +816,9 @@ def _student(args) -> int:
         ),
         "elapsed_s": time.monotonic() - started,
         **({"score_positions": "final", "n_positions": len(prompts),
-            "teacher_evidence": teacher_evidence} if final_companion else {}),
-        **_provenance(args),
+            **({"teacher_evidence": teacher_evidence} if teacher_evidence is not None else {})}
+           if final_companion else {}),
+        **provenance,
     }
     result_text = _strict_json_text(result)
     Path(args.output).write_text(result_text)

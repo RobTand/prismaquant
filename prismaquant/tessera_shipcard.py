@@ -463,6 +463,87 @@ def _cmd_fill_route_trace(args: argparse.Namespace) -> int:
                           make, RouteTraceNotVerified, TesseraRouteTraceError)
 
 
+def check_uniform_control_dominance(
+    grid: str,
+    q256: int,
+    shape_multiset: Sequence[Sequence[int]],
+    *,
+    expected_control_bits: int | None = None,
+) -> int | None:
+    """Return a dominating higher rung for ``(grid, q256)`` on ``shape_multiset``, or ``None``.
+
+    Mirrors ``tessera.control.uniform_control``'s dominance rule (tessera#43):
+    prices every legal rung ``q >= q256`` up to ``rung_ceiling(payload)`` via
+    ``tessera.control.unit_wire_bits``, verifies ``(grid, q256)`` prices legally
+    (and matches ``expected_control_bits`` when supplied), and returns the
+    cheapest higher rung whose wire bits are ``<= control_bits`` (highest rung
+    on tie), or ``None``.
+    """
+    from fractions import Fraction
+    from tessera.alphabet import grid_for_name
+    from tessera.control import unit_wire_bits
+    from tessera.errors import GrammarError
+    from tessera.manifest import BodyKind
+    from tessera.wire_recipes import rung_ceiling, served_recipe
+
+    payload = grid_for_name(grid)
+    multiset = [(int(rows), int(cols), int(count)) for rows, cols, count in shape_multiset]
+    if not multiset:
+        raise ValueError("shape_multiset is empty")
+    target_q = int(q256)
+    ceiling = int(rung_ceiling(payload))
+    try:
+        control_bits = sum(
+            (unit_wire_bits(payload, target_q, rows, cols) * count
+             for rows, cols, count in multiset),
+            Fraction(0),
+        )
+    except (GrammarError, ValueError, ZeroDivisionError) as exc:
+        raise ValueError(
+            f"rung R{target_q} does not price legally on grid {grid!r} "
+            f"for this shape multiset: {exc}"
+        ) from exc
+    if expected_control_bits is not None and int(control_bits) != int(expected_control_bits):
+        raise ValueError(
+            f"control manifest bits {expected_control_bits} disagree with "
+            f"priced {grid} R{target_q} wire bits {int(control_bits)}"
+        )
+    dominating: list[tuple[int, Fraction]] = []
+    # Within a WINDOW(span=1) regime with fixed scale_plane and window_bits >=
+    # a strictly heavier witness rung's window_bits, wire bits are provably
+    # non-decreasing in q (Bresenham sum(rates) = q*arity*cols/256; scale planes
+    # are independent of q; alphabet_bytes = code_bytes << window_bits). Every
+    # non-WINDOW (e.g. TCQ) rung and every recipe transition is priced explicitly.
+    witness_regime: tuple[object, int] | None = None
+    for q in range(target_q + 1, ceiling + 1):
+        recipe = served_recipe(payload, q)
+        is_window = recipe.body is BodyKind.WINDOW and recipe.span == 1
+        if is_window and witness_regime is not None:
+            if (
+                recipe.scale_plane == witness_regime[0]
+                and recipe.window_bits >= witness_regime[1]
+            ):
+                continue
+            witness_regime = None
+        elif not is_window:
+            witness_regime = None
+        try:
+            total = sum(
+                (unit_wire_bits(payload, q, rows, cols) * count
+                 for rows, cols, count in multiset),
+                Fraction(0),
+            )
+        except (GrammarError, ValueError, ZeroDivisionError):
+            continue
+        if total <= control_bits:
+            dominating.append((q, total))
+        elif is_window:
+            witness_regime = (recipe.scale_plane, recipe.window_bits)
+    if not dominating:
+        return None
+    return min(dominating, key=lambda row: (row[1], -row[0]))[0]
+
+
 def register_cli(sub: argparse._SubParsersAction) -> None:
     """Add ``fill-route-census`` and ``fill-route-trace`` to the shipcard CLI."""
     p_census = sub.add_parser(
