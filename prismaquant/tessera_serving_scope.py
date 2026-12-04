@@ -253,7 +253,7 @@ def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, wh
     scope = resolved.get("tessera_serving_scope")
     if degree is not None and scope is None:
         raise ValueError(f"{where}: explicit TP degree requires tessera_serving_scope")
-    recipe_export_container(resolved, where=where)
+    _check_recipe_container(resolved, where=where)
     if scope is not None:
         if set(scope) != {"target", "by_unit"} or not all(isinstance(v, Mapping) for v in scope.values()):
             raise ValueError(f"{where}: tessera_serving_scope requires target and by_unit objects")
@@ -266,12 +266,9 @@ def recipe_serving_metadata(payload: Mapping, *, base: Mapping | None = None, wh
     return resolved
 
 
-def recipe_export_container(metadata: Mapping, *, where: str = "recipe") -> str | None:
-    scoped = "tessera_serving_scope" in metadata
-    container = metadata.get("export_container", "tessera" if scoped else None)
-    if scoped and container != "tessera":
+def _check_recipe_container(metadata: Mapping, *, where: str) -> None:
+    if "tessera_serving_scope" in metadata and metadata.get("export_container", "tessera") != "tessera":
         raise ValueError(f"{where}: export_container conflicts with tessera_serving_scope")
-    return container
 
 
 def cost_input_tp_degree(payload: Mapping, *, requested: int | None = None) -> int:
@@ -283,7 +280,7 @@ def cost_input_tp_degree(payload: Mapping, *, requested: int | None = None) -> i
     provenance = payload.get("provenance") or {}
     if not isinstance(provenance, Mapping):
         raise ValueError("cost input provenance must be an object")
-    recipe_export_container(provenance, where="cost input provenance")
+    _check_recipe_container(provenance, where="cost input provenance")
     return reconcile_explicit_tp(provenance, requested=requested) or 1
 
 

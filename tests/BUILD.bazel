@@ -38056,6 +38056,7 @@ pq_py_library(
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/glm5_next",
         "//:prismaquant/model_profiles/qwen3",
+        "//:prismaquant/model_profiles/registry",
         "//:prismaquant/pipeline",
         "//:prismaquant/shipcard",
         "//:prismaquant/tessera_export_lane",

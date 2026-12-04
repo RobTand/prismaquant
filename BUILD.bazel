@@ -7685,11 +7685,11 @@ pq_py_library(
         ":prismaquant/mtp_production_cache",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/probe_inventory",
-        ":prismaquant/production_recache",
         ":prismaquant/production_weight_cache",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
         ":prismaquant/streaming_production_cache",
+        ":prismaquant/tessera_serving_scope",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -17707,6 +17707,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
         ":prismaquant/lane_eligibility",
+        ":prismaquant/schemas",
     ],
 )
 
