@@ -8,9 +8,10 @@ from safetensors.torch import save
 
 from prismaquant import validate_quantized_model as validator
 from prismaquant.shipcard import (
-    build_shipcard, compute_model_sha, load_shipcard, open_shipcard, required_slots, verify, write_shipcard,
+    build_shipcard, compute_model_sha, load_shipcard, open_shipcard, required_slots,
+    snapshot_checkpoint_identity, verify, write_shipcard,
 )
-from prismaquant.shipcard_slots import ship_slot_registry
+from prismaquant.shipcard_slots import checkpoint_digest_fields, ship_slot_registry
 from tests.graph_receipt_fixtures import graph_fixture
 from tools.publish_artifact import check_shipcard
 from graph_lane_fixtures import synthetic_graph_lane
@@ -72,6 +73,10 @@ def complete_card(root, *, historical=False):
         ("gold.ppl", {"ppl": 8.33, "mean_nll": 2.12, "n_tokens_scored": 8192}),
     ):
         record(slot, "test", metrics, spec_decode_detected=False, serve_fingerprint="f" * 64)
+    digests = checkpoint_digest_fields(snapshot_checkpoint_identity(root, card=card))
+    for row in slots.values():
+        if row:
+            row.update(digests)
     if historical:
         (root / "weight_content_manifest.json").unlink()
         card.pop("weight_stat_attestation")

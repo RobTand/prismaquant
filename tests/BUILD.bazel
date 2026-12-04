@@ -43474,6 +43474,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/format_registry_cycle",
         "//:prismaquant/shipcard_cli",
+        "//:prismaquant/shipcard_rs",
         "//:prismaquant/tessera_route_receipt",
         "//:prismaquant/tessera_route_trace_gate",
         "//:prismaquant/tessera_runtime_contract",

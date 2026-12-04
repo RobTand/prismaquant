@@ -231,6 +231,8 @@ def _verify_native_export_record(
                 checkpoint_snapshot=checkpoint_snapshot,
             )
         )
+    else:
+        problems.extend(_checkpoint_digest_problems(slot, record, checkpoint_snapshot))
     return problems
 
 
@@ -313,6 +315,7 @@ def _verify_graph_receipt(
             problems.append(
                 f"{slot}: serve_scope.model_config_sha256 differs from the artifact config.json bytes"
             )
+        problems.extend(_checkpoint_digest_problems(slot, record, checkpoint_snapshot))
     elif model_dir is None:
         problems.append(f"{slot}: model_dir is required to verify the measured artifact config")
     else:
@@ -649,8 +652,22 @@ UNIFORM_CONTROL_OVERRIDE_SCHEMA = "prismaquant.uniform_control_override/1"
 #: bits, single-rung uniformity, and non-dominance across directory renames.
 UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA = "prismaquant.uniform_control_manifest_binding/1"
 TESSERA_SERVING_MANIFEST_FILENAME = "tessera_serving_manifest.json"
-UNIFORM_CONTROL_MANIFEST_SIDECAR = "uniform_control_manifest.json.gz"
-INLINE_CONTROL_MANIFEST_B64_MAX_BYTES = 32 * 1024
+#: Bulky record fields a slot may move into a content-addressed sidecar
+#: ``<prefix>.<gzip sha256>.json.gz`` beside the card, so a card stays inside
+#: its fixed reservation.  The sidecar is outside ``model_sha`` (it is evidence
+#: about the artifact, like the card); ``verify`` puts the fields back before
+#: the slot's replay, and refuses any sidecar no record references.
+RECORD_SIDECAR_FIELDS = {
+    "uniform_control": ("manifest_binding.control_manifest_gzip_b64",),
+    "route.census": ("route_census", "census_binding", "scoped_verdict"),
+}
+RECORD_SIDECAR_PREFIXES = {
+    "uniform_control": "uniform_control_manifest",
+    "route.census": "route_census_manifest",
+}
+_RECORD_SIDECAR_NAME = re.compile(
+    r"(?:uniform_control_manifest|route_census_manifest)\.[0-9a-f]{64}\.json\.gz")
+INLINE_RECORD_FIELDS_MAX_BYTES = 32 * 1024
 _MANIFEST_MAX_BYTES = 128 * 1024 * 1024
 _SERVE_MANIFEST_SCHEMA = "prismaquant.serve_manifest/1"
 _SERVE_MANIFEST_FINGERPRINT_EXCLUDED = frozenset({
@@ -833,52 +850,47 @@ def _performance_stack_fingerprint(manifest: Mapping[str, Any]) -> str:
     return DIRECT_ASCII_STRICT.sha256(payload)
 
 
+def expected_native_extension_status(found: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """The pinned runtime rows projected through ``found`` resident extensions, by prefix."""
+    expected: dict[str, dict[str, Any]] = {}
+    for entry in _tessera_native_extension_rows():
+        glob_pattern = str(entry.get("filename_glob") or "")
+        names = [Path(name).name for name in found] if entry.get("match") == "basename_fnmatch" else found
+        expected[str(entry["module_name_prefix"])] = {
+            "module_name_prefix": entry["module_name_prefix"],
+            "filename_glob": entry["filename_glob"],
+            "match": entry["match"],
+            "resident": any(fnmatch.fnmatch(name, glob_pattern) for name in names),
+            "when_unavailable": {
+                mode: {"status": behaviour["status"], "decoder": behaviour["decoder"]}
+                for mode, behaviour in sorted(entry["when_unavailable"].items())
+            },
+        }
+    return expected
+
+
 def _replay_native_extension_status(manifest: Mapping[str, Any]) -> str | None:
     """Replay ``native_extension_status`` against ``resident_extensions`` and the runtime pin."""
     carried = manifest.get("native_extension_status")
-    if carried is None:
-        return None
     if not isinstance(carried, list):
         return "native_extension_status is not a list"
     raw_exts = manifest.get("resident_extensions")
     if raw_exts is not None and not isinstance(raw_exts, list):
         return "resident_extensions is not a list"
-    found = [str(name) for name in (raw_exts or ())]
     try:
-        rows = _tessera_native_extension_rows()
+        expected = expected_native_extension_status([str(name) for name in (raw_exts or ())])
     except Exception as exc:
         return f"native_extension_status cannot be replayed: {exc}"
-    expected: dict[str, dict[str, Any]] = {}
-    for entry in rows:
-        match_mode = entry.get("match")
-        glob_pattern = str(entry.get("filename_glob") or "")
-        if match_mode == "basename_fnmatch":
-            resident = any(fnmatch.fnmatch(Path(name).name, glob_pattern) for name in found)
-        else:
-            resident = any(fnmatch.fnmatch(name, glob_pattern) for name in found)
-        expected[str(entry["module_name_prefix"])] = {
-            "module_name_prefix": entry["module_name_prefix"],
-            "filename_glob": entry["filename_glob"],
-            "match": entry["match"],
-            "resident": bool(resident),
-            "when_unavailable": {
-                mode: {
-                    "status": behaviour["status"],
-                    "decoder": behaviour["decoder"],
-                }
-                for mode, behaviour in sorted(entry["when_unavailable"].items())
-            },
-        }
-    for row in carried:
-        if not isinstance(row, Mapping):
-            return "native_extension_status carries a non-object row"
-        prefix = row.get("module_name_prefix")
-        if prefix not in expected:
-            return (
-                f"native_extension_status carries {prefix!r}, which the "
-                "pinned runtime rows do not publish"
-            )
-        if dict(row) != expected[prefix]:
+    if not all(isinstance(row, Mapping) for row in carried):
+        return "native_extension_status carries a non-object row"
+    carried_by_prefix = {row.get("module_name_prefix"): dict(row) for row in carried}
+    if len(carried_by_prefix) != len(carried) or set(carried_by_prefix) != set(expected):
+        return (
+            f"native_extension_status covers {sorted(map(str, carried_by_prefix))}, "
+            f"not exactly the pinned runtime rows {sorted(expected)}"
+        )
+    for prefix, row in carried_by_prefix.items():
+        if row != expected[prefix]:
             return (
                 f"native_extension_status for {prefix!r} disagrees with "
                 "resident_extensions"
@@ -965,6 +977,10 @@ def _validate_arm_serve_manifest(
     ext_problem = _replay_native_extension_status(manifest)
     if ext_problem is not None:
         problems.append(f"{label}: {ext_problem}")
+    if manifest.get("residency_readable") is not True:
+        problems.append(
+            f"{label}: serve_manifest residency_readable is not true; the server's "
+            "resident extensions were not observed")
 
     raw_image = manifest.get("image")
     image: str | None = None
@@ -2086,30 +2102,115 @@ def read_serving_manifest_from_dir_fd(
     return summary
 
 
-def read_control_manifest_sidecar_from_dir_fd(
+def is_record_sidecar_name(name: str) -> bool:
+    """True for a top-level ``<prefix>.<sha256>.json.gz`` record sidecar name."""
+    return _RECORD_SIDECAR_NAME.fullmatch(name) is not None
+
+
+def read_record_sidecars_from_dir_fd(
     dir_fd: int,
     *,
     where: str,
-    missing_ok: bool = True,
     allow_symlinks: bool = False,
-    frozen_file: Mapping[str, Any] | None = None,
-) -> tuple[bytes, tuple[int, int, int, int, int] | None] | None:
-    """Read compressed ``uniform_control_manifest.json.gz`` sidecar bytes via dir_fd or frozen_file."""
-    try:
-        return _read_regular_in_dir(
-            dir_fd,
-            UNIFORM_CONTROL_MANIFEST_SIDECAR,
-            max_bytes=_MANIFEST_MAX_BYTES,
-            where=where,
+    frozen_files: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, tuple[bytes, tuple[int, int, int, int, int] | None]]:
+    """Every record sidecar at the artifact root, read without following links."""
+    names = frozen_files if frozen_files is not None else os.listdir(dir_fd)
+    return {
+        name: _read_regular_in_dir(
+            dir_fd, name, max_bytes=_MANIFEST_MAX_BYTES, where=where,
             allow_symlinks=allow_symlinks,
-            frozen_file=frozen_file,
-        )
-    except FileNotFoundError as exc:
-        if missing_ok:
-            return None
-        raise ValueError(
-            f"{where}: cannot open {UNIFORM_CONTROL_MANIFEST_SIDECAR}: {exc}"
-        ) from exc
+            frozen_file=None if frozen_files is None else frozen_files[name])
+        for name in sorted(names)
+        if isinstance(name, str) and is_record_sidecar_name(name)
+    }
+
+
+def offload_record_fields(slot: str, record: Mapping[str, Any]) -> tuple[dict[str, Any], bytes | None]:
+    """Move ``slot``'s bulky fields to a sidecar when they outgrow the inline limit.
+
+    Returns ``(record_to_store, sidecar_bytes)``; ``sidecar_bytes`` is None
+    when the record stays whole.  The stored record names the sidecar by the
+    SHA-256 of its exact bytes.
+    """
+    slim = json.loads(json.dumps(record, default=str))
+    moved: dict[str, Any] = {}
+    for path in RECORD_SIDECAR_FIELDS.get(slot, ()):
+        *parents, leaf = path.split(".")
+        holder = slim
+        for key in parents:
+            holder = holder.get(key) if isinstance(holder, dict) else None
+        if isinstance(holder, dict) and leaf in holder:
+            moved[path] = holder[leaf]
+    if not moved:
+        return dict(record), None
+    from .digests import bytes_sha256hex, canonical_json_bytes
+
+    encoded = canonical_json_bytes(moved, where=f"{slot}: record sidecar fields")
+    if len(encoded) <= INLINE_RECORD_FIELDS_MAX_BYTES:
+        return dict(record), None
+    for path in moved:
+        *parents, leaf = path.split(".")
+        holder = slim
+        for key in parents:
+            holder = holder[key]
+        del holder[leaf]
+    raw = gzip.compress(encoded, compresslevel=9, mtime=0)
+    digest = bytes_sha256hex(raw)
+    slim["record_sidecar"] = {
+        "name": f"{RECORD_SIDECAR_PREFIXES[slot]}.{digest}.json.gz",
+        "gzip_sha256": digest,
+    }
+    return slim, raw
+
+
+def record_sidecar_name(record: Any) -> str | None:
+    ref = record.get("record_sidecar") if isinstance(record, Mapping) else None
+    name = ref.get("name") if isinstance(ref, Mapping) else None
+    return name if isinstance(name, str) else None
+
+
+def inflate_record(
+    slot: str,
+    record: Mapping[str, Any],
+    sidecars: Mapping[str, bytes],
+) -> tuple[Mapping[str, Any], list[str]]:
+    """Put a record's offloaded fields back from its authenticated sidecar."""
+    from .digests import bytes_sha256hex
+    from .schemas import strict_json_loads
+
+    ref = record.get("record_sidecar")
+    if ref is None:
+        return record, []
+    digest = ref.get("gzip_sha256") if isinstance(ref, Mapping) else None
+    expected = (f"{RECORD_SIDECAR_PREFIXES[slot]}.{digest}.json.gz"
+                if slot in RECORD_SIDECAR_PREFIXES and _is_sha256_hex(digest) else None)
+    if expected is None or not isinstance(ref, Mapping) or set(ref) != {"name", "gzip_sha256"} or ref["name"] != expected:
+        return record, [f"{slot}: malformed record_sidecar reference {ref!r}"]
+    raw = sidecars.get(expected)
+    if raw is None:
+        return record, [f"{slot}: missing record sidecar {expected} required to replay the record"]
+    if bytes_sha256hex(raw) != digest:
+        return record, [f"{slot}: record sidecar {expected} bytes do not match its SHA-256 name"]
+    try:
+        fields = strict_json_loads(
+            _gunzip_manifest_bytes(raw, where=f"{slot}: {expected}").decode("utf-8"),
+            duplicate=lambda key: ValueError(f"duplicate JSON key {key!r}"),
+            constant=lambda value: ValueError(f"nonfinite JSON constant {value!r}"))
+    except ValueError as exc:
+        return record, [f"{slot}: record sidecar {expected} is unreadable: {exc}"]
+    if not isinstance(fields, dict) or not fields or not set(fields) <= set(RECORD_SIDECAR_FIELDS[slot]):
+        return record, [f"{slot}: record sidecar {expected} carries fields outside {list(RECORD_SIDECAR_FIELDS[slot])}"]
+    whole = json.loads(json.dumps({k: v for k, v in record.items() if k != "record_sidecar"}))
+    for path, value in fields.items():
+        *parents, leaf = path.split(".")
+        holder = whole
+        for key in parents:
+            holder = holder.get(key) if isinstance(holder, dict) else None
+        if not isinstance(holder, dict) or leaf in holder:
+            return record, [f"{slot}: record sidecar field {path} collides with or has no home in the card record"]
+        holder[leaf] = value
+    return whole, []
 
 
 def _read_serving_manifest_summary(
@@ -2171,14 +2272,8 @@ def _validate_manifest_binding(
     slot: str,
     binding: Any,
     match: Any,
-    *,
-    checkpoint_snapshot: Mapping[str, Any] | None = None,
-    model_dir: str | os.PathLike | None = None,
-    sidecar_bytes: bytes | None = None,
 ) -> tuple[list[str], dict[str, Any] | None]:
     """Validate structural integrity and replay authenticated control manifest bytes."""
-    from .digests import bytes_sha256hex
-
     if not isinstance(binding, Mapping):
         return [
             f"{slot}: measured uniform_control record carries no manifest_binding "
@@ -2264,86 +2359,17 @@ def _validate_manifest_binding(
             "Beating a rung the allocator should not have been offered either "
             "is not beating the control (tessera#43)."
         )
-    has_inline = "control_manifest_gzip_b64" in binding and binding.get("control_manifest_gzip_b64") is not None
-    has_sidecar = (
-        ("control_manifest_sidecar" in binding and binding.get("control_manifest_sidecar") is not None)
-        or ("control_manifest_gzip_sha256" in binding and binding.get("control_manifest_gzip_sha256") is not None)
-    )
     ctrl_replayed: dict[str, Any] | None = None
-    if has_inline and has_sidecar:
-        problems.append(
-            f"{slot}: manifest_binding carries both inline control_manifest_gzip_b64 "
-            "and sidecar control_manifest_sidecar fields"
+    try:
+        ctrl_raw = _decode_manifest_gzip_b64(
+            binding.get("control_manifest_gzip_b64"),
+            where=f"{slot}: manifest_binding",
         )
-    elif has_sidecar:
-        sidecar_name = binding.get("control_manifest_sidecar")
-        sidecar_gz_sha = binding.get("control_manifest_gzip_sha256")
-        if sidecar_name != UNIFORM_CONTROL_MANIFEST_SIDECAR:
-            problems.append(
-                f"{slot}: manifest_binding.control_manifest_sidecar={sidecar_name!r} "
-                f"!= {UNIFORM_CONTROL_MANIFEST_SIDECAR!r}"
-            )
-        if not _is_sha256_hex(sidecar_gz_sha):
-            problems.append(
-                f"{slot}: manifest_binding.control_manifest_gzip_sha256 is not a 64-hex SHA-256"
-            )
-        if sidecar_name == UNIFORM_CONTROL_MANIFEST_SIDECAR and _is_sha256_hex(sidecar_gz_sha):
-            gz_raw: bytes | None = None
-            if sidecar_bytes is not None:
-                gz_raw = bytes(sidecar_bytes)
-            elif isinstance(checkpoint_snapshot, Mapping):
-                snap_sc = checkpoint_snapshot.get("control_manifest_sidecar_bytes")
-                if isinstance(snap_sc, (bytes, bytearray)):
-                    gz_raw = bytes(snap_sc)
-            elif model_dir is not None:
-                try:
-                    dir_fd, _root_id = _open_dir_nofollow(
-                        Path(model_dir), where=f"{slot}: manifest_binding"
-                    )
-                    try:
-                        sc = read_control_manifest_sidecar_from_dir_fd(
-                            dir_fd, where=f"{slot}: manifest_binding", missing_ok=False
-                        )
-                        assert sc is not None
-                        gz_raw = sc[0]
-                    finally:
-                        os.close(dir_fd)
-                except ValueError as exc:
-                    problems.append(str(exc))
-            if gz_raw is None:
-                if not problems:
-                    problems.append(
-                        f"{slot}: missing sidecar {UNIFORM_CONTROL_MANIFEST_SIDECAR} "
-                        "required to replay bound control manifest"
-                    )
-            else:
-                if bytes_sha256hex(gz_raw) != sidecar_gz_sha:
-                    problems.append(
-                        f"{slot}: sidecar {UNIFORM_CONTROL_MANIFEST_SIDECAR} SHA-256 "
-                        f"{bytes_sha256hex(gz_raw)[:12]} != control_manifest_gzip_sha256 "
-                        f"{str(sidecar_gz_sha)[:12]}"
-                    )
-                else:
-                    try:
-                        ctrl_raw = _gunzip_manifest_bytes(
-                            gz_raw, where=f"{slot}: manifest_binding sidecar"
-                        )
-                        ctrl_replayed = _parse_serving_manifest_bytes(
-                            ctrl_raw, where=f"{slot}: bound control manifest"
-                        )
-                    except ValueError as exc:
-                        problems.append(str(exc))
-    else:
-        try:
-            ctrl_raw = _decode_manifest_gzip_b64(
-                binding.get("control_manifest_gzip_b64"),
-                where=f"{slot}: manifest_binding",
-            )
-            ctrl_replayed = _parse_serving_manifest_bytes(
-                ctrl_raw, where=f"{slot}: bound control manifest"
-            )
-        except ValueError as exc:
-            problems.append(str(exc))
+        ctrl_replayed = _parse_serving_manifest_bytes(
+            ctrl_raw, where=f"{slot}: bound control manifest"
+        )
+    except ValueError as exc:
+        problems.append(str(exc))
 
     if ctrl_replayed is not None:
         if _is_sha256_hex(ctrl_sha) and ctrl_replayed["manifest_sha256"] != ctrl_sha:
@@ -2419,11 +2445,8 @@ def build_uniform_control_manifest_binding(
     control_summary: Mapping[str, Any] | None = None,
     candidate_weight_content_sha256: str | None = None,
     control_weight_content_sha256: str | None = None,
-    sidecar_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Authenticate a uniform-control block (either layout) against both serving manifests."""
-    from .digests import bytes_sha256hex
-
     control, match, layout_error = parse_uniform_control_block(block)
     if layout_error is not None:
         raise ValueError(layout_error)
@@ -2564,8 +2587,6 @@ def build_uniform_control_manifest_binding(
     ctrl_raw = ctrl.get("manifest_raw")
     if not isinstance(ctrl_raw, (bytes, bytearray)):
         raise ValueError("control manifest summary is missing raw bytes for binding")
-    gz_bytes = _compress_manifest_gzip(bytes(ctrl_raw))
-    gz_b64 = base64.b64encode(gz_bytes).decode("ascii")
     binding: dict[str, Any] = {
         "schema": UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA,
         "candidate_manifest_sha256": cand["manifest_sha256"],
@@ -2576,22 +2597,8 @@ def build_uniform_control_manifest_binding(
         "control_q256": control_q256,
         "control_shape_multiset": ctrl["shape_multiset"],
         "control_dominated_by": dominated_by,
+        "control_manifest_gzip_b64": _encode_manifest_gzip_b64(bytes(ctrl_raw)),
     }
-    if len(gz_b64) <= INLINE_CONTROL_MANIFEST_B64_MAX_BYTES:
-        binding["control_manifest_gzip_b64"] = gz_b64
-        if sidecar_out is not None:
-            sidecar_out.clear()
-    else:
-        if sidecar_out is None:
-            raise ValueError(
-                f"compressed control manifest ({len(gz_b64)} b64 bytes) exceeds "
-                f"inline shipcard limit ({INLINE_CONTROL_MANIFEST_B64_MAX_BYTES} bytes); "
-                f"pass sidecar_out to emit {UNIFORM_CONTROL_MANIFEST_SIDECAR}"
-            )
-        binding["control_manifest_sidecar"] = UNIFORM_CONTROL_MANIFEST_SIDECAR
-        binding["control_manifest_gzip_sha256"] = bytes_sha256hex(gz_bytes)
-        sidecar_out["filename"] = UNIFORM_CONTROL_MANIFEST_SIDECAR
-        sidecar_out["bytes"] = gz_bytes
     return binding
 
 
@@ -2817,13 +2824,7 @@ def _replay_uniform_control_core(
 
     if layout_error is None:
         raw_binding = record.get("manifest_binding")
-        binding_problems, ctrl_replayed = _validate_manifest_binding(
-            slot,
-            raw_binding,
-            match,
-            checkpoint_snapshot=checkpoint_snapshot,
-            model_dir=model_dir,
-        )
+        binding_problems, ctrl_replayed = _validate_manifest_binding(slot, raw_binding, match)
         problems.extend(binding_problems)
         if not binding_problems and isinstance(raw_binding, Mapping) and ctrl_replayed is not None:
             binding = raw_binding
@@ -3165,7 +3166,6 @@ def make_uniform_control_record(
     detail: str | None = None,
     manifest_binding: Mapping[str, Any] | None = None,
     gold_record: Mapping[str, Any] | None = None,
-    sidecar_bytes: bytes | None = None,
     model_dir: str | os.PathLike | None = None,
     checkpoint_snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -3221,13 +3221,7 @@ def make_uniform_control_record(
                 if not isinstance(val, str) or not val.strip():
                     raise ValueError(f"verify --report block is missing {ckpt_key}")
         binding_problems, ctrl_replayed = _validate_manifest_binding(
-            UNIFORM_CONTROL_SLOT,
-            manifest_binding,
-            match,
-            checkpoint_snapshot=checkpoint_snapshot,
-            model_dir=model_dir,
-            sidecar_bytes=sidecar_bytes,
-        )
+            UNIFORM_CONTROL_SLOT, manifest_binding, match)
         if binding_problems or ctrl_replayed is None:
             raise ValueError(binding_problems[0] if binding_problems else "invalid manifest_binding")
         assert isinstance(manifest_binding, Mapping)
@@ -3509,176 +3503,52 @@ def _verify_route_sweep_record(
         problems.append(
             f"{slot}: carried sweep_verdict differs from the replay against "
             "the carried sweeps and the artifact's own config.json")
-    return problems
+    return problems + _checkpoint_digest_problems(slot, record, checkpoint_snapshot)
 
 
-def _checkpoint_digests_from_dir(
-    model_dir: str | os.PathLike,
-) -> tuple[str | None, str | None]:
-    """Compute ``(weight_content_sha256, tessera_serving_manifest_sha256)`` via one open dir_fd."""
-    from .digests import IncrementalSha256, bytes_sha256hex, canonical_json_sha256
-    from .schemas import strict_json_loads
+def checkpoint_digest_fields(snapshot: Mapping[str, Any]) -> dict[str, str]:
+    """The content digests a producer stamps beside ``model_sha``."""
+    manifest = snapshot.get("manifest_summary")
+    fields = {
+        "weight_content_sha256": snapshot.get("weight_content_sha256"),
+        "tessera_serving_manifest_sha256": snapshot.get("manifest_sha256") or (
+            manifest.get("manifest_sha256") if isinstance(manifest, Mapping) else None
+        ),
+    }
+    return {name: value for name, value in fields.items() if value is not None}
 
-    root = Path(model_dir)
-    dir_fd, _root_id = _open_dir_nofollow(root, where=str(root))
-    try:
-        manifest_sha: str | None = None
-        try:
-            raw_m, _m_sig = _read_regular_in_dir(
-                dir_fd,
-                TESSERA_SERVING_MANIFEST_FILENAME,
-                max_bytes=_MANIFEST_MAX_BYTES,
-                where=str(root),
-            )
-            manifest_sha = bytes_sha256hex(raw_m)
-        except FileNotFoundError:
-            manifest_sha = None
 
-        entries = sorted(name for name in os.listdir(dir_fd) if isinstance(name, str))
-        safetensors = [name for name in entries if name.endswith(".safetensors")]
-        gguf = [] if safetensors else [name for name in entries if name.endswith(".gguf")]
-        weight_names = safetensors or gguf
-        if not weight_names:
-            return None, manifest_sha
-
-        verified_files: dict[str, dict[str, Any]] | None = None
-        if safetensors:
-            wmanifest: Mapping[str, Any] | None = None
-            try:
-                raw_wm, _sig = _read_regular_in_dir(
-                    dir_fd,
-                    "weight_content_manifest.json",
-                    max_bytes=16 * 1024 * 1024,
-                    where=str(root),
-                )
-                parsed_wm = strict_json_loads(
-                    raw_wm.decode("utf-8"),
-                    duplicate=lambda key: ValueError(f"{root}: duplicate JSON key {key!r}"),
-                    constant=lambda val: ValueError(f"{root}: nonfinite JSON constant {val!r}"),
-                )
-                if isinstance(parsed_wm, Mapping):
-                    wmanifest = parsed_wm
-            except FileNotFoundError:
-                try:
-                    raw_qc, _sig = _read_regular_in_dir(
-                        dir_fd,
-                        "quant_config.json",
-                        max_bytes=64 * 1024 * 1024,
-                        where=str(root),
-                    )
-                    parsed_qc = strict_json_loads(
-                        raw_qc.decode("utf-8"),
-                        duplicate=lambda key: ValueError(f"{root}: duplicate JSON key {key!r}"),
-                        constant=lambda val: ValueError(f"{root}: nonfinite JSON constant {val!r}"),
-                    )
-                    prov = parsed_qc.get("provenance") if isinstance(parsed_qc, Mapping) else None
-                    if isinstance(prov, Mapping) and isinstance(prov.get("weight_content_manifest"), Mapping):
-                        wmanifest = prov["weight_content_manifest"]
-                except FileNotFoundError:
-                    wmanifest = None
-            if (
-                isinstance(wmanifest, Mapping)
-                and wmanifest.get("schema") == "prismaquant.weight_content_manifest/1"
-                and wmanifest.get("algorithm") == "sha256"
-                and isinstance(wmanifest.get("files"), Mapping)
-                and sorted(wmanifest["files"]) == safetensors
-            ):
-                verified_files = {
-                    name: {
-                        "bytes": int(row["bytes"]),
-                        "sha256": str(row["sha256"]),
-                    }
-                    for name, row in sorted(wmanifest["files"].items())
-                    if isinstance(row, Mapping)
-                    and _whole_int(row.get("bytes")) is not None
-                    and _is_sha256_hex(row.get("sha256"))
-                }
-                if len(verified_files) != len(safetensors):
-                    verified_files = None
-
-        if verified_files is None:
-            flags = (
-                os.O_RDONLY
-                | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_NONBLOCK", 0)
-            )
-            hashed_files: dict[str, dict[str, Any]] = {}
-            for name in weight_names:
-                fd = os.open(name, flags, dir_fd=dir_fd)
-                try:
-                    st = os.fstat(fd)
-                    if not stat.S_ISREG(st.st_mode):
-                        raise ValueError(f"{root}: weight container {name!r} is not a regular file")
-                    h = IncrementalSha256()
-                    total = 0
-                    while True:
-                        chunk = os.read(fd, 1 << 20)
-                        if not chunk:
-                            break
-                        h.update(chunk)
-                        total += len(chunk)
-                finally:
-                    os.close(fd)
-                hashed_files[name] = {"bytes": total, "sha256": h.hexdigest()}
-            verified_files = hashed_files
-
-        canonical = {
-            "schema": "prismaquant.weight_content_manifest/1",
-            "algorithm": "sha256",
-            "files": verified_files,
-        }
-        return canonical_json_sha256(canonical, where=str(root)), manifest_sha
-    finally:
-        os.close(dir_fd)
+def _checkpoint_digest_problems(slot, record, checkpoint_snapshot) -> list[str]:
+    """Every content digest of the open snapshot must equal the record's own."""
+    _sha, weight_sha, manifest_sha, bind_err = extract_receipt_checkpoint_binding(record)
+    if bind_err is not None:
+        return [f"{slot}: {bind_err}"]
+    if not isinstance(checkpoint_snapshot, Mapping):
+        return []
+    live = checkpoint_digest_fields(checkpoint_snapshot)
+    got = {"weight_content_sha256": weight_sha, "tessera_serving_manifest_sha256": manifest_sha}
+    return [
+        f"{slot}: {name} {str(got[name])[:12]} != artifact {str(live.get(name))[:12]}"
+        for name in got
+        if got[name] != live.get(name)
+    ]
 
 
 def _gold_replay(slot, record, *, card=None, model_dir=None, checkpoint_snapshot=None):
     problems = verify_gold_record(slot, record)
     problems.extend(_no_spec_decode_problems(slot, record))
-    rec_sha, rec_weight_sha, rec_manifest_sha, bind_err = extract_receipt_checkpoint_binding(record)
-    if bind_err is not None:
-        problems.append(f"{slot}: {bind_err}")
-    elif isinstance(checkpoint_snapshot, Mapping):
-        snap_weight_sha = checkpoint_snapshot.get("weight_content_sha256")
-        snap_manifest_sha = checkpoint_snapshot.get("manifest_sha256")
-        if snap_manifest_sha is None and isinstance(checkpoint_snapshot.get("manifest_summary"), Mapping):
-            snap_manifest_sha = checkpoint_snapshot["manifest_summary"].get("manifest_sha256")
-        producer_sourced = "record_path" in record or "measurement_schema" in record
-        if rec_weight_sha is not None:
-            if snap_weight_sha is None or rec_weight_sha != snap_weight_sha:
-                problems.append(
-                    f"{slot}: weight_content_sha256 {rec_weight_sha[:12]} != "
-                    f"artifact {str(snap_weight_sha)[:12]}"
-                )
-        elif producer_sourced and snap_weight_sha is not None:
-            problems.append(
-                f"{slot}: missing producer-bound weight_content_sha256 for weighted checkpoint"
-            )
-        if rec_manifest_sha is not None:
-            if snap_manifest_sha is None or rec_manifest_sha != snap_manifest_sha:
-                problems.append(
-                    f"{slot}: tessera_serving_manifest_sha256 {rec_manifest_sha[:12]} != "
-                    f"artifact {str(snap_manifest_sha)[:12]}"
-                )
-        elif producer_sourced and snap_manifest_sha is not None:
-            problems.append(
-                f"{slot}: missing producer-bound tessera_serving_manifest_sha256 for Tessera checkpoint"
-            )
-    return problems
+    return problems + _checkpoint_digest_problems(slot, record, checkpoint_snapshot)
 
 
-def _native_replay(slot, record, **context):
+def _native_replay(slot, record, *, card=None, model_dir=None, checkpoint_snapshot=None):
     return _verify_native_export_record(
-        slot,
-        record,
-        model_dir=context.get("model_dir"),
-        checkpoint_snapshot=context.get("checkpoint_snapshot"),
+        slot, record, model_dir=model_dir, checkpoint_snapshot=checkpoint_snapshot,
     )
 
 
-def _ship_gate_replay(slot, record, **context):
-    return _verify_ship_gate_record(slot, record)
+def _ship_gate_replay(slot, record, *, card=None, model_dir=None, checkpoint_snapshot=None):
+    return _verify_ship_gate_record(slot, record) + _checkpoint_digest_problems(
+        slot, record, checkpoint_snapshot)
 
 
 @dataclass(frozen=True)
@@ -3720,7 +3590,7 @@ class ShipSlot:
 _BASE_SLOTS = {
     **{name: ShipSlot(name, _native_replay, accepts_snapshot=True) for name in REQUIRED_SLOTS if name.startswith("native_export.")},
     **{name: ShipSlot(name, _gold_replay, accepts_snapshot=True) for name in GOLD_SLOTS},
-    "ship_gate": ShipSlot("ship_gate", _ship_gate_replay),
+    "ship_gate": ShipSlot("ship_gate", _ship_gate_replay, accepts_snapshot=True),
     UNIFORM_CONTROL_SLOT: ShipSlot(UNIFORM_CONTROL_SLOT, _verify_uniform_control_record,
                                    owns_pass=True, accepts_snapshot=True),
 }
@@ -3834,6 +3704,10 @@ def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
         if isinstance(checkpoint_snapshot, Mapping) and checkpoint_snapshot.get("model_sha")
         else model_sha
     )
+    if checkpoint_snapshot is None and model_dir is not None:
+        raise ValueError(
+            f"{slot}: a gold record for {model_dir} needs the checkpoint snapshot "
+            "that verifies its weights (shipcard.snapshot_checkpoint_identity)")
     snap_weight_sha: str | None = None
     snap_manifest_sha: str | None = None
     if isinstance(checkpoint_snapshot, Mapping):
@@ -3844,8 +3718,6 @@ def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
             if isinstance(snap_manifest, Mapping)
             else None
         )
-    elif model_dir is not None:
-        snap_weight_sha, snap_manifest_sha = _checkpoint_digests_from_dir(model_dir)
 
     if rec_sha is not None:
         if target_sha is not None and rec_sha != target_sha:
@@ -3942,15 +3814,8 @@ def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
         serve_fingerprint=fingerprint, git_commit=commit,
         extra={"record_path": str(Path(record_path).resolve()),
                "measured_model": payload.get("model")})
-    effective_snapshot = checkpoint_snapshot
-    if effective_snapshot is None and model_dir is not None:
-        effective_snapshot = {
-            "model_sha": target_sha,
-            "weight_content_sha256": snap_weight_sha,
-            "manifest_sha256": snap_manifest_sha,
-        }
     problems = (
-        _gold_replay(slot, record, model_dir=model_dir, checkpoint_snapshot=effective_snapshot)
+        _gold_replay(slot, record, model_dir=model_dir, checkpoint_snapshot=checkpoint_snapshot)
         if valid
         else []
     )

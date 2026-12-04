@@ -70,8 +70,8 @@ _BASE_FILES = {'prismaquant': {'measurement_fidelity.py': {'bytes': 1198,
                                                'sha256': 'cc3ff5c8772ed5855238efa6bb676b3807a0e61784e757c0019b22526a533013'},
            'prismaquant_source_bootstrap.py': {'bytes': 8458,
                                                'sha256': 'b571e52aa7586213781b8798c9f1f330ceed0e4b226fdb98ec9d128cc54230cb'},
-           'serve_fingerprint.py': {'bytes': 109108,
-                                    'sha256': '0b9f5d006f3eb38e2ca3d172e15557e71611660ff9f292f063a89050309b2c59'},
+           'serve_fingerprint.py': {'bytes': 126116,
+                                    'sha256': '9e7faab984fe6b7388508f2cab01d99b5df904b3abe59bc9eeda54182085ddbc'},
            'spec_decode_guard.py': {'bytes': 3733,
                                     'sha256': '1170ffdb48660956dee102b7278bd7491adc4e59989d753f9a0229774a593977'}}}
 

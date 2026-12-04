@@ -885,12 +885,12 @@ def _fill_shipcard(args, rep: "ValidationReport") -> None:
     if not getattr(args, "shipcard", None):
         return
     from .shipcard import (
-        compute_model_sha,
         fill_if_requested,
         git_provenance,
         load_shipcard,
+        snapshot_checkpoint_identity,
     )
-    from .shipcard_slots import make_record
+    from .shipcard_slots import checkpoint_digest_fields, make_record
 
     try:
         card = load_shipcard(args.shipcard)
@@ -899,9 +899,9 @@ def _fill_shipcard(args, rep: "ValidationReport") -> None:
         return
     model_dir = _resolve_artifact_dir(args, card.get("model_dir"))
     try:
-        model_sha = compute_model_sha(model_dir) if model_dir else None
+        snap = snapshot_checkpoint_identity(model_dir, card=card) if model_dir else {}
     except Exception:
-        model_sha = None
+        snap = {}
 
     ppl_check = next((c for c in rep.checks if c.name == "perplexity"), None)
     spec_detected = None
@@ -919,7 +919,7 @@ def _fill_shipcard(args, rep: "ValidationReport") -> None:
         slot="ship_gate",
         tool="validate_quantized_model.py",
         passed=bool(rep.passed),
-        model_sha=model_sha,
+        model_sha=snap.get("model_sha"),
         metrics=metrics,
         detail="; ".join(
             f"{c.name}={'pass' if c.passed else 'FAIL'}" for c in rep.checks),
@@ -930,6 +930,7 @@ def _fill_shipcard(args, rep: "ValidationReport") -> None:
             "served_model_name": rep.model_name,
             "thresholds": rep.thresholds,
             "model_sha_source": model_dir,
+            **checkpoint_digest_fields(snap),
         },
     )
     fill_if_requested(args.shipcard, "ship_gate", record)

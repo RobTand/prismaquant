@@ -1903,17 +1903,16 @@ _FICLONE = 0x40049409
 
 
 def _stage_file_zero_copy(src: Path, dst: Path) -> None:
-    """Clone (reflink), hardlink (same FS), or copy (cross-FS) one regular file."""
-    # Try CoW reflink first (zero bytes, leaves source ctime/nlink untouched).
+    """Clone (reflink) one regular file, else copy it.
+
+    Never a hardlink: linking changes the source inode's ``st_ctime`` and
+    ``st_nlink``, which invalidates stat-keyed digest caches over the source
+    (TR3's authenticated digest cache) and shares the attested inode with the
+    staged view.  Without reflink (ext4 on Spark) staging costs one full copy.
+    """
     try:
         with src.open("rb") as src_f, dst.open("wb") as dst_f:
             fcntl.ioctl(dst_f.fileno(), _FICLONE, src_f.fileno())
-        return
-    except OSError:
-        dst.unlink(missing_ok=True)
-    # Same-filesystem hardlink (zero extra bytes, binds exact inode).
-    try:
-        os.link(src, dst)
         return
     except OSError:
         dst.unlink(missing_ok=True)
@@ -1942,7 +1941,7 @@ def staged_checkpoint_view(model_path: str | os.PathLike):
 
     Yields ``(load_path, identity_dict, verify_unchanged)``:
     - Resolves Hub-style symlinks into real regular files in a private ``0o700``
-      directory (reflink -> same-FS hardlink -> cross-FS copy).
+      directory (reflink, else copy; never a hardlink, which bumps the source ctime).
     - Computes cryptographic ``checkpoint_identity`` from the staged view so
       vLLM loads the exact staged bytes, defeating swap-and-restore TOCTOU.
     - ``verify_unchanged()`` re-checks both the staged view (every inode/stat +
@@ -2096,11 +2095,16 @@ def _serve_model(argv: Sequence[str]) -> str | None:
 
 
 def normalize_performance_argv(argv: Sequence[str]) -> list[str]:
-    """Canonical server argv with only arm artifact/name identity masked."""
+    """Canonical server argv with arm identity and report destinations masked.
+
+    Where a run writes its report changes nothing it measures, so two arms
+    that differ only in ``--output`` share one performance stack.
+    """
     result: list[str] = []
     serve_index = next((index for index, value in enumerate(argv) if value == "serve"), None)
     model_positional = serve_index + 1 if serve_index is not None else None
-    masked_value_flags = {"--model", "--served-model-name"}
+    masked_value_flags = {"--model", "--served-model-name", "--output", "--out",
+                          "--meta-output", "--gold-record-out", "--report"}
     index = 0
     while index < len(argv):
         token = str(argv[index])
@@ -2414,6 +2418,21 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "*"})
 
 
+def _norm_host(host: str) -> str:
+    """Lowercase; an IPv4-mapped IPv6 address names its IPv4 address."""
+    text = host.lower().strip("[]")
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
+def _same_host(a: str, b: str) -> bool:
+    a, b = _norm_host(a), _norm_host(b)
+    return a == b or (a in _LOOPBACK_HOSTS and b in _LOOPBACK_HOSTS)
+
+
 def _host_matches_listener(
     url_host: str,
     *,
@@ -2421,30 +2440,19 @@ def _host_matches_listener(
     launch_host: str | None,
     listener_addresses: set[str],
 ) -> bool:
-    u = url_host.lower()
-    if listener_url_host is not None:
-        lh = listener_url_host.lower()
-        if u != lh and not (u in _LOOPBACK_HOSTS and lh in _LOOPBACK_HOSTS):
-            return False
+    u = _norm_host(url_host)
+    if listener_url_host is not None and not _same_host(u, listener_url_host):
+        return False
     if launch_host is not None:
-        bh = launch_host.lower()
+        bh = _norm_host(launch_host)
         if bh in _WILDCARD_HOSTS:
             if listener_url_host is None and u not in _LOOPBACK_HOSTS:
                 return False
-        elif bh in _LOOPBACK_HOSTS:
-            if u not in _LOOPBACK_HOSTS:
-                return False
-        elif u != bh:
+        elif not _same_host(u, bh):
             return False
-    if listener_addresses:
-        norm_addrs = {addr.lower() for addr in listener_addresses}
-        if not (norm_addrs & _WILDCARD_HOSTS):
-            if u in _LOOPBACK_HOSTS:
-                if not (norm_addrs & _LOOPBACK_HOSTS):
-                    return False
-            elif u not in norm_addrs:
-                return False
-    return True
+    addresses = {_norm_host(addr) for addr in listener_addresses}
+    return not addresses or bool(addresses & _WILDCARD_HOSTS) or any(
+        _same_host(u, addr) for addr in addresses)
 
 
 def listener_origin_matches(base_url: str, listener: Mapping[str, Any]) -> bool:
@@ -2535,67 +2543,51 @@ def verify_live_listener_session(
     if not isinstance(listener, Mapping) or not listener_origin_matches(base_url, listener):
         return f"{base_url} origin does not match serve_manifest.json listener_binding"
 
-    # When measuring in the same boot_id + PID namespace, re-verify live PID identities
-    # and the listening TCP socket inode via /proc/net/tcp{,6} (never /proc/*/fd).
+    # Re-verify the live server from this boot and PID namespace: the recorded
+    # PIDs still carry their identities and still own the listening socket
+    # inode in /proc/net/tcp{,6} (never /proc/*/fd).  Anything this process
+    # cannot observe is a refusal, never a pass: run the scorer where the
+    # server's PIDs are visible (inside the serving container).
     recorded_host = manifest.get("host_identity")
-    recorded_boot = (
-        recorded_host.get("boot_id") if isinstance(recorded_host, Mapping) else None
-    )
-    current_host = host_identity()
-    current_boot = current_host.get("boot_id")
+    recorded_boot = recorded_host.get("boot_id") if isinstance(recorded_host, Mapping) else None
+    current_boot = host_identity().get("boot_id")
+    if not isinstance(recorded_boot, str) or not recorded_boot or recorded_boot != current_boot:
+        return "live server session is unverifiable: serve_manifest.json boot_id differs from this host's"
     processes = manifest.get("processes")
-    if (
-        isinstance(recorded_boot, str)
-        and recorded_boot
-        and recorded_boot == current_boot
-        and isinstance(processes, list)
-        and processes
-    ):
-        cur_pid_ns = _readlink("/proc/self/ns/pid")
-        recorded_ns = {
-            row.get("pid_namespace")
-            for row in processes
-            if isinstance(row, Mapping) and row.get("pid_namespace")
-        }
-        if cur_pid_ns and recorded_ns == {cur_pid_ns}:
-            pids = [
-                int(row["pid"])
-                for row in processes
-                if isinstance(row, Mapping) and type(row.get("pid")) is int and row["pid"] > 0
-            ]
-            if len(pids) != len(processes):
-                return "serve_manifest.json processes carry malformed PID entries"
-            live_procs = process_identities(pids, boot_id=current_boot)
-            live_by_pid = {
-                row["pid"]: row.get("identity_sha256")
-                for row in live_procs
-                if isinstance(row, Mapping)
-            }
-            for row in processes:
-                if live_by_pid.get(row["pid"]) != row.get("identity_sha256"):
-                    return (
-                        f"live server PID {row['pid']} identity changed since serve_manifest.json "
-                        "(server restarted or replaced)"
-                    )
-            launch_port = listener.get("launch_port")
-            if type(launch_port) is int:
-                live_inodes = _listening_socket_inodes_for_port(launch_port)
-                if live_inodes is not None:
-                    recorded_inodes = {
-                        str(lrow["socket_inode"])
-                        for lrow in (listener.get("listeners") or [])
-                        if isinstance(lrow, Mapping)
-                        and lrow.get("port") == launch_port
-                        and lrow.get("socket_inode") is not None
-                    }
-                    if recorded_inodes:
-                        if not (live_inodes & recorded_inodes):
-                            return (
-                                f"recorded TCP listener socket on port {launch_port} "
-                                "is no longer bound"
-                            )
-                    elif not live_inodes:
-                        return f"no live TCP listener bound on port {launch_port}"
+    if not isinstance(processes, list) or not processes or not all(
+            isinstance(row, Mapping) and type(row.get("pid")) is int and row["pid"] > 0
+            for row in processes):
+        return "serve_manifest.json processes carry malformed PID entries"
+    cur_pid_ns = _readlink("/proc/self/ns/pid")
+    if not cur_pid_ns or {row.get("pid_namespace") for row in processes} != {cur_pid_ns}:
+        return ("live server session is unverifiable: serve_manifest.json PID namespace "
+                "differs from this process's; run the scorer inside the serving container")
+    live_by_pid = {
+        row["pid"]: row.get("identity_sha256")
+        for row in process_identities([row["pid"] for row in processes], boot_id=current_boot)
+        if isinstance(row, Mapping)
+    }
+    for row in processes:
+        if live_by_pid.get(row["pid"]) != row.get("identity_sha256"):
+            return (
+                f"live server PID {row['pid']} identity changed since serve_manifest.json "
+                "(server restarted or replaced)"
+            )
+    launch_port = listener.get("launch_port")
+    recorded_inodes = {
+        str(lrow["socket_inode"])
+        for lrow in (listener.get("listeners") or [])
+        if isinstance(lrow, Mapping)
+        and lrow.get("port") == launch_port
+        and lrow.get("socket_inode") is not None
+    }
+    if not recorded_inodes:
+        return "serve_manifest.json listener_binding records no listening socket inode"
+    live_inodes = _listening_socket_inodes_for_port(launch_port)
+    if live_inodes is None:
+        return "live server session is unverifiable: /proc/net/tcp is unreadable"
+    if not live_inodes & recorded_inodes:
+        return f"recorded TCP listener socket on port {launch_port} is no longer bound"
     return None
 
 
@@ -2641,11 +2633,11 @@ def listener_binding(
     ]
     if not matching:
         raise ValueError("no inspected server process owns the declared TCP listener")
-    addresses = {str(row.get("address")) for row in matching}
-    wildcard = {"0.0.0.0", "::"}
-    if launch_host not in addresses and not (addresses & wildcard):
+    addresses = {_norm_host(str(row.get("address"))) for row in matching}
+    if not (addresses & _WILDCARD_HOSTS) and not any(
+            _same_host(launch_host, addr) for addr in addresses):
         raise ValueError("actual server listener address differs from --host")
-    if url_host not in {"127.0.0.1", "localhost", "::1"}:
+    if _norm_host(url_host) not in _LOOPBACK_HOSTS:
         raise ValueError("release benchmark base URL must target the local server")
     return {
         "schema": "prismaquant.server_listener_binding/1",

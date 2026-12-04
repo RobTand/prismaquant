@@ -380,18 +380,18 @@ def _load_llm(args) -> "LLM":
         # Mamba/DeltaNet hybrids need max_num_batched_tokens >= their
         # chunk-alignment floor (~2096); seqlen+1 alone can undershoot it.
         kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
-    # Captured before the engine exists, so a multi-node receipt states the
-    # peer argv these very kwargs imply rather than one retyped elsewhere.
-    global _ENGINE_KWARGS
-    _ENGINE_KWARGS = dict(kwargs)
-    load_kwargs = dict(kwargs)
     staged_model = getattr(args, "_staged_model_path", None)
     if staged_model is not None:
-        load_kwargs["model"] = staged_model
+        kwargs["model"] = staged_model
+    # Captured before the engine exists, so a multi-node receipt states the
+    # peer argv these very kwargs imply (the same staged checkpoint view rank 0
+    # loads) rather than one retyped elsewhere.
+    global _ENGINE_KWARGS
+    _ENGINE_KWARGS = dict(kwargs)
     # Environment/bootstrap above must precede the first vLLM import.
     from vllm import LLM
 
-    llm = LLM(**load_kwargs)
+    llm = LLM(**kwargs)
     # Spec-decode routes /v1/completions echo+logprobs (and prompt_logprobs)
     # through the DRAFT model: the NLL below would be the 1-layer MTP head's.
     # `validate_quantized_model` has refused this since the draft-logprobs

@@ -435,6 +435,11 @@ def _full_card(tmp_path, producer_check_names, **record_kwargs):
                          "n_tokens_scored": 8192},
                 serve_fingerprint=_FAKE_FINGERPRINT,
                 git_commit=_FAKE_COMMIT)
+    from prismaquant.shipcard import snapshot_checkpoint_identity
+    from prismaquant.shipcard_slots import checkpoint_digest_fields
+
+    for record in slots.values():
+        record.update(checkpoint_digest_fields(snapshot_checkpoint_identity(model_dir, card=card)))
     write_shipcard(path, card)
     return path, model_dir
 

@@ -93,10 +93,12 @@ def test_gold_constructor_refuses_a_number_not_measured_on_a_no_spec_serve(artif
     payload = _gold_payload(artifact, spec_decode_detected=spec)
     with pytest.raises(shipcard_slots.GoldSpecDecodeRefusal, match="DRAFT model"):
         make_gold_record(payload, slot="gold.kl", model_sha=card["model_sha"],
-                         record_path=artifact / "m.json", model_dir=artifact)
+                         record_path=artifact / "m.json", model_dir=artifact,
+                         checkpoint_snapshot=snapshot_checkpoint_identity(artifact))
     # An explicit acknowledgement records it; publication replay still refuses.
     draft = make_gold_record(payload, slot="gold.kl", model_sha=card["model_sha"],
                              record_path=artifact / "m.json", model_dir=artifact,
+                             checkpoint_snapshot=snapshot_checkpoint_identity(artifact),
                              allow_spec_decode=True)
     card["slots"]["gold.kl"] = draft.record
     assert any("spec_decode_detected" in problem
@@ -121,6 +123,7 @@ def test_publication_rejects_falsy_non_boolean_no_spec_evidence(artifact, spec):
         _gold_payload(artifact, spec_decode_detected=spec),
         slot="gold.kl", model_sha=card["model_sha"],
         record_path=artifact / "m.json", model_dir=artifact,
+        checkpoint_snapshot=snapshot_checkpoint_identity(artifact),
         allow_spec_decode=True)
     card["slots"]["gold.kl"] = draft.record
     assert any("spec_decode_detected" in problem

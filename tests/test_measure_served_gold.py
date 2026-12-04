@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 
 import pytest
@@ -292,6 +293,9 @@ def test_serve_manifest_binding_and_mid_run_session_or_weight_drift_refuse(tmp_p
     expected_stable = sf.stable_served_model_projection(row_v1)
 
     monkeypatch.setattr(gold, "_fetch_served_model_row", lambda base_url, name: row_v1)
+    # The live PID/socket half is test_live_session_fails_closed_unless_this_namespace_sees_the_server.
+    monkeypatch.setattr(gold, "verify_live_listener_session", lambda manifest, *, base_url: (
+        None if "serve_session_id" in manifest else "serve_manifest.json lacks a valid serve_session_id"))
     assert gold._check_manifest_describes_this_serve(
         base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art
     ) == expected_stable
@@ -335,12 +339,63 @@ def test_serve_manifest_binding_and_mid_run_session_or_weight_drift_refuse(tmp_p
                 stripped, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art
             )
 
-    # Equal-length weight tamper refuses.
+    # A model_sha-only artifact_binding never stands in for checkpoint_identity (round 6 item 2).
+    legacy = {**{k: v for k, v in base_manifest.items() if k != "checkpoint_identity"},
+              "artifact_binding": {"model_sha": cid["model_sha"]}}
+    with pytest.raises(SystemExit, match="no checkpoint_identity"):
+        gold._check_manifest_describes_this_serve(
+            legacy, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art)
+
+    # Equal-length weight tamper refuses, by the weight digest when model_sha is unchanged.
     (art / "model.safetensors").write_bytes(b"weights-B")
-    with pytest.raises(SystemExit, match="checkpoint_identity"):
+    assert sf.checkpoint_identity(art)["model_sha"] == cid["model_sha"]
+    with pytest.raises(SystemExit, match="checkpoint_identity.weight_content_sha256"):
         gold._check_manifest_describes_this_serve(
             base_manifest, base_url="http://127.0.0.1:8000", served_model_name="qwen", artifact_dir=art
         )
+
+
+@pytest.mark.parametrize("family,bind_host,launch_host,url_host", [
+    ("AF_INET", "127.0.0.1", "127.0.0.1", "127.0.0.1"),
+    ("AF_INET", "0.0.0.0", "0.0.0.0", "localhost"),
+    ("AF_INET", "127.0.0.1", "localhost", "localhost"),
+    ("AF_INET6", "::1", "::1", "::1"),
+    ("AF_INET6", "::ffff:127.0.0.1", "::ffff:127.0.0.1", "127.0.0.1"),
+])
+def test_live_session_fails_closed_unless_this_namespace_sees_the_server(
+        family, bind_host, launch_host, url_host, monkeypatch):
+    """Round 6 items 3 and 12: a real listener verifies; anything unobservable refuses."""
+    import socket
+
+    from tools import serve_fingerprint as sf
+
+    with socket.socket(getattr(socket, family), socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((bind_host, 0))
+        except OSError as exc:
+            pytest.skip(f"cannot bind {bind_host}: {exc}")
+        sock.listen(1)
+        port = sock.getsockname()[1]
+        origin = f"http://[{url_host}]:{port}" if ":" in url_host else f"http://{url_host}:{port}"
+        census = sf.process_tcp_listeners([os.getpid()])
+        listener = sf.listener_binding(["vllm", "serve", "/m", "--host", launch_host, "--port", str(port)],
+                                       census, base_url=origin)
+        assert sf.listener_origin_matches(origin, listener)
+        host = sf.host_identity()
+        manifest = {"host_identity": host, "listener_binding": listener,
+                    "processes": sf.process_identities([os.getpid()], boot_id=host["boot_id"])}
+        manifest["serve_session_id"] = sf.serve_session_fingerprint(manifest)
+        assert sf.verify_live_listener_session(manifest, base_url=origin) is None
+        with monkeypatch.context() as m:
+            m.setattr(sf, "host_identity", lambda: {**host, "boot_id": "other-boot"})
+            assert "boot_id differs" in sf.verify_live_listener_session(manifest, base_url=origin)
+        with monkeypatch.context() as m:
+            m.setattr(sf, "_readlink", lambda path: "pid:[1]")
+            assert "PID namespace" in sf.verify_live_listener_session(manifest, base_url=origin)
+        with monkeypatch.context() as m:
+            m.setattr(sf, "_listening_socket_inodes_for_port", lambda port: None)
+            assert "unreadable" in sf.verify_live_listener_session(manifest, base_url=origin)
+    assert "no longer bound" in sf.verify_live_listener_session(manifest, base_url=origin)
 
 
 def test_staged_checkpoint_view_defeats_swap_restore_and_resolves_hub_symlinks(tmp_path):
@@ -419,3 +474,20 @@ def test_collect_manifest_artifact_dir_binds_non_cb_and_checks_launch_model(tmp_
     # serve_manifest.sh passes both --base-url and --artifact-dir (Finding 3).
     sh_text = (Path(__file__).resolve().parents[1] / "scripts" / "lib" / "serve_manifest.sh").read_text()
     assert "--base-url" in sh_text and "--artifact-dir" in sh_text
+
+
+def test_staging_never_links_or_touches_the_source_shards(tmp_path):
+    """Round 6 item 6: a stat-keyed digest cache over the source survives staging."""
+    from tools import serve_fingerprint as sf
+
+    src = tmp_path / "ckpt"
+    src.mkdir()
+    (src / "config.json").write_text('{"model_type":"qwen3"}')
+    shard = src / "model.safetensors"
+    shard.write_bytes(b"weights")
+    before = (shard.stat().st_ctime_ns, shard.stat().st_nlink)
+    with sf.staged_checkpoint_view(src) as (staged, _identity, verify_unchanged):
+        assert not os.path.samefile(shard, Path(staged) / shard.name)
+        assert (shard.stat().st_ctime_ns, shard.stat().st_nlink) == before
+        verify_unchanged()
+    assert (shard.stat().st_ctime_ns, shard.stat().st_nlink) == before

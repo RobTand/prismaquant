@@ -32,9 +32,10 @@ from prismaquant.shipcard import (
     compute_model_sha,
     fill_slot,
     load_shipcard,
+    snapshot_checkpoint_identity,
     write_shipcard,
 )
-from prismaquant.shipcard_slots import make_record
+from prismaquant.shipcard_slots import checkpoint_digest_fields, make_record
 import tools.publish_artifact as publisher
 from tools.publish_artifact import main as publish_cli
 from prismaquant.validate_quantized_model import (
@@ -190,6 +191,7 @@ def _close_all_slots(model_dir, *, passed=True, spec=False):
                 serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
                 git_commit=(_FAKE_COMMIT if is_gold else None),
             )
+        record.update(checkpoint_digest_fields(snapshot_checkpoint_identity(model_dir, card=card)))
         slots[slot] = record
         card["updated"] = record["filled_at"]
     return write_shipcard(path, card)
@@ -958,7 +960,6 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
     tmp_path, monkeypatch,
 ):
     """Finding 10: publisher verifies >SNAPSHOT_INLINE_BYTES manifests, sidecars, and GGUF via held FDs."""
-    import gzip
     import prismaquant.tessera_route_receipt as receipt
     import prismaquant.tessera_route_trace_gate as trace_gate
     import prismaquant.tessera_shipcard as ts
@@ -969,7 +970,7 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
     )
     from prismaquant.shipcard_slots import (
         UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA,
-        UNIFORM_CONTROL_MANIFEST_SIDECAR,
+        _encode_manifest_gzip_b64,
         _performance_stack_fingerprint,
         _serve_manifest_fingerprint,
         make_uniform_control_record,
@@ -1020,6 +1021,10 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
             },
             "serve_session_id": session_id,
         }
+        from prismaquant.shipcard_slots import expected_native_extension_status
+
+        manifest["native_extension_status"] = list(
+            expected_native_extension_status(manifest["resident_extensions"]).values())
         manifest["performance_stack_fingerprint"] = _performance_stack_fingerprint(manifest)
         manifest["serve_fingerprint"] = _serve_manifest_fingerprint(manifest)
         return manifest
@@ -1052,8 +1057,6 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
     ctrl_raw = json.dumps({"modules": {"model.layers.0.mlp": {"roles": ctrl_roles}},
                            "totals": {"quantized_params": 4096}}).encode()
     (model_dir / "tessera_serving_manifest.json").write_bytes(cand_raw)
-    sidecar_gz = gzip.compress(ctrl_raw, mtime=0)
-    (model_dir / UNIFORM_CONTROL_MANIFEST_SIDECAR).write_bytes(sidecar_gz)
 
     open_shipcard(
         model_dir,
@@ -1140,8 +1143,7 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
         "control_manifest_sha256": ctrl_msha,
         "candidate_weight_content_sha256": snap["weight_content_sha256"],
         "control_weight_content_sha256": ctrl_wsha,
-        "control_manifest_sidecar": UNIFORM_CONTROL_MANIFEST_SIDECAR,
-        "control_manifest_gzip_sha256": hashlib.sha256(sidecar_gz).hexdigest(),
+        "control_manifest_gzip_b64": _encode_manifest_gzip_b64(ctrl_raw),
         "control_grid": "E4M3",
         "control_q256": 1006,
         "control_shape_multiset": [[64, 64, 1]],
@@ -1155,7 +1157,6 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
         gold_metric_key="kl_mean",
         git_commit=_FAKE_COMMIT,
         manifest_binding=binding,
-        sidecar_bytes=sidecar_gz,
     )
     card["slots"][ROUTE_CENSUS_SLOT] = make_route_census_record(
         tool="test",
@@ -1182,7 +1183,10 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
         config_json=(model_dir / "config.json").read_text(),
         build=card.get("build"), platform="sm_121",
     )
+    # The control manifest rides in a content-addressed record sidecar.
+    monkeypatch.setattr("prismaquant.shipcard_slots.INLINE_RECORD_FIELDS_MAX_BYTES", 0)
     write_shipcard(card_path, card)
+    assert any(p.name.startswith("uniform_control_manifest.") for p in model_dir.iterdir())
 
     # Force every file (>4 B) through held-FD frozen entries (no inlining).
     monkeypatch.setattr(publisher, "SNAPSHOT_INLINE_BYTES", 4)

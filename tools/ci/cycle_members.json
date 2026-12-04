@@ -726,6 +726,7 @@
     "//tests:test_prismabuild_ban_lib",
     "//tests:test_publish_artifact_lib",
     "//tests:test_publish_research_frozen_policy_audit_lib",
+    "//tests:test_release_receipts_lib",
     "//tests:test_ship_boundary_behavior_lib",
     "//tests:test_shipcard_integrity_lib",
     "//tests:test_shipcard_lib",

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import pytest
 
 pytestmark = pytest.mark.usefixtures("synthetic_graph_lane")
@@ -31,6 +32,9 @@ def _save_record(card, records):
         "native_export.eager", shipcard.load_shipcard(card)["model_sha"],
         {"arm": "eager", "enforce_eager": True, "generated_chars": 128, "max_new_tokens": 16},
     )
+    from prismaquant.shipcard_slots import checkpoint_digest_fields
+
+    record.update(checkpoint_digest_fields(shipcard.snapshot_checkpoint_identity(Path(card).parent)))
     (records / "native_export.eager.json").write_text(json.dumps(record))
     return record
 

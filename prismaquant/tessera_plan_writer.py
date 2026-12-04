@@ -418,9 +418,25 @@ def charged_bits(family: str, rung: int, shape) -> Fraction:
     return Fraction(artifact_bpp(family, rung, shape=(rows, cols))) * rows * cols
 
 
+def wire_shapes(shapes: dict, surface, *, config=None) -> dict:
+    """Each tensor's encoded shape: the rows the exporter pads onto it included.
+
+    The wire carries the padded rows (Tessera's ``source_padding_rows``, the
+    rule its exporter applies), so pricing the source shape undercounts what
+    the manifest replay prices.
+    """
+    out = dict(shapes)
+    for tensor, (rows, cols) in shapes.items():
+        fused = _fused_module(surface, tensor, config or {}, shapes.keys())
+        module, members = fused if fused is not None else (tensor[: -len(".weight")], (tensor,))
+        pad = surface.source_padding_rows(module, members, config or {}).get(tensor, 0)
+        out[tensor] = (rows + pad, cols)
+    return out
+
+
 def uniform_control_block(
     plan: dict, shapes: dict, surface, *, rule: str = "nearest",
-    grid: str | None = None,
+    grid: str | None = None, config=None,
 ):
     """The byte-matched uniform arm this plan has to beat, as a record.
 
@@ -432,8 +448,9 @@ def uniform_control_block(
     whose control cannot be byte-matched is still a plan; what it must never
     do is stay silent about it, so the reason lands in the block.
     """
+    wire = wire_shapes(shapes, surface, config=config)
     try:
-        units = surface.units_from_plan(plan, shapes)
+        units = surface.units_from_plan(plan, wire)
         kwargs = {"grid": grid} if grid is not None else {}
         control = surface.uniform_control(
             units, rule=rule, assert_match=False, **kwargs)
@@ -442,6 +459,15 @@ def uniform_control_block(
                 "refusal": str(exc)}
     block = surface.control_block(control)
     block["built"] = True
+    # Bits are the wire's; bpp stays over source parameters (principle 12):
+    # padded rows are encoded but are not parameters.
+    padding = sum((wire[t][0] - shapes[t][0]) * shapes[t][1]
+                  for t, entry in plan.items() if isinstance(entry, dict) and t in shapes)
+    if padding:
+        match = block["control"]["match"]
+        match["varying_params"] -= padding
+        match["candidate_bpp"] = match["candidate_bits"] / match["varying_params"]
+        match["control_bpp"] = match["control_bits"] / match["varying_params"]
     return block
 
 
@@ -657,7 +683,8 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
     }
     if with_control:
         provenance["uniform_control"] = uniform_control_block(
-            plan, shapes, surface, rule=control_rule, grid=control_grid)
+            plan, shapes, surface, rule=control_rule, grid=control_grid,
+            config=model_config)
     # The menu's selection requirement (tessera#2): a plan at more than one
     # (grid, rung) embodies a rung selection the surrogate made, and it ships
     # only validated-surrogate-selected.  Stamped, never refused.
@@ -881,7 +908,8 @@ def main(argv=None):
     uniform_control = None
     uniform_plan_stacked = None
     if args.write_uniform_plan is not None:
-        units = surface.units_from_plan(logical_plan, shapes)
+        units = surface.units_from_plan(
+            logical_plan, wire_shapes(shapes, surface, config=source_config))
         control_kwargs = {"grid": args.control_grid} if args.control_grid is not None else {}
         uniform_control = surface.uniform_control(
             units, rule=args.control_rule, **control_kwargs)

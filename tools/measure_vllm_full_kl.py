@@ -211,18 +211,18 @@ def _load_llm(args, *, max_model_len: int) -> "LLM":
         # max_num_batched_tokens >= their chunk-alignment floor (~2096);
         # the seqlen+16 max_model_len alone can drive it below that.
         kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
-    # Captured before the engine exists, so a multi-node receipt states the
-    # peer argv these very kwargs imply rather than one retyped elsewhere.
-    global _ENGINE_KWARGS
-    _ENGINE_KWARGS = dict(kwargs)
-    load_kwargs = dict(kwargs)
     staged_model = getattr(args, "_staged_model_path", None)
     if staged_model is not None:
-        load_kwargs["model"] = staged_model
+        kwargs["model"] = staged_model
+    # Captured before the engine exists, so a multi-node receipt states the
+    # peer argv these very kwargs imply (the same staged checkpoint view rank 0
+    # loads) rather than one retyped elsewhere.
+    global _ENGINE_KWARGS
+    _ENGINE_KWARGS = dict(kwargs)
     # Environment/bootstrap above must precede the first vLLM import.
     from vllm import LLM
 
-    llm = LLM(**load_kwargs)
+    llm = LLM(**kwargs)
     global _SPEC_DECODE_DETECTED
     _SPEC_DECODE_DETECTED = refuse_if_spec_decode(
         llm=llm,

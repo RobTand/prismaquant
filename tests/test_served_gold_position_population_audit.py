@@ -68,6 +68,9 @@ def environment(tmp_path, monkeypatch):
     (artifact / "serve_manifest.json").write_text(json.dumps(signed))
     corpus = tmp_path / "corpus.txt"
     corpus.write_text("zero one zero one zero one zero one")
+    # The live-session check (PID namespace + socket inode) is covered by
+    # test_measure_served_gold.py; this audit is about scored positions.
+    monkeypatch.setattr(gold, "verify_live_listener_session", lambda manifest, *, base_url: None)
     env = SimpleNamespace(root=tmp_path, artifact=artifact, corpus=corpus,
                           missing_noninitial=False, response_defect=None,
                           token_ids=[0, 1] * 4, requests=[])

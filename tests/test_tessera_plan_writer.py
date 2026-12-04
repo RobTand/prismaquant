@@ -101,6 +101,7 @@ def _surface(*, dense=None, routed=None, stacks=None, scheme=None):
         packed_expert_stacks=lambda packed: {},
         project_expert_plan=lambda *a, **k: {"stacks": {}},
         fused_module=fused_module,
+        source_padding_rows=lambda module, members, config: {},
         body_layer=lambda tensor: int(tensor.split(".")[2]),
         family_for=lambda grid: {"E4M3": "TESSERA_E4M3",
                                  "E2M1x2": "TESSERA_NVFP4"}[grid],
@@ -718,3 +719,21 @@ def test_mixed_family_control_grid_activation_and_routed_stack(tmp_path, monkeyp
     assert sidecar["uniform_control"]["built"] is True and sidecar["uniform_control"]["control"]["grid"] == "E4M3"
     assert all(uniform_plan[t] == expected for t in (*QKV, *GATE_UP)) and uniform_plan[STACK] == {**expected, "source_layout": "unpacked_per_expert"}
     assert uniform_plan["model.layers.0.mlp.down_proj.weight"] == "BF16"
+
+
+def test_padded_role_is_priced_at_its_wire_shape_over_source_params():
+    """Round 6 item 8: a GLM NoPE kv_a_proj_with_mqa of 60 x 256 encodes 64 x 256.
+
+    The match equals test_shipcard_uniform_control.PADDED_PLANNER_MATCH, the
+    block fill-control and verify accept for the exported role.
+    """
+    pytest.importorskip("tessera.serving.dense_ownership")
+    tensor = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight"
+    glm = {"mla_use_nope": True, "qk_rope_head_dim": 4, "q_lora_rank": None}
+    surface = writer.tessera_surface()
+    assert writer.wire_shapes({tensor: (60, 256)}, surface, config=glm) == {tensor: (64, 256)}
+    match = writer.uniform_control_block({tensor: {"grid": "E4M3", "q256": 1024}}, {tensor: (60, 256)},
+                                         surface, grid="E4M3", config=glm)["control"]["match"]
+    assert {key: match[key] for key in ("candidate_bits", "control_bits", "varying_params")} == {
+        "candidate_bits": 197632, "control_bits": 197632, "varying_params": 15360}
+    assert match["candidate_bpp"] == 197632 / 15360

@@ -199,7 +199,8 @@ def _check_manifest_describes_this_serve(
     if not listener_origin_matches(base_url, listener):
         raise SystemExit(
             f"REFUSING: {base_url} origin does not match "
-            "serve_manifest.json listener_binding"
+            "serve_manifest.json listener_binding; the manifest names the server's "
+            "own origin, so run the scorer inside the serving container"
         )
     session_err = verify_live_listener_session(manifest, base_url=base_url)
     if session_err is not None:
@@ -208,28 +209,15 @@ def _check_manifest_describes_this_serve(
     if artifact_dir is not None:
         observed = ckpt_identity if ckpt_identity is not None else checkpoint_identity(artifact_dir)
         ci = manifest.get("checkpoint_identity")
-        ab = manifest.get("artifact_binding")
-        if ci is None and ab is None:
+        if not isinstance(ci, Mapping) or not ci.get("model_sha"):
             raise SystemExit(
-                "REFUSING: serve_manifest.json carries neither checkpoint_identity "
-                "nor artifact_binding; write it with --artifact-dir via scripts/lib/serve_manifest.sh"
+                "REFUSING: serve_manifest.json carries no checkpoint_identity; "
+                "write it with --artifact-dir via scripts/lib/serve_manifest.sh"
             )
-        if ci is not None:
-            if not isinstance(ci, Mapping):
-                raise SystemExit("REFUSING: serve_manifest.json has malformed checkpoint_identity")
-            for key in ("model_sha", "weight_content_sha256", "tessera_serving_manifest_sha256"):
-                if key in ci or key in observed:
-                    if ci.get(key) != observed.get(key):
-                        raise SystemExit(
-                            f"REFUSING: serve_manifest.json checkpoint_identity.{key} "
-                            "does not match artifact_dir"
-                        )
-        if ab is not None:
-            if not isinstance(ab, Mapping):
-                raise SystemExit("REFUSING: serve_manifest.json has malformed artifact_binding")
-            if observed and ab.get("model_sha") != observed.get("model_sha"):
+        for key in sorted(set(ci) | set(observed)):
+            if ci.get(key) != observed.get(key):
                 raise SystemExit(
-                    "REFUSING: serve_manifest.json artifact_binding.model_sha "
+                    f"REFUSING: serve_manifest.json checkpoint_identity.{key} "
                     "does not match artifact_dir"
                 )
     row = _fetch_served_model_row(base_url, served_model_name)
@@ -638,17 +626,7 @@ def _cmd_kl(args: argparse.Namespace) -> int:
         and isinstance(student_manifest.get("checkpoint_identity"), Mapping)
         else {}
     )
-    student_ab = (
-        student_manifest.get("artifact_binding")
-        if isinstance(student_manifest, Mapping)
-        and isinstance(student_manifest.get("artifact_binding"), Mapping)
-        else {}
-    )
-    student_sha = (
-        student_payload.get("model_sha")
-        or student_ci.get("model_sha")
-        or student_ab.get("model_sha")
-    )
+    student_sha = student_payload.get("model_sha") or student_ci.get("model_sha")
     if isinstance(student_sha, str) and len(student_sha) == 64:
         student_ckpt_fields["model_sha"] = student_sha
     student_weight_sha = (

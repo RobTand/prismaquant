@@ -136,16 +136,9 @@ def _cmd_fill(args: argparse.Namespace) -> int:
     card = load_shipcard(args.shipcard)
     payload = json.loads(Path(args.record).read_text())
 
-    model_dir = args.model_dir
-    if model_dir is None:
-        candidate = payload.get("model")
-        if candidate and Path(str(candidate)).is_dir():
-            model_dir = str(candidate)
-    if model_dir is None:
-        print("[shipcard] ERROR: cannot resolve the measured artifact "
-              "directory — the record JSON has no local 'model' path; pass "
-              "--model-dir", file=sys.stderr)
-        return 2
+    # The card's own directory is the artifact; the receipt's `model` field
+    # names whatever the scorer loaded and never selects the checkpoint.
+    model_dir = args.model_dir or str(Path(args.shipcard).resolve().parent)
     try:
         cand_snap = snapshot_checkpoint_identity(
             model_dir, card=card, require_serving_manifest=False
@@ -154,6 +147,11 @@ def _cmd_fill(args: argparse.Namespace) -> int:
         print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
         return 2
     model_sha = cand_snap["model_sha"]
+    if model_sha != card.get("model_sha"):
+        print(f"[shipcard] REFUSED: {model_dir} model_sha {model_sha[:12]} is "
+              f"not the shipcard's {str(card.get('model_sha'))[:12]}",
+              file=sys.stderr)
+        return 2
 
     try:
         draft = make_gold_record(
@@ -282,7 +280,6 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
         return 2
 
     manifest_binding = None
-    sidecar_out: dict[str, object] = {}
     if require_manifests:
         try:
             manifest_binding = build_uniform_control_manifest_binding(
@@ -293,16 +290,10 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
                 control_summary=ctrl_snap["manifest_summary"],
                 candidate_weight_content_sha256=cand_snap["weight_content_sha256"],
                 control_weight_content_sha256=ctrl_snap["weight_content_sha256"],
-                sidecar_out=sidecar_out,
             )
         except ValueError as exc:
             print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
             return 2
-    sidecar_bytes = (
-        bytes(sidecar_out["bytes"])
-        if isinstance(sidecar_out.get("bytes"), (bytes, bytearray))
-        else None
-    )
 
     receipt_model_sha, receipt_weight_sha, receipt_manifest_sha, bind_err = (
         extract_receipt_checkpoint_binding(payload)
@@ -441,7 +432,6 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
                 "git_commit": (payload.get("git_commit")
                                or (payload.get("git") or {}).get("commit")),
                 "manifest_binding": manifest_binding,
-                "sidecar_bytes": sidecar_bytes,
                 "model_dir": model_dir,
                 "checkpoint_snapshot": live_snap,
             }
@@ -451,7 +441,7 @@ def _cmd_fill_control(args: argparse.Namespace) -> int:
             drift = live_snap["check_unchanged"]()
             if drift:
                 raise ValueError(drift[0])
-            return record, sidecar_bytes
+            return record
 
     try:
         updated_card, record = fill_uniform_control_slot(
@@ -613,8 +603,8 @@ def main(argv: list[str] | None = None) -> int:
     p_fill.add_argument("--record", required=True,
                         help="result JSON written by the serve-lane tool")
     p_fill.add_argument("--model-dir", default=None,
-                        help="artifact directory the record was measured on "
-                             "(default: the record's own 'model' path)")
+                        help="artifact directory (default: the shipcard's "
+                             "directory); must match the card's model_sha")
     p_fill.add_argument("--tool", default=None)
     p_fill.add_argument("--detail", default=None)
     p_fill.add_argument("--passed", dest="passed", action="store_true",

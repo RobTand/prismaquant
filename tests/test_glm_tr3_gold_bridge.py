@@ -47,6 +47,7 @@ def _signed_serve_manifest(*, image="img@sha256:" + "b" * 64, **extra):
         "resident_extensions": [],
         "residency_readable": True,
         "normalized_performance_argv": ["vllm", "serve", "<arm-model>"],
+        "native_extension_status": list(shipcard_slots.expected_native_extension_status([]).values()),
         **extra,
     }
     manifest["performance_stack_fingerprint"] = shipcard_slots._performance_stack_fingerprint(manifest)

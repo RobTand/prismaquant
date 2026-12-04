@@ -93,15 +93,19 @@ from .shipcard_slots import (
     OPTIONAL_SLOTS,
     REQUIRED_SLOTS,
     TESSERA_SERVING_MANIFEST_FILENAME,
-    UNIFORM_CONTROL_MANIFEST_SIDECAR,
     UNIFORM_CONTROL_OVERRIDE_SCHEMA,
     UNIFORM_CONTROL_SLOT,
+    checkpoint_digest_fields,
     compute_kl_ratio,
     extract_receipt_checkpoint_binding,
     gold_arm_kls,
     lane_slot_verifiers,
     parse_uniform_control_block,
-    read_control_manifest_sidecar_from_dir_fd,
+    inflate_record,
+    is_record_sidecar_name,
+    offload_record_fields,
+    read_record_sidecars_from_dir_fd,
+    record_sidecar_name,
     read_serving_manifest_from_dir_fd,
     replay_uniform_control_for_override,
     ship_slot_registry,
@@ -431,17 +435,9 @@ def _hash_regular_in_dir_fd(
     return int(opened.st_size), digest.hexdigest(), sig
 
 
-def _walk_dir_fd_auxiliary(
-    dir_fd: int,
-    root: Path,
-    excluded: set[str],
-    *,
-    allow_symlinks: bool = False,
-    prehashed_auxiliary: Mapping[str, tuple[int, str]] | None = None,
-    absent_auxiliary: frozenset[str] = frozenset(),
-    prefix: str = "",
-) -> dict[str, dict[str, Any]]:
-    auxiliary: dict[str, dict[str, Any]] = {}
+def _aux_entries(dir_fd: int, root: Path, excluded: set[str], *,
+                 allow_symlinks: bool = False, prefix: str = ""):
+    """Yield ``(parent_fd, name, rel, stat)`` for every identity-bearing auxiliary file."""
     dir_flags = (
         os.O_RDONLY
         | getattr(os, "O_CLOEXEC", 0)
@@ -458,41 +454,74 @@ def _walk_dir_fd_auxiliary(
         if stat.S_ISDIR(st.st_mode):
             child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
             try:
-                child_aux = _walk_dir_fd_auxiliary(
-                    child_fd,
-                    root,
-                    excluded,
-                    allow_symlinks=allow_symlinks,
-                    prehashed_auxiliary=prehashed_auxiliary,
-                    absent_auxiliary=absent_auxiliary,
-                    prefix=rel,
-                )
+                yield from _aux_entries(child_fd, root, excluded,
+                                        allow_symlinks=allow_symlinks, prefix=rel)
             finally:
                 os.close(child_fd)
-            auxiliary.update(child_aux)
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        if name in excluded or PurePosixPath(name).suffix in {".safetensors", ".pqcb"}:
-            continue
+        elif stat.S_ISREG(st.st_mode) and name not in excluded and (
+                PurePosixPath(name).suffix not in {".safetensors", ".pqcb"}) and not (
+                not prefix and is_record_sidecar_name(name)):
+            yield dir_fd, name, rel, st
+
+
+def _walk_dir_fd_auxiliary(
+    dir_fd: int,
+    root: Path,
+    excluded: set[str],
+    *,
+    allow_symlinks: bool = False,
+    prehashed_auxiliary: Mapping[str, tuple[int, str]] | None = None,
+    absent_auxiliary: frozenset[str] = frozenset(),
+    signatures: dict[str, tuple[int, int, int, int, int]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    auxiliary: dict[str, dict[str, Any]] = {}
+    for parent_fd, name, rel, st in _aux_entries(
+            dir_fd, root, excluded, allow_symlinks=allow_symlinks):
         if rel in absent_auxiliary:
             raise ValueError(f"{rel} appeared during checkpoint snapshot")
         if prehashed_auxiliary and rel in prehashed_auxiliary:
             size_b, digest_hex = prehashed_auxiliary[rel]
-            auxiliary[rel] = {"bytes": int(size_b), "sha256": digest_hex}
+            sig = stat_signature(st)
         else:
-            size_b, digest_hex, _sig = _hash_regular_in_dir_fd(
-                dir_fd, name, where=str(root), allow_symlinks=allow_symlinks
+            size_b, digest_hex, sig = _hash_regular_in_dir_fd(
+                parent_fd, name, where=str(root), allow_symlinks=allow_symlinks
             )
-            auxiliary[rel] = {"bytes": size_b, "sha256": digest_hex}
+        auxiliary[rel] = {"bytes": int(size_b), "sha256": digest_hex}
+        if signatures is not None:
+            signatures[rel] = sig
     return auxiliary
+
+
+def _identity_file_signatures(dir_fd: int, root: Path, excluded: set[str], *,
+                              allow_symlinks: bool = False) -> dict[str, tuple[int, ...]]:
+    """Stat every file the current identity scope hashes, without hashing it."""
+    sigs = {rel: stat_signature(st) for _fd, _name, rel, st in _aux_entries(
+        dir_fd, root, excluded, allow_symlinks=allow_symlinks)}
+    for name in os.listdir(dir_fd):
+        if isinstance(name, str) and name.endswith(".pqcb"):
+            sigs[name] = stat_signature(os.stat(name, dir_fd=dir_fd, follow_symlinks=allow_symlinks))
+    return sigs
+
+
+def _identity_excluded(legacy_readme_hashed: bool, legacy_figures_hashed: bool) -> set[str]:
+    excluded = {
+        SHIPCARD_FILENAME,
+        "quant_config.json",
+        SERVE_MANIFEST_FILENAME,
+    }
+    if not legacy_readme_hashed:
+        excluded.add("README.md")
+    if not legacy_figures_hashed:
+        excluded.update(CARD_FIGURE_FILENAMES)
+    return excluded
 
 
 def _auxiliary_files(root: Path, excluded: set[str]):
     for path in sorted(root.rglob("*")):
         _require_not_shipcard_stage(path, root)
         if (path.is_file() and path.name not in excluded
-                and path.suffix not in {".safetensors", ".pqcb"}):
+                and path.suffix not in {".safetensors", ".pqcb"}
+                and not (path.parent == root and is_record_sidecar_name(path.name))):
             yield path
 
 
@@ -557,6 +586,7 @@ def _reference_model_sha(
     allow_symlinks: bool = False,
     prehashed_auxiliary: Mapping[str, tuple[int, str]] | None = None,
     absent_auxiliary: frozenset[str] = frozenset(),
+    signatures: dict[str, tuple[int, int, int, int, int]] | None = None,
 ) -> str:
     from .digests import text_sha256hex
 
@@ -643,10 +673,12 @@ def _reference_model_sha(
         codebooks = {}
         for name in sorted(os.listdir(dir_fd)):
             if isinstance(name, str) and name.endswith(".pqcb"):
-                cb_size, cb_sha, _sig = _hash_regular_in_dir_fd(
+                cb_size, cb_sha, cb_sig = _hash_regular_in_dir_fd(
                     dir_fd, name, where=str(root), allow_symlinks=allow_symlinks
                 )
                 codebooks[name] = {"bytes": cb_size, "sha256": cb_sha}
+                if signatures is not None:
+                    signatures[name] = cb_sig
     else:
         codebooks = {
             p.name: {
@@ -658,21 +690,14 @@ def _reference_model_sha(
     if codebooks:
         payload["codebooks"] = codebooks
     if raw_quant_cfg is not None or not legacy_native_scope:
-        excluded = {
-            SHIPCARD_FILENAME,
-            "quant_config.json",
-            SERVE_MANIFEST_FILENAME,
-            UNIFORM_CONTROL_MANIFEST_SIDECAR,
-        }
-        if not legacy_readme_hashed:
-            excluded.add("README.md")
-        if not legacy_figures_hashed:
-            excluded.update(CARD_FIGURE_FILENAMES)
+        excluded = _identity_excluded(legacy_readme_hashed, legacy_figures_hashed)
         auxiliary: dict[str, dict[str, Any]] = {}
         if frozen_files is not None:
             for rel, info in sorted(frozen_files.items()):
                 name = PurePosixPath(rel).name
                 if name in excluded or PurePosixPath(name).suffix in {".safetensors", ".pqcb"}:
+                    continue
+                if "/" not in rel and is_record_sidecar_name(rel):
                     continue
                 if rel in absent_auxiliary:
                     raise ValueError(f"{rel} appeared during checkpoint snapshot")
@@ -692,6 +717,7 @@ def _reference_model_sha(
                 allow_symlinks=allow_symlinks,
                 prehashed_auxiliary=prehashed_auxiliary,
                 absent_auxiliary=absent_auxiliary,
+                signatures=signatures,
             )
         else:
             for path in _auxiliary_files(root, excluded):
@@ -935,28 +961,14 @@ def open_checkpoint_snapshot(
             else None
         )
 
-        sidecar_frozen = (
-            frozen_files.get(UNIFORM_CONTROL_MANIFEST_SIDECAR)
-            if frozen_files is not None
-            else None
-        )
-        sidecar_entry = (
-            None
-            if (frozen_files is not None and sidecar_frozen is None)
-            else read_control_manifest_sidecar_from_dir_fd(
-                directory_fd,
-                where=str(root),
-                missing_ok=True,
-                allow_symlinks=allow_symlinks,
-                frozen_file=sidecar_frozen,
-            )
-        )
-        sidecar_bytes = sidecar_entry[0] if sidecar_entry is not None else None
-        sidecar_stat = sidecar_entry[1] if sidecar_entry is not None else None
+        sidecars = read_record_sidecars_from_dir_fd(
+            directory_fd, where=str(root), allow_symlinks=allow_symlinks,
+            frozen_files=frozen_files)
 
         identity_error: Exception | None = None
         weight_content_sha256: str | None = None
         weight_stats: dict[str, tuple[Any, ...]] = {}
+        identity_signatures: dict[str, tuple[int, int, int, int, int]] = {}
         accepted: tuple[str, ...] = ()
         try:
             weight_content_sha256, weight_stats = _weight_content_sha256_from_dir_fd(
@@ -996,8 +1008,9 @@ def open_checkpoint_snapshot(
                     allow_symlinks=allow_symlinks,
                     prehashed_auxiliary=prehashed or None,
                     absent_auxiliary=frozenset(absent_set),
+                    signatures=identity_signatures if index == 0 else None,
                 )
-                for scope in scopes
+                for index, scope in enumerate(scopes)
             )
         except Exception as exc:
             if not allow_identity_error:
@@ -1057,13 +1070,25 @@ def open_checkpoint_snapshot(
                     manifest_entry["manifest_stat"] if manifest_entry is not None else None,
                 )
             )
-            drift.extend(
-                _check_single_file_unchanged(
-                    UNIFORM_CONTROL_MANIFEST_SIDECAR,
-                    sidecar_bytes is not None,
-                    sidecar_stat,
+            for name, (_raw, sidecar_stat) in sidecars.items():
+                drift.extend(_check_single_file_unchanged(name, True, sidecar_stat))
+            if frozen_files is None:
+                current_sidecars = {n for n in os.listdir(directory_fd)
+                                    if isinstance(n, str) and is_record_sidecar_name(n)}
+                if current_sidecars != set(sidecars):
+                    drift.append(f"{root}: record sidecar set changed during snapshot")
+            if frozen_files is None and identity_error is None:
+                try:
+                    current = _identity_file_signatures(
+                        directory_fd, opened_root, _identity_excluded(False, False),
+                        allow_symlinks=allow_symlinks)
+                except (OSError, ValueError) as exc:
+                    current = {"": (exc,)}
+                drift.extend(
+                    f"{root}: identity file {rel!r} changed during snapshot"
+                    for rel in sorted(set(current) | set(identity_signatures))
+                    if current.get(rel) != identity_signatures.get(rel)
                 )
-            )
             if expected_weight_names is not None:
                 _kind, current_weight_names = _weight_filenames_in_dir_fd(
                     directory_fd, frozen_files=frozen_files
@@ -1102,7 +1127,7 @@ def open_checkpoint_snapshot(
             "manifest_summary": manifest_summary,
             "manifest_parse_error": manifest_parse_error,
             "config_bytes": config_bytes,
-            "control_manifest_sidecar_bytes": sidecar_bytes,
+            "record_sidecars": {name: raw for name, (raw, _sig) in sidecars.items()},
             "root_identity": root_identity,
             "dir_fd": directory_fd,
             "identity_error": identity_error,
@@ -1141,7 +1166,7 @@ def snapshot_checkpoint_identity(
             "manifest_summary": snap["manifest_summary"],
             "manifest_parse_error": snap["manifest_parse_error"],
             "config_bytes": snap["config_bytes"],
-            "control_manifest_sidecar_bytes": snap["control_manifest_sidecar_bytes"],
+            "record_sidecars": snap["record_sidecars"],
             "root_identity": snap["root_identity"],
         }
 
@@ -1202,6 +1227,7 @@ def read_weight_content_manifest(
     dir_fd: int | None = None,
     frozen_files: Mapping[str, Mapping[str, Any]] | None = None,
     allow_symlinks: bool = False,
+    weight_sizes: Mapping[str, int] | None = None,
 ) -> Mapping[str, Any] | None:
     """Read an exact claim from the native sidecar or existing export metadata."""
     root = Path(model_dir)
@@ -1235,7 +1261,7 @@ def read_weight_content_manifest(
     if manifest is not None:
         _validate_weight_content_manifest(
             manifest,
-            _top_file_sizes(
+            weight_sizes if weight_sizes is not None else _top_file_sizes(
                 root,
                 ".safetensors",
                 dir_fd=dir_fd,
@@ -2006,22 +2032,22 @@ def assert_weight_stat_attestation(
 ) -> dict[str, tuple[int, int, int, int, int]] | None:
     """Fail if a weight changed after the card bound its exact content claim."""
     root = Path(model_dir)
+    # One stat per shard: the attestation's own stats also size the manifest check.
+    observed = sigs = None
+    if frozen_files is None:
+        observed, sigs = weight_stat_attestation(
+            model_dir, _dir_fd=_dir_fd, allow_symlinks=allow_symlinks, _return_signatures=True)
+        sizes = {name: row["bytes"] for name, row in observed["files"].items()}
+    else:
+        sizes = _top_file_sizes(root, ".safetensors", frozen_files=frozen_files)
     manifest = read_weight_content_manifest(
         root,
         dir_fd=_dir_fd,
         frozen_files=frozen_files,
         allow_symlinks=allow_symlinks,
+        weight_sizes=sizes,
     )
-    has_safetensors = bool(
-        _top_file_sizes(
-            root,
-            ".safetensors",
-            dir_fd=_dir_fd,
-            frozen_files=frozen_files,
-            allow_symlinks=allow_symlinks,
-        )
-    )
-    if manifest is None and has_safetensors:
+    if manifest is None and sizes:
         raise ValueError("artifact carries no exact weight content manifest; re-attest and replay measurements")
     if observed_weight_content is not None:
         if observed_weight_content != manifest:
@@ -2048,12 +2074,13 @@ def assert_weight_stat_attestation(
         "schema"
     ) != WEIGHT_STAT_ATTESTATION_SCHEMA:
         raise ValueError("shipcard carries an invalid weight stat attestation")
-    observed, sigs = weight_stat_attestation(
-        model_dir,
-        _dir_fd=_dir_fd,
-        allow_symlinks=allow_symlinks,
-        _return_signatures=True,
-    )
+    if observed is None:
+        observed, sigs = weight_stat_attestation(
+            model_dir,
+            _dir_fd=_dir_fd,
+            allow_symlinks=allow_symlinks,
+            _return_signatures=True,
+        )
     if observed != expected:
         if manifest is None:
             raise ValueError("weight file stats changed and content differs from the immutable export manifest")
@@ -2524,6 +2551,58 @@ def update_shipcard(
 
 def _publish_shipcard(out: Path, card: Mapping[str, Any], *,
                       artifact_dir: Path | None = None, check_completed=None) -> Path:
+    """Publish the card; bulky record fields go first to content-addressed sidecars.
+
+    Order: each new sidecar is renamed into place, then the card (one rename
+    flips the card and the sidecars it names together), then every sidecar the
+    new card does not name is unlinked.  A crash at any point leaves a card
+    whose sidecars exist; residue is refused by ``verify`` and removed by the
+    next card write.
+    """
+    from .cost_stage_checkpoint import atomic_write_bytes
+
+    root = _slot_artifact_dir(out, card)
+    stored = {**card, "slots": dict(card.get("slots") or {})}
+    pending: dict[str, bytes] = {}
+    for slot, record in stored["slots"].items():
+        if isinstance(record, Mapping):
+            stored["slots"][slot], raw = offload_record_fields(slot, record)
+            if raw is not None:
+                pending[record_sidecar_name(stored["slots"][slot])] = raw
+    created = []
+    if pending:
+        fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            existing = read_record_sidecars_from_dir_fd(fd, where=str(root))
+        finally:
+            os.close(fd)
+        for name, raw in pending.items():
+            if existing.get(name, (None,))[0] != raw:
+                atomic_write_bytes(root / name, raw)
+                created.append(name)
+    try:
+        result = _publish_card_bytes(out, stored, artifact_dir=artifact_dir,
+                                     check_completed=check_completed)
+    except BaseException:
+        for name in created:
+            (root / name).unlink(missing_ok=True)
+        raise
+    referenced = {record_sidecar_name(r) for r in stored["slots"].values()}
+    stale = [p for p in (root.iterdir() if root.is_dir() else ())
+             if is_record_sidecar_name(p.name) and p.name not in referenced]
+    if stale:
+        fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            for path in stale:
+                os.unlink(path.name, dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return result
+
+
+def _publish_card_bytes(out: Path, card: Mapping[str, Any], *,
+                        artifact_dir: Path | None = None, check_completed=None) -> Path:
     encoded = (json.dumps(card, indent=2, default=str) + "\n").encode("utf-8")
     reserved = card.get("reserved_file_bytes")
     if reserved is not None:
@@ -2623,8 +2702,14 @@ def fill_rank_slot(args, slot, lane, paths, make, not_verified, refused) -> int:
                   file=sys.stderr)
             return EXIT_NOT_VERIFIED
     try:
+        snap = snapshot_checkpoint_identity(model_dir, card=card)
+    except (OSError, ValueError) as exc:
+        print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
+        return 2
+    try:
         record = make(rows, card=card, config_json=config_json,
-                      model_sha=compute_model_sha(model_dir))
+                      model_sha=snap["model_sha"])
+        record.update(checkpoint_digest_fields(snap))
     except not_verified as exc:
         print(f"[shipcard] NOT VERIFIED -- {slot} stays unfilled and the "
               f"card stays unpublishable: {exc}", file=sys.stderr)
@@ -2654,6 +2739,15 @@ def _slot_artifact_dir(path: Path, card: Mapping[str, Any]) -> Path:
     return parent
 
 
+def _check_slot_target(target: Path, root: Path, card: Mapping[str, Any]) -> None:
+    if _slot_artifact_dir(target, card) != root:
+        raise ValueError("shipcard artifact location changed during slot update")
+    if card.get("weight_stat_attestation") is not None:
+        assert_weight_stat_attestation(card, root)
+    if root != target.resolve().parent and card.get("model_sha") not in accepted_model_shas(root):
+        raise ValueError("external artifact model_sha differs from the shipcard")
+
+
 def fill_slot(
     path: str | os.PathLike,
     slot: str,
@@ -2664,12 +2758,7 @@ def fill_slot(
     root = _slot_artifact_dir(target, load_shipcard(target))
 
     def fill(card):
-        if _slot_artifact_dir(target, card) != root:
-            raise ValueError("shipcard artifact location changed during slot update")
-        if card.get("weight_stat_attestation") is not None:
-            assert_weight_stat_attestation(card, root)
-        if root != target.resolve().parent and card.get("model_sha") not in accepted_model_shas(root):
-            raise ValueError("external artifact model_sha differs from the shipcard")
+        _check_slot_target(target, root, card)
         if slot not in card["slots"]:
             raise KeyError(
                 f"shipcard {path} has no slot {slot!r}; known: "
@@ -2683,61 +2772,20 @@ def fill_slot(
 def fill_uniform_control_slot(
     path: str | os.PathLike,
     *,
-    build_record: Callable[[Mapping[str, Any]], Any],
+    build_record: Callable[[Mapping[str, Any]], Mapping[str, Any]],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build and write ``uniform_control`` (and optional sidecar) under the card and artifact locks."""
-    from .cost_stage_checkpoint import atomic_write_bytes
-
+    """Build and write ``uniform_control`` under the card and artifact locks."""
     target = Path(path)
     root = _slot_artifact_dir(target, load_shipcard(target))
-    sidecar_path = root / UNIFORM_CONTROL_MANIFEST_SIDECAR
     written: list[dict[str, Any]] = []
-    sidecar_backup: bytes | None = None
-    sidecar_existed = False
-    sidecar_touched = False
 
-    with _shipcard_directory_lock(target, artifact_dir=root):
-        card = load_shipcard(target)
-        if _slot_artifact_dir(target, card) != root:
-            raise ValueError("shipcard artifact location changed during slot update")
-        if card.get("weight_stat_attestation") is not None:
-            assert_weight_stat_attestation(card, root)
-        if root != target.resolve().parent and card.get("model_sha") not in accepted_model_shas(root):
-            raise ValueError("external artifact model_sha differs from the shipcard")
-        built = build_record(card)
-        sidecar_bytes: bytes | None = None
-        if isinstance(built, tuple) and len(built) == 2:
-            raw_record, sidecar_bytes = built
-        else:
-            raw_record = built
-        record = dict(raw_record)
-        card["slots"][UNIFORM_CONTROL_SLOT] = record
+    def fill(card):
+        _check_slot_target(target, root, card)
+        written.append(dict(build_record(card)))
+        card["slots"][UNIFORM_CONTROL_SLOT] = written[0]
         card["updated"] = _now()
-        try:
-            if sidecar_bytes is not None:
-                if sidecar_path.is_file():
-                    sidecar_existed = True
-                    sidecar_backup = sidecar_path.read_bytes()
-                atomic_write_bytes(sidecar_path, bytes(sidecar_bytes))
-                sidecar_touched = True
-            _publish_shipcard(target, card)
-            if sidecar_bytes is None:
-                binding = record.get("manifest_binding")
-                uses_sidecar = (
-                    isinstance(binding, Mapping)
-                    and binding.get("control_manifest_sidecar") == UNIFORM_CONTROL_MANIFEST_SIDECAR
-                )
-                if not uses_sidecar:
-                    sidecar_path.unlink(missing_ok=True)
-        except Exception:
-            if sidecar_touched:
-                if sidecar_existed and sidecar_backup is not None:
-                    atomic_write_bytes(sidecar_path, sidecar_backup)
-                else:
-                    sidecar_path.unlink(missing_ok=True)
-            raise
-        written.append(record)
-        return card, written[0]
+
+    return update_shipcard(target, fill, artifact_dir=root), written[0]
 
 
 def ensure_optional_slot(
@@ -2881,7 +2929,8 @@ def verify_with_resolved_slots(
                     dir_fd=snap_fd,
                     frozen_files=frozen_files,
                 )
-            except (KeyError, ValueError, OSError):
+            except (KeyError, ValueError, OSError) as exc:
+                problems.append(f"required slots are not resolvable: {exc}")
                 resolved_required = tuple(REQUIRED_SLOTS)
         else:
             resolved_required = tuple(required)
@@ -2910,10 +2959,13 @@ def verify_with_resolved_slots(
                 problems.append(
                     f"{slot}: record model_sha {str(got)[:12]} != artifact "
                     f"{str(expected_sha)[:12]} (record belongs to another build)")
+            record, sidecar_problems = inflate_record(
+                slot, record, snap["record_sidecars"] if snap is not None else {})
+            problems.extend(sidecar_problems)
             adapter = registry.get(slot)
             if adapter is None:
                 problems.append(f"{slot}: no registered replay")
-            else:
+            elif not sidecar_problems:
                 problems.extend(
                     adapter.replay(
                         record,
@@ -2924,6 +2976,11 @@ def verify_with_resolved_slots(
                 )
 
         if snap is not None:
+            referenced = {record_sidecar_name(record) for record in slots.values()}
+            problems.extend(
+                f"unreferenced record sidecar {name}: residue of an interrupted "
+                "slot fill; the next card write removes it"
+                for name in sorted(set(snap["record_sidecars"]) - referenced))
             problems.extend(snap["check_unchanged"]())
         return problems, resolved_required
 
@@ -3193,8 +3250,12 @@ def record_uniform_control_override(
                     require_weight_manifest=True,
                 )
             )
+        whole, sidecar_problems = inflate_record(
+            UNIFORM_CONTROL_SLOT, record, snap["record_sidecars"] if snap is not None else {})
+        if sidecar_problems:
+            raise ValueError(sidecar_problems[0])
         state = replay_uniform_control_for_override(
-            record, card=card, model_dir=model_dir, checkpoint_snapshot=snap
+            whole, card=card, model_dir=model_dir, checkpoint_snapshot=snap
         )
         if snap is not None:
             drift = snap["check_unchanged"]()

@@ -69,6 +69,9 @@ def ppl_inputs(tmp_path_factory):
 def endpoint(ppl_inputs, tmp_path, monkeypatch):
     artifact, corpus = ppl_inputs
     state = SimpleNamespace(defect=None, requests=[], output=tmp_path / "ppl.json")
+    # The live-session check (PID namespace + socket inode) is covered by
+    # test_measure_served_gold.py; this audit is about scored positions.
+    monkeypatch.setattr(gold, "verify_live_listener_session", lambda manifest, *, base_url: None)
     model_row = {
         "id": "tiny", "object": "model", "created": 1700000001,
         "root": str(artifact), "owned_by": "vllm", "max_model_len": 4096,
