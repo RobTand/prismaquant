@@ -153,10 +153,8 @@ def tensor_parallel_applicability(fmt: str, *, qname, target_profile,
     """
     from .allocator_contracts import FormatApplicability, TP_SHARD_REASON
     from .serving_profile_data import load_serving_profile_metadata
-    from .tessera_menu import (
-        MENU_ATTESTED, PARALLEL_NONE, TesseraMenuError, menu_mode,
-        tessera_tp_legal,
-    )
+    from .tessera_menu import MENU_ATTESTED, PARALLEL_NONE, menu_mode, tessera_tp_legal
+    from .tessera_wire_plan import TesseraMenuError
     from .tessera_formats import parse_tessera_format_name
 
     if not str(fmt).startswith("TESSERA_"):

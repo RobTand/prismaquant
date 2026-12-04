@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from prismaquant.tessera_wire_plan import menu_families
 from prismaquant import tessera_campaign_wire as campaign_wire
 from prismaquant import tessera_campaign_table as campaign_table
 from prismaquant import tessera_campaign as campaign, tessera_menu as menu
@@ -22,7 +23,7 @@ def test_same_shape_dense_and_routed_get_different_explicit_family_menus(monkeyp
     calls = []
 
     def expand(shape, **kwargs):
-        families = tuple(spec.name for spec in kwargs.get("families", menu.menu_families()))
+        families = tuple(spec.name for spec in kwargs.get("families", menu_families()))
         calls.append(families)
         return [SimpleNamespace(family=f, route_status="unattested") for f in families]
 

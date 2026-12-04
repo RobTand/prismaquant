@@ -6224,7 +6224,7 @@ A8 traces (`tests/fixtures/tessera_route_trace_union/`, see its
 Re-stamped 2026-09-28 (PQ #1618, `claude/pq-1618-routed-rates`): the lane
 roster mirror learns Tessera v45's structure-scoped `column_rates_routed_moe`
 requirement. `lane_eligibility.parse_lane_claim` reads it (an ascending subset
-of `column_rates`), `tessera_render.planned_wire_facts` states the unit's
+of `column_rates`), `tessera_wire_plan.planned_wire_facts` states the unit's
 structure from the eligibility cell, and Tessera's decision core decides it for
 `routed_moe` units only; a unit with no structure fact is refused by name. No
 pipeline default, stage, format or ship gate changes and the Tessera pin does
@@ -20277,7 +20277,7 @@ requires}`, the predicate its kernel gates on; the reader parses it closed
 (`lane_eligibility.parse_lane_claim`), binds every `extension::symbol`
 launch a cell names to that extension's lane, and at every admission leg
 (menu, dev pin, export) decides it over the wire THIS producer plans at the
-rung (`tessera_render.planned_wire_facts`) by calling Tessera's own
+rung (`tessera_wire_plan.planned_wire_facts`) by calling Tessera's own
 `tessera.serving.scheme.decide_lane_requirements` — the rule's one home;
 nothing here restates it. Nothing on the pinned table is refused by it today
 (only the two streamed dense E4M3 cells launch through the window-GEMV lane,
@@ -21770,7 +21770,7 @@ described, not only where the defect was found.
 Re-stamped (2026-09-03, `claude/pq134-memo-key-space`) for the **rung-keyed
 memo bounds** (§4.10; RobTand/prismaquant#134). The two memos next to the ones
 below were sized by round numbers against the wrong space:
-`tessera_render.tessera_rung_is_serialisable` at 4096 and
+`tessera_wire_plan.tessera_rung_is_serialisable` at 4096 and
 `tessera_formats._recipe_for` at 512, both keyed on a rung of *any* family a
 name can name -- 13,068 over the twelve `enumerate_grid_space()` builds, not
 the 6916 of the four the menu admits. Measured before: the serialisable memo
@@ -25688,7 +25688,7 @@ Set `PACT_SOLVE_RS` to its path, or install `pact-solve-rs` on `PATH`.
 On Linux, the adapter copies the executable into a memfd and seals it against writes and size changes.
 It hashes the sealed bytes and executes that descriptor only when the digest matches.
 
-The CLI reads one `prismaquant.pact_solve.request.v1` JSON object on stdin, up to 32 MiB.
+The CLI reads one `prismaquant.pact_solve.request.v1` JSON object on stdin, up to 256 MiB.
 Every named structure requires a JSON object. The `goal` field takes the string `"optimum"` or `"frontier"`. Tuples, vectors, and menus use arrays.
 An invalid request exits 2 with a `prismaquant.pact_solve.error.v1` diagnostic on stderr.
 Before allocating each folding table, the solver checks exit signatures times next choices times stored phases against the remaining share of the 1,048,576-cell ceiling.
@@ -25697,7 +25697,7 @@ The transition budget counts tuple, coverage, and search extensions. An option e
 The `prismaquant.pact_solve.result.v1` response contains whole-block choices, exact totals, refusal status and search counters.
 
 Checked signed integers promote to arbitrary precision on overflow. Dual prices use exact rational arithmetic.
-Bitsets track first-use identities. Mixed-radix assignment codes resolve ties in logical name order.
+Bitsets track first-use identities. Run-collapsed mixed-radix assignment codes resolve ties in logical name order.
 With uniform peaks, the four-dimensional skyline queries each nonempty left half in the same order of recursive cuts as Python.
 With varying peaks or more dimensions, both implementations count comparisons against retained predecessors.
 Native bounds include the incoming exit class in each dual suffix. The solver reprices every proposed incumbent before pruning.
@@ -26455,7 +26455,7 @@ Bresenham schedule — so "which rungs are on the menu" is a question with a
 per-unit answer in the thousands, not a comma-separated string. This section is
 the seam that lets the production allocator ask it.
 
-**The four families, and why not five.** `tessera_menu.menu_families()` asks
+**The four families, and why not five.** `tessera_wire_plan.menu_families()` asks
 Tessera, and gets `TESSERA_BF16_K1`, `TESSERA_E2M1_K1`, `TESSERA_E2M1_K2`,
 `TESSERA_E4M3_K1`. E2M1 arity 2 exists because it fills the rungs between arity
 1's and is what makes 4.0 bpp addressable at all.
@@ -26488,7 +26488,7 @@ message re-raised as a `TesseraFormatError`.
 
 **One map, not two.** Admitting the base to `tessera_formats._HARDWARE_BASES`
 made the family namable, priceable and enumerable, and left it *unallocatable*:
-`tessera_render._grid_for` held a second base→grid map, still listing E2M1 and
+The old grid resolver held a second base→grid map, still listing E2M1 and
 E4M3 only, so it called BF16 a free Lloyd-Max base —
 `tessera_rung_is_serialisable` went False, `_producer_eligible` went False, and
 the menu dropped every rung of the family in **both** modes while nothing
@@ -26543,7 +26543,7 @@ an `lru_cache` sized 64 against menus of thousands of names, so the cache
 thrashed and one 2048x1024 unit's **attested** menu -- which then drops every
 BF16 rung as unattested -- went from 0.19 s to 52 s. A profile put 234.0 of
 234.5 s in `grid_digest`: 6916 calls at 34 ms, computing an answer that cannot
-vary with the rate. `tessera_render.family_grid_is_serialisable` now asks it of
+vary with the rate. `tessera_wire_plan.family_grid_is_serialisable` now asks it of
 the family, and `menu_families` reads the same predicate instead of digesting
 again; the attested menu costs 0.082 s, below where it started. The guard counts
 digest calls rather than seconds, because the defect is a quantity of work and a
@@ -26566,7 +26566,7 @@ pins, reading `maxsize` off the live memo instead of restating a number.
 
 **A rung-keyed memo is sized over the grid space, which is not the menu.** Two
 more memos on the same call graph are keyed on a *rung* rather than on a
-(rung, shape): `tessera_render.tessera_rung_is_serialisable` on the full format
+(rung, shape): `tessera_wire_plan.tessera_rung_is_serialisable` on the full format
 name, and `tessera_formats._recipe_for` on `(base, base_size, arity, rung)`.
 Both carried round numbers -- 4096 and 512 -- and the count that bounds them is
 **not** `menu_rungs_per_shape()`. A name is admitted by
@@ -26596,8 +26596,8 @@ is the reuse these two exist for -- their answers are shape-independent and
 over 25 distinct shapes asks the same 6916 names ~37,861 times.
 
 The lazy-sizing mechanism now lives once, in the leaf module
-(`tessera_formats.lazily_sized_cache`); `menu_scaled_cache` is the *bound*,
-which is the part only the menu knows. A bound that asks the memo it is sizing
+(`tessera_formats.lazily_sized_cache`); `tessera_wire_plan.menu_scaled_cache`
+supplies the *bound* computed from the wire planner's menu families. A bound that asks the memo it is sizing
 is refused rather than answered uncached, because that is a design error in the
 bound and a fallback would hide it.
 
@@ -26675,7 +26675,7 @@ each is a separate function so a refusal names which one:
 
 | Gate | Function | Question |
 |---|---|---|
-| wire | `tessera_render.tessera_rung_is_serialisable` | can these bytes be written at all? |
+| wire | `tessera_wire_plan.tessera_rung_is_serialisable` | can these bytes be written at all? |
 | shape + TP | `tessera_menu.tessera_shape_legal` / `tessera_tp_legal` | does the rung tile the shard each rank will hold? |
 | route | `tessera_menu.route_admission` | does a pinned runtime execute it? |
 
@@ -28929,7 +28929,7 @@ all five checks below pass, each independently refusing on failure:
    A cell's `executes` names a lane launch only for the rungs the ATTESTED
    wire stamp reaches, and that stamp is not this producer's plan.
    `lane_eligibility.cell_lane_admits(cell, rung, table.lanes)` therefore
-   reads the plan off `tessera_render.planned_wire_facts(family, rung, structure=...)` — the
+   reads the plan off `tessera_wire_plan.planned_wire_facts(family, rung, structure=...)` — the
    rate set (`tessera.grammar.rate_set` over the family's root and cap), the
    recipe's window width, body and plane, and the render's own decoration
    constants (`TESSERA_PLANNED_ROTATION / _DIAGONALS / _RELEASE_OVERRIDES`,
@@ -29186,7 +29186,7 @@ Activation-aware passes compose inside `quantize_2d`: `gptq`, `scale_sweep`,
 (`NativeRenderLevers.resolve`). The legacy activation policy uses `6/max_abs`.
 The full E4M3 policy uses `448·6/max_abs` (`native_render_policies.input_global_scale_from_max_abs`).
 
-**Export refuses what it cannot emit** (#27, `29f3cff`). `EXPORTABLE_FORMATS` is
+**Export refuses what it cannot emit** (#27, `29f3cff`). In `native_render_codec.py`, `EXPORTABLE_FORMATS` is
 *derived* from `FORMAT_SCHEME` plus the container passthrough, never hand-listed, and the vLLM
 lane spec reads its menu from that constant. A format with no emit path used to be rewritten
 to BF16 behind a `print` — a Linear allocated at ~4.25 bpp shipped at 16, blowing the byte
@@ -29296,8 +29296,8 @@ the shipping recipe, because the production-cache pack returns first. Setting
 `build_quantization_config` `:7589-8005` emits explicit per-name targets grouped by format,
 remapped to vLLM-internal names via `profile.to_vllm_internal_name`; the catch-all default
 group is the format with the most non-BF16 members (`:7951`). Schemes are hand-authored
-constants — `NVFP4_SCHEME` `:7247`, `MXFP8_SCHEME` `:7264`, `MXFP4_SCHEME` `:7282`,
-`FP8_SOURCE_SCHEME` `:7305`, `FP8_E4M3_SCHEME` `:7325`.
+constants in `native_render_codec.py` — `NVFP4_SCHEME`, `MXFP8_SCHEME`, `MXFP4_SCHEME`,
+`FP8_SOURCE_SCHEME`, `FP8_E4M3_SCHEME`.
 
 BF16 plus `bf16_passthrough` plus `extra_ignore` go to `ignore` (`:7614-7636`); BF16 **packed**
 experts additionally need a per-layer regex over every (expert, projection) because vLLM
@@ -29695,16 +29695,16 @@ still use `--require-slot mtp.dspark` as an explicit target-only demand. The att
 requires a clean exact
 PrismaQuant commit, so a dirty development tree cannot produce the release claim.
 
-`_bf16_upgrade_audit` `:1965-2087` (emitted `:8622`) classifies each BF16 Linear as
+`_bf16_upgrade_audit` (`export_native_compressed.py:1025`) classifies each BF16 Linear as
 passthrough/immutable, runtime-coerced, or a genuine budget choice — a manifest, not a policy;
 serving-unit coercions are reported as such (`serving_group` key), because a whole FusedMoE
 shipping unquantized is a different and louder fact than one Linear whose own shape was illegal.
-`_coerce_runtime_legal_assignment` `:1452-1756` is the defensive legality re-check for stale or
+`_coerce_runtime_legal_assignment` (`export_native_compressed.py:488`) is the defensive legality re-check for stale or
 hand-written recipes; it resolves whole serving-atomic components (§6.4).
-`_unify_input_global_scales_across_fused_siblings` `:4624-4685` +
-`_compute_nvfp4_joint_global` `:4688-4734` force one global scale per fused group (vLLM warns
-and degrades otherwise). `_production_cache_fingerprint` `:1125-1182` /
-`_production_cache_expected_keys` `:1088-1122` gate cache↔assignment coverage.
+`_unify_input_global_scales_across_fused_siblings` (`export_native_compressed.py:1898`) +
+`native_render_codec.compute_nvfp4_joint_global` force one global scale per fused group (vLLM warns
+and degrades otherwise). `_production_cache_fingerprint` (`export_native_compressed.py:283`) /
+`_production_cache_expected_keys` (`export_native_compressed.py:246`) gate cache↔assignment coverage.
 
 ### 6.4 Hard serving invariants
 
@@ -29725,7 +29725,7 @@ silently corrupts.
 | Passthrough integrity (BF16/FP8_SOURCE only if the source already is) | `allocator_candidates.py:24-27`, `:112-120`; export judges it against the *same* `_scan_source_dtype_manifest` vocabulary (§6.3) | synthesising BF16 from a dequantised FP8 source burns 8 bpp for nothing |
 | A candidate's exact per-unit payload never exceeds its known source-format payload | `_source_bpp_applicability` compares integer byte counts. Scaled owners come from `SOURCE_PASSTHROUGH_CONTRACTS` and use producer payload calculations (`footprint.py:92-96`). Plain tensors use their safetensors dtype width (`source_dtype_payload.py:7`). The allocator records every elimination under `format_applicability.json:source_bpp_legality`. | without the gate, a quality-favoured rung can spend more bytes than the representation it replaces while still appearing in a compression frontier; an unknown source owner could hide the same error behind a guessed bpp |
 | Every format in the assignment must have an emit path | `_coerce_runtime_legal_assignment` checks `EXPORTABLE_FORMATS`; the serving profile's `export_lane.codec_formats_from` bounds the allocator's menu by that same constant (`serving_profiles.py:252-330`) | a format with no `config_groups` scheme used to be silently rewritten to BF16 at 16 bpp, blowing the selected byte budget (#27) |
-| Registry ↔ served metadata agree on bits/group | **not enforced** — `format_registry.FormatSpec` and `export_native_compressed.FORMAT_SCHEME` are independent sources of truth with no reconciling test | a divergence mis-prices bpp or mis-declares the served scheme; §12 D17 |
+| Registry ↔ served metadata agree on bits/group | **not enforced** — `format_registry.FormatSpec` and `native_render_codec.FORMAT_SCHEME` are independent sources of truth with no reconciling test | a divergence mis-prices bpp or mis-declares the served scheme; §12 D17 |
 
 > **Archived 2026-09-25 (#1304).** The codebook modules this section and its subsections names are in `archive/gridbook_lane_2026-09-02/`, and `NVFP4_CB_K*` / `FP8_CB_K*` names refuse with `RetiredFormatError`. The text records the design as it shipped; nothing here is live.
 
@@ -32338,7 +32338,7 @@ artifacts exported before the rename.
 | deepseek_v4 | `deepseek_v4.py` | 170 | ✅ | `vllm_packed_moe` **(added R22)** | **CT** (CT) | `nvfp4_cb` declaration removed 2026-09-02 with the lane (§9.2). Until then it was declared by the exact Gridbook producer pin and carried a streaming CB exporter, W8A16 source passthrough, a top-level loader and a routed per-role LUT ABI; all of that is archived at `archive/gridbook_lane_2026-09-02/`, and the DSpark hybrid sidecar it fed is unreachable from here | `has_mtp → False`; three source-quantized DSpark stages are declared by the header-validated physical→construction overlay (§6.3), with no tensor rewrite. The experimental hybrid sidecar emits 27 physical K12 CB targets plus four physical W8A16 bases (`main_proj` and three grouped-BMM `wo_a`) with exact construction declarations. It remains non-shipping until the separately pinned Gridbook 0.8.6/v4 consumer is immutable and the sidecar clears load, memory, acceptance, and paired endpoint/throughput-evidence gates. |
 | hy_v3 | `hy_v3.py` | 180 | ✅ | `gguf` (overridden, L1) | CT, **gguf** (gguf) | `nvfp4_cb` declaration removed 2026-09-02 with the lane (§9.2) | `has_mtp → False`; MTP passthrough (its out-of-band CB scripts went with the lane) |
 | laguna (poolside S/XS 2.x) | `laguna.py` | 190 | ✅ | spec declares none (2026-09-02) | **CT** (CT) | 2026-09-02: this profile preferred `nvfp4_cb` and pinned it as its `default_serving_profile`; both went with the lane (§9.2), so it now derives its profile like every other. Drafter still separate | `has_mtp → False` |
-| qwen4_exp (Qwen3.8-Flash-Next 177B) | `qwen4_exp.py` | 200 | ✅ | ⚠ **spec declares none** | ⚠ **spec declares none** → accessor default CT | ⚠ none | `has_mtp → False`; `mtp_source_prefix "mtp."` + `mtp.` in `passthrough_prefixes` |
+| qwen4_exp (Qwen3.8-Flash-Next and Qwen4-35B-A3B) | `qwen4_exp.py` | 200 | ✅ | ⚠ **spec declares none** | ⚠ **spec declares none** → accessor default CT | ⚠ none | Qwen4 Exp: `has_mtp → False`. Qwen4 MoE probes its single MTP block. |
 | glm5_next (GLM-5.3-Flash 314B) | `glm5_next.py` | 210 | ✅ | `vllm_glm5_next_packed_moe` (extends `vllm_packed_moe`) | CT (CT) | ⚠ none | `has_mtp → False`; body-indexed nextn at layer 45, passthrough (hy_v3 route) |
 | default | `default.py` | — (terminal) | n/a by design | — | CT (default) | n/a | none |
 
@@ -32350,10 +32350,73 @@ failure the field exists to prevent: an undeclared lane does not fail loudly, it
 uninitialised expert memory. `require_lane_supported(profile, EXPORT_CONTAINER)`
 (`serving_profiles.py`) runs in `run-pipeline.sh` before profile resolution and export.
 
+The Qwen4 family profile also matches `qwen4_moe`, `qwen4_moe_text`, and `Qwen4Moe*`.
+Both checkpoints use four residual streams and routed experts from layer zero.
+The PACT spec records these two values. Calibration band width and serving TP splits require separate inputs.
+In Qwen4-35B-A3B the PLE group `ple.kv_proj` has 8,192 key rows followed by 2,048 value rows.
+vLLM replicates this projection across ranks. The PLE embedding stays outside quantizable bpp.
+The wrapper places the text model under `language_model.model`. Each decoder hyper-connection
+merges its down and injection weights into `input_mix_weight_down_block_inject` at source precision.
+The final mixer retains its own `input_mix_weight_down` projection.
+The QSA indexer stays outside the QKV format group. In the reference runtime its BF16 projection
+can fuse into BF16 QKV. Quantized QKV with a BF16 indexer uses a separate indexer projection.
+[PLE weight mapping](https://github.com/vllm-project/vllm/blob/dae9b505/vllm/models/qwen4_exp/nvidia/model.py#L165-L177)
+and [QSA construction](https://github.com/vllm-project/vllm/blob/dae9b505/vllm/models/qwen4_exp/nvidia/qsa.py#L919-L932).
+Transformers defines `Qwen4MoeTextExperts` and `Qwen4MoeTextTopKRouter` in its
+[Qwen4 MoE decoder](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L663-L722).
+
+### Qwen4 probe forward
+
+The streaming probe repeats each token embedding across the four residual streams.
+It passes the original token IDs to PLE and three position axes to QSA.
+The loader assigns row ranges to the PLE shards in numeric order. For each lookup it
+reads each distinct requested row once with `preadv`, then restores token order.
+The source files stay out of whole-file read-ahead, including files with other layer weights.
+Set `PRISMAQUANT_NGRAM_DIR` to the read-only directory with the checkpoint's verified
+`ngram.index.json` and safetensors to use an RDMA-mounted ramdisk. With the variable
+unset, reads use the original checkpoint files, including a checkpoint on local NVMe.
+On the staging host, run the following command from the PrismaQuant checkout
+`python -I tools/prismaquant_source_bootstrap.py run-module prismaquant.ngram_source CHECKPOINT NGRAM_DIR`
+before publishing the read-only replica. Save its successful JSON output as
+`NGRAM_DIR/row-binding.json`. The verifier compares every logical tensor with the
+checkpoint in 4 MiB chunks. The loader checks the source and replica file identities
+and records the content digest with probe and cost outputs. Adjacent requested rows
+share one read. The PLE table stays outside the quantizable parameter count.
+Before running stock cost on a fresh source, stage its full-shard digest cache
+on the CPU with `python -I tools/prismaquant_source_bootstrap.py run-module prismaquant.tessera_joint_aura identity --model CHECKPOINT --out NGRAM_DIR/source-digest-cache.json`.
+Use the same absolute checkpoint path in the cost container. For a local NVMe
+source, put the cache in the checkpoint root. The cost identity reuses verified
+shard digests and refuses uncovered shards before reading any weight payload.
+On the 64-token Qwen4-35B-A3B smoke (blocks 0 through 3), the reader fetched
+20,840 header bytes and 67,584 row bytes. The streaming prefetch read 29,614,358,040
+bytes from ordinary checkpoint shards 12 through 17 and 31 through 33. Evicting seven
+of those shards on the Spark released 24,617,275,392 bytes of clean file cache.
+Their pages returned during the same forward. With warm and cold files the respective
+cgroup peaks were 4,445,065,216 and 29,066,797,056 bytes. The cgroup excludes GB10
+GPU allocations and pages already charged to earlier readers. At the highest sample
+of cgroup usage, its file charge included about 1.79 GB of shared memory in each run.
+Anonymous memory sampled every 0.1 s stayed below 2.39 GB. Each run recorded a
+CUDA allocator peak of 4,054,889,472 bytes. Jobs `f6GiNp7Qo2w` and `f6Gj9j54sJf`
+used `submit-trace.sh` and `submit-cold.sh` under `/mnt/shared/flux-jobs/pq-qwen4-5774/`.
+Their `sparktrace/` and `sparkcold/` directories contain the payloads, profiler
+output, file reads and cgroup samples.
+The learned mixer reduces the four streams before the language model head.
+For Qwen4 MoE the MTP probe uses the residual before the final mixer. It joins the
+next embedding with four projected branches and runs the checkpoint's single indexed draft block.
+
+Joint AURA tracks the outputs of frozen projections even when their inputs come
+only from integer lookups. The residual and each PLE projection then receive
+their own cotangents in the same reverse pass.
+
+The Qwen4 GPU probe uses Transformers 5.26.0 and fla-core 0.6.1. Install those
+versions in a separate probe environment over the known-good Spark image.
+The gate environment pins Transformers 5.16.1 for its GLM source contract.
+
 The two 2026-08-26 additions are **enablement scaffolds, not export-ready lanes**. Neither has
 a vLLM class importable from the pinned serving stacks, so both return `vllm_architecture_class
-→ None`. `qwen4_exp` still declares `fused_groups` read from HF modelling code (`in_proj_qkvz`,
-`in_proj_ba`, the shared-expert `gate_up_proj`), the hy_v3 precedent. `glm5_next` declares
+→ None`. The Qwen4 spec uses the HF decoder and the draft vLLM source at
+`dae9b505` for projection groups and serving names, including `ple.kv_proj`.
+That commit identifies the source of these names. `glm5_next` declares
 five groups in its structure spec, each read off a runtime's own `load_weights`: the dense and
 shared-expert `gate_up_proj` pairs (PR #53906 source, 2026-08-27), and since 2026-09-30
 (PQ #1837) the three attention modules of the construction image `487ecf187`
@@ -32752,8 +32815,11 @@ plus a plugin module.
 
 Pure metadata callers read lane JSON through `lane_declarations`.
 The Tessera lane expands priced menu tokens. `joint_served_activation` verifies
-the selected static scales. These dependencies split the 21-module Tessera
-cycle into groups of seven and six (#5767).
+the selected static scales. The pin reader and wire planner supply lane eligibility.
+The runtime contract adds admission data. Footprint, menu, and render consume these libraries in that order.
+The allocator cycle shrank from five modules to three (#5794). The three remaining cycles contain six, three, and three modules.
+`perturbed_x_cache` and `production_weight_cache` each have a single-source Bazel library.
+Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_global`.
 
 - **Declared as data** (`lane_specs/<lane>.json`): `plugin`, the dotted
   module that holds the lane's hooks; `format_families`, each with an `id`, a
@@ -33230,11 +33296,13 @@ batch, at `q256 = 1792`) and its `serve_image` is no longer `null`, while
 table rather than leading it: **the RDNA3.5 lane is Tessera-16 WnA16 only.**
 
 Three consequences, each in code rather than here. `tessera_serving_route(...,
-target_platform=...)` answers `unbacked` for a family whose entry is `null` and
-is byte-identical to the blind route otherwise, and `platform_backs` replaced a
-`min_capability_sm` regex that parsed a capability out of the *string*
-`"sm_121"` — an assertion about a runtime, which principle 14 does not allow
-(`tessera_formats.py`, `tessera_allocator.py::_capability_gate`). A platform the
+target_platform=..., table=...)` reads the supplied `EligibilityTable` (refusing
+`table=None` with `ValueError`), answers `unbacked` for a family whose entry is
+`null`, and is byte-identical to the blind route otherwise; `platform_backs`
+queries the pinned contract and replaced a `min_capability_sm` regex that parsed
+a capability out of the *string* `"sm_121"` — an assertion about a runtime,
+which principle 14 does not allow (`tessera_formats.py`,
+`tessera_runtime_contract.py`, `tessera_allocator.py::_capability_gate`). A platform the
 contract does not mention is a third state, `unstated`, and fails closed
 separately from `null`: silence is not permission. And the lane spec's
 `served_activation_quantization.executes_by_platform` is derived from
@@ -33738,7 +33806,7 @@ unplumbed).
 | ~~D14~~ | **CLOSED 2026-08-01.** Runtime documentation now lives with the sole canonical Gridbook package. PrismaQuant documents only its producer/export contract and points to the pinned package's machine-readable runtime contract; the former in-tree README was deleted with the vendored runtime. | external Gridbook `README.md`; `prismaquant/gridbook_runtime/gridbook_runtime_pin.json` | ~~MED~~ | closed |
 | ~~D15~~ | **CLOSED 2026-07-30 (wave 4, R28/R3).** The approved option was taken — **flip the defaults to the shipped values**, not defend the conservative one: `CB_SCALE_CODING=two_tier` (layout-v2 shipped in the Hy3 295B and Laguna-S-2.1 artifacts, and `STANDARDS.md` calls it the production fp4 scale coding with v1 legacy read-compat only — the old "serve gates pending, do NOT ship" comment predated its own ship; the knob is inert on fp8-CB-only menus, which is why two 27B/35B drivers set `v1` without contradicting it) and `CB_EXPERT_EMPIRICAL=0` (every shipped MoE CB driver sets it). Both are pinned by `tests/test_architecture_doc.py::test_cb_defaults_match_the_shipped_drivers`, which asserts the shell default against the drivers themselves so the two cannot drift apart again. No shipped run changes: every driver sets both explicitly. | `run-pipeline.sh`; `tests/test_architecture_doc.py` | ~~MED~~ | closed |
 | D16 | **RESOLVED 2026-07-30 (R25) — as *unreachable*, not unmeasured, and the A/B was never needed.** The register asked for a gold-lane A/B on a 27B-class artifact; reading the emit-loop dispatch order answered it for free: the production-cache pack fires first and `continue`s, so with `PRODUCTION_CACHE=1` (the shipping default) **no dense NVFP4 Linear ever reached the branch** — confirmed by `grep -c "block-output-match"` → 0 on two real production export logs. Two further findings made keeping it indefensible: had it run, `_finalize_compute_only` would have re-derived per-group scales **outside** `_export_match_render_scale_rule`, discarding the render's `joint_mse` scales (the −6.6% KL defect M19 fixed everywhere else); and its `{0.95, 1.0, 1.05}` per-tensor gain re-search is subsumed by JSO, wrapped in `except Exception → WARN` so failure was invisible. Walled with `_finalize_compute_only` and the three export branches; `main()` now hard-`SystemExit`s if the flag is set truthy (§3.5). **Lesson: before funding a measurement, check the code under test executes on the recipe you ship.** | `archive/block_output_match_2026-07-30/README.md`; `export_native_compressed.py::_refuse_archived_block_output_match` | ~~MED~~ closed | — |
-| D17 | **Registry and export metadata are unreconciled sources of truth** for bits/group per format — `FormatSpec` vs the `*_SCHEME` constants, with no test comparing them (§6.4, last row). | `format_registry.FormatSpec` and `export_native_compressed.FORMAT_SCHEME` | MED | Add a parametrized test asserting scheme ↔ spec agreement per production format. |
+| D17 | **Registry and export metadata are unreconciled sources of truth** for bits/group per format — `FormatSpec` vs the `*_SCHEME` constants, with no test comparing them (§6.4, last row). | `format_registry.FormatSpec` and `native_render_codec.FORMAT_SCHEME` | MED | Add a parametrized test asserting scheme ↔ spec agreement per production format. |
 | D18 | **PARTIALLY FIXED 2026-08-01.** The Gridbook-documentation half is closed: Gridbook owns and publishes its runtime flags, and PrismaQuant no longer mirrors that external catalog. The only remaining debt is producer-local cleanup: the dead `PRISMAQUANT_L2_CUDA_GRAPHS` and `PRISMAQUANT_DO_NO_HARM_MIN_GAIN` tokens remain in the historical/dead section even though the former's sole code occurrence is a comment at `perturbed_x_cache.py:1226` and the latter has no code occurrence. The live producer analogue remains `PRISMAQUANT_RENDER_GATE_MIN_GAIN`. | `docs/design/runtime_flags.md`; external pinned Gridbook runtime contract | LOW | Delete the two dead PrismaQuant entries once no reader is chasing them. |
 | D19 | **FIXED 2026-07-30.** The count was low: **14** launchers under `examples/launchers/`, not 8, invoke `python -m prismaquant.<module>` for a module that no longer exists (`iterate_block_clado`, `measure_block_clado`, `block_clado`, `validate_block_clado`, `measure_output_fisher`, `dense_cone`, `polish_from_assignment`, `coord_descent_polish`, `measure_adjoint_l3`, `adjoint_l3_frontier`). Walled at `archive/launchers_2026-07-30/` with a banner README enumerating each file and its dead invocation, per the dated-wall convention of §11. | `archive/launchers_2026-07-30/README.md`; `examples/launchers/README.md` | — | Done. |
 | D20 | **RESOLVED 2026-07-30.** Two archive walls had no banner README (`archive/prismaclip_2026-05-14/`, `archive/reap_2026-05-15/`) — the latter walls off live-adjacent code (`expert_prune.py`, `allocator_prune.py`, `observers/`, 5 tests) and encodes a policy the code still enforces. Two more walls violated the dated-directory convention. Banners written; `archive/entmoot/` → `archive/entmoot_2026-05-03/` (date from `193f313`) and `archive/minimax_m2p7/` → `archive/minimax_m2p7_2026-04-24/` (date from its own banner). Neither renamed wall is cited by a `run-pipeline.sh` `exit 2` message. | `ls archive/*/README.md` | — | Done. Follow-up: a test asserting every `archive/*/` carries a `README.md`. |

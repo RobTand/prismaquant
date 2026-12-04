@@ -6,6 +6,8 @@ import pytest
 import torch
 
 from prismaquant.allocator_solver import promote_serving_units
+from prismaquant import native_render_codec
+from prismaquant.name_projection import fused_sibling_group_key
 import prismaquant.export_native_compressed as exporter
 from prismaquant.native_render_levers import NativeRenderLevers
 from prismaquant.model_profiles.default import DefaultProfile
@@ -25,8 +27,9 @@ class FailedProfile(DefaultProfile):
 
 
 @pytest.mark.parametrize("consumer", [
-    lambda profile: exporter._compute_nvfp4_joint_global(
+    lambda profile: native_render_codec.compute_nvfp4_joint_global(
         torch.nn.Sequential(torch.nn.Linear(16, 16, bias=False)), {"0": "NVFP4"}, profile=profile,
+        group_key=fused_sibling_group_key,
         levers=NativeRenderLevers()),
     lambda profile: exporter._unify_input_global_scales_across_fused_siblings(
         {"model.layers.0.self_attn.q_proj": 1.0}, profile=profile),

@@ -1341,7 +1341,7 @@ def _closed_tensor_digest_ledger(
     return dict(sorted(normalized.items()))
 
 
-def _strict_json_object(raw: bytes, *, where: str) -> Mapping[str, Any]:
+def _strict_json_object(raw: bytes, *, where: str, parse_float=float) -> Mapping[str, Any]:
     def _pairs(pairs):
         out = {}
         for key, value in pairs:
@@ -1358,6 +1358,7 @@ def _strict_json_object(raw: bytes, *, where: str) -> Mapping[str, Any]:
             raw.decode("utf-8"),
             object_pairs_hook=_pairs,
             parse_constant=_constant,
+            parse_float=parse_float,
         )
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"{where}: invalid safetensors header JSON: {exc}") from exc

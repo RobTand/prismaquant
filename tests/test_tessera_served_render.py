@@ -1,4 +1,5 @@
 """Scoped rendering and its price resolve the routed wire together (#1504)."""
+from prismaquant import tessera_wire_plan
 from types import SimpleNamespace
 
 import pytest
@@ -39,7 +40,7 @@ def served_reference():
 
 
 def test_scoped_planned_facts_describe_the_served_body():
-    planned = render.planned_wire_facts(FAMILY, RUNG, structure=STRUCTURE)
+    planned = tessera_wire_plan.planned_wire_facts(FAMILY, RUNG, structure=STRUCTURE)
     assert (planned["body"], planned["window_bits"]) == ("WINDOW", 14)
     assert planned["structure"] == STRUCTURE
 
@@ -50,7 +51,7 @@ def test_scoped_encode_and_render_match_the_served_wire_and_byte_price(planned_u
 
     weight = _weight()
     unit = planned_unit
-    planned = render.planned_wire_facts(FAMILY, RUNG, structure=STRUCTURE)
+    planned = tessera_wire_plan.planned_wire_facts(FAMILY, RUNG, structure=STRUCTURE)
     assert set(unit.rates) == set(planned["rates"])
     assert unit.window_bits == planned["window_bits"]
     assert unit.body.name == planned["body"]
@@ -59,7 +60,7 @@ def test_scoped_encode_and_render_match_the_served_wire_and_byte_price(planned_u
     assert (unit.diagonals is not None) == planned["diagonals"]
     assert planned["start_state"] is False
     assert unit.rotation.name == planned["rotation"]
-    assert render._grid_for(FAMILY).arity == planned["grid_arity"]
+    assert tessera_wire_plan._grid_for(FAMILY).arity == planned["grid_arity"]
 
     expected, blob = served_reference
     actual = render.render_tessera_weight(weight, NAME, structure=STRUCTURE)
@@ -80,8 +81,8 @@ def test_scoped_planned_facts_equal_the_producers_byte_derived_facts(planned_uni
     fact the bytes do not carry."""
     scheme = pytest.importorskip("tessera.serving.scheme")
     on_bytes = scheme.wire_facts_of_parsed(
-        SimpleNamespace(unit=planned_unit, grid=render._grid_for(FAMILY)))
-    planned = render.planned_wire_facts(FAMILY, RUNG, structure=STRUCTURE)
+        SimpleNamespace(unit=planned_unit, grid=tessera_wire_plan._grid_for(FAMILY)))
+    planned = tessera_wire_plan.planned_wire_facts(FAMILY, RUNG, structure=STRUCTURE)
     assert set(planned) - {"structure"} == set(on_bytes)
     assert set(planned["rates"]) == set(on_bytes["rates"])
     for key in set(on_bytes) - {"rates"}:
@@ -145,8 +146,8 @@ def test_spec_query_does_not_mask_invalid_structure(structure, explicit_recipe):
 
 def test_structure_free_and_explicit_research_recipe_are_preserved():
     research = tessera_wire_recipe(FAMILY, RUNG)
-    bare = render.planned_wire_facts(FAMILY, RUNG)
-    assert bare == render.planned_wire_facts(FAMILY, RUNG, recipe=research)
+    bare = tessera_wire_plan.planned_wire_facts(FAMILY, RUNG)
+    assert bare == tessera_wire_plan.planned_wire_facts(FAMILY, RUNG, recipe=research)
     assert bare["body"] == "WINDOW"
-    explicit = render.planned_wire_facts(FAMILY, RUNG, recipe=research, structure=STRUCTURE)
+    explicit = tessera_wire_plan.planned_wire_facts(FAMILY, RUNG, recipe=research, structure=STRUCTURE)
     assert explicit == {**bare, "structure": STRUCTURE}

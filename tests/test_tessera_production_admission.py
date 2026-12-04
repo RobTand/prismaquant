@@ -1,4 +1,5 @@
 """Production pin admission preserves the conditions its cells attest."""
+from prismaquant import tessera_wire_plan
 import json
 
 import pytest
@@ -122,7 +123,7 @@ def test_valid_legacy_native_status_conflict_refuses_with_named_cells(monkeypatc
     row["route_status"] = "backed"
     row["requires_serve_flags"] = []
     install_metadata(monkeypatch, payload)
-    with pytest.raises(menu.TesseraMenuError, match="native cells disagree about route status") as err:
+    with pytest.raises(tessera_wire_plan.TesseraMenuError, match="native cells disagree about route status") as err:
         menu.route_admission("TESSERA_E4M3_K1_R896")
     assert reference["id"] in str(err.value)
     assert "backed_with_serve_flag" in str(err.value)

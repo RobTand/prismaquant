@@ -63,6 +63,7 @@ The full-population refusal is covered in
 """
 from __future__ import annotations
 
+from prismaquant import tessera_wire_plan
 from functools import cache
 import hashlib
 import json
@@ -253,7 +254,7 @@ def _research_admissions(*, families=None, serving_context=None):
     The golden roster below pins this projection of the original priced menu.
     """
     structure = serving_context.structure if serving_context is not None else None
-    for spec in tm.menu_families() if families is None else families:
+    for spec in tessera_wire_plan.menu_families() if families is None else families:
         lo, hi = spec.mathematical_q256_bounds
         for rate in range(lo, hi + 1):
             admission = tm.route_admission(

@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 
-from .tessera_menu import menu_scaled_cache
+from .tessera_wire_plan import menu_scaled_cache
 from .tessera_formats import (
     SUPERBLOCK_WEIGHTS,
     TesseraFamily,
@@ -604,7 +604,7 @@ def _exact_bits_for_shape(
     schedule run per rung -- and it is the memo tessera#46 caught undersized:
     at ``maxsize=4096`` against a 6916-rung menu a pass over one shape evicted
     its own entries, so the second pass hit nothing.  The bound is
-    ``tessera_menu.menu_cache_bound()``, which is the widest menu one shape can
+    ``tessera_wire_plan.menu_cache_bound()``, which is the widest menu one shape can
     produce times the shapes a pass keeps live; the first factor is what makes
     self-eviction impossible, and it is asked of the family roster rather than
     written down here.

@@ -64,16 +64,17 @@ MANIFEST_SOURCE_BLOBS = {
 # In #5757 the serializer and verified reader feed the same bytes to IncrementalSha256.
 # In #5761 only the aligned buffer changes owner. The guarded digest functions match the base.
 # In #5764 the served activation switch moves. The three guarded functions match the base.
+# In #5794 the render-score readers move here. The three guarded functions match the base.
 CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('6a3372f27ad5113d0aa03891bea609ccdf964a72',
-                                            '3eedab034bd837bc1c8ef66393f3a741c0ffc1cb7be73f6b83027adfdc4ed536'),
- 'prismaquant/perturbed_x_cache.py': ('2466f32b889213f2b4cb2bff1c57ecbabcc6f93d',
-                                      '038fc420d8d135ff3a902479d76ce23ddeef68b95ab086010acb6050db7f0a96'),
+                                        '3eedab034bd837bc1c8ef66393f3a741c0ffc1cb7be73f6b83027adfdc4ed536'),
+ 'prismaquant/perturbed_x_cache.py': ('db9a9fa840119f940dba8c3a06155e7730a3d8d8',
+                                      'fba1913cd77fb9698c1ff86c3b87d5a72b54f66659286c6f14f5e279bd387dbe'),
  'prismaquant/digests.py': ('5741954a507145c068e888879fa6a9972e0a1f0b',
                             'f3fb08e46eb1f003438ec35bcc920f970723a4bcbf0f89314146575448096e3e'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',
                                    '4535fa85e1665d2186996f8e258c6491f319abaedc97d5679a1663abed8ec0c1'),
  'prismaquant/tessera_census_cache.py': ('2f8143e6af37a0c49ec223b14873cdbdc8f9d44d',
-                                          '7ba5d7ba64fb617910fdaa16ee1923189454b5b26d9c198abd13cbef0414c143')}
+                                         '7ba5d7ba64fb617910fdaa16ee1923189454b5b26d9c198abd13cbef0414c143')}
 
 # The original producer test is archived, not runnable current coverage. Keep its
 # historical evidence string below and check the active calibration-hash oracle.

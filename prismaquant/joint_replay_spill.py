@@ -967,9 +967,8 @@ class _SpillObserver(SignedJointProjectionLease):
                 held.clear()
             return gradient
 
-        if output.requires_grad:
-            self._pending += 1
-            output.register_hook(spill)
+        self._pending += 1
+        output.requires_grad_(True).register_hook(spill)
 
     def end_batch(self):
         if self._pending:

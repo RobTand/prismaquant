@@ -51,7 +51,7 @@ import pytest
 from prismaquant import serving_profiles as sp
 from prismaquant import tessera_render as tr
 from prismaquant.lane_eligibility import ROUTE_STATUS_UNATTESTED
-from prismaquant.tessera_formats import platform_backs
+from prismaquant.tessera_runtime_contract import platform_backs
 
 AMD_PROFILES = {
     "tessera_strix_halo_gfx1151": "gfx1151",

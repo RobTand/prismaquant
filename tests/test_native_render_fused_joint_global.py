@@ -40,6 +40,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from prismaquant.name_projection import fused_sibling_group_key
 import prismaquant.export_native_compressed as enc
 import prismaquant.native_render_codec as codec
 import prismaquant.streaming_production_cache as streaming
@@ -192,14 +193,14 @@ def _write_activation_cache(model, calib_ids, qnames, act_dir: Path) -> None:
 def _joint_global_spy(monkeypatch):
     """Record every fused joint global the builders compute (real algorithm)."""
     seen: list[dict[str, torch.Tensor]] = []
-    real = enc._compute_nvfp4_joint_global
+    real = codec.compute_nvfp4_joint_global
 
     def spy(*args, **kwargs):
         result = real(*args, **kwargs)
         seen.append({name: value.clone() for name, value in result.items()})
         return result
 
-    monkeypatch.setattr(enc, "_compute_nvfp4_joint_global", spy)
+    monkeypatch.setattr(codec, "compute_nvfp4_joint_global", spy)
     return seen
 
 
@@ -314,8 +315,9 @@ def test_builders_render_fused_siblings_on_the_export_joint_global(
     cache = rendered[builder]
     layer = _export_layer_globals(rendered, cache, monkeypatch)
     options = enc._export_render_options()
-    whole = enc._compute_nvfp4_joint_global(
+    whole = codec.compute_nvfp4_joint_global(
         rendered["model"], rendered["assignment"], profile=rendered["profile"],
+        group_key=fused_sibling_group_key,
         levers=options,
     )
     assert options == NativeRenderLevers.from_record(cache.levers)
@@ -781,7 +783,7 @@ def test_resident_resume_warns_about_a_resumed_shard_without_a_witness(
         raise AssertionError("a fully resumed cache recalculated joint globals")
 
     with monkeypatch.context() as fully_resumed:
-        fully_resumed.setattr(enc, "_compute_nvfp4_joint_global", no_joint_recalculation)
+        fully_resumed.setattr(codec, "compute_nvfp4_joint_global", no_joint_recalculation)
         resumed = _resident_fill(rendered, cache_dir)
     warning = capsys.readouterr().out
     assert "resume adopts no fused NVFP4 joint-global witness for 1" in warning

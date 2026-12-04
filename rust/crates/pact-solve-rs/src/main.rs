@@ -167,7 +167,7 @@ fn search(req: &Request, b: &mut Budget) -> Result<Vec<Point>> {
     }
     Ok(points)
 }
-const MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_REQUEST_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug)]
 struct RequestTooLarge;
