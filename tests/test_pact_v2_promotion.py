@@ -524,3 +524,106 @@ def test_raw_proposal_and_overwrite_refuse(tmp_path, served):
     with pytest.raises(ValueError, match="cannot overwrite"):
         promotion.admit_served_pact_v2_proposal(**args)
     assert output.read_bytes() == data
+
+
+def test_two_term_activation_contract_survives_promotion_selection_and_revalidation(tmp_path):
+    """T=2 @activation_contract suffixes must stay lowercase across promotion and selection."""
+    from prismaquant.footprint import assignment_serialization_sha256
+
+    t2_nvfp4 = "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
+    t2_fp8 = "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2"
+    assignment = {
+        "model.layers.0.mlp.down_proj": t2_nvfp4,
+        "model.layers.1.mlp.down_proj": t2_fp8,
+        "model.layers.2.mlp.down_proj": "BF16",
+    }
+    expected_sha = _sha(_canonical(assignment))
+    assert assignment_serialization_sha256(assignment) == expected_sha
+    assert assignment_serialization_sha256({
+        "model.layers.0.mlp.down_proj": "  tessera_e2m1_k2_r896@e2m1_group16_ue4m3_dynamic_t2  ",
+        "model.layers.1.mlp.down_proj": "tessera_e4m3_k1_r1088@e4m3_per_row_unfloored_t2",
+        "model.layers.2.mlp.down_proj": " bf16 ",
+    }) == expected_sha
+    # Non-lane strings containing '@' keep legacy upper-cased serialization.
+    assert assignment_serialization_sha256({"a": "external@profile"}) == _sha(b'{"a":"EXTERNAL@PROFILE"}')
+
+    point = dict(
+        assignment=assignment,
+        assignment_sha256=expected_sha,
+        wire_bytes=211,
+        resident_by_rank=[160, 120],
+        placement_by_rank=[180, 136],
+    )
+    point["point_id"] = _sha(_canonical(point))
+    frontier = tmp_path / "frontier_t2.json"
+    frontier.write_bytes(_canonical(dict(
+        schema="prismaquant.pact_frontier.v2",
+        status="complete",
+        scope_digest="1" * 64,
+        caps={"resident": [200, 160], "placement": [220, 180]},
+        points=[point],
+    )))
+    stamp = dict(
+        frontier_sha256=_sha(frontier.read_bytes()),
+        point_id=point["point_id"],
+        assignment_sha256=expected_sha,
+        scope_digest="1" * 64,
+    )
+    proposal = assignment | {META: dict(
+        selection_status="proposal",
+        research_only=True,
+        certifies_placement=False,
+        certifies_p95=False,
+        prefill_frontier_replay=stamp | dict(
+            schema="prismaquant.prefill_frontier.replay.v1",
+            selection_status="proposal",
+            time_claim="operator_sum_proposal",
+            schedule_sha256="2" * 64,
+        ),
+    )}
+    receipt = stamp | dict(
+        schema=SCHEMA,
+        exported_wire_sha256="3" * 64,
+        runtime_contract_sha256="4" * 64,
+        serve_mode="resident",
+        tessera_e4m3_decode_once="0",
+        teacher_logits_sha256="5" * 64,
+        eval_window_count=8,
+        payload_bpp=3.85,
+        full_vocab_kl_mean=0.18,
+        full_vocab_kl_stderr=0.01,
+        ppl=50.5,
+        kl_tail=dict(kl_p95=0.22, kl_p99=0.25, kl_max=0.29),
+        live_resident_bytes=[160, 120],
+        solver_resident_by_rank=[160, 120],
+        resident_cap_bytes=[200, 160],
+        native_dispatches=14,
+        fallback_dispatches=0,
+        verdict="pass",
+    )
+    args = _write_inputs(tmp_path, proposal, receipt, frontier)
+    promotion.admit_served_pact_v2_proposal(**args)
+    row = _frontier_row(args, label="pact-t2-mix")
+
+    config = tmp_path / "chosen.json"
+    assignment_out = tmp_path / "assignment.json"
+    summary_out = tmp_path / "summary.json"
+    selection_args = _selection_args(tmp_path, row) + [
+        "--acknowledge-outstanding-uniform-control", "wave2c-t2-run-1",
+    ]
+    assert selector.main(selection_args) == 0
+
+    selected_assignment = json.loads(assignment_out.read_bytes())["assignment"]
+    assert selected_assignment == assignment
+    report = json.loads(summary_out.read_bytes())
+    assert report["uniform_control"]["rate_axis_formats"] == sorted([t2_nvfp4, t2_fp8])
+    assert report["uniform_control"]["status"] == "acknowledged"
+    # Selected layer config must re-validate cleanly through validated_pact_v2_receipt.
+    chosen_payload = json.loads(config.read_bytes())
+    assert promotion.validated_pact_v2_receipt(chosen_payload) is not None
+    assert _frontier_row(args, path=config, label="pact-t2-mix") == row | {"path": str(config)}
+
+    # Non-served _layer_config_from_assignment must also synthesize T=2 configs cleanly.
+    lc = selector._layer_config_from_assignment(assignment)
+    assert lc["model.layers.0.mlp.down_proj"]["activation_contract"] == "e2m1_group16_ue4m3_dynamic_t2"
+    assert lc["model.layers.1.mlp.down_proj"]["activation_contract"] == "e4m3_per_row_unfloored_t2"

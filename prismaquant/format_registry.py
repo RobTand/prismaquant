@@ -15,7 +15,8 @@ from .stock_formats import (
     _mxfp8_e4m3_activation_vllm_rtn, _mxfp8_e4m3_weight_rtn, _mxfp8_ue8m0_activation_rtn,
     _mxfp8_ue8m0_weight_rtn, _nv_autoround, _nvfp4_export_aligned_rtn, _os,
     _plain_fp8_autoround, _qdq_accepts_col_weights, _rtn_uniform_int, _snap_scale_e8m0,
-    act_bits_quantize_input, aliases_for, canonical_format_name, cpu_e2m1_codebook, dataclass,
+    act_bits_quantize_input, canonical_stock_format_name,
+    cpu_e2m1_codebook, dataclass,
     field, math, refuse_retired_codebook_format, register_format, registry_rtn_levers,
     weighted_quantize_dequantize,
 )
@@ -57,6 +58,47 @@ def __getattr__(name):
 
 def __dir__():
     return sorted(globals().keys() | _LAZY_NAMES)
+
+
+def normalize_format_input(fmt: object) -> str:
+    """Normalize a caller-supplied format token before canonicalization.
+
+    Preserves legacy ``strip().upper()`` behavior for stock and unknown names
+    (including non-lane strings containing ``'@'``), while keeping the
+    case-sensitive ``@activation_contract`` suffix intact for lane-owned
+    formats (such as Tessera ``<BASE>@<activation_contract>``).
+    """
+    raw = str(fmt).strip()
+    base, sep, operator = raw.partition("@")
+    if sep and format_family_of(base.upper()) is not None:
+        return f"{base.upper()}{sep}{operator}"
+    return raw.upper()
+
+
+def canonical_format_name(name: str) -> str:
+    """Resolve a stock or lane-family format name to its canonical spelling.
+
+    Stock registry and alias spellings resolve via
+    ``stock_formats.canonical_stock_format_name``.  Lane-owned names such as
+    Tessera ``<BASE>@<activation_contract>`` uppercase only the family base
+    before ``'@'`` so case-sensitive ``@activation_contract`` suffixes stay
+    intact.
+    """
+    resolved = canonical_stock_format_name(name)
+    if resolved in REGISTRY or resolved in FORMAT_ALIASES:
+        return resolved
+    base, sep, operator = resolved.partition("@")
+    upper_base = base.upper()
+    if format_family_of(upper_base) is not None:
+        return f"{upper_base}{sep}{operator}"
+    return resolved
+
+
+def aliases_for(name: str) -> tuple[str, ...]:
+    canonical = canonical_format_name(name)
+    aliases = [alias for alias, target in FORMAT_ALIASES.items()
+               if target == canonical]
+    return (canonical, *aliases)
 
 
 def list_formats(family: str | None = None) -> list[FormatSpec]:
