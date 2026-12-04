@@ -615,7 +615,8 @@ def test_an_import_cycle_in_one_package_refuses_generation(tmp_path):
         'prismaquant/a.py': 'def run():\n    from prismaquant import b\n',
         'prismaquant/b.py': 'from prismaquant import a\n',
     })
-    with pytest.raises(build_files.GenerationError, match=r'prismaquant/a\.py, prismaquant/b\.py'):
+    with pytest.raises(build_files.GenerationError,
+                       match=r'//:prismaquant/a_cycle: prismaquant/a\.py, prismaquant/b\.py'):
         build_files.generate(tmp_path, write(tmp_path, sources))
 
 

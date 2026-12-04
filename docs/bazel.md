@@ -197,18 +197,10 @@ each changed file:
   `py_test`;
 - the tests named `test_<stem>` or `test_<stem>_*` after a modified module.
 
-A module in an import-cycle target (one `py_library` for each strongly connected component) is a
-step for every other member, so one step from the target reaches the importers of all members. For a
-cycle member the plan reads `tools/ci/cycle_members.json` instead: the member's direct importers, and
-their direct importers, by module. It selects the test-side rules among them and above them, and also
-the rules that read the member as data and the tests named after it. `tools/bazel/build_files.py`
-writes the table and `--check` holds it current. A member keeps the one step from its whole target
-when the table gives a reason: a package `__init__.py`, a module that the generator lists as uncertain
-(an import or a launch that it cannot follow), or a module that runs a call statement, or a call
-whose name holds `register`, when it is imported (outside function bodies and the `__main__` block).
-A pull request that changes an import between cycle members must regenerate the table with
-`tools/bazel/generate.sh`; `build_files.py --check` names the stale file and that command. The gate summary prints the rule of each changed member and the test
-count. The manifest field `shadow_v1` holds the selection with only the member's own importers.
+The Python generator refuses each import cycle that contains two or more
+modules. It lists the cycle and its members. Current checkouts have an empty
+`members` table in `tools/ci/cycle_members.json`. The selection planner can
+still read the table in earlier checkouts.
 
 The plan reads the diff first. For the direct path it queries `//...:all-targets union buildfiles(//...)`, which
 loads the main repository only; the bazel-diff path also queries `deps(//...)`, whose external repositories
