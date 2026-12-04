@@ -162,6 +162,9 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     resident = [row["resident_cuda_bytes"] for row in rows]
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
+    for name, info in modules.items():
+        frame = priced["frames"][f"{info['format']}/{name}"]
+        require(codec.sha256(info["roles"]) == frame["roles_sha256"], f"served roles differ from priced wires at {name}")
     digests = audit_wires(checkpoint,modules)
     wire = sum(containers.values())
     artifact = dict(quantizable_params=priced["quantizable_params"],wire_bytes=wire,container_bytes=containers,

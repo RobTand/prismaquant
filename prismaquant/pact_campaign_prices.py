@@ -143,6 +143,10 @@ def price(spec, base, output):
                 if planned or phase not in existing:
                     match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, spec["image"], measured=bool(planned))
                     require(existing.setdefault(phase, match) == match, f"cell qualification differs for {key}/{phase}")
+            if planned:
+                measured = proofs.setdefault(label, {})
+                digest = codec.sha256(info["roles"])
+                require(measured.setdefault("roles_sha256", digest) == digest, "same frame has different producer roles")
             if module in pinned:
                 frame = info["container_bytes"]
                 require(fmt == pinned[module] and frame > 0 and census["wire_container_bytes"][module] == frame
@@ -171,7 +175,7 @@ def price(spec, base, output):
             local_bytes = frame if degree == 1 else census["rank_wire_bytes"][module]
             require(type(local_bytes) is int and local_bytes > 0
                     and rank_wire[label].setdefault(rank, local_bytes) == local_bytes, "rank-local wire differs")
-            proofs[label] = dict(container_bytes=frame, projections=dict(projected))
+            proofs.setdefault(label, {}).update(container_bytes=frame, projections=dict(projected))
             for phase in phases:
                 if census["placement"]["layout"] != "alternating":
                     value = Fraction(str(census["isolated"][phase][module]["mean_ms"]))

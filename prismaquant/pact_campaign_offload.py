@@ -47,6 +47,14 @@ def verify_shared_source(model, src, shared):
             require(digests[0] == digests[1], f"shared BF16 values differ for {key}")
 
 
+def bind_shared_view(shared, checkpoint, active):
+    for filename, ref in shared["files"].items():
+        require(file_sha256hex(checkpoint / filename) == ref["sha256"], f"changed served BF16 rows in {filename}")
+    for key, filename in shared["weight_map"].items():
+        require(active[key] == filename and (checkpoint / filename).samefile(shared["files"][filename]["source"]),
+                f"checkpoint did not mount the shared rows for {key}")
+
+
 def bind_teacher_view(plan, checkpoint, file_hashes):
     """Bind the vLLM BF16 teacher's body and row files to the authenticated source."""
     source = Path(plan["model"])
@@ -57,11 +65,7 @@ def bind_teacher_view(plan, checkpoint, file_hashes):
     original = campaign_json((source / index).read_bytes())["weight_map"]
     active = campaign_json((checkpoint / index).read_bytes())["weight_map"]
     require(original.keys() == active.keys(), "BF16 teacher population differs")
-    for filename, ref in shared["files"].items():
-        require(file_sha256hex(checkpoint / filename) == ref["sha256"], f"changed BF16 teacher rows in {filename}")
-    for key, filename in shared["weight_map"].items():
-        require(active[key] == filename and (checkpoint / filename).samefile(shared["files"][filename]["source"]),
-                f"BF16 teacher did not mount the shared rows for {key}")
+    bind_shared_view(shared, checkpoint, active)
     # Unchanged body files bind by their whole-file digest. The split shard binds by tensor.
     verified = {}
     headers = {}
@@ -162,8 +166,13 @@ def export_arm(spec, base, output):
     from tessera.source_digest_cache import SourceDigestCache
     from .activation_operators import weight_format
     from .tessera_reuse_authority import AUTHORITY_PATH
+    from .pact_campaign_io import measured_environment
+    from .pact_campaign_plan import qualified_image
 
     plan = read_pin(base,spec["plan_inputs"])
+    measured_environment(plan, spec, "serving")
+    if plan.get("environment"):
+        qualified_image(plan, spec["image"])
     table = read_pin(base,spec["catalog"])
     require(table["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different shared wire catalog")
     assignment = read_pin(base,spec["assignment"])

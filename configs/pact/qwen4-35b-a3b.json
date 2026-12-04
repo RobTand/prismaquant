@@ -34,7 +34,7 @@
     ],
     "routed_moe": [
       "TESSERA_BF16_K1_R1024",
-      "TESSERA_E4M3_K1_R896",
+      "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2",
       "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
     ]
   }

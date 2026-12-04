@@ -7,6 +7,10 @@ from unittest.mock import patch
 from .pact_campaign_io import require
 
 
+class PrefixComplete(Exception):
+    """Stop after the measured left operator of one physical boundary."""
+
+
 class LiveProbe:
     def __init__(self, model, names, manifests, expected_rank_count, scratch):
         import torch
@@ -33,6 +37,18 @@ class LiveProbe:
             for name, module in self.live.items():
                 method = module.quant_method
                 self.stack.enter_context(patch.object(method, "apply", self.wrap(name, module, method.apply)))
+            original_forward = model.forward
+            def forward(*args, **kwargs):
+                try:
+                    result = original_forward(*args, **kwargs)
+                except PrefixComplete:
+                    require(self.stop_after is not None, "unexpected prefix cut")
+                    return self.full_output
+                if self.mode == "capture":
+                    self.full_output = result
+                return result
+
+            self.stack.enter_context(patch.object(model, "forward", forward))
             self.stack.enter_context(model.register_forward_pre_hook(self.before))
             self.stack.enter_context(model.register_forward_hook(self.after, with_kwargs=True))
             tracer = telemetry.start_route_trace(str(Path(scratch) / f"route-rank-{self.rank}.json"))
@@ -74,12 +90,17 @@ class LiveProbe:
             self.handles[name] = start, self.event()
             if self.mode == "capture":
                 self.outputs[name] = out.detach().clone()
+            if name == self.stop_after:
+                raise PrefixComplete
             return out
         return run
 
-    def begin(self, mode, prompts, routes):
-        self.mode, self.prompts = mode, prompts
+    def begin(self, mode, prompts, routes, stop_after=None):
+        self.mode, self.prompts, self.stop_after = mode, prompts, stop_after
         self.routes = {k: tuple(self.torch.as_tensor(x, device="cuda") for x in v) for k,v in routes.items()}
+        if mode == "capture":
+            self.inputs.clear()
+            self.outputs.clear()
         self.handles, self.records = {}, {}
         self.counts.clear()
         self.unmatched = 0
@@ -103,7 +124,12 @@ class LiveProbe:
     def finish(self):
         self.mode = None
         self.torch.cuda.synchronize()
-        require(self.hidden is not None and self.unmatched == 0 and self.counts == Counter(dict.fromkeys(self.live, 1)),
+        expected = list(self.live)
+        if self.stop_after is not None:
+            captured = list(self.inputs)
+            expected = captured[:captured.index(self.stop_after)+1]
+            require(list(self.handles) == expected, "cut prefix differs from the captured order")
+        require(self.hidden is not None and self.unmatched == 0 and self.counts == Counter(dict.fromkeys(expected, 1)),
                 "native dispatch census differs from the measured forward")
         order = [k for k in self.handles if k in self.variable]
         isolated = {k: self.handles[k][0].elapsed_time(self.handles[k][1]) for k in order}

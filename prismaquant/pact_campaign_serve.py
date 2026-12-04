@@ -55,6 +55,10 @@ def measure_arm(stage, spec, base, output):
     modules, assignment = {}, {}
     manifest_ref = None
     if not is_teacher:
+        if shared := plan["shared_files"]:
+            from .pact_campaign_offload import bind_shared_view
+            index = campaign_json((checkpoint / "model.safetensors.index.json").read_bytes())
+            bind_shared_view(shared, checkpoint, index["weight_map"])
         manifest_path = checkpoint / "tessera_serving_manifest.json"
         manifest_ref = dict(path=manifest_path.name, sha256=spec["manifest_sha256"])
         manifest = read_pin(checkpoint, manifest_ref)
@@ -82,8 +86,8 @@ def measure_arm(stage, spec, base, output):
         return llm.apply_model(partial(worker, action=action, args=args))
     ranks = call("open", names=names, manifests=modules, expected_rank_count=degree, scratch=str(output))
     require(list(ranks) == list(range(degree)), "incomplete or unordered local vLLM ranks")
-    def forward(prompts, *, mode, routes):
-        call("begin", mode=mode, prompts=prompts, routes=routes)
+    def forward(prompts, *, mode, routes, stop_after=None):
+        call("begin", mode=mode, prompts=prompts, routes=routes, stop_after=stop_after)
         generations = llm.generate([dict(prompt_token_ids=p) for p in prompts],
             SamplingParams(temperature=0, max_tokens=1, logprobs=1, detokenize=False, ignore_eos=True), use_tqdm=False)
         from tessera.serving.scheme import parse_eager_shape
@@ -128,25 +132,32 @@ def measure_arm(stage, spec, base, output):
             rng = Random(f"{spec['seed']}/{spec['arm']}/{phase}")
             draws = [defaultdict(list) for _ in ranks]
             for rep in range(spec["reps"]):
-                samples = [dict(A={},B={}) for _ in ranks]
-                tasks = [(copy,k) for copy in ("A","B") for k in ("joined","left","isolated")]
+                samples = [{side: {"left": {}} for side in ("A", "B")} for _ in ranks]
+                tasks = [(side, kind, None) for side in ("A", "B") for kind in ("joined", "isolated", "right", "whole")]
+                tasks.extend((side, "left", name) for side in ("A", "B") for name in order[:-1])
                 rng.shuffle(tasks)
-                for copy, k in tasks:
-                    if k == "isolated":
-                        shuffled = order.copy()
+                for side, kind, left in tasks:
+                    if kind in ("isolated", "right"):
+                        shuffled = order.copy() if kind == "isolated" else order[1:]
                         rng.shuffle(shuffled)
                         rows = call("isolate", order=shuffled, cycles=spec["isolated_stream_prime_cycles"])
                     else:
-                        rows,_ = forward(prompts, mode="trial", routes=routes)
-                    for r,row in enumerate(rows):
-                        if k != "isolated":
-                            require(row["order"] == order and row["records"] == captured[r]["records"], "unstable native trace")
-                        samples[r][copy][k] = row if k == "isolated" else row["joined" if k == "joined" else "elapsed"]
-                        if k == "joined":
-                            samples[r][copy]["whole"] = row["whole"]
-                        if k == "isolated":
-                            for m,v in row.items():
-                                draws[r][m].append(v)
+                        rows, _ = forward(prompts, mode="trial", routes=routes, stop_after=left)
+                    for r, row in enumerate(rows):
+                        sample = samples[r][side]
+                        if kind in ("right", "isolated"):
+                            sample[kind] = row
+                            if kind == "isolated":
+                                for m, value in row.items():
+                                    draws[r][m].append(value)
+                        else:
+                            expected = order[:order.index(left)+1] if left else order
+                            require(row["order"] == expected and all(captured[r]["records"][m] == rec
+                                    for m, rec in row["records"].items()), "unstable native trace")
+                            if left:
+                                sample["left"][left] = row["elapsed"][left]
+                            else:
+                                sample[kind] = row[kind]
                 for r in ranks:
                     trials[r].append(dict(phase=phase, rep=rep, order=order, **samples[r]))
             for r in ranks:

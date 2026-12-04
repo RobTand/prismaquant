@@ -70,11 +70,13 @@ def jobs(spec, base, output, published):
         image = spec["image"]
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
     common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve())) for k in ("plan_inputs", "topology")}
+    require(not common.keys() & spec["measurement"].keys(), "measurement overrides topology pins")
     common.update(spec["measurement"], image=image)
     if environment is not None:
         common["environment"] = pins
     rows = []
     def add(name, inputs, ranks):
+        require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
         job = write(output, f"{name}.json", codec.encoded(job_pins(common | inputs, base)))
         rows.append(dict(name=name, spec=job, image=image, hosts=1, tensor_parallel=ranks,
             argv=["python", "-m", "prismaquant.pact_campaign", stage, str(published / job["path"]), str(root / name)]))
@@ -102,7 +104,7 @@ def jobs(spec, base, output, published):
                 prefix = "wire" if stage == "wire-shard" else "b2"
                 add(f"{prefix}-{suffix}", shard, 1)
                 start = end
-    elif stage in ("stage2", "stage4"):
+    elif stage in ("export-arm", "stage2", "stage4"):
         for name, arm in spec["arms"].items():
             add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"])
     else:

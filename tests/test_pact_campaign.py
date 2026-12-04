@@ -110,11 +110,11 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
         refs["census"].append(put(f"c{rank}",census))
         samples = []
         for i in range(8):
-            # The two joined draws have a mean residual of 0.5 ms on rank 0 and 0.625 ms on rank 1.
+            # The two joined draws have a mean residual of 0.625 ms on rank 0 and 0.750 ms on rank 1.
             sample = dict(phase="decode",rep=i,order=order)
             for side,delta in (("A",-0.01),("B",0.01)):
                 x = 1.0+i/100
-                sample[side] = dict(left=dict(qkv=x,out=1.),isolated=dict(qkv=x,out=1.),
+                sample[side] = dict(left=dict(qkv=x),right=dict(out=.875),isolated=dict(qkv=x,out=1.),
                                     joined=dict(out=x+1.5+rank/8+delta),whole=x+1.75+rank/4+delta)
             samples.append(sample)
         refs["trials"].append(put(f"t{rank}",dict(prime_cycles=2000,measurement=inputs,rows=samples)))
@@ -123,8 +123,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path):
     out = tmp_path/"result"
     assemble_stage2(spec,tmp_path,out)
     receipt = campaign_json((out/"commingling_penalties.json").read_bytes())
-    assert [row["price"]["admitted_ticks"] for row in receipt["boundary_rows"]] == [625_000]
-    assert [row["price"]["admitted_ticks"] for row in receipt["checkpoint_rows"]] == [375_000]
+    assert [row["price"]["admitted_ticks"] for row in receipt["boundary_rows"]] == [750_000]
+    assert [row["price"]["admitted_ticks"] for row in receipt["checkpoint_rows"]] == [250_000]
     assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == [
         (0,8),(0,100),(0,121),(1,8),(1,101),(1,122)]
     with pytest.raises(ValueError, match="runtime_image_digest differs"):

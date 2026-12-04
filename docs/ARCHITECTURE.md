@@ -25681,7 +25681,8 @@ the exact dense or routed format. Pass the emitted assignments to `export-arm`,
 which calls Tessera with `--cached-units`, the fit Hessian and the scored wires.
 A producer that cannot adopt a row-sliced dense unit refuses the export.
 The `jobs` command emits a `wire-shard` job per block or contiguous expert
-shard in the qualified serving image. After these jobs finish, it emits a
+shard in the qualified serving image. It checks the construction census for
+each dense owner. The same image runs each cached arm export. After these jobs finish, it emits a
 Stage 1 job per shard in the native capture image,
 and one single-host Stage 2 or Stage 4 job per arm.
 For Qwen4 the environment record binds a capture image for the native HF
@@ -25699,17 +25700,21 @@ against the fit trace. Stage 2 replays the appropriate split and derives the
 fit histogram from the pinned route IDs. It checks expected scope fields
 against the census. Each worker hashes its mapped Tessera extensions. Stage 4
 checks their digests against the Stage 2 binaries for its rank. Qwen4 binds the text-only Triton MoE and lazy safetensors
-options used in the BF16 smoke to the plan and serving receipts.
+options used in the BF16 smoke to the plan and serving receipts. Its research
+menu requests the routed FP8 T2 R1024 and FP4 T2 R896 rungs in the #2405 qualification plan.
 The slowest rank sets the cost of each synchronous span. Each Stage 1 worker
 reads the exact producer wire, checks its digest and native source weight,
 and requests the cotangent of each tapped
 projection output. This includes frozen projections of integer-indexed rows.
 A missing gradient refuses the shard. `join-stage1` checks the published shard
 and wire digests before it emits the shared catalog. Stage 2 measures the
-configured prompt shapes with matched CUDA event draws on each rank. Stage 4
+configured prompt shapes with matched CUDA event draws on each rank. Each
+edge uses an independent left-prefix cut and a primed right-operator draw.
+The whole forward and the isolated sweep have separate draws. Stage 4
 measures full-vocabulary forward KL against the BF16 teacher on the held-out
 windows and compares unique live storage with the selected point on each rank.
-The live path checks the teacher's shared-file mounts, the native launch
+The live path checks each arm's shared-file mounts, the priced role digests,
+the native launch
 geometry and the qualified cells for the exact serving image. Promotion
 binds the target and per-unit serving contexts to the validated proposal.
 

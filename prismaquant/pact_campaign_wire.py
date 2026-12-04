@@ -66,6 +66,8 @@ def wire_shard(spec, base, output, *, device="cuda"):
         owner = plan["producer_modules"][block["module"]]
         census = construction_entry(model["architectures"])
         sizes = output_partitions(census, owner) if census else None
+        if plan.get("environment"):
+            require(sizes, f"construction census lacks output partitions for {owner}")
         parts = partition_members(owner, keys, rows, sizes, padding_rows=source_padding_rows(owner, keys, model))
         require(all(p.row_offset == 0 and p.source_rows == rows[p.tensor] and p.padding_rows == 0 for p in parts),
                 f"{owner} requires row-sliced producer cache units")

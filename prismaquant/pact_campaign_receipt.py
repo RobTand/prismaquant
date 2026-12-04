@@ -100,12 +100,12 @@ def slowest_rank_trials(rank_trials):
             values = [row[side] for row in ranks]
             for value in values:
                 order = first["order"]
-                require(value["joined"].keys() == set(order[1:])
-                        and value["left"].keys() == value["isolated"].keys() == set(order)
+                require(value["joined"].keys() == value["right"].keys() == set(order[1:])
+                        and value["left"].keys() == set(order[:-1]) and value["isolated"].keys() == set(order)
                         and all(isfinite(n) and n > 0 for n in [value["whole"], *value["joined"].values(),
-                            *value["left"].values(), *value["isolated"].values()]), "invalid CUDA event draw")
+                            *value["left"].values(), *value["right"].values(), *value["isolated"].values()]), "invalid CUDA event draw")
             draw[side] = {key: {m: max(v[key][m] for v in values) for m in values[0][key]}
-                          for key in ("joined", "left", "isolated")}
+                          for key in ("joined", "left", "right", "isolated")}
             draw[side]["whole"] = max(v["whole"] for v in values)
         combined.append(draw)
     return combined
@@ -200,7 +200,7 @@ def assemble_stage2(spec, base, output):
                 prices=defaultdict(list)
                 for left,right in zip(trace,trace[1:]):
                     edge=(f"{left}->{right}",tuple(by_name[left]["launches"][phase]),tuple(by_name[right]["launches"][phase]))
-                    a,b=(d["joined"][right]-d["left"][left]-d["isolated"][right] for d in (row["A"],row["B"]))
+                    a,b=(d["joined"][right]-d["left"][left]-d["right"][right] for d in (row["A"],row["B"]))
                     prices[edge].append(((a+b)/2,b-a))
                 for edge,v in prices.items():
                     pairs[edge].append(tuple(map(mean,zip(*v,strict=True))))
