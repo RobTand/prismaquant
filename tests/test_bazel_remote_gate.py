@@ -1007,11 +1007,11 @@ def test_remote_evidence_refusal_reports_fixed_subphase_without_private_values(
     with pytest.raises(remote.RemoteError):
         if operation == 'shard':
             client = BrokenShard()
-            remote.submit_shards(client, shard_requests(), HEAD, clock=lambda: 1)
+            remote.submit_shards(client, shard_requests(), HEAD, clock=lambda: 1, sleep=lambda _: None)
             raise AssertionError('refused shard cannot pass')
         else:
             client = BrokenPlan(controller_manifest())
-            remote.run_gate(client, arguments(), clock=lambda: 1)
+            remote.run_gate(client, arguments(), clock=lambda: 1, sleep=lambda _: None)
             raise AssertionError('refused plan cannot pass')
     output = capsys.readouterr()
     assert 'Remote evidence refused at ' + operation + '-' + stage in output.err
