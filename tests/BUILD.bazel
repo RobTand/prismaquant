@@ -8227,6 +8227,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
+        "//:prismaquant/footprint",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_campaign_gold",
@@ -8236,6 +8237,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_prices",
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/pact_campaign_receipt",
+        "//:prismaquant/select_validated_frontier",
         ":pact_v2_fixtures",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
