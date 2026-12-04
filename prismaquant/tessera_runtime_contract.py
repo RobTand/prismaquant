@@ -85,11 +85,17 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from .tessera_formats import TesseraFamily
 
 from .lane_eligibility import (
     EligibilityCell,
     EligibilityTable,
+    load_eligibility_table,
+    LaneContractSnapshot,
+    _copy_lane_view,
     _DIGEST_IMAGE,
     SCOPED_LANE_SCHEMAS,
     cell_evidence_admits,
@@ -107,6 +113,7 @@ from .lane_eligibility import (
 from . import record_fields
 from .activation_operators import ACTIVATION_OPERATORS, FP8_T2, NVFP4_T2, TESSERA_QUANT_METHODS
 from .tessera_activation_attestation import ROW_TERM_OPS, RowTermVector, parse_row_terms, verify_row_terms
+from . import tessera_contract_resource
 from .tessera_serving_runtime_pin import native_extension_contract_row
 from .digests import bytes_sha256hex, canonical_json_bytes
 
@@ -133,6 +140,8 @@ __all__ = [
     "ACTIVATION_QUANTIZER_SCHEMA_V1",
     "ACTIVATION_QUANTIZER_SCHEMA_V2",
     "ACTIVATION_QUANTIZER_SCHEMA_V3",
+    "platform_backs",
+    "pinned_platform_axis",
     "contract_answer",
     "packaged_activation_quantizers",
     "packaged_contract_payload",
@@ -1078,27 +1087,77 @@ def dev_pin_requested() -> str:
 
 
 def contract_path():
-    """Locate installed producer metadata without importing its serving package.
-
-    Resource traversal from the importable Tessera package supports source and
-    wheel layouts while retaining the exact packaged contract bytes.
-    """
-    from importlib import resources
-
-    return resources.files("tessera").joinpath("serving", "runtime_contract.json")
+    """Locate installed producer metadata via :func:`tessera_contract_resource.contract_resource_path`."""
+    return tessera_contract_resource.contract_resource_path()
 
 
 def packaged_contract_payload() -> dict:
     """The installed Tessera's ``runtime_contract.json``, parsed.
 
-    Read through ``tessera_runtime_contract.contract_path`` -- the one resolver
-    both producer readers share -- so these bytes are the bytes every other
+    Read through ``contract_path`` (backed by ``tessera_contract_resource.contract_resource_path``,
+    the one resolver producer readers share) so these bytes are the bytes every other
     gate on this side reads.
     """
     from importlib.resources import as_file
 
     with as_file(contract_path()) as path:
         return json.loads(path.read_text(encoding="utf-8"))
+
+
+def pinned_platform_axis():
+    """The pinned contract's platform entries, loaded once per contract file.
+
+    Returned as the whole :class:`~prismaquant.lane_eligibility.
+    EligibilityTable` rather than a bare map, because the three-state answer
+    (backed / unbacked / unstated) lives on it and a caller that reduced it to
+    a boolean here would lose the difference between "this runtime says no"
+    and "this table was never asked".
+
+    An absent or unreadable table is an absence, not a zero: every platform
+    then reads ``unstated`` and :func:`platform_backs` answers False, which is
+    fail-closed and is what "no pinned runtime claims this route" should mean.
+    """
+
+    try:
+        from importlib.resources import as_file
+
+        with as_file(contract_path()) as path:
+            return load_eligibility_table(contract_path=path)
+    except Exception:  # pragma: no cover - an absent runtime is an absence
+        return EligibilityTable(
+            present=False, runtime_version="", runtime_commit="",
+            contract_sha256="",
+            absent_reason="the pinned Tessera contract could not be read")
+
+
+def platform_backs(
+    family: "str | TesseraFamily",
+    target_platform: str,
+    *,
+    table=None,
+) -> bool:
+    """Does the PINNED runtime execute ``family`` natively on ``target_platform``?
+
+    This replaces the SM comparison as the thing a gate decides on. An SM
+    number is an NVIDIA vocabulary: it has no answer for ``gfx1151``, and
+    resolving one from a platform id was a producer asserting what another
+    runtime does -- exactly what principle 14 refuses. The contract publishes
+    the answer per platform per family (``lane_eligibility.platforms[*]
+    .executes``), so it is READ here, never derived from an id.
+
+    Fail-closed on all three ways of not knowing: no table, a platform the
+    table does not carry, and ``executes: null``. Only the last is a measured
+    refusal; the caller that wants to tell them apart asks
+    :meth:`EligibilityTable.platform_executes` for the third state.
+    """
+    from .tessera_formats import get_tessera_family
+
+    spec = get_tessera_family(family)
+    if table is None:
+        table = pinned_platform_axis()
+    if not getattr(table, "present", False):
+        return False
+    return bool(table.platform_backs(spec.name, target_platform))
 
 
 def _require(block: Mapping[str, Any], key: str, where: str) -> Any:
@@ -2977,59 +3036,14 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
     )
 
 
-def _copy_lane_view(value, cells):
-    # Parsed rate tuples contain only integers, tuples and None.
-    memo = {id(rates): rates for cell in cells for rates in (
-        cell.rungs, cell.rungs_q256, cell.covered_rungs_q256,
-        cell.run_tables, cell.launch_rungs_q256, cell.launch_covered_rungs_q256,
-    )}
-    return deepcopy(value, memo)
-
-
 @dataclass(frozen=True)
-class RuntimeContractSnapshot:
+class RuntimeContractSnapshot(LaneContractSnapshot):
     """Captured metadata bytes and the facts derived from those same bytes.
 
     Parsing does not grant admission. Serving verifies this snapshot's exact
     digest; development separately compares its admission answer. Lane facts
     retain structural predicates that shape-free development admission refuses.
     """
-
-    raw: bytes
-    path: str
-
-    @cached_property
-    def sha256(self) -> str:
-        return bytes_sha256hex(self.raw)
-
-    @cached_property
-    def _payload(self) -> Mapping[str, Any]:
-        return json.loads(self.raw)
-
-    @cached_property
-    def _eligibility(self) -> EligibilityTable:
-        version = str(self._payload.get("versions", {}).get("tessera", ""))
-        return eligibility_table_from_contract(
-            self._payload, version=version, commit="", sha256=self.sha256,
-            path=self.path)
-
-    @property
-    def eligibility(self) -> EligibilityTable:
-        """A query's own lane facts, including requirement and platform maps."""
-        return _copy_lane_view(self._eligibility, self._eligibility.cells)
-
-    @cached_property
-    def _format_rows(self) -> dict[str, dict[str, Any]]:
-        return {
-            str(entry["family"]): dict(entry)
-            for entry in self._payload.get("formats", ())
-            if isinstance(entry, Mapping) and entry.get("family")
-        }
-
-    @property
-    def published_formats(self) -> dict[str, dict[str, Any]]:
-        """A query's own JSON-shaped format rows, without cached list aliases."""
-        return deepcopy(self._format_rows)
 
     @cached_property
     def _tensor_parallel(self) -> tuple[Mapping[str, int], Mapping[str, Mapping[str, str]]]:
@@ -3080,18 +3094,9 @@ class RuntimeContractSnapshot:
         return pin
 
 
-@lru_cache(maxsize=8)
-def _runtime_snapshot(raw: bytes, path: str) -> RuntimeContractSnapshot:
-    snapshot = RuntimeContractSnapshot(raw, path)
-    # Keep file-reader JSON failures at the read boundary, even when a caller
-    # asks only for provenance and has not requested lane facts yet.
-    snapshot._payload
-    return snapshot
-
-
 def read_runtime_snapshot(path: str | Path) -> RuntimeContractSnapshot:
     """Capture a metadata document once; parsed facts cache by its bytes."""
-    return _runtime_snapshot(Path(path).read_bytes(), str(path))
+    return RuntimeContractSnapshot.from_bytes(Path(path).read_bytes(), str(path))
 
 
 def installed_runtime_snapshot() -> RuntimeContractSnapshot:
@@ -3104,7 +3109,7 @@ def installed_runtime_snapshot() -> RuntimeContractSnapshot:
 
 @lru_cache(maxsize=8)
 def _cached_contract_bytes(raw: bytes, path: str, commit: str) -> TesseraContract:
-    snapshot = _runtime_snapshot(raw, path)
+    snapshot = RuntimeContractSnapshot.from_bytes(raw, path)
     return _parse(snapshot._payload, commit=commit, sha=snapshot.sha256,
                   path=path, snapshot=snapshot)
 

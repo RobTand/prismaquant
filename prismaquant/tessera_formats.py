@@ -82,8 +82,6 @@ __all__ = [
     "fused_shared_signature",
     "family_rate_cap",
     "materialised_terminal_format",
-    "platform_backs",
-    "pinned_platform_axis",
     "tessera_serving_route",
     "recipe_from_wire_names",
     "scale_plane_name",
@@ -284,8 +282,8 @@ def grid_space_rung_keys() -> int:
     ``(family, rung)`` tuple -- ranges over exactly this set, so this is the
     floor under its bound: a memo smaller than this evicts entries a single
     pass over the space is still filling (tessera#46).  **It is not
-    ``tessera_menu.menu_rungs_per_shape()``**, which counts the four families
-    :func:`~prismaquant.tessera_menu.menu_families` admits; these memos are
+    ``tessera_wire_plan.menu_rungs_per_shape()``**, which counts the four families
+    :func:`~prismaquant.tessera_wire_plan.menu_families` admits; these memos are
     keyed on a name, and a name is admitted by
     :func:`parse_tessera_format_name`, which takes any family
     :func:`enumerate_grid_space` can build -- twelve today, the eight
@@ -354,14 +352,8 @@ def family_cache_bound() -> int:
     only has to hold what *can* be stored; over-counting costs nothing because
     ``lru_cache`` does not preallocate.
 
-    The menu's ceiling is read off ``tessera_menu`` at sizing time rather than
-    restated, and the bases off ``_HARDWARE_BASES``: admitting a base or
-    widening the search moves this number, and the memo rebuilt after a clear
-    picks it up.  The import is deferred because ``tessera_menu`` reads this
-    module at its own import; the bound runs on first memo use, never then.
+    The menu search and this bound use the same arity ceiling.
     """
-    from .tessera_menu import _MAX_ARITY_SEARCH
-
     menu_pairs = {
         (base, arity)
         for base in _HARDWARE_BASES
@@ -475,10 +467,11 @@ def tessera_served_route_refusal(
     """
     if structure is None:
         return None
-    spec = get_tessera_family(family)
-    recipe = _served_recipe_for(spec.base, spec.base_size, spec.arity, int(rung),
-                                _require_structure(structure))
-    return _served_route_refusal(spec, int(rung), structure, recipe)
+    try:
+        tessera_served_wire_recipe(family, rung, structure=structure)
+    except TesseraRouteRefused as exc:
+        return str(exc)
+    return None
 
 
 def _require_structure(structure: str) -> str:
@@ -501,9 +494,9 @@ def _served_recipe_for(base: str, base_size: int, arity: int, rung: int,
 
 @lru_cache(maxsize=1)
 def _packaged_contract() -> dict:
-    from .tessera_runtime_contract import packaged_contract_payload
+    from . import tessera_contract_resource
 
-    return packaged_contract_payload()
+    return json.loads(tessera_contract_resource.contract_resource_path().read_text(encoding="utf-8"))
 
 
 def _served_route_refusal(spec, rung: int, structure: str, recipe) -> "str | None":
@@ -923,6 +916,9 @@ _MEASURED_FREE_BASES = ("LM8", "LM16", "LM32", "LM64")
 #: Arities ``enumerate_grid_space`` builds per base by default.  Named for the
 #: same reason: the signature default below and the bound both read it.
 _GRID_SPACE_ARITIES = (1, 2)
+#: Loop bound only: arity is bounded by ``tessera_family``'s ``ANCHOR_BUDGET_BITS``
+#: refusal (see ``tessera_wire_plan.menu_families``), never by this ceiling.
+_MAX_ARITY_SEARCH = 8
 
 #: A whole fused/packed serving GROUP at one family, holding a different rung
 #: per member.  It is not a rung and deliberately does not parse as one --
@@ -1397,7 +1393,8 @@ class TesseraServingRoute:
     #: The NVIDIA compute capability the terminal format's stock route needs.
     #: RECORDED, and emitted on every byte breakdown; it is no longer what
     #: decides whether a platform serves this family, because it cannot answer
-    #: for a device that has no SM number. :func:`platform_backs` is that
+    #: for a device that has no SM number.
+    #: :func:`~prismaquant.tessera_runtime_contract.platform_backs` is that
     #: decision, and it reads the pinned contract.
     min_capability_sm: int
     #: The registry format whose activation RTN models this route's A side,
@@ -1471,62 +1468,6 @@ def _hardware_min_sm(base: str) -> int:
         ) from exc
 
 
-def pinned_platform_axis():
-    """The pinned contract's platform entries, loaded once per contract file.
-
-    Returned as the whole :class:`~prismaquant.lane_eligibility.
-    EligibilityTable` rather than a bare map, because the three-state answer
-    (backed / unbacked / unstated) lives on it and a caller that reduced it to
-    a boolean here would lose the difference between "this runtime says no"
-    and "this table was never asked".
-
-    An absent or unreadable table is an absence, not a zero: every platform
-    then reads ``unstated`` and :func:`platform_backs` answers False, which is
-    fail-closed and is what "no pinned runtime claims this route" should mean.
-    """
-    from .lane_eligibility import EligibilityTable, load_eligibility_table
-    from .tessera_runtime_contract import contract_path
-
-    try:
-        from importlib.resources import as_file
-
-        with as_file(contract_path()) as path:
-            return load_eligibility_table(contract_path=path)
-    except Exception:  # pragma: no cover - an absent runtime is an absence
-        return EligibilityTable(
-            present=False, runtime_version="", runtime_commit="",
-            contract_sha256="",
-            absent_reason="the pinned Tessera contract could not be read")
-
-
-def platform_backs(
-    family: "str | TesseraFamily",
-    target_platform: str,
-    *,
-    table=None,
-) -> bool:
-    """Does the PINNED runtime execute ``family`` natively on ``target_platform``?
-
-    This replaces the SM comparison as the thing a gate decides on. An SM
-    number is an NVIDIA vocabulary: it has no answer for ``gfx1151``, and
-    resolving one from a platform id was a producer asserting what another
-    runtime does -- exactly what principle 14 refuses. The contract publishes
-    the answer per platform per family (``lane_eligibility.platforms[*]
-    .executes``), so it is READ here, never derived from an id.
-
-    Fail-closed on all three ways of not knowing: no table, a platform the
-    table does not carry, and ``executes: null``. Only the last is a measured
-    refusal; the caller that wants to tell them apart asks
-    :meth:`EligibilityTable.platform_executes` for the third state.
-    """
-    spec = get_tessera_family(family)
-    if table is None:
-        table = pinned_platform_axis()
-    if not getattr(table, "present", False):
-        return False
-    return bool(table.platform_backs(spec.name, target_platform))
-
-
 def tessera_serving_route(
     family: "str | TesseraFamily",
     recipe: "WireRecipe | None" = None,
@@ -1543,9 +1484,10 @@ def tessera_serving_route(
     priced contract. With none, this is the platform-blind layout fact it has
     always been and the returned object is byte-identical to what it was.
     With one, an explicit ``table`` (:class:`~prismaquant.lane_eligibility.
-    EligibilityTable`, such as from ``pinned_platform_axis()``) is required so
-    this module never silently reads the installed contract on its own;
-    omitting ``table`` raises ``ValueError``. The table's answer lands on
+    EligibilityTable`, such as from
+    :func:`~prismaquant.tessera_runtime_contract.pinned_platform_axis`) is
+    required so this module never silently reads the installed contract on its
+    own; omitting ``table`` raises ``ValueError``. The table's answer lands on
     ``platform_backed`` alone: an unbacked rung is still priced, still
     comparable, and still refused at admission. Pricing it at zero -- or
     dropping it from the menu -- would remove the honestly priced rung

@@ -17,12 +17,8 @@ from prismaquant.tessera_formats import (
     get_tessera_family,
     tessera_wire_recipe,
 )
-from prismaquant.tessera_menu import (
-    MENU_READABLE,
-    expand_tessera_menu,
-    menu_families,
-    tessera_shape_legal,
-)
+from prismaquant.tessera_menu import MENU_READABLE, expand_tessera_menu, tessera_shape_legal
+from prismaquant.tessera_wire_plan import menu_families
 
 #: ``self_attn.f_b_proj`` / ``self_attn.g_b_proj`` in GLM-5.3-Flash, read from
 #: the source safetensors headers.
@@ -129,7 +125,7 @@ def test_a_kda_gate_unit_encodes_decodes_and_prices_on_cuda(fmt):
     from tessera.unit_artifact import read_unit_artifact
 
     from prismaquant.tessera_formats import parse_tessera_format_name
-    from prismaquant.tessera_render import _grid_for
+    from prismaquant.tessera_wire_plan import _grid_for
 
     family, rung = parse_tessera_format_name(fmt)
     torch.manual_seed(0)

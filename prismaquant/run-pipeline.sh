@@ -545,7 +545,7 @@ for raw in os.environ["PQ_BODY_FORMATS"].split(","):
         continue
     fmt = fr.get_format(value).name
     if target is not None and is_tessera_format_name(fmt):
-        from prismaquant.tessera_render import tessera_rung_is_serialisable
+        from prismaquant.tessera_wire_plan import tessera_rung_is_serialisable
 
         # No unit topology exists at this name-only boundary. Check bytes can
         # be written, then let the allocator and selected-export gate ask the

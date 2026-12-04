@@ -163,7 +163,7 @@ def export_setup(model_path: str | Path, plan: Mapping[str, Any]) -> dict:
     from .tessera_export_surface import tessera_surface
     from tessera import serving_parts
     from tessera.grammar import require_column_groups
-    from .tessera_render import TESSERA_HALF
+    from .tessera_wire_plan import TESSERA_HALF
 
     source = Path(model_path).resolve()
     profile = detect_profile(str(source))
