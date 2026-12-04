@@ -30529,7 +30529,9 @@ against the open checkpoint snapshot. The producer must capture
 `checkpoint_identity` immediately before vLLM loads and check that the
 checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
-digests (#5807). The pinned Tessera commit `304bcd59` omits this field in
+digests (#5807). The fill reads and hashes the shards through an open checkpoint
+snapshot. It refuses a symlink at the checkpoint root or a weight manifest
+that differs from the shard bytes. The pinned Tessera commit `304bcd59` omits this field in
 `tools/tessera_route_census.py`. A real census can close `route.census` after
 the producer change in RobTand/tessera#2440 and a PrismaQuant pin update.
 Open the shipcard before the census run so both snapshots include its weight
@@ -31264,8 +31266,9 @@ checkpoint files and checks that the live view's device, inode, size, and
 modification time for each file match the checkpoint and the launch binding.
 A change in file change time alone triggers a content check. This permits a
 second verified view to add or remove hardlinks. The validator compares the
-current vLLM process set with the manifest, checks the live `vllm serve` command
-against the launch binding, and checks the environment of each serving process.
+current vLLM process set and TCP listener sockets with the manifest. It checks
+the live `vllm serve` command against the launch binding and checks the
+environment of each serving process.
 If the fingerprint contains a checkpoint identity, it must match the launch
 identity. The load stats permit shipcard and census evidence updates. The
 report retains the launch identity, and the fill checks it against the card
