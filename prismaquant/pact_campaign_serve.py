@@ -64,10 +64,13 @@ def measure_arm(stage, spec, base, output):
         from tessera.checkpoint_identity import source_identity
         from .pact_campaign_io import bind_source
         from .pact_campaign_offload import bind_teacher_view
-        source = source_identity(Path(plan["model"]), workers=1)
+        original = Path(plan["model"])
+        original_snapshot = SourceSnapshot(original, SourceDigestCache.fingerprint)
+        source = source_identity(original, workers=1, snapshot=original_snapshot)
         bind_source(plan, source, read_pin(base, spec["source_files"]))
         if plan["shared_files"]:
             bind_teacher_view(plan, checkpoint, source["files"])
+            original_snapshot.require_unchanged()
         else:
             require(checkpoint.samefile(plan["model"]), "teacher differs from authenticated source")
     else:
