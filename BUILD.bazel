@@ -7310,8 +7310,8 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/io_spans",
         ":prismaquant/joint_aura",
-        ":prismaquant/joint_aura_retained_budget_transition_cycle",
         ":prismaquant/joint_aura_rows",
+        ":prismaquant/joint_aura_transitions",
         ":prismaquant/joint_catalog_extension",
         ":prismaquant/joint_cost_read_schedule",
         ":prismaquant/joint_head_walk_quanta",
@@ -7446,31 +7446,6 @@ pq_py_library(
         ":prismaquant/staged_whole_file",
         ":prismaquant/vendored/__init__",
         ":prismaquant/vendored/registration",
-    ],
-)
-
-pq_py_library(
-    name = "prismaquant/joint_aura_retained_budget_transition_cycle",
-    srcs = [
-        "prismaquant/joint_aura_retained_budget_transition.py",
-        "prismaquant/joint_aura_run_transition.py",
-        "prismaquant/joint_aura_transitions.py",
-    ],
-    data = [
-        "prismaquant/aura_cost.py",
-        "prismaquant/joint_aura_retained_budget_transition.py",
-        "prismaquant/joint_aura_run_transition.py",
-        "prismaquant/joint_aura_transitions.py",
-        "prismaquant/tessera_joint_aura.py",
-    ],
-    deps = [
-        ":prismaquant/__init__",
-        ":prismaquant/aura_checkpoint_journal",
-        ":prismaquant/cost_stage_checkpoint",
-        ":prismaquant/dev_mode",
-        ":prismaquant/digests",
-        ":prismaquant/joint_aura_source_transition",
-        ":prismaquant/joint_aura_transition_base",
     ],
 )
 
@@ -9548,6 +9523,27 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/joint_aura_retained_budget_transition",
+    srcs = [
+        "prismaquant/joint_aura_retained_budget_transition.py",
+    ],
+    data = [
+        "prismaquant/joint_aura_retained_budget_transition.py",
+        "prismaquant/joint_aura_retained_budget_transition_rewrites.json",
+        "prismaquant/joint_aura_run_transition.py",
+        "prismaquant/joint_aura_run_transition_rewrites.json",
+        "prismaquant/joint_aura_transitions.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/aura_checkpoint_journal",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
+        ":prismaquant/joint_aura_transition_base",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/tools/dsv4_ldlq_cost_campaign",
     srcs = [
         "archive/gridbook_lane_2026-09-02/tools/dsv4_ldlq_cost_campaign.py",
@@ -10548,6 +10544,26 @@ pq_py_library(
         ":prismaquant/native_panel_kind",
         ":prismaquant/native_runtime_cohort",
         ":prismaquant/runtime_provenance",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/joint_aura_run_transition",
+    srcs = [
+        "prismaquant/joint_aura_run_transition.py",
+    ],
+    data = [
+        "prismaquant/joint_aura_run_transition.py",
+        "prismaquant/joint_aura_run_transition_rewrites.json",
+        "prismaquant/joint_aura_transitions.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/aura_checkpoint_journal",
+        ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/dev_mode",
+        ":prismaquant/digests",
+        ":prismaquant/joint_aura_transition_base",
     ],
 )
 
@@ -18544,6 +18560,21 @@ pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/scripts/merge_dsv4_mxfp4_cost",
     srcs = [
         "archive/gridbook_lane_2026-09-02/scripts/merge_dsv4_mxfp4_cost.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/joint_aura_transitions",
+    srcs = [
+        "prismaquant/joint_aura_transitions.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/joint_aura_retained_budget_transition",
+        ":prismaquant/joint_aura_run_transition",
+        ":prismaquant/joint_aura_source_transition",
+        ":prismaquant/joint_aura_transition_base",
     ],
 )
 

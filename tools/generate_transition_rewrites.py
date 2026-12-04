@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit the GENERATED REWRITES block of a closed joint source transition.
+"""Emit the JSON rewrite table of a closed joint source transition.
 
 A transition module reconstructs the sealed producer package by reversing exact
 old/new snippets and hashing the result to the prepared record's
@@ -7,7 +7,7 @@ old/new snippets and hashing the result to the prepared record's
 and they were hand-assembled -- which is fine once and a trap the second time.
 
 This writes them. Give it the sealed package (any Git revision, or a directory)
-and the package that will execute, and it prints the block, each hunk carrying
+and the package that will execute, and it prints the table, each hunk carrying
 the smallest line context that makes both sides unique in their own file. It
 decides nothing: a file that changed produces a hunk, and whether that change
 belongs in a transition at all is the author's judgement, recorded in the
@@ -22,13 +22,15 @@ package algorithm, to the sealed package's digest -- the same check
         --sealed-rev 208d340d27 --package prismaquant \\
         --new-file joint_aura_run_transition.py \\
         --new-file joint_aura_transitions.py \\
-        --new-file joint_aura_retained_budget_transition.py
+        --new-file joint_aura_retained_budget_transition.py \\
+        --new-file joint_aura_run_transition_rewrites.json \\
+        --new-file joint_aura_retained_budget_transition_rewrites.json
 """
 from __future__ import annotations
 
 import argparse
 import difflib
-import pprint
+import json
 import runpy
 import subprocess
 import sys
@@ -146,9 +148,7 @@ def main(argv=None):
     if digest != sealed_digest:
         raise SystemExit(f"generated table reconstructs {digest}, not the sealed {sealed_digest}")
 
-    print("# BEGIN GENERATED REWRITES")
-    print("_SOURCE_REWRITES = " + pprint.pformat(rewrites, width=100))
-    print("# END GENERATED REWRITES")
+    print(json.dumps(rewrites, indent=1))
     print(f"# sealed package sha256 {sealed_digest}", file=sys.stderr)
     print(f"# {len(rewrites)} rewritten files, "
           f"{sum(len(value) for value in rewrites.values())} hunks, "
