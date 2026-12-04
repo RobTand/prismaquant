@@ -557,26 +557,25 @@ def _record_arm(args, model_dir: Path, spec: dict | None, verdict: dict) -> None
     """Close the matching `native_export.*` shipcard slot."""
     if not args.shipcard:
         return
-    from .shipcard import fill_if_requested, git_provenance, load_shipcard, snapshot_checkpoint_identity
-    from .shipcard_slots import checkpoint_digest_fields, make_record
+    from .shipcard import compute_model_sha, fill_if_requested, git_provenance
+    from .shipcard_slots import make_record
 
     arm = verdict["metrics"]["arm"]
     try:
-        snap = snapshot_checkpoint_identity(model_dir, card=load_shipcard(args.shipcard))
+        model_sha = compute_model_sha(model_dir)
     except Exception:
-        snap = {"model_sha": None}
+        model_sha = None
     record = make_record(
         slot=f"native_export.{arm}",
         tool="validate_native_export.py",
         passed=bool(verdict["passed"]),
-        model_sha=snap["model_sha"],
+        model_sha=model_sha,
         metrics=verdict["metrics"],
         detail=verdict["detail"],
         spec_decode_detected=(verdict["metrics"]["serve_scope"]["speculative_tokens"] > 0
                               if arm == "graph" and "serve_scope" in verdict["metrics"]
                               else spec is not None),
         git_commit=git_provenance().get("commit"),
-        extra=checkpoint_digest_fields(snap),
     )
     fill_if_requested(args.shipcard, f"native_export.{arm}", record)
 

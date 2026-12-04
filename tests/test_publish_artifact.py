@@ -35,7 +35,7 @@ from prismaquant.shipcard import (
     snapshot_checkpoint_identity,
     write_shipcard,
 )
-from prismaquant.shipcard_slots import checkpoint_digest_fields, make_record
+from prismaquant.shipcard_slots import _snapshot_digests, make_record
 import tools.publish_artifact as publisher
 from tools.publish_artifact import main as publish_cli
 from prismaquant.validate_quantized_model import (
@@ -191,7 +191,8 @@ def _close_all_slots(model_dir, *, passed=True, spec=False):
                 serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
                 git_commit=(_FAKE_COMMIT if is_gold else None),
             )
-        record.update(checkpoint_digest_fields(snapshot_checkpoint_identity(model_dir, card=card)))
+        if slot in GOLD_SLOTS:
+            record.update(_snapshot_digests(snapshot_checkpoint_identity(model_dir, card=card)))
         slots[slot] = record
         card["updated"] = record["filled_at"]
     return write_shipcard(path, card)
@@ -1183,10 +1184,7 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
         config_json=(model_dir / "config.json").read_text(),
         build=card.get("build"), platform="sm_121",
     )
-    # The control manifest rides in a content-addressed record sidecar.
-    monkeypatch.setattr("prismaquant.shipcard_slots.INLINE_RECORD_FIELDS_MAX_BYTES", 0)
     write_shipcard(card_path, card)
-    assert any(p.name.startswith("uniform_control_manifest.") for p in model_dir.iterdir())
 
     # Force every file (>4 B) through held-FD frozen entries (no inlining).
     monkeypatch.setattr(publisher, "SNAPSHOT_INLINE_BYTES", 4)

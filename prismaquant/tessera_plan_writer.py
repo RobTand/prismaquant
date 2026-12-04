@@ -619,6 +619,9 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
                     entry["demoted_params"][member] = rows * columns
                     demoted_params += rows * columns
 
+    # A unit is charged the wire it encodes (padded rows included) and its bpp
+    # stays over its source parameters, exactly as the uniform control prices it.
+    wire = wire_shapes(shapes, surface, config=model_config)
     total_params, total_charged = 0, Fraction(0)
     for qname, (grid, rung, family, operator) in sorted(chosen.items()):
         tensor = qname + ".weight"
@@ -628,7 +631,7 @@ def build_serving_plan(config: dict, shapes: dict, *, cover: str, allow_disagree
         plan[tensor] = {"grid": grid, "q256": rung}
         if operator is not None:
             plan[tensor]["activation_contract"] = operator
-        bits = charged_bits(family, rung, (rows, cols))
+        bits = charged_bits(family, rung, wire[tensor])
         total_params += rows * cols
         total_charged += bits
         units.append({

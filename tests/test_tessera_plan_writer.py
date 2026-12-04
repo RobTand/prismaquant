@@ -722,18 +722,24 @@ def test_mixed_family_control_grid_activation_and_routed_stack(tmp_path, monkeyp
 
 
 def test_padded_role_is_priced_at_its_wire_shape_over_source_params():
-    """Round 6 item 8: a GLM NoPE kv_a_proj_with_mqa of 60 x 256 encodes 64 x 256.
+    """Round 6/7 item 8 / C: a GLM NoPE kv_a_proj_with_mqa of 60 x 256 encodes 64 x 256.
 
-    The match equals test_shipcard_uniform_control.PADDED_PLANNER_MATCH, the
-    block fill-control and verify accept for the exported role.
+    The unit, the plan total and the uniform control all charge the wire;
+    bpp stays over the 15,360 source parameters.  The match equals
+    test_shipcard_uniform_control.PADDED_PLANNER_MATCH, the block fill-control
+    and verify accept for the exported role.
     """
     pytest.importorskip("tessera.serving.dense_ownership")
-    tensor = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight"
+    name = "model.layers.0.self_attn.kv_a_proj_with_mqa"
     glm = {"mla_use_nope": True, "qk_rope_head_dim": 4, "q_lora_rank": None}
     surface = writer.tessera_surface()
-    assert writer.wire_shapes({tensor: (60, 256)}, surface, config=glm) == {tensor: (64, 256)}
-    match = writer.uniform_control_block({tensor: {"grid": "E4M3", "q256": 1024}}, {tensor: (60, 256)},
-                                         surface, grid="E4M3", config=glm)["control"]["match"]
+    assert writer.wire_shapes({name + ".weight": (60, 256)}, surface, config=glm) == {name + ".weight": (64, 256)}
+    _plan, provenance = writer.build_serving_plan(
+        {name: "TESSERA_E4M3_K1_R1024"}, {name + ".weight": (60, 256)}, cover="as-allocated",
+        allow_disagreement=False, surface=surface, model_config=glm)
+    match = provenance["uniform_control"]["control"]["match"]
     assert {key: match[key] for key in ("candidate_bits", "control_bits", "varying_params")} == {
         "candidate_bits": 197632, "control_bits": 197632, "varying_params": 15360}
+    assert provenance["totals"]["prismaquant_charged_bits"] == 197632
+    assert [unit["prismaquant_charged_bits"] for unit in provenance["units"]] == [197632]
     assert match["candidate_bpp"] == 197632 / 15360

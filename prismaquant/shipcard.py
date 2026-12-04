@@ -95,17 +95,11 @@ from .shipcard_slots import (
     TESSERA_SERVING_MANIFEST_FILENAME,
     UNIFORM_CONTROL_OVERRIDE_SCHEMA,
     UNIFORM_CONTROL_SLOT,
-    checkpoint_digest_fields,
     compute_kl_ratio,
     extract_receipt_checkpoint_binding,
     gold_arm_kls,
     lane_slot_verifiers,
     parse_uniform_control_block,
-    inflate_record,
-    is_record_sidecar_name,
-    offload_record_fields,
-    read_record_sidecars_from_dir_fd,
-    record_sidecar_name,
     read_serving_manifest_from_dir_fd,
     replay_uniform_control_for_override,
     ship_slot_registry,
@@ -459,8 +453,7 @@ def _aux_entries(dir_fd: int, root: Path, excluded: set[str], *,
             finally:
                 os.close(child_fd)
         elif stat.S_ISREG(st.st_mode) and name not in excluded and (
-                PurePosixPath(name).suffix not in {".safetensors", ".pqcb"}) and not (
-                not prefix and is_record_sidecar_name(name)):
+                PurePosixPath(name).suffix not in {".safetensors", ".pqcb"}):
             yield dir_fd, name, rel, st
 
 
@@ -520,8 +513,7 @@ def _auxiliary_files(root: Path, excluded: set[str]):
     for path in sorted(root.rglob("*")):
         _require_not_shipcard_stage(path, root)
         if (path.is_file() and path.name not in excluded
-                and path.suffix not in {".safetensors", ".pqcb"}
-                and not (path.parent == root and is_record_sidecar_name(path.name))):
+                and path.suffix not in {".safetensors", ".pqcb"}):
             yield path
 
 
@@ -696,8 +688,6 @@ def _reference_model_sha(
             for rel, info in sorted(frozen_files.items()):
                 name = PurePosixPath(rel).name
                 if name in excluded or PurePosixPath(name).suffix in {".safetensors", ".pqcb"}:
-                    continue
-                if "/" not in rel and is_record_sidecar_name(rel):
                     continue
                 if rel in absent_auxiliary:
                     raise ValueError(f"{rel} appeared during checkpoint snapshot")
@@ -961,10 +951,6 @@ def open_checkpoint_snapshot(
             else None
         )
 
-        sidecars = read_record_sidecars_from_dir_fd(
-            directory_fd, where=str(root), allow_symlinks=allow_symlinks,
-            frozen_files=frozen_files)
-
         identity_error: Exception | None = None
         weight_content_sha256: str | None = None
         weight_stats: dict[str, tuple[Any, ...]] = {}
@@ -1070,13 +1056,6 @@ def open_checkpoint_snapshot(
                     manifest_entry["manifest_stat"] if manifest_entry is not None else None,
                 )
             )
-            for name, (_raw, sidecar_stat) in sidecars.items():
-                drift.extend(_check_single_file_unchanged(name, True, sidecar_stat))
-            if frozen_files is None:
-                current_sidecars = {n for n in os.listdir(directory_fd)
-                                    if isinstance(n, str) and is_record_sidecar_name(n)}
-                if current_sidecars != set(sidecars):
-                    drift.append(f"{root}: record sidecar set changed during snapshot")
             if frozen_files is None and identity_error is None:
                 try:
                     current = _identity_file_signatures(
@@ -1127,7 +1106,6 @@ def open_checkpoint_snapshot(
             "manifest_summary": manifest_summary,
             "manifest_parse_error": manifest_parse_error,
             "config_bytes": config_bytes,
-            "record_sidecars": {name: raw for name, (raw, _sig) in sidecars.items()},
             "root_identity": root_identity,
             "dir_fd": directory_fd,
             "identity_error": identity_error,
@@ -1166,7 +1144,6 @@ def snapshot_checkpoint_identity(
             "manifest_summary": snap["manifest_summary"],
             "manifest_parse_error": snap["manifest_parse_error"],
             "config_bytes": snap["config_bytes"],
-            "record_sidecars": snap["record_sidecars"],
             "root_identity": snap["root_identity"],
         }
 
@@ -2551,58 +2528,6 @@ def update_shipcard(
 
 def _publish_shipcard(out: Path, card: Mapping[str, Any], *,
                       artifact_dir: Path | None = None, check_completed=None) -> Path:
-    """Publish the card; bulky record fields go first to content-addressed sidecars.
-
-    Order: each new sidecar is renamed into place, then the card (one rename
-    flips the card and the sidecars it names together), then every sidecar the
-    new card does not name is unlinked.  A crash at any point leaves a card
-    whose sidecars exist; residue is refused by ``verify`` and removed by the
-    next card write.
-    """
-    from .cost_stage_checkpoint import atomic_write_bytes
-
-    root = _slot_artifact_dir(out, card)
-    stored = {**card, "slots": dict(card.get("slots") or {})}
-    pending: dict[str, bytes] = {}
-    for slot, record in stored["slots"].items():
-        if isinstance(record, Mapping):
-            stored["slots"][slot], raw = offload_record_fields(slot, record)
-            if raw is not None:
-                pending[record_sidecar_name(stored["slots"][slot])] = raw
-    created = []
-    if pending:
-        fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            existing = read_record_sidecars_from_dir_fd(fd, where=str(root))
-        finally:
-            os.close(fd)
-        for name, raw in pending.items():
-            if existing.get(name, (None,))[0] != raw:
-                atomic_write_bytes(root / name, raw)
-                created.append(name)
-    try:
-        result = _publish_card_bytes(out, stored, artifact_dir=artifact_dir,
-                                     check_completed=check_completed)
-    except BaseException:
-        for name in created:
-            (root / name).unlink(missing_ok=True)
-        raise
-    referenced = {record_sidecar_name(r) for r in stored["slots"].values()}
-    stale = [p for p in (root.iterdir() if root.is_dir() else ())
-             if is_record_sidecar_name(p.name) and p.name not in referenced]
-    if stale:
-        fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            for path in stale:
-                os.unlink(path.name, dir_fd=fd)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    return result
-
-
-def _publish_card_bytes(out: Path, card: Mapping[str, Any], *,
-                        artifact_dir: Path | None = None, check_completed=None) -> Path:
     encoded = (json.dumps(card, indent=2, default=str) + "\n").encode("utf-8")
     reserved = card.get("reserved_file_bytes")
     if reserved is not None:
@@ -2702,14 +2627,8 @@ def fill_rank_slot(args, slot, lane, paths, make, not_verified, refused) -> int:
                   file=sys.stderr)
             return EXIT_NOT_VERIFIED
     try:
-        snap = snapshot_checkpoint_identity(model_dir, card=card)
-    except (OSError, ValueError) as exc:
-        print(f"[shipcard] REFUSED: {exc}", file=sys.stderr)
-        return 2
-    try:
         record = make(rows, card=card, config_json=config_json,
-                      model_sha=snap["model_sha"])
-        record.update(checkpoint_digest_fields(snap))
+                      model_sha=compute_model_sha(model_dir))
     except not_verified as exc:
         print(f"[shipcard] NOT VERIFIED -- {slot} stays unfilled and the "
               f"card stays unpublishable: {exc}", file=sys.stderr)
@@ -2959,13 +2878,10 @@ def verify_with_resolved_slots(
                 problems.append(
                     f"{slot}: record model_sha {str(got)[:12]} != artifact "
                     f"{str(expected_sha)[:12]} (record belongs to another build)")
-            record, sidecar_problems = inflate_record(
-                slot, record, snap["record_sidecars"] if snap is not None else {})
-            problems.extend(sidecar_problems)
             adapter = registry.get(slot)
             if adapter is None:
                 problems.append(f"{slot}: no registered replay")
-            elif not sidecar_problems:
+            else:
                 problems.extend(
                     adapter.replay(
                         record,
@@ -2976,11 +2892,6 @@ def verify_with_resolved_slots(
                 )
 
         if snap is not None:
-            referenced = {record_sidecar_name(record) for record in slots.values()}
-            problems.extend(
-                f"unreferenced record sidecar {name}: residue of an interrupted "
-                "slot fill; the next card write removes it"
-                for name in sorted(set(snap["record_sidecars"]) - referenced))
             problems.extend(snap["check_unchanged"]())
         return problems, resolved_required
 
@@ -3250,12 +3161,8 @@ def record_uniform_control_override(
                     require_weight_manifest=True,
                 )
             )
-        whole, sidecar_problems = inflate_record(
-            UNIFORM_CONTROL_SLOT, record, snap["record_sidecars"] if snap is not None else {})
-        if sidecar_problems:
-            raise ValueError(sidecar_problems[0])
         state = replay_uniform_control_for_override(
-            whole, card=card, model_dir=model_dir, checkpoint_snapshot=snap
+            record, card=card, model_dir=model_dir, checkpoint_snapshot=snap
         )
         if snap is not None:
             drift = snap["check_unchanged"]()

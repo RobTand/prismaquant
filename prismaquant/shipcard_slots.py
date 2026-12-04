@@ -231,8 +231,6 @@ def _verify_native_export_record(
                 checkpoint_snapshot=checkpoint_snapshot,
             )
         )
-    else:
-        problems.extend(_checkpoint_digest_problems(slot, record, checkpoint_snapshot))
     return problems
 
 
@@ -315,7 +313,6 @@ def _verify_graph_receipt(
             problems.append(
                 f"{slot}: serve_scope.model_config_sha256 differs from the artifact config.json bytes"
             )
-        problems.extend(_checkpoint_digest_problems(slot, record, checkpoint_snapshot))
     elif model_dir is None:
         problems.append(f"{slot}: model_dir is required to verify the measured artifact config")
     else:
@@ -652,22 +649,6 @@ UNIFORM_CONTROL_OVERRIDE_SCHEMA = "prismaquant.uniform_control_override/1"
 #: bits, single-rung uniformity, and non-dominance across directory renames.
 UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA = "prismaquant.uniform_control_manifest_binding/1"
 TESSERA_SERVING_MANIFEST_FILENAME = "tessera_serving_manifest.json"
-#: Bulky record fields a slot may move into a content-addressed sidecar
-#: ``<prefix>.<gzip sha256>.json.gz`` beside the card, so a card stays inside
-#: its fixed reservation.  The sidecar is outside ``model_sha`` (it is evidence
-#: about the artifact, like the card); ``verify`` puts the fields back before
-#: the slot's replay, and refuses any sidecar no record references.
-RECORD_SIDECAR_FIELDS = {
-    "uniform_control": ("manifest_binding.control_manifest_gzip_b64",),
-    "route.census": ("route_census", "census_binding", "scoped_verdict"),
-}
-RECORD_SIDECAR_PREFIXES = {
-    "uniform_control": "uniform_control_manifest",
-    "route.census": "route_census_manifest",
-}
-_RECORD_SIDECAR_NAME = re.compile(
-    r"(?:uniform_control_manifest|route_census_manifest)\.[0-9a-f]{64}\.json\.gz")
-INLINE_RECORD_FIELDS_MAX_BYTES = 32 * 1024
 _MANIFEST_MAX_BYTES = 128 * 1024 * 1024
 _SERVE_MANIFEST_SCHEMA = "prismaquant.serve_manifest/1"
 _SERVE_MANIFEST_FINGERPRINT_EXCLUDED = frozenset({
@@ -2102,117 +2083,6 @@ def read_serving_manifest_from_dir_fd(
     return summary
 
 
-def is_record_sidecar_name(name: str) -> bool:
-    """True for a top-level ``<prefix>.<sha256>.json.gz`` record sidecar name."""
-    return _RECORD_SIDECAR_NAME.fullmatch(name) is not None
-
-
-def read_record_sidecars_from_dir_fd(
-    dir_fd: int,
-    *,
-    where: str,
-    allow_symlinks: bool = False,
-    frozen_files: Mapping[str, Mapping[str, Any]] | None = None,
-) -> dict[str, tuple[bytes, tuple[int, int, int, int, int] | None]]:
-    """Every record sidecar at the artifact root, read without following links."""
-    names = frozen_files if frozen_files is not None else os.listdir(dir_fd)
-    return {
-        name: _read_regular_in_dir(
-            dir_fd, name, max_bytes=_MANIFEST_MAX_BYTES, where=where,
-            allow_symlinks=allow_symlinks,
-            frozen_file=None if frozen_files is None else frozen_files[name])
-        for name in sorted(names)
-        if isinstance(name, str) and is_record_sidecar_name(name)
-    }
-
-
-def offload_record_fields(slot: str, record: Mapping[str, Any]) -> tuple[dict[str, Any], bytes | None]:
-    """Move ``slot``'s bulky fields to a sidecar when they outgrow the inline limit.
-
-    Returns ``(record_to_store, sidecar_bytes)``; ``sidecar_bytes`` is None
-    when the record stays whole.  The stored record names the sidecar by the
-    SHA-256 of its exact bytes.
-    """
-    slim = json.loads(json.dumps(record, default=str))
-    moved: dict[str, Any] = {}
-    for path in RECORD_SIDECAR_FIELDS.get(slot, ()):
-        *parents, leaf = path.split(".")
-        holder = slim
-        for key in parents:
-            holder = holder.get(key) if isinstance(holder, dict) else None
-        if isinstance(holder, dict) and leaf in holder:
-            moved[path] = holder[leaf]
-    if not moved:
-        return dict(record), None
-    from .digests import bytes_sha256hex, canonical_json_bytes
-
-    encoded = canonical_json_bytes(moved, where=f"{slot}: record sidecar fields")
-    if len(encoded) <= INLINE_RECORD_FIELDS_MAX_BYTES:
-        return dict(record), None
-    for path in moved:
-        *parents, leaf = path.split(".")
-        holder = slim
-        for key in parents:
-            holder = holder[key]
-        del holder[leaf]
-    raw = gzip.compress(encoded, compresslevel=9, mtime=0)
-    digest = bytes_sha256hex(raw)
-    slim["record_sidecar"] = {
-        "name": f"{RECORD_SIDECAR_PREFIXES[slot]}.{digest}.json.gz",
-        "gzip_sha256": digest,
-    }
-    return slim, raw
-
-
-def record_sidecar_name(record: Any) -> str | None:
-    ref = record.get("record_sidecar") if isinstance(record, Mapping) else None
-    name = ref.get("name") if isinstance(ref, Mapping) else None
-    return name if isinstance(name, str) else None
-
-
-def inflate_record(
-    slot: str,
-    record: Mapping[str, Any],
-    sidecars: Mapping[str, bytes],
-) -> tuple[Mapping[str, Any], list[str]]:
-    """Put a record's offloaded fields back from its authenticated sidecar."""
-    from .digests import bytes_sha256hex
-    from .schemas import strict_json_loads
-
-    ref = record.get("record_sidecar")
-    if ref is None:
-        return record, []
-    digest = ref.get("gzip_sha256") if isinstance(ref, Mapping) else None
-    expected = (f"{RECORD_SIDECAR_PREFIXES[slot]}.{digest}.json.gz"
-                if slot in RECORD_SIDECAR_PREFIXES and _is_sha256_hex(digest) else None)
-    if expected is None or not isinstance(ref, Mapping) or set(ref) != {"name", "gzip_sha256"} or ref["name"] != expected:
-        return record, [f"{slot}: malformed record_sidecar reference {ref!r}"]
-    raw = sidecars.get(expected)
-    if raw is None:
-        return record, [f"{slot}: missing record sidecar {expected} required to replay the record"]
-    if bytes_sha256hex(raw) != digest:
-        return record, [f"{slot}: record sidecar {expected} bytes do not match its SHA-256 name"]
-    try:
-        fields = strict_json_loads(
-            _gunzip_manifest_bytes(raw, where=f"{slot}: {expected}").decode("utf-8"),
-            duplicate=lambda key: ValueError(f"duplicate JSON key {key!r}"),
-            constant=lambda value: ValueError(f"nonfinite JSON constant {value!r}"))
-    except ValueError as exc:
-        return record, [f"{slot}: record sidecar {expected} is unreadable: {exc}"]
-    if not isinstance(fields, dict) or not fields or not set(fields) <= set(RECORD_SIDECAR_FIELDS[slot]):
-        return record, [f"{slot}: record sidecar {expected} carries fields outside {list(RECORD_SIDECAR_FIELDS[slot])}"]
-    whole = json.loads(json.dumps({k: v for k, v in record.items() if k != "record_sidecar"}))
-    for path, value in fields.items():
-        *parents, leaf = path.split(".")
-        holder = whole
-        for key in parents:
-            holder = holder.get(key) if isinstance(holder, dict) else None
-        if not isinstance(holder, dict) or leaf in holder:
-            return record, [f"{slot}: record sidecar field {path} collides with or has no home in the card record"]
-        holder[leaf] = value
-    return whole, []
-
-
 def _read_serving_manifest_summary(
     model_dir: str | os.PathLike,
     *,
@@ -3503,11 +3373,11 @@ def _verify_route_sweep_record(
         problems.append(
             f"{slot}: carried sweep_verdict differs from the replay against "
             "the carried sweeps and the artifact's own config.json")
-    return problems + _checkpoint_digest_problems(slot, record, checkpoint_snapshot)
+    return problems
 
 
-def checkpoint_digest_fields(snapshot: Mapping[str, Any]) -> dict[str, str]:
-    """The content digests a producer stamps beside ``model_sha``."""
+def _snapshot_digests(snapshot: Mapping[str, Any]) -> dict[str, str]:
+    """The content digests the open snapshot carries beside ``model_sha``."""
     manifest = snapshot.get("manifest_summary")
     fields = {
         "weight_content_sha256": snapshot.get("weight_content_sha256"),
@@ -3525,7 +3395,7 @@ def _checkpoint_digest_problems(slot, record, checkpoint_snapshot) -> list[str]:
         return [f"{slot}: {bind_err}"]
     if not isinstance(checkpoint_snapshot, Mapping):
         return []
-    live = checkpoint_digest_fields(checkpoint_snapshot)
+    live = _snapshot_digests(checkpoint_snapshot)
     got = {"weight_content_sha256": weight_sha, "tessera_serving_manifest_sha256": manifest_sha}
     return [
         f"{slot}: {name} {str(got[name])[:12]} != artifact {str(live.get(name))[:12]}"
@@ -3546,9 +3416,8 @@ def _native_replay(slot, record, *, card=None, model_dir=None, checkpoint_snapsh
     )
 
 
-def _ship_gate_replay(slot, record, *, card=None, model_dir=None, checkpoint_snapshot=None):
-    return _verify_ship_gate_record(slot, record) + _checkpoint_digest_problems(
-        slot, record, checkpoint_snapshot)
+def _ship_gate_replay(slot, record, **context):
+    return _verify_ship_gate_record(slot, record)
 
 
 @dataclass(frozen=True)
@@ -3590,7 +3459,7 @@ class ShipSlot:
 _BASE_SLOTS = {
     **{name: ShipSlot(name, _native_replay, accepts_snapshot=True) for name in REQUIRED_SLOTS if name.startswith("native_export.")},
     **{name: ShipSlot(name, _gold_replay, accepts_snapshot=True) for name in GOLD_SLOTS},
-    "ship_gate": ShipSlot("ship_gate", _ship_gate_replay, accepts_snapshot=True),
+    "ship_gate": ShipSlot("ship_gate", _ship_gate_replay),
     UNIFORM_CONTROL_SLOT: ShipSlot(UNIFORM_CONTROL_SLOT, _verify_uniform_control_record,
                                    owns_pass=True, accepts_snapshot=True),
 }

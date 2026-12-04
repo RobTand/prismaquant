@@ -47,7 +47,6 @@ from prismaquant.shipcard import (
 )
 from prismaquant.shipcard_slots import (
     UNIFORM_CONTROL_MANIFEST_BINDING_SCHEMA,
-    checkpoint_digest_fields,
     expected_native_extension_status,
     _decode_manifest_gzip_b64,
     _encode_manifest_gzip_b64,
@@ -489,8 +488,6 @@ def _close_base_slots(model_dir, candidate_kl=_ALLOCATED_KL):
             serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
             git_commit=(_FAKE_COMMIT if is_gold else None),
         )
-    for slot in REQUIRED_SLOTS:
-        slots[slot].update(checkpoint_digest_fields(snap))
     write_shipcard(path, card)
     return path
 
@@ -1556,127 +1553,6 @@ def test_round5_padded_dense_end_to_end_fill_and_verify(tmp_path):
     assert _problems(cand_dir, path) == []
 
 
-def test_round6_30840_role_card_offloads_census_and_control_to_content_addressed_sidecars(tmp_path, monkeypatch):
-    """A complete scoped MoE card (route.census v2 + uniform_control) at 30,840 roles fits 256 KiB."""
-    import prismaquant.tessera_shipcard as ts
-    from prismaquant import shipcard_rs
-
-    n_roles = 30840
-    cand_roles = [
-        {"tensor": f"model.layers.{i // 256}.experts.e{i % 256}.w{i % 3}.weight",
-         "role": f"r{i}", "rows": 64, "cols": 64, "grid": "E4M3",
-         "q256": 1005 if i % 2 == 0 else 1007, "wire_bytes": 2048}
-        for i in range(n_roles)
-    ]
-    cand_dir = _artifact(tmp_path, name="moe-cand", manifest_roles=cand_roles)
-    ctrl_dir = _artifact(tmp_path, name="moe-ctrl", manifest_roles=[{**r, "q256": 1006} for r in cand_roles])
-    sha_before = compute_model_sha(cand_dir)
-    path = _close_base_slots(cand_dir, candidate_kl=0.1400)
-    cand_id = _snap_id(snapshot_checkpoint_identity(cand_dir))
-    ctrl_id = _snap_id(snapshot_checkpoint_identity(ctrl_dir))
-    cand_kl, ctrl_kl, block_path = tmp_path / "m_cand.json", tmp_path / "m_ctrl.json", tmp_path / "m_blk.json"
-    _write_kl_json(cand_kl, cand_dir, 0.1400, fp=_FAKE_FINGERPRINT, gold_tool="measure_served_gold", **cand_id)
-    _write_kl_json(ctrl_kl, ctrl_dir, _CONTROL_KL, fp=_CONTROL_FINGERPRINT, gold_tool="measure_served_gold", **ctrl_id)
-    assert shipcard_cli(["fill", str(path), "--slot", "gold.kl", "--record", str(cand_kl)]) == 0
-    bits, params = n_roles * 2048 * 8, n_roles * 64 * 64
-    block_path.write_text(json.dumps(_verify_report_block(
-        cand_dir, ctrl_dir, candidate=0.1400, cand_bits=bits, ctrl_bits=bits, params=params)))
-    assert shipcard_cli([
-        "fill-control", str(path), "--control-block", str(block_path),
-        "--control-record", str(ctrl_kl), "--control-model-dir", str(ctrl_dir),
-    ]) == 0
-    # The production v2 census embeds the whole serving manifest in its binding.
-    # Its replay (check_scoped_route_receipt) is covered by
-    # test_tessera_scoped_route_receipt.py; here it is a pure function of the
-    # carried bytes, so the test sees exactly what the card and sidecar carry.
-    seen = []
-
-    def scoped(census, binding, *, build, model_dir=None):
-        seen.append(len(binding["manifest_json"]))
-        assert binding["manifest_json"] == (pathlib.Path(model_dir) / "tessera_serving_manifest.json").read_text()
-        return {"served_routes": ["TESSERA_E4M3"], "served_decoders": ["native"], "n_records": n_roles,
-                "detail": "scoped census agrees", "census_sha": _sha256(json.dumps(census, sort_keys=True).encode())}
-
-    monkeypatch.setattr("prismaquant.tessera_route_receipt.check_scoped_route_receipt", scoped)
-    census = {"schema": "fixture", "records": {f"m{i}": {"decoder": "native"} for i in range(n_roles)}}
-    binding = {"layer_config_json": "{}", "config_json": (cand_dir / "config.json").read_text(),
-               "manifest_json": (cand_dir / "tessera_serving_manifest.json").read_text()}
-    fill_slot(path, ROUTE_CENSUS_SLOT, ts.make_route_census_record(
-        tool="test", model_sha=sha_before, route_records=census, binding=binding,
-        build=load_shipcard(path).get("build"), model_dir=cand_dir))
-    _fill_trace(path, cand_dir)
-
-    sidecars = sorted(p.name for p in cand_dir.iterdir() if p.name.endswith(".json.gz"))
-    assert [name.split(".")[0] for name in sidecars] == ["route_census_manifest", "uniform_control_manifest"]
-    assert path.stat().st_size <= SHIPCARD_RESERVED_BYTES
-    assert compute_model_sha(cand_dir) == sha_before
-    stored = load_shipcard(path)["slots"]
-    assert {stored[s]["record_sidecar"]["name"] for s in (ROUTE_CENSUS_SLOT, UNIFORM_CONTROL_SLOT)} == set(sidecars)
-    assert "route_census" not in stored[ROUTE_CENSUS_SLOT]
-    assert "control_manifest_gzip_b64" not in stored[UNIFORM_CONTROL_SLOT]["manifest_binding"]
-    assert _problems(cand_dir, path) == [] and seen
-    if shipcard_rs.shipcard_engine() is not None:
-        assert shipcard_rs.native_or_reference(
-            shipcard_rs.shipcard_engine(), "identity", lambda: None,
-            root=cand_dir, scopes=[[False, False, False]])[0] == sha_before
-
-    moved = tmp_path / "moe-cand-moved"
-    cand_dir.rename(moved)
-    assert _problems(moved, moved / "shipcard.json") == []
-    census_side = moved / sidecars[0]
-    original = census_side.read_bytes()
-    census_side.write_bytes(b"corrupt")
-    assert any("do not match its SHA-256 name" in p for p in _problems(moved, moved / "shipcard.json"))
-    census_side.unlink()
-    assert any("missing record sidecar" in p for p in _problems(moved, moved / "shipcard.json"))
-    census_side.symlink_to(tmp_path / "elsewhere.gz")
-    (tmp_path / "elsewhere.gz").write_bytes(original)
-    assert _problems(moved, moved / "shipcard.json")
-    census_side.unlink()
-    census_side.write_bytes(original)
-    stray = moved / f"route_census_manifest.{'0' * 64}.json.gz"
-    stray.write_bytes(original)
-    assert any("unreferenced record sidecar" in p for p in _problems(moved, moved / "shipcard.json"))
-    _fill_trace(moved / "shipcard.json", moved)  # any card write removes residue
-    assert not stray.exists() and _problems(moved, moved / "shipcard.json") == []
-
-
-def test_round6_card_and_sidecar_flip_in_one_rename(tmp_path, monkeypatch):
-    """Item 10: at every step of a sidecar-bearing write the visible card names sidecars that exist."""
-    import prismaquant.shipcard as sc
-    import prismaquant.shipcard_slots as slots_mod
-
-    model_dir, path = _built(tmp_path, candidate=0.1500)
-    record = load_shipcard(path)["slots"][UNIFORM_CONTROL_SLOT]
-    monkeypatch.setattr(slots_mod, "INLINE_RECORD_FIELDS_MAX_BYTES", 0)
-
-    def sidecars():
-        return {p.name for p in model_dir.iterdir() if slots_mod.is_record_sidecar_name(p.name)}
-
-    def named():
-        return {slots_mod.record_sidecar_name(r) for r in load_shipcard(path)["slots"].values()} - {None}
-
-    observed = []
-    real = sc._publish_card_bytes
-
-    def publish(out, card, **kw):
-        observed.append(named() <= sidecars())   # old card, new sidecar already in place
-        result = real(out, card, **kw)
-        observed.append(named() <= sidecars())   # new card, old sidecar not yet removed
-        return result
-
-    monkeypatch.setattr(sc, "_publish_card_bytes", publish)
-    for detail in ("first", "second"):
-        sc.fill_uniform_control_slot(path, build_record=lambda card, d=detail: {**record, "detail": d})
-    assert observed == [True] * 4 and sidecars() == named() and len(named()) == 1
-    before = sidecars()
-    monkeypatch.setattr(sc, "_publish_card_bytes", lambda *a, **k: (_ for _ in ()).throw(OSError("crash")))
-    with pytest.raises(OSError):
-        sc.fill_uniform_control_slot(path, build_record=lambda card: {**record, "detail": "third"})
-    assert sidecars() == before == named()
-    assert _problems(model_dir, path) == []
-
-
 def test_round5_snapshot_required_slots_single_stat_and_no_proc_fd(tmp_path, monkeypatch):
     """Findings 11, 12, and zero /proc/self/fd in shipcard.py / shipcard_slots.py."""
     import ast
@@ -1788,20 +1664,19 @@ def test_round6_unresolvable_lane_slots_and_foreign_gold_fail_closed(tmp_path, m
     assert load_shipcard(path)["slots"]["gold.kl"] == before
 
 
-def test_round6_replays_bind_every_content_digest_of_the_open_snapshot(tmp_path):
-    """Items 4c and 5: gold, native, ship_gate and sweep records name the weights they measured."""
+def test_round6_gold_replay_binds_every_content_digest_of_the_open_snapshot(tmp_path):
+    """Item 4c: a gold record names every digest of the weights it measured."""
     from prismaquant.shipcard_slots import _checkpoint_digest_problems
 
     model_dir, path = _built(tmp_path, candidate=0.1500)
     card = load_shipcard(path)
     snap = snapshot_checkpoint_identity(model_dir, card=card)
-    for slot in ("gold.kl", "native_export.eager", "native_export.graph", "ship_gate"):
-        stripped = {k: v for k, v in card["slots"][slot].items() if k != "weight_content_sha256"}
-        stripped["metrics"] = {k: v for k, v in stripped["metrics"].items() if k != "weight_content_sha256"}
-        assert any("weight_content_sha256 None" in p for p in _checkpoint_digest_problems(slot, stripped, snap)), slot
-        assert _checkpoint_digest_problems(slot, card["slots"][slot], snap) == []
-        assert any("weight_content_sha256" in p for p in _checkpoint_digest_problems(
-            slot, card["slots"][slot], {**snap, "weight_content_sha256": "0" * 64})), slot
+    record = card["slots"]["gold.kl"]
+    stripped = {**record, "metrics": {k: v for k, v in record["metrics"].items() if k != "weight_content_sha256"}}
+    assert any("weight_content_sha256 None" in p for p in _checkpoint_digest_problems("gold.kl", stripped, snap))
+    assert _checkpoint_digest_problems("gold.kl", record, snap) == []
+    assert any("weight_content_sha256" in p for p in _checkpoint_digest_problems(
+        "gold.kl", record, {**snap, "weight_content_sha256": "0" * 64}))
 
 
 def test_round6_arm_manifests_require_residency_and_every_pinned_extension_row():
@@ -1840,3 +1715,17 @@ def test_round6_snapshot_tracks_auxiliary_files_with_one_stat_per_shard(tmp_path
     finally:
         os.close(fd)
     assert calls == [shard]
+
+
+def test_round7_default_gold_fill_reads_an_external_cards_declared_root(tmp_path):
+    """Round 7 E: with no --model-dir, fill resolves the artifact the card names."""
+    root = tmp_path / "work"
+    root.mkdir()
+    (root / "config.json").write_text("{}")
+    (root / "a.safetensors").write_bytes(b"model")
+    card = tmp_path / "cards" / "external.json"
+    open_shipcard(root, shipcard_path=card)
+    receipt = tmp_path / "gold.json"
+    _write_kl_json(receipt, root, 0.02, **_snap_id(snapshot_checkpoint_identity(root)))
+    assert shipcard_cli(["fill", str(card), "--slot", "gold.kl", "--record", str(receipt)]) == 0
+    assert load_shipcard(card)["slots"]["gold.kl"]["passed"] is True

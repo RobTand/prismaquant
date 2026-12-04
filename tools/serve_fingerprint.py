@@ -2104,7 +2104,8 @@ def normalize_performance_argv(argv: Sequence[str]) -> list[str]:
     serve_index = next((index for index, value in enumerate(argv) if value == "serve"), None)
     model_positional = serve_index + 1 if serve_index is not None else None
     masked_value_flags = {"--model", "--served-model-name", "--output", "--out",
-                          "--meta-output", "--gold-record-out", "--report"}
+                          "--meta-output", "--gold-record-out", "--report",
+                          "--qualify-then-score"}
     index = 0
     while index < len(argv):
         token = str(argv[index])
@@ -2429,8 +2430,19 @@ def _norm_host(host: str) -> str:
 
 
 def _same_host(a: str, b: str) -> bool:
+    """One address; ``localhost`` may name either loopback, a literal names its own family."""
     a, b = _norm_host(a), _norm_host(b)
-    return a == b or (a in _LOOPBACK_HOSTS and b in _LOOPBACK_HOSTS)
+    return a == b or ("localhost" in (a, b) and {a, b} <= _LOOPBACK_HOSTS)
+
+
+def _reaches(url_host: str, address: str) -> bool:
+    """Whether a socket bound to ``address`` accepts a connection to ``url_host``."""
+    bound = _norm_host(address)
+    if bound in {"::", "*"}:
+        return True
+    if bound == "0.0.0.0":
+        return url_host == "localhost" or ":" not in url_host
+    return _same_host(url_host, bound)
 
 
 def _host_matches_listener(
@@ -2444,15 +2456,12 @@ def _host_matches_listener(
     if listener_url_host is not None and not _same_host(u, listener_url_host):
         return False
     if launch_host is not None:
-        bh = _norm_host(launch_host)
-        if bh in _WILDCARD_HOSTS:
+        if _norm_host(launch_host) in _WILDCARD_HOSTS:
             if listener_url_host is None and u not in _LOOPBACK_HOSTS:
                 return False
-        elif not _same_host(u, bh):
+        if not _reaches(u, launch_host):
             return False
-    addresses = {_norm_host(addr) for addr in listener_addresses}
-    return not addresses or bool(addresses & _WILDCARD_HOSTS) or any(
-        _same_host(u, addr) for addr in addresses)
+    return not listener_addresses or any(_reaches(u, addr) for addr in listener_addresses)
 
 
 def listener_origin_matches(base_url: str, listener: Mapping[str, Any]) -> bool:

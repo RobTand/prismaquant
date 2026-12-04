@@ -491,3 +491,18 @@ def test_staging_never_links_or_touches_the_source_shards(tmp_path):
         assert (shard.stat().st_ctime_ns, shard.stat().st_nlink) == before
         verify_unchanged()
     assert (shard.stat().st_ctime_ns, shard.stat().st_nlink) == before
+
+
+def test_listener_origin_names_the_attested_address_family():
+    """Round 7 B: ::1 never reaches an IPv4-only 127.0.0.1 socket; ::ffff:127.0.0.1 is that address."""
+    from tools import serve_fingerprint as sf
+
+    ipv4 = {"base_url": "http://127.0.0.1:8123", "launch_host": "127.0.0.1", "launch_port": 8123,
+            "listeners": [{"port": 8123, "address": "127.0.0.1", "family": "ipv4"}]}
+    assert sf.listener_origin_matches("http://[::ffff:127.0.0.1]:8123", ipv4)
+    assert sf.listener_origin_matches("http://localhost:8123", ipv4)
+    assert not sf.listener_origin_matches("http://[::1]:8123", ipv4)
+    wildcard = {"launch_host": "0.0.0.0", "launch_port": 8123,
+                "listeners": [{"port": 8123, "address": "0.0.0.0", "family": "ipv4"}]}
+    assert sf.listener_origin_matches("http://127.0.0.1:8123", wildcard)
+    assert not sf.listener_origin_matches("http://[::1]:8123", wildcard)

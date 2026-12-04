@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 
 from prismaquant.shipcard import (
+    _slot_artifact_dir,
     _strict_json_object,
     assert_weight_stat_attestation,
     compute_model_sha,
@@ -136,9 +137,9 @@ def _cmd_fill(args: argparse.Namespace) -> int:
     card = load_shipcard(args.shipcard)
     payload = json.loads(Path(args.record).read_text())
 
-    # The card's own directory is the artifact; the receipt's `model` field
-    # names whatever the scorer loaded and never selects the checkpoint.
-    model_dir = args.model_dir or str(Path(args.shipcard).resolve().parent)
+    # The card names its artifact (its own directory, or the external root it
+    # declares); the receipt's `model` field never selects the checkpoint.
+    model_dir = args.model_dir or str(_slot_artifact_dir(Path(args.shipcard), card))
     try:
         cand_snap = snapshot_checkpoint_identity(
             model_dir, card=card, require_serving_manifest=False

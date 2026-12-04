@@ -36,25 +36,23 @@ fields. `open_checkpoint_snapshot` holds one open directory descriptor across
 publisher held-FD `frozen_files` views via `os.pread`/`os.fstat` for
 `publish_artifact.py`'s >16 MiB frozen manifests, sidecars, and GGUF files)
 with **zero `/proc/self/fd` reads**, reading `config.json`,
-`tessera_serving_manifest.json`, and every record sidecar once, reusing the
+`tessera_serving_manifest.json` once, reusing the
 one stat per shard that `assert_weight_stat_attestation` takes to derive
 `weight_content_sha256`, deriving blocking `required_slots` inside the open
 snapshot (an error resolving them is a verification problem, never a fallback
 to the base slots), pre-hashing `config.json` and the serving manifest into
-`model_sha`, recording the stat signature of every file `model_sha` hashes
-(auxiliary files such as `tokenizer.json`, and `.pqcb` codebooks), and
-re-checking directory, config, manifest, sidecar, weight, and auxiliary-file
-stability at close. `native_export.*`, `ship_gate`, and `route.sweep` records
-carry the `weight_content_sha256` (and `tessera_serving_manifest_sha256`) their
-producers read from one snapshot, and replay compares every such digest with
-the open snapshot, so an equal-length weight edit that leaves `model_sha`
-unchanged still refuses. Passing gold fills (`make_gold_record`, `shipcard_cli fill`,
+`model_sha`, recording the stat signature of every auxiliary file the current
+scope hashes (such as `tokenizer.json`) and every `.pqcb` codebook (not yet
+`quant_config.json` or legacy-scope files: #5810), and
+re-checking directory, config, manifest, weight, and auxiliary-file
+stability at close. Passing gold fills (`make_gold_record`, `shipcard_cli fill`,
 `ship_gates._replay_slot`) refuse path-only receipts lacking producer-bound
 cryptographic identity (`model_sha`, `weight_content_sha256`, and
 `tessera_serving_manifest_sha256` when present); `make_gold_record` requires
 the caller's checkpoint snapshot, which rehashes weights against any stale
 ledger; `shipcard_cli fill` resolves the artifact from the card's own
-directory (never the receipt's `model` field) and refuses a directory whose
+directory or the external root the card declares (`_slot_artifact_dir`, never
+the receipt's `model` field) and refuses a directory whose
 `model_sha` is not the card's; and `_gold_replay` requires every digest the
 open snapshot carries. For **both**
 producer layouts when `verdict.measured` is strictly JSON boolean `true`,
@@ -71,24 +69,9 @@ encoded role parameters (`encoded_params`, matching `totals.quantized_params`
 and `control_shape_multiset`) from unpadded source parameters
 (`covered_source_params`, matching `match.varying_params`), and emits
 `manifest_binding` (`prismaquant.uniform_control_manifest_binding/1`) with the
-gzipped control manifest (`control_manifest_gzip_b64`). Bulky record fields
-(`uniform_control`'s `manifest_binding.control_manifest_gzip_b64`;
-`route.census`'s v2 `route_census`, `census_binding`, `scoped_verdict`) move,
-when they exceed 32 KiB, into a content-addressed record sidecar
-`<uniform_control_manifest|route_census_manifest>.<gzip sha256>.json.gz` at the
-artifact root (`shipcard_slots.offload_record_fields`), named by the record's
-`record_sidecar`. `_publish_shipcard` renames each new sidecar into place, then
-renames the card (one rename flips the card and the sidecars it names), then
-unlinks every sidecar the new card does not name; `verify` puts the fields back
-(`inflate_record`, read with `O_NOFOLLOW` through the snapshot's directory
-descriptor) before the slot's replay and refuses a sidecar no record names
-(crash residue, removed by the next card write), so `publish_artifact.py`
-never freezes one. Top-level sidecar names are excluded from `compute_model_sha`
-by one predicate (`is_record_sidecar_name`, mirrored by `is_record_sidecar` in
-Rust `pq-shipcard-rs`). A complete 8/8-slot scoped MoE card at 30,840 roles,
-with the production v2 `route.census` and `uniform_control`, stays within the
-256 KiB `shipcard.json` reservation. `verify` replays the gzipped control
-manifest (128 MiB streaming cap, catching `zlib.error` and rejecting
+gzipped control manifest inline (`control_manifest_gzip_b64`); a card that
+outgrows its 256 KiB reservation refuses to publish rather than drop a record.
+`verify` replays the gzipped control manifest (128 MiB streaming cap, catching `zlib.error` and rejecting
 unhashable/malformed `grid`/`q256` as `ValueError`) to derive uniformity,
 grid, rung, covered logical data shapes, and dominance
 (`require_available=True`), mirrors all `tessera.control.kl_verdict` statuses
@@ -104,7 +87,9 @@ fails closed when `listener_binding`, `serve_session_id`,
 `models_endpoint_binding`, or `checkpoint_identity` is missing (a
 `model_sha`-only `artifact_binding` never stands in), compares every digest
 the live checkpoint carries, checks full listener origin `(scheme, host,
-port)` (normalizing wildcard/loopback, `localhost`, and IPv4-mapped IPv6), and
+port)` (the destination must reach an attested socket of its own address family:
+`localhost` names either loopback, `::ffff:127.0.0.1` is `127.0.0.1`, `::1` never
+reaches an IPv4-only socket), and
 compares stable `/v1/models` fields (`stable_served_model_projection`, omitting
 stock vLLM 0.28's ephemeral `created` and `permission`) plus live session
 identity (via `/proc/net/tcp*` and `process_identities`, zero `/proc/*/fd`
@@ -124,7 +109,7 @@ against swap-and-restore TOCTOU), give multi-node headless peers the same
 staged path, and stamp `model_sha`, `weight_content_sha256`, and
 `tessera_serving_manifest_sha256`. `performance_stack_fingerprint` masks report
 destinations (`--output`, `--out`, `--meta-output`, `--gold-record-out`,
-`--report`) beside arm identity; an arm whose `residency_readable` is not
+`--report`, and the `--qualify-then-score` destination) beside arm identity; an arm whose `residency_readable` is not
 `true`, or whose `native_extension_status` does not cover exactly the pinned
 rows, refuses. `tessera_plan_writer` prices each tensor at
 its wire shape (`wire_shapes`, Tessera's `source_padding_rows`: a GLM NoPE

@@ -337,8 +337,10 @@ def test_normalize_performance_argv_masks_only_arm_identity():
     assert serve_fingerprint.normalize_performance_argv(candidate)[3] == "--served-model-name=" + placeholder
     # Round 6 item 7: where a run writes its report is not part of its stack.
     reports = [["scorer", "--model", "/m", "--output", f"/run/{arm}.json",
-                f"--meta-output=/run/{arm}-meta.json"] for arm in ("candidate", "control")]
+                f"--meta-output=/run/{arm}-meta.json", "--qualify-then-score", f"/run/{arm}.q.json"]
+               for arm in ("candidate", "control")]
     assert len({tuple(serve_fingerprint.normalize_performance_argv(argv)) for argv in reports}) == 1
+    assert "--qualify-then-score" in serve_fingerprint.normalize_performance_argv(reports[0])
     # a performance flag that differs is not masked
     changed = [*candidate[:-1], "2"]
     assert serve_fingerprint.normalize_performance_argv(changed) != serve_fingerprint.normalize_performance_argv(candidate)

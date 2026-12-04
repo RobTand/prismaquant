@@ -13,7 +13,6 @@ const SHIPCARD: &str = "shipcard.json";
 const QUANT: &str = "quant_config.json";
 const SIDECAR: &str = "weight_content_manifest.json";
 const ALWAYS_EXCLUDED: [&str; 3] = [SHIPCARD, QUANT, "serve_manifest.json"];
-const RECORD_SIDECAR_PREFIXES: [&str; 2] = ["uniform_control_manifest.", "route_census_manifest."];
 const README: &str = "README.md";
 const FIGURES: [&str; 2] = ["allocation-map.png", "byte-budget.png"];
 
@@ -35,17 +34,6 @@ fn suffix(name: &str) -> &str {
 /// `shipcard._require_not_shipcard_stage` for a top-level name: `Some(true)`
 /// is the reference's refusal, `None` a suffix whose Unicode class this engine
 /// does not decide.
-/// `shipcard_slots.is_record_sidecar_name`: `<prefix>.<64 lowercase hex>.json.gz`.
-fn is_record_sidecar(name: &str) -> bool {
-    RECORD_SIDECAR_PREFIXES.iter().any(|prefix| {
-        name.strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(".json.gz"))
-            .is_some_and(|hex| {
-                hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-    })
-}
-
 fn is_stage(name: &str) -> Option<bool> {
     let Some(rest) = name.strip_prefix(&format!("{SHIPCARD}.tmp")) else {
         return Some(false);
@@ -203,7 +191,6 @@ pub fn model_shas(
     let auxiliary = |e: &&Entry| {
         !e.dir
             && !ALWAYS_EXCLUDED.contains(&e.name.as_str())
-            && !(e.top && is_record_sidecar(&e.name))
             && !matches!(suffix(&e.name), ".safetensors" | ".pqcb")
     };
     let needs_auxiliary = quant.is_some() || scopes.iter().any(|s| !s.native);
@@ -331,23 +318,6 @@ mod tests {
             ("a.b.c", ".c"),
         ] {
             assert_eq!(suffix(name), want, "{name}");
-        }
-    }
-
-    #[test]
-    fn record_sidecar_names_match_reference() {
-        let hex = "0123456789abcdef".repeat(4);
-        assert!(is_record_sidecar(&format!("uniform_control_manifest.{hex}.json.gz")));
-        assert!(is_record_sidecar(&format!("route_census_manifest.{hex}.json.gz")));
-        for name in [
-            format!("uniform_control_manifest.{}.json.gz", hex.to_uppercase()),
-            format!("uniform_control_manifest.{}.json.gz", &hex[1..]),
-            format!("uniform_control_manifest.{hex}0.json.gz"),
-            format!("uniform_control_manifest.{hex}.json.gz.tmp1"),
-            format!("other_manifest.{hex}.json.gz"),
-            "uniform_control_manifest.json.gz".to_string(),
-        ] {
-            assert!(!is_record_sidecar(&name), "{name}");
         }
     }
 

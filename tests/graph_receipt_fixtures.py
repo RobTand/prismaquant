@@ -4,11 +4,10 @@ from __future__ import annotations
 import json
 
 from prismaquant.digests import bytes_sha256hex, file_sha256hex
-from prismaquant.shipcard import compute_model_sha, snapshot_checkpoint_identity
+from prismaquant.shipcard import compute_model_sha
 from prismaquant.shipcard_slots import (
     GRAPH_OBSERVATION_SCHEMA,
     GRAPH_SCOPE_FIELDS,
-    checkpoint_digest_fields,
     make_record,
 )
 
@@ -113,7 +112,6 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
                  "graph_receipt_path": str(path.resolve()),
                  "graph_receipt_sha256": digest, "serve_scope": scope,
                  "graph_observation": observed},
-        extra=checkpoint_digest_fields(snapshot_checkpoint_identity(model)),
     )
     assert set(scope) == set(GRAPH_SCOPE_FIELDS)
     return record, receipt
