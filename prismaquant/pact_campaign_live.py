@@ -12,12 +12,13 @@ class PrefixComplete(Exception):
 
 
 class LiveProbe:
-    def __init__(self, model, names, manifests, expected_rank_count, scratch):
+    def __init__(self, model, names, manifests, expected_rank_count, scratch, position_channels):
         import torch
         from tessera.serving import telemetry
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 
         self.rank = get_tensor_model_parallel_rank()
+        self.position_channels = position_channels
         require(get_tensor_model_parallel_world_size() == expected_rank_count, "unexpected TP world size")
         self.model, self.stack = model, ExitStack()
         self.variable = {name for name, info in manifests.items() if not info["fixed"]}
@@ -85,9 +86,9 @@ class LiveProbe:
                 args = (want_weights.to(weights), want_ids.to(ids), *rest)
             if self.mode == "capture":
                 self.inputs[name] = (original, layer, x.detach().clone(), args, kwargs)
-            start = self.event()
+            start = self.event() if self.mode in ("joined", "left") else None
             out = original(layer, x, *args, **kwargs)
-            self.handles[name] = start, self.event()
+            self.handles[name] = (start, self.event()) if start is not None else None
             if self.mode == "capture":
                 self.outputs[name] = out.detach().clone()
             if name == self.stop_after:
@@ -116,8 +117,10 @@ class LiveProbe:
         self.end = self.event()
         ids = kwargs.get("input_ids", args[0] if args else None)
         pos = kwargs.get("positions", args[1] if len(args) > 1 else None)
+        positions = [i for seq in self.prompts for i in range(len(seq))]
+        expected = positions if self.position_channels == 1 else [positions] * self.position_channels
         require(self.hidden is None and ids.flatten().tolist() == [i for seq in self.prompts for i in seq]
-                and pos.flatten().tolist() == [i for seq in self.prompts for i in range(len(seq))],
+                and pos.tolist() == expected,
                 "vLLM split or changed the requested forward")
         self.hidden = hidden.detach() if self.mode == "logits" else True
 
@@ -132,8 +135,9 @@ class LiveProbe:
         require(self.hidden is not None and self.unmatched == 0 and self.counts == Counter(dict.fromkeys(expected, 1)),
                 "native dispatch census differs from the measured forward")
         order = [k for k in self.handles if k in self.variable]
-        isolated = {k: self.handles[k][0].elapsed_time(self.handles[k][1]) for k in order}
-        joined = {r: self.handles[l][0].elapsed_time(self.handles[r][1]) for l,r in zip(order, order[1:])}
+        timed = [k for k in order if self.handles[k] is not None]
+        isolated = {k: self.handles[k][0].elapsed_time(self.handles[k][1]) for k in timed}
+        joined = {r: self.handles[l][0].elapsed_time(self.handles[r][1]) for l,r in zip(timed, timed[1:])}
         return dict(rank=self.rank, whole=self.start.elapsed_time(self.end), order=order, elapsed=isolated, joined=joined, records=self.records)
 
     def isolate(self, order, cycles):

@@ -71,14 +71,14 @@ def replay_campaign(spec, base, output, workers):
         return dict(path=name, sha256=file_sha256hex(path))
 
     shared = {key: spec[key] for key in ("scope", "receipt")}
-    price(shared | spec["price"], base, output / "prices")
+    price(shared | spec["price"], base, output / "prices", replay_recipe=spec)
     solve_campaign(shared | spec["solve"] | {"schedule": generated("prices/schedule.json")},
           base, output / "solve", workers, schedule_base=output)
     solved = generated("solve/stage3_frontier_summary.json")
     report(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
            output, output / "report", spec_base=base)
     select(spec["select"] | {"scope": spec["scope"], "frontier_summary": solved, "prices": generated("prices/prices.json")},
-           base, output / "select", frontier_base=output, recorded_selection=spec.get("expected_outputs", {}).get("select/selection.json"))
+           base, output / "select", frontier_base=output, replay_recipe=spec)
     for path, digest in spec.get("expected_outputs", {}).items():
         require(file_sha256hex(output / path) == digest, f"recorded result differs at {path}")
 

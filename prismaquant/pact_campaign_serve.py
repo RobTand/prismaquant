@@ -57,7 +57,7 @@ def measure_arm(stage, spec, base, output):
     from tessera.checkpoint_identity import SourceSnapshot
     from tessera.source_digest_cache import SourceDigestCache
     snapshot = SourceSnapshot(checkpoint, SourceDigestCache.fingerprint)
-    from .pact_campaign_offload import loader_inventory
+    from .pact_campaign_io import loader_inventory
     loader_inventory(checkpoint, snapshot=snapshot, readonly=True)
     snapshot.watch(checkpoint/"config.json")
     modules, assignment = {}, {}
@@ -85,7 +85,7 @@ def measure_arm(stage, spec, base, output):
                 and binding["source_files_sha256"] == spec["source_files"]["sha256"]
                 and binding["manifest_sha256"] == spec["manifest_sha256"], "different body export binding")
         manifest_path = checkpoint / "tessera_serving_manifest.json"
-        from .pact_campaign_offload import readonly_files
+        from .pact_campaign_io import readonly_files
         readonly_files([manifest_path])
         snapshot.watch(manifest_path)
         manifest_ref = dict(path=manifest_path.name, sha256=spec["manifest_sha256"])
@@ -102,10 +102,17 @@ def measure_arm(stage, spec, base, output):
     snapshot.require_unchanged()
     degree = plan["tensor_parallel"]
     require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
-    labels = [{m: (f"rank{r}/" if r else "") + f"{v['format']}/{m}" for m,v in modules.items()} for r in range(degree)]
+    from .pact_campaign_gold import dispatch_labels
+    labels = dispatch_labels({m:v["format"] for m,v in modules.items()}, degree)
     def call(action, **args):
         return llm.apply_model(partial(worker, action=action, args=args))
-    ranks = call("open", names=names, manifests=modules, expected_rank_count=degree, scratch=str(output))
+    from .pact_campaign_io import campaign_json
+    config = campaign_json((checkpoint/"config.json").read_bytes())
+    text_config = config.get("text_config", config)
+    rope = text_config.get("rope_parameters") or text_config.get("rope_scaling") or {}
+    channels = len(rope["mrope_section"]) if "mrope_section" in rope else 1
+    ranks = call("open", names=names, manifests=modules, expected_rank_count=degree, scratch=str(output),
+                 position_channels=channels)
     require(list(ranks) == list(range(degree)), "incomplete or unordered local vLLM ranks")
     def forward(prompts, *, mode, routes, stop_after=None):
         call("begin", mode=mode, prompts=prompts, routes=routes, stop_after=stop_after)
@@ -165,7 +172,7 @@ def measure_arm(stage, spec, base, output):
                         rng.shuffle(shuffled)
                         rows = call("isolate", order=shuffled, cycles=spec["isolated_stream_prime_cycles"])
                     else:
-                        rows, _ = forward(prompts, mode="trial", routes=routes, stop_after=left)
+                        rows, _ = forward(prompts, mode=kind, routes=routes, stop_after=left)
                     for r, row in enumerate(rows):
                         sample = samples[r][side]
                         if kind in ("right", "isolated"):
@@ -189,6 +196,7 @@ def measure_arm(stage, spec, base, output):
         inventories = call("inventory", labels=labels)
         extensions = call("extensions")
         wire = {m:info["container_bytes"] for m,info in modules.items()}
+        rank_files = []
         for r in ranks:
             operators = {}
             for m,info in modules.items():
@@ -208,7 +216,10 @@ def measure_arm(stage, spec, base, output):
                 census["export_binding_sha256"] = spec["export_binding"]["sha256"]
                 census["rank_wire_bytes"] = {m:sum(f["bytes"] for f in table.values()) for m,table in frames.items()}
             census_ref = write(output,f"census-rank-{r}.json",codec.encoded(census))
-            write(output,f"trials-rank-{r}.json",codec.encoded(dict(census_sha256=census_ref["sha256"],measurement=measurement,prime_cycles=spec["isolated_stream_prime_cycles"],rows=trials[r])))
+            trial_ref = write(output,f"trials-rank-{r}.json",codec.encoded(dict(census_sha256=census_ref["sha256"],measurement=measurement,prime_cycles=spec["isolated_stream_prime_cycles"],rows=trials[r])))
+            rank_files.append(dict(census=census_ref, trials=trial_ref))
+        if spec["placement"]["layout"] == "uniform":
+            write(output, "execution_order.json", codec.encoded(dict(manifest_sha256=manifest_ref["sha256"], ranks=rank_files)))
     finally:
         call("close")
         snapshot.require_unchanged()

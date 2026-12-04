@@ -10,7 +10,7 @@ from .pact_campaign_io import catalog_record, pin, read_pin, require, role_diges
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
-def bind_static_costs(info, units, costs, scale_ref):
+def operative_scales(info):
     from .activation_operators import requires_input_global_scale
     if not requires_input_global_scale(info["contract"]):
         return
@@ -21,11 +21,22 @@ def bind_static_costs(info, units, costs, scale_ref):
         grouped = defaultdict(list)
         for role in info["source_roles"]:
             grouped[role["group"]].append(role["input_global_scale"])
-        shared = {k:_static_input_global(torch.tensor(values,dtype=torch.float32), "cpu").item()
-                  for k,values in grouped.items()}
-        served = [shared[role["group"]] for role in info["source_roles"]]
-    else:
-        served = [info["input_global_scale"]] * len(units)
+        require(grouped.keys() == {"w13", "w2"}, "incomplete routed activation scales")
+        return {k:_static_input_global(torch.tensor(values,dtype=torch.float32), "cpu").item()
+                for k,values in grouped.items()}
+    return {"dense": info["input_global_scale"]}
+
+
+def frame_identity(info):
+    return dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=operative_scales(info))
+
+
+def bind_static_costs(info, units, costs, scale_ref):
+    scales = operative_scales(info)
+    if scales is None:
+        return
+    served = ([scales[role["group"]] for role in info["source_roles"]] if "source_layout" in info
+              else [scales["dense"]] * len(units))
     for unit, scale in zip(units, served, strict=True):
         cell = costs[unit][info["format"]]
         require(scale_ref and cell.get("input_scales_sha256") == scale_ref["sha256"]
@@ -33,11 +44,16 @@ def bind_static_costs(info, units, costs, scale_ref):
                 f"B2 activation scale differs from catalog or served export at {unit}")
 
 
-def cost_table(spec, base, receipt):
+def cost_table(spec, base, receipt, *, replay_recipe=None):
+    from .pact_campaign_io import recorded_wave2c
+    historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
+        k: replay_recipe[k] for k in ("scope", "receipt")})
     costs = defaultdict(dict)
     protocol = None
     for ref in spec["sensitivity"]:
         doc = read_pin(base, ref)
+        require(doc.get("plan_inputs_sha256") == receipt.scope.profile_sha256 or historical and "plan_inputs_sha256" not in doc,
+                "B2 teacher plan differs from Stage 2")
         require(doc["weights_sha256"] == receipt.scope.checkpoint_sha256
                 and doc["routing_traces_sha256"] == receipt.scope.routing_trace_sha256
                 and doc["fit_ids_sha256"] == receipt.evidence["fit_ids"].sha256, "B2 calibration scope differs")
@@ -92,7 +108,7 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured
     return result
 
 
-def price(spec, base, output):
+def price(spec, base, output, *, replay_recipe=None):
     source = pin(base, spec["receipt"])
     scope = read_pin(base, spec["scope"])
     receipt = load_commingling_penalties(source.path, expected_sha256=source.sha256, expected_scope=scope,
@@ -111,7 +127,7 @@ def price(spec, base, output):
     from tessera.serving.contract import contract_path
     from .digests import file_sha256hex
     require(file_sha256hex(contract_path()) == scope["contract_sha256"], "installed runtime contract differs")
-    costs = cost_table(spec, base, receipt)
+    costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe)
     catalog_doc = read_pin(base, spec["catalog"])
     catalog = catalog_doc["catalog"]
     protocol = evidence("protocol")
@@ -180,9 +196,9 @@ def price(spec, base, output):
             if planned:
                 rows, shape = local_geometry(info, inputs["rank_shapes"])
                 require(tuple(rows) == op.role_rows and shape[1] == op.columns, f"rank geometry differs for {key}")
-                measured = proofs.setdefault(label, {})
-                digest = codec.sha256(info["roles"])
-                require(measured.setdefault("roles_sha256", digest) == digest, "same frame has different producer roles")
+                identity = frame_identity(info)
+                measured = proofs.setdefault(label, identity.copy())
+                require(all(measured[k] == v for k,v in identity.items()), "same frame has different producer roles or activation scales")
             roles = info["source_roles"] if planned else info["roles"]
             units = tuple(info["member_order"]) if planned else tuple(r["tensor"].removesuffix(".weight") for r in roles)
             require(units == op.role_order, f"operator role order differs at {module}")

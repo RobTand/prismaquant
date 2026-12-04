@@ -449,6 +449,7 @@ def test_zero_cotangent_and_exact_render_have_different_evidence():
     args = (model, torch.tensor([[0,1],[2,1]]), {"ple":model.proj}, None, None,
             {("ple",fmt):model.proj.weight}, [fmt], {}, 2, 5774)
     assert measure_b2(*args)[0] == {("ple",fmt):0.}
+    assert measure_b2(*args[:7], {"ple":0.125}, *args[8:])[0] == {("ple",fmt):0.}
     model.factor = 0.
     with pytest.raises(ValueError, match="nonzero cotangent"):
         measure_b2(*args)
@@ -636,17 +637,20 @@ def test_stage4_plan_precedes_model_load(tmp_path):
 def test_workload_checks_batch_context_and_all_ranks():
     from prismaquant.pact_campaign_gold import run_workload
     phase = "M4"
-    scope = SimpleNamespace(phases={phase:SimpleNamespace(M=4,batch_size=2,context_length=2)},
-        operators={"op":SimpleNamespace(launches={phase:("kernel","native")},activation_contract="BF16")})
-    labels = [{"module":"op"}]*2
-    check = {"op":{phase:dict(agreement=dict(agrees=True),problems=[],platform="chip")}}
+    labels = [{"module":"op0"}, {"module":"op1"}]
+    scope = SimpleNamespace(tensor_parallel=2, phases={phase:SimpleNamespace(M=4,batch_size=2,context_length=2)},
+        operators={f"op{i}":SimpleNamespace(rank=i,modules=("module",), launches={phase:("kernel","native")},
+                                           activation_contract="BF16") for i in range(2)})
+    check = {op:{phase:dict(agreement=dict(agrees=True),problems=[],platform="chip")} for op in scope.operators}
     windows = [[10,11,12,13],[20,21,22,23]]
     coords = {phase:dict(windows=[1,0],context_length=2)}
     record = dict(symbol="kernel",decoder="native",platform="chip",contract="BF16")
     def forward(prompts, **kwargs):
         assert prompts == [[20,21],[10,11]]
         return [dict(rank=i, records={"module":record}) for i in range(2)], None
-    assert run_workload([phase],coords,windows,scope,labels,check,forward)[0] == {phase:[["module"],["module"]]}
+    launch = ["kernel", "native", "BF16", "chip"]
+    assert run_workload([phase],coords,windows,scope,labels,check,forward)[0] == {
+        phase:dict(coordinates=coords[phase], ranks=[{"op0":launch},{"op1":launch}])}
     with pytest.raises(ValueError, match="coordinates"):
         run_workload([phase], {phase:dict(windows=[0],context_length=4)}, windows,scope,labels,check,forward)
     with pytest.raises(ValueError, match="incomplete workload dispatch"):
@@ -697,3 +701,169 @@ def test_campaign_refuses_dl380_measurement_before_opening_inputs(tmp_path, monk
         main([stage, str(tmp_path/"unopened"), str(tmp_path/"out")])
     assert exc.value.code == 2 and "#5489" in capsys.readouterr().err
     assert not (tmp_path/"out").exists()
+
+
+def test_whole_forward_records_only_boundary_events():
+    from collections import Counter
+    from prismaquant.pact_campaign_live import LiveProbe
+
+    probe = LiveProbe.__new__(LiveProbe)
+    events = []
+    def event():
+        events.append(len(events))
+        return SimpleNamespace(elapsed_time=lambda end: 1.)
+    probe.event = event
+    probe.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None))
+    probe.rank, probe.position_channels = 0, 1
+    probe.live = probe.variable = {"first", "second"}
+    probe.counts = Counter()
+    ids, positions = torch.tensor([7, 8]), torch.arange(2)
+    for mode, expected in (("whole", 2), ("joined", 6)):
+        events.clear()
+        probe.begin(mode, [[7, 8]], {})
+        probe.before(None, ())
+        for owner in ("first", "second"):
+            def apply(layer, x):
+                probe.counts[layer] += 1
+                return x
+            probe.wrap(owner, owner, apply)(owner, ids)
+        probe.after(None, (), dict(input_ids=ids, positions=positions), ids)
+        assert probe.finish()["order"] == ["first", "second"]
+        assert len(events) == expected
+
+
+def test_qwen_text_positions_check_each_channel_and_request():
+    from prismaquant.pact_campaign_live import LiveProbe
+    probe = LiveProbe.__new__(LiveProbe)
+    probe.mode, probe.prompts, probe.position_channels = "whole", [[7, 8], [9]], 3
+    probe.event = lambda: None
+    pos = torch.tensor([[0, 1, 0]] * 3)
+    def observe(positions):
+        probe.hidden = None
+        probe.after(None, (), dict(input_ids=torch.tensor([7, 8, 9]), positions=positions), None)
+    observe(pos)
+    for i in range(3):
+        wrong = pos.clone()
+        wrong[i, -1] = 2
+        with pytest.raises(ValueError):
+            observe(wrong)
+    for wrong in (pos[0], pos[:2], pos.T.contiguous(), torch.cat([pos, pos[:1]])):
+        with pytest.raises(ValueError):
+            observe(wrong)
+
+
+@pytest.mark.parametrize("other_plan", [None, "b"*64])
+def test_cost_table_refuses_unbound_or_different_teacher_plan(tmp_path, other_plan):
+    from prismaquant.pact_campaign_prices import cost_table
+    doc = dict(weights_sha256="c"*64, routing_traces_sha256=None, fit_ids_sha256="d"*64,
+        total_seqs=2, k_probes=1, seed_base=42, seq_len=2, token_scope="all",
+        probe_distribution="rademacher", temperature=1., components=["W","A","WA"],
+        per_unit={"q":{"bf16":{"b2":2.}}})
+    if other_plan:
+        doc["plan_inputs_sha256"] = other_plan
+    scope = SimpleNamespace(profile_sha256="a"*64, checkpoint_sha256="c"*64, routing_trace_sha256=None)
+    receipt = SimpleNamespace(scope=scope, evidence={"fit_ids":SimpleNamespace(sha256="d"*64)})
+    with pytest.raises(ValueError, match="plan"):
+        cost_table({"sensitivity":[write(tmp_path, "cost.json", codec.encoded(doc))]}, tmp_path, receipt)
+
+
+def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path):
+    from prismaquant.pact_campaign_jobs import plan_placements
+    units = ["model.layers.1.feed_forward.w1", "model.layers.1.feed_forward.w2",
+             "model.layers.2.self_attn.o_proj", "model.layers.2.self_attn.qkv_proj"]
+    order = [units[i] for i in [0, 1, 3, 2]]
+    fmts = ["BF16_R8", "E4M3_R8"]
+    def put(name, doc):
+        return write(tmp_path, name, codec.encoded(doc))
+    topo = put("topo", {"blocks":[dict(module=n,members=[n],candidate_formats=[[f,f] for f in fmts]) for n in units]})
+    plan = put("plan", dict(tensor_parallel=1, topology_sha256=topo["sha256"]))
+    measurement = dict(plan_inputs_sha256=plan["sha256"], split="fit", phases={"p":{"windows":[1],"context_length":4}}, reps=1)
+    census = put("census", dict(measurement=measurement, rank=0, placement=dict(layout="uniform"), checkpoint_manifest_sha256="f"*64))
+    trials = put("trials", dict(census_sha256=census["sha256"], measurement=measurement,
+                                 rows=[dict(order=order, phase="p", rep=0)]))
+    execution = put("order", dict(ranks=[dict(census=census, trials=trials)], manifest_sha256="f"*64))
+    spec = dict(plan_inputs=plan, topology=topo, execution_order=execution,
+                arms={"gate":dict(layout="alternating",run_length=1,pattern=[0,1])})
+    plan_placements(spec, tmp_path, tmp_path/"out")
+    result = campaign_json((tmp_path/"out/gate.json").read_bytes())
+    assert [result[m] for m in order] == ["BF16_R8", "E4M3_R8", "BF16_R8", "E4M3_R8"]
+    spec["plan_inputs"] = put("other", dict(tensor_parallel=1, topology_sha256=topo["sha256"], rope_theta=100.))
+    with pytest.raises(ValueError, match="different execution order census"):
+        plan_placements(spec, tmp_path, tmp_path/"wrong")
+
+
+def test_source_scales_use_qwen_donor_names_and_both_routed_groups():
+    from prismaquant.pact_campaign_probe import source_activation_scales
+    from prismaquant.pact_campaign_prices import frame_identity
+    prefix = "model.language_model.layers.2."
+    units = {n:dict(tensor=prefix+n+".weight", group=g) for n,g in
+             (("gate","w13"),("up","w13"),("down","w2"))}
+    plan = dict(source_keys={"a":prefix+"a.weight"},expert_units=units,stacks={"experts":{}})
+    donor = {prefix+n+".input_global_scale":torch.tensor(v) for n,v in zip(("a","gate","up","down"),(2.,4.,2.,8.))}
+    for module, names, expected in (("gdn", ["a"], {"a":2.}), ("experts", list(units), {"up":2.,"gate":2.,"down":8.})):
+        assert source_activation_scales(plan, dict(module=module,members=names), donor, "cpu") == expected
+    static = dict(contract="e2m1_group16_ue4m3_static", roles=[{"wire":"unchanged"}])
+    assert frame_identity(static | dict(input_global_scale=1.)) != frame_identity(static | dict(input_global_scale=2.))
+    roles = [dict(group=g, input_global_scale=v) for g,v in (("w13",4.),("w13",2.),("w2",8.))]
+    assert frame_identity(static | dict(source_layout="packed", source_roles=roles))["operative_scales"] == {"w13":2., "w2":8.}
+
+
+def test_readonly_inventory_precedes_first_header_read(tmp_path):
+    from prismaquant.pact_campaign_io import loader_inventory
+    (tmp_path/"model.safetensors").write_bytes(b"malformed writable weights")
+    (tmp_path/"config.json").write_text("{}")
+    with pytest.raises(ValueError, match="read-only mount"):
+        loader_inventory(tmp_path, readonly=True)
+
+
+def test_native_loader_scopes_unplanned_replica_on_failure(tmp_path, monkeypatch):
+    import os
+    import prismaquant.pact_campaign_wire as producer
+    from prismaquant import streaming_model
+    from prismaquant.pact_campaign_probe import native_teacher
+
+    save_file({"head":torch.ones(1)},tmp_path/"model.safetensors")
+    write(tmp_path, "config.json", codec.encoded(dict(model_type="lfm2_moe", architectures=["Lfm2MoeForCausalLM"])))
+    monkeypatch.setenv("PRISMAQUANT_NGRAM_DIR", "/unplanned-replica")
+    monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    monkeypatch.setattr(producer, "campaign_source", lambda *args: {"files":{}})
+    class LoadStopped(Exception):
+        pass
+    def observe(*args, **kwargs):
+        assert "PRISMAQUANT_NGRAM_DIR" not in os.environ
+        raise LoadStopped
+    monkeypatch.setattr(streaming_model, "load_resident_source_model", observe)
+    with pytest.raises(LoadStopped):
+        native_teacher(dict(model=str(tmp_path),shared_files={}), {}, tmp_path, tmp_path, device="cpu")
+    assert os.environ["PRISMAQUANT_NGRAM_DIR"] == "/unplanned-replica"
+
+
+@pytest.mark.parametrize("change", ["omit", "coordinates", "rank", "launch", "receipt", "gate", "manifest", "count"])
+def test_promotion_checks_the_measured_workload_even_with_kl_dispatches(change):
+    from copy import deepcopy
+    from prismaquant.pact_campaign_select import verify_workload_dispatch
+    ops = [{"dense":"op"}, {"dense":"rank1/op"}]
+    expected = {"p":dict(coordinates=dict(windows=[1,0],context_length=2),
+                         ranks=[{op["dense"]:["symbol","decoder","contract","chip"]} for op in ops])}
+    dispatch = dict(gate_ids_sha256="g",manifest_sha256="m",phases=deepcopy(expected))
+    arm = dict(manifest={"sha256":"m"},workload_dispatch=dispatch)
+    receipt = dict(native_dispatches=6, workload_dispatch_sha256=codec.sha256(dispatch))
+    verify_workload_dispatch(receipt, arm, "g", expected, ops, 2)
+    sample = dispatch["phases"]["p"]
+    if change == "omit":
+        dispatch["phases"] = {}
+    elif change == "coordinates":
+        sample["coordinates"]["windows"].reverse()
+    elif change == "rank":
+        sample["ranks"].reverse()
+    elif change == "launch":
+        sample["ranks"][1]["rank1/op"][0] = "other"
+    elif change == "gate":
+        dispatch["gate_ids_sha256"] = "h"
+    elif change == "manifest":
+        dispatch["manifest_sha256"] = "n"
+    elif change == "count":
+        receipt["native_dispatches"] = 4
+    receipt["workload_dispatch_sha256"] = "wrong" if change == "receipt" else codec.sha256(dispatch)
+    with pytest.raises(ValueError,match="workload coverage"):
+        verify_workload_dispatch(receipt, arm, "g", expected, ops, 2)

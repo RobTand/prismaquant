@@ -86,31 +86,61 @@ def stage4_scope(spec, base):
     return scope
 
 
-def run_workload(phases, gate_coords, ids, scope, labels, checks, forward):
-    coverage, platforms = {}, set()
+def workload_phases(frontier, scope):
+    phases = frontier["phase_labels"]
+    require(frontier["scope_digest"] == scope.digest() and phases and len(set(phases)) == len(phases)
+            and [scope.phases[p].M for p in phases] == [m for m,n in frontier["workload"]["phases"] if n],
+            "frontier workload phases differ from scope")
+    return phases
+
+
+def dispatch_labels(formats, degree):
+    return [{name: (f"rank{r}/" if r else "") + f"{fmt}/{name}" for name, fmt in formats.items()}
+            for r in range(degree)]
+
+
+def workload_evidence(phases, gate_coords, scope, labels, checks):
+    require(len(labels) == scope.tensor_parallel and all(labels), "incomplete workload ranks")
+    evidence = {}
     for phase in phases:
         shape = scope.phases[phase]
         coords = gate_coords[phase]
         windows, length = coords["windows"], coords["context_length"]
         require(len(windows) == shape.batch_size and length == shape.context_length
                 and len(windows)*length == shape.M and windows and length > 0
-                and len(set(windows)) == len(windows)
-                and all(type(i) is int and 0 <= i < len(ids) and length <= len(ids[i]) for i in windows),
+                and len(set(windows)) == len(windows) and all(type(i) is int and i >= 0 for i in windows),
                 f"held-out workload coordinates differ at {phase}")
-        rows, _ = forward([ids[i][:length] for i in windows], mode="trial", routes={})
-        coverage[phase] = []
-        for rank, (row, owners) in enumerate(zip(rows, labels, strict=True)):
-            require(row["rank"] == rank and row["records"].keys() == owners.keys(), "incomplete workload dispatch")
-            for name, record in row["records"].items():
-                operator = owners[name]
+        ranks = []
+        for rank, owners in enumerate(labels):
+            records = {}
+            for name, operator in owners.items():
                 op = scope.operators[operator]
                 check = checks[operator][phase]
-                require(op.launches[phase] == (record["symbol"],record["decoder"])
-                        and check["agreement"]["agrees"] is True and not check["problems"]
-                        and record["platform"] == check["platform"] and record["contract"] == op.activation_contract,
-                        f"unqualified served launch at {name}/{phase}")
-                platforms.add(record["platform"])
-            coverage[phase].append(sorted(owners))
+                require(op.rank == rank and tuple(op.modules) == (name,) and check["agreement"]["agrees"] is True
+                        and not check["problems"], f"unqualified workload operator {operator}/{phase}")
+                records[operator] = [*op.launches[phase], op.activation_contract, check["platform"]]
+            ranks.append(records)
+        evidence[phase] = dict(coordinates=coords, ranks=ranks)
+    return evidence
+
+
+def run_workload(phases, gate_coords, ids, scope, labels, checks, forward):
+    expected = workload_evidence(phases, gate_coords, scope, labels, checks)
+    coverage, platforms = {}, set()
+    for phase, proof in expected.items():
+        coords = proof["coordinates"]
+        windows, length = coords["windows"], coords["context_length"]
+        require(all(i < len(ids) and length <= len(ids[i]) for i in windows), "workload exceeds gate windows")
+        rows, _ = forward([ids[i][:length] for i in windows], mode="whole", routes={})
+        ranks = []
+        for rank, (row, owners) in enumerate(zip(rows, labels, strict=True)):
+            require(row["rank"] == rank and row["records"].keys() == owners.keys(), "incomplete workload dispatch")
+            records = {owners[n]: [r[k] for k in ("symbol", "decoder", "contract", "platform")]
+                       for n,r in row["records"].items()}
+            ranks.append(records)
+            platforms.update(r[-1] for r in records.values())
+        coverage[phase] = dict(coordinates=coords, ranks=ranks)
+        require(coverage[phase] == proof, f"served workload launch differs at {phase}")
     return coverage, platforms
 
 
@@ -153,14 +183,10 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         phases = tuple(scope.phases)
         if spec["kind"] == "pact":
             frontier = read_pin(base,spec["frontier"])
-            require(frontier["scope_digest"] == scope.digest(), "different workload scope")
-            phases = frontier["phase_labels"]
-            require(phases and len(phases) == len(set(phases)) and
-                    [scope.phases[p].M for p in phases] == [m for m,n in frontier["workload"]["phases"] if n],
-                    "frontier workload phases differ from scope")
+            phases = workload_phases(frontier, scope)
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, labels,
                                             priced["cell_launch_agreement"], forward)
-        native = sum(len(ops) for ranks in coverage.values() for ops in ranks)
+        native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
     for i,tokens in enumerate(ids):
         rows,generations = forward([tokens], mode="logits", routes={})
         if not teacher:
@@ -207,9 +233,11 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     resident = [row["resident_cuda_bytes"] for row in rows]
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
+    from .pact_campaign_prices import frame_identity
     for name, info in modules.items():
         frame = priced["frames"][f"{info['format']}/{name}"]
-        require(codec.sha256(info["roles"]) == frame["roles_sha256"], f"served roles differ from priced wires at {name}")
+        require(all(frame[key] == v for key,v in frame_identity(info).items()),
+                f"served roles or activation scales differ from priced wires at {name}")
     digests = audit_wires(checkpoint,modules)
     wire = sum(containers.values())
     from .pact_campaign_control import served_weight_digest
@@ -217,7 +245,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         payload_bpp=8*(wire-sum(priced["fixed_frames"].values()))/priced["quantizable_params"],
         wire_digests=digests, exported_wire_sha256=codec.sha256(digests), assignment_sha256=codec.sha256(assignment),
         manifest=dict(manifest_ref,path=str(checkpoint/manifest_ref["path"])))
-    artifact["workload_dispatch"] = coverage
+    dispatch = dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"], phases=coverage)
+    artifact["workload_dispatch"] = dispatch
     if arm["kind"] == "pact":
         point, = [p for p in frontier["points"] if p["point_id"] == spec["point_id"]]
         require(frontier["schedule_sha256"] == priced["schedule"]["sha256"] and point["assignment"] == assignment
@@ -230,7 +259,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             full_vocab_kl_mean=metrics["kl_mean"],full_vocab_kl_stderr=metrics["kl_stderr"],ppl=metrics["ppl"],
             kl_tail={k:metrics[k] for k in ("kl_p95","kl_p99","kl_max")},live_resident_bytes=resident,
             solver_resident_by_rank=point["resident_by_rank"],resident_cap_bytes=frontier["caps"]["resident"],
-            native_dispatches=native,fallback_dispatches=0,verdict="pass")
+            workload_dispatch_sha256=codec.sha256(dispatch),native_dispatches=native,fallback_dispatches=0,verdict="pass")
         proposal = read_pin(base,spec["proposal"])
         require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
         from .tessera_serving_scope import ServingTarget, scope_provenance

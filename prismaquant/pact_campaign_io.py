@@ -1,6 +1,7 @@
 """Read pinned campaign inputs and write staged outputs."""
 from contextlib import contextmanager
 from pathlib import Path
+import os
 import re
 
 from .contract_checks import strict_json_loads
@@ -18,6 +19,11 @@ SPARK_PLACEMENT = dict(placement="aarch64", flux_submit_args=["--requires=aarch6
 def campaign_json(raw):
     return strict_json_loads(raw, duplicate=lambda k: ValueError(f"duplicate field {k}"),
                              constant=lambda k: ValueError(f"invalid number {k}"))
+
+
+def recorded_wave2c(recipe):
+    # This digest covers every original input and both expected output digests.
+    return recipe is not None and codec.sha256(recipe) == "49ea32527ed6e5430e93580fee481424d5167f516aecb3c0cc6cd2554427c545"
 
 
 def pin(root, record):
@@ -118,6 +124,29 @@ def pinned_snapshot(source, sha256, label, directory):
             copyfileobj(src, dst, length=1 << 20)
         require(file_sha256hex(path) == sha256, f"{label} digest differs for {source}")
         yield path
+
+
+INDEX = "model.safetensors.index.json"
+
+
+def readonly_files(paths):
+    for path in paths:
+        require(path.is_file() and not path.is_symlink() and os.statvfs(path).f_flag & os.ST_RDONLY,
+                f"loader requires a regular read-only mount: {path}")
+
+
+def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
+    from tessera.checkpoint_identity import source_inventory
+    shards = {p.name for p in checkpoint.glob("*.safetensors")}
+    if readonly:
+        readonly_files(checkpoint/n for n in shards | {"config.json"})
+        if (checkpoint/INDEX).exists():
+            readonly_files([checkpoint/INDEX])
+            declared = campaign_json((checkpoint/INDEX).read_bytes())["weight_map"]
+            require(set(declared.values()) == shards, "read-only shard inventory differs from the checkpoint index")
+    mapping = source_inventory(checkpoint, snapshot=snapshot)
+    require(set(mapping.values()) == shards, "safetensors loader inventory differs from the checkpoint index")
+    return mapping
 
 
 def bind_source(plan, source, expected_files):

@@ -8,7 +8,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, file_range_sha256hex, file_sh
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, write
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 
-INDEX = "model.safetensors.index.json"
+from .pact_campaign_io import INDEX, loader_inventory, readonly_files
 
 
 def verify_shared_source(model, src, shared):
@@ -26,12 +26,6 @@ def verify_shared_source(model, src, shared):
             spans = [tensor_span(*headers[p], str(p), key) for p in (model / src[key], path)]
             digests = [file_range_sha256hex(p, start, end - start) for p, start, end in spans]
             require(digests[0] == digests[1], f"shared BF16 values differ for {key}")
-
-
-def readonly_files(paths):
-    for path in paths:
-        require(path.is_file() and not path.is_symlink() and os.statvfs(path).f_flag & os.ST_RDONLY,
-                f"loader requires a regular read-only mount: {path}")
 
 
 def bind_shared_view(shared, checkpoint, active):
@@ -92,19 +86,6 @@ def composed_index(body, mapping, shared):
     payload = sum(end-start for name in set(mapping.values())
                   for row in read_tensor_header(body/name).values() for start,end in [row["data_offsets"]])
     return dict(metadata=dict(total_size=payload+shared["payload_bytes"]), weight_map=mapping | shared["weight_map"])
-
-
-def loader_inventory(checkpoint, *, snapshot=None, readonly=False):
-    from tessera.checkpoint_identity import source_inventory
-    mapping = source_inventory(checkpoint, snapshot=snapshot)
-    require(set(mapping.values()) == {p.name for p in checkpoint.glob("*.safetensors")},
-            "safetensors loader inventory differs from the checkpoint index")
-    if readonly:
-        files = set(mapping.values()) | {"config.json"}
-        if (checkpoint/INDEX).exists():
-            files.add(INDEX)
-        readonly_files(checkpoint/n for n in files)
-    return mapping
 
 
 def bind_export(checkpoint, plan, binding, *, composed=True, modules=None):
@@ -248,8 +229,7 @@ def export_arm(spec, base, output):
     cache_path.mkdir(exist_ok=True, parents=True)
     source_cache = SourceDigestCache(cache_path,source=source)
     snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
-    if plan["shared_files"]:
-        loader_inventory(source, snapshot=snapshot, readonly=True)
+    loader_inventory(source, snapshot=snapshot, readonly=True)
     source_id = source_identity(source,workers=1,digest_cache=source_cache,snapshot=snapshot)
     if plan["shared_files"]:
         proof = read_pin(base, spec["shared_proof"])

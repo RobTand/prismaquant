@@ -56,6 +56,9 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
     from .kl_fisher import fisher_probe_scalar
     from .perturbed_x_cache import _activation_qdq
 
+    from .activation_operators import candidate_activation, requires_input_global_scale, resolve_activation_contract, weight_format
+    candidates = [(fmt, get_format(fmt), maxima if requires_input_global_scale(resolve_activation_contract(
+        weight_format(fmt).rsplit("_R", 1)[0], candidate_activation(fmt))) else {}) for fmt in formats]
     totals, seen = {}, {}
     captured = []
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
@@ -86,10 +89,10 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
                         g = g.detach().reshape(-1, w.shape[0]).float()
                         active[name] = g.any() | active.get(name, False)
                         gw = g.T @ rows
-                        for fmt in formats:
+                        for fmt, format_spec, activation_maxima in candidates:
                             rendered = renders[name, fmt]
                             dw = (rendered.float() - w.detach().float()).to(w.dtype).float()
-                            qx = _activation_qdq(x, get_format(fmt), maxima, name, fp32=True)
+                            qx = _activation_qdq(x, format_spec, activation_maxima, name, fp32=True)
                             ga = g.T @ (qx.reshape_as(rows).float() - rows)
                             z = (gw * dw).sum() + (ga * rendered.float()).sum()
                             key = name, fmt
@@ -124,7 +127,8 @@ def native_teacher(plan, spec, base, output, *, device="cuda"):
     from .pact_campaign_io import campaign_json
 
     source = Path(plan["model"])
-    from .pact_campaign_offload import bind_shared_view, loader_inventory, readonly_files
+    from .pact_campaign_io import loader_inventory, readonly_files
+    from .pact_campaign_offload import bind_shared_view
     loader_inventory(source, readonly=True)
     config = campaign_json((source / "config.json").read_bytes())
     profile = detect_profile(str(source), config=config)
@@ -142,11 +146,15 @@ def native_teacher(plan, spec, base, output, *, device="cuda"):
         require(binding == shared["row_binding"] and mapping == shared["weight_map"],
                 "native replica differs from authenticated index or binding")
         bind_shared_view(shared, replica, mapping)
-        os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
+
     target = torch.device(device)
-    model = load_resident_source_model(str(source), device=target, dtype=torch.bfloat16,
-        offload_folder=str(output / "source"), resource_check=CaptureMemoryGuard(target).check,
-        attn_implementation="eager").eval().requires_grad_(False)
+    with patch.dict(os.environ):
+        os.environ.pop("PRISMAQUANT_NGRAM_DIR", None)
+        if shared:
+            os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
+        model = load_resident_source_model(str(source), device=target, dtype=torch.bfloat16,
+            offload_folder=str(output / "source"), resource_check=CaptureMemoryGuard(target).check,
+            attn_implementation="eager").eval().requires_grad_(False)
     if shared:
         from .row_embedding import RowEmbedding
         table, = [m for name,m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
@@ -200,6 +208,28 @@ def route_capture_job(spec, base, output):
         "path": path.name, "sha256": file_sha256hex(path), "byte_count": path.stat().st_size})))
 
 
+def source_activation_scales(plan, block, scales, device):
+    import torch
+    from tessera.fused import shared_input_global_scale
+    from tessera.serving_parts import source_input_scale_key
+    from tessera.serving.nvfp4_moe_route import _static_input_global
+
+    groups = defaultdict(dict)
+    for name in block["members"]:
+        unit = plan["expert_units"].get(name)
+        tensor = unit["tensor"] if unit else plan["source_keys"][name]
+        groups[unit["group"] if unit else block["module"]][name] = source_input_scale_key(tensor)
+    result = {}
+    for members in groups.values():
+        keys = list(dict.fromkeys(members.values()))
+        raw = torch.stack([scales[k].reshape(()) for k in keys]).float()
+        require(bool((torch.isfinite(raw) & (raw > 0)).all()), "invalid source activation scale")
+        scale = (_static_input_global(raw.to(device), device).item() if block["module"] in plan["stacks"]
+                 else shared_input_global_scale(raw.tolist(), keys))
+        result.update(dict.fromkeys(members, scale))
+    return result
+
+
 def stage1(spec, base, output):
     import torch
     from safetensors import safe_open
@@ -216,20 +246,8 @@ def stage1(spec, base, output):
     maxima = {}
     if static:
         from .nvfp4_activation_contract import NVFP4_SERVED_ACTIVATION_CONTRACT as contract
-        from tessera.fused import shared_input_global_scale
-        from tessera.serving.nvfp4_moe_route import _static_input_global
-        scales = read_tensors(base, spec["input_scales"])
-        grouped = defaultdict(list)
-        for name in block["members"]:
-            unit = plan["expert_units"].get(name)
-            grouped[unit["group"] if unit else block["module"]].append(name)
-        for roster in grouped.values():
-            raw = torch.stack([scales[n+".input_global_scale"].reshape(()) for n in roster])
-            operative = (_static_input_global(raw.cuda(),"cuda").item() if block["module"] in plan["stacks"]
-                         else shared_input_global_scale(raw.tolist(),roster))
-            for n in roster:
-                input_globals[n] = operative
-                maxima[n] = contract.input_global_scale_from_max_abs(1.0) / operative
+        input_globals = source_activation_scales(plan, block, read_tensors(base, spec["input_scales"]), "cuda")
+        maxima = {n: contract.input_global_scale_from_max_abs(1.0) / scale for n, scale in input_globals.items()}
     calibration = read_pin(base, spec["calibration"])
     from .tensor_digests import token_ids_int32_sha256
     require(calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit) and calibration["fit_tokens"] == fit.numel(),
@@ -278,7 +296,7 @@ def stage1(spec, base, output):
             if fmt in static:
                 cells[name][fmt].update(input_scales_sha256=spec["input_scales"]["sha256"],
                                         input_global_scale=input_globals[name])
-        cost = dict(per_unit=cells, sequences_with_gradient=seen, total_seqs=len(fit), seq_len=fit.shape[1],
+        cost = dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"], per_unit=cells, sequences_with_gradient=seen, total_seqs=len(fit), seq_len=fit.shape[1],
             k_probes=spec["k_probes"], seed_base=spec["seed_base"], fit_ids_sha256=spec["fit_ids"]["sha256"],
             weights_sha256=next(iter(source_files.values())) if len(source_files)==1 else codec.sha256(source_files),
             routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope="all", temperature=1.0,

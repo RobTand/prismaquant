@@ -56,6 +56,8 @@ def wire_shard(spec, base, output, *, device="cuda"):
     require(all(activation.provenance[k] == calibration[k] for k in ("text_sha256", "fit_ids_sha256", "fit_tokens")),
             "wire capture and native calibration differ")
     source = Path(plan["model"])
+    from .pact_campaign_io import loader_inventory
+    loader_inventory(source, readonly=True)
     model = campaign_json((source/"config.json").read_bytes())
     source_map = campaign_source(plan, spec, base, output)["tensors"]
     partitions = defaultdict(list)

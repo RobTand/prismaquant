@@ -25664,6 +25664,13 @@ Each priced projection must receive a nonzero cotangent in the fit population. T
 Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.
 Body preparation authenticates the source config, index and shards. The exporter checks the complete mounted body and the dtype, shape and SHA-256 of each passthrough tensor. Stage 2 and Stage 4 use the safetensors loader and compare its full file inventory with the authenticated inventory. Native capture verifies the read-only checkpoint and row replica before loading the teacher. Prepared export bodies and served checkpoints have read-only file mounts. Stage 4 requires the plan that Stage 2 measured. It binds the teacher-logit index to the scope, runs the selected workload on its gate batch and context coordinates, and checks each rank's dispatch. Stage 5 checks every quantized role, including fixed frames, before accepting a flat control. Shipcard closure compares both checkpoint weight-content digests with the served arms. Static activation costs carry the scale input digest and the operative dense or routed group scale.
 
+Stage 1 pins its teacher plan in each B2 file. It uses the producer's checkpoint donor names for activation scales.
+Only a candidate with a static activation contract uses the calibration maximum. Pricing and Stage 4 compare the dense or routed operative scales.
+Native loading uses the plan's row replica only during construction. Wire production and arm export check source mounts before reading weights.
+Each new promotion receipt binds the measured workload coordinates and launches by phase, rank and operator.
+Stage 5 reconstructs this evidence from the frontier, served manifest and Stage 2 protocol before admission.
+Only the archived Wave 2C recipe, including its input and output pins, can replay earlier receipts.
+
 The LFM2 MoE profile declares the first routed layer at checkpoint index 2.
 The Wave 2C checkpoint has 24 layers and 32 top-4 experts in each routed layer.
 The recorded block objective supplies no layer-band width or TP cut.
@@ -25693,6 +25700,12 @@ mounts present flat, read-only regular files to the native loader. Pin the view'
 descriptor binds the index, configuration and every shard at its checkpoint name.
 For a quantized body, `arm-view` reads the exporter's pinned `export_binding`.
 This also covers a single exported shard without an index.
+
+A uniform Stage 2 measurement writes `execution_order.json` with its manifest digest and each rank's census and trial pins.
+Pass this file as `execution_order`, with `plan_inputs` and `topology`, to plan mixed placements.
+The planner checks each phase and draw against the same physical order. A uniform single-choice bootstrap needs only the topology.
+Whole-forward draws use two model-boundary CUDA events. Joined and left draws also time each operator.
+For text inputs, each configured M-RoPE position channel restarts at zero for each request.
 
 For Stage 2, `placements` expands each arm's cyclic `pattern` of menu indices
 or format tags in runs of `run_length` adjacent blocks. The block menu supplies

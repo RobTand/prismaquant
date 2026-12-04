@@ -9,10 +9,45 @@ from .pact_campaign_io import SPARK_PLACEMENT, placement_layout, qualified_image
 from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
 
 
+def execution_order(spec, base, roster):
+    ref = spec["execution_order"]
+    proof = read_pin(base, ref)
+    root = pin(base, ref).path.parent
+    plan = read_pin(base, spec["plan_inputs"])
+    ranks = proof["ranks"]
+    require(plan["topology_sha256"] == spec["topology"]["sha256"] and len(ranks) == plan["tensor_parallel"] > 0,
+            "execution order has different topology or rank count")
+    order = None
+    measurement = None
+    for rank, files in enumerate(ranks):
+        census = read_pin(root, files["census"])
+        trials = read_pin(root, files["trials"])
+        inputs = census["measurement"]
+        require(census["rank"] == rank and census["placement"]["layout"] == "uniform"
+                and census["checkpoint_manifest_sha256"] == proof["manifest_sha256"]
+                and trials["census_sha256"] == files["census"]["sha256"]
+                and trials["measurement"] == inputs and inputs["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+                and inputs["split"] == "fit" and measurement in (None, inputs), "different execution order census")
+        measurement = inputs
+        draws = trials["rows"]
+        expected = [(p, i) for p in inputs["phases"] for i in range(inputs["reps"])]
+        require(draws and sorted((r["phase"], r["rep"]) for r in draws) == sorted(expected),
+                "incomplete execution order trials")
+        for row in draws:
+            trace = row["order"]
+            require(order in (None, trace) and len(trace) == len(roster) and set(trace) == roster,
+                    "execution order differs across draws or from topology")
+            order = trace
+    return order
+
+
 def plan_placements(spec, base, output):
     """Expand cyclic runs of menu choices into complete Stage 2 assignments."""
     topology = read_pin(base, spec["topology"])
     blocks = topology["blocks"]
+    if "execution_order" in spec:
+        by_name = {b["module"]: b for b in blocks}
+        blocks = [by_name[m] for m in execution_order(spec, base, by_name.keys())]
     arms = {}
     for name, policy in spec["arms"].items():
         campaign_label(name)
@@ -21,6 +56,8 @@ def plan_placements(spec, base, output):
         require(pattern and type(width) is int and width > 0, "empty placement or invalid run length")
         layout = policy["layout"]
         require(layout in ("uniform", "blocked", "alternating"), "unknown placement")
+        require("execution_order" in spec or layout == "uniform" and len(set(pattern)) == 1,
+                "mixed placement layout needs the measured execution order")
         assignment, families = {}, []
         for i, block in enumerate(blocks):
             choice = pattern[(i // width) % len(pattern)]
@@ -183,7 +220,8 @@ def join_stage1(spec, base, output):
                 catalog.setdefault(fmt, {})[n] = record
         if shard["block"] not in plan["fixed_members"]:
             cost = read_pin(root, shard["sensitivity"])
-            require(roster == cost["per_unit"].keys(), "wrong B2 sensitivity roster")
+            require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == cost["per_unit"].keys(),
+                    "wrong B2 sensitivity plan or roster")
             sensitivity.append(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path)))
 
     require(seen == units.keys() and all(all(n in catalog[f] for f in fmts) for n, fmts in units.items()),
