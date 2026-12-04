@@ -25714,6 +25714,7 @@ Use `--pact-goal frontier --pact-max-loss-rel R` to select the lowest workload t
 The rule breaks latency ties by the canonical optimum order. Both solver backends use this rule after the exact search.
 The frontier's `latency_selection` records the rational budget, both point IDs, and the changes in loss ticks, workload ticks, and wire bytes.
 Replay uses the original budget and verifies the complete frontier bytes. A stopped search supplies no selection.
+GB10 served A/B qualification remains pending for #5792. No measured speed improvement is claimed.
 
 The results distinguish a complete solution, infeasibility, missing coverage and a search limit. A limit returns no points.
 The default limits allow 100,000 retained states and 8,000,000 transitions across menu construction, family-set coverage and search.
@@ -25791,7 +25792,9 @@ The binder counts them once across all phases and blocks.
 `build_physical_schedule` requires measured `b2_losses`, exact whole-module `wire_bytes`, and `isolated_phase_ms` for each applicable option.
 It refuses missing prices. It charges each module's frame once across TP ranks.
 Record single-token decode batches as separate receipt phases with `M` equal to `batch_size`, for example B1, B4 and B8. Give each reader a positive isolated time for each of those phases.
-Set `--pact-objective workload_ms` and use the pinned workload's `[M, count]` pairs and denominator to weight the batches. The binder joins each active `M` to one receipt phase and applies the exact rational weights to the signed phase totals.
+For multiple decode batches, set `--pact-objective workload_ms` and `"decode_only": true` in the pinned workload JSON.
+The binder requires a single receipt phase with `M` equal to the decode batch size for each active `[M, count]` pair.
+It applies the exact rational weights to the signed phase totals. The `decode_ms` objective always requires decode coordinates.
 Latency-aware selection requires positive timing prices for every active phase and lane.
 It binds shards by rank, module, family, and reference rungs and checks role order.
 For a shared-input site, it expands a single rank-0 reader list across participating ranks.
@@ -26062,11 +26065,15 @@ rows without a surrogate), and leave-one-out kneedle stability.
 `--mode latency-constrained --max-itl-p50-ms T` selects the lowest measured KL within an ITL cap.
 `--mode best-tok-per-j --max-kl-delta D` selects the highest measured decode tokens per joule within an absolute KL increase of `D` from the best tail-admitted KL score.
 Either mode can apply both bounds. It considers rows that pass the tail veto even when the KL/bpp envelope omits them.
-The selected row records the bounds and the KL reference. The selection requires the measurements that its bounds and objective use. Compare rows from the same served workload.
+Before the tail veto or KL comparison, the selector verifies each assignment identity and requires a common decode workload.
+Use `--decode-workload B8` to require a specific decode batch. The selected row records the workload, the bounds, and the KL reference.
 For promoted PACT v2 rows, these measurements and the whole-model counts come from the pinned served validation receipt.
 
 The selector reports `quantizable_bpp` alongside the existing `bpp` over the quantizable body (Principle 7).
 It reports `whole_model_disk_bpp` and `whole_model_resident_bpp` as eight times each explicit whole-model byte count divided by `total_unique_params`.
+Whole-model totals must cover the recorded wire bytes, reconciled resident rank bytes, and quantizable parameters.
+An explicit whole-model rank breakdown must sum to the resident total. The fixed resident floor counts only bytes outside the reconciled ranks.
+When the receipt lists unquantizable parameters, the total counts each unique parameter once, including tied embeddings.
 If an input count is absent, the corresponding bpp is null and its reason names the missing count. The selector uses the whole-artifact upper bound only for disk-budget selection.
 
 **Tail veto** (D1, 2026-07-30) — **DEFAULT-ON, contract statistic `kl_max`** (ruled by Robert

@@ -58,7 +58,15 @@ def _selector_args(validation, layer_config, assignment, summary, *options, mode
     ]
 
 
-def _sat_results(stderr):
+def _with_verified_allocations(tmp_path, rows):
+    assignment = {"model.layers.0.mlp.down_proj": "NVFP4"}
+    path = tmp_path / "allocation.json"
+    path.write_text(json.dumps({"assignment": assignment}))
+    return [row | dict(path=str(path), label=row.get("label", Path(row["path"]).stem),
+                       assignment_sha256=assignment_serialization_sha256(assignment)) for row in rows]
+
+
+def _sat_results(tmp_path, stderr):
     # flat tail (6.0..8.0 within noise of asymptote), decreasing before it
     rows = [(4.5, 0.10), (5.0, 0.06), (6.0, 0.030), (7.0, 0.029), (8.0, 0.028)]
     out = []
@@ -68,7 +76,7 @@ def _sat_results(stderr):
         if stderr is not None:
             r["kl_stderr"] = stderr
         out.append(r)
-    return out
+    return _with_verified_allocations(tmp_path, out)
 
 
 def test_cli_help_renders_literal_percent(capsys):
@@ -81,36 +89,36 @@ def test_cli_help_renders_literal_percent(capsys):
     assert "95%%" not in help_text
 
 
-def test_saturation_mode_picks_bstar_with_real_stderr():
+def test_saturation_mode_picks_bstar_with_real_stderr(tmp_path):
     sel, frontier = select_frontier_point(
-        _sat_results(3e-3), mode="saturation", sat_z=2.0)
+        _sat_results(tmp_path, 3e-3), mode="saturation", sat_z=2.0)
     assert sel["bpp"] == 6.0   # 6/7/8 indistinguishable within the band -> B*=6
     idx, sat = _saturation_pick(frontier, 2.0)
     assert sat["no_noise_floor"] is False
     assert frontier[idx]["bpp"] == 6.0
 
 
-def test_saturation_mode_zero_stderr_flags_no_noise_floor():
+def test_saturation_mode_zero_stderr_flags_no_noise_floor(tmp_path):
     sel, frontier = select_frontier_point(
-        _sat_results(0.0), mode="saturation", sat_z=2.0)
+        _sat_results(tmp_path, 0.0), mode="saturation", sat_z=2.0)
     assert sel["bpp"] == 8.0   # band collapses -> densest asymptote (most bits)
     _idx, sat = _saturation_pick(frontier, 2.0)
     assert sat["no_noise_floor"] is True
 
 
-def test_saturation_mode_missing_stderr_key_is_no_noise_floor():
+def test_saturation_mode_missing_stderr_key_is_no_noise_floor(tmp_path):
     # rows entirely lacking kl_stderr must not KeyError; treated as 0 stderr.
     sel, frontier = select_frontier_point(
-        _sat_results(None), mode="saturation", sat_z=2.0)
+        _sat_results(tmp_path, None), mode="saturation", sat_z=2.0)
     _idx, sat = _saturation_pick(frontier, 2.0)
     assert sat["no_noise_floor"] is True
     assert sel["bpp"] == 8.0
 
 
-def test_saturation_single_point_frontier_does_not_crash():
+def test_saturation_single_point_frontier_does_not_crash(tmp_path):
     res = [{"label": "only", "path": "/x/only.json", "bpp": 6.0,
             "last_token_kl": 0.03, "kl_stderr": 1e-3}]
-    sel, frontier = select_frontier_point(res, mode="saturation", sat_z=2.0)
+    sel, frontier = select_frontier_point(_with_verified_allocations(tmp_path, res), mode="saturation", sat_z=2.0)
     assert sel["bpp"] == 6.0 and len(frontier) == 1
 
 
@@ -138,34 +146,35 @@ def test_measured_rows_keep_dominated_points_for_diagnostics():
     assert [row["label"] for row in measured_frontier(results)] == ["a", "c"]
 
 
-def test_select_frontier_best_kl():
+def test_select_frontier_best_kl(tmp_path):
     results = [
         {"label": "a", "path": "a.json", "bpp": 4.5, "last_token_kl": 0.20},
         {"label": "b", "path": "b.json", "bpp": 5.0, "last_token_kl": 0.10},
         {"label": "c", "path": "c.json", "bpp": 5.5, "last_token_kl": 0.11},
     ]
 
-    selected, frontier = select_frontier_point(results, mode="best-kl")
+    selected, frontier = select_frontier_point(_with_verified_allocations(tmp_path, results), mode="best-kl")
 
     assert selected["label"] == "b"
     assert [row["label"] for row in frontier] == ["a", "b"]
 
 
-def _budget_rows(*points):
-    return [
+def _budget_rows(tmp_path, *points):
+    return _with_verified_allocations(tmp_path, [
         {"label": str(bpp), "path": f"{bpp}.json", "bpp": bpp, "kl": kl,
          "artifact_bytes": size, "artifact_byte_scope": (
              "selection_upper_bound_tensor_payload_plus_operator_non_tensor_reserve"
          )}
         for bpp, kl, size in points
-    ]
+    ])
 
 
-def test_decode_modes_keep_fast_rows_outside_the_kl_envelope():
+def test_decode_modes_keep_fast_rows_outside_the_kl_envelope(tmp_path):
     rows = [dict(label="slow", path="slow.json", bpp=4, kl=.03, kl_max=.1, itl_p50_ms=27, decode_tok_per_j=6),
             dict(label="fast", path="fast.json", bpp=5, kl=.031, kl_max=.09, itl_p50_ms=21, decode_tok_per_j=13),
             dict(label="bad-tail", path="tail.json", bpp=6, kl=.031, kl_max=.2, itl_p50_ms=10, decode_tok_per_j=20),
             dict(label="bad-kl", path="kl.json", bpp=7, kl=.15, kl_max=.08, itl_p50_ms=10, decode_tok_per_j=25)]
+    rows = _with_verified_allocations(tmp_path, [row | {"decode_workload": "B8"} for row in rows])
     assert select_frontier_point(rows, mode="best-kl")[0]["label"] == "slow"
     for mode in ("latency-constrained", "best-tok-per-j"):
         vetoed = []
@@ -176,17 +185,40 @@ def test_decode_modes_keep_fast_rows_outside_the_kl_envelope():
         assert [(r["label"], r["veto_reason"]) for r in vetoed] == [("bad-tail", "tail_regression")]
         decision = selected["decode_selection"]
         assert decision["best_kl_label"] == "slow" and decision["delta_kl"] == pytest.approx(.001)
-        assert decision["eligible_count"] == 1
+        assert decision["eligible_count"] == 1 and decision["decode_workload"] == "B8"
     with pytest.raises(ValueError, match="no measured allocation fits"):
         select_frontier_point(rows[:2], mode="latency-constrained", max_itl_p50_ms=23, max_kl_delta=0)
 
 
 @pytest.mark.parametrize(("timing", "reason"), [(None, "requires measured itl_p50_ms"), (0, "must be finite and positive"),
                                                (float("inf"), "must be finite and positive")])
-def test_latency_cap_refuses_missing_or_invalid_metrics(timing, reason):
-    row = dict(path="allocation.json", bpp=4, kl=.1, itl_p50_ms=timing)
+def test_latency_cap_refuses_missing_or_invalid_metrics(tmp_path, timing, reason):
+    rows = _with_verified_allocations(tmp_path, [dict(path="allocation.json", bpp=4, kl=.1, itl_p50_ms=timing,
+                                                     decode_workload="B8")])
     with pytest.raises(ValueError, match=reason):
-        select_frontier_point([row], mode="latency-constrained", max_itl_p50_ms=23)
+        select_frontier_point(rows, mode="latency-constrained", max_itl_p50_ms=23)
+
+
+@pytest.mark.parametrize("mode", ["latency-constrained", "best-tok-per-j", "best-kl"])
+@pytest.mark.parametrize("scope", [None, "B1"])
+def test_comparison_scope_precedes_tail_veto(tmp_path, mode, scope):
+    rows = _with_verified_allocations(tmp_path, [
+        dict(path="slow.json", bpp=4, kl=.03, kl_max=.1, decode_workload="B8", decode_tok_per_j=7, itl_p50_ms=20),
+        dict(path="fast.json", bpp=5, kl=.01, kl_max=.2, decode_workload=scope)
+        | (dict(decode_tok_per_j=40, itl_p50_ms=3) if scope else {}),
+    ])
+    options = dict(mode=mode, tail_veto="kl_max", decode_workload="B8")
+    if mode != "best-kl":
+        options.update(max_itl_p50_ms=25, max_kl_delta=.03)
+    vetoed = []
+    with pytest.raises(ValueError, match="one common decode_workload"):
+        select_frontier_point(rows, vetoed=vetoed, **options)
+    assert vetoed == []
+    rows[1]["decode_workload"] = "B8"
+    assert select_frontier_point(rows, vetoed=vetoed, **options)[0]["label"] == "slow"
+    assert [row["label"] for row in vetoed] == ["fast"]
+    with pytest.raises(ValueError, match="does not match requested B1"):
+        select_frontier_point(rows, **(options | {"decode_workload": "B1"}))
 
 
 def test_whole_model_bpp_requires_explicit_totals(tmp_path):
@@ -200,8 +232,24 @@ def test_whole_model_bpp_requires_explicit_totals(tmp_path):
     assert measured["whole_model_resident_bpp_reason"] == "missing total_resident_bytes"
 
 
-def test_budget_filters_bytes_before_kl_envelope():
-    rows = _budget_rows((4, 1, 101), (5, 2, 100))
+@pytest.mark.parametrize(("counts", "error"), [
+    ({"total_resident_bytes": 59}, "reconciled rank sum"),
+    ({"total_disk_bytes": 39}, "below wire_bytes"),
+    ({"total_unique_params": 79}, "below quantizable_params"),
+])
+def test_selector_checks_legacy_totals_against_model_accounting(tmp_path, counts, error):
+    artifact = tmp_path / "artifact.json"
+    artifact.write_text(json.dumps(dict(resident_by_rank=[40, 20], wire_bytes=40)))
+    row = dict(path=str(artifact), bpp=4.25, kl=.03, bpp_quantizable_params=80)
+    totals = dict(total_resident_bytes=60, total_disk_bytes=40, total_unique_params=80)
+    measured, = measured_rows([row | totals])
+    assert measured["whole_model_disk_bpp"] == 4 and measured["whole_model_resident_bpp"] == 6
+    with pytest.raises(ValueError, match=error):
+        measured_rows([row | totals | counts])
+
+
+def test_budget_filters_bytes_before_kl_envelope(tmp_path):
+    rows = _budget_rows(tmp_path, (4, 1, 101), (5, 2, 100))
 
     selected, frontier = select_frontier_point(rows, mode="budget", budget_bytes=100)
 
@@ -209,8 +257,8 @@ def test_budget_filters_bytes_before_kl_envelope():
     assert [row["artifact_bytes"] for row in frontier] == [100]
 
 
-def test_budget_filters_bytes_before_tail_veto():
-    rows = _budget_rows((4, 2, 101), (5, 1, 100))
+def test_budget_filters_bytes_before_tail_veto(tmp_path):
+    rows = _budget_rows(tmp_path, (4, 2, 101), (5, 1, 100))
     rows[0]["kl_max"], rows[1]["kl_max"] = 3, 4
 
     selected, frontier = select_frontier_point(
@@ -221,9 +269,9 @@ def test_budget_filters_bytes_before_tail_veto():
     assert [row["artifact_bytes"] for row in frontier] == [100]
 
 
-def test_budget_compares_large_byte_counts_exactly():
+def test_budget_compares_large_byte_counts_exactly(tmp_path):
     cap = 2**53
-    rows = _budget_rows((4, 2, cap), (5, 1, cap + 1))
+    rows = _budget_rows(tmp_path, (4, 2, cap), (5, 1, cap + 1))
 
     selected, frontier = select_frontier_point(rows, mode="budget", budget_bytes=cap)
 
@@ -231,8 +279,8 @@ def test_budget_compares_large_byte_counts_exactly():
     assert [row["artifact_bytes"] for row in frontier] == [cap]
 
 
-def test_budget_zero_noise_floor_keeps_strict_kl_improvement():
-    rows = _budget_rows((4, 1, 99), (5, 1 - 5e-13, 100))
+def test_budget_zero_noise_floor_keeps_strict_kl_improvement(tmp_path):
+    rows = _budget_rows(tmp_path, (4, 1, 99), (5, 1 - 5e-13, 100))
 
     selected, frontier = select_frontier_point(
         rows, mode="budget", budget_bytes=100, kl_noise_floor=0,
@@ -252,9 +300,9 @@ def test_budget_zero_noise_floor_keeps_strict_kl_improvement():
     (1, 1.0, "unpriced"),
     (1, "1", "unpriced"),
 ])
-def test_budget_requires_integer_caps_and_row_bytes(cap, size, error):
+def test_budget_requires_integer_caps_and_row_bytes(tmp_path, cap, size, error):
     with pytest.raises(ValueError, match=error):
-        select_frontier_point(_budget_rows((4, 1, size)), mode="budget", budget_bytes=cap)
+        select_frontier_point(_budget_rows(tmp_path, (4, 1, size)), mode="budget", budget_bytes=cap)
 
 
 def test_measured_frontier_can_use_ucb_metric():
@@ -1118,12 +1166,12 @@ def test_measured_rows_pass_through_tail_columns():
     assert row["nll_p99"] == 3.0
 
 
-def test_select_frontier_point_threads_the_veto():
-    results = [
+def test_select_frontier_point_threads_the_veto(tmp_path):
+    results = _with_verified_allocations(tmp_path, [
         {"label": r["label"], "path": f"{r['label']}.json", "bpp": r["bpp"],
          "last_token_kl": r["kl"], "kl_p99": r["kl_p99"]}
         for r in _tail_rows()
-    ]
+    ])
     vetoed = []
     selected, frontier = select_frontier_point(
         results, mode="best-kl", tail_veto="kl_p99", vetoed=vetoed)

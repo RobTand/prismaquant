@@ -46,8 +46,11 @@ class WorkloadSpec:
     unit: str
     denominator: int
     phases: tuple[tuple[int, int], ...]
+    decode_only: bool = False
 
     def __post_init__(self):
+        if type(self.decode_only) is not bool:
+            raise ValueError("workload decode_only must be a boolean")
         if self.unit not in ("request", "step", "token") or type(self.denominator) is not int or self.denominator <= 0:
             raise ValueError("workload requires a unit and a positive integer denominator")
         if not isinstance(self.phases, (tuple, list)) or any(
@@ -67,13 +70,14 @@ class WorkloadSpec:
 
 
 def load_workload_spec(path, *, expected_sha256) -> WorkloadSpec:
-    raw = PinnedFile(path, expected_sha256).read_json()
-    Contract().exact_mapping(raw, keys={"unit", "denominator", "phases"}, where="workload")
+    check = Contract()
+    raw = check.mapping(PinnedFile(path, expected_sha256).read_json(), where="workload")
+    check.exact_mapping(raw, keys={"unit", "denominator", "phases"} | (raw.keys() & {"decode_only"}), where="workload")
     return WorkloadSpec(**raw)
 
 
 def decode_workload(m=1) -> WorkloadSpec:
-    return WorkloadSpec("step", 1, ((m, 1),))
+    return WorkloadSpec("step", 1, ((m, 1),), decode_only=True)
 
 
 def prefill_workload(m) -> WorkloadSpec:
@@ -207,7 +211,8 @@ class WorkloadCaps:
 def _active_labels(receipt, workload):
     labels = []
     for m, _ in workload.active:
-        matches = [name for name, phase in receipt.scope.phases.items() if phase.M == m]
+        matches = [name for name, phase in receipt.scope.phases.items() if phase.M == m
+                   and (not workload.decode_only or phase.single_token_decode and name.lower() != "prefill")]
         coverage.require(len(matches) == 1, f"M={m} requires exactly one attested phase, found {matches}")
         labels.extend(matches)
     return tuple(labels)
@@ -577,6 +582,8 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
     weights = spec.active
     if objective != "workload_ms" and (len(weights) != 1 or weights[0][1] != 1):
         raise ValueError(f"{objective} requires one phase with unit weight")
+    if objective == "decode_ms":
+        spec = replace(spec, decode_only=True)
     binding = None
     try:
         binding = _bind_problem(prices, bound, spec, caps, require_positive_times=bool(selection))
@@ -592,6 +599,8 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         selection.update(selected_point_id=selected_point_id, pure_loss_point_id=baseline["point_id"],
                          **{f"delta_{k}": selected[k] - baseline[k] for k in ("loss", "workload_ticks", "wire_bytes")})
     workload_spec = asdict(spec)
+    if objective == "decode_ms" or not spec.decode_only:
+        del workload_spec["decode_only"]
     document = canonical_json(dict(
         schema=SCHEMA, objective=objective, goal=goal, status=result.status, complete=result.complete,
         selection_status="proposal", time_claim="operator_sum_proposal", research_only=True,

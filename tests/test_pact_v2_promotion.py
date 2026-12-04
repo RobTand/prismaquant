@@ -11,6 +11,7 @@ from prismaquant import pact_v2_promotion as promotion
 from prismaquant import select_validated_frontier as selector
 from prismaquant import tessera_export_lane as exporter
 from prismaquant import validate_assignments_kl as validator
+from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import prefill_frontier_replay_claim
 from prismaquant.tessera_serving_scope import ServingTarget
 
@@ -130,8 +131,12 @@ def test_served_metrics_reach_saturation_and_r9(tmp_path, served, replayed):
                        **{PIN: _sha(args["served_validation_receipt"].read_bytes())}, **METRICS)
     measured, = selector.measured_rows([row | {"last_token_kl": 0, "bpp": 1, "kl_max": .01}])
     assert {k: measured[k] for k in METRICS} == METRICS
-    rows = [row, dict(label="tail-loss", path=str(tmp_path / "tail.json"), bpp=5, kl=.028, kl_max=.60),
-            dict(label="control", path=str(tmp_path / "control.json"), bpp=6.5, kl=.030, kl_stderr=.002, kl_max=.14)]
+    legacy_path = tmp_path / "legacy.json"
+    legacy = {"model.legacy": "BF16"}
+    legacy_path.write_bytes(_canonical(legacy))
+    identity = dict(path=str(legacy_path), assignment_sha256=assignment_serialization_sha256(legacy))
+    rows = [row, dict(label="tail-loss", bpp=5, kl=.028, kl_max=.60, **identity),
+            dict(label="control", bpp=6.5, kl=.030, kl_stderr=.002, kl_max=.14, **identity)]
     expected = ["served", "control"]
     assert [r["label"] for r in selector.measured_frontier(rows, tail_veto="kl_max")] == expected
     selected, frontier = selector.select_frontier_point(rows, mode="saturation", tail_veto="kl_max")
@@ -149,13 +154,15 @@ def _selection_args(tmp_path, *rows):
 
 def test_decode_and_whole_model_reporting_use_the_pinned_served_receipt(tmp_path, served):
     proposal, receipt, frontier = served
-    observations = dict(itl_p50_ms=21.0, itl_p95_ms=25.0, decode_tok_s=381.0, decode_tok_per_j=13.25,
-                        total_unique_params=400, total_disk_bytes=280, total_resident_bytes=330)
+    observations = dict(decode_workload="B8", itl_p50_ms=21.0, itl_p95_ms=25.0, decode_tok_s=381.0, decode_tok_per_j=13.25,
+                        total_unique_params=400, quantizable_params=290, unquantizable_unique_params=110,
+                        wire_bytes=149, total_disk_bytes=280, total_resident_bytes=330,
+                        whole_model_resident_by_rank=[200, 130], fixed_resident_bytes=130)
     args = _write_inputs(tmp_path, proposal, receipt | observations, frontier)
     promotion.admit_served_pact_v2_proposal(**args)
     row = _frontier_row(args)
-    forged = row | dict(itl_p50_ms=1.0, decode_tok_per_j=1000.0, total_unique_params=1)
-    cli = _selection_args(tmp_path, forged) + ["--mode", "best-tok-per-j", "--max-kl-delta", "0"]
+    forged = row | dict(decode_workload="B1", itl_p50_ms=1.0, decode_tok_per_j=1000.0, total_unique_params=1)
+    cli = _selection_args(tmp_path, forged) + ["--mode", "best-tok-per-j", "--max-kl-delta", "0", "--decode-workload", "B8"]
     assert selector.main(cli) == 0
     for name in ("assignment.json", "summary.json"):
         selected = json.loads((tmp_path / name).read_bytes())["selected"]
@@ -163,6 +170,7 @@ def test_decode_and_whole_model_reporting_use_the_pinned_served_receipt(tmp_path
         assert selected["quantizable_bpp"] == selected["bpp"] == 4.25
         assert selected["whole_model_disk_bpp"] == 5.6
         assert selected["whole_model_resident_bpp"] == 6.6
+        assert selected["decode_selection"]["decode_workload"] == "B8"
 
     with pytest.raises(ValueError, match=REFUSAL):
         selector.select_frontier_point([row | {"path": str(args["proposal_config"])}],
@@ -173,6 +181,27 @@ def test_decode_and_whole_model_reporting_use_the_pinned_served_receipt(tmp_path
     with pytest.raises(ValueError, match=REFUSAL) as failure:
         selector.select_frontier_point([row], mode="best-tok-per-j", max_kl_delta=0)
     assert "admitted metadata differs" in str(failure.value.__cause__)
+
+
+@pytest.mark.parametrize(("observations", "error"), [
+    ({"itl_p50_ms": 21}, "decode_workload"),
+    ({"decode_tok_per_j": 13}, "decode_workload"),
+    ({"decode_workload": "B08", "itl_p50_ms": 21}, "decode_workload"),
+    ({"total_resident_bytes": 199}, "reconciled rank sum"),
+    ({"total_disk_bytes": 148}, "below wire_bytes"),
+    ({"total_unique_params": 399, "quantizable_params": 400}, "below quantizable_params"),
+    ({"total_unique_params": 401, "quantizable_params": 300, "unquantizable_unique_params": 100},
+     "plus unquantizable_unique_params"),
+    ({"total_resident_bytes": 220, "whole_model_resident_by_rank": [130, 80]}, "whole-model rank sum"),
+    ({"total_resident_bytes": 220, "whole_model_resident_by_rank": [110, 110]}, "reconciled rank census"),
+    ({"total_resident_bytes": 220, "fixed_resident_bytes": 19}, "plus the fixed floor"),
+])
+def test_promotion_refuses_unscoped_metrics_and_contradictory_totals(tmp_path, served, observations, error):
+    proposal, receipt, frontier = served
+    args = _write_inputs(tmp_path, proposal, receipt | observations, frontier)
+    with pytest.raises(ValueError, match=error):
+        promotion.admit_served_pact_v2_proposal(**args)
+    assert not args["output"].exists()
 
 
 def _preflight_fixture(tmp_path, monkeypatch, names):
@@ -521,21 +550,22 @@ def test_bare_replay_standing_cannot_be_stripped(tmp_path, replay):
             select([stripped])
 
 
-def test_legacy_emission_checks_a_source_that_appears_after_ranking(tmp_path, served, monkeypatch):
-    proposal, receipt, _ = served
-    path = tmp_path / "late.json"
-    row = {"path": str(path), "assignment_sha256": receipt["assignment_sha256"], **METRICS}
-    rank = selector._select_measured_frontier
-
-    def publish_after_ranking(*args, **kwargs):
-        point, frontier = rank(*args, **kwargs)
-        assert point["path"] == str(path) and not path.exists()
-        path.write_bytes(_canonical(proposal))
-        return point, frontier
-
-    monkeypatch.setattr(selector, "_select_measured_frontier", publish_after_ranking)
-    with pytest.raises(ValueError, match=REFUSAL):
-        selector.main(_selection_args(tmp_path, row))
+def test_unreadable_legacy_row_cannot_set_the_kl_budget(tmp_path):
+    path = tmp_path / "verified.json"
+    assignment = {"model.legacy": "BF16"}
+    path.write_bytes(_canonical(assignment))
+    valid = dict(path=str(path), assignment_sha256=assignment_serialization_sha256(assignment),
+                 bpp=8, kl=.1, decode_workload="B8", decode_tok_per_j=20, kl_max=.2)
+    low = dict(path=str(tmp_path / "unreadable.json"), bpp=4, kl=.001, decode_workload="B8",
+               decode_tok_per_j=5, kl_max=.1)
+    options = dict(mode="best-tok-per-j", max_kl_delta=.01, tail_veto="kl_max")
+    assert selector.select_frontier_point([valid], **options)[0]["label"] == "verified"
+    vetoed = []
+    with pytest.raises(ValueError, match="requires a readable assignment"):
+        selector.select_frontier_point([low, valid], vetoed=vetoed, **options)
+    assert vetoed == []
+    with pytest.raises(ValueError, match="requires a readable assignment"):
+        selector.main(_selection_args(tmp_path, low, valid) + ["--mode", "best-tok-per-j", "--max-kl-delta", ".01"])
     assert not (tmp_path / "chosen.json").exists() and not (tmp_path / "assignment.json").exists()
 
 

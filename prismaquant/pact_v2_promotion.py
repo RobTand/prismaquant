@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -37,7 +38,9 @@ _TAIL_FIELDS = frozenset({"kl_p95", "kl_p99", "kl_max"})
 _METRICS = {"bpp": "payload_bpp", "kl": "full_vocab_kl_mean", "kl_stderr": "full_vocab_kl_stderr", "ppl": "ppl"}
 DECODE_METRICS = ("itl_p50_ms", "itl_p95_ms", "decode_tok_s", "decode_tok_per_j")
 WHOLE_MODEL_COUNTS = ("total_unique_params", "total_disk_bytes", "total_resident_bytes")
-_OPTIONAL_METRICS = frozenset(DECODE_METRICS + WHOLE_MODEL_COUNTS)
+ACCOUNTING_COUNTS = ("wire_bytes", "quantizable_params", "unquantizable_unique_params", "fixed_resident_bytes")
+ACCOUNTING_FIELDS = (*WHOLE_MODEL_COUNTS, *ACCOUNTING_COUNTS, "whole_model_resident_by_rank")
+_OPTIONAL_METRICS = frozenset((*DECODE_METRICS, "decode_workload", *ACCOUNTING_FIELDS))
 _check = Contract(prefix="PACT v2 served validation: ")
 
 
@@ -63,16 +66,55 @@ def _receipt_metric(value, where: str, *, positive: bool = False) -> float:
 
 
 def _validation_rank_bytes(value, where: str) -> tuple[int, ...]:
-    _check.require(isinstance(value, list) and value, f"{where} must contain bytes for each rank")
+    _check.require(isinstance(value, (list, tuple)) and value, f"{where} must contain bytes for each rank")
     return tuple(_receipt_count(n, f"{where}[{rank}]") for rank, n in enumerate(value))
 
 
-def frontier_observations(payload: Mapping) -> dict[str, int | float]:
+def canonical_decode_workload(value: object) -> str:
+    _check.require(isinstance(value, str) and re.fullmatch(r"B[1-9][0-9]*", value) is not None,
+                   "decode_workload must be a canonical batch key such as B8")
+    return value
+
+
+def frontier_observations(payload: Mapping, *, resident_by_rank=None) -> dict:
     """Validate the optional, explicitly scoped serving metrics and model counts."""
-    observed = {name: _receipt_metric(payload[name], name, positive=True) for name in DECODE_METRICS if name in payload}
+    observed: dict = {name: _receipt_metric(payload[name], name, positive=True) for name in DECODE_METRICS if name in payload}
     if "itl_p50_ms" in observed and "itl_p95_ms" in observed:
         _check.require(observed["itl_p50_ms"] <= observed["itl_p95_ms"], "requires itl_p50_ms <= itl_p95_ms")
-    return observed | {name: _receipt_count(payload[name], name, minimum=1) for name in WHOLE_MODEL_COUNTS if name in payload}
+    if observed or "decode_workload" in payload:
+        observed["decode_workload"] = canonical_decode_workload(payload.get("decode_workload"))
+    for name in (*WHOLE_MODEL_COUNTS, *ACCOUNTING_COUNTS):
+        if name in payload:
+            observed[name] = _receipt_count(payload[name], name, minimum=int(name in WHOLE_MODEL_COUNTS))
+    total = observed.get("total_resident_bytes")
+    if resident_by_rank is not None:
+        resident_by_rank = _validation_rank_bytes(resident_by_rank, "resident_by_rank")
+    reconciled = sum(resident_by_rank) if resident_by_rank is not None else None
+    if total is not None and reconciled is not None:
+        _check.require(total >= reconciled, "total_resident_bytes is below the reconciled rank sum")
+        if "fixed_resident_bytes" in observed:
+            _check.require(total == reconciled + observed["fixed_resident_bytes"],
+                           "total_resident_bytes differs from the reconciled ranks plus the fixed floor")
+    if "whole_model_resident_by_rank" in payload:
+        ranks = observed["whole_model_resident_by_rank"] = _validation_rank_bytes(
+            payload["whole_model_resident_by_rank"], "whole_model_resident_by_rank")
+        _check.require(total is None or total == sum(ranks),
+                       "total_resident_bytes differs from the whole-model rank sum")
+        if resident_by_rank is not None:
+            _check.require(len(ranks) == len(resident_by_rank) and all(
+                full >= live for full, live in zip(ranks, resident_by_rank)),
+                "whole_model_resident_by_rank is below the reconciled rank census")
+    if "total_disk_bytes" in observed and "wire_bytes" in observed:
+        _check.require(observed["total_disk_bytes"] >= observed["wire_bytes"], "total_disk_bytes is below wire_bytes")
+    if "total_unique_params" in observed:
+        unique = observed["total_unique_params"]
+        quantizable = observed.get("quantizable_params")
+        fixed = observed.get("unquantizable_unique_params")
+        _check.require(quantizable is None or unique >= quantizable, "total_unique_params is below quantizable_params")
+        if fixed is not None:
+            _check.require(quantizable is not None and unique == quantizable + fixed,
+                           "total_unique_params differs from quantizable_params plus unquantizable_unique_params")
+    return observed
 
 
 @dataclass(frozen=True)
@@ -105,9 +147,15 @@ class PactV2ServedValidation:
     itl_p95_ms: float | None = None
     decode_tok_s: float | None = None
     decode_tok_per_j: float | None = None
+    decode_workload: str | None = None
     total_unique_params: int | None = None
     total_disk_bytes: int | None = None
     total_resident_bytes: int | None = None
+    wire_bytes: int | None = None
+    quantizable_params: int | None = None
+    unquantizable_unique_params: int | None = None
+    fixed_resident_bytes: int | None = None
+    whole_model_resident_by_rank: tuple[int, ...] | None = None
 
     @classmethod
     def parse(cls, raw: bytes) -> PactV2ServedValidation:
@@ -129,7 +177,6 @@ class PactV2ServedValidation:
                        "fallback_dispatches must be zero")
         for field in _METRICS.values():
             values[field] = _receipt_metric(values[field], field, positive=field in ("payload_bpp", "ppl"))
-        values.update(frontier_observations(document))
         tail = _check.exact_mapping(values["kl_tail"], keys=_TAIL_FIELDS, where="kl_tail")
         tail = {name: _receipt_metric(tail[name], name) for name in tail}
         _check.require(tail["kl_p95"] <= tail["kl_p99"] <= tail["kl_max"], "kl_tail requires kl_p95 <= kl_p99 <= kl_max")
@@ -139,12 +186,13 @@ class PactV2ServedValidation:
                 values[name] = _validation_rank_bytes(values[name], name)
                 _check.require(len(values[name]) == len(values["live_resident_bytes"]),
                                f"{name} has a different rank count")
+        values.update(frontier_observations(document, resident_by_rank=values["live_resident_bytes"]))
         return cls(**values)
 
-    def _optional_metrics(self) -> dict[str, int | float]:
+    def _optional_metrics(self) -> dict:
         return {name: value for name in _OPTIONAL_METRICS if (value := getattr(self, name)) is not None}
 
-    def frontier_metrics(self) -> dict[str, int | float]:
+    def frontier_metrics(self) -> dict:
         return {name: getattr(self, field) for name, field in _METRICS.items()} | dict(self.kl_tail) | self._optional_metrics()
 
     def _summary(self, receipt_sha256: str) -> dict:
@@ -336,6 +384,13 @@ def _check_frontier(path: str | Path, sha256: str, receipt: PactV2ServedValidati
     _check.require("resident" in caps, "frontier caps must declare resident")
     cap = caps["resident"]
     _check.require(solver == receipt.solver_resident_by_rank, "frontier solver_resident_by_rank mismatch")
+    for key in ("wire_bytes", "quantizable_params", "unquantizable_unique_params"):
+        if key in point:
+            expected = _receipt_count(point[key], f"frontier {key}")
+            _check.require(getattr(receipt, key) in (None, expected), f"frontier {key} mismatch")
+    frontier_observations(receipt._optional_metrics() | {
+        key: point[key] for key in ("wire_bytes", "quantizable_params", "unquantizable_unique_params") if key in point
+    }, resident_by_rank=receipt.live_resident_bytes)
     _check.require((None if cap is None else _validation_rank_bytes(cap, "frontier resident cap")) == receipt.resident_cap_bytes,
                    "frontier resident_cap_bytes mismatch")
 

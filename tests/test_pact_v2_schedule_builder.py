@@ -154,13 +154,14 @@ def decode_batch_solve_inputs(root):
                                     candidate_formats=options, byte_scope="fixture frame bytes")
     return dict(receipt=source, expected_scope=scope,
                 schedule=write_physical_schedule(built, root / "schedule.json"),
-                workload=WorkloadSpec("step", 4, ((1, 2), (4, 3), (8, 1))),
+                workload=WorkloadSpec("step", 4, ((1, 2), (4, 3), (8, 1)), decode_only=True),
                 caps=WorkloadCaps(20, (40,), None, 6), objective="workload_ms")
 
 
 def test_decode_batch_weights_select_and_replay_the_native_lane(tmp_path):
     inputs = decode_batch_solve_inputs(tmp_path)
     pure = solve_and_publish_v2(**inputs)
+    assert pure["workload"]["decode_only"] is True
     (slow,) = pure["points"]
     assert slow["assignment"] == {"weight": A} and slow["loss"] == 199
     assert Fraction(slow["workload_ticks"], pure["ticks_per_ms"]) == Fraction("3.9")
