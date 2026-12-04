@@ -889,20 +889,21 @@ def _resolve_artifact_dir(args, card_model_dir: str | None) -> str | None:
     return card_model_dir
 
 
-def _fill_shipcard(args, rep: "ValidationReport") -> bool:
+def _fill_shipcard(args, rep: ValidationReport) -> bool:
     if not getattr(args, "shipcard", None):
         return True
     from .checkpoint_identity import parse_checkpoint_identity
     from .shipcard import (
         fill_slot,
         git_provenance,
-        load_shipcard,
         open_checkpoint_snapshot,
     )
     from .shipcard_slots import _checkpoint_digest_problems, make_record
 
     try:
-        card = load_shipcard(args.shipcard)
+        card = fill_slot(args.shipcard, "ship_gate", None)
+        if not rep.passed and rep.checkpoint_identity is None:
+            return True
         model_dir = _resolve_artifact_dir(args, card.get("model_dir"))
         identity = parse_checkpoint_identity(rep.checkpoint_identity)
         if not model_dir or identity["model_sha"] != card.get("model_sha"):
@@ -913,7 +914,7 @@ def _fill_shipcard(args, rep: "ValidationReport") -> bool:
             ) + snapshot["check_unchanged"]()
         if problems:
             raise ValueError(problems[0])
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, KeyError) as exc:
         print(f"[shipcard] REFUSED ship_gate: {exc}", file=sys.stderr)
         return False
 
@@ -1029,17 +1030,17 @@ def main(argv=None, *, verify_checkpoint=None) -> int:
     )
     try:
         if args.shipcard:
-            from .shipcard import load_shipcard, open_checkpoint_snapshot
+            from .shipcard import fill_slot, open_checkpoint_snapshot
 
+            card = fill_slot(args.shipcard, "ship_gate", None)
             if verify_checkpoint is None:
                 raise ValueError("--shipcard requires the live checkpoint verifier. See --help.")
-            card = load_shipcard(args.shipcard)
             model_dir = _resolve_artifact_dir(args, card.get("model_dir"))
             if not model_dir or args.serve_manifest is None:
                 raise ValueError("--shipcard requires a local checkpoint and --serve-manifest")
             manifest = json.loads(args.serve_manifest.read_bytes())
             with open_checkpoint_snapshot(model_dir, card=card) as snapshot:
-                check = partial(verify_checkpoint, manifest, checkpoint_snapshot=snapshot)
+                check = partial(verify_checkpoint, manifest, model_dir=model_dir, checkpoint_snapshot=snapshot)
                 rep = run_validation(args.base_url, args.model_name, **options, verify_checkpoint=check)
         else:
             rep = run_validation(args.base_url, args.model_name, **options)

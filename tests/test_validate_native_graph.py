@@ -127,6 +127,39 @@ def test_eager_verdict_keeps_loaded_checkpoint(native_graph, eager):
     assert any("weight_content_sha256" in p for p in verify(card, model_dir=model, required=[slot]))
 
 
+@pytest.mark.parametrize("failure", ["load", "snapshot", "drift"])
+def test_failed_eager_smoke_revokes_previous_pass(native_graph, monkeypatch, failure):
+    native, args, model, _, _, _ = native_graph
+    slot = "native_export.eager"
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert result["passed"], result
+    native._record_arm(args, model, None, result)
+    assert verify(load_shipcard(args.shipcard), model_dir=model, required=[slot]) == []
+    config = model / "extra-config.json"
+
+    def fail_load(**kwargs):
+        if failure == "drift":
+            config.write_text("{}")
+        raise RuntimeError("fixture load failure")
+
+    monkeypatch.setattr(sys.modules["vllm"], "LLM", fail_load)
+    if failure == "snapshot":
+        weights = model / "model.safetensors"
+        weights.rename(model.parent / weights.name)
+    failed = native._run_arm(args, model, None, enforce_eager=True)
+    assert not failed["passed"]
+    native._record_arm(args, model, None, failed)
+    card = load_shipcard(args.shipcard)
+    if failure == "load":
+        assert card["slots"][slot]["passed"] is False
+        assert failed["checkpoint_identity"] == result["checkpoint_identity"]
+    else:
+        assert card["slots"][slot] is None
+        assert "checkpoint_identity" not in failed
+    config.unlink(missing_ok=True)
+    assert any(p.startswith(f"{slot}:") for p in verify(card, model_dir=model, required=[slot]))
+
+
 @pytest.mark.parametrize("eager", [True, False])
 def test_smoke_refuses_checkpoint_drift_during_generation(native_graph, monkeypatch, eager):
     native, args, model, _, _, _ = native_graph

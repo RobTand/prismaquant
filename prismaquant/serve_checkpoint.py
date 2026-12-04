@@ -21,7 +21,7 @@ def checkpoint_load_binding(snapshot):
     }
 
 
-def verify_live_checkpoint_load(manifest, *, base_url, model_name, checkpoint_snapshot):
+def verify_live_checkpoint_load(manifest, *, base_url, model_name, model_dir, checkpoint_snapshot):
     """Read the pre-load binding from the processes that serve this endpoint."""
     from tools.serve_fingerprint import (
         MANIFEST_SCHEMA, models_endpoint_binding_identity, query_models_endpoint_binding,
@@ -43,12 +43,16 @@ def verify_live_checkpoint_load(manifest, *, base_url, model_name, checkpoint_sn
     binding = json.loads(raw)
     if binding != checkpoint_load_binding(checkpoint_snapshot):
         raise ValueError("live engine-load checkpoint identity or file stats differ from the artifact")
+    identity = binding["checkpoint_identity"]
+    if "checkpoint_identity" in manifest and manifest["checkpoint_identity"] != identity:
+        raise ValueError("serve manifest checkpoint identity differs from the live engine-load binding")
     live = query_models_endpoint_binding(base_url, expected_served_model=model_name)
-    if models_endpoint_binding_identity(live) != models_endpoint_binding_identity(
-        manifest.get("models_endpoint_binding")
-    ):
+    live_identity = models_endpoint_binding_identity(live)
+    if Path(live_identity["model"]["root"]).resolve() != Path(model_dir).resolve():
+        raise ValueError("live /v1/models root differs from the checkpoint directory")
+    if live_identity != models_endpoint_binding_identity(manifest.get("models_endpoint_binding")):
         raise ValueError("live /v1/models binding differs from the serve manifest")
-    return binding["checkpoint_identity"]
+    return identity
 
 
 def main(argv=None):
@@ -61,8 +65,13 @@ def main(argv=None):
     parser.add_argument("model", type=Path)
     parser.add_argument("vllm_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
-    if any(arg.partition("=")[0] in {"--model", "--config"} for arg in args.vllm_args):
-        parser.error("give the checkpoint as the model argument")
+    load_overrides = {"--model", "--config", "--hf-overrides", "--load-format"}
+    for arg in args.vllm_args:
+        flag = arg.partition("=")[0]
+        if flag.startswith("--") and len(flag) > 2 and any(
+            override.startswith(flag.replace("_", "-")) for override in load_overrides
+        ):
+            parser.error(f"checkpoint load override is forbidden: {flag}")
     model = args.model.resolve(strict=True)
     card_path = model / "shipcard.json"
     card = load_shipcard(card_path) if card_path.is_file() else None

@@ -30128,7 +30128,7 @@ and its metadata. Use `--score-positions all`; a final-position screen cannot cl
 | `task_suite` | `python -m prismaquant.task_suite --config FILE --output JSON` | Current HF-loadable artifact, tokenizer, tasks, sampling and explicit criteria |
 | `native_export.eager` | Lane eager producer; native compressed-tensors uses `validate_native_export --shipcard` | Actual eager generation record |
 | `native_export.graph` | Original equality producer record via `release_receipts --records-dir`; native load/generate smoke remains diagnostic | Producer-bound equality receipt, actual artifact/config identity, and observed serve scope |
-| `ship_gate` | `validate_quantized_model --base-url URL --model-name NAME --artifact-dir DIR --shipcard CARD` | Numeric and boundary ledger from the bound live endpoint |
+| `ship_gate` | `python -m prismaquant.serve_checkpoint validate --base-url URL --model-name NAME --artifact-dir DIR --shipcard CARD --serve-manifest FILE` | Numeric and boundary ledger from the bound live endpoint |
 | `gold.kl` | Runner-owned `measure_vllm_full_kl` student entry point | Stored teacher, metadata, all-position protocol and observed no-spec execution |
 | `gold.ppl` | Runner-owned `measure_vllm_wikitext_ppl` | Generic token payload and independent file hash |
 | `route.sweep`, when declared | `validate_native_export --route-sweep-out`, then `shipcard_cli fill-route-sweep` | Actual served sweep per configured rank |
@@ -30533,10 +30533,13 @@ Verification checks the evidence file digest and replays the observations
 against the open checkpoint snapshot. The producer must capture
 `checkpoint_identity` immediately before vLLM loads and check that the
 checkpoint is unchanged after collection. The fill and frozen publication
-replay compare the producer's identity with the open snapshot (#5807). A
-scoped census with missing or different digests requires a fresh measurement.
-Open the shipcard before the census run so its weight content manifest is
-part of both snapshots.
+replay refuse a scoped census with missing or different `checkpoint_identity`
+digests (#5807). The pinned Tessera commit `304bcd59` omits this field in
+`tools/tessera_route_census.py`. A real census can close `route.census` after
+the producer change in RobTand/tessera#2440 and a PrismaQuant pin update.
+Open the shipcard before the census run so both snapshots include its weight
+content manifest. RobTand/prismaquant#5826 tracks engine-load binding for
+the separate `route.trace` slot.
 A fill preserves earlier evidence for other cards. The publisher includes
 only the census named by the canonical card and refuses an incomplete census
 stage.
@@ -30571,23 +30574,12 @@ or contradictory declarations refuse; a missing declaration is named
 This checks the launcher's declaration, not an unforgeable image attestation,
 and imports no serving execution implementation.
 
-**Reachable at the current pin, by the pin rather than by a flag.** The scoped
-path takes the packaged contract's lane table through
-`lane_eligibility.load_eligibility_table` and refuses anything that is not the
-schema `LANE_ELIGIBILITY_SCHEMA_TESSERA` names, and it refuses any census whose
-schema is not `tessera.serving.route_census/2`. Under
-`TESSERA_DEV_PIN_COMMIT = 1221d2a` the packaged table was
-`tessera.lane-eligibility.v4` and the producer's `tools/tessera_route_census.py`
-emitted `route_census/1`, so no scoped receipt could be filled or replayed and
-`route.census` on a scoped card stayed `UNFILLED` by the pin. At the pin this
-document is stamped for (`79ddd4c60`, contract v31) the packaged table is
-`tessera.lane-eligibility.v10` -- the schema the constant names -- and the
-producer at that commit emits `route_census/2`, so both refusals lift and the
-comparison below is the live gate on a scoped card. What has NOT changed: no
-scoped receipt from a real serve has been replayed yet (nothing has been
-served on this side), so the scoped comparison is exercised only against
-tables constructed in `tests/test_tessera_scoped_route_receipt.py`, and the
-coverage-strictness caveat below is still uncalibrated.
+The scoped path loads the packaged lane table through
+`lane_eligibility.load_eligibility_table`. It requires the table schema named
+by `LANE_ELIGIBILITY_SCHEMA_TESSERA` and the `tessera.serving.route_census/2`
+census schema. Tessera `79ddd4c60` supplied those schemas in contract v31.
+`tests/test_tessera_scoped_route_receipt.py` exercises the current comparison
+with fixtures.
 
 Coverage is the exact set of Tessera-selected allocation units (not BF16
 passthrough context keys). Their source tensors join explicit manifest
@@ -31259,11 +31251,22 @@ identity and file stats before it starts vLLM. After the server is ready,
 write the live fingerprint with `tools/serve_fingerprint.py write` and
 `--base-url`. Write the fingerprint outside the checkpoint directory.
 Run `python -m prismaquant.serve_checkpoint validate` in the server's PID namespace with
-`--shipcard`, `--serve-manifest`, `--base-url`, and `--model-name`.
+`--shipcard`, `--serve-manifest`, `--base-url`, and `--model-name`. Use
+`--artifact-dir` to give the checkpoint path inside the container.
 The validator checks the live listener and the model endpoint before and
-after the quality checks. The live server processes must carry the same
-checkpoint identity and file stats as the local artifact. The report retains
-the launch identity and the fill checks it against the card and local files.
+after the quality checks. The `/v1/models` root must resolve to the local
+artifact directory. The live server processes must carry the same checkpoint
+identity and file stats as the local artifact. If the fingerprint contains a
+checkpoint identity, it must match the launch identity. The load stats cover
+the checkpoint files and permit shipcard and census evidence updates. The
+report retains the launch identity, and the fill checks it against the card
+and local files. A validation attempt clears the previous `ship_gate` slot
+before it checks the server. A failed attempt can record a failure only if
+the checkpoint binding is still valid.
+
+The compressed-tensors lane starts the launcher from its read-only `/repo`
+mount. The pinned Tessera launcher needs the update tracked in
+RobTand/tessera#2440 before it can supply this binding inside its container.
 
 `verify` replays that filing on every lane (#156): the slot closed on a bare `passed` flag
 while the producer filed a threshold contract, a check ledger, token evidence and an endpoint

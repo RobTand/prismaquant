@@ -46,9 +46,14 @@
       "${NAME}",
       "-v",
       "/home/rob/dq-runs:/dqruns",
+      "-v",
+      "/home/rob/prismaquant:/repo:ro",
+      "-e",
+      "PYTHONPATH=/repo",
       "gridbook:0.8.6-clean-dde15e0",
-      "vllm",
-      "serve",
+      "python3",
+      "-m",
+      "prismaquant.serve_checkpoint",
       "${MODEL}",
       "--served-model-name",
       "${SERVED_NAME}",
@@ -83,9 +88,9 @@
     },
     {
       "id": "ship_gate.ppl_p99nll",
-      "runner": "python -m prismaquant.serve_checkpoint validate --base-url http://127.0.0.1:8000 --model-name <name> --shipcard <shipcard.json> --serve-manifest <manifest.json>",
+      "runner": "python -m prismaquant.serve_checkpoint validate --base-url http://127.0.0.1:8000 --model-name <name> --artifact-dir <checkpoint-dir> --shipcard <shipcard.json> --serve-manifest <manifest.json>",
       "shipcard_slot": "ship_gate",
-      "description": "PPL + p99 per-prompt NLL + coherence against a running serve. p99 exists because a broken 27B once passed on the mean while 80% of prompts were broken."
+      "description": "Check PPL, p99 per-prompt NLL, and coherence against the running server. Run serve_checkpoint validate inside the serving container in the same PID namespace as tools/serve_fingerprint.py."
     },
     {
       "id": "gold.kl",
@@ -109,7 +114,7 @@
   "notes": [
     "Nothing in run-pipeline.sh blocks on a quality number on ANY lane, native included: `vllm` is not importable in the build venv, so the build tool would have to own the serving stack. The shipcard is the refusal contract instead (R13).",
     "Whether these gates become BLOCKING is the open half of R16's verdict and is deferred to Robert.",
-    "2026-08-14: the serve image was `vllm-fresh-b12x:latest`, which does NOT exist on this box (CLAUDE.md \u00a77 is stale on it) \u2014 corrected to gridbook:0.8.6-clean-dde15e0 (vLLM 0.26.1rc1, compressed-tensors 0.17.0, transformers 5.15.0), verified serving Qwen3.8-27B. Its ENTRYPOINT is nvidia_entrypoint.sh, which passes argv through rather than prepending `vllm serve`, so the command carries `vllm serve` explicitly. The gold.ppl runner was also a dead path: the file is tools/measure_vllm_wikitext_ppl.py.",
+    "The image entry point executes the supplied command. The standard-library serve_checkpoint launcher runs from the read-only /repo mount with PYTHONPATH=/repo.",
     "Both gold runners import vLLM directly (offline LLM API), so they run INSIDE the serving container against the artifact path \u2014 they do not talk to the endpoint above. Only ship_gate.ppl_p99nll uses base_url.",
     "2026-08-14: `endpoint.base_url` is the OpenAI API root and is right for a client, but validate_quantized_model's --base-url is the SERVER root (it appends /v1/completions itself and reads /health + /metrics off the root). Passing the /v1 spelling made the gate poll /v1/health (404) for its full 900s timeout without sending one prompt, so the ship_gate runner now spells the root explicitly. run_validation also normalizes a trailing /v1 now, and the spec-decode guard was changed to FAIL CLOSED \u2014 it had been swallowing the 404 and returning 'no spec-decode detected', i.e. the guard against publishing the draft model's NLL was issuing a confident all-clear it had no basis for.",
     "2026-09-17 (#631): this lane gained route.sweep, principle 14's serve-side leg. The lane spec's served_activation_quantization block above is the PRODUCER leg and is derived from the exporter's scheme table; route.sweep is the other leg and is about one artifact on one box. Its 'why_this_matters' line said there is no serve-side check here to catch a producer-side mistake after the fact; there is now, for the scheme classes a sweep has observed. No MoE method class has been observed, so a packed-MoE artifact reads NOT VERIFIED until one is."

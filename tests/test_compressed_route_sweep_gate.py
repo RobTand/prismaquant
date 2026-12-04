@@ -294,29 +294,46 @@ def _model_dir(tmp_path: Path) -> Path:
     return root
 
 
-def test_make_route_sweep_record_refuses_a_disagreeing_sweep():
-    sweep = _sweep()
+@pytest.fixture
+def swept_checkpoint(tmp_path_factory):
+    with shipcard.open_checkpoint_snapshot(_model_dir(tmp_path_factory.mktemp("swept"))) as snapshot:
+        sweep = {**_sweep(), "checkpoint_identity": checkpoint_identity_from_snapshot(snapshot)}
+        yield snapshot, sweep
+
+
+def test_make_route_sweep_record_refuses_a_disagreeing_sweep(swept_checkpoint):
+    snapshot, sweep = swept_checkpoint
     _first_quantized(sweep)["scheme_attrs"]["use_a16"] = "True"
     with pytest.raises(gate.CompressedRouteSweepError):
         shipcard_slots.make_route_sweep_record(
-            tool="test", model_sha=None,
+            tool="test", checkpoint_snapshot=snapshot,
             sweeps=[("rank0", json.dumps(sweep))], expected_ranks=1,
             config_json=(FIXTURE / "config.json").read_text())
 
 
-def test_make_route_sweep_record_refuses_a_missing_sweep():
+def test_make_route_sweep_record_refuses_a_missing_sweep(swept_checkpoint):
+    snapshot, _ = swept_checkpoint
     with pytest.raises(gate.RouteSweepNotVerified):
         shipcard_slots.make_route_sweep_record(
-            tool="test", model_sha=None, sweeps=[("rank0", None)],
+            tool="test", checkpoint_snapshot=snapshot, sweeps=[("rank0", None)],
             expected_ranks=1,
             config_json=(FIXTURE / "config.json").read_text())
 
 
-@pytest.fixture(scope="module")
-def agreeing_record_json():
+def test_make_route_sweep_record_requires_a_checkpoint_snapshot():
+    with pytest.raises(gate.CompressedRouteSweepError, match="checkpoint snapshot"):
+        shipcard_slots.make_route_sweep_record(
+            tool="test", checkpoint_snapshot=None,
+            sweeps=[("rank0", json.dumps(_sweep()))], expected_ranks=1,
+            config_json=(FIXTURE / "config.json").read_text())
+
+
+@pytest.fixture
+def agreeing_record_json(swept_checkpoint):
+    snapshot, sweep = swept_checkpoint
     return json.dumps(shipcard_slots.make_route_sweep_record(
-        tool="test", model_sha=None,
-        sweeps=[("rank0", json.dumps(_sweep()))],
+        tool="test", checkpoint_snapshot=snapshot,
+        sweeps=[("rank0", json.dumps(sweep))],
         expected_ranks=1, config_json=(FIXTURE / "config.json").read_text()))
 
 

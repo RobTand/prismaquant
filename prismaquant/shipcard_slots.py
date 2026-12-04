@@ -3257,8 +3257,8 @@ def make_route_sweep_record(
     sweeps: Sequence[tuple[str, Any]],
     expected_ranks: int,
     config_json: str,
+    checkpoint_snapshot: Mapping[str, Any],
     model_sha: str | None = None,
-    checkpoint_snapshot: Mapping[str, Any] | None = None,
     serve_fingerprint: str | None = None,
     git_commit: str | None = None,
 ) -> dict[str, Any]:
@@ -3274,6 +3274,8 @@ def make_route_sweep_record(
 
     from prismaquant import compressed_route_sweep_gate as gate
 
+    if not isinstance(checkpoint_snapshot, Mapping):
+        raise gate.CompressedRouteSweepError("route.sweep requires a checkpoint snapshot")
     try:
         config = json.loads(config_json)
     except ValueError as exc:

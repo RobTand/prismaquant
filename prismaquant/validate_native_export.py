@@ -442,6 +442,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     llm = None
     stack = ExitStack()
+    snapshot = checkpoint_identity = None
     try:
         import copy
         from .checkpoint_identity import checkpoint_identity_from_snapshot
@@ -537,11 +538,19 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
         }
     except Exception as exc:
         print(f"[validate] {arm} arm FAILED: {exc!r}", flush=True)
-        return {
+        verdict = {
             "passed": False,
             "detail": f"{arm}: {type(exc).__name__}: {exc}",
             "metrics": {"arm": arm, "enforce_eager": enforce_eager},
         }
+        if snapshot is not None and checkpoint_identity is not None:
+            try:
+                snapshot["load_stat_sha256"]()
+            except (OSError, ValueError):
+                pass
+            else:
+                verdict["checkpoint_identity"] = checkpoint_identity
+        return verdict
     finally:
         stack.close()
         # --both-arms holds two engines in one process otherwise; on a
@@ -566,29 +575,32 @@ def _record_arm(args, model_dir: Path, spec: dict | None, verdict: dict) -> None
     if not args.shipcard:
         return
     from .checkpoint_identity import parse_checkpoint_identity
-    from .shipcard import fill_if_requested, git_provenance
+    from .shipcard import fill_slot, git_provenance
     from .shipcard_slots import make_record
 
     arm = verdict["metrics"]["arm"]
+    slot = f"native_export.{arm}"
     try:
         identity = parse_checkpoint_identity(verdict.get("checkpoint_identity"))
-    except ValueError as exc:
-        print(f"[shipcard] cannot fill native_export.{arm}: {exc}", flush=True)
-        return
-    record = make_record(
-        slot=f"native_export.{arm}",
-        tool="validate_native_export.py",
-        passed=bool(verdict["passed"]),
-        model_sha=identity["model_sha"],
-        metrics=verdict["metrics"],
-        detail=verdict["detail"],
-        spec_decode_detected=(verdict["metrics"]["serve_scope"]["speculative_tokens"] > 0
-                              if arm == "graph" and "serve_scope" in verdict["metrics"]
-                              else spec is not None),
-        git_commit=git_provenance().get("commit"),
-        extra=identity,
-    )
-    fill_if_requested(args.shipcard, f"native_export.{arm}", record)
+        record = make_record(
+            slot=slot,
+            tool="validate_native_export.py",
+            passed=bool(verdict["passed"]),
+            model_sha=identity["model_sha"],
+            metrics=verdict["metrics"],
+            detail=verdict["detail"],
+            spec_decode_detected=(verdict["metrics"]["serve_scope"]["speculative_tokens"] > 0
+                                  if arm == "graph" and "serve_scope" in verdict["metrics"]
+                                  else spec is not None),
+            git_commit=git_provenance().get("commit"),
+            extra=identity,
+        )
+        fill_slot(args.shipcard, slot, record)
+    except (OSError, ValueError, KeyError) as exc:
+        fill_slot(args.shipcard, slot, None)
+        print(f"[shipcard] cleared {slot}: {exc}", flush=True)
+    else:
+        print(f"[shipcard] filled {slot} in {args.shipcard}", flush=True)
 
 
 def main():
@@ -662,6 +674,13 @@ def main():
         except (TypeError, ValueError) as exc:
             ap.error(f"invalid --compilation-config: {exc}")
 
+    arms = [True, False] if args.both_arms else [not args.no_enforce_eager]
+    if args.shipcard:
+        from .shipcard import fill_slot
+
+        for enforce_eager in arms:
+            fill_slot(args.shipcard, "native_export.eager" if enforce_eager else "native_export.graph", None)
+
     model_dir = Path(args.model)
     target_profile = _resolve_validation_target_profile(
         model_dir,
@@ -692,11 +711,6 @@ def main():
         if "model" not in spec and not _speculative_config_uses_embedded_mtp(spec):
             spec["model"] = str(model_dir)
         print(f"[validate] speculative config: {spec}", flush=True)
-
-    if args.both_arms:
-        arms = [True, False]
-    else:
-        arms = [not args.no_enforce_eager]
 
     verdicts = []
     for enforce_eager in arms:

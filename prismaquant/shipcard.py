@@ -22,7 +22,7 @@ Base slots (required for every artifact):
 |---|---|
 | `native_export.eager` | `validate_native_export.py --shipcard` (eager arm) |
 | `native_export.graph` | `validate_native_export.py --shipcard --no-enforce-eager` |
-| `ship_gate` | `validate_quantized_model.py --shipcard` |
+| `ship_gate` | `python -m prismaquant.serve_checkpoint validate ... --shipcard` |
 | `gold.kl` | `python -m prismaquant.shipcard_cli fill --slot gold.kl --record <full_kl json>` |
 | `gold.ppl` | `python -m prismaquant.shipcard_cli fill --slot gold.ppl --record <ppl json>` |
 
@@ -934,7 +934,6 @@ def open_checkpoint_snapshot(
     opened_root = root.resolve(strict=True) if allow_symlinks else root
     directory_fd, root_identity = _open_artifact_directory(opened_root)
     try:
-        directory_stat = stat_signature(os.fstat(directory_fd))
         cfg_entry = _read_top_file_bytes(
             opened_root,
             "config.json",
@@ -978,6 +977,7 @@ def open_checkpoint_snapshot(
             if isinstance(manifest_entry, Mapping)
             else None
         )
+        manifest_stat = manifest_entry["manifest_stat"] if manifest_entry is not None else None
 
         identity_error: Exception | None = None
         weight_content_sha256: str | None = None
@@ -1081,7 +1081,7 @@ def open_checkpoint_snapshot(
                 _check_single_file_unchanged(
                     TESSERA_SERVING_MANIFEST_FILENAME,
                     manifest_entry is not None,
-                    manifest_entry["manifest_stat"] if manifest_entry is not None else None,
+                    manifest_stat,
                 )
             )
             if frozen_files is None and identity_error is None:
@@ -1150,23 +1150,20 @@ def open_checkpoint_snapshot(
             "identity_error": identity_error,
             "check_unchanged": check_unchanged,
             "load_stat_sha256": lambda: _load_stat_sha256(
-                directory_fd, directory_stat, identity_signatures, weight_stats,
-                check_unchanged,
+                root_identity, identity_signatures, weight_stats, manifest_stat, check_unchanged,
             ),
         }
     finally:
         os.close(directory_fd)
 
 
-def _load_stat_sha256(directory_fd, directory_stat, identity_stats, weight_stats, check_unchanged):
+def _load_stat_sha256(root_identity, identity_stats, weight_stats, manifest_stat, check_unchanged):
     """Bind the file identities seen before a load and refuse later changes."""
     drift = check_unchanged()
     if drift:
         raise ValueError(drift[0])
-    if stat_signature(os.fstat(directory_fd)) != directory_stat:
-        raise ValueError("checkpoint directory entries changed during load snapshot")
     return canonical_json_sha256(
-        [directory_stat, identity_stats, weight_stats], where="checkpoint load stats"
+        [root_identity, identity_stats, weight_stats, manifest_stat], where="checkpoint load stats"
     )
 
 
@@ -2725,19 +2722,22 @@ def _check_slot_target(target: Path, root: Path, card: Mapping[str, Any]) -> Non
 def fill_slot(
     path: str | os.PathLike,
     slot: str,
-    record: Mapping[str, Any],
+    record: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Append a verdict under the card and bound artifact directory locks."""
+    """Write a verdict or clear the slot when the run has no trustworthy evidence."""
     target = Path(path)
-    root = _slot_artifact_dir(target, load_shipcard(target))
+    root = _slot_artifact_dir(target, load_shipcard(target)) if record is not None else None
 
     def fill(card):
-        _check_slot_target(target, root, card)
+        if root is not None:
+            _check_slot_target(target, root, card)
         if slot not in card["slots"]:
             raise KeyError(
                 f"shipcard {path} has no slot {slot!r}; known: "
                 f"{sorted(card['slots'])}")
-        card["slots"][slot] = dict(record)
+        if record is None and card["slots"][slot] is None:
+            return False
+        card["slots"][slot] = dict(record) if record is not None else None
         card["updated"] = _now()
 
     return update_shipcard(target, fill, artifact_dir=root)
@@ -2781,26 +2781,6 @@ def ensure_optional_slot(
         card["updated"] = _now()
 
     return update_shipcard(path, ensure)
-
-
-def fill_if_requested(
-    path: str | os.PathLike | None,
-    slot: str,
-    record: Mapping[str, Any],
-) -> None:
-    """`fill_slot` when a `--shipcard` path was supplied; loud no-op otherwise.
-
-    Serve-lane tools must never fail because of the record — the measurement is
-    the point and the refusal lives in `verify`. Failures print and are ignored.
-    """
-    if not path:
-        return
-    try:
-        fill_slot(path, slot, record)
-        print(f"[shipcard] filled {slot} in {path}", flush=True)
-    except Exception as exc:  # pragma: no cover - defensive
-        print(f"[shipcard] WARN could not fill {slot} in {path}: {exc!r}",
-              flush=True)
 
 
 # ---------------------------------------------------------------------------

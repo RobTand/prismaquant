@@ -8,7 +8,8 @@ from prismaquant import serve_checkpoint, shipcard, validate_quantized_model as 
 from tools import serve_fingerprint
 
 
-def test_ship_gate_binds_report_to_artifact(tmp_path, monkeypatch):
+@pytest.fixture
+def served_checkpoint(tmp_path, monkeypatch):
     base_url = "http://fixture.invalid:8000"
     answer = "The fixture generates a complete sentence."
     response = {"choices": [{"text": answer, "message": {"content": f"Reasoning</think>{answer}"},
@@ -58,6 +59,18 @@ def test_ship_gate_binds_report_to_artifact(tmp_path, monkeypatch):
 
     manifest_path = tmp_path / "serve.json"
     manifest_path.write_text(json.dumps(manifest))
+    def validate(root):
+        return serve_checkpoint.main([
+            "validate", "--base-url", base_url, "--model-name", "any",
+            "--artifact-dir", str(root), "--shipcard", str(root / "shipcard.json"),
+            "--serve-manifest", str(manifest_path),
+        ])
+
+    return first, second, validate, manifest_path, json.loads(binding)
+
+
+def test_ship_gate_binds_report_to_artifact(served_checkpoint, monkeypatch):
+    first, second, validate, _, binding = served_checkpoint
     reports = []
     fill = vqm._fill_shipcard
 
@@ -66,16 +79,9 @@ def test_ship_gate_binds_report_to_artifact(tmp_path, monkeypatch):
         return fill(args, report)
 
     monkeypatch.setattr(vqm, "_fill_shipcard", retain_report)
-    def validate(root):
-        return serve_checkpoint.main([
-            "validate", "--base-url", base_url, "--model-name", "any",
-            "--artifact-dir", str(root), "--shipcard", str(root / "shipcard.json"),
-            "--serve-manifest", str(manifest_path),
-        ])
-
     assert validate(first) == 0
     report, = reports
-    assert report.checkpoint_identity == json.loads(binding)["checkpoint_identity"]
+    assert report.checkpoint_identity == binding["checkpoint_identity"]
     card = shipcard.load_shipcard(first / "shipcard.json")
     assert shipcard.verify(card, model_dir=first, required=["ship_gate"]) == []
 
@@ -84,3 +90,68 @@ def test_ship_gate_binds_report_to_artifact(tmp_path, monkeypatch):
     assert validate(second) == 1
     assert reports == [report]
     assert shipcard.load_shipcard(args.shipcard)["slots"]["ship_gate"] is None
+
+
+@pytest.mark.parametrize(("failure", "detail"), [
+    ("not ready", "vLLM /health did not reach 200"),
+    ("manifest identity", "serve manifest checkpoint identity differs"),
+    ("endpoint root", "live /v1/models root differs"),
+    ("missing root", "models endpoint binding"),
+])
+def test_failed_validation_revokes_previous_ship_gate(served_checkpoint, monkeypatch, capsys, failure, detail):
+    first, second, validate, manifest_path, binding = served_checkpoint
+    path = first / "shipcard.json"
+    assert validate(first) == 0
+    assert shipcard.verify(shipcard.load_shipcard(path), model_dir=first, required=["ship_gate"]) == []
+    manifest = json.loads(manifest_path.read_bytes())
+    if failure == "not ready":
+        monkeypatch.setattr(vqm, "wait_for_ready", lambda *a, **kw: False)
+    elif failure == "manifest identity":
+        manifest["checkpoint_identity"] = {**binding["checkpoint_identity"], "model_sha": "f" * 64}
+    else:
+        models = serve_fingerprint.models_endpoint_binding_from_bytes(
+            json.dumps({"object": "list", "data": [{
+                "id": "any", "object": "model", "owned_by": "vllm", "root": str(second),
+                "max_model_len": 2048, "created": 1,
+            }]}).encode(), request_url="http://fixture.invalid:8000/v1/models", expected_served_model="any",
+        )
+        if failure == "missing root":
+            del models["model"]["root"]
+        manifest["models_endpoint_binding"] = models
+        monkeypatch.setattr(serve_fingerprint, "query_models_endpoint_binding", lambda *a, **kw: models)
+    manifest_path.write_text(json.dumps(manifest))
+    assert validate(first) == 1
+    captured = capsys.readouterr()
+    assert detail in captured.out + captured.err
+    assert shipcard.verify(shipcard.load_shipcard(path), model_dir=first, required=["ship_gate"]) == [
+        "ship_gate: UNFILLED",
+    ]
+
+
+@pytest.mark.parametrize("name", ["config.json", "model.safetensors"])
+@pytest.mark.parametrize("change", ["add", "modify", "replace", "remove"])
+def test_live_binding_allows_card_updates_but_refuses_checkpoint_changes(served_checkpoint, name, change):
+    first, _, validate, _, _ = served_checkpoint
+    assert validate(first) == 0
+    (first / shipcard.route_census_evidence_name("a" * 64)).write_text("{}")
+    assert validate(first) == 0
+    path = first / name
+    if change == "add":
+        path.with_name(f"extra-{name}").write_bytes(path.read_bytes())
+    elif change == "modify":
+        path.write_bytes(b'{"changed":1}' if path.suffix == ".json" else b"changed")
+    elif change == "replace":
+        replacement = first.parent / name
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+    else:
+        path.unlink()
+    assert validate(first) == 1
+    assert shipcard.load_shipcard(first / "shipcard.json")["slots"]["ship_gate"] is None
+
+
+@pytest.mark.parametrize("override", ["--hf-overrides", "--load-format=dummy", "--load_forma=dummy"])
+def test_launcher_refuses_load_overrides(tmp_path, override):
+    with pytest.raises(SystemExit) as exc:
+        serve_checkpoint.main([str(tmp_path / "missing"), override])
+    assert exc.value.code == 2
