@@ -11,7 +11,7 @@ from .pact_v2_binder import PinnedFile
 
 
 # The Rust solver and residency mapping can open process descriptors (#5489).
-SPARK_STAGES = {"solve", "replay", "capture-routes", "stage1", "wire-shard", "export-arm", "stage2", "stage4"}
+SPARK_STAGES = {"solve", "replay", "capture-routes", "capture-hessians", "stage1", "wire-shard", "export-arm", "stage2", "stage4"}
 SPARK_PLACEMENT = dict(placement="aarch64", flux_submit_args=["--requires=aarch64"],
                        allowed_hosts=["sparky", "sparklina"],
                        placement_reason="PrismaQuant #5489: the solver and residency mapping require a Spark.")

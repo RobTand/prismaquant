@@ -9,43 +9,70 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 from .pact_campaign_io import measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
 
 
-@contextmanager
-def projection_taps(dense, packed, observe, routes):
-    """Observe native Linear outputs and the F.linear calls on packed expert views."""
+def block_projections(plan, block, members, modules, profile):
+    """Resolve producer members to their native Linear or packed parameter views."""
+    weights, dense, groups = {}, {}, defaultdict(dict)
+    member_set = set(members)
+    packed = None
+    for name in members:
+        if name in plan["expert_units"]:
+            unit = plan["expert_units"][name]
+            module = modules[block["module"]]
+            parent = profile.packed_expert_parent_for_projection(name.rsplit(".", 1)[1])
+            roles = profile.packed_expert_projection_names(parent)
+            expert = unit["expert"]
+            names = tuple(f"{block['module']}.{expert}.{role}" for role in roles)
+            require(set(names) <= member_set, "expert shard splits a native projection")
+            groups[parent][expert] = names
+            weights[name] = getattr(module, parent)[expert].chunk(len(roles), 0)[names.index(name)]
+            packed = module, groups
+        else:
+            dense[name] = modules[name]
+            weights[name] = dense[name].weight
+    return weights, dense, packed
+
+
+def _packed_forward_tap(module, groups, observe, routes):
     import torch
     from torch.nn import functional as F
-
     from .sensitivity_probe import _packed_expert_slice_index
 
+    original, linear = module.forward, F.linear
+
+    def tapped(x, weight, bias=None):
+        out = linear(x, weight, bias)
+        for parameter, units in groups.items():
+            expert = _packed_expert_slice_index(weight, getattr(module, parameter))
+            if expert in units:
+                names = units[expert]
+                observe(names, x, weight.chunk(len(names), dim=0), out)
+                break
+        return out
+
+    def forward(hidden_states, top_k_index, top_k_weights):
+        expected_ids, expected_weights = routes()
+        require(torch.equal(top_k_index, expected_ids), "native expert routes differ from calibration")
+        if expected_weights is not None:
+            require(torch.equal(top_k_weights, expected_weights), "native routing weights differ from calibration")
+        if groups:
+            with patch.object(F, "linear", tapped):
+                return original(hidden_states, top_k_index, top_k_weights)
+        return original(hidden_states, top_k_index, top_k_weights)
+
+    return patch.object(module, "forward", forward)
+
+
+@contextmanager
+def projection_taps(dense, packed, observe):
+    """Observe Linear outputs and check routing on each native packed stack."""
     def hook(name, module, args, out):
         observe((name,), args[0], (module.weight,), out)
 
     with ExitStack() as taps:
         for name, module in dense.items():
             taps.enter_context(module.register_forward_hook(partial(hook, name)))
-        if packed:
-            module, groups = packed
-            original, linear = module.forward, F.linear
-
-            def tapped(x, weight, bias=None):
-                out = linear(x, weight, bias)
-                for parameter, units in groups.items():
-                    expert = _packed_expert_slice_index(weight, getattr(module, parameter))
-                    if expert in units:
-                        names = units[expert]
-                        observe(names, x, weight.chunk(len(names), dim=0), out)
-                        break
-                return out
-
-            def forward(hidden_states, top_k_index, top_k_weights):
-                expected_ids, expected_weights = routes()
-                require(torch.equal(top_k_index, expected_ids), "native expert routes differ from calibration")
-                if expected_weights is not None:
-                    require(torch.equal(top_k_weights, expected_weights), "native routing weights differ from calibration")
-                with patch.object(F, "linear", tapped):
-                    return original(hidden_states, top_k_index, top_k_weights)
-
-            taps.enter_context(patch.object(module, "forward", forward))
+        for module, groups, routes in packed:
+            taps.enter_context(_packed_forward_tap(module, groups, observe, routes))
         yield
 
 
@@ -66,7 +93,8 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
         # A frozen projection of rows fetched with integer IDs has no upstream grad_fn.
         captured.append((out.requires_grad_(True), names, x.detach(), weights))
 
-    with projection_taps(dense, packed, observe, lambda: routes(sequence)):
+    stacks = [(*packed, lambda: routes(sequence))] if packed else []
+    with projection_taps(dense, stacks, observe):
         for sequence, ids in enumerate(fit_ids):
             captured.clear()
             logits = model(input_ids=ids.unsqueeze(0), use_cache=False).logits
@@ -242,26 +270,8 @@ def stage1(spec, base, output):
             "Hessian and B2 draws differ")
     model, profile, source_files = native_teacher(plan, spec, base, output)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
-    desc = plan["expert_units"]
-    weights, dense, groups = {}, {}, defaultdict(dict)
-    packed = None
+    weights, dense, packed = block_projections(plan, block, members, modules, profile)
     trace = {}
-    member_set = set(members)
-    for name in members:
-        if name in desc:
-            unit = desc[name]
-            module = modules[block["module"]]
-            parent = profile.packed_expert_parent_for_projection(name.rsplit(".", 1)[1])
-            roles = profile.packed_expert_projection_names(parent)
-            expert = unit["expert"]
-            names = tuple(f"{block['module']}.{expert}.{r}" for r in roles)
-            require(set(names) <= member_set, "expert shard splits a native projection")
-            groups[parent][expert] = names
-            weights[name] = getattr(module, parent)[expert].chunk(len(roles), 0)[names.index(name)]
-            packed = module, groups
-        else:
-            dense[name] = modules[name]
-            weights[name] = dense[name].weight
     trace_ref = spec.get("routing_traces")
     if packed and not fixed:
         from .pact_campaign_io import captured_trace

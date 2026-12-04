@@ -25872,8 +25872,13 @@ each routed layer on the fit and gate IDs. Pin its `routes.json` as `route_captu
 alongside `routing_traces`. Stage 1, Stage 2 and the Stage 2 join check the plan,
 topology, source files, capture image and both token populations before consuming
 the trace. Campaigns without a declared capture environment supply `capture_image`.
-Stage 1 checks native routing
-against the fit trace. Stage 2 replays the appropriate split and derives the
+Stage 0 `capture-hessians` runs one resident teacher in the capture image.
+It checks every routed stack against the fit indices and weights on each pass.
+It accumulates unnormalized float32 input Gram matrices for the plan's dense and expert projections.
+`layers_per_pass` defaults to two. Each entry stores the first `max_act_rows` input rows (default one).
+Pin the resulting `hessian_capture.references.json` using `hessian_capture.pin.json` for `wire-shard` and `export-arm`.
+Keep the capture directory at its published path. The reference binds its manifest and census by absolute path and digest.
+Stage 1 checks native routing against the fit trace. Stage 2 replays the appropriate split and derives the
 fit histogram from the pinned route IDs. It checks expected scope fields
 against the census. Each worker hashes its mapped Tessera extensions. Stage 4
 checks their digests against the Stage 2 binaries for its rank. Qwen4 binds the text-only Triton MoE and lazy safetensors

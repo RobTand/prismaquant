@@ -93,6 +93,7 @@ def job_pins(value, base, *, directories=None):
 
 def jobs(spec, base, output, published):
     stage = spec["stage"]
+    capture = stage in ("stage1", "capture-routes", "capture-hessians")
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
     def job_row(name, job, **resources):
@@ -119,7 +120,7 @@ def jobs(spec, base, output, published):
             require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[lane]["image"] or ""),
                     f"missing {lane} image digest")
         qualified_image(plan, pins["serving"]["image"])
-        image = pins["capture" if stage in ("stage1", "capture-routes") else "serving"]["image"]
+        image = pins["capture" if capture else "serving"]["image"]
         require(spec.get("image", image) == image, "job override differs from campaign image")
     else:
         image = spec["image"]
@@ -138,10 +139,10 @@ def jobs(spec, base, output, published):
         mounts = {}
         def mount(source, target, readonly=True):
             mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
-        if stage in ("wire-shard", "stage1", "capture-routes") or (stage == "stage4" and payload.get("kind") == "teacher"):
+        if capture or stage == "wire-shard" or (stage == "stage4" and payload.get("kind") == "teacher"):
             source = Path(plan["model"]).resolve(strict=True)
             mount(source, source)
-        if stage in ("stage1", "capture-routes", "stage2", "stage4") and plan["shared_files"]:
+        if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
             replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
             mount(replica, replica)
         if stage in ("export-arm", "stage2", "stage4") and plan["shared_files"]:
@@ -177,8 +178,8 @@ def jobs(spec, base, output, published):
         row = job_row(name, job, image=image, tensor_parallel=ranks)
         row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", codec.text(launch), "--", *row["argv"]]
         rows.append(row)
-    if stage == "capture-routes":
-        add("capture-routes", {}, 1)
+    if stage in ("capture-routes", "capture-hessians"):
+        add(stage, {}, 1)
     elif stage in ("stage1", "wire-shard"):
         width = spec["experts_per_shard"]
         require(type(width) is int and width >= 1, "invalid experts_per_shard")

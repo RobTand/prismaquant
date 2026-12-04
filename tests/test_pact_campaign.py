@@ -68,7 +68,7 @@ def campaign_checkout(tmp_path, monkeypatch):
     return checkout, git("rev-parse", "HEAD")
 
 
-def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
+def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout, monkeypatch):
     src, shared, body, view = [tmp_path / k for k in ("src", "shared", "body", "view")]
     for d in (src, shared, body, view):
         d.mkdir()
@@ -113,6 +113,18 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
         assert mounts["/checkpoint/"+name] == (str(path), True)
     assert mounts[str(shared)] == (str(shared), True)
     assert mounts["/run/prismaquant/flux-hostname"] == ("/etc/hostname", True)
+    env = {lane: dict(image=lane + "@sha256:" + "d"*64) for lane in ("capture", "serving")}
+    monkeypatch.setattr("prismaquant.pact_campaign_jobs.qualified_image", lambda *args: None)
+    hplan = write(tmp_path, "capture-plan.json", codec.encoded(plan | dict(environment=env, topology_sha256=topo["sha256"])))
+    digest_cache, work = tmp_path/"digests", tmp_path/"work"
+    jobs(dict(stage="capture-hessians", plan_inputs=hplan, topology=topo, work_dir=str(work),
+              measurement=dict(source_digest_cache=str(digest_cache))), tmp_path, tmp_path/"hj", tmp_path/"hj")
+    row, = campaign_json((tmp_path/"hj/jobs.json").read_bytes())
+    launch = campaign_json(row["argv"][4].encode())["container"]
+    assert row["name"] == "capture-hessians" and row["tensor_parallel"] == 1 and launch["image"] == env["capture"]["image"]
+    mounts = {m["target"]: (m["source"], m["readonly"]) for m in launch["mounts"]}
+    for path in (src, shared, digest_cache, work):
+        assert mounts[str(path)] == (str(path), path in (src, shared))
     # The serving head has the same shape and byte count after substitution.
     save_file(dict(weight=x.flip(0)), body/"mixed.safetensors")
     with pytest.raises(ValueError, match="body|passthrough"):

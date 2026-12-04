@@ -26645,6 +26645,27 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_pact_campaign_hessian",
+    path = "tests/test_pact_campaign_hessian.py",
+    library = ":test_pact_campaign_hessian_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_served_quantizer_currency_lib",
     srcs = [
@@ -26979,6 +27000,29 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pact_campaign_hessian_lib",
+    srcs = [
+        "test_pact_campaign_hessian.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/memory_management",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_hessian",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/tensor_digests",
+        "//:prismaquant/tessera_calibration_cache",
+        "//:prismaquant/tessera_export_lane",
+        "//:prismaquant/tessera_reuse_authority",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_library(
