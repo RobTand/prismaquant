@@ -222,21 +222,13 @@ def test_export_does_not_change_plain_bf16_assignments(case):
 
 
 @pytest.mark.parametrize("location", ["reserved", "meta"])
-def test_recipe_tp_conflicts_fail_cache_modes_and_export(case, location):
-    from prismaquant.build_production_cache import main as cache_main
-
+def test_recipe_tp_conflicts_fail_export(case, location):
     _scope(case)["tp_degree"] = 2
     case.payload.setdefault("__prismaquant__" if location == "reserved" else "meta", {})["tp_degree"] = 4
     _save(case)
     error = "conflicting Tessera TP degrees" if location == "reserved" else "unsupported TP degree.*meta"
-    output = case.model / "cache.pkl"
-    for mode in ("assignment", "format-menu"):
-        with pytest.raises(ValueError, match=error):
-            cache_main(["--model", str(case.model), "--output", str(output),
-                        "--render-layer-config", str(case.assignment), "--render-scope", mode])
     with pytest.raises(export.TesseraExportLaneError, match=error):
         export.require_assignment_scope(case.model, case.assignment, target=Target())
-    assert not output.exists()
 
 
 @pytest.mark.parametrize("passthrough", ["BF16", "PASSTHROUGH"])

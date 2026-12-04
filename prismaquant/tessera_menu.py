@@ -458,7 +458,7 @@ def tessera_tp_axis_legal(
 
 
 def tessera_tp_world_attested(
-    family: "str | TesseraFamily", tp_degree: int, *, runtime=None,
+    family: "str | TesseraFamily", tp_degree: int,
 ) -> tuple[bool, str]:
     """Does the pinned contract attest this family at this world size?
 
@@ -481,26 +481,13 @@ def tessera_tp_world_attested(
         # whenever no contract is pinned -- including on the research menu,
         # whose entire purpose is to price rungs nothing attests.
         return True, ""
-    return _tp_world(spec, tp, _tensor_parallel_facts(runtime))
+    return _tp_world(spec, tp, _tensor_parallel_facts())
 
 
-def _tp_world(spec: TesseraFamily, tp: int,
-              facts: _TensorParallelFacts) -> tuple[bool, str]:
-    if facts.limits is None:
-        return False, f"tp_unattested: {facts.refusal}"
-    declared = facts.limits.get(spec.name)
-    if declared is None:
-        return False, (
-            f"tp_unattested: the pinned contract's closed-world tensor_parallel "
-            f"block does not list {spec.name}"
-        )
-    if tp > int(declared):
-        return False, (
-            f"tp{tp}_unattested: the pinned contract attests {spec.name} up to "
-            f"world size {int(declared)}; no world_size_receipt covers "
-            f"{spec.name} at world size {tp}"
-        )
-    return True, ""
+def _tp_world(spec: TesseraFamily, tp: int, facts: _TensorParallelFacts) -> tuple[bool, str]:
+    from .tessera_runtime_contract import tp_world_admission
+
+    return tp_world_admission(spec.name, tp, facts.limits, refusal=facts.refusal)
 
 
 def check_tessera_activation_agreement(name, route, cell_contracts) -> None:

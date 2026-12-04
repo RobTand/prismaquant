@@ -577,7 +577,7 @@ def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_s
     import json
 
     from safetensors.torch import save_file
-    from prismaquant.build_production_cache import _cache_head_formats, _cache_recipe_intake
+    from prismaquant.build_production_cache import _cache_head_formats, _cache_recipe_intake, main
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
 
     (tmp_path / "config.json").write_text(json.dumps({
@@ -611,5 +611,11 @@ def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_s
     scope["by_unit"]["lm_head"] = recorded
     assert fmt in head_menu()
     assert fmt in head_menu(pareto=True)
+    output = tmp_path / "cache.pkl"
+    path.write_text(json.dumps({"lm_head": fmt, "__prismaquant__": metadata | {"tp_degree": 4}}))
+    with pytest.raises(ValueError, match="conflicting Tessera TP degrees"):
+        main(["--model", str(tmp_path), "--output", str(output),
+              "--render-layer-config", str(path), "--render-scope", render_scope])
+    assert not output.exists()
     scope["tp_degree"] = 4
     assert head_menu() == frozenset()

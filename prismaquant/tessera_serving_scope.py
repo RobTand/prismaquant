@@ -25,7 +25,7 @@ import re
 from typing import Mapping
 
 from .lane_eligibility import ServingContext, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE
-from .layer_config import LAYER_CONFIG_META_KEY, RECIPE_SERVING_FIELDS
+from .schemas import LAYER_CONFIG_META_KEY, RECIPE_SERVING_FIELDS
 
 #: Row key of a structure stamped from the profile grammar, never by a producer.
 UNIT_STRUCTURE_KEY = "unit_structure"

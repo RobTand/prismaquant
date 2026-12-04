@@ -86,7 +86,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping
 
 from .source_read_plan import safetensors_prefix_length
-from .digests import IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
+from .digests import DIRECT_UTF8_LAX, IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
 from . import shipcard_rs
 from .shipcard_evidence import is_route_census_evidence_file, route_census_evidence_name
 from .shipcard_slots import (
@@ -2419,7 +2419,6 @@ def _resolved_build(
 ) -> tuple[dict[str, Any], str | None]:
     """Return the build block with its recipe claims and lane."""
     build_payload = dict(build or {})
-    from .footprint import assignment_serialization_sha256
     from .layer_config import (
         canonicalize_assignment, layer_config_entries, layer_config_metadata, prefill_frontier_replay_claim,
     )
@@ -2432,7 +2431,7 @@ def _resolved_build(
         claim = prefill_frontier_replay_claim(metadata)
         if "quantizable_population" in metadata:
             assignment = canonicalize_assignment(layer_config_entries(payload, where=str(recipe)))
-            if metadata.get("assignment_sha256") != assignment_serialization_sha256(assignment):
+            if metadata.get("assignment_sha256") != DIRECT_UTF8_LAX.sha256(assignment):
                 raise ValueError("recipe quantizable population differs from the assignment identity")
             population = metadata["quantizable_population"]
             if build_payload.setdefault("quantizable_population", population) != population:

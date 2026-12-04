@@ -490,6 +490,10 @@ def validate_pq1588_predispatch_packet(payload, path: str | None = None):
     return payload
 
 
+LAYER_CONFIG_META_KEY = "__prismaquant__"
+RECIPE_SERVING_FIELDS = frozenset(("export_container", "tessera_serving_scope", "tp_degree"))
+
+
 def validate_layer_config_payload(payload, path: str | None = None):
     """Validate allocator/exporter layer_config JSON shape."""
     if not _is_mapping(payload):
@@ -497,7 +501,7 @@ def validate_layer_config_payload(payload, path: str | None = None):
     for name, entry in payload.items():
         if not isinstance(name, str):
             _fail(path, "", "layer_config keys must be strings")
-        if name == "__prismaquant__":
+        if name == LAYER_CONFIG_META_KEY:
             # Reserved allocator-metadata block (layer_config.LAYER_CONFIG_META_KEY):
             # travels with the assignment, is not a tensor entry.
             if not _is_mapping(entry):

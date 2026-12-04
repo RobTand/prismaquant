@@ -170,12 +170,9 @@ def output_head_formats(model_path, profile, *, export_container=_UNSET_CONTAINE
                         assignment=None, requested_formats=()):
     """Resolve the head menu for a cache or validator reading an assignment."""
     if tessera_scope is not None:
-        from .tessera_serving_scope import recipe_export_container
-
-        metadata = {"tessera_serving_scope": tessera_scope}
-        if export_container is not _UNSET_CONTAINER:
-            metadata["export_container"] = export_container
-        export_container = recipe_export_container(metadata)
+        if export_container not in (_UNSET_CONTAINER, "tessera"):
+            raise ValueError("export_container conflicts with tessera_serving_scope")
+        export_container = "tessera"
     if export_container == "tessera":
         from .lane_spec import lane_plugin
 

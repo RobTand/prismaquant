@@ -466,8 +466,7 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, read_artifac
     explicit unsupported boundaries, never inferred from a similar name.
     """
     from . import lane_eligibility as lane
-    from .tessera_menu import tessera_tp_world_attested
-    from .tessera_runtime_contract import installed_runtime_snapshot
+    from .tessera_runtime_contract import pinned_tensor_parallel_limits, tp_world_admission
     try:
         _object(census, "route census")
         _object(build, "card.build")
@@ -504,14 +503,10 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, read_artifac
         _require(set(records) == set(owner_maps) == set(CENSUS_PHASE_REGIMES) and
                  set(table.regimes) == set(CENSUS_PHASE_REGIMES.values()), "census must cover exactly both driven phases/all regimes")
         rank_records = _census_rank_observations(census, tp_degree, target, records)
-        runtime = installed_runtime_snapshot() if tp_degree > 1 else None
-        family_admission = {
-            family: tessera_tp_world_attested(family, tp_degree, runtime=runtime)
-            for family in {row["payload_family"] for row in units.values()}
-        }
+        limits = pinned_tensor_parallel_limits() if tp_degree > 1 else None
         routes = {}
         for unit, row in units.items():
-            legal, reason = family_admission[row["payload_family"]]
+            legal, reason = tp_world_admission(row["payload_family"], tp_degree, limits)
             _require(legal, f"{unit}: {reason}")
             facts = lane.unit_structural_facts(unit, row["format"], is_routed_moe=row["context"]["structure"] == "routed_moe",
                 role_split=False, in_features=row["columns"], out_features=row["rows"], published_formats=formats)

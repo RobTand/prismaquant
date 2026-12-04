@@ -120,9 +120,8 @@ def test_rate_sources_preserve_valid_or_absent_claims(tmp_path, source, value):
 @pytest.mark.parametrize("head", [False, True])
 @pytest.mark.parametrize("with_population", [False, True])
 def test_counted_shipcard_requires_positive_integer_denominator(tmp_path, head, with_population):
-    from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE
-
-    claim = {"value": 4.75, "scope": HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE if head else BODY_ASSIGNMENT_BPP_SCOPE,
+    scope = "body_and_head_assignment_tensor_payload" if head else "body_assignment_tensor_payload"
+    claim = {"value": 4.75, "scope": scope,
              "quantizable_params": 512 if head else 256}
     build = {"achieved_bpp": claim}
     if with_population:

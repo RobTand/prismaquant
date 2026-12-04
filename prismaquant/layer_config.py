@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from prismaquant.schemas import (
+    LAYER_CONFIG_META_KEY, RECIPE_SERVING_FIELDS,
     refuse_retired_codebook_format,
     validate_layer_config_payload,
 )
@@ -23,13 +24,6 @@ def strip_weight(name: str) -> str:
     return name[:-len(".weight")] if name.endswith(".weight") else name
 
 
-# Reserved non-tensor key in layer_config.json. No module qname can collide
-# with it (dunder-wrapped, no dots), so allocator metadata can travel WITH the
-# assignment instead of in a side report the exporter never reads (re-vet R11 /
-# debt D4: the allocator resolved `vllm_packed_moe` while export re-resolved
-# `gguf` from the spec, silently coercing 226 Hy3 FP8 Linears to BF16).
-LAYER_CONFIG_META_KEY = "__prismaquant__"
-RECIPE_SERVING_FIELDS = frozenset(("export_container", "tessera_serving_scope", "tp_degree"))
 BODY_ASSIGNMENT_BPP_SCOPE = "body_assignment_tensor_payload"
 HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE = "body_and_head_assignment_tensor_payload"
 PACT_V2_ASSIGNMENT_SCHEMA = "prismaquant.pact_v2_assignment.v1"
