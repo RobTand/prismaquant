@@ -72,20 +72,23 @@ class RowEmbedding(nn.Module):
         return rows.to(ids.device, self.weight.dtype)[inverse.to(ids.device)]
 
 
-def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, device, dtype, *, source_authentication):
+def bind_row_embeddings(checkpoint, profile, model, weight_shard, weight_ckpt, device, dtype, *, source_authentication, replica_binding=None):
     from .staged_tier_policy import policy_is_active
 
     tables = [(name, module) for name, module in model.named_modules()
               if name.endswith(profile.file_backed_embedding) and isinstance(module, nn.Embedding)]
     if not tables:
         return frozenset()
-    if source_authentication is not None or policy_is_active():
-        raise ValueError("Qwen4 embedding row reads require a file-backed checkpoint outside a sealed source window")
     directory = os.environ.get("PRISMAQUANT_NGRAM_DIR")
+    if policy_is_active() or (source_authentication is not None and not (
+            source_authentication.is_recording and directory and replica_binding)):
+        raise ValueError("Qwen4 embedding row reads require a file-backed checkpoint outside a sealed source window")
     if directory:
         from .ngram_source import open_replica
         directory = Path(directory)
         external, binding = open_replica(Path(checkpoint), directory)
+        if replica_binding is not None and replica_binding != binding:
+            raise ValueError("row replica differs from authenticated campaign binding")
         model._prismaquant_ngram_source = {**binding, "directory": str(directory)}
     excluded = set()
     for table, embedding in tables:
