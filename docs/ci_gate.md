@@ -1,6 +1,6 @@
 # Hosted merge gate
 
-Every PR push runs `pr-gate`. Its required `Graph impact` job runs
+Every PR push runs the `Graph impact` job. It runs
 `tools/ci/graph_impact_pq.py` in parallel with the shards,
 with full git history and the event's base commit. Ordinary PRs use the merge
 base; authenticated Mergify drafts use the actual draft base. Same-basename
@@ -33,6 +33,36 @@ Its branch starts `mergify/merge-queue/`, and its author must be `mergify[bot]`
 with numeric ID 37929162. A same-repository PR with `gate-canary` also runs the
 full gate. Labels take effect on the next push or reopen. Label events do not
 trigger this workflow, so Mergify's queue labels cannot restart `pr-gate`.
+
+## Test selection before queue admission
+
+Push the PR head. Run this command in a Flux job from a clean checkout of the
+PR branch.
+
+```sh
+python3 -B tools/ci/prequeue.py --head "$(git rev-parse HEAD)"
+```
+
+The command fetches `origin/main` and tests from the merge base of the head and
+`origin/main`. If the fetch fails, the command stops. It refuses a `--base`
+other than that merge base. The status description names the tested range as
+`<base>..<head>` with 12-digit SHAs.
+
+The command uses the merge gate's Remote Bazel planner and the full amd64
+hosted exception assignment. The repository's `tools/ci/bbrun.py` submits the
+runs. Each selected Bazel test needs its own fresh execution and a passing
+summary. Each selected build target must build. The hosted lane must pass
+with the exact file assignment. If a run does not finish, or the command is
+interrupted, the command cancels its unfinished BuildBuddy runs.
+
+The command writes `receipt.json`, the planner output, and the run logs. Use
+`--output` to name a new output directory. The default directory is under
+Git's `prequeue/<head>` path. GitHub CLI credentials with permission to write
+commit statuses are required to post `prequeue`. Use `--dry-run` to run the
+same tests and print the status without posting it. Queue admission checks
+that status on the current PR head. Run the command again after a push.
+`prequeue` is evidence that the PR author runs. The batch draft's `gate` result
+is the merge verdict.
 
 When a same-repository PR closes, `cancel-closed-gate.yml` cancels matching
 Merge gate runs that GitHub created on or before the close time. It matches the

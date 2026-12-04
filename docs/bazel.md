@@ -242,7 +242,7 @@ merges. Bisect only the targets that failed, not the whole suite:
    annotations.
 2. List the merges that the record covers:
    `git log --first-parent --merges --format='%H %s' <last green record head>..<red record head>`.
-3. Bisect over that list. At each merge head, run only the failed targets with `bbrun.py`, the
+3. Bisect over that list. At each merge head, run only the failed targets with `tools/ci/bbrun.py`, the
    BuildBuddy client that holds the API key, in an admitted Flux job:
    `bazel test --config=remote --config=ci --noremote_accept_cached --nocache_test_results <targets>`.
    For arm64, use `--config=remote-arm64`. N merges take about log2(N) runs.
