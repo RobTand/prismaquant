@@ -2,6 +2,7 @@
 import copy
 from dataclasses import dataclass, field
 from pathlib import Path
+import shutil
 import sys
 import types
 
@@ -101,6 +102,78 @@ def test_graph_native_observes_actual_engine_without_original_equality_link(nati
     problems = verify(load_shipcard(model / "shipcard.json"), model_dir=model,
                       required=["native_export.graph"])
     assert any("missing producer graph_observation linkage" in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_eager_verdict_keeps_loaded_checkpoint(native_graph, eager):
+    native, args, model, _, _, _ = native_graph
+    slot = "native_export.eager" if eager else "native_export.graph"
+    result = native._run_arm(args, model, None, enforce_eager=eager)
+    assert result["passed"], result
+    native._record_arm(args, model, None, result)
+    original = load_shipcard(args.shipcard)["slots"][slot]
+    assert original["weight_content_sha256"] == result["checkpoint_identity"]["weight_content_sha256"]
+    replacement = model.parent / "replacement"
+    replacement.mkdir()
+    shutil.copyfile(model / "config.json", replacement / "config.json")
+    old_weights = (model / "model.safetensors").read_bytes()
+    (replacement / "model.safetensors").write_bytes(b"x" * len(old_weights))
+    open_shipcard(replacement)
+    model.rename(model.parent / "retired")
+    replacement.rename(model)
+    native._record_arm(args, model, None, result)
+    card = load_shipcard(args.shipcard)
+    assert card["slots"][slot]["weight_content_sha256"] == original["weight_content_sha256"]
+    assert any("weight_content_sha256" in p for p in verify(card, model_dir=model, required=[slot]))
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_smoke_refuses_checkpoint_drift_during_generation(native_graph, monkeypatch, eager):
+    native, args, model, _, _, _ = native_graph
+    engine = sys.modules["vllm"].LLM
+    generate = engine.generate
+
+    def replace_weights(self, prompts, params):
+        replacement = model / "replacement"
+        replacement.write_bytes(b"x" * (model / "model.safetensors").stat().st_size)
+        replacement.replace(model / "model.safetensors")
+        return generate(self, prompts, params)
+
+    monkeypatch.setattr(engine, "generate", replace_weights)
+    result = native._run_arm(args, model, None, enforce_eager=eager)
+    assert not result["passed"]
+    assert "weight container" in result["detail"] and "changed during snapshot" in result["detail"]
+    assert "checkpoint_identity" not in result
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_sweep_write_checks_the_engine_load_snapshot(native_graph, monkeypatch, drift):
+    import json
+    from prismaquant import compressed_route_sweep
+
+    native, args, model, _, _, _ = native_graph
+    path = model.parent / "sweep.json"
+    args.route_sweep_out = str(path)
+    monkeypatch.setattr(native, "_install_route_sweep_hooks", lambda *a: {"forward": 1})
+    collected = []
+
+    def sweep(llm, *, load, prompt_ran):
+        assert prompt_ran and load["hooks_attached"] == {"forward": 1}
+        collected.append(llm)
+        if drift:
+            replacement = model / "replacement"
+            replacement.write_bytes(b"x" * (model / "model.safetensors").stat().st_size)
+            replacement.replace(model / "model.safetensors")
+        return {"schema": "prismaquant.compressed_route_sweep/1"}
+
+    monkeypatch.setattr(compressed_route_sweep, "sweep_via_apply_model", sweep)
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert collected and result["passed"] is (not drift)
+    if drift:
+        assert not path.exists()
+        assert "weight container" in result["detail"]
+    else:
+        assert json.loads(path.read_bytes())["checkpoint_identity"] == result["checkpoint_identity"]
 
 
 @pytest.mark.parametrize("missing", ["receipt", "compilation", "config", "resolved", "operator", "ranks", "image", "source"])

@@ -102,6 +102,7 @@ _GOLD_METRICS = {
 
 
 def _slot_records(model_dir, model_sha):
+    digests = _digests(model_dir)
     for slot in REQUIRED_SLOTS:
         if slot == "ship_gate":
             record = _ship_gate_record(model_sha, source=str(model_dir))
@@ -124,13 +125,12 @@ def _slot_records(model_dir, model_sha):
                 metrics=_GOLD_METRICS.get(slot) if is_gold else None,
                 serve_fingerprint=_FAKE_FINGERPRINT if is_gold else None,
                 git_commit=_FAKE_COMMIT if is_gold else None)
-        if slot in GOLD_SLOTS:
-            record.update(_digests(model_dir))
+        record.update(digests)
         yield slot, record
 
 
 def _digests(model_dir):
-    """The content digests a gold producer stamps from the artifact it measured."""
+    """The content digests a producer stamps from the artifact it measured."""
     from prismaquant.shipcard import snapshot_checkpoint_identity
     from prismaquant.shipcard_slots import _snapshot_digests
 
@@ -462,8 +462,7 @@ def test_shipcard_fixed_reservation_survives_every_slot_fill(tmp_path):
                 serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
                 git_commit=(_FAKE_COMMIT if is_gold else None),
             )
-        if is_gold:
-            record.update(_digests(model_dir))
+        record.update(_digests(model_dir))
         fill_slot(path, slot, record)
         assert path.stat().st_size == SHIPCARD_RESERVED_BYTES
 
@@ -530,9 +529,11 @@ def test_failed_record_is_refused(tmp_path):
     model_dir = _artifact(tmp_path)
     path = _open_card(tmp_path, model_dir)
     _fill_all(path, compute_model_sha(model_dir))
-    fill_slot(path, "ship_gate", _ship_gate_record(
+    record = _ship_gate_record(
         compute_model_sha(model_dir), passed=False,
-        source=str(model_dir), detail="p99 NLL 9.4 > 6.0"))
+        source=str(model_dir), detail="p99 NLL 9.4 > 6.0")
+    record.update(_digests(model_dir))
+    fill_slot(path, "ship_gate", record)
 
     problems = verify(load_shipcard(path), model_dir=model_dir)
     assert problems == ["ship_gate: FAILED — p99 NLL 9.4 > 6.0"]

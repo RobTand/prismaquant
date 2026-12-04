@@ -26,6 +26,7 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from prismaquant.checkpoint_identity import CHECKPOINT_IDENTITY_FIELDS
 from prismaquant.digests import (
     bytes_sha256hex,
     canonical_json_bytes,
@@ -37,9 +38,12 @@ from prismaquant.shipcard import (
     fill_rank_slot,
     fill_slot,
     load_shipcard,
+    open_checkpoint_snapshot,
     route_census_evidence_name,
 )
-from prismaquant.shipcard_slots import make_record, replay_with_checkpoint_snapshot
+from prismaquant.shipcard_slots import (
+    _checkpoint_digest_problems, make_record, replay_with_checkpoint_snapshot,
+)
 
 #: The priced-vs-served route census verdict (PrismaQuant #136).  Tessera's
 #: plugin stamps which decoder ran on every route record, and a serve whose
@@ -70,7 +74,7 @@ ROUTE_TRACE_SLOT = "route.trace"
 def make_route_census_record(
     *,
     tool: str,
-    model_sha: str | None,
+    model_sha: str | None = None,
     priced_routes: Sequence[str] = (),
     route_records: Any,
     substitute_decoders: Sequence[str] = (),
@@ -79,6 +83,7 @@ def make_route_census_record(
     layer_config_json: str | None = None,
     build: Mapping[str, Any] | None = None,
     model_dir: str | os.PathLike | None = None,
+    card: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Close `route.census` from the priced routes and the served records.
 
@@ -100,10 +105,19 @@ def make_route_census_record(
         if model_dir is None:
             raise TesseraRouteReceiptError("scoped replay requires independent artifact files (model_dir)")
         root = Path(model_dir).resolve()
-        verdict = check_scoped_route_receipt(
-            route_records, layer_config_json, build=build,
-            read_artifact_file=lambda name: (root / name).read_bytes(),
-        )
+        try:
+            with open_checkpoint_snapshot(root, card=card) as snapshot:
+                verdict = check_scoped_route_receipt(
+                    route_records, layer_config_json, build=build, checkpoint_snapshot=snapshot,
+                )
+                drift = snapshot["check_unchanged"]()
+                if drift:
+                    raise ValueError(drift[0])
+        except (ValueError, OSError) as exc:
+            raise TesseraRouteReceiptError(str(exc)) from exc
+        identity = verdict["checkpoint_identity"]
+        if model_sha is not None and model_sha != identity["model_sha"]:
+            raise TesseraRouteReceiptError("census checkpoint model_sha differs from the card")
         if priced_routes and sorted(set(priced_routes)) != verdict["served_routes"]:
             raise TesseraRouteReceiptError("caller priced routes differ from independently bound price projections")
         try:
@@ -117,10 +131,10 @@ def make_route_census_record(
                 raise ValueError(f"{path}: existing route census evidence differs")
         except (ValueError, OSError) as exc:
             raise TesseraRouteReceiptError(f"cannot store route census evidence: {exc}") from exc
-        return make_record(slot=ROUTE_CENSUS_SLOT, tool=tool, passed=True, model_sha=model_sha,
+        return make_record(slot=ROUTE_CENSUS_SLOT, tool=tool, passed=True, model_sha=identity["model_sha"],
             metrics={"n_records": verdict["n_records"], "n_served_routes": len(verdict["served_routes"])},
             detail=verdict["detail"], serve_fingerprint=serve_fingerprint, git_commit=git_commit,
-            extra={"census_evidence_sha256": digest,
+            extra={**identity, "census_evidence_sha256": digest,
                    "scoped_verdict_sha256": canonical_json_sha256_normalized(verdict, where="scoped verdict"),
                    "served_routes": verdict["served_routes"],
                    "served_decoders": verdict["served_decoders"]})
@@ -201,12 +215,22 @@ def verify_route_census_record(
         return [f"{slot}: {_EMBEDDED_SCOPE_REFUSAL}"]
     if "census_evidence_sha256" in record or "tessera_serving_scope_sha256" in build:
         digest = record.get("census_evidence_sha256")
-        if model_dir is None or not is_sha256hex(digest):
+        if not is_sha256hex(digest) or (checkpoint_snapshot is None and model_dir is None):
             return [f"{slot}: scoped census requires an artifact and a valid evidence digest"]
-        read_artifact_file = (checkpoint_snapshot["read_artifact_file"] if checkpoint_snapshot is not None
-                              else lambda name: (Path(model_dir) / name).read_bytes())
+        if checkpoint_snapshot is None:
+            try:
+                with open_checkpoint_snapshot(model_dir) as snapshot:
+                    problems = verify_route_census_record(
+                        slot, record, card=card, model_dir=model_dir, checkpoint_snapshot=snapshot,
+                    )
+                    return problems + [f"{slot}: {p}" for p in snapshot["check_unchanged"]()]
+            except (ValueError, OSError) as exc:
+                return [f"{slot}: scoped census REFUSED: {exc}"]
+        problems.extend(_checkpoint_digest_problems(
+            slot, record, checkpoint_snapshot, require_weight_binding=True,
+        ))
         try:
-            raw = read_artifact_file(route_census_evidence_name(digest))
+            raw = checkpoint_snapshot["read_artifact_file"](route_census_evidence_name(digest))
             if bytes_sha256hex(raw) != digest:
                 raise TesseraRouteReceiptError("route census evidence digest differs")
             evidence = parse_census_json(raw.decode("utf-8"), where="route census evidence")
@@ -214,10 +238,13 @@ def verify_route_census_record(
                 raise TesseraRouteReceiptError("invalid route census evidence fields")
             replay = check_scoped_route_receipt(
                 evidence["census"], evidence["layer_config_json"], build=build,
-                read_artifact_file=read_artifact_file,
+                checkpoint_snapshot=checkpoint_snapshot,
             )
         except (ValueError, OSError) as exc:
-            return [f"{slot}: scoped census REFUSED: {exc}"]
+            return problems + [f"{slot}: scoped census REFUSED: {exc}"]
+        if any(record.get(key) != replay["checkpoint_identity"].get(key)
+               for key in CHECKPOINT_IDENTITY_FIELDS):
+            problems.append(f"{slot}: record checkpoint identity differs from the census")
         if record.get("passed") is not True or record.get("scoped_verdict_sha256") != (
             canonical_json_sha256_normalized(replay, where="scoped verdict")
         ):
@@ -462,13 +489,14 @@ def _cmd_fill_route_census(args: argparse.Namespace) -> int:
     try:
         record = make_route_census_record(
             tool=args.tool or f"route-census:{Path(args.census).name}",
-            model_sha=compute_model_sha(model_dir),
+            model_sha=card.get("model_sha") if scoped else compute_model_sha(model_dir),
             priced_routes=list(args.priced_route),
             route_records=records,
             substitute_decoders=substitutes,
             layer_config_json=layer_config_json,
             build=card.get("build"),
             model_dir=model_dir,
+            card=card,
         )
     except TesseraRouteReceiptError as exc:
         print(f"[shipcard] REFUSED: {args.census} cannot be a census "
@@ -488,13 +516,13 @@ def _cmd_fill_route_trace(args: argparse.Namespace) -> int:
         TesseraRouteTraceError,
     )
 
-    def make(rows, *, card, config_json, model_sha):
+    def make(rows, *, card, checkpoint_snapshot):
         return make_route_trace_record(
             tool=args.tool or "fill-route-trace",
-            model_sha=model_sha,
+            model_sha=checkpoint_snapshot["model_sha"],
             traces=rows,
             expected_ranks=args.expected_ranks,
-            config_json=config_json,
+            config_json=checkpoint_snapshot["read_artifact_file"]("config.json").decode("utf-8"),
             build=card.get("build"),
             platform=args.platform,
         )

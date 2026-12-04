@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 
 from prismaquant.digests import bytes_sha256hex, file_sha256hex
-from prismaquant.shipcard import compute_model_sha
+from prismaquant.shipcard import snapshot_checkpoint_identity
 from prismaquant.shipcard_slots import (
     GRAPH_OBSERVATION_SCHEMA,
     GRAPH_SCOPE_FIELDS,
+    _snapshot_digests,
     make_record,
 )
 
@@ -91,7 +92,8 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
     raw = json.dumps(receipt).encode()
     path.write_bytes(raw)
     digest = bytes_sha256hex(raw)
-    model_sha = compute_model_sha(model) if model_sha is None else model_sha
+    snapshot = snapshot_checkpoint_identity(model)
+    model_sha = snapshot["model_sha"] if model_sha is None else model_sha
     observed = {
         "schema": GRAPH_OBSERVATION_SCHEMA,
         "model_sha_before": model_sha, "model_sha_after": model_sha,
@@ -107,6 +109,7 @@ def graph_fixture(model, *, owner=None, tensor_parallel_size=2, model_sha=None):
         slot="native_export.graph", tool="fixture:equality-producer",
         passed=True, model_sha=model_sha, git_commit="a" * 40,
         spec_decode_detected=False,
+        extra=_snapshot_digests(snapshot),
         metrics={"arm": "graph", "enforce_eager": False,
                  "generated_chars": len("fixture output"), "max_new_tokens": 16,
                  "graph_receipt_path": str(path.resolve()),

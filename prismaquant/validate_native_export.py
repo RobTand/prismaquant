@@ -17,6 +17,7 @@ on Blackwell. Pass `--no-flashinfer-upgrade` to skip.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 import subprocess
@@ -217,7 +218,8 @@ def _install_route_sweep_hooks(llm, sweep_path: Path | None):
 
 
 def _write_route_sweep(llm, sweep_path: Path | None, hooks, *, model_dir: Path,
-                       spec, enforce_eager: bool, args, prompt_ran: bool):
+                       spec, enforce_eager: bool, args, prompt_ran: bool,
+                       checkpoint_identity, check_load_unchanged):
     """Write this arm's served-route sweep beside the smoke's verdict.
 
     The sweep is taken from THE SAME loaded engine that just generated, so the
@@ -240,6 +242,8 @@ def _write_route_sweep(llm, sweep_path: Path | None, hooks, *, model_dir: Path,
         "hooks_attached": hooks,
     }
     record = sweep_via_apply_model(llm, load=load, prompt_ran=prompt_ran)
+    check_load_unchanged()
+    record["checkpoint_identity"] = checkpoint_identity
     sweep_path.parent.mkdir(parents=True, exist_ok=True)
     write_sweep(str(sweep_path), record)
     print(f"[validate] route sweep written: {sweep_path}", flush=True)
@@ -437,9 +441,21 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
         # objects the same objects the generate ran on.
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     llm = None
+    stack = ExitStack()
     try:
         import copy
-        from .digests import bytes_sha256hex, canonical_json, file_sha256hex
+        from .checkpoint_identity import checkpoint_identity_from_snapshot
+        from .digests import bytes_sha256hex, canonical_json
+        from .shipcard import load_shipcard, open_checkpoint_snapshot
+
+        card_path = model_dir / "shipcard.json"
+        card = load_shipcard(card_path) if not enforce_eager or card_path.exists() else None
+        snapshot = stack.enter_context(open_checkpoint_snapshot(
+            model_dir, card=card, require_weight_manifest=not enforce_eager,
+        ))
+        checkpoint_identity = checkpoint_identity_from_snapshot(snapshot)
+        snapshot["load_stat_sha256"]()
+        model_sha = checkpoint_identity["model_sha"]
 
         graph_metrics = {}
         compilation = None
@@ -460,18 +476,9 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
                 raise ValueError("compilation_config must be an explicit JSON object")
             image = _graph_image()
             source_sha256 = _graph_tessera_source_sha256()
-            config_sha256 = file_sha256hex(model_dir / "config.json")
-            from .shipcard import (
-                assert_weight_stat_attestation, compute_model_sha, load_shipcard,
-                weight_stat_attestation,
-            )
-
-            identity = load_shipcard(model_dir / "shipcard.json")
-            assert_weight_stat_attestation(identity, model_dir)
-            model_sha_before = compute_model_sha(model_dir)
-            if identity.get("model_sha") != model_sha_before:
+            config_sha256 = bytes_sha256hex(snapshot["config_bytes"])
+            if card.get("model_sha") != model_sha:
                 raise ValueError("artifact identity differs from its shipcard before the graph smoke")
-            identity = {"weight_stat_attestation": weight_stat_attestation(model_dir)}
         from vllm import LLM, SamplingParams
 
         llm = LLM(
@@ -492,7 +499,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
                 source_sha256=source_sha256, config_sha256=config_sha256)
             graph_metrics["serve_scope"] = scope
             graph_metrics["graph_smoke_observation"] = {"resolved": resolved, "ranks": ranks,
-                                                       "model_sha_before": model_sha_before}
+                                                       "model_sha_before": model_sha}
         hooks = _install_route_sweep_hooks(llm, sweep_path)
         sp = SamplingParams(temperature=0.0, max_tokens=args.max_new_tokens)
         out = llm.generate([args.prompt], sp)
@@ -504,18 +511,17 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
             print(f"  prompt: {o.prompt!r}", flush=True)
             print(f"  output: {text!r}", flush=True)
         produced = sum(len(t) for t in texts)
+        snapshot["load_stat_sha256"]()
         if not enforce_eager:
-            assert_weight_stat_attestation(identity, model_dir)
-            model_sha_after = compute_model_sha(model_dir)
-            if model_sha_after != model_sha_before or file_sha256hex(model_dir / "config.json") != config_sha256:
-                raise ValueError("artifact/config identity changed during the graph smoke")
             graph_metrics["graph_smoke_observation"].update(
-                model_sha_after=model_sha_after,
+                model_sha_after=model_sha,
                 generation={"prompt": args.prompt, "outputs": texts})
         sweep_written = _write_route_sweep(
             llm, sweep_path, hooks,
             model_dir=model_dir, spec=spec, enforce_eager=enforce_eager,
-            args=args, prompt_ran=produced > 0)
+            args=args, prompt_ran=produced > 0,
+            checkpoint_identity=checkpoint_identity,
+            check_load_unchanged=snapshot["load_stat_sha256"])
         metrics = {"arm": arm, "generated_chars": produced,
                    "enforce_eager": enforce_eager,
                    "max_new_tokens": args.max_new_tokens}
@@ -527,6 +533,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
             "detail": (f"{arm}: generated {produced} chars"
                        if produced else f"{arm}: generated NOTHING"),
             "metrics": metrics,
+            "checkpoint_identity": checkpoint_identity,
         }
     except Exception as exc:
         print(f"[validate] {arm} arm FAILED: {exc!r}", flush=True)
@@ -536,6 +543,7 @@ def _run_arm(args, model_dir: Path, spec: dict | None, *,
             "metrics": {"arm": arm, "enforce_eager": enforce_eager},
         }
     finally:
+        stack.close()
         # --both-arms holds two engines in one process otherwise; on a
         # unified-memory box the second load then profiles against a pool the
         # first one still owns.
@@ -557,25 +565,28 @@ def _record_arm(args, model_dir: Path, spec: dict | None, verdict: dict) -> None
     """Close the matching `native_export.*` shipcard slot."""
     if not args.shipcard:
         return
-    from .shipcard import compute_model_sha, fill_if_requested, git_provenance
+    from .checkpoint_identity import parse_checkpoint_identity
+    from .shipcard import fill_if_requested, git_provenance
     from .shipcard_slots import make_record
 
     arm = verdict["metrics"]["arm"]
     try:
-        model_sha = compute_model_sha(model_dir)
-    except Exception:
-        model_sha = None
+        identity = parse_checkpoint_identity(verdict.get("checkpoint_identity"))
+    except ValueError as exc:
+        print(f"[shipcard] cannot fill native_export.{arm}: {exc}", flush=True)
+        return
     record = make_record(
         slot=f"native_export.{arm}",
         tool="validate_native_export.py",
         passed=bool(verdict["passed"]),
-        model_sha=model_sha,
+        model_sha=identity["model_sha"],
         metrics=verdict["metrics"],
         detail=verdict["detail"],
         spec_decode_detected=(verdict["metrics"]["serve_scope"]["speculative_tokens"] > 0
                               if arm == "graph" and "serve_scope" in verdict["metrics"]
                               else spec is not None),
         git_commit=git_provenance().get("commit"),
+        extra=identity,
     )
     fill_if_requested(args.shipcard, f"native_export.{arm}", record)
 

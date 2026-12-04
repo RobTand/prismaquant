@@ -934,6 +934,7 @@ def open_checkpoint_snapshot(
     opened_root = root.resolve(strict=True) if allow_symlinks else root
     directory_fd, root_identity = _open_artifact_directory(opened_root)
     try:
+        directory_stat = stat_signature(os.fstat(directory_fd))
         cfg_entry = _read_top_file_bytes(
             opened_root,
             "config.json",
@@ -1148,9 +1149,25 @@ def open_checkpoint_snapshot(
             "dir_fd": directory_fd,
             "identity_error": identity_error,
             "check_unchanged": check_unchanged,
+            "load_stat_sha256": lambda: _load_stat_sha256(
+                directory_fd, directory_stat, identity_signatures, weight_stats,
+                check_unchanged,
+            ),
         }
     finally:
         os.close(directory_fd)
+
+
+def _load_stat_sha256(directory_fd, directory_stat, identity_stats, weight_stats, check_unchanged):
+    """Bind the file identities seen before a load and refuse later changes."""
+    drift = check_unchanged()
+    if drift:
+        raise ValueError(drift[0])
+    if stat_signature(os.fstat(directory_fd)) != directory_stat:
+        raise ValueError("checkpoint directory entries changed during load snapshot")
+    return canonical_json_sha256(
+        [directory_stat, identity_stats, weight_stats], where="checkpoint load stats"
+    )
 
 
 def snapshot_checkpoint_identity(
@@ -2635,7 +2652,7 @@ EXIT_NOT_VERIFIED = 3
 def fill_rank_slot(args, slot, lane, paths, make, not_verified, refused) -> int:
     """Fill a route slot from one observation file per rank.
 
-    `make(rows, card=, config_json=, model_sha=)` builds the record.
+    `make(rows, card=, checkpoint_snapshot=)` builds the record.
     Return 2 for refused input, 3 for not verified, 1 for a refused record
     and 0 for a filled slot.
     """
@@ -2646,12 +2663,6 @@ def fill_rank_slot(args, slot, lane, paths, make, not_verified, refused) -> int:
               f"open a {lane} lane card first (python -m "
               f"prismaquant.lane_shipcard open --lane {lane} --artifact "
               f"{model_dir})", file=sys.stderr)
-        return 2
-    try:
-        config_json = (Path(model_dir) / "config.json").read_bytes().decode("utf-8")
-    except (OSError, ValueError) as exc:
-        print(f"[shipcard] REFUSED: cannot read the artifact's config.json: "
-              f"{exc}", file=sys.stderr)
         return 2
     rows = []
     for rank, path in enumerate(paths):
@@ -2665,8 +2676,11 @@ def fill_rank_slot(args, slot, lane, paths, make, not_verified, refused) -> int:
                   file=sys.stderr)
             return EXIT_NOT_VERIFIED
     try:
-        record = make(rows, card=card, config_json=config_json,
-                      model_sha=compute_model_sha(model_dir))
+        with open_checkpoint_snapshot(model_dir, card=card) as snapshot:
+            record = make(rows, card=card, checkpoint_snapshot=snapshot)
+            drift = snapshot["check_unchanged"]()
+            if drift:
+                raise ValueError(drift[0])
     except not_verified as exc:
         print(f"[shipcard] NOT VERIFIED -- {slot} stays unfilled and the "
               f"card stays unpublishable: {exc}", file=sys.stderr)
@@ -2674,6 +2688,9 @@ def fill_rank_slot(args, slot, lane, paths, make, not_verified, refused) -> int:
     except refused as exc:
         print(f"[shipcard] REFUSED -- {slot}: {exc}", file=sys.stderr)
         return 1
+    except (OSError, ValueError) as exc:
+        print(f"[shipcard] REFUSED -- {slot}: {exc}", file=sys.stderr)
+        return 2
     fill_slot(args.shipcard, slot, record)
     print(f"[shipcard] filled {slot} from {len(rows)} rank "
           f"{slot.rpartition('.')[2]}(s) (passed={record['passed']})")

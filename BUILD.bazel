@@ -5066,6 +5066,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_identity",
         ":prismaquant/compressed_route_sweep",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
@@ -9691,6 +9692,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_identity",
         ":prismaquant/digests",
         ":prismaquant/format_registry_cycle",
     ],
@@ -9731,6 +9733,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/checkpoint_identity",
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
         ":prismaquant/layer_config",
@@ -11096,6 +11099,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/checkpoint_identity",
+    srcs = [
+        "prismaquant/checkpoint_identity.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "tools/bench_exposed_wait_overhead",
     srcs = [
         "tools/bench_exposed_wait_overhead.py",
@@ -12125,6 +12139,10 @@ pq_py_library(
     data = [
         ":files/prismaquant/kernels",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/checkpoint_identity",
+    ],
 )
 
 pq_py_library(
@@ -12842,6 +12860,21 @@ pq_py_library(
     name = "docs/experiments/3215-tp-exact-pin/timing_probe",
     srcs = [
         "docs/experiments/3215-tp-exact-pin/timing_probe.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/serve_checkpoint",
+    srcs = [
+        "prismaquant/serve_checkpoint.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/checkpoint_identity",
+        ":prismaquant/format_registry_cycle",
+        ":prismaquant/validate_quantized_model",
+        ":tools/__init__",
+        ":tools/serve_fingerprint",
     ],
 )
 
@@ -14353,6 +14386,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
         ":prismaquant/allocator_contracts",
+        ":prismaquant/checkpoint_identity",
         ":prismaquant/compressed_route_sweep_gate",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",

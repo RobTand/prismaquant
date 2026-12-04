@@ -17,6 +17,10 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import zlib
 
+from .checkpoint_identity import (
+    CHECKPOINT_IDENTITY_FIELDS, parse_checkpoint_identity, snapshot_content_digests as _snapshot_digests,
+)
+
 BOUNDARY_ENDPOINT = "/v1/chat/completions"
 BOUNDARY_REQUEST_SCHEMA = "prismaquant.boundary_chat_request/1"
 BOUNDARY_RESPONSE_SCHEMA = "prismaquant.boundary_chat_response/1"
@@ -231,7 +235,9 @@ def _verify_native_export_record(
                 checkpoint_snapshot=checkpoint_snapshot,
             )
         )
-    return problems
+    return problems + _checkpoint_digest_problems(
+        slot, record, checkpoint_snapshot, require_weight_binding=True, allow_legacy_model_sha=True,
+    )
 
 
 GRAPH_SCOPE_FIELDS = (
@@ -417,19 +423,13 @@ def _verify_graph_receipt(
 def _verify_ship_gate_record(
     slot: str,
     record: Mapping[str, Any],
+    *,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """Replay the fixed catastrophic-quality thresholds, the check ledger
-    with its token evidence, and the endpoint binding.
-
-    The binding half is presence-and-shape, stated honestly: an offline
-    `verify` has no live session to compare against, so it refuses a record
-    that names no server, no served model and no artifact path -- but a
-    well-formed binding to the WRONG server still passes here. Catching that
-    needs the nonce-bound live-session check (the retired CB eager driver
-    did exactly that before teardown); see the `ship_gate` paragraph in
-    §7.2 of docs/ARCHITECTURE.md.
-    """
-    problems: list[str] = []
+    """Replay the quality ledger and compare the recorded load with the checkpoint."""
+    problems = _checkpoint_digest_problems(
+        slot, record, checkpoint_snapshot, require_weight_binding=True, allow_legacy_model_sha=True,
+    )
     if record.get("tool") != "validate_quantized_model.py":
         problems.append(f"{slot}: not filled by validate_quantized_model.py")
     commit = record.get("git_commit")
@@ -3254,10 +3254,11 @@ def make_uniform_control_record(
 def make_route_sweep_record(
     *,
     tool: str,
-    model_sha: str | None,
     sweeps: Sequence[tuple[str, Any]],
     expected_ranks: int,
     config_json: str,
+    model_sha: str | None = None,
+    checkpoint_snapshot: Mapping[str, Any] | None = None,
     serve_fingerprint: str | None = None,
     git_commit: str | None = None,
 ) -> dict[str, Any]:
@@ -3284,6 +3285,14 @@ def make_route_sweep_record(
         raise gate.RouteSweepNotVerified(verdict["detail"])
     if verdict["status"] != gate.AGREE:
         raise gate.CompressedRouteSweepError(verdict["detail"])
+    identity = verdict["checkpoint_identity"]
+    problems = _checkpoint_digest_problems(
+        ROUTE_SWEEP_SLOT, identity, checkpoint_snapshot, require_weight_binding=True,
+    )
+    if problems or (model_sha is not None and model_sha != identity["model_sha"]):
+        raise gate.CompressedRouteSweepError(
+            "; ".join(problems) or "sweep checkpoint model_sha differs from the card"
+        )
     carried = []
     for label, payload in sweeps:
         if isinstance(payload, (str, bytes)):
@@ -3293,7 +3302,7 @@ def make_route_sweep_record(
         slot=ROUTE_SWEEP_SLOT,
         tool=tool,
         passed=True,
-        model_sha=model_sha,
+        model_sha=identity["model_sha"],
         metrics={
             "n_sweeps": len(carried),
             "n_priced_modules": sum(verdict["histogram"].values()),
@@ -3303,6 +3312,7 @@ def make_route_sweep_record(
         serve_fingerprint=serve_fingerprint,
         git_commit=git_commit,
         extra={
+            **identity,
             "route_sweeps": carried,
             "expected_ranks": expected_ranks,
             "config_json": config_json,
@@ -3338,6 +3348,9 @@ def _verify_route_sweep_record(
         problems.append(f"{slot}: record carries no expected_ranks")
     if problems:
         return problems
+    problems.extend(_checkpoint_digest_problems(
+        slot, record, checkpoint_snapshot, require_weight_binding=True,
+    ))
     if checkpoint_snapshot is not None:
         cfg_bytes = checkpoint_snapshot.get("config_bytes")
         if not isinstance(cfg_bytes, (bytes, bytearray)):
@@ -3367,6 +3380,9 @@ def _verify_route_sweep_record(
         return problems + [f"{slot}: REFUSED on replay: {exc}"]
     if verdict["status"] != gate.AGREE:
         problems.append(f"{slot}: {verdict['detail']}")
+    elif any(record.get(key) != verdict["checkpoint_identity"].get(key)
+             for key in CHECKPOINT_IDENTITY_FIELDS):
+        problems.append(f"{slot}: record checkpoint identity differs from the rank sweeps")
     if record.get("passed") is not True:
         problems.append(f"{slot}: record carries passed={record.get('passed')!r}")
     if record.get("sweep_verdict") != verdict:
@@ -3376,23 +3392,31 @@ def _verify_route_sweep_record(
     return problems
 
 
-def _snapshot_digests(snapshot: Mapping[str, Any]) -> dict[str, str]:
-    """The content digests the open snapshot carries beside ``model_sha``."""
-    manifest = snapshot.get("manifest_summary")
-    fields = {
-        "weight_content_sha256": snapshot.get("weight_content_sha256"),
-        "tessera_serving_manifest_sha256": snapshot.get("manifest_sha256") or (
-            manifest.get("manifest_sha256") if isinstance(manifest, Mapping) else None
-        ),
-    }
-    return {name: value for name, value in fields.items() if value is not None}
-
-
-def _checkpoint_digest_problems(slot, record, checkpoint_snapshot) -> list[str]:
+def _checkpoint_digest_problems(
+    slot, record, checkpoint_snapshot, *, require_weight_binding=False, allow_legacy_model_sha=False,
+) -> list[str]:
     """Every content digest of the open snapshot must equal the record's own."""
     _sha, weight_sha, manifest_sha, bind_err = extract_receipt_checkpoint_binding(record)
     if bind_err is not None:
         return [f"{slot}: {bind_err}"]
+    if require_weight_binding:
+        try:
+            got = parse_checkpoint_identity({
+                name: record[name] for name in CHECKPOINT_IDENTITY_FIELDS if name in record
+            })
+        except ValueError as exc:
+            return [f"{slot}: {exc}"]
+        if isinstance(checkpoint_snapshot, Mapping):
+            live = {"model_sha": checkpoint_snapshot.get("model_sha"),
+                    **_snapshot_digests(checkpoint_snapshot)}
+            if allow_legacy_model_sha and got["model_sha"] in checkpoint_snapshot.get("accepted_model_shas", ()):
+                live["model_sha"] = got["model_sha"]
+            return [
+                f"{slot}: {name} {str(got.get(name))[:12]} != artifact {str(live.get(name))[:12]}"
+                + (" (record belongs to another build)" if name == "model_sha" else "")
+                for name in CHECKPOINT_IDENTITY_FIELDS if got.get(name) != live.get(name)
+            ]
+        return []
     if not isinstance(checkpoint_snapshot, Mapping):
         return []
     live = _snapshot_digests(checkpoint_snapshot)
@@ -3417,7 +3441,7 @@ def _native_replay(slot, record, *, card=None, model_dir=None, checkpoint_snapsh
 
 
 def _ship_gate_replay(slot, record, **context):
-    return _verify_ship_gate_record(slot, record)
+    return _verify_ship_gate_record(slot, record, checkpoint_snapshot=context.get("checkpoint_snapshot"))
 
 
 @dataclass(frozen=True)
@@ -3459,7 +3483,7 @@ class ShipSlot:
 _BASE_SLOTS = {
     **{name: ShipSlot(name, _native_replay, accepts_snapshot=True) for name in REQUIRED_SLOTS if name.startswith("native_export.")},
     **{name: ShipSlot(name, _gold_replay, accepts_snapshot=True) for name in GOLD_SLOTS},
-    "ship_gate": ShipSlot("ship_gate", _ship_gate_replay),
+    "ship_gate": ShipSlot("ship_gate", _ship_gate_replay, accepts_snapshot=True),
     UNIFORM_CONTROL_SLOT: ShipSlot(UNIFORM_CONTROL_SLOT, _verify_uniform_control_record,
                                    owns_pass=True, accepts_snapshot=True),
 }

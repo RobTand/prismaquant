@@ -4,7 +4,7 @@ Re-stamped 2026-12-04 for PQ #5783. Source: `prismaquant/shipcard_slots.py`
 (`parse_uniform_control_block`, `build_uniform_control_manifest_binding`,
 `compute_kl_ratio`, `replay_uniform_control_for_override`,
 `uniform_control_detail`, `infer_gold_tool`, `read_serving_manifest_from_dir_fd`,
-`read_control_manifest_sidecar_from_dir_fd`, `_verify_uniform_control_record`,
+`_verify_uniform_control_record`,
 `make_uniform_control_record`, `make_gold_record`), `prismaquant/shipcard.py`
 (`open_checkpoint_snapshot`, `snapshot_checkpoint_identity`,
 `fill_uniform_control_slot`, `verify_gold_producer_record`,
@@ -30499,6 +30499,13 @@ resolved implies, read from the scheme object's own attributes. Only cards
 stamped `lane: compressed-tensors` owe it, which is every card this exporter
 opens from 2026-09-17 on.
 
+The eager and graph smokes capture the checkpoint identity before vLLM loads
+and check for file changes after generation. The eager smoke also checks
+after it collects rank sweeps. Each sweep file contains the producer's
+`checkpoint_identity`. The rank files must agree with each other and with the
+open snapshot. Native replay checks the same digests from both smoke arms.
+The graph arm still requires its independent equality producer evidence.
+
 **`route.census` (Tessera-lane cards; PrismaQuant #136).** The shipcard of a
 Tessera-lane card carries the lane's required `route.census` slot: the receipt
 that the routes the serve actually emitted -- each stamped by the plugin with
@@ -30522,12 +30529,34 @@ The `shipcard.route-census-` prefix is reserved for this evidence.
 `model_sha` excludes these top-level files so a fill preserves checkpoint
 identity. Serve fingerprinting accepts retained census files outside the
 finalized inventory only when their SHA-256 matches their filenames.
-Verification checks the referenced file's digest and replays its
-observations against the checkpoint metadata. Engine-load weight identity is
-tracked in #5807. A fill preserves earlier evidence for other cards. The
-publisher includes only the census named by the canonical card and refuses
-an incomplete census stage. Frozen replay reads the census and checkpoint
-metadata through the held snapshot.
+Verification checks the evidence file digest and replays the observations
+against the open checkpoint snapshot. The producer must capture
+`checkpoint_identity` immediately before vLLM loads and check that the
+checkpoint is unchanged after collection. The fill and frozen publication
+replay compare the producer's identity with the open snapshot (#5807). A
+scoped census with missing or different digests requires a fresh measurement.
+Open the shipcard before the census run so its weight content manifest is
+part of both snapshots.
+A fill preserves earlier evidence for other cards. The publisher includes
+only the census named by the canonical card and refuses an incomplete census
+stage.
+
+`tessera.serving.route_census/2` uses the same top-level `checkpoint_identity`
+object as the serve fingerprint. Every value is a lowercase 64-digit SHA-256.
+
+- `model_sha` is the current `open_checkpoint_snapshot` model fingerprint.
+  Use that API with the current identity scope to retain the exact auxiliary
+  file rules and JSON encoding.
+- `weight_content_sha256` is the SHA-256 of canonical UTF-8 JSON for
+  `{"schema":"prismaquant.weight_content_manifest/1","algorithm":"sha256","files":{...}}`.
+  Keys in `files` are the top-level safetensors shard names. Each row has the
+  full file length in integer bytes and the SHA-256 of all its bytes in
+  `bytes` and `sha256`. Sort object keys, omit JSON whitespace, and use
+  UTF-8 without ASCII escapes or a final newline. Verify any precomputed
+  manifest against the files.
+- `tessera_serving_manifest_sha256` is the SHA-256 of the raw bytes of
+  `tessera_serving_manifest.json`. Include this field when the file exists.
+  Scoped census requires the file and its digest.
 
 The raw census must also carry `runtime_image_declaration` from Tessera's
 post-#132 launcher protocol. Its schema, source and environment-variable names
@@ -31224,23 +31253,17 @@ ENTRYPOINT is `nvidia_entrypoint.sh` and passes argv through. The `gold.ppl` run
 `tools/measure_wikitext_ppl.py`, which has never existed; the file is
 `tools/measure_vllm_wikitext_ppl.py`.
 
-`--shipcard` (`:594`) appends this run's whole verdict block (per-check pass/fail, metrics,
-thresholds, `base_url`, served model name, detected spec-decode state) to the `ship_gate` slot;
-`--artifact-dir` (`:598`) names the local directory the `model_sha` is computed from, since the
-validator drives an HTTP endpoint and cannot otherwise know what the server loaded
-(`_fill_shipcard` `:516`, `_resolve_artifact_dir` `:502`). The DSv4 CB eager serve driver passes
-the fixed default thresholds explicitly, supplies its generated nonce as `--model-name`, and
-replays only `ship_gate` plus the current-session bindings before server teardown. This makes the
-numeric run part of the manual eager release operation without merging its evidence semantics
-into `native_export.eager`.
-
-Honest limit of the `ship_gate` binding replay (#156): an offline `verify` has no live
-session to compare against, so it refuses a record that names no server, no served model,
-and no artifact path — but a well-formed binding to the WRONG server still passes here.
-The `model_sha` match refuses a receipt measured against a different artifact's bytes;
-binding a receipt to the live session it was measured in needs a nonce check before
-teardown (the retired CB eager driver did exactly that). That check does not exist on
-this lane: recorded as the open half of #156, not as a refusal.
+To fill `ship_gate`, start vLLM through `python -m prismaquant.serve_checkpoint
+<artifact> --served-model-name <name>`. The launcher captures the checkpoint
+identity and file stats before it starts vLLM. After the server is ready,
+write the live fingerprint with `tools/serve_fingerprint.py write` and
+`--base-url`. Write the fingerprint outside the checkpoint directory.
+Run `python -m prismaquant.serve_checkpoint validate` in the server's PID namespace with
+`--shipcard`, `--serve-manifest`, `--base-url`, and `--model-name`.
+The validator checks the live listener and the model endpoint before and
+after the quality checks. The live server processes must carry the same
+checkpoint identity and file stats as the local artifact. The report retains
+the launch identity and the fill checks it against the card and local files.
 
 `verify` replays that filing on every lane (#156): the slot closed on a bare `passed` flag
 while the producer filed a threshold contract, a check ledger, token evidence and an endpoint
@@ -31252,11 +31275,8 @@ scored-token count and a known non-spec-decode state, the boundary evidence repl
 (positive sampled-generation count, zero defects against the zero bound, sampling
 temperature > 0 — a temp-0 "sampled" check is the old argmax-blind gate wearing the new
 name), and the endpoint binding present and
-shaped (`base_url`, `served_model_name`, `model_sha_source`). The binding half is
-presence-and-shape by construction: an offline `verify` has no live session to compare
-against, so a well-formed binding to the wrong server still passes here — catching that needs
-the nonce-bound live-session check, which was the retired CB eager driver's pattern, not this
-gate's.
+shaped (`base_url`, `served_model_name`, `model_sha_source`). Offline replay
+checks the report's engine-load digests against the open checkpoint snapshot.
 
 ### 7.3 The gold lane (manual)
 

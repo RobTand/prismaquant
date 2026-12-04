@@ -14,8 +14,10 @@ import pytest
 
 from prismaquant import compressed_route_sweep_gate as gate
 from prismaquant import shipcard, shipcard_slots
+from prismaquant.checkpoint_identity import checkpoint_identity_from_snapshot
 
 FIXTURE = Path(__file__).parent / "fixtures" / "compressed_route_sweep_0p6b"
+FIXTURE_IDENTITY = {"model_sha": "a" * 64, "weight_content_sha256": "b" * 64}
 
 
 def _config(fixture=FIXTURE) -> dict:
@@ -23,7 +25,8 @@ def _config(fixture=FIXTURE) -> dict:
 
 
 def _sweep(fixture=FIXTURE) -> dict:
-    return json.loads((fixture / "sweep_rank0.json").read_text())
+    return {**json.loads((fixture / "sweep_rank0.json").read_text()),
+            "checkpoint_identity": dict(FIXTURE_IDENTITY)}
 
 
 def _compare(sweep: dict | None, *, expected_ranks: int = 1, config=None, fixture=FIXTURE):
@@ -287,6 +290,7 @@ def _model_dir(tmp_path: Path) -> Path:
     root = tmp_path / "artifact"
     root.mkdir()
     shutil.copy(FIXTURE / "config.json", root / "config.json")
+    (root / "model.safetensors").write_bytes(b"AAAA")
     return root
 
 
@@ -312,7 +316,7 @@ def test_make_route_sweep_record_refuses_a_missing_sweep():
 def agreeing_record_json():
     return json.dumps(shipcard_slots.make_route_sweep_record(
         tool="test", model_sha=None,
-        sweeps=[("rank0", (FIXTURE / "sweep_rank0.json").read_text())],
+        sweeps=[("rank0", json.dumps(_sweep()))],
         expected_ranks=1, config_json=(FIXTURE / "config.json").read_text()))
 
 
@@ -389,7 +393,12 @@ def _fill(card: Path, model_dir: Path, sweep: Path) -> int:
 
 def test_cli_fills_the_slot_from_the_real_sweep(tmp_path):
     model_dir, card = _card(tmp_path)
-    assert _fill(card, model_dir, FIXTURE / "sweep_rank0.json") == 0
+    sweep = _sweep()
+    sweep["checkpoint_identity"] = checkpoint_identity_from_snapshot(
+        shipcard.snapshot_checkpoint_identity(model_dir))
+    path = tmp_path / "bound.json"
+    path.write_text(json.dumps(sweep))
+    assert _fill(card, model_dir, path) == 0
     filled = json.loads(card.read_text())["slots"][shipcard_slots.ROUTE_SWEEP_SLOT]
     assert filled["passed"] is True
     assert filled["metrics"]["activation_contracts"] == {
@@ -399,12 +408,52 @@ def test_cli_fills_the_slot_from_the_real_sweep(tmp_path):
 def test_cli_exits_1_and_leaves_the_slot_unfilled_on_disagreement(tmp_path):
     model_dir, card = _card(tmp_path)
     sweep = _sweep()
+    sweep["checkpoint_identity"] = checkpoint_identity_from_snapshot(
+        shipcard.snapshot_checkpoint_identity(model_dir))
     _first_quantized(sweep)["scheme_attrs"]["use_a16"] = "True"
     path = tmp_path / "bad.json"
     path.write_text(json.dumps(sweep))
     assert _fill(card, model_dir, path) == 1
     assert json.loads(card.read_text())["slots"][
         shipcard_slots.ROUTE_SWEEP_SLOT] is None
+
+
+def test_rank_sweep_producer_binding(tmp_path):
+    from prismaquant.lane_shipcard import open_lane_shipcard
+
+    first, card = _card(tmp_path)
+    second = tmp_path / "replacement"
+    second.mkdir()
+    shutil.copy(FIXTURE / "config.json", second / "config.json")
+    (second / "model.safetensors").write_bytes(b"BBBB")
+    replacement = open_lane_shipcard(second, "compressed-tensors")
+    identity = checkpoint_identity_from_snapshot(
+        shipcard.snapshot_checkpoint_identity(first))
+    received = tmp_path / "bound.json"
+    received.write_text(json.dumps({**_sweep(), "checkpoint_identity": identity}))
+    assert _fill(card, first, received) == 0
+    filled = shipcard.load_shipcard(card)
+    assert shipcard.verify(filled, model_dir=first, required=["route.sweep"]) == []
+    assert _fill(replacement, second, received) == 1
+    assert _fill(replacement, second, FIXTURE / "sweep_rank0.json") == 1
+    foreign = shipcard.load_shipcard(replacement)
+    assert foreign["slots"]["route.sweep"] is None
+    foreign["slots"]["route.sweep"] = {**filled["slots"]["route.sweep"], "model_sha": foreign["model_sha"]}
+    assert any("route.sweep:" in problem and "weight_content_sha256" in problem
+               for problem in shipcard.verify(foreign, model_dir=second, required=["route.sweep"]))
+
+
+def test_rank_sweeps_disagree_on_checkpoint_identity():
+    first, second = _sweep(), _sweep()
+    first["ranks"][0].update(world_size=2)
+    second["ranks"][0].update(rank=1, world_size=2)
+    second["checkpoint_identity"]["weight_content_sha256"] = "c" * 64
+    verdict = gate.compare_route_sweeps(
+        [("first", json.dumps(first)), ("second", json.dumps(second))],
+        expected_ranks=2, config=_config(),
+    )
+    assert verdict["status"] == gate.REFUSED
+    assert "ranks disagree on checkpoint_identity" in verdict["detail"]
 
 
 def test_cli_exits_3_when_the_sweep_is_missing(tmp_path):

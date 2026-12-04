@@ -48,18 +48,7 @@ from prismaquant.validate_quantized_model import (
     DEFAULT_MAX_BOUNDARY_DEFECTS,
 )
 from graph_lane_fixtures import synthetic_graph_lane
-
-
-def _license_card(model_dir):
-    template = (pathlib.Path(__file__).resolve().parents[1] / "licenses"
-                / "PRISMAQUANT-WEIGHTS-LICENSE-1.0.md").read_text()
-    (model_dir / "LICENSE").write_text(template.replace("<repository>", "test-artifact"))
-    tldr = template[template.index("> **TL;DR.**"):].split("\n\n", 1)[0]
-    (model_dir / "README.md").write_text(
-        "---\nlicense: other\nlicense_name: prismaquant-weights-license-1.0\n"
-        "license_link: https://huggingface.co/rdtand/test-artifact/blob/main/LICENSE\n"
-        f"---\n\n# Test artifact\n\n{tldr}\n"
-    )
+from tests.publish_license_fixtures import _license_card
 
 
 def _artifact(tmp_path, name="exported", *, build=None):
@@ -172,6 +161,7 @@ def _close_all_slots(model_dir, *, passed=True, spec=False):
     if card.get("weight_stat_attestation") is not None:
         assert_weight_stat_attestation(card, model_dir)
     sha = compute_model_sha(model_dir)
+    digests = _snapshot_digests(snapshot_checkpoint_identity(model_dir, card=card))
     for slot in REQUIRED_SLOTS:
         if slot == "ship_gate":
             record = _ship_gate_record(sha, source=str(model_dir), passed=passed)
@@ -191,8 +181,7 @@ def _close_all_slots(model_dir, *, passed=True, spec=False):
                 serve_fingerprint=(_FAKE_FINGERPRINT if is_gold else None),
                 git_commit=(_FAKE_COMMIT if is_gold else None),
             )
-        if slot in GOLD_SLOTS:
-            record.update(_snapshot_digests(snapshot_checkpoint_identity(model_dir, card=card)))
+        record.update(digests)
         slots[slot] = record
         card["updated"] = record["filled_at"]
     return write_shipcard(path, card)

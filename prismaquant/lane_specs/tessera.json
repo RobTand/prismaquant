@@ -66,9 +66,9 @@
     },
     {
       "id": "ship_gate.ppl_p99nll",
-      "runner": "prismaquant.validate_quantized_model --base-url http://127.0.0.1:8000 --shipcard",
+      "runner": "python -m prismaquant.serve_checkpoint validate --base-url http://127.0.0.1:8000 --model-name <name> --shipcard <shipcard.json> --serve-manifest <manifest.json>",
       "shipcard_slot": "ship_gate",
-      "description": "Unchanged from the native lane: same validator, same endpoint kind, same thresholds. The ship gate is runtime-agnostic and always was."
+      "description": "The validator checks the live vLLM session and the checkpoint identity captured before the server loads. Use python -m prismaquant.serve_checkpoint to start the server."
     },
     {
       "id": "gold.kl",
