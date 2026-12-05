@@ -1700,6 +1700,7 @@ def test_gold_teacher_manifest_has_served_kl_metadata(capture_gold_teacher):
     ({"gate_dtype": torch.int16}, "teacher gate_ids dtype"),
     ({"gate_rows": ((-1, 1, 0), (1, 0, 2))}, "teacher gate_ids dtype or negative token"),
     ({"gate_rows": ((0, 1, 3), (1, 0, 2))}, "token outside vocabulary"),
+    ({"gate_rows": ((3, 1, 0), (1, 0, 2))}, "token outside vocabulary"),
     ({"shape": (1, 3)}, "teacher window shape"),
     ({"shape": (2, 4)}, "teacher window shape"),
     ({"stored_dtype": "float32"}, "teacher window dtype"),

@@ -117,6 +117,8 @@ def score_window(probe, tokens, destination, teacher):
             if probe.rank:
                 continue
             logp = logits.double().log_softmax(-1)
+            if start == 0:
+                require(all(0 <= t < logits.shape[-1] for t in tokens), "gate_ids token outside vocabulary")
             if mapped is None:
                 mapped = np.lib.format.open_memmap(destination, mode="w+", dtype=np.float64,
                                                    shape=(len(tokens)-1, logits.shape[-1]))
