@@ -6,6 +6,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .recipe_names import recipe_owner_name
+
 GLM5_NEXT_CHECKPOINT_HEAD = "lm_head"
 GLM5_NEXT_SERVING_HEAD = "language_model.lm_head"
 
@@ -84,8 +86,10 @@ def assignment_profile_pins(explicit_ignore, profile, allocator_meta, *, allow_p
         pins = meta["profile_pins"]
         if not isinstance(pins, list) or any(not isinstance(pin, str) or not pin for pin in pins):
             raise ValueError("Recipe profile_pins must contain nonempty strings")
-        if explicit_ignore is not None and set(explicit_ignore) != set(pins):
-            raise ValueError("Explicit ignore differs from the measured profile pins")
+        if explicit_ignore is not None:
+            measured = {recipe_owner_name(pin, profile) for pin in pins}
+            if {recipe_owner_name(pin, profile) for pin in explicit_ignore} != measured:
+                raise ValueError("Explicit ignore differs from the measured profile pins")
         return set(pins)
     if explicit_ignore is not None:
         return set(explicit_ignore)

@@ -7844,6 +7844,8 @@ pq_py_library(
         "prismaquant/output_head.py",
     ],
     deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/recipe_names",
         "@pq_pip//safetensors",
     ],
 )
