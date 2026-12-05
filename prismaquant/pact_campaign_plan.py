@@ -7,7 +7,7 @@ from itertools import groupby
 from math import prod
 import re
 
-from .activation_operators import candidate_format, grid_weight_family
+from .activation_operators import candidate_format, grid_activation_contract, grid_weight_family
 from .source_read_plan import read_artifact_header
 from .lane_declarations import load_lane_spec
 from .model_profiles import detect_profile
@@ -17,6 +17,10 @@ from .tessera_export_surface import tessera_surface
 from .tessera_plan_writer import parse_entry
 
 from .pact_campaign_io import campaign_json, placement_feasible, read_pin, require, role_digest, write
+from .pact_campaign_roles import (
+    block_format_key, format_lane, manifest_role_formats, resolve_platform_tier, routed_rungs,
+    tier_admits, validate_role_formats,
+)
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes
 
 
@@ -486,17 +490,38 @@ def export_plan(spec, base, output):
     require(inputs["topology_sha256"] == spec["topology"]["sha256"], "different export topology")
     assignment = read_pin(base, spec["assignment"])
     entries = dict(inputs["passthrough"], **inputs["fixed_entries"])
+    edition = resolve_platform_tier(spec.get("platform", "blackwell"))
+    for fmt in topology.get("fixed_wire_manifest", {}).values():
+        require(tier_admits(edition, fmt, fixed=True), f"{edition} excludes fixed format {fmt}")
     expected = {unit for block in topology["blocks"] for unit in block["members"]}
     require(assignment.keys() == expected, "export assignment differs from planned members")
     for block in topology["blocks"]:
-        fmts = {assignment[unit] for unit in block["members"]}
-        require(len(fmts) == 1 and fmts <= {fmt for _, fmt in block["candidate_formats"]},
+        formats = {unit: assignment[unit] for unit in block["members"]}
+        require(set(formats.values()) <= {fmt for _, fmt in block["candidate_formats"]}
+                and all(tier_admits(edition, fmt) for fmt in formats.values()),
                 f"export assignment outside menu for {block['module']}")
-        entry = inputs["format_entries"][fmts.pop()]
-        if stack := inputs["stacks"].get(block["module"]):
+        stack = inputs["stacks"].get(block["module"])
+        experts = inputs["expert_units"] if stack is not None else {}
+        matrix = (routed_rungs((experts[unit]["expert"], experts[unit]["projection"], format_lane(fmt)[2])
+                               for unit, fmt in formats.items()) if stack is not None else None)
+        validate_role_formats(formats, matrix=matrix)
+        selected = {unit: inputs["format_entries"][fmt] for unit, fmt in formats.items()}
+        if len(set(formats.values())) > 1:
+            for unit, entry in selected.items():
+                family, contract, q256 = format_lane(formats[unit])
+                require(grid_weight_family(entry["grid"]) == family and entry["q256"] == q256
+                        and grid_activation_contract(entry["grid"], entry.get("activation_contract")) == contract,
+                        f"plan entry differs from the assigned format at {unit}")
+                selected[unit] = dict(entry, activation_contract=contract)
+        if stack is not None:
+            entry = next(iter(selected.values()))
+            overrides = {experts[unit]["tensor"].removesuffix(".weight"): row["q256"]
+                         for unit, row in selected.items() if row["q256"] != entry["q256"]}
             entries[stack["source"]] = dict(entry, source_layout=stack["source_layout"])
+            if overrides:
+                entries[stack["source"]]["unit_q256"] = overrides
         else:
-            entries.update({inputs["source_keys"][unit]: entry for unit in block["members"]})
+            entries.update({inputs["source_keys"][unit]: entry for unit, entry in selected.items()})
     tessera_surface().validate_serving_plan(entries)
     write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
@@ -563,8 +588,10 @@ def deployed(plan, topo, manifest):
 
     require(topo is not None or not plan["fixed_members"], "fixed frames require a topology")
     expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
-    fixed = topo["fixed_wire_manifest"] if topo is not None else {}
-    by_roster = {tuple(members):m for m,members in (expected | plan["fixed_members"]).items()}
+    fixed = {m: fmt for m, fmt in topo["fixed_wire_manifest"].items()
+             if fmt not in ("BF16", "PASSTHROUGH")} if topo is not None else {}
+    by_roster = {tuple(members): m for m, members in
+                 (expected | {m: plan["fixed_members"][m] for m in fixed}).items()}
     if topo is None:
         dense = plan.get("producer_modules", {})
         stacks = plan.get("stacks", {})
@@ -583,7 +610,8 @@ def deployed(plan, topo, manifest):
         else:
             module = by_roster[tuple(grouped)]
         require(module not in modules, "ambiguous producer module")
-        fmt, contract = manifest_format(info)
+        formats, contract = manifest_role_formats(info, source_keys)
+        fmt = block_format_key(formats)
         source_roles = []
         for tensor, parts in groupby(info["roles"], key=lambda r: r["tensor"]):
             parts = list(parts)
@@ -605,9 +633,9 @@ def deployed(plan, topo, manifest):
             source_roles.append(dict(first, rows=total, cached_blob_sha256=role_digest([r["cached_blob_sha256"] for r in parts])))
         require(len(source_roles) == len(grouped), f"interleaved source rows at {module}")
         modules[module] = info | dict(source_module=native, member_order=grouped, source_roles=source_roles,
-                                      format=fmt, contract=contract)
+                                      format=fmt, role_formats=formats, contract=contract)
         if topo is None or module in expected:
-            assignment.update(dict.fromkeys(grouped, fmt))
+            assignment.update(formats)
         else:
             require(fmt == fixed[module], f"wrong fixed format for {module}")
     if topo is not None:

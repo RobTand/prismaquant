@@ -26008,13 +26008,21 @@ minus source, as rational strings.
 
 **PACT checkpoint catalog (#5869).** Run
 `python -m prismaquant.pact_campaign package SPEC OUT` after the Stage 3 reports.
-Give `variants` two entries, `blackwell` and `universal`. Each entry supplies
+Give `variants` three entries, `a16`, `fp8` and `blackwell`. Each entry supplies
 the pinned `prices` and `summary` files and the name of a complete,
-unconstrained `case`. Both reports must use the same text-only TP1 census
-and Stage 0–2 inputs. Universal retains the Tessera-8 and Tessera-16 choices.
-Blackwell must match every block's candidate formats in the pinned topology.
-Universal must contain the same prices for Tessera-8 and Tessera-16.
-Every fixed Tessera frame must also use a format that Universal admits.
+unconstrained `case`. The reports must use the same text-only TP1 census
+and Stage 0–2 inputs. Blackwell must cover every block's candidate formats
+in the pinned topology. Each lower tier must keep all choices it admits
+and use the same prices and frame evidence. Shared fixed frames must use
+an `a16` format. Fixed BF16 and passthrough weights also fit all three tiers.
+The catalog refuses INT8 and unknown formats.
+
+| Tier | Weight families | Hardware target aliases |
+|---|---|---|
+| `a16` | `TESSERA_BF16_K1` | `sm_80`, `sm_86`, `ampere`, `gfx1100`, `gfx1151`, `rdna3`, `rdna3.5`, `m1`, `m2`, `m3`, `m4` |
+| `fp8` | A16 families and `TESSERA_E4M3_K1` | `sm_89`, `ada`, `sm_90`, `hopper`, `gfx1201`, `rdna4`, `gfx942`, `cdna3`, `m5` |
+| `blackwell` | FP8 families and `TESSERA_E2M1_K2` | `sm_100`, `sm_120`, `sm_121`, `gb10` |
+
 The packager replays the solve and reconstructs each point's resident bytes
 from the tensor census. Publication still requires served validation and
 serving admission.
@@ -26027,6 +26035,16 @@ A fixed frame must use the native module name in the plan's `runtime_modules`.
 The packager reads each fused frame and checks its role names, row counts,
 and cached blob digests. It also reads the physical scale tensors.
 The routed check uses the pinned loader's FP32 reciprocal reduction for `w13` and `w2`.
+Each fused block or routed stack uses one family and activation contract.
+The flat assignment can give its members different `q256` rates.
+The export plan writes one entry per dense source tensor.
+Its fused scheme writes the rate list in physical role order.
+The plan writes one entry per routed source stack, with the first member's rate
+as `q256` and other rates in `unit_q256`. The override keys omit `.weight`.
+Gate and up must use the same rate in each expert.
+FP8 and BF16 can use multiple expert rate classes.
+NVFP4 can use a separate down rate and requires one class across the stack.
+The verifier checks the routed rate groups, classes and storage expert map.
 Each pin contains `path` and `sha256`. Paths are relative to `SPEC`.
 Give `assets` pins for `tokenizer_config.json`, `tokenizer.json`, and a chat template.
 Use the Transformers revision from the target serving image to package and verify.
@@ -26060,8 +26078,13 @@ retain each body backing with the same owners and byte count.
 The packager charges only added backings that belong to the selected head.
 Their sum must cover the component's source passthrough payload.
 
-The packager writes one deterministic safetensors file for each block and
-format. The output head uses an independent `lm-head-<format>.safetensors`
+The packager writes one deterministic safetensors file for each block choice.
+A uniform choice uses its format as its ID. A mixed choice uses the SHA-256
+of its canonical map from logical units to formats.
+Stage 3 price records key each frame by `<choice_id>/<block_module>`.
+Mixed shard names use a digest of the block module and this choice ID.
+Every tier and rung that selects the same choice reuses its shard.
+The output head uses an independent `lm-head-<format>.safetensors`
 file. The fixed base, vision and MTP each use dedicated files. The PLE files
 keep their input names and bytes and charge zero GPU resident bytes.
 The 70–90% card windows use the approved decimal GB steps. The grid clips
@@ -26069,7 +26092,7 @@ at the first feasible and first minimum-loss point, deduplicates assignments,
 and prunes gains below epsilon. The card aliases use the best retained
 checkpoint within the low, midpoint and high budgets of each clipped window.
 Blackwell card aliases have no edition
-prefix. Universal aliases start with `universal-`. Exact endpoints use `-min`
+prefix. A16 and FP8 aliases start with `a16-` and `fp8-`. Exact endpoints use `-min`
 and `-max`. Vision adds `-vl` and MTP adds `-mtp` to a tier name.
 Payload bpp divides quantizable container bits by quantizable parameters.
 Disk bpp divides the bits of selected safetensors files by all unique source parameters.
@@ -26106,6 +26129,9 @@ The catalog retains the isolated MTP shard when the draft loader refuses it.
 
 Run `python -m prismaquant.pact_checkpoint_catalog OUT select --vram-budget 20
 --edition blackwell --kv-reserve 1 --no-vision` to price a text-only checkpoint.
+Use `--platform sm_90` to select the FP8 tier by hardware target.
+`--platform` accepts tier IDs and hardware aliases in any letter case.
+Use one of `--platform` and `--edition`.
 Use `--vision` and `--mtp` to include those weights. Add `--output CHECKPOINT`
 to make a local checkpoint with verified files. Give
 `--acknowledge-engine-args` if the choice requires engine arguments.
@@ -26118,11 +26144,11 @@ SHA-256 fields are lowercase hex digests of the exact file bytes.
 
 | Catalog path | Schema | Fields |
 |---|---|---|
-| `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v1` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `priced_frames_sha256`, `stage0_2` input digests, `text_only_engine_args`, `flagship` tier name, and `tiers`. Each tier records its edition, options, native revision or null, required engine arguments, budget, resident and disk bytes, KV headroom, loss, and three bpp values. |
-| `sensitivity.json` | `prismaquant.pact_checkpoint_catalog.sensitivity.v1` | `blocks` maps each block ID to rows of `[format_index, shard_index, wire_bytes, resident_bytes, loss_ticks]`. The indexes refer to `formats` and the sorted `shards` keys. `shards` and `assets` map filenames to `{bytes, sha256}`. `fixed_formats` maps each fixed Tessera shard to its format. `components` gives each component's shards, resident bytes, parameter count, and optional residency receipt or MTP refusal. The file gives `loss_scale`, `choice_width`, `quantizable_params`, `total_unique_params`, and `frontiers`. |
-| `manifests/serving.json` | `prismaquant.pact_checkpoint_catalog.serving.v1` | Common `config`, `quantization` and `manifest` templates. `shards` maps filenames to `{tensors, payload_bytes, passthrough_bytes, modules, groups}`. This larger file is necessary only to build a custom loader view. |
+| `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v2` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `priced_frames_sha256`, `stage0_2` input digests, `text_only_engine_args`, `flagship` tier name, and `tiers`. Each tier records its edition, options, native revision or null, required engine arguments, budget, resident and disk bytes, KV headroom, loss, and three bpp values. |
+| `sensitivity.json` | `prismaquant.pact_checkpoint_catalog.sensitivity.v2` | `blocks` maps each block ID to rows of `[choice_index, shard_index, wire_bytes, resident_bytes, loss_ticks]`. The indexes refer to the `formats` array of choice IDs and the sorted `shards` keys. `mixed_formats` maps each mixed choice ID to its lexically first role format. The selector uses this value to check tier admission. The verifier derives the choice ID and format from the roles in the pinned serving recipe. `shards` and `assets` map filenames to `{bytes, sha256}`. `fixed_formats` maps each fixed Tessera shard to its format. `components` gives each component's shards, resident bytes, parameter count, and optional residency receipt or MTP refusal. The file gives `loss_scale`, `choice_width`, `quantizable_params`, `total_unique_params`, and `frontiers`. |
+| `manifests/serving.json` | `prismaquant.pact_checkpoint_catalog.serving.v1` | Common `config`, `quantization` and `manifest` templates. `shards` maps filenames to `{tensors, payload_bytes, passthrough_bytes, modules, groups}`. Each mixed shard also gives `role_units`, the map from its manifest tensor names to canonical logical units. |
 
-The 232-block Qwen4 CPU fixture serializes 224 tier records.
+The original two-edition 232-block Qwen4 CPU fixture serializes 224 tier records.
 Its selector reads 87,876 bytes of `manifests/index.json` and 170,764 bytes
 of `sensitivity.json`, for 258,640 bytes total. The native Blackwell
 minimum vision tier has a 2,864,873-byte weight index and a 16,516,062-byte
@@ -26137,11 +26163,29 @@ The longest Blackwell run took 71.78 ms. The longest Universal run took 81.43 ms
 Flux job `f6aaFVQurzb` records both revisions' timings, profiles and CPU load in
 `/mnt/shared/flux-jobs/pq5869-r4fix-latency-PksnT0ep/`.
 
+The three-tier fixture has 232 blocks and one mixed choice per block.
+Its index uses 88,982 bytes and its sensitivity data uses 266,332 bytes.
+Flux job `f6bCLwbx1Z9` timed 31 fresh CPython 3.12 processes per command on one
+allocated x86 CPU. The command was
+`python -m prismaquant.pact_checkpoint_catalog OUT select --vram-budget 80`
+with either option in the table. The job used source checkouts and disabled
+bytecode writes. The baseline's Blackwell and Universal maxima were 97.14 ms
+and 98.27 ms.
+
+| Tier | `--edition` maximum | `--platform` input | `--platform` maximum |
+|---|---:|---|---:|
+| `a16` | 99.81 ms | `SM_80` | 99.23 ms |
+| `fp8` | 95.76 ms | `GFX1201` | 95.80 ms |
+| `blackwell` | 94.90 ms | `GB10` | 94.69 ms |
+
+The command logs, Python profiles and Netdata series are in
+`/mnt/shared/flux-jobs/pq5869-r5-7yAWny3o/bench-installed-release/`.
+
 Each edition's frontier is an array of
 `[resident_bytes, loss_ticks, packed_format_indices]`, ordered by increasing
 resident bytes and decreasing loss. Decode the Base64 string as a little-endian
 integer. Read `choice_width` bits per lexically sorted block, starting at bit zero.
-Each value indexes the block's lexically sorted formats.
+Each value indexes the block's lexically sorted choice IDs.
 The complete Stage 3 frontier yields an exact budget optimum.
 Block resident bytes record the measured option on the one TP1 rank.
 Two blocks can refer to the same backing. The frontier uses the replay's

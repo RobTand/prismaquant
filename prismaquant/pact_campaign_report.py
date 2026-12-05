@@ -9,6 +9,7 @@ from .pact_campaign_io import (
     campaign_case_inputs, campaign_json, campaign_label, catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c,
     require, require_spark_host, role_digest, source_model_accounting, wire_roles, write,
 )
+from .pact_campaign_roles import block_format_key
 from .pact_v2_binder import PhysicalSchedule, replay_pareto_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pact_v2_promotion import frontier_observations, whole_model_bpp
@@ -100,7 +101,7 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve):
         require(bound.scope.profile_sha256 == inputs["plan_inputs"]["sha256"], "price plan differs from Stage 2")
     accounting = source_model_accounting(plan) | dict(quantizable_params=priced["quantizable_params"],
                                                       plan_quantizable_params=plan.get("quantizable_params"))
-    return sources, accounting
+    return sources, accounting, schedule
 
 
 def _replay_campaign_frontier(root, case, solve, name, sources):
@@ -130,11 +131,22 @@ def _verify_report_case(root, case, solve, name, sources, priced, receipt, owner
     return frontier, policy
 
 
-def _replay_owner_index(receipt):
+def _replay_owner_index(receipt, schedule=None):
     owner_index = {}
     for key, op in receipt["scope"]["operators"].items():
         for module in op["modules"]:
             owner_index.setdefault((key.removeprefix(f"rank{op['rank']}/"), module), []).append((key, module))
+    if schedule is not None:
+        for menu in schedule.blocks:
+            for option in menu:
+                if len(set(option.assignment.values())) > 1:
+                    tag = block_format_key(option.assignment)
+                    modules = {use.module for use in option.operators}
+                    require(len(modules) == 1, "mixed frame requires one physical module")
+                    module, = modules
+                    owners = [(use.operator, use.module) for use in option.operators]
+                    require(sorted(owner_index.setdefault((f"{tag}/{module}", module), owners)) == sorted(owners),
+                            "mixed frame has conflicting census owners")
     return owner_index
 
 
@@ -142,7 +154,7 @@ def _replay_accounting(priced, receipt, owner_index, point, digest):
     owners = set(map(tuple, priced["stock"]))
     containers, projections = dict(priced["fixed_frames"]), {}
     for module, members in priced["members"].items():
-        fmt, = {point["assignment"][u] for u in members}
+        fmt = block_format_key({u: point["assignment"][u] for u in members})
         key = f"{fmt}/{module}"
         owners.update(owner_index[key, module])
         frame = priced["frames"][key]
@@ -192,7 +204,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
     combined = _read_b2(inputs_dir, inputs)
     solve = solved["inputs"]
     if not history:
-        sources, accounting = _stage3_inputs(priced, price_dir, receipt, combined, solve)
+        sources, accounting, physical = _stage3_inputs(priced, price_dir, receipt, combined, solve)
         require(solve["cases"].keys() == solved["cases"].keys(), "solved case roster differs")
     receipt_dir = pin(inputs_dir, inputs["receipt"]).path.parent
     catalogue = read_pin(inputs_dir, inputs["catalog"])["catalog"]
@@ -203,7 +215,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
     schedule = publish(price_dir, priced["schedule"], "schedule.json")
     require(schedule["sha256"] == solved["inputs"]["schedule"]["sha256"]
             and inputs["receipt"]["sha256"] == solved["inputs"]["receipt"]["sha256"], "solve and price inputs differ")
-    owner_index = _replay_owner_index(receipt)
+    owner_index = _replay_owner_index(receipt, None if history else physical)
     cases = {}
     fixed_wire = sum(priced["fixed_frames"].values())
     for name, case in solved["cases"].items():
@@ -232,7 +244,8 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
                 source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
             live = proof["resident_by_rank"]
             if len(live) > 1:
-                frame_tags = {m: mapping[members[0]] for m,members in priced["members"].items()}
+                frame_tags = {m: block_format_key({u: mapping[u] for u in members})
+                              for m, members in priced["members"].items()}
                 frame_tags.update({m: k.removeprefix(f"rank{receipt['scope']['operators'][k]['rank']}/").removesuffix("/" + m)
                                    for k, m in priced["stock"] if m in priced["fixed_frames"]})
                 proof["wire_bytes_by_rank"] = [sum(priced["rank_wire_bytes"][f"{fmt}/{m}"][str(rank)] for m,fmt in frame_tags.items())
@@ -340,8 +353,8 @@ def compare_variant_frontiers(variant_reports, base):
         require("solved" in report, f"{name}: report requires a pinned solve summary")
         solve = read_pin(summary_dir, report["solved"])["inputs"]
         receipt = exact_receipt_json(pinned_bytes(root, inputs["receipt"]))
-        sources, accounting = _stage3_inputs(prices, price_dir, receipt, _read_b2(root, inputs), solve)
-        owner_index = _replay_owner_index(receipt)
+        sources, accounting, physical = _stage3_inputs(prices, price_dir, receipt, _read_b2(root, inputs), solve)
+        owner_index = _replay_owner_index(receipt, physical)
         pinned_bytes(root, inputs["catalog"])
         track, = report["tracks"].values()
         require(track["cases"].keys() == solve["cases"].keys(), f"{name}: reported case roster differs")
@@ -393,9 +406,10 @@ def catalog_frontier(base, refs):
     require(receipt["scope"]["tensor_parallel"] == 1 and receipt["inventory_basis"] == "resident_tensors",
             "catalog requires a single-card resident tensor census")
     solve = read_pin(root, report["solved"])["inputs"]
-    sources, _ = _stage3_inputs(priced, pin(base, refs["prices"]).path.parent, receipt,
-                                _read_b2(inputs_root, inputs), solve)
-    frontier, _ = _verify_report_case(root, case, solve, name, sources, priced, receipt, _replay_owner_index(receipt))
+    sources, _, physical = _stage3_inputs(priced, pin(base, refs["prices"]).path.parent, receipt,
+                                         _read_b2(inputs_root, inputs), solve)
+    owner_index = _replay_owner_index(receipt, physical)
+    frontier, _ = _verify_report_case(root, case, solve, name, sources, priced, receipt, owner_index)
     require(frontier["goal"] == "frontier" and frontier["complete"] is True and frontier["status"] == "complete"
             and frontier["points"] and all(value is None for value in frontier["caps"].values()),
             "catalog requires a complete, unconstrained Stage 3 frontier")

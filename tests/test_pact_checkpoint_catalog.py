@@ -20,6 +20,7 @@ from prismaquant.commingling_receipt import ComminglingScope
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from prismaquant.pact_campaign_io import campaign_json, write
 from prismaquant.pact_campaign_report import catalog_frontier, report_campaign
+from prismaquant.pact_campaign_roles import block_format_key, resolve_platform_tier
 from prismaquant.pact_checkpoint_catalog import (
     CONFIG, INDEX, MANIFEST, MTP_HEAD_ERROR, REVISION_README, SCHEMA, SENSITIVITY, SERVING, UPLOAD_PLAN, WEIGHT_INDEX,
     CheckpointCatalog, gb_bytes, main, required_engine_args, tier_grid, verify_revision_trees,
@@ -29,6 +30,7 @@ from tests.pact_v2_fixtures import BF, D, FP4, FP8, P, census_row, one_block, op
 
 
 FORMATS = (FP4 + "_R896", FP8 + "_R1024", BF + "_R1024")
+MENUS = {"blackwell": FORMATS, "fp8": FORMATS[1:], "a16": FORMATS[2:]}
 BODY = "model.language_model.layers.0.mlp.experts"
 HEAD = "language_model.lm_head"
 EXPERTS = tuple(BODY + ".0." + role for role in ("gate_proj", "up_proj", "down_proj"))
@@ -56,7 +58,7 @@ def _prices(module, fmt):
     return frame, increments[i] + 500_000_000, (19, 8, 0)[i]
 
 
-def _reports(root, put, plan, topology, source, members, frames, wires, fixed_members, fixed_format):
+def _reports(root, put, plan, topology, source, members, frames, wires, fixed_members, fixed_format, mixed, body):
     receipt = receipt_fixture(root)
     scope = receipt["scope"]
     scope.update(profile_sha256=plan["sha256"], structure="routed_moe",
@@ -80,16 +82,26 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
     b2, options = {}, {}
     for module, units in members.items():
         options[module] = {}
-        for fmt, family, rung in zip(FORMATS, (FP4, FP8, BF), (896, 1024, 1024), strict=True):
-            wire, resident, loss = _prices(module, fmt)
+        assignments = [dict.fromkeys(units, fmt) for fmt in FORMATS]
+        if mixed and module == body:
+            assignments.append(mixed)
+        for assignment in assignments:
+            fmt = block_format_key(assignment)
+            family = next(iter(assignment.values())).split("_R")[0]
+            rungs = tuple(int(value.split("_R")[1].split("@")[0]) for value in assignment.values())
             key = f"{fmt}/{module}"
-            scope["operators"][key] = op_row(family, module, units, (rung,) * len(units)) | {
+            wire = frames[key]["container_bytes"]
+            _, resident, loss = (_prices(BODY if module == body else module, fmt)
+                                 if assignment is not mixed else (wire, 900_000_000, 4))
+            scope["operators"][key] = op_row(family, module, units, rungs) | {
                 "structure": "routed_moe" if module == BODY else "dense"}
+            if operator := next(iter(assignment.values())).partition("@")[2]:
+                scope["operators"][key]["activation_contract"] = operator
             records.append(census_row(0, key, resident, [(key, module, "weight")]))
-            options[module][fmt] = BlockOption(dict.fromkeys(units, fmt), loss, wire, {D: 1, P: 1},
+            options[module][fmt] = BlockOption(assignment, loss, wire, {D: 1, P: 1},
                                                 (OperatorUse(key, module, units),), (resident,), (0,), (0,))
-            for i, unit in enumerate(units):
-                b2.setdefault(unit, {})[fmt] = dict(b2=loss if i == 0 else 0, wire_sha256="a" * 64)
+            for i, (unit, fmt) in enumerate(assignment.items()):
+                b2.setdefault(unit, {}).setdefault(fmt, dict(b2=loss if i == 0 else 0, wire_sha256="a" * 64))
     for phase, size in product(scope["phases"], (1, 2)):
         for families in combinations((BF, FP4, FP8), size):
             receipt["checkpoint_rows"].append(dict(phase=phase, active_set=sorted(families), price=price(0)))
@@ -112,14 +124,18 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
     editions, baseline = {}, None
     case = dict(workload=dict(unit="step", denominator=1, phases=[[1, 1]], decode_only=True),
                 caps=dict(wire=None, resident=None, placement=None, latency_ms=None), objective="workload_ms")
-    for edition, menu in (("blackwell", FORMATS), ("universal", FORMATS[1:])):
+    for edition, menu in MENUS.items():
         dest = root / edition
-        schedules = tuple(tuple(row[fmt] for fmt in menu) for row in options.values())
+        families = {fmt.split("_R")[0] for fmt in menu}
+        schedules = tuple(tuple(option for option in row.values()
+                                if all(fmt.split("_R")[0] in families for fmt in option.assignment.values()))
+                          for row in options.values())
         schedule = asdict(one_block(root, receipt, schedules[0][0], blocks=schedules, fixed_resident=(fixed,),
                                     fixed_wire=sum(fixed_frames.values()), fixed_families=fixed_families,
                                     edges=dict.fromkeys(scope["phases"], edges)).schedule)
         schedule_ref = write(dest, "schedule.json", codec.encoded(schedule))
-        allowed = {"allowed_formats": menu} if edition == "universal" else {}
+        allowed = {"allowed_formats": sorted({fmt for rows in schedules for option in rows
+                                              for fmt in option.assignment.values()})} if edition != "blackwell" else {}
         quant_params = sum(len(units) * 4 for units in members.values())
         prices = write(dest, "prices.json", codec.encoded(dict(
             inputs=shared | allowed, input_directory=str(root), scope_digest=scope_digest, schedule=schedule_ref,
@@ -139,14 +155,42 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
     return editions, baseline, scope_digest
 
 
+def _mixed_expert_scheme(roles, rates, scheme, tensors, module):
+    profiles = [rates[i:i + 3] for i in range(0, len(rates), 3)]
+    ids = sorted(range(len(profiles)), key=profiles.__getitem__)
+    classes = []
+    for slot, expert in enumerate(ids):
+        gate, up, down = profiles[expert]
+        profile = dict(w13=[gate, up], w2=[down])
+        if classes and classes[-1]["q256"] == profile:
+            classes[-1]["end"] += 1
+        else:
+            classes.append(dict(start=slot, end=slot + 1, q256=profile))
+    groups = {}
+    for group in ("w13", "w2"):
+        matrix = [row["q256"][group] for row in classes for _ in range(row["start"], row["end"])]
+        groups[group] = {"q256": matrix[0][0] if len({q for row in matrix for q in row}) == 1 else matrix}
+    scheme.update(expert_ids=ids, expert_classes=classes, groups=groups, experts=len(ids),
+                  source_layout="out_first_chunked")
+    payloads = {}
+    for role in roles:
+        expert = int(role["tensor"].split(".")[-3])
+        slot = ids.index(expert)
+        wire = f"{module}.{slot}.{role['role']}.wire"
+        payloads[wire] = tensors.pop(role["wire"])
+        role.update(expert=expert, storage_expert=slot, wire=wire)
+    tensors.update(payloads)
+
+
 def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
-                   fixed_body=False, pure_text=False, text_mtp=False, fixed_format=FORMATS[2]):
+                   fixed_body=False, pure_text=False, text_mtp=False, fixed_format=FORMATS[2], mixed=None,
+                   body=BODY):
     def put(name, value):
         return write(root, name, codec.encoded(value))
 
     # This fixture uses the Python solver. Exercise the same receipt and publication code.
     monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
-    members = {BODY: EXPERTS, HEAD: (HEAD,)}
+    members = {body: tuple(mixed) if mixed else EXPERTS, HEAD: (HEAD,)}
     if passthrough or tied:
         del members[HEAD]
     fixed_members = {module: members.pop(module) for module, enabled in ((HEAD, fixed_head), (BODY, fixed_body))
@@ -154,7 +198,8 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
     source = put("source.json", {"original.safetensors": "a" * 64})
     ple = root / "ngram-00001.safetensors"
     save_torch_file({PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}, ple)
-    topology = put("topology.json", dict(blocks=[dict(module=m, members=units, candidate_formats=[(f, f) for f in FORMATS])
+    topology = put("topology.json", dict(blocks=[dict(module=m, members=units, candidate_formats=[
+                                                (f, f) for f in sorted(set(FORMATS) | (set(mixed.values()) if m == body and mixed else set()))])
                                                 for m, units in members.items()],
                                          fixed_wire_manifest=dict.fromkeys(fixed_members, fixed_format)))
     architecture = ("Qwen3NextForCausalLM" if text_mtp else "Qwen3ForCausalLM" if pure_text
@@ -175,47 +220,71 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                                      for units in (members | fixed_members).values() for u in units}, stacks={}))
     wires = {fmt: {} for fmt in FORMATS}
     arms, frames = [], {}
-    for i, arm_format in enumerate(FORMATS):
+    for i, arm_format in enumerate((*FORMATS, FORMATS[2]) if mixed else FORMATS):
         dest = root / f"arm-{i}"
         dest.mkdir()
         modules, tensors, groups = {}, {}, {}
         for module, units in (members | fixed_members).items():
             fmt = fixed_format if module in fixed_members else arm_format
-            format_index = FORMATS.index(fmt)
-            frame = _prices(module, fmt)[0]
+            assignment = mixed if mixed and module == body and i == len(FORMATS) else dict.fromkeys(units, fmt)
             is_routed = module == BODY
             roles = []
+            dense_frame = []
             for j, unit in enumerate(units):
-                label = unit.rsplit(".", 1)[1] if is_routed else "weight"
+                fmt = assignment[unit]
+                family, _, rate = fmt.partition("_R")
+                format_index = (FP4, FP8, BF).index(family)
+                q256 = int(rate.split("@")[0])
+                label = unit.rsplit(".", 1)[1] if module == body else "weight"
                 blob = bytes([format_index + 1]) * (1 + format_index * (j == 0) if is_routed else 2 + format_index)
+                if fmt not in FORMATS:
+                    blob += bytes([q256 % 251])
                 digest = bytes_sha256hex(blob)
-                wires[fmt][unit] = dict(blob_sha256=digest)
+                wires.setdefault(fmt, {})[unit] = dict(blob_sha256=digest)
                 role = dict(tensor="lm_head.weight" if unit == HEAD else unit + ".weight", rows=2, cols=2,
-                            role=label, q256=int(fmt.split("_R")[1]), cached_blob_sha256=digest)
+                            role=label, q256=q256, cached_blob_sha256=digest)
                 wire = unit + ".wire" if is_routed else module + ".wire_bytes"
                 if is_routed:
-                    role.update(wire=wire, source_tensor=BODY + (".gate_up_proj" if j < 2 else ".down_proj"),
-                                group="w13" if j < 2 else "w2")
-                tensors[wire] = np.frombuffer(pack_fused([(label, 2, blob)]), dtype=np.uint8)
-                if format_index == 0:
-                    scale = (0.5, 0.75, 0.25)[j] if is_routed else 0.5
-                    scale_name = unit + (".input_global_scale" if is_routed else ".trellis_input_global_scale")
+                    role.update(wire=wire, source_tensor=BODY + (".gate_up_proj" if j % 3 < 2 else ".down_proj"),
+                                group="w13" if j % 3 < 2 else "w2", expert=j // 3)
+                    tensors[wire] = np.frombuffer(pack_fused([(label, 2, blob)]), dtype=np.uint8)
+                else:
+                    dense_frame.append((label, 2, blob))
+                if format_index == 0 and "@" not in fmt:
+                    scale = (0.5, 0.75, 0.25)[j % 3] if is_routed else 0.5
+                    scale_name = (unit + ".input_global_scale" if is_routed else module + ".trellis_input_global_scale")
                     if not (missing_scale and unit == EXPERTS[1]):
                         tensors[scale_name] = np.array([scale], dtype=np.float32)
                     if is_routed:
                         role["input_global_scale"] = scale
                 roles.append(role)
+            if dense_frame:
+                tensors[wire] = np.frombuffer(pack_fused(dense_frame), dtype=np.uint8)
+            frame = sum(tensors[r["wire"]].size for r in roles) if is_routed else tensors[wire].size
             route = ("TESSERA_NVFP4", "TESSERA_FP8", "TESSERA_BF16")[format_index]
             structure = "routed_moe" if is_routed else "dense"
             modules[module] = dict(family=route, structure=structure, roles=roles, wire_bytes=frame,
                                    container_bytes=frame, resident_bytes_resident_mode=frame)
             if is_routed:
                 modules[module]["source_layout"] = "out_first"
-            if format_index == 0 and not is_routed:
+            static = format_index == 0 and "@" not in fmt
+            if static and not is_routed:
                 modules[module]["input_global_scale"] = 0.5
             groups[module] = dict(format="TESSERA", targets=[module], scheme=dict(family=route, structure=structure))
-            scales = (dict(w13=0.5, w2=0.25) if is_routed else dict(dense=0.5)) if format_index == 0 else None
-            frames[f"{fmt}/{module}"] = dict(container_bytes=frame, projections={}, roles_sha256=codec.sha256(roles),
+            if "@" in fmt:
+                operator = fmt.split("@")[1]
+                modules[module]["activation_contract"] = groups[module]["scheme"]["activation_contract"] = operator
+            if assignment is mixed:
+                rates = [role["q256"] for role in roles]
+                scheme = groups[module]["scheme"]
+                if is_routed:
+                    _mixed_expert_scheme(roles, rates, scheme, tensors, module)
+                    modules[module]["source_layout"] = scheme["source_layout"]
+                else:
+                    modules[module]["q256"] = scheme["q256"] = rates
+                    scheme["roles"] = [[role["role"], role["rows"]] for role in roles]
+            scales = (dict(w13=0.5, w2=0.25) if is_routed else dict(dense=0.5)) if static else None
+            frames[f"{block_format_key(assignment)}/{module}"] = dict(container_bytes=frame, projections={}, roles_sha256=codec.sha256(roles),
                                            operative_scales=scales)
         tensors[FIXED] = np.arange(4, dtype=np.float16).reshape(2, 2)
         tensors.update({key: np.arange(size // 2, dtype=np.float16) for key, size in optional.items()})
@@ -247,7 +316,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                       files={"model.safetensors": file_sha256hex(dest / "model.safetensors")}))
         arms.append(dict(checkpoint=dest.name, binding=binding))
     editions, baseline, scope_digest = _reports(root, put, plan, topology, source, members, frames, wires, fixed_members,
-                                                fixed_format)
+                                                fixed_format, mixed, body)
     resident = baseline["resident_by_rank"][0]
     binding = dict(basis="unique_cuda_resident_tensors", scope_digest=scope_digest,
                    plan_inputs_sha256=plan["sha256"], source_files_sha256=source["sha256"])
@@ -264,7 +333,8 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
         schema=f"{SCHEMA}.optional_residency.v1", component=key, **binding,
         baseline_assignment_sha256=baseline["assignment_sha256"], baseline_census=baseline_ref,
         enabled_census=measure(key, size))) if size else None
-             for key, size in (("vision", 0 if pure_text else 10), ("mtp", 22 if passthrough or tied or text_mtp else 0))}
+             for key, size in (("vision", 0 if pure_text else 10),
+                               ("mtp", 22 if MTP in optional and (passthrough or tied or text_mtp) else 0))}
     tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "test": 1}, unk_token="[UNK]"))
     assets = dict([
         ("tokenizer.json", write(root, "tokenizer.json", tokenizer.to_str().encode())),
@@ -369,7 +439,7 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
     info = opened.describe(choice)
     assert (info["payload_bpp"], info["whole_model_disk_bpp"], info["whole_model_resident_bpp"]) == (
         8 * 134 / 16, 8 * disk / 34, 8 * gb_bytes("18.8") / 20)
-    for edition, menu in (("blackwell", FORMATS), ("universal", FORMATS[1:])):
+    for edition, menu in MENUS.items():
         for budget in range(gb_bytes("18"), gb_bytes("21"), gb_bytes("0.1")):
             feasible = []
             for left, right in product(menu, repeat=2):
@@ -441,7 +511,7 @@ def test_mtp_accepts_passthrough_or_tied_head(tmp_path, monkeypatch, tied):
 
 @pytest.mark.parametrize("case, error", [
     ("zero-flag", "zero engine arguments"), ("mtp", MTP_HEAD_ERROR.split(".")[0]),
-    ("mtp-flagship", "zero engine arguments"), ("universal-as-blackwell", "Blackwell format menu differs"),
+    ("mtp-flagship", "zero engine arguments"), ("fp8-as-blackwell", "Blackwell format menu differs"),
     ("empty-assets", "required loader assets"), ("no-scale", "input_global_scale"),
     ("invalid-tokenizer", "invalid tokenizer.json"), ("invalid-tokenizer-config", "invalid tokenizer_class"),
     ("broken-tokenizer", "tokenizer failed to encode"),
@@ -460,8 +530,8 @@ def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
         spec["flagship"] = "blackwell-min"
     elif case in ("mtp", "mtp-flagship"):
         spec["flagship"] = "blackwell-min-vl-mtp"
-    elif case == "universal-as-blackwell":
-        spec["variants"]["blackwell"] = spec["variants"]["universal"]
+    elif case == "fp8-as-blackwell":
+        spec["variants"]["blackwell"] = spec["variants"]["fp8"]
     elif case == "empty-assets":
         spec["assets"] = {}
     elif case in ("invalid-tokenizer", "invalid-tokenizer-config"):
@@ -532,7 +602,7 @@ def test_package_binds_frame_identity_to_prices(tmp_path, monkeypatch, capsys, m
         catalog = _open(root)
         catalog.table["fixed_formats"][shard] = FORMATS[0]
         raw = codec.encoded(catalog.table)
-        with pytest.raises(ValueError, match="Universal excludes a fixed frame format"):
+        with pytest.raises(ValueError, match="a16 excludes a fixed frame format"):
             CheckpointCatalog(codec.encoded(catalog.index | {"sensitivity_sha256": bytes_sha256hex(raw)}), raw)
     for refs in spec["variants"].values():
         prices = _json(tmp_path / refs["prices"]["path"])
@@ -557,11 +627,12 @@ def test_pure_text_tier_is_a_native_revision(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("fixed", ["fixed_head", "fixed_body"])
-def test_universal_refuses_fixed_tessera4(tmp_path, monkeypatch, capsys, fixed):
-    spec = _make_campaign(tmp_path, monkeypatch, fixed_format=FORMATS[0], **{fixed: True})
+@pytest.mark.parametrize("fmt", FORMATS[:2])
+def test_a16_refuses_fixed_tessera4_and_tessera8(tmp_path, monkeypatch, capsys, fixed, fmt):
+    spec = _make_campaign(tmp_path, monkeypatch, fixed_format=fmt, **{fixed: True})
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec)
-    assert "Universal" in capsys.readouterr().err
+    assert "a16 excludes fixed format" in capsys.readouterr().err
     assert not (tmp_path / "hf").exists()
 
 
@@ -820,11 +891,185 @@ import sys
 import prismaquant.pact_checkpoint_catalog
 assert "importlib.metadata" not in sys.modules
 assert "pathlib" not in sys.modules
+assert not {"torch", "vllm", "tessera"}.intersection(sys.modules)
 import prismaquant.pact_campaign_package
 
 loaded = {name for name in sys.modules if name.startswith("tessera.serving")}
 assert not loaded, loaded
 """], check=True, timeout=30)
+
+
+@pytest.mark.parametrize(("edition", "targets"), [
+    ("a16", "a16 sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 m1 m2 m3 m4"),
+    ("fp8", "fp8 sm_89 ada sm_90 hopper gfx1201 rdna4 gfx942 cdna3 m5"),
+    ("blackwell", "blackwell sm_100 sm_120 sm_121 gb10"),
+])
+def test_platform_targets_resolve_and_select(tmp_path, monkeypatch, capsys, edition, targets):
+    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
+    capsys.readouterr()
+    for target in targets.upper().split():
+        assert resolve_platform_tier(target) == edition
+    for args in (["--edition", edition], ["--platform", target]):
+        main([str(root), "select", "--budget", "30", *args])
+        result = campaign_json(capsys.readouterr().out)
+        assert result["edition"] == edition
+        assert result["loss_ticks"] == 0
+
+
+@pytest.mark.parametrize("target", ["int8", "sm_999", "universal", "gfx1200"])
+def test_platform_targets_refuse_unknown(tmp_path, capsys, target):
+    with pytest.raises(ValueError, match="unknown platform"):
+        resolve_platform_tier(target)
+    with pytest.raises(SystemExit, match="2"):
+        main([str(tmp_path), "select", "--budget", "30", "--platform", target])
+    assert "--platform" in capsys.readouterr().err
+
+
+DENSE = "model.layers.0.self_attn.qkv_proj"
+T2 = "@e2m1_group16_ue4m3_dynamic_t2"
+
+
+@pytest.mark.parametrize(("block", "family", "rungs", "editions"), [
+    (DENSE, FP8, (1088, 1024), ("fp8", "blackwell")),
+    (BODY, FP8, (1088, 1088, 1024, 1024, 1024, 1088), ("fp8", "blackwell")),
+    (BODY, BF, (1088, 1088, 1024, 1024, 1024, 1088), ("a16", "fp8", "blackwell")),
+    (BODY, FP4, (768, 768, 896, 768, 768, 896), ("blackwell",)),
+])
+def test_mixed_catalog_shares_frames_and_refuses_repinned_bytes(tmp_path, monkeypatch, block, family, rungs, editions):
+    units = ([BODY + f".{e}.{p}" for e in range(2) for p in ("gate_proj", "up_proj", "down_proj")] if block == BODY
+             else [DENSE.replace("qkv_proj", role) for role in ("q_proj", "k_proj")])
+    assignment = {unit: f"{family}_R{q}{T2 if family == FP4 else ''}" for unit, q in zip(units, rungs, strict=True)}
+    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True,
+                                            mixed=assignment, body=block))
+    opened = _open(root)
+    digest = codec.sha256(assignment)
+    assert opened.table["mixed_formats"] == {digest: min(assignment.values())}
+    shard = f"block-{codec.sha256([block, digest])}.safetensors"
+    for edition in editions:
+        choice = opened.select(gb_bytes("18"), edition)
+        assert choice.formats == (digest,) and choice.loss_ticks == 4
+        assert shard in choice.shards and choice.resident_bytes == gb_bytes("17.9")
+    for edition in MENUS.keys() - set(editions):
+        assert shard not in opened.select(gb_bytes("20"), edition).shards
+    revisions = verify_revision_trees(root)
+    assert {name for name in revisions["catalog"] if name == shard} == {shard}
+    assert set(editions) <= {opened.index["tiers"][name]["edition"] for name, files in revisions.items()
+                             if name in opened.index["tiers"] and shard in files}
+    catalog = root / "catalog"
+    recipe = _json(catalog / SERVING)["shards"][shard]
+    group, = recipe["groups"].values()
+    scheme = group["scheme"]
+    if block == BODY:
+        assert scheme["expert_ids"] == ([0, 1] if family == FP4 else [1, 0])
+        assert len(scheme["expert_classes"]) == (1 if family == FP4 else 2)
+        assert scheme["groups"]["w2"]["q256"] == (896 if family == FP4 else [[1088], [1024]])
+    else:
+        assert scheme["q256"] == [1088, 1024]
+        alternate = tmp_path / "alternate"
+        alternate.mkdir()
+        changed = assignment | {units[0]: FP8 + "_R1089"}
+        other = _package(alternate, _make_campaign(alternate, monkeypatch, tied=True, pure_text=True,
+                                                  mixed=changed, body=block))
+        other_choice = _open(other).select(gb_bytes("18"), "fp8")
+        assert other_choice.formats == (codec.sha256(changed),) and shard not in other_choice.shards
+
+        table = opened.table | {"frontiers": opened.table["frontiers"] | {"a16": opened.table["frontiers"]["fp8"]}}
+        raw = codec.encoded(table)
+        invalid = CheckpointCatalog(codec.encoded(opened.index | {"sensitivity_sha256": bytes_sha256hex(raw)}), raw)
+        with pytest.raises(ValueError, match="a16 frontier contains an excluded format"):
+            invalid.select(gb_bytes("18"), "a16")
+
+    path = catalog / shard
+    tensors = load_file(path)
+    tensors[recipe["tensors"][0]][-1] ^= np.uint8(0x80)
+    path.unlink()
+    save_file(tensors, path)
+    upload = _json(root / UPLOAD_PLAN)
+    files = upload["revisions"]["catalog"]
+    files[shard] = dict(bytes=path.stat().st_size, sha256=file_sha256hex(path))
+    sensitivity = opened.table
+    sensitivity["shards"][shard] = files[shard]
+    (catalog / SENSITIVITY).unlink()
+    ref = _replace(catalog, SENSITIVITY, sensitivity)
+    files[SENSITIVITY] = dict(bytes=ref["byte_count"], sha256=ref["sha256"])
+    index = opened.index | {"sensitivity_sha256": ref["sha256"]}
+    (catalog / INDEX).unlink()
+    ref = _replace(catalog, INDEX, index)
+    files[INDEX] = dict(bytes=ref["byte_count"], sha256=ref["sha256"])
+    _replace(root, UPLOAD_PLAN, upload)
+    with pytest.raises(ValueError, match="wire frame differs from priced roles"):
+        verify_revision_trees(root)
+
+
+@pytest.mark.parametrize(("platform", "family", "rates", "fixed", "error"), [
+    ("ampere", FP8, (1088, 1088, 1024), None, "outside menu"),
+    ("hopper", FP4, (768, 768, 896), None, "outside menu"),
+    ("blackwell", "INT8", (896, 896, 896), None, "outside menu"),
+    ("blackwell", "TESSERA_E2M1_K1", (896, 896, 896), None, "outside menu"),
+    ("hopper", BF, (1088, 1088, 1024), FORMATS[0], "excludes fixed format"),
+    ("ampere", BF, (1088, 1088, 1024), FORMATS[1], "excludes fixed format"),
+    ("blackwell", BF, (1088, 1088, 1024), "INT8", "excludes fixed format"),
+    ("blackwell", FP4, (768, 768, 896, 896, 896, 768), None, "experts disagree"),
+    ("hopper", FP8, (1088, 1024, 1024), None, "gate and up"),
+    ("hopper", FP8, (1088, 1088, 1024, 1024, 1024, 1088), None, None),
+    ("ampere", BF, (1088, 1088, 1024, 1024, 1024, 1088), "PASSTHROUGH", None),
+    ("blackwell", FP4, (768, 768, 896, 768, 768, 896), None, None),
+    ("blackwell", FP8, (1088, 1088, 0), None, "share one family"),
+])
+def test_routed_export_plan_uses_projected_names(tmp_path, platform, family, rates, fixed, error):
+    from prismaquant.pact_campaign_plan import export_plan
+
+    native = "model.layers.0.feed_forward.experts" if fixed == "PASSTHROUGH" else BODY
+    block = native.replace(".language_model", "")
+    projections = ("gate_proj", "up_proj", "down_proj")
+    leaves = ("w1", "w3", "w2") if fixed == "PASSTHROUGH" else projections
+    units = [f"{block}.{e}.{leaf}" for e in range(len(rates) // 3) for leaf in leaves]
+    operator = T2[1:] if family == FP4 else "e4m3_per_row_unfloored_t2" if family == FP8 else "bf16_unquantized"
+    grid = {FP4: "E2M1x2", FP8: "E4M3", BF: "BF16"}.get(family, "BF16")
+    assignment, entries = {}, {}
+    for unit, q in zip(units, rates, strict=True):
+        fmt = f"{family}_R{q}" if family not in (FP4, FP8) else f"{family}_R{q}@{operator}"
+        if q == 0:
+            fmt = FORMATS[2]
+        assignment[unit] = fmt
+        entries[fmt] = dict(grid=grid, q256=q, activation_contract=operator)
+    topo = _replace(tmp_path, "topo.json", dict(
+        blocks=[dict(module=block, members=units, candidate_formats=[(fmt, fmt) for fmt in entries])],
+        fixed_wire_manifest={} if fixed is None else {"fixed": fixed}))
+    inputs = _replace(tmp_path, "inputs.json", dict(
+        topology_sha256=topo["sha256"], passthrough={}, fixed_entries={}, source_keys={}, shared_files={},
+        format_entries=entries, stacks={block: dict(source=native, source_layout="out_first_chunked")},
+        expert_units={unit: dict(tensor=native + unit.removeprefix(block) + ".weight",
+                                 expert=i // 3, projection=projections[i % 3])
+                      for i, unit in enumerate(units)}))
+    spec = dict(topology=topo, plan_inputs=inputs, assignment=_replace(tmp_path, "assignment.json", assignment),
+                platform=platform)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            export_plan(spec, tmp_path, tmp_path)
+    else:
+        export_plan(spec, tmp_path, tmp_path)
+        expected = {native + unit.removeprefix(block): q for unit, q in zip(units, rates, strict=True) if q != rates[0]}
+        assert _json(tmp_path / "plan.json") == {native: dict(
+            grid=grid, q256=rates[0], activation_contract=operator, source_layout="out_first_chunked", unit_q256=expected)}
+
+
+def test_dense_export_plan_writes_each_tensor_rate(tmp_path):
+    from prismaquant.pact_campaign_plan import export_plan
+
+    high, low = FP8 + "_R1088", FP8 + "_R1024"
+    units = ["model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.k_proj"]
+    tensors = {unit: unit + ".weight" for unit in units}
+    topology = _replace(tmp_path, "topology.json", dict(
+        blocks=[dict(module=DENSE, members=units, candidate_formats=[(fmt, fmt) for fmt in (high, low)])]))
+    inputs = _replace(tmp_path, "inputs.json", dict(
+        topology_sha256=topology["sha256"], passthrough={}, fixed_entries={}, stacks={}, source_keys=tensors,
+        shared_files={}, format_entries={high: dict(grid="E4M3", q256=1088), low: dict(grid="E4M3", q256=1024)}))
+    assignment = _replace(tmp_path, "assignment.json", dict(zip(units, (high, low), strict=True)))
+    export_plan(dict(topology=topology, plan_inputs=inputs, assignment=assignment, platform="ADA"), tmp_path, tmp_path)
+    assert _json(tmp_path / "plan.json") == {
+        tensors[unit]: dict(grid="E4M3", q256=q, activation_contract="fp8_per_token_dynamic")
+        for unit, q in zip(units, (1088, 1024), strict=True)}
 
 
 @pytest.mark.parametrize("tamper", ["resident", "truncate", "census"])
@@ -834,8 +1079,9 @@ def test_catalog_replays_frontier_and_reconstructs_census(tmp_path, monkeypatch,
     priced, schedule, frontier, _ = catalog_frontier(tmp_path, refs)
     assert "allowed_formats" not in priced
     assert schedule["fixed_resident"] == [gb_bytes("17")]
-    universal, _, _, _ = catalog_frontier(tmp_path, spec["variants"]["universal"])
-    assert universal["allowed_formats"] == list(FORMATS[1:])
+    for edition in ("a16", "fp8"):
+        variant, _, _, _ = catalog_frontier(tmp_path, spec["variants"][edition])
+        assert set(variant["allowed_formats"]) == set(MENUS[edition])
     summary_path = tmp_path / refs["summary"]["path"]
     report = _json(summary_path)
     track = report["tracks"]["blackwell"]

@@ -7,6 +7,7 @@ from struct import unpack
 
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .pact_campaign_roles import block_format_key, manifest_role_formats, routed_rungs
 from .source_read_plan import read_safetensors_header, tensor_span
 
 
@@ -122,8 +123,59 @@ def verified_module_tensors(name, module, scheme, checkpoint, mapped, remainder,
     return parts
 
 
-def verify_catalog_shards(root, shards, frame_formats, fixed_formats):
-    from .pact_campaign_plan import manifest_format
+def verify_manifest_formats(filename, row, expected, mixed_formats):
+    require(bool(row["modules"]) == (expected is not None), f"frame roster differs in shard {filename}")
+    if expected is None:
+        return {}
+    (name, module), = row["modules"].items()
+    tensors = {role["tensor"] for role in module["roles"]}
+    mixed = expected in mixed_formats
+    units = row["role_units"] if mixed else {tensor: tensor.removesuffix(".weight") for tensor in tensors}
+    require(units.keys() == tensors and len(set(units.values())) == len(tensors),
+            f"role unit roster differs in shard {filename}")
+    formats, _ = manifest_role_formats(module, units)
+    require(block_format_key(formats) == expected and (not mixed or min(formats.values()) == mixed_formats[expected]),
+            f"frame format differs in shard {filename}")
+    if not mixed:
+        return {}
+
+    group, = row["groups"].values()
+    scheme = group["scheme"]
+    if module.get("structure") == "routed_moe":
+        _verify_expert_rates(name, module, scheme)
+    else:
+        rates = [role["q256"] for role in module["roles"]]
+        require(codec.encoded(scheme["q256"]) == codec.encoded(module["q256"]) == codec.encoded(rates)
+                and scheme["roles"] == [[r["role"], r["rows"]] for r in module["roles"]],
+                f"mixed dense scheme differs from manifest at {name}")
+    return dict(role_formats_sha256=expected, role_units=units)
+
+
+def _verify_expert_rates(name, module, scheme):
+    from tessera.expert_classes import build_expert_metadata
+    from tessera.serving.scheme import expert_group_q256
+
+    matrix = routed_rungs((r["expert"], r["role"], r["q256"]) for r in module["roles"])
+    rates = {"w13": [row[:2] for row in matrix], "w2": [row[2:] for row in matrix]}
+    metadata = build_expert_metadata(rates, target=name)
+    ids = metadata["expert_ids"]
+    slots = {expert: slot for slot, expert in enumerate(ids)}
+    require(codec.encoded(metadata) == codec.encoded({key: scheme[key] for key in metadata})
+            and scheme["experts"] == len(ids) and scheme["source_layout"] == module["source_layout"]
+            and scheme["groups"].keys() == rates.keys(), f"routed expert classes differ at {name}")
+    for group, rows in rates.items():
+        require(codec.encoded(scheme["groups"][group]["q256"]) ==
+                codec.encoded(expert_group_q256([rows[e] for e in ids])), f"routed group rates differ at {name}/{group}")
+    for role in module["roles"]:
+        stack, expert, leaf = role["tensor"].removesuffix(".weight").rsplit(".", 2)
+        storage = slots[role["expert"]]
+        require(stack == name and expert == str(role["expert"]) and role["storage_expert"] == storage
+                and role["wire"] == f"{name}.{storage}.{leaf}.wire"
+                and role["group"] == ("w2" if role["role"] == "down_proj" else "w13"),
+                f"routed expert wire differs from the storage map at {name}")
+
+
+def verify_catalog_shards(root, shards, frame_formats, fixed_formats, mixed_formats):
 
     frames = {}
     for filename, row in shards.items():
@@ -137,14 +189,13 @@ def verify_catalog_shards(root, shards, frame_formats, fixed_formats):
         remaining = set(tensors)
         schemes = {name: group["scheme"] for group in row["groups"].values() for name in group["targets"]}
         require(schemes.keys() == row["modules"].keys(), f"config groups differ in catalog shard {filename}")
-        require(bool(row["modules"]) == (filename in frame_formats), f"frame roster differs in shard {filename}")
+        format_binding = verify_manifest_formats(filename, row, frame_formats.get(filename), mixed_formats)
         for name, module in row["modules"].items():
             remaining.difference_update(verified_module_tensors(
                 name, module, schemes[name], root, mapping, remaining, headers))
         if row["modules"]:
             (name, module), = row["modules"].items()
-            require(manifest_format(module)[0] == frame_formats[filename], f"frame format differs in shard {filename}")
-            frames[filename] = frame_identity(module, operative_frame_scales(name, module))
+            frames[filename] = frame_identity(module, operative_frame_scales(name, module)) | format_binding
             if filename in fixed_formats:
                 frames[filename]["runtime_module"] = name
         require(not any(name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))

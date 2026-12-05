@@ -12,12 +12,14 @@ from .pact_campaign_offload import passthrough_identity
 from .pact_campaign_plan import checkpoint_parameter_counts, deployed, optional_component, output_head_tensor
 from .pact_campaign_receipt import canonical_owners
 from .pact_campaign_report import catalog_frontier
+from .pact_campaign_roles import block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_catalog import (
-    CONFIG, EDITIONS, FILE, HEADS, INDEX, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA, SENSITIVITY, SERVING,
+    CONFIG, EDITIONS, FILE, HEADS, INDEX, INDEX_SCHEMA, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
+    SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
     UPLOAD_PLAN, WEIGHT_INDEX,
     CheckpointCatalog, available_heads, encode_block_menus, encode_choices, freeze_file, mtp_head_error,
     require, required_engine_args,
-    tier_grid, universal_format, verify_revision_trees,
+    tier_grid, verify_revision_trees,
 )
 from .pact_checkpoint_files import (
     checked_tensor_header, frame_identity, frame_price_identity, operative_frame_scales, tensor_parts,
@@ -31,16 +33,22 @@ def _head_filename(fmt):
     return name
 
 
-def _edition_prices(prices, schedule):
+def _edition_prices(prices, schedule, edition):
     by_member = {frozenset(members): module for module, members in prices["members"].items()}
     menus = defaultdict(dict)
     for options in schedule["blocks"]:
         for row in options:
             module = by_member[frozenset(row["assignment"])]
-            fmt, = set(row["assignment"].values())
+            formats = row["assignment"]
+            validate_role_formats(formats)
+            require(all(tier_admits(edition, fmt) for fmt in formats.values()),
+                    f"{edition} excludes a candidate format at {module}")
+            fmt = block_format_key(formats)
             resident, = row["resident_bytes"]
             require(fmt not in menus[module], "duplicate catalog block choice")
-            menus[module][fmt] = row["wire_bytes"], resident, Fraction(row["loss"])
+            require(prices["frames"][f"{fmt}/{module}"]["container_bytes"] == row["wire_bytes"],
+                    f"schedule wire differs from the priced frame at {module}/{fmt}")
+            menus[module][fmt] = row["wire_bytes"], resident, Fraction(row["loss"]), formats
     require(menus.keys() == prices["members"].keys(), "catalog block prices have incomplete coverage")
     return menus
 
@@ -54,7 +62,7 @@ def _project_frontier(frontier, members, blocks, allowed, loss_scale, fixed_wire
         indices = bytearray()
         wire = loss = 0
         for block, menu in blocks.items():
-            fmt, = {assignment[unit] for unit in members[block]}
+            fmt = block_format_key({unit: assignment[unit] for unit in members[block]})
             require(fmt in allowed[block], "frontier format is outside its edition menu")
             indices.append(sorted(menu).index(fmt))
             _, nbytes, _, ticks = menu[fmt]
@@ -73,34 +81,41 @@ def _project_frontier(frontier, members, blocks, allowed, loss_scale, fixed_wire
 
 
 def _campaign_prices(spec, base):
-    require(spec["variants"].keys() == set(EDITIONS), "supply Blackwell and Universal reports")
+    require(spec["variants"].keys() == set(EDITIONS), "supply a16, fp8 and Blackwell reports")
     variants = {edition: catalog_frontier(base, spec["variants"][edition]) for edition in EDITIONS}
     black, _, _, provenance = variants["blackwell"]
-    universal = variants["universal"][0]
-    menus = {edition: _edition_prices(prices, schedule) for edition, (prices, schedule, _, _) in variants.items()}
+    menus = {edition: _edition_prices(prices, schedule, edition)
+             for edition, (prices, schedule, _, _) in variants.items()}
     require(all(shared == provenance and prices["members"] == black["members"]
                 and prices["fixed_frames"] == black["fixed_frames"] and prices["quantizable_params"] == black["quantizable_params"]
                 for prices, _, _, shared in variants.values()), "editions have different Stage 0–2 inputs")
     topology = read_pin(Path(black["input_directory"]), black["inputs"]["topology"])
     roster = {block["module"]: {fmt for _, fmt in block["candidate_formats"]} for block in topology["blocks"]}
     require(roster.keys() == menus["blackwell"].keys(), "Blackwell block roster differs from topology")
-    allowed = universal.get("allowed_formats")
-    if allowed is not None:
-        allowed = set(allowed)
     for module, full in menus["blackwell"].items():
-        require(full.keys() == roster[module], f"Blackwell format menu differs from topology at {module}")
-        expected = {fmt: row for fmt, row in full.items() if universal_format(fmt)}
-        require(menus["universal"][module] == expected and (allowed is None or expected.keys() <= allowed),
-                "Universal must keep the measured Tessera-8 and Tessera-16 menu")
-        require(all(parse_tessera_format_name(fmt)[0].base in {"E2M1", "E4M3", "BF16"} for fmt in full),
-                f"unsupported edition format at {module}")
-    common = ((module, fmt) for module, menu in menus["universal"].items() for fmt in menu)
-    for module, fmt in topology["fixed_wire_manifest"].items():
-        require(universal_format(fmt) and (allowed is None or fmt in allowed),
-                f"Universal excludes fixed format {fmt} at {module}")
-    for module, fmt in (*common, *topology["fixed_wire_manifest"].items()):
-        key = f"{fmt}/{module}"
-        require(black["frames"][key] == universal["frames"][key], f"edition frame evidence differs at {key}")
+        require({fmt for _, _, _, roles in full.values() for fmt in roles.values()} == roster[module],
+                f"Blackwell format menu differs from topology at {module}")
+        for fmt in roster[module]:
+            parse_tessera_format_name(fmt)
+    fixed = topology["fixed_wire_manifest"]
+    for edition, (prices, _, _, _) in variants.items():
+        allowed = None if prices.get("allowed_formats") is None else set(prices["allowed_formats"])
+        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values()) for fmt in allowed),
+                f"{edition} declares an excluded format")
+        for module, fmt in fixed.items():
+            require(tier_admits(edition, fmt, fixed=True)
+                    and (allowed is None or fmt in allowed or fmt in ("BF16", "PASSTHROUGH")),
+                    f"{edition} excludes fixed format {fmt} at {module}")
+        keys = [f"{fmt}/{module}" for module, fmt in fixed.items() if fmt not in ("BF16", "PASSTHROUGH")]
+        for module, full in menus["blackwell"].items():
+            expected = {fmt: row for fmt, row in full.items()
+                        if all(tier_admits(edition, f) for f in row[3].values())}
+            require(menus[edition][module] == expected and (
+                allowed is None or all(set(row[3].values()) <= allowed for row in expected.values())),
+                f"{edition} must keep its measured Tessera menu")
+            keys.extend(f"{fmt}/{module}" for fmt in expected)
+        for key in keys:
+            require(black["frames"][key] == prices["frames"][key], f"edition frame evidence differs at {key}")
     return black, variants, menus, provenance, topology
 
 
@@ -129,7 +144,7 @@ def _stable_shard(destination, parts):
     return offset
 
 
-def _put_shard(root, recipe, name, parts, *, modules=None, groups=None, frozen=None):
+def _put_shard(root, recipe, name, parts, *, modules=None, groups=None, frozen=None, role_units=None):
     path = root / name
     if frozen is None:
         payload = _stable_shard(path, parts)
@@ -143,6 +158,8 @@ def _put_shard(root, recipe, name, parts, *, modules=None, groups=None, frozen=N
     require(passthrough >= 0, f"wire manifest exceeds shard payload at {name}")
     recipe[name] = dict(tensors=sorted(parts), payload_bytes=payload, passthrough_bytes=passthrough,
                         modules=modules, groups=groups or {})
+    if role_units is not None:
+        recipe[name]["role_units"] = role_units
     return frozen
 
 
@@ -206,9 +223,10 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                     codec.encoded(frame_price_identity(price)),
                     f"export frame identity differs from prices at {block}/{fmt}")
             for unit, role in zip(info["member_order"], info["source_roles"], strict=True):
-                wires = wire_roles(catalog_record(catalog["catalog"], fmt, unit))
+                role_format = info["role_formats"][unit]
+                wires = wire_roles(catalog_record(catalog["catalog"], role_format, unit))
                 require(role["cached_blob_sha256"] == role_digest([row["blob_sha256"] for row in wires]),
-                        f"export used different cached wires at {unit}/{fmt}")
+                        f"export used different cached wires at {unit}/{role_format}")
         arms.append((checkpoint, binding, doc, groups, deployed_modules))
     for checkpoint, binding, doc, groups, deployed_modules in arms:
         with TemporaryDirectory(prefix=".arm-", dir=root) as scratch:
@@ -232,7 +250,11 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                 remainder.difference_update(parts)
                 name = expected[block, fmt]
                 if name not in shards:
-                    pending[name] = (parts, {native: original}, {group: scheme})
+                    role_units = None
+                    if len(set(info["role_formats"].values())) > 1:
+                        role_units = {role["tensor"]: unit for unit, role in
+                                      zip(info["member_order"], info["source_roles"], strict=True)}
+                    pending[name] = (parts, {native: original}, {group: scheme}, role_units)
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remainder), "unowned wire or scale in export")
             parts = tensor_parts(frozen, mapped, remainder, headers)
@@ -242,8 +264,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                 payloads, components, mtp_duplicate = _components(
                     fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()), config, residency)
             require(shared == identity, "passthrough bytes differ across exports")
-            for name, (parts, modules, schemes) in pending.items():
-                shards[name] = _put_shard(root, recipe, name, parts, modules=modules, groups=schemes)
+            for name, (parts, modules, schemes, role_units) in pending.items():
+                shards[name] = _put_shard(root, recipe, name, parts, modules=modules, groups=schemes, role_units=role_units)
     require(shards.keys() == set(expected.values()), "exports do not cover the complete wire inventory")
     return shards | payloads, components, config, quantization, manifest, mtp_duplicate
 
@@ -438,30 +460,37 @@ def package_campaign(spec, base, output):
     catalog_root.mkdir()
     members = dict(sorted(priced["members"].items()))
     full = menus["blackwell"]
-    scale = lcm(*(loss.denominator for menu in full.values() for _, _, loss in menu.values()))
+    scale = lcm(*(row[2].denominator for menu in full.values() for row in menu.values()))
+    mixed_formats = {key: min(roles.values()) for menu in full.values() for key, (_, _, _, roles) in menu.items()
+                     if len(set(roles.values())) > 1}
     head = output_head_tensor(plan)
     def owner(module):
         units = members.get(module, plan["fixed_members"].get(module, ()))
         return "lm-head" if head and any(plan["source_keys"].get(unit) == head for unit in units) else module
 
-    require(topology["fixed_wire_manifest"].keys() == priced["fixed_frames"].keys(),
+    fixed_wires = {module: fmt for module, fmt in topology["fixed_wire_manifest"].items()
+                   if fmt not in ("BF16", "PASSTHROUGH")}
+    require(fixed_wires.keys() == priced["fixed_frames"].keys(),
             "fixed frame roster differs from topology")
     expected = {(module, fmt): (_head_filename(fmt) if owner(module) == "lm-head" else
                                 f"block-{i:03d}-{j:02d}.safetensors")
-                for i, module in enumerate(members) for j, fmt in enumerate(sorted(full[module]))}
+                for i, module in enumerate(members) for j, fmt in enumerate(sorted(full[module].keys() - mixed_formats.keys()))}
+    expected.update({(module, key): f"block-{codec.sha256([module, key])}.safetensors"
+                     for module, menu in full.items() for key in menu.keys() & mixed_formats.keys()})
     fixed = {(module, fmt): (_head_filename(fmt) if owner(module) == "lm-head" else
                             f"fixed-{i:03d}.safetensors")
-             for i, (module, fmt) in enumerate(sorted(topology["fixed_wire_manifest"].items()))}
+             for i, (module, fmt) in enumerate(sorted(fixed_wires.items()))}
     require(len(set((expected | fixed).values())) == len(expected) + len(fixed), "shard filename collision")
     blocks = {module: {fmt: [expected[module, fmt], wire, resident, int(loss * scale)]
-                       for fmt, (wire, resident, loss) in sorted(full[module].items())}
+                       for fmt, (wire, resident, loss, _) in sorted(full[module].items())}
               for module in members}
     width = max(1, (max(map(len, blocks.values())) - 1).bit_length())
     frontiers = {edition: _project_frontier(frontier, members, blocks, menus[edition], scale,
                                            sum(priced["fixed_frames"].values()), width)
                  for edition, (_, _, frontier, _) in variants.items()}
     fixed_floor, = variants["blackwell"][1]["fixed_resident"]
-    require([fixed_floor] == variants["universal"][1]["fixed_resident"], "fixed resident floors differ")
+    require(all([fixed_floor] == schedule["fixed_resident"] for _, schedule, _, _ in variants.values()),
+            "fixed resident floors differ")
     recipe = {}
     residency = _optional_residency(spec, base, priced, variants)
     shards, components, config, quant, manifest, mtp_duplicate = _arm_variants(
@@ -475,8 +504,9 @@ def package_campaign(spec, base, output):
                 and not name.endswith(".safetensors"), "invalid loader asset name")
         source = pin(base, ref)
         assets[name] = freeze_file(source.path, catalog_root / name, source.sha256, ref.get("byte_count"))
-    sensitivity = codec.encoded(dict(schema=f"{SCHEMA}.sensitivity.v1", loss_scale=scale, choice_width=width,
+    sensitivity = codec.encoded(dict(schema=SENSITIVITY_SCHEMA, loss_scale=scale, choice_width=width,
                                      **encode_block_menus(blocks, shards), shards=shards,
+                                     mixed_formats=mixed_formats,
                                      fixed_formats={shard: fmt for (_, fmt), shard in fixed.items()},
                                      frontiers=frontiers, components=components, assets=assets,
                                      quantizable_params=priced["quantizable_params"], total_unique_params=plan["total_unique_params"]))
@@ -486,9 +516,12 @@ def package_campaign(spec, base, output):
     mref = write(catalog_root, SERVING, codec.encoded(serving))
     priced_frames = {shard: frame_price_identity(priced["frames"][f"{fmt}/{block}"])
                      for (block, fmt), shard in (expected | fixed).items()}
+    for (_, fmt), shard in expected.items():
+        if fmt in mixed_formats:
+            priced_frames[shard].update(role_formats_sha256=fmt, role_units=recipe[shard]["role_units"])
     for (block, _), shard in fixed.items():
         priced_frames[shard]["runtime_module"] = plan["runtime_modules"][block]
-    index = dict(schema=f"{SCHEMA}.index.v1", catalog_revision="catalog", sensitivity_sha256=sref["sha256"],
+    index = dict(schema=INDEX_SCHEMA, catalog_revision="catalog", sensitivity_sha256=sref["sha256"],
                  priced_frames_sha256=codec.sha256(priced_frames),
                  serving_sha256=mref["sha256"], stage0_2=provenance, text_only_engine_args=text_args, tiers={})
     catalog = CheckpointCatalog(codec.encoded(index), sensitivity)

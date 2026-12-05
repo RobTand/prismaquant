@@ -4257,6 +4257,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_campaign_roles",
+    srcs = [
+        "prismaquant/pact_campaign_roles.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/digests",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "archive/trellis_wire_2026-09-02/prismaquant/trellis_allocator",
     srcs = [
         "archive/trellis_wire_2026-09-02/prismaquant/trellis_allocator.py",
@@ -5086,7 +5099,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
-        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
         "@pq_pip//tessera_quant",
     ],
@@ -5178,7 +5191,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
-        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_roles",
         ":prismaquant/source_read_plan",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
@@ -11802,6 +11815,7 @@ pq_py_library(
         ":prismaquant/model_runtime",
         ":prismaquant/output_head",
         ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_v2_schedule_builder",
         ":prismaquant/serving_profile_data",
         ":prismaquant/source_read_plan",
@@ -17743,6 +17757,7 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_cli",
         ":prismaquant/pact_v2_promotion",
@@ -18986,6 +19001,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_receipt",
         ":prismaquant/pact_campaign_report",
+        ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_catalog",
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/tessera_formats",

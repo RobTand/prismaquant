@@ -6,12 +6,14 @@ from base64 import b64decode, b64encode
 from bisect import bisect_right
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from os import fstat
 import re
 from stat import S_ISREG
 
 from .contract_checks import Contract, strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, is_sha256hex
+from .pact_campaign_roles import EDITIONS, resolve_platform_tier, tier_admits
 
 GB = 10**9
 INDEX = "manifests/index.json"
@@ -23,7 +25,6 @@ MANIFEST = "tessera_serving_manifest.json"
 LOADER_FILES = (CONFIG, WEIGHT_INDEX, MANIFEST)
 REVISION_README = "README" + ".md"
 UPLOAD_PLAN = "upload-plan.json"
-EDITIONS = ("blackwell", "universal")
 HEADS = ("vision", "mtp")
 QWEN_VL = {"Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"}
 MTP_HEAD_ERROR = "The pinned MTP draft loader needs passthrough lm_head.weight or tied embeddings. Tessera wire heads need draft-loader support."
@@ -33,6 +34,8 @@ CHECK = Contract()
 require = CHECK.require
 FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@+-]*")
 SCHEMA = "prismaquant.pact_checkpoint_catalog"
+INDEX_SCHEMA = f"{SCHEMA}.index.v2"
+SENSITIVITY_SCHEMA = f"{SCHEMA}.sensitivity.v2"
 CARD_WINDOWS = (
     (10, "7", "9", ".5"), (12, "8.5", "11", ".5"), (16, "11", "14.5", ".5"),
     (20, "14", "18", ".5"), (24, "17", "21.5", ".5"), (32, "22.5", "29", ".5"),
@@ -50,10 +53,6 @@ def gb_bytes(value):
     size, remainder = divmod(numerator * GB, denominator)
     require(size >= 0 and remainder == 0, "GB must represent a nonnegative whole byte count")
     return size
-
-
-def universal_format(fmt):
-    return isinstance(fmt, str) and fmt.startswith(("TESSERA_E4M3_K1_R", "TESSERA_BF16_K1_R"))
 
 
 def encode_choices(indices, width):
@@ -78,7 +77,8 @@ def _checked_json(raw, digest, schema):
         require(bytes_sha256hex(raw) == CHECK.sha256(digest, where=schema), f"{schema}: SHA-256 differs")
     doc = strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate field {key}"),
                             constant=lambda value: ValueError(f"invalid number {value}"))
-    require(isinstance(doc, dict) and doc.get("schema") == f"{SCHEMA}.{schema}.v1", f"invalid {schema} schema")
+    expected = {"index": INDEX_SCHEMA, "sensitivity": SENSITIVITY_SCHEMA}.get(schema, f"{SCHEMA}.{schema}.v1")
+    require(isinstance(doc, dict) and doc.get("schema") == expected, f"invalid {schema} schema")
     return doc
 
 
@@ -222,6 +222,13 @@ class CheckpointCatalog:
         blocks = self.table["blocks"]
         formats, names = self.table["formats"], sorted(self.shards)
         require(formats == sorted(set(formats)), "invalid catalog format roster")
+        self.mixed_formats = CHECK.mapping(self.table["mixed_formats"], where="mixed block formats")
+        require(self.mixed_formats.keys() <= set(formats), "unowned mixed block formats")
+        require(all(map(is_sha256hex, self.mixed_formats)), "invalid mixed block choice digest")
+        self.allowed = {edition: {
+            fmt for fmt in formats if tier_admits(edition, self.mixed_formats.get(fmt, fmt))
+        } for edition in EDITIONS}
+        require(self.allowed["blackwell"] == set(formats), "unknown catalog format")
         menus = []
         for _, entries in sorted(blocks.items()):
             menu = []
@@ -239,8 +246,8 @@ class CheckpointCatalog:
         self.text_engine_args = tuple(self.index["text_only_engine_args"])
         require(self.components.keys() == {"base", "ple", *HEADS}, "invalid component roster")
         require(self.fixed_formats.keys() <= set(self.components["base"]["shards"])
-                and all(universal_format(fmt) for fmt in self.fixed_formats.values()),
-                "Universal excludes a fixed frame format")
+                and all(tier_admits("a16", fmt, fixed=True) for fmt in self.fixed_formats.values()),
+                "a16 excludes a fixed frame format")
         require(blocks and self.table["frontiers"].keys() == set(EDITIONS), "invalid edition or block roster")
         require(type(self.choice_width) is int
                 and self.choice_width == max(1, (max(map(len, self.menus)) - 1).bit_length()) <= 8,
@@ -248,7 +255,7 @@ class CheckpointCatalog:
         require(type(self.table["loss_scale"]) is int and self.table["loss_scale"] > 0, "invalid loss scale")
         require(0 < self.table["quantizable_params"] <= self.table["total_unique_params"], "invalid model counts")
         refs = []
-        self.frame_formats = dict(self.fixed_formats)
+        self.frame_formats = {name: fmt for name, fmt in self.fixed_formats.items() if fmt not in ("BF16", "PASSTHROUGH")}
         for record in self.components.values():
             refs.extend(record["shards"])
             CHECK.integer(record["resident_bytes"], where="component resident bytes", minimum=0)
@@ -261,12 +268,12 @@ class CheckpointCatalog:
             for fmt, (shard, wire, resident, loss) in menu:
                 refs.append(shard)
                 self.frame_formats[shard] = fmt
-                for value in (wire, resident, loss):
-                    require(type(value) is int and value >= 0, "invalid block price")
+                require(type(wire) is type(resident) is type(loss) is int and min(wire, resident, loss) >= 0,
+                        "invalid block price")
         require(len(refs) == len(self.shards) and set(refs) == self.shards.keys(), "invalid shard ownership")
         for name, record in (self.shards | self.table["assets"]).items():
-            CHECK.string(name, where="file name", pattern=FILE)
-            CHECK.sha256(record["sha256"], where=name)
+            if not FILE.fullmatch(name) or not is_sha256hex(record["sha256"]):
+                raise ValueError(f"invalid file identity for {name}")
             CHECK.integer(record["bytes"], where=name, minimum=1)
         require(not (self.shards.keys() & self.table["assets"].keys()), "loader asset collides with a shard")
         assets = self.table["assets"]
@@ -295,7 +302,7 @@ class CheckpointCatalog:
 
     def select(self, budget_bytes, edition, *, vision=False, mtp=False, kv_reserve_bytes=0):
         """Minimize exact Stage 3 loss under the budget, including the selected heads."""
-        require(edition in EDITIONS, "unknown edition")
+        edition = resolve_platform_tier(edition)
         require(type(budget_bytes) is int and type(kv_reserve_bytes) is int
                 and 0 <= kv_reserve_bytes <= budget_bytes, "invalid weight budget or KV reserve")
         heads = self._heads(vision, mtp)
@@ -308,12 +315,14 @@ class CheckpointCatalog:
         mask = (1 << self.choice_width) - 1
         require(packed >> (self.choice_width * len(self.menus)) == 0, "unused frontier choice bits are set")
         formats, shards, wire, assigned_loss = [], [], 0, 0
+        allowed = self.allowed[edition]
         for menu in self.menus:
             choice = packed & mask
             packed >>= self.choice_width
             require(choice < len(menu), "frontier references a missing format")
             fmt, (shard, nbytes, _, ticks) = menu[choice]
-            require(edition != "universal" or universal_format(fmt), "Universal frontier contains an excluded format")
+            if fmt not in allowed:
+                raise ValueError(f"{edition} frontier contains an excluded format")
             formats.append(fmt)
             shards.append(shard)
             wire += nbytes
@@ -393,11 +402,14 @@ class CheckpointCatalog:
             require((bool(names) and names <= selected) if enabled else names.isdisjoint(selected),
                     f"selected {key} shard roster differs")
         require(set(mapping.values()) == selected, "checkpoint shard roster differs")
-        if choice.edition == "universal":
-            from .pact_campaign_plan import manifest_format
+        from .pact_checkpoint_files import verify_manifest_formats
 
-            require(all(universal_format(manifest_format(row)[0]) for row in modules.values()),
-                    "Universal checkpoint contains an excluded format")
+        for shard in selected:
+            row = recipe["shards"][shard]
+            fmt = self.frame_formats.get(shard)
+            require(fmt is None or fmt in self.allowed[choice.edition] or shard in self.fixed_formats,
+                    f"{choice.edition} checkpoint contains an excluded format")
+            verify_manifest_formats(shard, row, fmt, self.mixed_formats)
         method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
                                    for name, g in groups.items())
         config["quantization_config"] = recipe["quantization"] | dict(quant_method=method, config_groups=groups)
@@ -465,9 +477,12 @@ def _verify_catalog_revisions(output, revisions):
     require(flagship in published and revisions.keys() == published.keys() | {"main", "catalog"}
             and all(row["native_revision"] == name for name, row in published.items()),
             "published revision roster differs from catalog")
-    require(verify_catalog_shards(root, recipe["shards"], catalog.frame_formats, catalog.fixed_formats) ==
+    require(verify_catalog_shards(root, recipe["shards"], catalog.frame_formats, catalog.fixed_formats, catalog.mixed_formats) ==
             catalog.index["priced_frames_sha256"],
             "verified frame identities differ from priced frames")
+    for edition, budgets in catalog.resident.items():
+        for budget in budgets:
+            catalog.select(budget, edition)
     validate_loader_assets(root, assets, recipe["config"])
     loader_digests = {}
     for name, tier in (published | {"main": tiers[flagship]}).items():
@@ -560,12 +575,15 @@ def main(argv=None):
     import argparse
     from os.path import join
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser_type = partial(argparse.ArgumentParser, formatter_class=partial(argparse.HelpFormatter, width=78))
+    parser = parser_type(description=__doc__)
     parser.add_argument("repository", help="local staged repository")
-    command = parser.add_subparsers(dest="command", required=True)
+    command = parser.add_subparsers(dest="command", required=True, parser_class=parser_type)
     select = command.add_parser("select")
     select.add_argument("--budget", "--vram-budget", required=True)
-    select.add_argument("--edition", choices=EDITIONS, required=True)
+    target = select.add_mutually_exclusive_group(required=True)
+    target.add_argument("--edition", choices=EDITIONS)
+    target.add_argument("--platform", type=resolve_platform_tier)
     select.add_argument("--vision", action=argparse.BooleanOptionalAction, default=False)
     select.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=False)
     select.add_argument("--kv-reserve", default="0")
@@ -588,7 +606,7 @@ def main(argv=None):
         if args.command == "diff":
             result = catalog.tier_diff(args.before, args.after)
         else:
-            choice = catalog.select(gb_bytes(args.budget), args.edition, vision=args.vision, mtp=args.mtp,
+            choice = catalog.select(gb_bytes(args.budget), args.platform or args.edition, vision=args.vision, mtp=args.mtp,
                                     kv_reserve_bytes=gb_bytes(args.kv_reserve))
             result = catalog.describe(choice)
             result["shards"] = {name: catalog.shards[name] for name in choice.shards}
