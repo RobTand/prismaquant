@@ -297,7 +297,7 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
         rungs = []
         for member in binding.members:
             fmt = option.assignment[member]
-            parsed = parse_tessera_format_name(fmt)
+            parsed = parse_tessera_format_name(fmt, structure=op.structure)
             coverage.require((parsed[0].name if parsed else "stock") == op.family, f"{member}/{fmt}: operator family mismatch")
             if parsed:
                 coverage.require(resolve_activation_contract(op.family, candidate_activation(fmt)) == op.activation_contract,

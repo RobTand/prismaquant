@@ -25,7 +25,7 @@ from .pact_v2_binder import (
     BlockOption, Number, OperatorUse, PinnedFile, _Inventory, _bind_option, _check_site_bindings, exact_column, parse_tessera_format_name,
 )
 
-from .pact_v2_mixed_domain import MixedSpec, RateBracketSpec, compose_spec_menus, mixed_spec_from_json
+from .pact_v2_mixed_domain import MixedSpec, compose_spec_menus, mixed_spec_from_json
 
 check = Contract(prefix="PACT builder: ")
 
@@ -42,13 +42,13 @@ def _candidate_pairs(value, *, where) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def _validated_menu(value, *, where, allow_empty: bool = False) -> dict[str, str]:
+def _validated_menu(value, *, structure, where, allow_empty: bool = False) -> dict[str, str]:
     pairs = _candidate_pairs(value, where=where)
     check.require(allow_empty or pairs, f"{where} is empty or missing")
     menu = {fmt: tag for tag, fmt in pairs}
     check.require(len(menu) == len(pairs) == len(set(menu.values())), f"{where} has duplicate candidates")
     for fmt in menu:
-        check.require(parse_tessera_format_name(fmt) is not None, f"invalid Tessera format {fmt!r}")
+        check.require(parse_tessera_format_name(fmt, structure=structure) is not None, f"invalid Tessera format {fmt!r}")
     return menu
 
 
@@ -198,7 +198,7 @@ class _MeasuredOptions:
         families = set()
         owners = []
         for module, fmt in manifest.items():
-            parsed = parse_tessera_format_name(fmt)
+            parsed = parse_tessera_format_name(fmt, structure=self.scope.structure)
             ranks = self.shards.get(module)
             check.require(parsed and ranks, f"unattested fixed Tessera frame {module}/{fmt}")
             family, rung = parsed
@@ -342,7 +342,7 @@ def build_physical_schedule(
     default_menu = (
         None
         if candidate_formats is None
-        else _validated_menu(candidate_formats, where="candidate_formats", allow_empty=True)
+        else _validated_menu(candidate_formats, structure=scope.structure, where="candidate_formats", allow_empty=True)
     )
     menus = []
     for i, block in enumerate(topology.blocks):
@@ -351,10 +351,10 @@ def build_physical_schedule(
             check.require(default_menu, f"{where} is empty or missing")
             menus.append(default_menu)
         else:
-            menus.append(_validated_menu(block.candidate_formats, where=where))
+            menus.append(_validated_menu(block.candidate_formats, structure=scope.structure, where=where))
     extras = defaultdict(list)
     extra_formats = defaultdict(set)
-    bracket_cells = set()
+    model_wire_cells = set()
     tuple_extensions = 0
     for i, requested in (mixed_specs or {}).items():
         check.integer(i, where="mixed spec block", minimum=0, maximum=len(menus)-1)
@@ -370,12 +370,11 @@ def build_physical_schedule(
                 tuple_extensions += menu.tuple_extensions
                 for m, formats in menu.admitted_formats.items():
                     extra_formats[m].update(formats)
+                    model_wire_cells.update((block.module, fmt) for fmt in formats)
                 for option in menu.options:
                     assignment = tuple(sorted(option.assignment.items()))
                     check.require(assignment not in seen, "duplicate mixed assignment")
                     seen.add(assignment)
-                    if isinstance(spec, RateBracketSpec):
-                        bracket_cells.add((block.module, assignment[0][1]))
                     extras[i].append(option)
     readers = [(r, menu.keys()) for block, menu in zip(topology.blocks, menus) for r in block.readers]
     modules = {r.module for r, _ in readers}
@@ -393,7 +392,7 @@ def build_physical_schedule(
     check.require(topology.fixed_wire is None or fixed_wire == topology.fixed_wire,
                   f"fixed_wire {topology.fixed_wire} differs from fixed_wire_manifest total {fixed_wire}")
     cells = {(reader.module, fmt) for reader, formats in readers for fmt in formats}
-    check.require(not (wire_bytes.keys() - cells - bracket_cells - topology.fixed_wire_manifest.items()),
+    check.require(not (wire_bytes.keys() - cells - model_wire_cells - topology.fixed_wire_manifest.items()),
                   "wire bytes outside quantizable topology or candidate formats")
     if resident_bytes is not None:
         check.require(not (resident_bytes.keys() - cells), "resident bytes outside topology or candidate formats")

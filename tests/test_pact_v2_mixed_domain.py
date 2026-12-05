@@ -65,6 +65,27 @@ def seal(root, raw):
     return ComminglingReceipt.parse(built.receipt, expected_scope=scope, directory=root), pin(root, "receipt", built.receipt)
 
 
+def nested(table):
+    return {a: {k: v for (j, k), v in table.items() if j == a} for a, _ in table}
+
+
+def price_in_fresh_process(root, ref, cfg, expected):
+    import os
+    import subprocess
+    import sys
+    from tests.test_tessera_public_metadata_api import _FORBID_RUNTIME, _ROOT, _TESSERA_ROOT
+
+    out = root / "fresh-schedule"
+    source = _FORBID_RUNTIME + "\nfrom prismaquant.pact_v2_schedule_builder import main\nmain()"
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, (_TESSERA_ROOT, _ROOT))))
+    result = subprocess.run([sys.executable, "-c", source, "--inputs", str(cfg.path),
+                             "--inputs-sha256", cfg.sha256, "--receipt", str(ref.path),
+                             "--receipt-sha256", ref.sha256, "--output", str(out)],
+                            cwd=root, env=env, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert out.read_bytes() == expected
+
+
 def backing(key, module, name, size):
     return dict(census_row(0, f"{key}/{name}", size, [(key,module,name)]), evidence="resident_tensors")
 
@@ -161,7 +182,12 @@ def test_bracket_prices_high_bf16_and_checks_both_anchors(tmp_path):
     kwargs = dict(candidate_formats=[(str(q), BF+f"_R{q}") for q in (2048,3584)],
                   mixed_specs={0: RateBracketSpec()}, byte_scope="frames")
     topo = single_topology(uses[0])
-    assert build_physical_schedule(topo, receipt, losses, frames, times, **kwargs).schedule["tuple_extensions"] == 2
+    built = build_physical_schedule(topo, receipt, losses, frames, times, **kwargs)
+    assert built.schedule["tuple_extensions"] == 2
+    cfg = pin(tmp_path, "bracket-input", dict(expected_scope=raw["scope"], topology=asdict(topo), b2_losses=losses,
+        wire_bytes=nested(frames), isolated_phase_ms=nested(times), candidate_formats=kwargs["candidate_formats"],
+        byte_scope="frames", mixed_specs={"0": {"kind": "rate_bracket"}}))
+    price_in_fresh_process(tmp_path, ref, cfg, built.raw_bytes)
     for cell in times:
         for bad in (times | {cell: times[cell]+1}, {k:v for k,v in times.items() if k != cell}):
             with pytest.raises(ValueError, match="anchor timing"):
@@ -446,7 +472,9 @@ def test_mixed_tuple_survives_dominating_uniform_outside_menu(tmp_path):
     option, = menu.options
     assert (option.assignment, option.wire_bytes) == ({"gate":BF+"_R1088","up":BF+"_R1024"},89)
     # Both uniform tuples have controls. Only R1088 is available as a measured schedule choice.
-    args = (single_topology(use), receipt, losses, {(use.module,BF+"_R1088"):94}, {(D,"1088/"+use.module):13})
+    frames = {(use.module,BF+"_R1024"):84, (use.module,BF+"_R1088"):94}
+    times = {(D,use.operator):10, (D,"1088/"+use.module):13}
+    args = (single_topology(use), receipt, losses, frames, times)
     kwargs = dict(byte_scope="frames", candidate_formats=[("1088",BF+"_R1088")], mixed_specs={0:[DenseMixedSpec(use.members)]})
     with pytest.raises(ValueError, match="missing role blob bytes"):
         build_physical_schedule(*args, **kwargs)
@@ -503,8 +531,6 @@ def test_qwen4_sliced_qkvz_schedule_cli_round_trip(tmp_path):
     with pytest.raises(ValueError, match="wire role ownership"):
         build_physical_schedule(topo,receipt,losses,frames,times,mixed_specs={0:replace(spec,member_wire_roles=(("q",),("k","v","z")))},**args)
     built = build_physical_schedule(topo,receipt,losses,frames,times,mixed_specs={0:spec},**args)
-    def nested(table):
-        return {a:{k:v for (j,k),v in table.items() if j == a} for a,_ in table}
     cfg = pin(tmp_path,"inputs",dict(expected_scope=raw["scope"],topology=asdict(topo),b2_losses=losses,
         wire_bytes=nested(frames),isolated_phase_ms=nested(times),
         candidate_formats=fmts,byte_scope="frames",mixed_specs={"0":[dict(kind="dense_mixed", **asdict(spec))]},role_blob_bytes=nested(blobs)))
@@ -512,6 +538,7 @@ def test_qwen4_sliced_qkvz_schedule_cli_round_trip(tmp_path):
     main(["--inputs",str(cfg.path),"--inputs-sha256",cfg.sha256,"--receipt",str(ref.path),
           "--receipt-sha256",ref.sha256,"--output",str(out)])
     assert out.read_bytes() == built.raw_bytes
+    price_in_fresh_process(tmp_path, ref, cfg, built.raw_bytes)
     request = cfg.read_json()
     for injection in ({"extra_block_options": {"0": {"options": [], "tuple_extensions": 1}}},
                       {"mixed_specs": {"0": {**request["mixed_specs"]["0"][0], "tuple_extensions": 1}}}):
@@ -566,7 +593,8 @@ def test_same_window_operator_binds_uniform_and_class_lane(tmp_path):
     fmts = [(str(q),BF+f"_R{q}") for q in (768,1024)]
     sizes = {(use.module,fmt): sum(len(pack_fused([(m.rsplit(".",1)[-1],256,bytes(blobs[m,fmt]))]))
                                    for m in use.members) for _,fmt in fmts}
-    built = build_physical_schedule(single_topology(use),receipt,losses,sizes,{(D,k):100 for k in receipt.scope.operators},
+    times = {(D, use.operator):100, (D, "1024/"+use.module):101}
+    built = build_physical_schedule(single_topology(use),receipt,losses,sizes,times,
         candidate_formats=fmts,byte_scope="frames",mixed_specs={0:RoutedMixedSpec("per_expert")},role_blob_bytes=blobs)
     inputs = dict(schedule=write_physical_schedule(built,tmp_path/"both"),receipt=pin(tmp_path,"both-receipt",wire),
                   expected_scope=wire["scope"],workload=decode_workload(),caps=WorkloadCaps(None,None,None,None),
@@ -597,6 +625,15 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
     assert choice["phase_ms"] == {D:"12"}
     with pytest.raises(ValueError, match="exact capture timing"):
         build_physical_schedule(topo,receipt,losses,frames,times | {(D,key):91},**kwargs)
+    # Equal losses let the 11-tick reversed assignment dominate this 12-tick tuple.
+    tied = {member: dict.fromkeys(prices, 0) for member, prices in losses.items()}
+    pruned = build_physical_schedule(topo, receipt, tied, frames, times, **kwargs)
+    assert choice["assignment"] not in [o["assignment"] for o in pruned.schedule["blocks"][0]]
+    with pytest.raises(ValueError, match="exact capture timing"):
+        build_physical_schedule(topo, receipt, tied, frames, times | {(D, key): 1}, **kwargs)
+    for reference in (times | {(D,use.operator):20}, {k:v for k,v in times.items() if k != (D,use.operator)}):
+        with pytest.raises(ValueError, match="reference timing"):
+            build_physical_schedule(topo, receipt, tied, frames, reference, **kwargs)
     exact_op["launches"] = {D: ["other", "decoder"]}
     wrong, ref = seal(tmp_path,raw)
     with pytest.raises(ValueError, match="exact capture dispatch"):
@@ -648,3 +685,69 @@ def test_producer_metadata_matches_window_dispatch(library):
         assert _routed_library(pair, contract, uniform=uniform) == library
         with pytest.raises(ValueError, match="launch pair"):
             _routed_library(pair, contract, uniform=not uniform)
+
+
+@pytest.mark.parametrize("family", [FP4, FP8, BF])
+def test_routed_projection_anchors_bind_and_replay(tmp_path, family):
+    receipt, ref, uses, losses, blobs, resident = routed_case(tmp_path, family, 2, False)
+    use, = uses
+    op = receipt.scope.operators[use.operator]
+    low, high = (op.candidate(q) for q in (768, 1024))
+    frames = {(use.module, fmt): sum(len(pack_fused([(m.rsplit(".", 1)[-1], 256, bytes(blobs[m, fmt]))]))
+                                      for m in use.members) for fmt in (low, high)}
+    assert [frames[use.module, fmt] for fmt in (low, high)] == [212, 218]
+    times = {(D, use.operator): 100, (D, "1024/" + use.module): 101}
+    topology = single_topology(use)
+    uniform = [("768", low)]
+    def build(catalog=frames, parts=blobs, timings=times):
+        return build_physical_schedule(topology, receipt, losses, catalog, timings, candidate_formats=uniform,
+            mixed_specs={0: RoutedMixedSpec("per_projection")}, role_blob_bytes=parts, byte_scope="frames")
+
+    built = build()
+    cfg = pin(tmp_path, "routed-input", dict(expected_scope=ref.read_json()["scope"], topology=asdict(topology),
+        b2_losses=losses, wire_bytes=nested(frames), isolated_phase_ms=nested(times), role_blob_bytes=nested(blobs),
+        candidate_formats=uniform, byte_scope="frames", mixed_specs={"0": {"kind":"routed_mixed", "granularity":"per_projection"}}))
+    price_in_fresh_process(tmp_path, ref, cfg, built.raw_bytes)
+    with pytest.raises(ValueError, match="wire catalog"):
+        build(parts=dict.fromkeys(blobs, 1))
+    with pytest.raises(ValueError, match="missing uniform wire catalog"):
+        build(catalog={(use.module, low): 212})
+    with pytest.raises(ValueError, match="reference timing"):
+        build(timings=times | {(D, use.operator): 200})
+    with pytest.raises(ValueError, match="missing reference timing"):
+        build(timings={(D, "1024/" + use.module): 101})
+    with pytest.raises(ValueError, match="exact capture timing"):
+        build(timings=times | {(D, "1024/" + use.module): 99})
+    inputs = dict(receipt=ref, expected_scope=ref.read_json()["scope"],
+                  schedule=write_physical_schedule(built, tmp_path/"schedule"), workload=decode_workload(),
+                  caps=WorkloadCaps(214, None, None, 98), objective="decode_ms")
+    doc = solve_and_publish_v2(**inputs)
+    assert doc["status"] == "complete", doc
+    point, = doc["points"]
+    assert point["assignment"] == {m: high if m.endswith("down_proj") else low for m in use.members}
+    assert (point["wire_bytes"], point["resident_by_rank"], point["phase_ticks"]) == (214, [resident([(768,1024)]*2)], [98])
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    assert len(replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=None, **inputs)) == 1
+
+
+@pytest.mark.parametrize(("family", "contract", "rungs"), [
+    (BF, "bf16_unquantized", (3072, 3584)), (FP8, FP8_T2, (768, 1088)),
+    (FP4, NVFP4_T2, (896, 1024)), (FP4, "e2m1_group16_ue4m3_static", (640, 832)),
+])
+def test_dense_bracket_residency_matches_exporter(family, contract, rungs):
+    from types import SimpleNamespace
+    from tessera.metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
+    from tessera.serving_parts import dense_resident_bytes_resident_mode
+    from prismaquant.pact_v2_mixed_domain import _dense_window_bytes
+
+    rows = (544, 96)
+    op = SimpleNamespace(family=family, activation_contract=contract, structure="dense", role_rows=rows, columns=256)
+    native = {BF: TESSERA_BF16, FP8: TESSERA_FP8, FP4: TESSERA_NVFP4}[family]
+    arity = 2 if family == FP4 else 1
+    roles = []
+    for q, count in zip(rungs, rows):
+        rate, extra = divmod(q * arity, 256)
+        roles.append(dict(rows=count, cols=256, rates=[rate]*(256-extra)+[rate+1]*extra,
+                          window_bits=14, tile_rows=512, arity=arity, half=16))
+    expected = dense_resident_bytes_resident_mode(native, sum(rows), 256, native_roles=roles, activation_contract=contract)
+    assert _dense_window_bytes(op, rungs) == expected

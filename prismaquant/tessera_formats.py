@@ -1650,7 +1650,7 @@ def tessera_group_option_name(family: str, index: int) -> str:
     return key if operator is None else f"{key}@{operator}"
 
 
-def parse_tessera_format_name(name: object) -> "tuple[TesseraFamily, int] | None":
+def parse_tessera_format_name(name: object, *, structure: str | None = None) -> "tuple[TesseraFamily, int] | None":
     """Split ``TESSERA_E2M1_K2_R896`` into family and rung, or return None.
 
     Returns None rather than raising for anything that is not Tessera-shaped,
@@ -1670,7 +1670,8 @@ def parse_tessera_format_name(name: object) -> "tuple[TesseraFamily, int] | None
     operator = candidate_activation(name)
     if operator is not None:
         resolve_activation_contract(spec.name, operator)
-    return (spec, validate_body_rate_q256(spec, rung))
+    recipe = tessera_served_wire_recipe(spec, rung, structure=structure, refuse_unattested=False) if structure is not None else None
+    return (spec, validate_body_rate_q256(spec, rung, recipe=recipe))
 
 
 @dataclass(frozen=True, slots=True)

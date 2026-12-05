@@ -17,7 +17,7 @@ _FORBID_RUNTIME = '''
 import sys
 class ForbiddenRuntime:
     def find_spec(self, name, path=None, target=None):
-        if name == 'tessera.serving' or name.startswith('tessera.serving.') or name.split('.')[0] in {'torch', 'transformers', 'triton', 'vllm'}:
+        if 'serving' in name.split('.') or name.split('.')[0] in {'torch', 'transformers', 'triton', 'vllm'}:
             raise AssertionError('forbidden runtime import: ' + name)
 sys.meta_path.insert(0, ForbiddenRuntime())
 '''
