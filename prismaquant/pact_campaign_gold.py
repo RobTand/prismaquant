@@ -306,6 +306,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require((next(iter(source.values())) if len(source) == 1 else codec.sha256(source)) == scope.checkpoint_sha256,
                 "teacher differs from Stage 2 source")
     else:
+        from .pact_campaign_prices import frame_identity, priced_frame_identities
+
         files = read_pin(base, spec["source_files"])
         require((next(iter(files.values())) if len(files)==1 else codec.sha256(files)) == scope.checkpoint_sha256,
                 "served source differs from Stage 2")
@@ -335,6 +337,10 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             scope.runtime_image_digest, image=image, contract_raw=contract_raw)
         require_plan_serving_image(plan, image, contract=contract)
         launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head_name)
+        frames = priced_frame_identities(priced, modules)
+        for name, info in modules.items():
+            require(frames[name] == frame_identity(info, scales.get(name)),
+                    f"served roles or activation scales differ from priced wires at {name}")
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, modules, labels,
                                            launches, forward, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
@@ -392,11 +398,6 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     resident = [row["resident_cuda_bytes"] for row in rows]
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
-    from .pact_campaign_prices import frame_identity
-    for name, info in modules.items():
-        frame = priced["frames"][f"{info['format']}/{name}"]
-        require(all(frame[key] == v for key,v in frame_identity(info, scales.get(name)).items()),
-                f"served roles or activation scales differ from priced wires at {name}")
     digests = audit_wires(checkpoint,modules)
     wire = sum(containers.values())
     from .pact_campaign_control import served_weight_digest
@@ -404,7 +405,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         payload_bpp=8*(wire-sum(priced["fixed_frames"].values()))/priced["quantizable_params"],
         wire_digests=digests, exported_wire_sha256=codec.sha256(digests), assignment_sha256=codec.sha256(assignment),
         manifest=manifest_ref)
-    dispatch = dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"], phases=coverage)
+    dispatch = dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"],
+                    frames_sha256=codec.sha256(frames), phases=coverage)
     if head_dispatches:
         dispatch["kl_head"] = head_dispatches
     artifact["workload_dispatch"] = dispatch

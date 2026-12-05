@@ -7,7 +7,7 @@ from itertools import groupby
 from math import prod
 import re
 
-from .activation_operators import candidate_format, grid_activation_contract
+from .activation_operators import candidate_format
 from .source_read_plan import read_artifact_header
 from .lane_declarations import load_lane_spec
 from .model_profiles import detect_profile
@@ -188,21 +188,19 @@ def _bind_head_alias(mapping, aliases, recipe):
     return bound
 
 
-def _head_formats(formats, entries, shape, degree, owner, runtime_image):
-    from tessera.export_serving import family_for, grid_for, require_head_admission, served_recipe
+def _head_formats(formats, entries, shape, degree, owner, context):
+    from .tessera_menu import require_head_candidate, snapshot_rung_admission
+    from .tessera_runtime_contract import installed_runtime_snapshot
 
-    rows, columns = shape
+    snapshot = installed_runtime_snapshot()
     allowed, refusals = [], []
     for fmt in formats:
         entry = entries[fmt]
-        grid, rate = grid_for(entry["grid"]), entry["q256"]
-        recipe = served_recipe(grid, rate)
-        scheme = dict(family=family_for(grid), q256=rate, rows=rows, columns=columns, source_rows=rows,
-                      activation_contract=grid_activation_contract(grid.name, entry.get("activation_contract")))
         try:
-            require_head_admission(scheme, owner, grid, shape, body=recipe.body, plane=recipe.scale_plane,
-                                   span=recipe.span, window_bits=recipe.window_bits, fit_tp_size=degree,
-                                   target_platform=None, runtime_image=runtime_image, required_lanes=(), wire_facts=None)
+            require_head_candidate(entry["grid"], entry["q256"], entry.get("activation_contract"), owner, shape,
+                                   tp_degree=degree, context=context)
+            verdict = snapshot_rung_admission(fmt, snapshot, serving_context=context)
+            require(verdict.admitted, verdict.reason)
         except ValueError as exc:
             refusals.append(str(exc))
         else:
@@ -257,6 +255,8 @@ def build_campaign_plan(spec, base, output):
     admitted_heads = {tensor for tensor in dense if tensor.removesuffix(".weight") in head_aliases}
     if explicit_head or admitted_heads:
         from tessera.export_serving import construction_entry, mapped_head_owner, offered_head_owners
+        from .lane_eligibility import ServingContext
+        from .pact_campaign_io import qualified_image
 
         head_tensor = head_tensor or _head_source(model, profile)
         require(admitted_heads == {head_tensor}, f"Tessera did not admit the exact output head {head_tensor}")
@@ -264,6 +264,10 @@ def build_campaign_plan(spec, base, output):
         census = construction_entry(config["architectures"])
         head_runtime = mapped_head_owner(census, head_tensor, offered_head_owners(census), required=True)
         require(head_runtime is not None, f"construction census lacks an output head for {head_tensor}")
+        serving = (spec.get("environment") or {}).get("serving") or {}
+        image = serving.get("image", census["runtime"]["image"])
+        platform, = {cell["platform"] for cell in qualified_image(config, image)}
+        head_context = ServingContext(platform, "dense", "resident", image, "eager")
         if explicit_head:
             menus = _bind_head_alias(menus, head_aliases, head_recipe)
             manifest = _bind_head_alias(manifest, head_aliases, head_recipe)
@@ -370,7 +374,6 @@ def build_campaign_plan(spec, base, output):
     fused = {g.target_suffix: g.member_suffixes for g in structure.fused_groups}
     layers = defaultdict(list)
     body_layers = set()
-    runtime_image = ((spec.get("environment") or {}).get("serving") or {}).get("image")
     for group, weights in groups.items():
         is_head = group == head_recipe
         if is_head:
@@ -391,7 +394,7 @@ def build_campaign_plan(spec, base, output):
             require(manifest[group] in entries, f"unknown fixed format for {group}")
             formats = [manifest[group]]
         if is_head:
-            formats = _head_formats(formats, entries, source_shapes[group], degree, head_runtime, runtime_image)
+            formats = _head_formats(formats, entries, source_shapes[group], degree, head_runtime, head_context)
         if placement:
             local = {}
             for unit in members:
@@ -489,9 +492,17 @@ def export_plan(spec, base, output):
         write(output, "body-plan.json", indent2_json_file_bytes({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
 
 
+def output_head_tensor(plan):
+    if "output_head_tensor" in plan:
+        return plan["output_head_tensor"]
+    if plan.get("source_keys", {}).get("lm_head") == "lm_head.weight":
+        return "lm_head.weight"
+    return None
+
+
 def is_output_head(info, plan):
     roles = info.get("source_roles") or info["roles"]
-    return len(roles) == 1 and roles[0]["tensor"] == plan.get("output_head_tensor", "lm_head.weight")
+    return len(roles) == 1 and roles[0]["tensor"] == output_head_tensor(plan)
 
 
 _EAGER_SHAPE = re.compile(r"M([1-9][0-9]*):N([1-9][0-9]*):K([1-9][0-9]*)")

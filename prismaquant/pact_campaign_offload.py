@@ -220,14 +220,17 @@ def export_arm(spec, base, output):
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import measured_environment
     from .pact_campaign_io import qualified_image
+    from .pact_campaign_plan import output_head_tensor
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
     plan = read_pin(base,spec["plan_inputs"])
     measured_environment(plan, spec, "serving")
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
-    if plan.get("environment"):
+    head = output_head_tensor(plan)
+    if head or plan.get("environment"):
         qualified_image(plan, spec["image"])
+    head_image = spec["image"] if head else None
     table = read_pin(base,spec["catalog"])
     require(table["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different shared wire catalog")
     require(table["source_files"]["sha256"] == spec["source_files"]["sha256"], "different catalog source")
@@ -240,7 +243,6 @@ def export_arm(spec, base, output):
     source = Path(spec["body_source"] if plan["shared_files"] else plan["model"])
     plan_path = output / ("body-plan.json" if plan["shared_files"] else "plan.json")
     checkpoint = output / "checkpoint"
-    head_image = spec.get("image") if plan.get("output_head_tensor") else None
     cache_path = Path(spec["source_digest_cache"])
     cache_path.mkdir(exist_ok=True, parents=True)
     source_cache = SourceDigestCache(cache_path,source=source)

@@ -5,7 +5,7 @@ from pathlib import Path
 from .activation_operators import grid_activation_contract, requires_input_global_scale
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
-from .pact_campaign_plan import producer_blocks
+from .pact_campaign_plan import output_head_tensor, producer_blocks
 from .pact_campaign_io import qualified_image, role_digest, wire_roles
 
 
@@ -96,7 +96,7 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
                 rows[key] = handle.get_slice(key).get_shape()[0]
         owner = plan["producer_modules"][block["module"]]
         parts = _dense_partitions(model, owner, plan["runtime_modules"][block["module"]], rows,
-                                 head_tensor=plan.get("output_head_tensor", "lm_head.weight"))
+                                 head_tensor=output_head_tensor(plan))
         for part in parts:
             require(not part.padding_rows, f"{owner} needs padded source wires")
             partitions[part.tensor].append(part)

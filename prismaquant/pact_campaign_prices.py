@@ -18,6 +18,14 @@ def frame_identity(info, scales):
     return dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=scales)
 
 
+def priced_frame_identities(priced, modules):
+    identities = {}
+    for name, info in modules.items():
+        frame = priced["frames"][f"{info['format']}/{name}"]
+        identities[name] = {key: frame[key] for key in ("roles_sha256", "operative_scales")}
+    return identities
+
+
 def bind_static_costs(info, units, costs, scale_ref, scales):
     if scales is None:
         return
@@ -136,11 +144,12 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     synchronous = evidence("synchronous_isolated") if "synchronous_isolated" in ev else None
     require(synchronous is not None or degree == 1 and not planned, "missing synchronous isolated draws")
     times = defaultdict(list)
+    head_plan = {"output_head_tensor": "lm_head.weight"} if historical else inputs
     for (arm, rank), census_key in sorted(wanted.items()):
         census = evidence(census_key)
         manifest = evidence(f"manifest/{arm}")
         modules = manifest["modules"] if historical else deployed(inputs, topo_doc, manifest)[0]
-        head = next((name for name, info in modules.items() if is_output_head(info, inputs)), None)
+        head = next((name for name, info in modules.items() if is_output_head(info, head_plan)), None)
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
                 and set(modules) == set(order) | pinned.keys(), f"manifest or census differs for {arm}")

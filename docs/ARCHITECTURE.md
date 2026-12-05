@@ -25293,9 +25293,9 @@ Export requires the quantized head weight and scale before it writes the serving
 The exporter refuses duplicate aliases and uses `ignore` for a head kept at source precision.
 LFM2-MoE always ties its head. DeepSeek V4 and V4.1
 omit the head's quantization config. On Tessera, the pinned producer checks
-the complete tensor inventory. The menu checks the global vocabulary for
-padding and checks the row shard at the assignment's TP degree against the
-pinned runtime contract. Candidate and final allowability use the producer's
+the complete tensor inventory. The menu checks producer admission for each
+head candidate's activation contract, geometry, TP degree, and serving target.
+Candidate and final allowability use the producer's
 vocabulary-parallel row count for the checkpoint head, including when the
 recipe names a serving alias. The format must match a qualified cell.
 One recipe reader reconciles the container, TP degree, and Tessera scope in
@@ -25904,11 +25904,12 @@ alias in `candidate_formats` or `fixed_wire_manifest` selects the exact
 checkpoint tensor. Decoder roles and modules can also end in `.lm_head`.
 If both fields declare the output head, they must use the same alias and format.
 Tessera maps the selected tensor to a `ParallelLMHead` in the construction census.
-The planner uses the producer's dense admission and vocabulary geometry checks
-for BF16, FP8, and NVFP4 at the requested TP degree.
-An image-bound head export writes one Tessera partition and merges it into
-the checkpoint. This supplies the serving image to Tessera's head admission
-check and binds the image in the export receipt.
+The planner requires producer admission and PrismaQuant's decode and batch
+cell evidence for the serving image and activation contract.
+A cached head export requires an architecture-qualified serving image and
+binds it and the TP degree in the Tessera export manifest.
+If the plan omits `output_head_tensor`, the exact legacy `source_keys` entry
+`"lm_head": "lm_head.weight"` identifies the head. An explicit null declares no head.
 Head campaigns use canonical candidate names for the exact control across
 variable blocks and fixed Tessera frames. The plan checks whether mixed
 family counts can fit both a blocked and an alternating placement. For each
@@ -25917,13 +25918,16 @@ with the same counts in the pinned execution order.
 Stage 2 records a lone variable block so Stage 3 can price it with zero edges.
 Stage 3 sums the measured fixed frame bytes and checks any declared total.
 A whole trial includes the selected head. A prefix trial ends at its cut.
-With one generated token per request, the sampled head launch has one row
-per prompt. Body launches use the total prompt tokens. Stage 3 qualifies
+Stage 2 requires a dense launch for the sampled head. With one generated token
+per request, the launch has one row per prompt. Body launches use the total
+prompt tokens. Stage 3 qualifies
 launches with those row counts on every rank. Stage 4 records the sampled
 head's dense dispatch kind in the workload evidence. It checks each
 full-vocabulary logits chunk against the sampled head launch for its rank and row count.
 For unmeasured row counts it checks the pinned Tessera cell.
-The served record includes those dispatches. Stage 5 repeats both checks with the same verified contract.
+Stage 4 seals the priced role and operative activation scale identities in
+the workload evidence. Stage 5 checks the dispatch and frame evidence for
+each control and PACT point before selection.
 
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins

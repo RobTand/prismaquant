@@ -42,7 +42,9 @@ def require_forward_geometry(rows, modules, prompts, plan):
     for row in rows:
         for name, record in row["records"].items():
             info = modules[name]
-            require_launch_geometry(name, info, record, len(prompts) if is_output_head(info, plan) else tokens)
+            head = is_output_head(info, plan)
+            require(not head or record.get("kind") == "dense", f"wrong native launch kind for output head {name}")
+            require_launch_geometry(name, info, record, len(prompts) if head else tokens)
 
 
 def serving_identity(plan, image):
