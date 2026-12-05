@@ -26123,8 +26123,8 @@ SHA-256 fields are lowercase hex digests of the exact file bytes.
 | `manifests/serving.json` | `prismaquant.pact_checkpoint_catalog.serving.v1` | Common `config`, `quantization` and `manifest` templates. `shards` maps filenames to `{tensors, payload_bytes, passthrough_bytes, modules, groups}`. This larger file is necessary only to build a custom loader view. |
 
 The 232-block Qwen4 CPU fixture serializes 224 tier records.
-Its selector reads 87,876 bytes of `manifests/index.json` and 170,745 bytes
-of `sensitivity.json`, for 258,621 bytes total. The native Blackwell
+Its selector reads 87,876 bytes of `manifests/index.json` and 170,764 bytes
+of `sensitivity.json`, for 258,640 bytes total. The native Blackwell
 minimum vision tier has a 2,864,873-byte weight index and a 16,516,062-byte
 serving manifest. The native Universal minimum vision tier has a
 2,864,873-byte weight index and a 16,483,845-byte serving manifest.
@@ -26133,10 +26133,9 @@ and role records. The selector does not read the native loader files.
 
 The x86 CPU check ran `python3 -m prismaquant.pact_checkpoint_catalog OUT select
 --vram-budget 80 --edition EDITION` in 31 new processes per edition.
-The longest Blackwell run took 82.12 ms. The longest Universal run took 85.55 ms.
-Flux job `f6aM46K3K1h` records the timings and import profile in
-`/mnt/shared/flux-jobs/pq5869-r4-head-i9wtyfyp/`.
-The baseline import profile is in `/mnt/shared/flux-jobs/pq5869-r4-before-qwzvGwMQ/`.
+The longest Blackwell run took 71.78 ms. The longest Universal run took 81.43 ms.
+Flux job `f6aaFVQurzb` records both revisions' timings, profiles and CPU load in
+`/mnt/shared/flux-jobs/pq5869-r4fix-latency-PksnT0ep/`.
 
 Each edition's frontier is an array of
 `[resident_bytes, loss_ticks, packed_format_indices]`, ordered by increasing

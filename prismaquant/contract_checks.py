@@ -59,6 +59,7 @@ def strict_json_loads(
 
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
+_ASCII_CONTROL = re.compile(r"[\x00-\x1f]")
 # Bazel canonical repository names use +, including rules_python++python+pq.
 _PATH_COMPONENT = re.compile(r"[A-Za-z0-9._+-]+\Z")
 
@@ -121,7 +122,7 @@ class Contract:
         """A non-empty string with no padding or control characters."""
         if type(value) is not str or not value:
             self.fail(f"{where} must be a non-empty string")
-        if value != value.strip() or any(ord(char) < 32 for char in value):
+        if value != value.strip() or _ASCII_CONTROL.search(value):
             self.fail(f"{where} contains whitespace padding or control characters")
         if pattern is not None and pattern.fullmatch(value) is None:
             self.fail(f"{where} has an invalid value")
