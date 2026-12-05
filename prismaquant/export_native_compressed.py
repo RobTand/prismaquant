@@ -2489,18 +2489,23 @@ def materialize_tensors_streaming(
     unmapped_keys: list[str] = []
 
     # ----- 2. Head / embed / norm / lm_head / rotary passthrough -----
-    # These are resident on `device` already. Emit as source-dtype
-    # passthrough UNLESS `lm_head` (or similar) is explicitly in the
-    # assignment.
+    # Emit resident tensors at source precision unless the recipe assigns
+    # their Linear weight or the output head to a quantized format.
     t_head = time.time()
     head_key = _native_head_key(assignment, profile)
     head_ignored = any(is_lm_head_name(name, profile) for name in bf16_passthrough)
 
     def _emit_head_param(full_qname: str, param: nn.Parameter):
-        is_output_head = full_qname.endswith(".weight") and is_lm_head_name(
-            profile.live_to_recipe_name(full_qname), profile)
-        fmt = (_native_render_codec.canonical_export_format(assignment[head_key])
-               if is_output_head and head_key is not None and not head_ignored else "BF16")
+        key = None
+        live_name, _, attr = full_qname.rpartition(".")
+        if attr == "weight":
+            recipe_name = profile.live_to_recipe_name(live_name)
+            if is_lm_head_name(recipe_name, profile):
+                key = None if head_ignored else head_key
+            elif recipe_name in assignment and isinstance(model.get_submodule(live_name), nn.Linear):
+                key = recipe_name
+        fmt = _native_render_codec.canonical_export_format(
+            assignment.get(key, "BF16") if key not in bf16_passthrough else "BF16")
         if fmt == "FP8_SOURCE":
             raise NotImplementedError(
                 f"[export-stream] FP8_SOURCE not wired for head params "
@@ -2511,14 +2516,17 @@ def materialize_tensors_streaming(
                 f"head weights, add the passthrough path here.")
         if fmt != "BF16":
             compressed = _pack_production_cached_2d(
-                head_key, fmt, nvfp4_global_real_override=None, device=device,
+                key, fmt, nvfp4_global_real_override=None, device=device,
             )
             if compressed is None:
                 compressed = _native_render_codec.quantize_2d(
                     param.detach().float(), fmt,
                     nvfp4_global_real_override=None,
-                    linear_name=head_key,
-                 cached_activations=(_CACHED_ACTIVATIONS.get(head_key) if _CACHED_ACTIVATIONS is not None else None), input_global_scale_override=_native_render_codec.resolve_nvfp4_input_global_scale(target=head_key, calibrated_scales=_INPUT_GLOBAL_SCALES), levers=_export_render_options())
+                    linear_name=key,
+                    cached_activations=(_CACHED_ACTIVATIONS.get(key) if _CACHED_ACTIVATIONS is not None else None),
+                    input_global_scale_override=_native_render_codec.resolve_nvfp4_input_global_scale(target=key, calibrated_scales=_INPUT_GLOBAL_SCALES),
+                    levers=_export_render_options(),
+                )
             for suffix, t in compressed.items():
                 out_key = _compressed_tensor_key(full_qname.removesuffix(".weight"), suffix)
                 out[out_key] = t.cpu()
@@ -5076,9 +5084,9 @@ def _main_impl(argv: Sequence[str] | None = None):
     print(f"[export-stream] recipe: {len(assignment)} entries  mix={dict(fmts)}",
           flush=True)
 
-    if head_key is not None and assignment[head_key] != "BF16":
-        if assignment[head_key] not in native_output_head_formats(args.model, profile):
-            raise ValueError(f"output head has no compressed-tensors serving route: {head_key}={assignment[head_key]}")
+    if (head_key is not None and assignment[head_key] != "BF16"
+            and assignment[head_key] not in native_output_head_formats(args.model, profile)):
+        raise ValueError(f"output head has no compressed-tensors serving route: {head_key}={assignment[head_key]}")
     config_assignment, config_bf16_passthrough, fp8_source_overrides = (
         _fp8_source_config_overlay(
             args.model,

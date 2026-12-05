@@ -150,6 +150,16 @@ class Gemma4Profile(ModelProfile):
             )
         return {"shared_kv_states": {int(source_idx): kv}}
 
+    def head_resident_extra_prefixes(self, root) -> list[str]:
+        base = getattr(root, "model", root)
+        prefix = "model." if base is not root else ""
+        if hasattr(base, "language_model"):
+            base = base.language_model
+            prefix += "language_model."
+        return [f"{prefix}{name}." for name in (
+            "embed_tokens_per_layer", "per_layer_model_projection", "per_layer_projection_norm",
+        ) if getattr(base, name, None) is not None]
+
     def export_tensor_name(self, model_qname: str) -> str:
         """Keep body/expert export keys in recipe form.
 

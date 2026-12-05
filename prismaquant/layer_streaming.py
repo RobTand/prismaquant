@@ -3227,7 +3227,4 @@ def _head_prefixes(root: nn.Module, base_prefix: str) -> list[str]:
             prefixes.append(f"{p}hc_head.")
         elif hasattr(root, "hc_head"):
             prefixes.append("hc_head.")
-    # Some models put per-layer embeddings inputs (layer_scalar on Gemma 4,
-    # per_layer_embeddings on multimodal umbrellas) at top level too —
-    # not relevant to causal LM text-only path; skip.
     return prefixes

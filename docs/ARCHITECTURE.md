@@ -32979,6 +32979,12 @@ use this lookup to share one pin per projection across both spellings.
 Both production cache builders use these names for explicit skip lists.
 An explicit empty list clears the skips. A declared fused runtime owner
 inherits a pin when each of its source members is pinned.
+Native export resolves pins and classifies visual and MTP module ownership
+before it checks the production cache. The tensor writer and the config
+writer use the resulting assignment. Immutable MTP tensors keep their
+source dtype. Gemma 4 keeps its per-layer input embedding, projection,
+and projection norm resident with the head. Export can quantize the
+projection when the effective recipe assigns it a quantized format.
 
 Two implementation facts are load-bearing and measured (torch 2.11):
 `data_ptr()` is 0 for every meta storage, so identity keys on the

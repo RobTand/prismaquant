@@ -192,7 +192,7 @@ def test_qwen_vl_export_keeps_visual_embedding_and_mtp_norm(tmp_path, monkeypatc
 
 
 @pytest.fixture
-def untied_gemma4_source(tmp_path, monkeypatch):
+def untied_gemma4_source(tmp_path, monkeypatch, request):
     from safetensors.torch import save_file
     from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 
@@ -202,7 +202,8 @@ def untied_gemma4_source(tmp_path, monkeypatch):
     src.mkdir()
     cfg = Gemma4TextConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
                            num_attention_heads=2, num_key_value_heads=1, head_dim=16, global_head_dim=16,
-                           hidden_size_per_layer_input=0, layer_types=["full_attention"],
+                           hidden_size_per_layer_input=getattr(request, "param", 0),
+                           vocab_size_per_layer_input=64, layer_types=["full_attention"],
                            tie_word_embeddings=False)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(1)
@@ -212,6 +213,9 @@ def untied_gemma4_source(tmp_path, monkeypatch):
         v.detach().to(torch.bfloat16).contiguous().clone()
         for k, v in model.state_dict().items()
     }
+    if cfg.hidden_size_per_layer_input:
+        tensors["model.language_model.per_layer_projection_norm.weight"] = torch.full(
+            (cfg.hidden_size_per_layer_input,), 0.123456, dtype=torch.float32)
     head_weight = torch.ones_like(tensors.pop("lm_head.weight"))
     (src / "config.json").write_text(json.dumps({
         "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
@@ -229,6 +233,33 @@ def untied_gemma4_source(tmp_path, monkeypatch):
         return src, head_weight
 
     return write
+
+
+@pytest.mark.parametrize("untied_gemma4_source", [128], indirect=True)
+def test_gemma4_exports_per_layer_input_head(tmp_path, untied_gemma4_source):
+    from safetensors.torch import load_file
+
+    src, _ = untied_gemma4_source("lm_head")
+    source = load_file(src / "model.safetensors")
+    recipe, out = tmp_path / "recipe.json", tmp_path / "export"
+    projection = "model.per_layer_model_projection"
+    immutable = ("model.embed_tokens_per_layer", "model.per_layer_projection_norm")
+    recipe.write_text(json.dumps(dict.fromkeys((projection, *immutable), "FP8_E4M3")))
+    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+    written = load_file(out / "model.safetensors")
+    quant = json.loads((out / "config.json").read_text())["quantization_config"]
+    assert {t for group in quant["config_groups"].values() for t in group["targets"]} == {
+        "re:^language_model[.]model[.]per_layer_model_projection$",
+    }
+    for name, exported in zip(immutable, ("model.embed_tokens_per_layer", "model.language_model.per_layer_projection_norm")):
+        original = source[name.replace("model.", "model.language_model.", 1) + ".weight"]
+        actual = written[exported + ".weight"]
+        assert actual.dtype == original.dtype
+        assert torch.equal(actual.view(torch.uint8), original.view(torch.uint8))
+        assert exported + ".weight_scale" not in written
+    disk_projection = "model.language_model.per_layer_model_projection"
+    assert written[disk_projection + ".weight"].dtype == torch.float8_e4m3fn
+    assert disk_projection + ".weight_scale" in written
 
 
 @pytest.mark.parametrize("head,fmt,ignore,source_head,cache_heads", [
