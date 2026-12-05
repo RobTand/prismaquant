@@ -89,58 +89,100 @@ class _ShardSlice:
         return self._read(index)
 
 
-def _compact_slice_offsets(index, shape, strides, output_shape):
-    """Compute advanced-index offsets from the selected coordinates."""
+def _normalize_slice_index(index):
+    """Normalize a PyTorch slice index once for both meta layout and offset calculation."""
     import numpy as np
 
-    parts = index if isinstance(index, tuple) else (index,)
+    if isinstance(index, tuple):
+        parts = index
+    elif isinstance(index, list) and any(
+        isinstance(item, (slice, list, tuple, range, np.ndarray, torch.Tensor))
+        or item is None or item is Ellipsis
+        for item in index
+    ):
+        parts = tuple(index)
+    else:
+        parts = (index,)
+
+    normalized = []
+    for part in parts:
+        if isinstance(part, (list, tuple, range, np.ndarray, bool)):
+            tensor = torch.as_tensor(part, device="cpu")
+            if isinstance(part, (list, tuple)) and tensor.numel() == 0 and tensor.dtype.is_floating_point:
+                tensor = tensor.to(dtype=torch.long)
+            part = tensor
+        elif torch.is_tensor(part) and part.device.type != "cpu":
+            part = part.cpu()
+        normalized.append(part)
+    return tuple(normalized)
+
+
+def _compact_slice_offsets(parts, shape, strides, output_shape):
+    """Validate index bounds in O(1) extra memory and compute offsets for non-empty slices."""
     components = []
     for part in parts:
-        if isinstance(part, (list, tuple, range, np.ndarray, torch.Tensor, bool)):
-            part = torch.as_tensor(part).cpu()
-            if part.dtype in (torch.bool, torch.uint8) and part.ndim:
-                components.extend(part.nonzero(as_tuple=True))
-                continue
+        if torch.is_tensor(part) and part.dtype in (torch.bool, torch.uint8) and part.ndim:
+            components.extend(part.nonzero(as_tuple=True))
+            continue
         components.append(part)
     used = sum(part is not None and part is not Ellipsis and
-               not (torch.is_tensor(part) and part.ndim == 0 and part.dtype == torch.bool)
+               not (torch.is_tensor(part) and part.ndim == 0 and part.dtype in (torch.bool, torch.uint8))
                for part in components)
-    axes = iter(zip(shape, strides, strict=True))
-    compact, offsets, keys = [], [], []
     if not any(part is Ellipsis for part in components):
         components.append(Ellipsis)
+
+    # Validate bounds before deciding whether an empty output can skip coordinate construction.
+    empty = any(dim == 0 for dim in output_shape)
+    axes = iter(zip(shape, strides, strict=True))
+    compact, offsets, keys = [], [], []
     for part in components:
         if part is Ellipsis:
             for _ in range(len(shape) - used):
                 size, stride = next(axes)
-                compact.append(size)
-                offsets.append((range(size), stride))
-                keys.append(slice(None))
+                if not empty:
+                    compact.append(size)
+                    offsets.append((range(size), stride))
+                    keys.append(slice(None))
         elif part is None:
-            keys.append(None)
-        elif torch.is_tensor(part) and part.ndim == 0 and part.dtype == torch.bool:
-            compact.append(1)
-            offsets.append(((0,), 0))
-            keys.append([0] if part.item() else [])
+            if not empty:
+                keys.append(None)
+        elif torch.is_tensor(part) and part.ndim == 0 and part.dtype in (torch.bool, torch.uint8):
+            if not empty:
+                compact.append(1)
+                offsets.append(((0,), 0))
+                keys.append([0] if bool(part.item()) else [])
         else:
             size, stride = next(axes)
-            axis = range(size)
             if isinstance(part, slice):
-                values, key = axis[part], slice(None)
+                if not empty:
+                    values, key = range(size)[part], slice(None)
             elif torch.is_tensor(part) and part.ndim:
-                values = [axis[integer_index(point)] for point in part.flatten().tolist()]
-                key = torch.tensor(range(len(values)), dtype=torch.long).reshape(part.shape)
+                if part.numel():
+                    lo, hi = int(part.amin().item()), int(part.amax().item())
+                    if lo < -size or hi >= size:
+                        raise IndexError(f"index out of bounds for dimension with size {size}")
+                if not empty:
+                    flat = part.reshape(-1).to(dtype=torch.long)
+                    values = torch.where(flat < 0, flat + size, flat)
+                    key = torch.arange(values.numel(), dtype=torch.long).reshape(part.shape)
             else:
-                values, key = (axis[integer_index(part)],), 0
-            compact.append(len(values))
-            offsets.append((values, stride))
-            keys.append(key)
+                point = integer_index(part)
+                if point < -size or point >= size:
+                    raise IndexError(f"index {point} is out of bounds for dimension with size {size}")
+                if not empty:
+                    values, key = (point + size if point < 0 else point,), 0
+            if not empty:
+                compact.append(len(values))
+                offsets.append((values, stride))
+                keys.append(key)
 
-    positions = torch.zeros(output_shape, dtype=torch.long)
-    if positions.numel():
+    if empty:
+        return None
+    with torch.no_grad():
+        positions = torch.zeros(output_shape, dtype=torch.long)
         for axis, (values, stride) in enumerate(offsets):
             if stride:
-                grid = torch.as_tensor(values, dtype=torch.long).reshape(
+                grid = (values if torch.is_tensor(values) else torch.as_tensor(values, dtype=torch.long)).reshape(
                     (1,) * axis + (len(values),) + (1,) * (len(compact) - axis - 1))
                 positions.add_(grid.expand(compact)[tuple(keys)], alpha=stride)
     return positions.numpy()
@@ -250,10 +292,11 @@ class DescriptorShardReader:
                 if raw else torch.empty(shape, dtype=dtype))
 
     def _read_owned_slice(self, name, index, start, end, width, shape):
+        parts = _normalize_slice_index(index)
         # Inference tensors omit the view metadata used to resolve basic indices.
         with torch.inference_mode(False):
             layout = torch.empty(shape, dtype=torch.uint8, device="meta")
-            selected = layout[index]
+            selected = layout[parts]
         if selected._base is not None and selected.is_contiguous():
             begin = selected.storage_offset() * width
             raw = bytearray(selected.numel() * width)
@@ -270,23 +313,32 @@ class DescriptorShardReader:
             import numpy as np
 
             if selected._base is not None:
-                positions = np.full(selected.shape, selected.storage_offset(), dtype=np.int64)
-                for axis, (size, stride) in enumerate(zip(selected.shape, selected.stride(), strict=True)):
-                    positions += (np.arange(size) * stride).reshape(
-                        (1,) * axis + (size,) + (1,) * (selected.ndim - axis - 1))
+                if selected.numel() == 0:
+                    positions = None
+                else:
+                    positions = np.full(selected.shape, selected.storage_offset(), dtype=np.int64)
+                    for axis, (size, stride) in enumerate(zip(selected.shape, selected.stride(), strict=True)):
+                        positions += (np.arange(size) * stride).reshape(
+                            (1,) * axis + (size,) + (1,) * (selected.ndim - axis - 1))
             else:
-                positions = _compact_slice_offsets(index, shape, layout.stride(), selected.shape)
-            positions = positions.ravel()
-            order = positions.argsort()
-            positions = positions[order]
-            raw = bytearray(len(positions) * width)
-            output = np.frombuffer(raw, dtype=np.uint8).reshape(-1, width)
+                positions = _compact_slice_offsets(parts, shape, layout.stride(), selected.shape)
+            if positions is None:
+                raw = bytearray()
 
-            def copy_chunk(chunk, offset):
-                begin = offset // width
-                lo, hi = positions.searchsorted((begin, begin + len(chunk) // width))
-                block = np.frombuffer(chunk, dtype=np.uint8).reshape(-1, width)
-                output[order[lo:hi]] = block[positions[lo:hi] - begin]
+                def copy_chunk(_chunk, _offset):
+                    pass
+            else:
+                positions = positions.ravel()
+                order = positions.argsort()
+                positions = positions[order]
+                raw = bytearray(len(positions) * width)
+                output = np.frombuffer(raw, dtype=np.uint8).reshape(-1, width)
+
+                def copy_chunk(chunk, offset):
+                    begin = offset // width
+                    lo, hi = positions.searchsorted((begin, begin + len(chunk) // width))
+                    block = np.frombuffer(chunk, dtype=np.uint8).reshape(-1, width)
+                    output[order[lo:hi]] = block[positions[lo:hi] - begin]
 
         scratch = memoryview(bytearray(min(end - start, (SOURCE_SLICE_BLOCK_BYTES // width) * width)))
 

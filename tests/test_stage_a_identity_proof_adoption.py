@@ -177,6 +177,31 @@ def test_pinned_custom_reader_verifies_header_for_metadata(pinned_shard, operati
     print(f'{operation=} header_verified=72 payload_hashed=0')
 
 
+def test_custom_reader_without_header_proof_fails_closed_for_known_header(pinned_shard):
+    from prismaquant.mapped_weights import DescriptorShardReader
+
+    class Adapter:
+        def __init__(self, fd, **kwargs):
+            self.reader = DescriptorShardReader(fd, **kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.reader.__exit__(*exc)
+
+        def keys(self):
+            return self.reader.keys()
+
+    path, owner = pinned_shard
+    with pytest.raises(RuntimeError, match='cannot prove header digest'):
+        with owner.safe_open(Adapter, path, framework='pt') as reader:
+            reader.keys()
+    for op in (owner.receipt, owner.close):
+        with pytest.raises(RuntimeError, match='verification failed'):
+            op()
+
+
 def test_strict_completion_refuses_untouched_adopted_shard(monkeypatch, pinned_shard):
     from prismaquant import staged_tier_policy
 

@@ -442,14 +442,16 @@ class CaptureSourceAuthentication:
     descriptor/producer/stat contract; it does not qualify immutable source
     material. Automatic campaigns refuse until an enforced original-generation
     provider is qualified (Refs #2010). No sealed roster exists to compare
-    against, so the first
-    payload read of a file hashes all of it through the held descriptor and
-    records the digest; a declared producer digest is compared through the
-    central seal policy. The hash leaves the
-    file's clean pages cached for subsequent tensor reads; kernel reclamation
-    can still cause physical rereads. :meth:`release_retained_pages` drops a file's pages
-    after its last consumer, and :meth:`authenticate_complete_source` hashes
-    the files the capture never read.
+    against, so the first payload read of a file binds the source by hashing
+    it through the held descriptor — or through verified whole-file staged
+    extents under strict tier policy — and records the digest; a declared
+    producer digest is compared through the central seal policy. Held-descriptor
+    hashing leaves clean pages cached for subsequent tensor reads; kernel
+    reclamation can still cause physical rereads. :meth:`release_retained_pages`
+    drops a file's pages after its last consumer, and
+    :meth:`authenticate_complete_source` finishes every authorized file that
+    still lacks a complete digest (requiring whole-file staged verification
+    under strict tier policy).
     """
 
     def __init__(self, root, identity, producer_source, *, manifest_sha256,
@@ -1550,7 +1552,8 @@ class _CaptureSourceSafeOpen:
             if self.staged is not None:
                 with self.state['lock']:
                     self.staged(self.state['sha256'] or owner._expected.get(self.name),
-                                self._record_staged_verification, self._record_staged_header)
+                                self._record_staged_verification, self._record_staged_header,
+                                expected_size=self.state['before'].st_size)
             owner._check_file(self.name, self.state)
         except BaseException as error:
             self.__exit__(type(error), error, error.__traceback__)
@@ -1617,6 +1620,8 @@ class _CaptureSourceSafeOpen:
     def _record_staged_verification(self, digest, size, *, whole):
         with self.state['lock']:
             self.owner._check_file(self.name, self.state)
+            if whole and size != self.state['before'].st_size:
+                raise RuntimeError(f'{self.name}: staged whole-file size differs from held source')
             self.owner._verify_content(self.name, self.state, digest, self.state['sha256'] or digest, size)
             if whole or self.state['sha256'] is None:
                 self.state.update(sha256=digest, sha256_source=(
@@ -1628,12 +1633,16 @@ class _CaptureSourceSafeOpen:
             self.owner._verify_content(self.name, self.state, digest, expected, 0)
             self.header_verified = True
 
-    def _verify_header(self, *, required=False):
+    def _verify_header(self, *, required=False, require_proof=False):
         if self.header_verified or not (required or 'header_sha256' in self.state):
             return
         proof = getattr(self.handle, 'header_digest', None)
         with self.state['lock']:
-            if not self.header_verified and proof is not None:
+            if not self.header_verified:
+                if proof is None:
+                    if required or require_proof:
+                        raise RuntimeError(f'{self.name}: source reader cannot prove header digest')
+                    return
                 digest, count = proof
                 self.owner._verify_content(self.name, self.state, digest,
                                            self.state.get('header_sha256'), count)
@@ -1673,7 +1682,7 @@ class _CaptureSourceSafeOpen:
     def _header_metadata(self, operation, *args, target=None):
         self._require_entered()
         with self.owner._verifying():
-            self._verify_header()
+            self._verify_header(require_proof=True)
             return getattr(self.handle if target is None else target, operation)(*args)
 
     def _read_tensor(self, read, *args, sliced=False):

@@ -463,3 +463,30 @@ def test_second_staged_lease_checks_header_without_reading_payload(tmp_path, mon
     assert second - first == resolver.report()["bytes_from_stage"] - len(raw) == 72
     assert sum(pool_reads) == resolver.report()["bytes_from_pool"] == 0
     print(f"{recording=} staged_header_verified={second - first} pool_bytes=0")
+
+
+@pytest.mark.parametrize("first_read", [False, True], ids=["completion_only", "read_then_completion"])
+def test_stale_staged_shard_size_is_refused_on_read_and_completion(tmp_path, monkeypatch, first_read):
+    from staged_native_fixtures import bind, publish_inputs
+    from prismaquant import layer_streaming, staged_tier_policy
+    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+
+    model = tmp_path / "model"
+    model.mkdir()
+    path = model / "model.safetensors"
+    save_file({"w": torch.arange(64).float()}, path)
+    binding = publish_inputs(tmp_path, [path])
+    save_file({"w": torch.arange(128).float()}, path)
+    resolver = bind(monkeypatch, binding)
+    pool_reads = _observe_pool_reads(monkeypatch, path)
+    owner = CaptureSourceAuthentication.recording(model, {})
+    with pytest.raises((RuntimeError, staged_tier_policy.TierPolicyRefused)):
+        with owner:
+            if first_read:
+                with layer_streaming._source_safe_open(path, source_authentication=owner, framework="pt") as reader:
+                    reader.get_tensor("w")
+            owner.authenticate_complete_source()
+    for op in (owner.receipt, owner.close):
+        with pytest.raises(RuntimeError, match="verification failed"):
+            op()
+    assert sum(pool_reads) == resolver.report()["bytes_from_pool"] == 0

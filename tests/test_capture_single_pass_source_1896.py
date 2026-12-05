@@ -327,6 +327,48 @@ def test_scalar_slice_verifies_64_mib_with_bounded_cpu_memory(tmp_path, monkeypa
     print(f'{selection=} {inference=} {python_peak=} {native_bytes=} verified={size}')
 
 
+def test_slice_matches_torch_for_byte_mask_bool_list_nested_list_and_empty_index(tmp_path):
+    import tracemalloc
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    weights = torch.arange(60, dtype=torch.float32).reshape(3, 4, 5)
+    shard = tmp_path / 'slices.safetensors'
+    save_file({'w': weights, 'empty': torch.empty((1, 0), dtype=torch.float32)}, shard)
+    identity = {'source_files': {shard.name: _digest(shard)}, 'census_sha256': '0' * 64}
+    cases = (
+        torch.tensor(1, dtype=torch.uint8),
+        torch.tensor(0, dtype=torch.uint8),
+        [True, False, True],
+        [[0, 2], [1, 2]],
+        [],
+    )
+    with cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None) as owner:
+        with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            for inference in (False, True):
+                with torch.inference_mode(inference):
+                    for index in cases:
+                        assert torch.equal(reader.get_slice('w')[index], weights[index])
+            idx = torch.zeros(131072, dtype=torch.long)
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU],
+                                        profile_memory=True) as profile:
+                tracemalloc.start()
+                try:
+                    empty_out = reader.get_slice('empty')[idx]
+                    _, py_peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+            native_bytes = sum(max(0, e.self_cpu_memory_usage) for e in profile.events())
+            assert list(empty_out.shape) == [131072, 0]
+            assert py_peak + native_bytes <= 64 * 1024
+    bad_owner = cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None)
+    with pytest.raises(IndexError):
+        with bad_owner.safe_open(safe_open, shard, framework='pt') as reader:
+            reader.get_slice('empty')[torch.tensor([1], dtype=torch.long)]
+    with pytest.raises(RuntimeError, match='verification failed'):
+        bad_owner.close()
+
+
 @pytest.mark.parametrize('operation', ['get_shape', 'get_dtype'])
 def test_open_slice_checks_header_after_another_lease_proves_it(tmp_path, monkeypatch, operation):
     from safetensors import safe_open

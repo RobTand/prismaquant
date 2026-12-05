@@ -18214,12 +18214,14 @@ whole-file hash. A rebuild omits indexes for reused file digests. The
 declared SHA-256 of the proof file binds the index for #1497 adoption.
 The tensor roster must match the checkpoint index for each shard. If a
 usable index is absent, the first mutable tensor read makes one live pass.
-Built-in and custom descriptor readers, including G3, check any known header
-digest before they return metadata. Slices check shape and dtype against a
-digest that a concurrent lease can establish after slice creation.
+Built-in, G3, and staged descriptor readers check any known header digest
+before they return metadata; custom readers that do not expose a header
+digest fail closed when a known header digest exists. Slices check shape
+and dtype against a digest that a concurrent lease can establish after
+slice creation.
 
-The strict SSD reader binds each extent to the source digest and verifies
-the staged descriptor's bytes. Metadata reads check dedicated header extents
+The strict SSD reader binds each extent to the source digest and held
+source length and verifies the staged descriptor's bytes. Metadata reads check dedicated header extents
 against their declared digests. A shared extent's first tensor read verifies
 and indexes that extent, including its header bytes. Later leases check the
 header against the verified digest held by the owner. The reader checks later

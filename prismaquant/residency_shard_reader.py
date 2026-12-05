@@ -231,12 +231,14 @@ class StagedShardReader:
         self._extent_indexes = {}
         self._extent_headers = {}
         self._expected_source_sha256 = None
+        self._expected_source_size = None
         self._verified_extent = None
         self._verified_header = None
         self._header_digest = None
 
-    def bind_capture_source(self, expected_sha256, verified_extent, verified_header):
+    def bind_capture_source(self, expected_sha256, verified_extent, verified_header, *, expected_size=None):
         self._expected_source_sha256 = expected_sha256
+        self._expected_source_size = expected_size
         self._verified_extent = verified_extent
         self._verified_header = verified_header
 
@@ -344,6 +346,8 @@ class StagedShardReader:
             if self._resolver is None:
                 raise refuse_pool_bulk_read(self._declared, 'header-not-staged')
             self._declared_size = self._resolver.source_size(self._declared)
+            if self._expected_source_size is not None and self._declared_size != self._expected_source_size:
+                raise LeaseRefused("staged source size differs from held source descriptor", kind="integrity")
             first = self._range_for(0, 8)
             prefix = self._read_staged_span(first, 0, 8)
             header_bytes = safetensors_prefix_length(
