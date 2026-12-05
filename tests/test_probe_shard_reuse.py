@@ -109,7 +109,8 @@ def test_shard_schedule_uses_profile_body_and_head_names(tmp_path, capsys):
         r"layers\.0\.",
         r"layers\.1\.",
         r"mtp\.0\.",
-        r"^head$",
+        # DeepseekV4ForCausalLM exposes live module `lm_head` for checkpoint `head.weight`.
+        r"^lm_head$",
     ]
     assert schedule.body_layer_indices() == frozenset({0, 1})
     assert "skipping MTP" not in capsys.readouterr().out

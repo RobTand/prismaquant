@@ -127,6 +127,9 @@ class DeepseekV4Profile(ModelProfile):
         # selectable-Linear inventory the byte accounting assumes.
         return r"self_attn\.(?:compressor|indexer)\."
 
+    def live_output_head_name(self) -> str:
+        return "lm_head"
+
     def checkpoint_to_live_name(self, ckpt_key: str, *,
                                 multimodal: bool = False) -> str | None:
         """DSv4-Flash checkpoint → transformers live qname.

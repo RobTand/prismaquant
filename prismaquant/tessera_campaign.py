@@ -1523,7 +1523,7 @@ def expand_menus_for_targets(weights, targets, *, mode, tp_degree,
                              parallel_kind,
                              context_by_unit: "Mapping[str, ServingContext] | None" = None,
                              family_restriction=None, structure_by_unit=None,
-                             profile=None,
+                             profile=None, head_formats=frozenset(),
                              ) -> dict[str, list]:
     """One Tessera menu per distinct shape and explicit serving context.
 
@@ -1574,6 +1574,12 @@ def expand_menus_for_targets(weights, targets, *, mode, tp_degree,
                 **({"require_unquantized_activations": True} if unquantized else {}),
             )
         menus[name] = by_shape_and_context[key]
+    if head_formats:
+        from .output_head import is_lm_head_name
+
+        for name in targets:
+            if is_lm_head_name(name, profile):
+                menus[name] = [rung for rung in menus[name] if rung.format_name in head_formats]
     return menus
 
 
@@ -1979,15 +1985,15 @@ class CampaignRoster:
 
 
 def campaign_roster(linear_names, profile, *, allow_pinned=None,
-                    pinned_roster_only: bool = False) -> CampaignRoster:
+                    pinned_roster_only: bool = False, head_admitted: bool = False) -> CampaignRoster:
     """The campaign's non-expert roster from its dense owner names (PQ #1843).
 
-    Without ``allow_pinned`` this is the roster the campaign always built:
-    every Linear except the head, the embeddings, the profile's pins and its
+    Without ``allow_pinned`` this is the ordinary campaign roster.
+    Exclude the embeddings, the profile's pins and its
     ``probe_linear_exclude_extra`` matches. ``allow_pinned`` lifts a Linear
     the profile keeps out by either rule when its name contains one of the
     tokens, with the allocator's grammar and ``token in qname`` semantics
-    (``fixed_head.parse_allow_pinned`` / ``allow_pinned_lifts_name``), so a
+    (``fixed_head.parse_allow_pinned``), so a
     census and the allocation that consumes it read one spelling. Both rules
     must yield to an explicit token: GLM keeps attention out by pin and by
     exclude-extra alike, because its construction runtime builds attention
@@ -1998,29 +2004,21 @@ def campaign_roster(linear_names, profile, *, allow_pinned=None,
     attention). A token that lifts nothing refuses, so a misspelled token
     cannot shrink the roster silently.
 
-    An explicit head token uses the existing fixed-head alias policy to lift
-    that one unit (PQ #1949). This declares a research census/capture roster,
-    not a head serving route or a joint-cost measurement. Default head
-    exclusion, profile pins and independent export admission remain unchanged.
+    A scoped producer and runtime admission controls the output head.
     """
-    from .fixed_head import (
-        allow_pinned_lifts_lm_head, is_lm_head_name, parse_allow_pinned,
-    )
+    from .fixed_head import is_lm_head_name, parse_allow_pinned
 
     tokens = parse_allow_pinned(allow_pinned)
     if pinned_roster_only and not tokens:
         raise ValueError("--pinned-roster-only requires --allow-pinned")
     extra = profile.probe_linear_exclude_extra()
-    head_tokens = tuple(token for token in tokens
-                        if allow_pinned_lifts_lm_head(profile, (token,)))
     dense, pinned, lifted, used = [], [], [], set()
     for name in linear_names:
-        if head_tokens and is_lm_head_name(name, profile):
-            used.update(head_tokens)
-            lifted.append(name)
-            dense.append(name)
+        if is_lm_head_name(name, profile):
+            if head_admitted and not pinned_roster_only:
+                dense.append(name)
             continue
-        if name.endswith("lm_head") or "embed" in name:
+        if "embed" in name:
             continue
         if profile.is_pinned_name(name) or (extra and re.search(extra, name)):
             hits = [token for token in tokens if token in name]
@@ -2747,12 +2745,12 @@ def _streamed_source_weights(runner, *, profile, dense_targets, expert_targets, 
     for name in expert_targets:
         shape, dtype, _nbytes = specs[name]
         weights[name] = torch.empty(shape, dtype=dtype, device='meta')
-    record = dict(schema="prismaquant.selected_source_weights.v1",
-        units=sorted(weights), layers=[] if preparation is None else preparation['layers'],
+    record = dict(schema="prismaquant.selected_source_weights.v1", layers=[],
+        **({'source_snapshot_policy': 'selected-tensors-v1', 'source_tensor_keys': [],
+            'nonbody_materialized': False} if snapshot_only else {}))
+    record.update(preparation or {})
+    record.update(units=sorted(weights),
         resident_bytes=required, source_forward_count=0, packed_parent_storage_retained=False,
-        **({'source_snapshot_policy': 'selected-tensors-v1',
-            'source_tensor_keys': [] if preparation is None else preparation['source_tensor_keys'],
-            'nonbody_materialized': False} if snapshot_only else {}),
         streamed_source_policy=STREAMED_SOURCE_POLICY,
         streamed_source_units=sorted(expert_targets))
     return weights, record
@@ -3167,7 +3165,7 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
                               tokens, corpus_text, census, context_by_unit,
                               attention_implementation, capture_runtime,
                               structure_by_unit=None, pinned_roster=None,
-                              capture_guard=None):
+                              capture_guard=None, head_formats=frozenset()):
     """Wire canonical collection to the existing resident layer traversal.
 
     A capture reads its source once (PQ #1896): the runner reads through the
@@ -3179,6 +3177,7 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
     from . import tessera_calibration_cache as store
     from .routed_experts import refresh_packed_expert_projections
     from .tessera_menu import PARALLEL_NONE
+    from .output_head import is_lm_head_name
 
     capture = request if isinstance(request, CaptureRequest) else None
     targets = [*dense_targets, *expert_targets]
@@ -3201,11 +3200,12 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
     capture_unit_names = sorted(targets) if (capture is not None and capture.units) else None
     names_by_layer = {}
     for name in targets:
-        names_by_layer.setdefault(runner.layer_index_for_qname(name), []).append(name)
+        layer = None if head_formats and is_lm_head_name(name, profile) else runner.layer_index_for_qname(name)
+        names_by_layer.setdefault(layer, []).append(name)
     menus = expand_menus_for_targets(weights, targets, mode=mode, tp_degree=request.tp_degree,
         parallel_kind=PARALLEL_NONE, context_by_unit=context_by_unit,
         family_restriction=request.family_restriction,
-        structure_by_unit=structure_by_unit, profile=profile)
+        structure_by_unit=structure_by_unit, profile=profile, head_formats=head_formats)
     report_empty_menus(menus, mode=mode)
     projection = None
     if population.declared:
@@ -3234,9 +3234,12 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
                                num_layers=runner.num_layers,
                                source_authentication=runner.context.source_authentication)
     layer_stop = runner.num_layers if quantum is None else quantum.stop
+    terminal_names = names_by_layer.get(None, ())
     if quantum is not None:
-        targets = [name for name in targets
-                   if quantum.start <= runner.layer_index_for_qname(name) < quantum.stop]
+        targets = [name for layer in range(quantum.start, quantum.stop)
+                   for name in names_by_layer.get(layer, ())]
+        if quantum.last:
+            targets.extend(terminal_names)
     writer = None
     if census is not None:
         # The capture reads its source once (PQ #1896): the runner reads
@@ -3295,7 +3298,7 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
 
     def visit(layer, forward_batch):
         names = names_by_layer.get(layer, [])
-        if bounded_capture:
+        if bounded_capture and layer is not None:
             # No loader allocation can race with growing capture tensors.
             runner.context.settle_prefetched_layers(range(
                 layer+1, min(layer_stop, layer+1+runner.prefetch_lookahead)))
@@ -3342,15 +3345,16 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
             want_hessian=writer is not None, profile=profile,
             forward_batch=forward_batch if guard is None else checked_forward,
             shared_packed_inputs=shared_capture,
-            on_forwards_complete=release_completed_source if shared_capture else None,
+            on_forwards_complete=release_completed_source if shared_capture and layer is not None else None,
             expected_shared_input_groups=expected_groups,
+            direct_input=layer is None,
             resource_check=None if guard is None else guard.check)
         collected = time.perf_counter()
         counts.update(rows)
         maxima.update(amax)
         if writer is not None:
             writer.write(acts=acts, hessians=hessians, counts=rows, maxima=amax)
-        if quantum is not None:
+        if quantum is not None and layer is not None:
             from .joint_run_progress import log_progress
             log_progress(layer - quantum.start + 1, "capture", unit="layers")
         flushed = time.perf_counter()
@@ -3372,11 +3376,12 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
 
     try:
         if quantum is None:
-            runner.visit_layer_batches(tokens, visit)
+            runner.visit_layer_batches(tokens, visit, tail_visitor=visit if terminal_names else None)
         else:
             with quantum.owner():
                 runner.visit_layer_batches(tokens, visit, start=quantum.frontier(),
-                    stop_layer=quantum.stop, boundary_consumer=quantum.boundary_consumer())
+                    stop_layer=quantum.stop, boundary_consumer=quantum.boundary_consumer(),
+                    tail_visitor=visit if terminal_names and quantum.last else None)
                 if set(counts) != set(targets) or any(value <= 0 for value in counts.values()):
                     raise RuntimeError('capture chain quantum did not observe every unit of its layers')
                 # The census checks hold per unit, so the quanta's union is the monolith's.
@@ -3385,7 +3390,7 @@ def run_streamed_calibration(request: CensusRequest | CaptureRequest, runner, pr
                 fragment = quantum.complete(
                     witness=runner.context.source_selected_initialization_witness(
                         range(quantum.start, quantum.stop)),
-                    verified=writer.verify_entries(targets))
+                    verified=writer.verify_entries(targets), terminal_names=terminal_names)
     except BaseException:
         if guard is not None:
             from .cost_stage_checkpoint import atomic_write_bytes
@@ -3509,6 +3514,7 @@ class ResolvedCampaignScope:
     structure_by_unit: dict | None
     encode_structure: dict | None
     acquisition: dict | None
+    head_formats: frozenset[str] = frozenset()
 
 
 def resolve_campaign_scope(request: CampaignScopeRequest, model, profile, *,
@@ -3526,10 +3532,19 @@ def resolve_campaign_scope(request: CampaignScopeRequest, model, profile, *,
                                    omitted_outside_layer_stride={})
                   if request.pinned_roster_only else
                   _require_campaign_population(model, profile, request.layer_stride))
+    from .output_head import output_head_shares_storage
+    from .tessera_menu import tessera_output_head_formats
+
+    head_formats = (tessera_output_head_formats(
+        request.model, profile, serving_target.context("dense"),
+        tensor_parallel=request.tp_degree,
+    ) if serving_target is not None and not request.pinned_roster_only
+         and not output_head_shares_storage(model) else frozenset())
     # Names only: no module is retained after source teardown.
     roster = campaign_roster(
         profile.campaign_dense_owner_names(model),
-        profile, allow_pinned=request.allow_pinned, pinned_roster_only=request.pinned_roster_only)
+        profile, allow_pinned=request.allow_pinned, pinned_roster_only=request.pinned_roster_only,
+        head_admitted=bool(head_formats))
     all_dense = list(roster.dense)
     pinned = list(roster.pinned)
     pinned_roster = pinned_roster_block(request, roster)
@@ -3715,7 +3730,7 @@ def resolve_campaign_scope(request: CampaignScopeRequest, model, profile, *,
         context_by_unit=context_by_unit,
         structure_by_unit=structure_by_unit,
         encode_structure=encode_structure,
-        acquisition=acquisition,
+        acquisition=acquisition, head_formats=head_formats,
     )
 
 
@@ -3778,7 +3793,7 @@ def resolve_campaign_menu(weights, scope: ResolvedCampaignScope, profile, *,
             context_by_unit=context_by_unit,
             family_restriction=family_restriction,
             structure_by_unit=structure_by_unit,
-            profile=profile,
+            profile=profile, head_formats=scope.head_formats,
         )
     # PrismaQuant #291 (filed here first as #288). A narrowing menu mode --
     # ``attested`` without a dev pin, ``readable`` against a contract that
@@ -4262,7 +4277,7 @@ def _main(argv, *, source_scope, waits) -> int:
                 scope_groups=scope.scope_groups, tokens=tokens, corpus_text=corpus_text, census=census,
                 context_by_unit=scope.context_by_unit, attention_implementation=attention_implementation,
                 capture_runtime=capture_runtime, structure_by_unit=scope.structure_by_unit,
-                pinned_roster=scope.pinned_roster, capture_guard=capture_guard)
+                pinned_roster=scope.pinned_roster, capture_guard=capture_guard, head_formats=scope.head_formats)
         finally:
             runner.shutdown()
     if selected_source:
@@ -4922,7 +4937,7 @@ def run_loaded_campaign(request: LoadedCensusRequest | LoadedPricingRequest, *,
         return campaign_checkpoint_identity(
             weights=weights, acts=acts, hessians=hessians, menus=menus, settings=checkpoint_settings,
             calibration_identity=hessian_identity,
-            serving_scope=(scope_provenance(serving_target, context_by_unit)
+            serving_scope=(scope_provenance(serving_target, context_by_unit, tp_degree=tp_degree)
                            if serving_target is not None else None),
             static_scales=static_scales, static_scale_policy=static_scale_policy,
             expert_projection=expert_projection,
@@ -6039,7 +6054,7 @@ def run_loaded_campaign(request: LoadedCensusRequest | LoadedPricingRequest, *,
             "stopped_early": bool(stopped_early),
             "wall_seconds": time.time() - started,
             "cache_dir": str(cache_dir),
-            **({"tessera_serving_scope": scope_provenance(serving_target, context_by_unit)}
+            **({"tessera_serving_scope": scope_provenance(serving_target, context_by_unit, tp_degree=tp_degree)}
                if serving_target is not None else {}),
             "wire_dir": str(wire_dir),
             "tessera_commit": os.environ.get("TESSERA_COMMIT", ""),

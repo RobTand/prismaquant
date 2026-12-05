@@ -127,7 +127,6 @@
   },
 
   "pinned_names": [
-    "lm_head",
     "self_attn.q_proj",
     "self_attn.k_proj",
     "self_attn.v_proj",

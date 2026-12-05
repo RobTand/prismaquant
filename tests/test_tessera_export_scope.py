@@ -18,6 +18,7 @@ from prismaquant.pipeline import stage_settings_projection
 
 IMAGE = "example/runtime@sha256:" + "a" * 64
 OTHER_IMAGE = "example/other@sha256:" + "b" * 64
+PINNED_IMAGE = "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14"
 DENSE = "model.layers.0.self_attn.o_proj"
 EXPERT = "model.layers.0.mlp.experts.0.down_proj"
 FORMAT = "TESSERA_E4M3_K1_R1024"
@@ -131,6 +132,73 @@ def _scope(case):
     return case.payload["__prismaquant__"]["tessera_serving_scope"]
 
 
+@pytest.fixture
+def pinned_body(tmp_path):
+    from prismaquant.tessera_serving_scope import ServingTarget
+
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}')
+    (tmp_path / "model.safetensors").write_bytes(_source_header((DENSE,), width=256))
+    target = ServingTarget(platform="sm_121", runtime_image=PINNED_IMAGE,
+                           execution_mode="eager", residency="resident")
+    return target, tmp_path / "recipe.json"
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_pinned_body_export_enforces_tp_ceiling(pinned_body, tp):
+    target, path = pinned_body
+    scope = {"target": target.as_dict(), "by_unit": {DENSE: target.context("dense").as_dict()}, "tp_degree": tp}
+    path.write_text(json.dumps({DENSE: FORMAT, "tessera_serving_scope": scope}))
+    if tp == 4:
+        with pytest.raises(export.TesseraExportLaneError, match="tp4_unattested: .*TESSERA_E4M3_K1 up to world size 2"):
+            export.require_assignment_scope(path.parent, path, target=target)
+    else:
+        report = export.require_assignment_scope(path.parent, path, target=target)
+        assert report["tp_degree"] == tp
+        assert report["by_unit"][DENSE]["route_status"] == "backed_with_serve_flag"
+
+
+@pytest.mark.parametrize("nested", [
+    {"export_container": "compressed_tensors", "tp_degree": 4},
+    {"serving_lane_provenance": {
+        "schema": "prismaquant.serving_lane_provenance.v1", "target_profile": "other-profile",
+    }},
+    {"fixed_resource_scope": {"scope": "shape-only"}},
+    {"population": {"stack_decisions": {DENSE: ["other.weight"]}}},
+    {"mtp_selection": {"mtp_expert_wires": {"mtp.layers.0.proj": "receipt"}}},
+    {"unexpected": 0},
+    {},
+])
+def test_pareto_nested_serving_metadata_refused_at_intake(pinned_body, nested, monkeypatch):
+    from prismaquant.build_production_cache import _cache_recipe_intake
+    from prismaquant.layer_config import layer_config_entries
+    from prismaquant.tessera_serving_scope import recipe_serving_metadata, scope_provenance
+
+    target, path = pinned_body
+    scope = scope_provenance(target, {DENSE: target.context("dense")}, tp_degree=2)
+    payload = {"schema": "prismaquant.allocator.pareto_assignment.v2", "assignment": {DENSE: FORMAT},
+               "export_container": "tessera", "tessera_serving_scope": scope}
+    path.write_text(json.dumps(payload))
+    assert recipe_serving_metadata(payload)["tessera_serving_scope"] == scope
+    assert export.require_assignment_scope(path.parent, path, target=target)["tp_degree"] == 2
+    for mode in ("assignment", "format-menu"):
+        assert _cache_recipe_intake(path, mode)[1]["tessera_serving_scope"] == scope
+
+    payload["assignment"]["__prismaquant__"] = nested
+    path.write_text(json.dumps(payload))
+    reason = "assignment.*__prismaquant__"
+    with pytest.raises(ValueError, match=reason):
+        recipe_serving_metadata(payload)
+    with pytest.raises(ValueError, match=reason):
+        layer_config_entries(payload, where=str(path))
+    for mode in ("assignment", "format-menu"):
+        with pytest.raises(ValueError, match=reason):
+            _cache_recipe_intake(path, mode)
+    with pytest.raises(export.TesseraExportLaneError, match=reason):
+        export.require_assignment_scope(path.parent, path, target=target)
+    with pytest.raises(export.TesseraExportLaneError, match=reason):
+        export.preflight(path.parent, assignment_path=path, target=target)
+
+
 def test_selected_export_units_resolve_their_own_structure(case):
     report = export.require_assignment_scope(case.model, case.assignment, target=Target())
     assert set(report["by_unit"]) == {DENSE, EXPERT}
@@ -221,6 +289,40 @@ def test_export_does_not_change_plain_bf16_assignments(case):
     assert set(report["by_unit"]) == {EXPERT}
 
 
+@pytest.mark.parametrize("location", ["reserved", "meta"])
+def test_recipe_tp_conflicts_fail_export(case, location):
+    _scope(case)["tp_degree"] = 2
+    case.payload.setdefault("__prismaquant__" if location == "reserved" else "meta", {})["tp_degree"] = 4
+    _save(case)
+    error = "conflicting Tessera TP degrees" if location == "reserved" else "unsupported TP degree.*meta"
+    with pytest.raises(export.TesseraExportLaneError, match=error):
+        export.require_assignment_scope(case.model, case.assignment, target=Target())
+
+
+@pytest.mark.parametrize("passthrough", ["BF16", "PASSTHROUGH"])
+def test_qwen_export_preserves_explicit_bf16_head(case, passthrough):
+    from prismaquant.model_profiles import detect_profile
+
+    path = case.model / "model.safetensors"
+    path.write_bytes(_source_header((DENSE, EXPERT, "lm_head")))
+    case.payload["lm_head"] = passthrough
+    _save(case)
+    source = case.assignment.read_bytes()
+    report = export.require_assignment_scope(case.model, case.assignment, target=Target())
+    plan = export._write_plan_assignment(
+        case.assignment, expected_sha256=hashlib.sha256(source).hexdigest(),
+        model_path=case.model, profile=detect_profile(str(case.model)), admitted_head=True)
+    assert set(report["by_unit"]) == {DENSE, EXPERT}
+    assert set(json.loads(Path(plan["plan_assignment"]).read_text())) == {DENSE, EXPERT, "__prismaquant__"}
+    path.write_bytes(_source_header((DENSE, EXPERT)))
+    with pytest.raises(export.TesseraExportLaneError, match="passthrough requires a BF16 source tensor"):
+        export.require_assignment_scope(case.model, case.assignment, target=Target())
+    case.payload["lm_head"] = FORMAT
+    _save(case)
+    with pytest.raises(export.TesseraExportLaneError, match="output head refused"):
+        export.require_assignment_scope(case.model, case.assignment, target=Target())
+
+
 def test_legacy_unscoped_export_keeps_its_existing_behavior(case):
     payload = _payload()
     payload["lane_eligibility"]["schema"] = "tessera.lane-eligibility.v4"
@@ -299,7 +401,7 @@ def test_tessera_plan_cache_identity_changes_with_serving_target(key, value):
     assert value in after.values()
 
 
-def _run_head_policy(monkeypatch, capsys, *, body=FORMAT, head="BF16",
+def _run_format_policy(monkeypatch, capsys, tmp_path, *, body=FORMAT,
                      scoped=True, serialisable=True, cost_override="cost.pkl",
                      explicit_platform=True):
     """Execute the driver's real inline policy under CPU-only mocked formats."""
@@ -308,10 +410,12 @@ def _run_head_policy(monkeypatch, capsys, *, body=FORMAT, head="BF16",
     from prismaquant.model_profiles.qwen3 import Qwen3Profile
 
     monkeypatch.setattr(model_profiles, "detect_profile", lambda _: Qwen3Profile())
+    report = tmp_path / "prepriced.json"
+    report.write_text('{"tp_degree": 1}')
     for key, value in {
         "MODEL_PATH": "fixture", "PQ_ALLOW_PINNED": "",
-        "PQ_LM_HEAD_FORMAT": head, "PQ_BODY_FORMATS": body,
-        "PQ_COST_PATH_OVERRIDE": cost_override,
+        "PQ_EXPORT_CONTAINER": "tessera", "PQ_BODY_FORMATS": body,
+        "PQ_PREPRICED_COST_REPORT": str(report) if cost_override else "",
     }.items():
         monkeypatch.setenv(key, value)
 
@@ -332,32 +436,26 @@ def _run_head_policy(monkeypatch, capsys, *, body=FORMAT, head="BF16",
             args += ["--tessera-platform", "sm_121"]
     monkeypatch.setattr(sys, "argv", args)
     driver = (Path(__file__).parents[1] / "prismaquant" / "run-pipeline.sh").read_text()
-    block = driver[driver.index('if ! LM_HEAD_POLICY_TEXT="$('):]
+    block = driver[driver.index('if ! FORMAT_POLICY_TEXT="$('):]
     program = block.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
     exec(compile(program, "run-pipeline.sh:head-policy", "exec"), {"__name__": "__main__"})
     return capsys.readouterr().out.splitlines()
 
 
-def test_actual_shell_body_defers_scoped_tessera_admission_to_per_unit_gate(monkeypatch, capsys):
-    lines = _run_head_policy(monkeypatch, capsys)
-    assert lines[0] == "BF16"
-    assert lines[4] == FORMAT
-
-
-def test_actual_shell_head_uses_its_explicit_context(monkeypatch, capsys):
-    lines = _run_head_policy(monkeypatch, capsys, body="BF16", head=FORMAT)
+def test_actual_shell_body_defers_scoped_tessera_admission_to_per_unit_gate(monkeypatch, capsys, tmp_path):
+    lines = _run_format_policy(monkeypatch, capsys, tmp_path)
     assert lines[0] == FORMAT
-    assert lines[4] == "BF16," + FORMAT
+    assert lines[1] == ""
 
 
-def test_actual_shell_preserves_the_prepriced_tessera_menu_token(monkeypatch, capsys):
-    lines = _run_head_policy(monkeypatch, capsys, body="TESSERA,BF16")
-    assert lines[4] == "TESSERA,BF16"
+def test_actual_shell_preserves_the_prepriced_tessera_menu_token(monkeypatch, capsys, tmp_path):
+    lines = _run_format_policy(monkeypatch, capsys, tmp_path, body="TESSERA,BF16")
+    assert lines[0] == "TESSERA,BF16"
 
 
-def test_actual_shell_binds_inherited_platform_to_plan_identity(monkeypatch, capsys):
-    lines = _run_head_policy(monkeypatch, capsys, explicit_platform=False)
-    assert lines[5] == "sm_121"
+def test_actual_shell_binds_inherited_platform_to_plan_identity(monkeypatch, capsys, tmp_path):
+    lines = _run_format_policy(monkeypatch, capsys, tmp_path, explicit_platform=False)
+    assert lines[2] == "sm_121"
     driver = (Path(__file__).parents[1] / "prismaquant" / "run-pipeline.sh").read_text()
     assert '"TESSERA_PLATFORM=$TESSERA_RESOLVED_PLATFORM"' in driver
 
@@ -366,9 +464,9 @@ def test_actual_shell_binds_inherited_platform_to_plan_identity(monkeypatch, cap
     {"scoped": False}, {"serialisable": False},
     {"body": "TESSERA", "cost_override": ""},
 ])
-def test_actual_shell_keeps_unbound_unwritable_and_uncosted_refusals(monkeypatch, capsys, kwargs):
+def test_actual_shell_keeps_unbound_unwritable_and_uncosted_refusals(monkeypatch, capsys, tmp_path, kwargs):
     with pytest.raises(SystemExit) as error:
-        _run_head_policy(monkeypatch, capsys, **kwargs)
+        _run_format_policy(monkeypatch, capsys, tmp_path, **kwargs)
     assert error.value.code == 2
 
 
@@ -698,3 +796,82 @@ def test_export_binds_the_recorded_operator(case, monkeypatch, choice_t2, contex
         return
     result = export.require_assignment_scope(case.model, case.assignment, target=Target())
     assert {row["activation_contract"] for row in result["by_unit"][DENSE]["regime_routes"]} == {FP8_T2}
+
+
+@pytest.mark.parametrize("rows,tp,tied,conflict,expected", [
+    (64, 1, False, None, True),
+    (154880, 2, False, None, True),
+    (154879, 2, False, None, False),
+    (154880, 4, False, None, False),
+    (64, 1, True, None, False),
+    (64, 1, False, "lm_head.wire_bytes", False),
+    (64, 1, False, "language_model.lm_head.wire_bytes", False),
+    (64, 1, False, "unlisted", False),
+])
+def test_current_pin_head_producer_and_cell_admission(tmp_path, rows, tp, tied, conflict, expected):
+    import torch
+    from safetensors.torch import save_file
+    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
+    from prismaquant.tessera_menu import tessera_output_head_formats
+    from prismaquant.tessera_serving_scope import ServingTarget, scope_provenance
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["Glm5NextForConditionalGeneration"],
+        "model_type": "glm5_next", "vocab_size": rows, "hidden_size": 256,
+        "tie_word_embeddings": tied, "num_hidden_layers": 1, "num_nextn_predict_layers": 0,
+    }))
+    tensors = {"lm_head.weight": torch.zeros((rows, 256), dtype=torch.bfloat16)}
+    if conflict == "unlisted":
+        tensors["lm_head.wire_bytes"] = torch.zeros(1, dtype=torch.uint8)
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {"lm_head.weight": "model.safetensors"},
+        }))
+    elif conflict:
+        save_file({conflict: torch.zeros(1, dtype=torch.uint8)}, tmp_path / "other.safetensors")
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {"lm_head.weight": "model.safetensors", conflict: "other.safetensors"},
+        }))
+    save_file(tensors, tmp_path / "model.safetensors")
+    profile = Glm5NextProfile()
+    target = ServingTarget(
+        platform="sm_121", execution_mode="eager", residency="resident",
+        runtime_image=PINNED_IMAGE,
+    )
+    context = target.context("dense")
+    fmt = "TESSERA_E4M3_K1_R1024"
+    head = "language_model.lm_head" if expected and tp == 2 else "lm_head"
+    scope = scope_provenance(target, {head: context}, tp_degree=tp)
+    allocation = tmp_path / "layer_config.json"
+    allocation.write_text(json.dumps({
+        head: fmt, "__prismaquant__": {
+            "export_container": "tessera", "tessera_serving_scope": scope,
+        },
+    }))
+    admitted = tessera_output_head_formats(tmp_path, profile, context, tensor_parallel=tp)
+    if expected:
+        assert {"BF16", fmt} <= admitted
+        assert all(fmt == "BF16" or fmt.startswith("TESSERA_E4M3_") for fmt in admitted)
+        foreign = replace(context, runtime_image="vllm/vllm-openai@sha256:" + "a" * 64)
+        assert tessera_output_head_formats(tmp_path, profile, foreign) == frozenset()
+    else:
+        assert admitted == frozenset()
+    if tp > 1:
+        if expected:
+            report = export.require_assignment_scope(tmp_path, allocation, target=target)
+            assert report["tp_degree"] == tp and set(report["by_unit"]) == {head}
+            original = allocation.read_bytes()
+            result = export._write_plan_assignment(
+                allocation, expected_sha256=hashlib.sha256(original).hexdigest(),
+                profile=profile, model_path=tmp_path, admitted_head=True)
+            plan = json.loads(Path(result["plan_assignment"]).read_bytes())
+            assert plan["lm_head"] == fmt and head not in plan
+            from prismaquant.tessera_plan_writer import main as write_plan
+
+            producer_plan = tmp_path / "plan.json"
+            assert write_plan([result["plan_assignment"], str(tmp_path), str(producer_plan), "--no-uniform-control"]) == 0
+            choice = json.loads(producer_plan.read_bytes())["lm_head.weight"]
+            assert (choice["grid"], choice["q256"]) == ("E4M3", 1024)
+            assert allocation.read_bytes() == original
+        else:
+            with pytest.raises(export.TesseraExportLaneError, match="output head refused"):
+                export.require_assignment_scope(tmp_path, allocation, target=target)

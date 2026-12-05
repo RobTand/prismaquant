@@ -168,9 +168,9 @@ def test_qwen_structure_spec_matches_profile_naming():
         r"re:^mtp[.]layers[.][0-9]+[.]mlp[.]experts[.][0-9]+"
         r"[.](gate|up|down)_proj$"
     )
-    assert profile.pinned_names() == ("lm_head",)
-    assert profile.is_pinned_name("lm_head")
-    assert profile.is_pinned_name("language_model.lm_head")
+    assert profile.pinned_names() == ()
+    assert not profile.is_pinned_name("lm_head")
+    assert not profile.is_pinned_name("language_model.lm_head")
     assert profile.stage_text_only_strip_keys() == (
         "vision_config",
         "audio_config",
@@ -216,10 +216,10 @@ def test_graph_builder_detects_the_profile_from_the_model():
     model.config = {"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}
     graph = build_model_graph(model)
     assert (graph.profile_name, graph.spec_id) == ("qwen3", "qwen3")
-    assert graph.by_recipe_name()["lm_head.weight"].pinned
+    assert graph.by_recipe_name()["lm_head.weight"].quantizable
 
 
-def test_qwen_model_graph_records_recipe_group_and_pinned_head():
+def test_qwen_model_graph_records_recipe_group_and_output_head():
     profile = Qwen3_5Profile()
     graph = profile.build_model_graph(_QwenToy())
     by_recipe = graph.by_recipe_name()
@@ -233,8 +233,8 @@ def test_qwen_model_graph_records_recipe_group_and_pinned_head():
     assert "fused_sibling_format" in gate.constraints
 
     head = by_recipe["lm_head.weight"]
-    assert head.pinned is True
-    assert head.quantizable is False
+    assert head.pinned is False
+    assert head.quantizable is True
 
 
 def test_qwen_graph_exposes_fused_sibling_optimization_units():
@@ -337,8 +337,8 @@ def test_qwen3_moe_graph_marks_packed_experts_without_multimodal_rewrite():
     assert packed.quantizable is True
 
     head = by_recipe["lm_head.weight"]
-    assert head.pinned is True
-    assert head.quantizable is False
+    assert head.pinned is False
+    assert head.quantizable is True
 
     units = {unit.id: unit for unit in graph.optimization_units()}
     packed_unit = units["packed_expert:model.layers.0.mlp.experts"]
@@ -601,9 +601,9 @@ def test_deepseek_structure_spec_matches_profile_source_naming():
     profile = DeepseekV4Profile()
 
     assert spec is not None
-    assert profile.pinned_names() == ("lm_head", "head")
-    assert profile.is_pinned_name("head")
-    assert profile.is_pinned_name("model.head")
+    assert profile.pinned_names() == ()
+    assert not profile.is_pinned_name("head")
+    assert not profile.is_pinned_name("model.head")
     cases = {
         "lm_head.weight": "head.weight",
         "model.embed_tokens.weight": "embed.weight",

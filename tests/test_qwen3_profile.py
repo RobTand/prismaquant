@@ -141,7 +141,7 @@ def test_body_classification_has_no_shared_expert(profile, census):
     assert census["shared_experts"] == 0
     assert profile.body_layer_prefix() == "model.layers"
     assert profile.lm_head_name() == "lm_head"
-    assert profile.is_pinned_name("lm_head")
+    assert not profile.is_pinned_name("lm_head")
     assert not profile.is_pinned_name("model.layers.0.mlp.gate")
     assert profile.fused_sibling_group(
         "model.layers.0.self_attn.q_proj"

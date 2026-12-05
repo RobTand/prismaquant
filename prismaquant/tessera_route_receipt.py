@@ -198,6 +198,7 @@ def check_route_receipt(
 
 
 SCOPED_CENSUS_SCHEMA = "tessera.serving.route_census/2"
+RANK_CENSUS_SCHEMA = "tessera.rank-census/1"
 # The two forwards in this producer schema; future phases require review.
 CENSUS_PHASE_REGIMES = {"decode": "decode", "prefill": "batch"}
 _SIDECARS = {"config.json": "config_json", "tessera_serving_manifest.json": "manifest_json"}
@@ -306,25 +307,39 @@ def _declared_projections(scheme, where):
 def _priced_projection_population(binding, build, formats):
     from dataclasses import replace
     from .activation_operators import candidate_activation, checkpoint_method, resolve_activation_contract
-    from .layer_config import canonicalize_assignment, layer_config_metadata, strip_weight
+    from .layer_config import canonicalize_assignment, layer_config_entries, strip_weight
     from .lane_eligibility import ServingContext, resolve_payload_rung
-    from .tessera_serving_scope import ServingTarget
+    from .output_head import GLM5_NEXT_CHECKPOINT_HEAD, GLM5_NEXT_SERVING_HEAD, is_glm5_next
+    from .tessera_serving_scope import ServingTarget, recipe_serving_metadata, serving_scope_tp_degree
     recipe = _object(parse_census_json(binding.get("layer_config_json"), where="layer_config_json"), "recipe")
     _require(build.get("layer_config_sha") == text_sha256hex(binding["layer_config_json"]),
              "exact recipe text differs from independent card.build.layer_config_sha")
-    names = [strip_weight(name) for name in recipe if name != "__prismaquant__"]
+    entries = layer_config_entries(recipe, where="receipt recipe")
+    names = [strip_weight(name) for name in entries if name != "__prismaquant__"]
     _require(len(names) == len(set(names)), "recipe has duplicate normalized price units")
-    assignment = canonicalize_assignment(recipe)
+    assignment = canonicalize_assignment(entries)
     selected = {name: fmt for name, fmt in assignment.items() if fmt.startswith("TESSERA_")}
     _require(bool(selected), "recipe has no Tessera-selected price units")
-    scope = _object(layer_config_metadata(recipe).get("tessera_serving_scope"), "recipe serving scope")
-    _require(set(scope) == {"target", "by_unit"} and
-             canonical_json_sha256_normalized(scope, where="Tessera serving scope") ==
+    metadata = recipe_serving_metadata(recipe)
+    scope = _object(metadata.get("tessera_serving_scope"), "recipe serving scope")
+    _require(canonical_json_sha256_normalized(scope, where="Tessera serving scope") ==
              build.get("tessera_serving_scope_sha256") and scope["target"] == build.get("tessera_serving_target"),
              "recipe serving scope differs from independent card.build scope digest or target")
+    tp_degree = serving_scope_tp_degree(scope)
     target = ServingTarget(**_object(scope["target"], "scope.target"))
     contexts = _object(scope["by_unit"], "scope.by_unit")
     config = _object(parse_census_json(binding.get("config_json"), where="config_json"), "config")
+    head_unit = GLM5_NEXT_CHECKPOINT_HEAD
+    glm_head = is_glm5_next(config.get("model_type"), config.get("architectures"))
+    head_aliases = {GLM5_NEXT_CHECKPOINT_HEAD, GLM5_NEXT_SERVING_HEAD}
+    if glm_head:
+        head_units = head_aliases & assignment.keys()
+        _require(len(head_units) <= 1, f"ambiguous output head aliases in recipe: {sorted(head_units)}")
+        priced_head_units = head_aliases & selected.keys()
+        context_head_units = {name for name in contexts if strip_weight(name) in head_aliases}
+        _require(len(head_units | context_head_units) <= 1 and priced_head_units <= context_head_units,
+                 "output head price and context aliases disagree or are ambiguous")
+        head_unit = next(iter(head_units), head_unit)
     manifest = _object(parse_census_json(binding.get("manifest_json"), where="manifest_json"), "manifest")
     _require("export_partition" not in manifest, "partition sidecars are not an assembled artifact")
     quant = _object(config.get("quantization_config"), "quantization_config")
@@ -367,6 +382,10 @@ def _priced_projection_population(binding, build, formats):
                          role.get("source_slice") == {"expert": role["expert"], "selector": "whole", "transpose": False},
                          f"{owner}: packed/aggregate source projection is unsupported")
             unit = strip_weight(source)
+            if glm_head and (unit in head_aliases or owner == GLM5_NEXT_SERVING_HEAD):
+                _require(unit in head_aliases and owner == GLM5_NEXT_SERVING_HEAD
+                         and structure == "dense", f"{owner}: output head owner differs from the checkpoint head")
+                unit = head_unit
             _require(unit in selected and unit not in by_unit, f"{owner}: unpriced or duplicate source projection {unit}")
             context = ServingContext(**_object(contexts.get(unit), f"scope.by_unit.{unit}"))
             family, _k, rate = resolve_payload_rung(selected[unit], formats)
@@ -390,7 +409,34 @@ def _priced_projection_population(binding, build, formats):
     _require(set(by_unit) == set(selected), "not every Tessera-selected price unit has an artifact projection")
     _require(quant.get("quant_method") == checkpoint_method(row["activation_contract"] for row in by_unit.values()),
              "artifact quant_method differs from assigned activation contracts")
-    return target, by_unit, owners
+    return target, tp_degree, by_unit, owners
+
+
+def _census_rank_observations(census, tp_degree, target, records):
+    if "topology" not in census and "ranks" not in census:
+        _require(tp_degree == 1, f"census TP{tp_degree} requires explicit world and rank evidence")
+        return [records]
+    topology = _object(census.get("topology"), "census TP topology")
+    degrees = (topology.get("observed_world_size"), topology.get("requested_tensor_parallel_size", tp_degree))
+    _require(all(type(degree) is int and degree == tp_degree for degree in degrees),
+             f"census TP observed/requested world {degrees} differs from recipe TP{tp_degree}")
+    ranks = census.get("ranks")
+    _require(isinstance(ranks, list) and len(ranks) == tp_degree,
+             f"census TP rank coverage differs from recipe TP{tp_degree}")
+    by_rank = {}
+    for row in ranks:
+        row = _object(row, "census TP rank")
+        rank, world = row.get("rank"), row.get("world_size")
+        _require(row.get("schema") == RANK_CENSUS_SCHEMA and type(world) is int and world == tp_degree
+                 and type(rank) is int and 0 <= rank < tp_degree and rank not in by_rank,
+                 f"census TP rank identity or world differs from recipe TP{tp_degree}")
+        _require(row.get("platform_token") == target.platform and row.get("runtime_image") == target.runtime_image,
+                 f"census TP rank {rank} differs from recipe platform or image")
+        by_rank[rank] = _object(row.get("records"), f"census TP rank {rank} records")
+        _require(by_rank[rank].keys() == CENSUS_PHASE_REGIMES.keys(),
+                 f"census TP rank {rank} must cover both driven phases")
+    _require(by_rank[0] == records, "census TP rank 0 records differ from the top-level records")
+    return [by_rank[rank] for rank in range(tp_degree)]
 
 
 def _check_runtime_image_declaration(census, requested):
@@ -439,6 +485,7 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, checkpoint_s
     explicit unsupported boundaries, never inferred from a similar name.
     """
     from . import lane_eligibility as lane
+    from .tessera_runtime_contract import pinned_tensor_parallel_limits, tp_world_admission
     try:
         _object(census, "route census")
         _object(build, "card.build")
@@ -458,7 +505,7 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, checkpoint_s
         _require(table.present and table.schema in lane.SCOPED_LANE_SCHEMAS,
                  f"scoped census needs a scoped eligibility table; got {table.schema!r}; "
                  "legacy cells attest no image")
-        target, units, owners = _priced_projection_population(binding, build, formats)
+        target, tp_degree, units, owners = _priced_projection_population(binding, build, formats)
         _require(census.get("runtime") == {"image": target.runtime_image, "execution_mode": target.execution_mode}
                  and census.get("compiled") is (target.execution_mode == "compiled"),
                  "actual census runtime image/execution disagrees with price target")
@@ -479,8 +526,12 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, checkpoint_s
         owner_maps = _object(census.get("record_owner"), "census.record_owner")
         _require(set(records) == set(owner_maps) == set(CENSUS_PHASE_REGIMES) and
                  set(table.regimes) == set(CENSUS_PHASE_REGIMES.values()), "census must cover exactly both driven phases/all regimes")
+        rank_records = _census_rank_observations(census, tp_degree, target, records)
+        limits = pinned_tensor_parallel_limits() if tp_degree > 1 else None
         routes = {}
         for unit, row in units.items():
+            legal, reason = tp_world_admission(row["payload_family"], tp_degree, limits)
+            _require(legal, f"{unit}: {reason}")
             facts = lane.unit_structural_facts(unit, row["format"], is_routed_moe=row["context"]["structure"] == "routed_moe",
                 role_split=False, in_features=row["columns"], out_features=row["rows"], published_formats=formats)
             operator = row["activation_contract"]
@@ -499,9 +550,12 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, checkpoint_s
             routes[unit] = {r.regime: r for r in resolved.regimes}
             row["regime_routes"] = {r.regime: r.as_dict() for r in resolved.regimes}
         served_routes, decoders, n_records = set(), set(), 0
-        for phase, regime in CENSUS_PHASE_REGIMES.items():
+        observations = ((rank, phase, phase_records) for rank, phases in enumerate(rank_records)
+                        for phase, phase_records in phases.items())
+        for rank, phase, phase_records in observations:
+            regime = CENSUS_PHASE_REGIMES[phase]
             seen, replay_owners = set(), {}
-            for name, record in _object(records[phase], f"records.{phase}").items():
+            for name, record in _object(phase_records, f"rank {rank} records.{phase}").items():
                 _object(record, f"{phase}.{name}")
                 candidates = [name] if name in owners else [owner for owner in owners
                     if record.get("kind") == "moe" and name.startswith(owner + ".")]
@@ -541,8 +595,8 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, checkpoint_s
                 served_routes.add(facts["family"])
                 decoders.add(decoder)
                 n_records += 1
-            _require(seen == set(owners) and owner_maps[phase] == replay_owners,
-                     f"{phase}: incomplete owner bijection or forged recorded owner map")
+            _require(seen == set(owners) and (rank != 0 or owner_maps[phase] == replay_owners),
+                     f"rank {rank} {phase}: incomplete owner bijection or forged recorded owner map")
         return {"schema": "prismaquant.tessera-scoped-census.v1", "passed": True,
                 "checkpoint_identity": identity,
                 "target": target.as_dict(), "by_unit": units, "owners": owners,

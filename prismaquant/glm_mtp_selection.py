@@ -311,8 +311,8 @@ def add_mtp_scope_arguments(parser) -> None:
     """Declare the MTP workload independently of the body's workload."""
     parser.add_argument("--mtp-regime", type=int, default=None,
                         help="Actual MTP token-row regime M for canonical admission")
-    parser.add_argument("--mtp-tensor-parallel", type=int, default=1,
-                        help="Serving tensor parallel size for the MTP rank-local shape")
+    parser.add_argument("--mtp-tensor-parallel", type=int, default=None,
+                        help="Serving TP degree for the MTP rank-local shape (default: body TP degree)")
     parser.add_argument("--mtp-routing", default=None,
                         help="Actual routing coordinate for scoped MTP experts")
 

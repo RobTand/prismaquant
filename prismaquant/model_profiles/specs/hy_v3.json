@@ -68,5 +68,5 @@
     "per_expert_regex": "re:^model[.]layers[.][0-9]+[.]mlp[.]experts[.][0-9]+[.](gate|up|down)_proj$"
   },
   "passthrough_prefixes": ["model.layers.80."],
-  "pinned_names": ["lm_head"]
+  "pinned_names": []
 }

@@ -57,7 +57,6 @@
     "per_expert_regex": "re:^model[.]layers[.][0-9]+[.]feed_forward[.]experts[.][0-9]+[.](w1|w2|w3)$"
   },
   "pinned_names": [
-    "lm_head",
     "model.embed_tokens",
     "model.embedding_norm",
     "operator_norm",

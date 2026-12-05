@@ -195,7 +195,8 @@ def test_proposals_preserve_measured_selection_and_limits(menu):
         select_frontier_point(doc["points"], mode="budget", budget_bytes=WIDE.wire)
     path = menu.root / "measured.json"
     path.write_text(json.dumps({"assignment": doc["points"][0]["assignment"]}))
-    measured = dict(doc["points"][0], path=str(path), kl=0.01, bpp=4.0, whole_artifact_upper_bound_bytes=100)
+    measured = dict(doc["points"][0], path=str(path), kl=0.01, bpp=4.0,
+                    bpp_scope="body_assignment_tensor_payload", whole_artifact_upper_bound_bytes=100)
     with pytest.raises(ValueError, match="no measured allocation fits"):
         select_frontier_point([measured], mode="budget", budget_bytes=99)
     selected, _ = select_frontier_point([measured], mode="budget", budget_bytes=100)

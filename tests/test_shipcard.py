@@ -1490,4 +1490,3 @@ def test_build_without_forensics_is_left_alone():
     legacy = {"build": {"achieved_bpp": {"value": 4.3065, "source": "x"}}}
     assert verify(legacy, model_dir=None, required=[]) == []
     assert verify(_forensic_build(), model_dir=None, required=[]) == []
-

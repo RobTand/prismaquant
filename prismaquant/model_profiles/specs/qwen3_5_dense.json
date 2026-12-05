@@ -140,5 +140,5 @@
     "split_for_formats": []
   },
   "passthrough_prefixes": ["model.visual.", "mtp."],
-  "pinned_names": ["lm_head"]
+  "pinned_names": []
 }

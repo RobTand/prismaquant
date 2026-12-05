@@ -625,13 +625,15 @@ class CheckpointReadTraffic:
         says ``head``) while ``embedding_name()`` is the live one (``model.
         embed_tokens``, where the checkpoint says ``embed``).
         """
+        from .output_head import is_lm_head_name
+
         lm_head = self.names.strip_weight_leaf(str(profile.lm_head_name()))
         embedding = self.names.strip_weight_leaf(str(profile.embedding_name()))
         lm_head_present = False
         embedding_present = False
         for raw in names:
             base = self.names.strip_weight_leaf(str(raw))
-            if self._matches_declared(base, lm_head):
+            if is_lm_head_name(base, profile):
                 lm_head_present = True
             elif self._matches_declared(base, embedding):
                 embedding_present = True

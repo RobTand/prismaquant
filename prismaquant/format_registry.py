@@ -163,6 +163,28 @@ def format_is_producer_eligible(name: str, *, context_by_unit=None) -> bool:
     return True
 
 
+_UNSET_CONTAINER = object()
+
+
+def output_head_formats(model_path, profile, *, export_container=_UNSET_CONTAINER, tessera_scope=None,
+                        assignment=None, requested_formats=()):
+    """Resolve the head menu for a cache or validator reading an assignment."""
+    if tessera_scope is not None:
+        if export_container not in (_UNSET_CONTAINER, "tessera"):
+            raise ValueError("export_container conflicts with tessera_serving_scope")
+        export_container = "tessera"
+    if export_container == "tessera":
+        from .lane_spec import lane_plugin
+
+        return lane_plugin("tessera").assignment_output_head_formats(
+            model_path, profile, tessera_scope, assignment=assignment, requested_formats=requested_formats)
+    if export_container == "gguf":
+        return frozenset()
+    from .output_head import native_output_head_formats
+
+    return native_output_head_formats(model_path, profile)
+
+
 def require_producer_formats(
     names: Iterable[str],
     *,

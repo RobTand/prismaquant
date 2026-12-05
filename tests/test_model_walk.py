@@ -343,7 +343,7 @@ def test_qwen3_every_linear_weight_is_an_edge(qwen3_walk):
 def test_qwen3_profile_claims_cover_every_node(qwen3_walk):
     _, _, result = qwen3_walk
     assert not result.unclaimed
-    assert result.claims["lm_head.weight"].disposition == "pin"
+    assert result.claims["lm_head.weight"].disposition == "decide"
     assert result.claims["model.embed_tokens.weight"].disposition == "exclude"
     assert result.claims[
         "model.layers.0.self_attn.q_proj.weight"].disposition == "decide"

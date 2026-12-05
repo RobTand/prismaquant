@@ -29,6 +29,7 @@ into the configured streaming cache directory.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pickle
 import shutil
@@ -53,7 +54,8 @@ from prismaquant.mtp_production_cache import (
     fill_profile_mtp_production_cache,
 )
 from prismaquant.perturbed_x_cache import calibration_data_hash
-from prismaquant.production_recache import _load_assignment
+from prismaquant.layer_config import canonicalize_assignment, layer_config_entries
+from prismaquant.tessera_serving_scope import recipe_serving_metadata
 from prismaquant.production_weight_cache import (
     canonical_cache_candidate,
     fill_production_weight_cache, _load_col_weights,
@@ -139,6 +141,24 @@ def render_format_menu_packed_experts(
         cache.metadata.setdefault(
             "packed_expert_coverage", {}).update(merged)
     return merged
+
+
+def _cache_recipe_intake(path, render_scope):
+    payload = json.loads(Path(path).read_bytes()) if path else {}
+    meta = recipe_serving_metadata(payload, where=str(path))
+    entries = (canonicalize_assignment(layer_config_entries(payload, where=str(path)))
+               if path and render_scope == "assignment" else None)
+    return entries, meta
+
+
+def _cache_head_formats(model_path, profile, meta, assignment, *, formats=()):
+    from prismaquant import format_registry as fr
+
+    return fr.output_head_formats(
+        model_path, profile, tessera_scope=meta.get("tessera_serving_scope"),
+        assignment=assignment, requested_formats=formats,
+        **({"export_container": meta["export_container"]} if "export_container" in meta else {}),
+    )
 
 
 def validate_render_assignment_cache_coverage(cache, render_assignment) -> None:
@@ -245,12 +265,12 @@ def _run_streaming(args, formats, levers, dtype) -> int:
         )
         return 2
 
+    render_assignment, serving_metadata = _cache_recipe_intake(layer_config, args.render_scope)
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     device = require_cuda_hot_path("build_production_cache")
     print(f"[build-prod-cache] streaming device={device}", flush=True)
 
-    render_assignment = _load_assignment(layer_config)
     non_bf16 = sum(
         1 for fmt in render_assignment.values()
         if str(fmt).strip().upper() != "BF16"
@@ -318,6 +338,7 @@ def _run_streaming(args, formats, levers, dtype) -> int:
         device=device,
         dtype=dtype,
         skip_tokens=skip_tokens,
+        head_formats=_cache_head_formats(args.model, profile, serving_metadata, render_assignment),
         expert_render_mode=args.expert_render_mode,
         expert_module_token_budget=args.expert_token_budget,
         col_weights=col_weights,
@@ -532,8 +553,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         nargs="*",
         default=None,
         help="Substrings on qname components that should be EXCLUDED from "
-        "the cache fill. Default: the active model profile's pinned_names "
-        "(typically lm_head/head). Pass --skip-qnames with no values to "
+        "the cache fill. Default: the active model profile's pinned_names. "
+        "Pass --skip-qnames with no values to "
         "disable this skip.",
     )
     p.add_argument(
@@ -580,6 +601,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         or not 0 <= args.layer_range[0] < args.layer_range[1]
     ):
         p.error("--layer-range requires --streaming and 0 <= a < b, written as a:b")
+
+    layer_config = args.render_layer_config
+    if not args.streaming:
+        render_assignment, serving_metadata = _cache_recipe_intake(layer_config, args.render_scope)
 
     # Opt-in deterministic CUDA path. The default lever ablations on small
     # models show ~2-4% per-Linear weight variance across re-runs of the
@@ -740,9 +765,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 flush=True,
             )
 
-        render_assignment = None
         if args.render_scope == "assignment":
-            layer_config = args.render_layer_config
             if not layer_config:
                 print(
                     "[build-prod-cache] FAIL: --render-scope=assignment "
@@ -750,7 +773,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     flush=True,
                 )
                 return 2
-            render_assignment = _load_assignment(layer_config)
             non_bf16 = sum(
                 1 for fmt in render_assignment.values()
                 if str(fmt).strip().upper() != "BF16"
@@ -776,6 +798,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             recache_profile=profile,
             col_weights=col_weights,
             source_binding=source_binding,
+            head_formats=_cache_head_formats(args.model, profile, serving_metadata, render_assignment, formats=formats),
         )
         # R14: stamp the calibration identity onto the cache so every artifact
         # derived from it can be checked

@@ -142,5 +142,5 @@
     "model.embed_vision.",
     "model.embed_audio."
   ],
-  "pinned_names": ["lm_head"]
+  "pinned_names": []
 }

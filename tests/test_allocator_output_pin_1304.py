@@ -10,9 +10,9 @@ import sys
 
 
 STOCK_DIGESTS = {
-    "layer_config.json": "ffd88f90f039f69e559be73ce9e302ce5406d4f48f8b7998db2a1156918a9942",
+    "layer_config.json": "cc32a81f34b279b4a073b3e8cf8063966035ea06fe87e61d02701d8022140329",
     "format_applicability.json": (
-        "08076992b5150799091dc3a2c6cf63ad580c3c31e53e6c6e12cda1b715b848f8"
+        "04004954931880ab6c1392d0e2785f0c57781a1d2729d8d53afc570fbd070857"
     ),
     "pareto.csv": (
         "0805fbc4dbffb240025dc5bfb8a4e97ddb241eda8e3c80818f07cdec425cfb32"
@@ -55,7 +55,7 @@ def _assert_accounting(metadata, *, params, bits, target):
     assert metadata["target_bits"] == target
     assert metadata["body_shared_cb_sidecar_bits"] == 0
     assert metadata["assignment_payload_missing_stats_names"] == []
-    assert metadata["lm_head_format"] == "BF16" and metadata["lm_head_mode"] == "profile_pinned_bf16"
+    assert "lm_head_mode" not in metadata and "lm_head_format" not in metadata
     assert metadata["solver_contract"] == "additive_candidate_proposal_then_exact_assignment_filter"
     assert metadata["global_optimality_claimed"] is False
     for diagnostic in metadata["solve_diagnostics"].values():

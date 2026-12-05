@@ -47,7 +47,8 @@ from typing import Any, Mapping, Sequence
 
 from .lane_declarations import (
     LaneFormatFamily, LaneSpec, all_lane_specs, declared_lane_specs, format_family_for_name,
-    lane_spec_for_container, lane_spec_names, lane_specs_in, load_lane_spec, sole_lane_provider,
+    lane_spec_for_container, lane_spec_names, lane_specs_in, layer_config_meta_prefixes,
+    load_lane_spec, sole_lane_provider,
 )
 
 _PLUGIN_SPEC_DIR = Path(__file__).with_name("lane_specs")
@@ -120,12 +121,6 @@ def single_lane_plugin(name: str):
     """
     found = sole_lane_provider(name, lane_hooks(name))
     return lane_plugin(found[0]) if found else None
-
-
-def layer_config_meta_prefixes() -> tuple[str, ...]:
-    """Every lane's ``layer_config`` metadata key prefixes."""
-    return tuple(prefix for spec in declared_lane_specs()
-                 for prefix in spec.layer_config_meta_prefixes)
 
 
 def lane_gate_report(spec: LaneSpec, shipcard: Mapping[str, Any] | None = None

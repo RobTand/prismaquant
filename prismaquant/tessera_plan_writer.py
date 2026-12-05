@@ -703,7 +703,7 @@ def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dic
                          model, cover: str, allow_disagreement: bool, surface,
                          control_rule: str = "nearest", control_grid: str | None = None,
                          with_control: bool = True,
-                         research_input=None, glm_config=None, selected=frozenset()):
+                         research_input=None, glm_config=None, selected=frozenset(), head_names=frozenset()):
     """The whole translation: router filter, absence check, plan, stack plan."""
     all_routers = {name for name in shapes if surface.MOE_ROUTER.fullmatch(name)}
     routers = all_routers - selected
@@ -718,6 +718,8 @@ def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dic
                     ".self_attn." in name and role_of(name.removesuffix(".weight")) in selected_roles
                     for name in shapes)):
                 raise PlanError("selected GLM projection owners require --cover as-allocated")
+    if cover != "as-allocated" and head_names:
+        raise PlanError("output head selection requires --cover as-allocated")
     if cover != "as-allocated" and members:
         raise PlanError("broadcast-by-role cannot extrapolate routed expert stacks; use as-allocated")
     allocation = {name: entry for name, entry in config.items()
@@ -733,7 +735,7 @@ def plan_from_assignment(config: dict, shapes: dict, members: dict, layouts: dic
                              surface=surface, control_rule=control_rule,
                              control_grid=control_grid,
                              with_control=with_control, model_config=model_config,
-                             glm_config=glm_config, vision_names=vision_names)
+                             glm_config=glm_config, vision_names=vision_names | head_names)
     # The logical plan is what every shape-keyed reader takes: expert
     # stacks have no shape, so units_from_plan (real Tessera raises
     # "planned but has no shape") must see the leaves, never the stack.
@@ -900,6 +902,9 @@ def main(argv=None):
     source_config = json.loads(source_config_path.read_text()) if source_config_path.is_file() else {}
     glm_config = source_config if source_config.get("architectures") == ["Glm5NextForConditionalGeneration"] else None
     selected = refuse_before_source(config, surface, research_input, glm_config=glm_config)
+    projected = (config.get("__prismaquant__") or {}).get("tessera_export_assignment") or {}
+    head_names = set(projected.get("output_head_names", ()))
+    selected.update(name + ".weight" for name in head_names)
     shapes, stack_members, layouts = model_plan_context(
         args.model, config, surface, selected=selected)
     plan, provenance, logical_plan = plan_from_assignment(
@@ -907,7 +912,7 @@ def main(argv=None):
         allow_disagreement=args.allow_fused_disagreement, surface=surface,
         control_rule=args.control_rule, control_grid=args.control_grid,
         with_control=not args.no_uniform_control,
-        research_input=research_input, glm_config=glm_config, selected=selected)
+        research_input=research_input, glm_config=glm_config, selected=selected, head_names=head_names)
     _validate_control_activation_contract(
         logical_plan, args.control_grid, args.control_activation_contract
     )

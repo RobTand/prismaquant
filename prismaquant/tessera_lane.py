@@ -271,6 +271,39 @@ def allocation_arguments(parser) -> None:
     allocation_allowability_arguments(parser)
 
 
+def allocation_head_formats(model_path, profile, context, *, tensor_parallel=1):
+    from .tessera_menu import tessera_output_head_formats
+
+    return tessera_output_head_formats(model_path, profile, context, tensor_parallel=tensor_parallel)
+
+
+def assignment_output_head_formats(model_path, profile, scope, *, assignment=None, requested_formats=()):
+    from dataclasses import replace
+    from .activation_operators import candidate_activation
+    from .output_head import is_lm_head_name
+    from .tessera_serving_scope import ServingTarget, require_unit_serving_context, serving_scope_tp_degree
+
+    context = None if scope is None else ServingTarget(**scope["target"]).context("dense")
+    menu = (frozenset() if context is None else allocation_head_formats(
+        model_path, profile, context, tensor_parallel=serving_scope_tp_degree(scope)))
+    by_unit = (scope or {}).get("by_unit", {})
+    if assignment is None:
+        requested = sorted(menu.intersection(requested_formats) - {"BF16"})
+        names = [name for name in by_unit if is_lm_head_name(name, profile)] if isinstance(by_unit, Mapping) else []
+        if requested and not names:
+            raise ValueError(f"{profile.lm_head_name()}: allocation is missing per-unit serving context")
+        head_units = ((name, fmt) for name in names for fmt in requested)
+    else:
+        head_units = ((name, fmt) for name, fmt in assignment.items()
+                      if is_lm_head_name(name, profile) and is_tessera_format_name(fmt))
+    for name, fmt in head_units:
+        if context is None or not isinstance(by_unit, Mapping):
+            raise ValueError(f"{name}: allocation is missing per-unit serving context")
+        expected = replace(context, activation_contract=candidate_activation(fmt))
+        require_unit_serving_context(by_unit.get(name), expected, unit=name, fmt=fmt)
+    return menu
+
+
 def allocation_serving_target(args, *, target_platform):
     """The explicit serving target the flags name, or ``None`` for none."""
     from .tessera_serving_scope import serving_target_from_args
@@ -286,6 +319,7 @@ def allocation_contexts(serving_target, stats, profile):
     and (for dense units) ``_tessera_scale_module`` so candidate pricing,
     attribution, and assignment footprint accounting share one scope.
     """
+    from .output_head import is_lm_head_name
     from .tessera_serving_scope import context_by_unit_from_stats
 
     contexts = context_by_unit_from_stats(serving_target, stats, profile)
@@ -293,7 +327,8 @@ def allocation_contexts(serving_target, stats, profile):
         return None
     names = {name: name.removesuffix(".weight") + ".weight" for name in contexts}
     if profile is not None:
-        names = {name: profile.source_tensor_name(tensor) for name, tensor in names.items()}
+        names = {name: (profile.lm_head_name() + ".weight" if is_lm_head_name(name, profile)
+                        else profile.source_tensor_name(tensor)) for name, tensor in names.items()}
     source_names = set(names.values())
     architecture = next(iter(profile.declared_architectures()), None) if profile else None
     for name, tensor in names.items():
@@ -323,11 +358,12 @@ def allocation_unit_context(serving_target, unit, profile):
     return serving_target.context(allocation_unit_structure(unit, profile))
 
 
-def allocation_scope_meta(serving_target, context_by_unit) -> dict:
+def allocation_scope_meta(serving_target, context_by_unit, *, tp_degree=1) -> dict:
     """The serving-scope block an allocation stamps when a target was named."""
     from .tessera_serving_scope import scope_provenance
 
-    return {"tessera_serving_scope": scope_provenance(serving_target, context_by_unit)}
+    return {"tessera_serving_scope": scope_provenance(
+        serving_target, context_by_unit, tp_degree=tp_degree)}
 
 
 def allocation_rung_allowability(args):

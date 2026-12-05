@@ -22,10 +22,7 @@ Two independent things are pinned here:
 
   2. Non-quantizability — a tied head shares STORAGE with the embedding,
      which the pipeline prices in the non-quantizable floor. So it gets no
-     cost shard and never enters the allocator's DP budget, and that is not
-     overridable by `--allow-pinned lm_head`. (`aura_cost.py` already
-     refuses to cost a tied head for the same reason; this generalizes it
-     to the probe/cost/allocator path.)
+     cost shard and never enters the allocator's DP budget.
 
 Everything here is synthetic and CPU-only: tiny real safetensors
 checkpoints (2 layers, hidden 32, vocab 64) written to tmp_path.
@@ -43,7 +40,7 @@ from prismaquant.tied_embeddings import (
     config_declares_tied_embeddings,
     lm_head_is_tied_alias,
     resolve_tied_output_embedding,
-    source_has_lm_head_tensor,
+    source_head_shards,
 )
 from prismaquant.model_profiles import DefaultProfile
 
@@ -139,12 +136,12 @@ class TestTieDetection:
 
     def test_tied_without_head_tensor_is_an_alias(self, tmp_path):
         p = _write_ckpt(tmp_path, "tied", tied=True, with_lm_head=False)
-        assert not source_has_lm_head_tensor(p, "lm_head")
+        assert not source_head_shards(p, DefaultProfile())
         assert lm_head_is_tied_alias(p, profile=DefaultProfile())
 
     def test_untied_with_head_tensor_is_not_an_alias(self, tmp_path):
         p = _write_ckpt(tmp_path, "untied", tied=False, with_lm_head=True)
-        assert source_has_lm_head_tensor(p, "lm_head")
+        assert source_head_shards(p, DefaultProfile())
         assert not lm_head_is_tied_alias(p, profile=DefaultProfile())
 
     def test_declared_tied_but_head_tensor_present_is_not_an_alias(self, tmp_path):
@@ -160,38 +157,34 @@ class TestTieDetection:
                         embed_prefix="model.language_model", vl_wrapper=True)
         assert lm_head_is_tied_alias(p, profile=DefaultProfile())
 
-    def test_wrapper_prefixed_head_tensor_counts_as_present(self, tmp_path):
-        p = _write_ckpt(tmp_path, "vlhead", tied=True, with_lm_head=False,
-                        embed_prefix="model.language_model", vl_wrapper=True)
-        idx = json.loads((tmp_path / "vlhead" /
-                          "model.safetensors.index.json").read_text())
-        idx["weight_map"]["model.language_model.lm_head.weight"] = \
-            "model-00001-of-00001.safetensors"
-        (tmp_path / "vlhead" / "model.safetensors.index.json").write_text(
-            json.dumps(idx))
-        assert source_has_lm_head_tensor(str(tmp_path / "vlhead"), "lm_head")
-        assert not lm_head_is_tied_alias(str(tmp_path / "vlhead"), profile=DefaultProfile())
+    def test_nested_mtp_head_does_not_supply_the_output_alias(self, tmp_path):
+        from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
+
+        (tmp_path / "config.json").write_text('{"tie_word_embeddings": true}')
+        index = tmp_path / "model.safetensors.index.json"
+        index.write_text(json.dumps({"weight_map": {
+            "mtp.2.markov_head.head.weight": "model.safetensors",
+        }}))
+        profile = DeepseekV4Profile()
+        assert lm_head_is_tied_alias(str(tmp_path), profile=profile)
+        index.write_text(json.dumps({"weight_map": {
+            "head.weight": "model.safetensors",
+            "mtp.2.markov_head.head.weight": "model.safetensors",
+        }}))
+        assert source_head_shards(tmp_path, profile) == {"model.safetensors": ["head.weight"]}
+        assert not lm_head_is_tied_alias(str(tmp_path), profile=profile)
 
 
-def test_source_keys_without_an_index_read_all_shards_and_ignore_other_files(tmp_path):
-    from prismaquant.tied_embeddings import _source_tensor_keys
 
-    save_file({"model.embed_tokens.weight": torch.tensor([[1.0]])},
-              str(tmp_path / "a.safetensors"))
-    save_file({"wrapper.lm_head.weight": torch.tensor([[2.0]])},
-              str(tmp_path / "b.safetensors"))
-    (tmp_path / "notes.txt").write_bytes(b"not a tensor shard")
-    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
-    assert _source_tensor_keys(str(tmp_path)) == {
-        "model.embed_tokens.weight", "wrapper.lm_head.weight"}
-    assert source_has_lm_head_tensor(str(tmp_path), "lm_head") is True
-    assert source_has_lm_head_tensor(str(tmp_path), "other_head") is False
-    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+def test_source_keys_without_an_index_read_exact_root_head(tmp_path):
+    save_file({"model.embed_tokens.weight": torch.ones(1, 1)}, tmp_path / "embed.safetensors")
+    save_file({"lm_head.weight": torch.ones(1, 1),
+               "mtp.0.lm_head.weight": torch.ones(1, 1)}, tmp_path / "head.safetensors")
+    assert source_head_shards(tmp_path, DefaultProfile()) == {
+        "head.safetensors": ["lm_head.weight"],
+    }
 
 
-# --------------------------------------------------------------------------
-# Materialization: the alias, resolved through transformers' accessors
-# --------------------------------------------------------------------------
 class _Toy(nn.Module):
     """Minimal stand-in with the accessor contract every HF causal LM has.
     `embed_path` mimics either the plain or the VL-wrapper nesting."""
@@ -346,49 +339,14 @@ class TestExcludedFromCostAndAllocation:
         assert [e.kind for e in sched] == ["body"] * LAYERS + ["lm_head"]
         assert "^lm_head$" in sched.regexes()
 
-    def test_allocator_excludes_a_tied_head_from_the_dp_budget(self, tmp_path):
-        """Covers probes written before the shard-schedule fix, which still
-        carry an lm_head row."""
-        from prismaquant.allocator import tied_lm_head_dp_exclusions
+    def test_declared_tie_refuses_materialized_source_head(self, tmp_path):
+        from prismaquant.output_head import native_output_head_formats
+        from prismaquant.model_profiles.qwen3 import Qwen3Profile
 
-        path = _write_ckpt(tmp_path, "tied", tied=True, with_lm_head=False)
-        stats = {"model.layers.0.self_attn.q_proj": {}, "lm_head": {}}
-        assert tied_lm_head_dp_exclusions(
-            stats, {}, DefaultProfile(), path) == ["lm_head"]
-
-    def test_allocator_leaves_an_untied_head_alone(self, tmp_path):
-        from prismaquant.allocator import tied_lm_head_dp_exclusions
-
-        path = _write_ckpt(tmp_path, "untied", tied=False, with_lm_head=True)
-        stats = {"model.layers.0.self_attn.q_proj": {}, "lm_head": {}}
-        assert tied_lm_head_dp_exclusions(
-            stats, {}, DefaultProfile(), path) == []
-
-    def test_allocator_exclusion_is_not_overridable_by_allow_pinned(self,
-                                                                   tmp_path):
-        """`--allow-pinned lm_head` trades an INDEPENDENT head's bytes for
-        quality. A tied head has no bytes of its own to trade, and unpinning
-        it would quantize the input embedding."""
-        import prismaquant.allocator as alloc
-
-        path = _write_ckpt(tmp_path, "tied", tied=True, with_lm_head=False)
-        profile = DefaultProfile()
-        stats = {"lm_head": {}}
-        allow_pinned = ["lm_head"]
-        allocation_excluded = []
-        # Replay the allocator's own pin loop (allocator.py, `--allow-pinned`
-        # branch): with lm_head whitelisted the pin no longer excludes it ...
-        for name in sorted(stats):
-            if profile.is_pinned_name(name):
-                if any(tok in name for tok in allow_pinned):
-                    continue
-                allocation_excluded.append(name)
-        assert profile.is_pinned_name("lm_head")
-        assert allocation_excluded == []
-        # ... but the structural tie exclusion still does.
-        allocation_excluded.extend(alloc.tied_lm_head_dp_exclusions(
-            stats, {}, profile, path, allocation_excluded))
-        assert allocation_excluded == ["lm_head"]
+        path = _write_ckpt(tmp_path, "both", tied=True, with_lm_head=True)
+        profile = Qwen3Profile()
+        assert not lm_head_is_tied_alias(path, profile=profile)
+        assert native_output_head_formats(path, profile) == frozenset()
 
 
 def test_streamed_builder_times_head_reads_outside_rotary_initialization(tmp_path, monkeypatch):

@@ -20,11 +20,17 @@ A row with none of the three is refused; nothing here guesses a structure.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import re
 from typing import Mapping
 
 from .lane_eligibility import ServingContext, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE
+from .serving_scope_metadata import (
+    cost_input_tp_degree,
+    recipe_serving_metadata,
+    reconcile_explicit_tp,
+    serving_scope_tp_degree,
+)
 
 #: Row key of a structure stamped from the profile grammar, never by a producer.
 UNIT_STRUCTURE_KEY = "unit_structure"
@@ -196,9 +202,25 @@ def restamp_unit_topology(payload: Mapping, profile, *, input_sha256: str | None
     return result, summary
 
 
+def require_unit_serving_context(recorded, expected: ServingContext, *, unit: str, fmt: str) -> None:
+    """Check that the recorded context agrees with the target and assigned format."""
+    from .activation_operators import resolve_activation_contract, weight_format
+
+    if not isinstance(recorded, Mapping):
+        raise ValueError(f"{unit}: allocation is missing per-unit serving context")
+    context = ServingContext(**recorded)
+    operator = resolve_activation_contract(weight_format(fmt).rsplit("_R", 1)[0], expected.activation_contract)
+    if (context.activation_contract not in (None, operator)
+            or replace(context, activation_contract=expected.activation_contract) != expected):
+        raise ValueError(
+            f"{unit}: allocation context disagrees with the export target or source "
+            f"structure: recorded={context.as_dict()}, expected={expected.as_dict()}")
+
+
 def scope_provenance(target: ServingTarget | None,
-                     contexts: Mapping[str, ServingContext] | None) -> dict:
+                     contexts: Mapping[str, ServingContext] | None, *, tp_degree: int = 1) -> dict:
     if target is None:
         return {}
     return {"target": target.as_dict(),
+            **({"tp_degree": tp_degree} if tp_degree != 1 else {}),
             "by_unit": {name: context.as_dict() for name, context in sorted((contexts or {}).items())}}

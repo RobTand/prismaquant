@@ -90,7 +90,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from .source_read_plan import safetensors_prefix_length
 from .checkpoint_identity import check_checkpoint_load_config
-from .digests import IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
+from .digests import DIRECT_UTF8_LAX, IncrementalSha256, bytes_sha256hex, canonical_json_sha256, file_sha256hex
 from .mount_facts import MOUNTINFO_PATH, descriptor_mount_id, find_mount
 from . import shipcard_rs
 from .shipcard_evidence import is_route_census_evidence_file, route_census_evidence_name
@@ -307,6 +307,15 @@ def _require_not_shipcard_stage(path: Path, root: Path) -> None:
         )
 
 
+def _list_checkpoint_directory(dir_fd: int) -> list[str]:
+    # Btrfs limits directory iteration to the entries visible on the first scan.
+    scan_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        return os.listdir(scan_fd)
+    finally:
+        os.close(scan_fd)
+
+
 def _require_no_shipcard_stages(
     root: Path,
     *,
@@ -319,7 +328,7 @@ def _require_no_shipcard_stages(
                 _require_not_shipcard_stage(root / rel, root)
         return
     if dir_fd is not None:
-        for name in sorted(os.listdir(dir_fd)):
+        for name in sorted(_list_checkpoint_directory(dir_fd)):
             if isinstance(name, str) and _is_shipcard_stage_name(name):
                 _require_not_shipcard_stage(root / name, root)
         return
@@ -401,7 +410,7 @@ def _top_file_sizes(
         }
     if dir_fd is not None:
         out: dict[str, int] = {}
-        for name in sorted(os.listdir(dir_fd)):
+        for name in sorted(_list_checkpoint_directory(dir_fd)):
             if not isinstance(name, str) or not name.endswith(suffix):
                 continue
             st = os.stat(name, dir_fd=dir_fd, follow_symlinks=allow_symlinks)
@@ -460,7 +469,7 @@ def _artifact_entries(dir_fd: int, *, allow_symlinks: bool = False, prefix: str 
         | getattr(os, "O_DIRECTORY", 0)
         | (0 if allow_symlinks else getattr(os, "O_NOFOLLOW", 0))
     )
-    for name in sorted(os.listdir(dir_fd)):
+    for name in sorted(_list_checkpoint_directory(dir_fd)):
         rel = f"{prefix}/{name}" if prefix else name
         try:
             st = os.stat(name, dir_fd=dir_fd, follow_symlinks=allow_symlinks)
@@ -549,7 +558,7 @@ def _identity_file_signatures(dir_fd: int, root: Path, excluded: set[str], *,
     """Stat every file an identity scope with ``excluded`` hashes, without hashing it."""
     sigs = {rel: stat_signature(st) for _fd, _name, rel, st in _aux_entries(
         dir_fd, root, excluded, allow_symlinks=allow_symlinks)}
-    for name in os.listdir(dir_fd):
+    for name in _list_checkpoint_directory(dir_fd):
         if isinstance(name, str) and (name.endswith(".pqcb") or name == "quant_config.json"):
             sigs[name] = stat_signature(os.stat(name, dir_fd=dir_fd, follow_symlinks=allow_symlinks))
     return sigs
@@ -727,7 +736,7 @@ def _reference_model_sha(
         }
     elif dir_fd is not None:
         codebooks = {}
-        for name in sorted(os.listdir(dir_fd)):
+        for name in sorted(_list_checkpoint_directory(dir_fd)):
             if isinstance(name, str) and name.endswith(".pqcb"):
                 cb_size, cb_sha, cb_sig = _hash_regular_in_dir_fd(
                     dir_fd, name, where=str(root), allow_symlinks=allow_symlinks
@@ -808,7 +817,7 @@ def _weight_filenames_in_dir_fd(
                 raise ValueError(f"nested weight container is unsupported: {rel}")
         entries = sorted(rel for rel in frozen_files if "/" not in rel)
     else:
-        entries = sorted(name for name in os.listdir(directory_fd) if isinstance(name, str))
+        entries = sorted(name for name in _list_checkpoint_directory(directory_fd) if isinstance(name, str))
     safetensors = [name for name in entries if name.endswith(".safetensors")]
     if safetensors:
         return "safetensors", safetensors
@@ -1852,7 +1861,7 @@ def _open_artifact_directory(root: Path) -> tuple[int, dict[str, int]]:
 
 def _current_safetensors_names(directory_fd: int) -> list[str]:
     return sorted(
-        name for name in os.listdir(directory_fd)
+        name for name in _list_checkpoint_directory(directory_fd)
         if isinstance(name, str) and name.endswith(".safetensors")
     )
 
@@ -2674,12 +2683,29 @@ def _claimed_bpp(value: Any, *, where: str) -> float | None:
 
 
 def _validate_build_bpp(build: Mapping[str, Any]) -> None:
+    from .layer_config import (
+        BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE, quantizable_population_counts,
+    )
+
+    population = (quantizable_population_counts(build["quantizable_population"])
+                  if "quantizable_population" in build else None)
     claim = build.get("achieved_bpp")
     if claim is None:
         return
     if not isinstance(claim, Mapping):
         raise ValueError("build.achieved_bpp must be a mapping")
     _claimed_bpp(claim.get("value"), where="build.achieved_bpp.value")
+    count = claim.get("quantizable_params")
+    if "quantizable_params" in claim and (type(count) is not int or count <= 0):
+        raise ValueError("build.achieved_bpp.quantizable_params must be a positive integer")
+    scope = claim.get("scope")
+    if scope in (BODY_ASSIGNMENT_BPP_SCOPE, HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE) and population is not None:
+        body, head = population
+        includes_head = scope == HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE
+        if ((includes_head and not head)
+                or (count is None and bool(head) != includes_head)
+                or (count is not None and count != body + (head if includes_head else 0))):
+            raise ValueError("build.achieved_bpp.scope differs from the quantizable population")
 
 
 def _resolved_build(
@@ -2687,23 +2713,29 @@ def _resolved_build(
 ) -> tuple[dict[str, Any], str | None]:
     """Return the build block with its recipe claims and lane."""
     build_payload = dict(build or {})
-    _validate_build_bpp(build_payload)
-    from .layer_config import prefill_frontier_replay_claim, read_layer_config_metadata
+    from .layer_config import (
+        canonicalize_assignment, layer_config_entries, layer_config_metadata, prefill_frontier_replay_claim,
+    )
 
-    # Validate a supplied marker before adding claims; do not silently repair
-    # a build anchor whose research stamps were stripped.
     prefill_frontier_replay_claim(build_payload)
     recipe = build_payload.get("layer_config")
     if recipe and Path(recipe).is_file():
-        metadata = read_layer_config_metadata(recipe)
+        payload = json.loads(Path(recipe).read_bytes())
+        metadata = layer_config_metadata(payload)
         claim = prefill_frontier_replay_claim(metadata)
         if "quantizable_population" in metadata:
-            build_payload["quantizable_population"] = metadata["quantizable_population"]
+            assignment = canonicalize_assignment(layer_config_entries(payload, where=str(recipe)))
+            if metadata.get("assignment_sha256") != DIRECT_UTF8_LAX.sha256(assignment):
+                raise ValueError("recipe quantizable population differs from the assignment identity")
+            population = metadata["quantizable_population"]
+            if build_payload.setdefault("quantizable_population", population) != population:
+                raise ValueError("build quantizable population differs from the recipe")
         if claim:
             for key, value in claim.items():
                 if key in build_payload and build_payload[key] != value:
                     raise ValueError(f"prefill frontier replay build.{key} differs from recipe")
             build_payload.update(claim)
+    _validate_build_bpp(build_payload)
     return build_payload, artifact_lane({"lane": lane, "build": build_payload}, model_dir=root)
 
 
@@ -4019,6 +4051,8 @@ def _allocator_achieved_bpp_claim(
             "source": f"layer_config.json:{selected_by}",
             "selected_label": meta.get("selected_label"),
             "scope": meta.get("selected_achieved_bits_scope", meta.get("achieved_bits_scope")),
+            **({"quantizable_params": meta["selected_bpp_quantizable_params"]}
+               if "selected_bpp_quantizable_params" in meta else {}),
             "note": (
                 "the bpp of the assignment this recipe actually holds, stamped "
                 "by the stage that selected it; it describes the recipe, not "

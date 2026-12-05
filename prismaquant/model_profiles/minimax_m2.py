@@ -48,6 +48,7 @@ _EXPERT_LEAF_RE = re.compile(
 class MiniMaxM2Profile(ModelProfile):
 
     # Detection priority (lower = consulted first): disjoint.
+    compressed_tensors_head_architectures = frozenset(("MiniMaxM2ForCausalLM",))
     priority = 160
 
     @classmethod

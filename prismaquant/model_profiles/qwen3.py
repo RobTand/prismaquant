@@ -36,6 +36,9 @@ def _explicit_declared_entry(explicit, declared, name):
 class Qwen3Profile(ModelProfile):
     """Producer-side structure adapter for original Qwen3 text models."""
 
+    compressed_tensors_head_architectures = frozenset((
+        "Qwen3ForCausalLM", "Qwen3MoeForCausalLM",
+    ))
     priority = 120
 
     @classmethod

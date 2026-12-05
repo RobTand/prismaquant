@@ -13,7 +13,9 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from prismaquant.schemas import (
+    LAYER_CONFIG_META_KEY, RECIPE_SERVING_FIELDS,
     refuse_retired_codebook_format,
+    validate_assignment_metadata_location,
     validate_layer_config_payload,
 )
 
@@ -23,12 +25,9 @@ def strip_weight(name: str) -> str:
     return name[:-len(".weight")] if name.endswith(".weight") else name
 
 
-# Reserved non-tensor key in layer_config.json. No module qname can collide
-# with it (dunder-wrapped, no dots), so allocator metadata can travel WITH the
-# assignment instead of in a side report the exporter never reads (re-vet R11 /
-# debt D4: the allocator resolved `vllm_packed_moe` while export re-resolved
-# `gguf` from the spec, silently coercing 226 Hy3 FP8 Linears to BF16).
-LAYER_CONFIG_META_KEY = "__prismaquant__"
+BODY_ASSIGNMENT_BPP_SCOPE = "body_assignment_tensor_payload"
+HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE = "body_and_head_assignment_tensor_payload"
+RESOLVED_ASSIGNMENT_SCHEMA = "prismaquant.validated_resolved_assignment.v2"
 PACT_V2_ASSIGNMENT_SCHEMA = "prismaquant.pact_v2_assignment.v1"
 PACT_V2_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.v1"
 SERVED_VALIDATION_KEY = "pact_v2_served_validation"
@@ -43,6 +42,26 @@ def layer_config_metadata(payload: Mapping) -> dict:
     """Return the reserved metadata block of a layer_config payload."""
     meta = payload.get(LAYER_CONFIG_META_KEY) if isinstance(payload, Mapping) else None
     return dict(meta) if isinstance(meta, Mapping) else {}
+
+
+def quantizable_population_counts(population: Mapping) -> tuple[int, int]:
+    blocks = (population.get(key) for key in ("body", "head")) if isinstance(population, Mapping) else (None, None)
+    body, head = blocks
+    body_count = body.get("params") if isinstance(body, Mapping) else None
+    if type(body_count) is not int or body_count <= 0 or not isinstance(head, Mapping):
+        raise ValueError("invalid quantizable population counts")
+    if head.get("mode") == "fixed" and "params" not in head:
+        head_count = 0
+    else:
+        head_count = head.get("params")
+        if type(head_count) is not int or head_count <= 0 or head.get("mode") == "fixed":
+            raise ValueError("invalid quantizable population counts")
+    if "selectable" in population:
+        selectable = population["selectable"]
+        total = selectable.get("params") if isinstance(selectable, Mapping) else None
+        if type(total) is not int or total != body_count + head_count:
+            raise ValueError("inconsistent quantizable population counts")
+    return body_count, head_count
 
 
 def assignment_standing_fields(payload: Mapping) -> dict:
@@ -320,6 +339,8 @@ def canonicalize_format(entry: dict | str | int) -> str:
             return "FP8_E5M2"
         if value in ("bf16", "bfloat16", "16"):
             return "BF16"
+        if value == "passthrough":
+            return "PASSTHROUGH"
         raise ValueError(f"unsupported format string: {entry!r}")
     if isinstance(entry, int):
         if entry <= 4:
@@ -341,8 +362,14 @@ def canonicalize_assignment(raw: Mapping) -> dict[str, str]:
 def load_assignment(path: str | Path) -> dict[str, str]:
     """Read a flat layer config or a Pareto v2 assignment envelope."""
     path = Path(path)
-    payload = json.loads(path.read_text())
-    if isinstance(payload, Mapping) and payload.get("schema") == "prismaquant.allocator.pareto_assignment.v2":
-        payload = payload.get("assignment")
-    validate_layer_config_payload(payload, str(path))
-    return canonicalize_assignment(payload)
+    return canonicalize_assignment(layer_config_entries(json.loads(path.read_text()), where=str(path)))
+
+
+def layer_config_entries(payload, *, where: str) -> Mapping:
+    if isinstance(payload, Mapping):
+        validate_assignment_metadata_location(payload, where)
+        if payload.get("schema") == "prismaquant.allocator.pareto_assignment.v2":
+            payload = payload.get("assignment")
+        else:
+            payload = {key: value for key, value in payload.items() if key not in RECIPE_SERVING_FIELDS}
+    return validate_layer_config_payload(payload, where)
