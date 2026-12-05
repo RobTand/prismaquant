@@ -37,12 +37,12 @@ def measurement_manifest(checkpoint, digest, archive):
     return campaign_json(raw), write(archive, name, raw) if archive is not None else ref
 
 
-def require_forward_geometry(rows, modules, prompts):
+def require_forward_geometry(rows, modules, prompts, plan):
     tokens = sum(map(len, prompts))
     for row in rows:
         for name, record in row["records"].items():
             info = modules[name]
-            require_launch_geometry(name, info, record, len(prompts) if is_output_head(info) else tokens)
+            require_launch_geometry(name, info, record, len(prompts) if is_output_head(info, plan) else tokens)
 
 
 def serving_identity(plan, image):
@@ -185,7 +185,7 @@ def measure_arm(stage, spec, base, output):
         generations = llm.generate([dict(prompt_token_ids=p) for p in prompts],
             SamplingParams(temperature=0, max_tokens=1, logprobs=1, detokenize=False, ignore_eos=True), use_tqdm=False)
         rows = call("finish")
-        require_forward_geometry(rows, modules, prompts)
+        require_forward_geometry(rows, modules, prompts, plan)
         return rows, generations
     try:
         if stage == "stage4":

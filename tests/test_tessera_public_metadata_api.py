@@ -72,7 +72,7 @@ snapshot.require_exact_pin()
 from prismaquant.tessera_runtime_contract import TESSERA_DEV_PIN_COMMIT
 from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
 pin = load_tessera_serving_runtime_pin()
-assert pin.commit == pin.producer_commit == TESSERA_DEV_PIN_COMMIT == 'd983ef2dc9f42a8c42dfbe2559d4b4ee05674160'
+assert pin.commit == pin.producer_commit == TESSERA_DEV_PIN_COMMIT == '47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea'
 assert not any(name == 'tessera.serving' or name.startswith('tessera.serving.') for name in sys.modules)
 print('PUBLIC-METADATA-OK')
 '''

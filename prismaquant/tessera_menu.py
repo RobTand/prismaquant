@@ -613,10 +613,12 @@ def tessera_output_head_formats(model_path, profile, context, *,
                                 tensor_parallel=1) -> frozenset[str]:
     """Intersect the pinned producer's head surface with native dense cells."""
     from pathlib import Path
+    from .activation_operators import FAMILY_ACTIVATIONS, candidate_format
+    from .output_head import independent_output_head
     from .tessera_runtime_contract import installed_runtime_snapshot
     from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
 
-    if model_path is None or context is None or profile.name != "glm5_next" or context.structure != "dense":
+    if context is None or context.structure != "dense":
         return frozenset()
     try:
         snapshot = installed_runtime_snapshot()
@@ -625,10 +627,14 @@ def tessera_output_head_formats(model_path, profile, context, *,
         from tessera.serving_parts import source_inventory
         from tessera.vocab_geometry import vocab_parallel_rows
 
+        selection = independent_output_head(model_path, profile)
+        if selection is None:
+            return frozenset()
+        config, shards = selection
+        head, = (name for names in shards.values() for name in names)
         source = Path(model_path)
         source_inventory(source)
-        head = profile.lm_head_name() + ".weight"
-        _, shapes, _, _ = producer.quantizable(source, selected=(head,))
+        _, shapes, _, _ = producer.quantizable(source, selected=(head,), config=config)
         rows, cols = shapes[head]
         per_rank = vocab_parallel_rows(rows, tensor_parallel)
     except (AttributeError, ImportError, KeyError, OSError, SystemExit,
@@ -645,13 +651,14 @@ def tessera_output_head_formats(model_path, profile, context, *,
             continue
         family, rung = parsed
         grid = producer.grid_for(f"{family.base}x{family.arity}" if family.arity > 1 else family.base)
-        # The pinned producer's head plan accepts the FP8 wire family.
-        if (producer.family_for(grid) == producer.FP8
-                and snapshot_rung_admission(name, snapshot, serving_context=context).admitted
+        if (producer.family_for(grid) in (producer.BF16, producer.FP8, producer.NVFP4)
                 and _tp_legal(family, rung, (rows, cols), tp_degree=tensor_parallel,
                               parallel_kind=PARALLEL_COLUMN, require_attested_world=True,
                               unit=head, structure=context.structure, tp_facts=tp_facts)[0]):
-            admitted.add(name)
+            for operator in FAMILY_ACTIVATIONS[family.name]:
+                candidate = candidate_format(name, operator)
+                if snapshot_rung_admission(candidate, snapshot, serving_context=context).admitted:
+                    admitted.add(candidate)
     return frozenset(admitted | {"BF16"}) if admitted else frozenset()
 
 

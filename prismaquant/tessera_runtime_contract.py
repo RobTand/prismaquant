@@ -448,7 +448,7 @@ TESSERA_DEV_PIN_ENV = "PRISMAQUANT_TESSERA_DEV_PIN"
 #: and bare-metal ROCm gfx1151/gfx1201 row_terms_v1 vectors (v72-v75), and marks
 #: fused_module activation_contract shared (v74).
 #: Contract v81 adds 20 image-bound Qwen4 cells and four RDNA libraries.
-TESSERA_DEV_PIN_COMMIT = "d983ef2dc9f42a8c42dfbe2559d4b4ee05674160"
+TESSERA_DEV_PIN_COMMIT = "47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea"
 
 #: sha256 of ``tessera/serving/runtime_contract.json`` at that commit -- the
 #: bytes a human read when the answer below was accepted.  Recorded, and

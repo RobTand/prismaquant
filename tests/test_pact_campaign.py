@@ -11,7 +11,6 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from tessera.serving.scheme import require_full_activation_k
-from tessera.export_serving import GLM_HEAD
 
 from prismaquant.commingling_receipt import ComminglingScope
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, canonical_json_sha256, file_sha256hex
@@ -66,8 +65,9 @@ def test_qwen4_plan_serves_all_candidates_only_on_its_pinned_image():
     assert capture.endswith("@sha256:9ac6aa7cf7b7e49de82b1f36ab5e432cdc084b6f2625fc01c449bbeaab29eab7")
     assert plan["tensor_parallel"] == 1
     assert {structure: len(set(formats)) for structure, formats in plan["candidate_formats"].items()} == {
-        "dense": 4, "routed_moe": 3,
+        "dense": 4, "routed_moe": 3, "lm_head": 4,
     }
+    assert plan["candidate_formats"]["lm_head"] == plan["candidate_formats"]["dense"]
     assert "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2" in plan["candidate_formats"]["dense"]
     qwen4 = {"architectures": [QWEN4_ARCH]}
     glm = "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"
@@ -81,7 +81,7 @@ def test_qwen4_plan_serves_all_candidates_only_on_its_pinned_image():
     snapshot.require_exact_pin()
     for structure, formats in plan["candidate_formats"].items():
         context = ServingContext(
-            platform="sm_121", structure=structure, residency="resident",
+            platform="sm_121", structure="dense" if structure == "lm_head" else structure, residency="resident",
             runtime_image=image, execution_mode="eager",
             kernel_build="legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130")
         for fmt in formats:
@@ -687,7 +687,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     members = {left: list(QKVZ_UNITS) if sliced else [left], right: [right]}
     wrap = lambda name: name.replace("model.layers.", "model.language_model.layers.") if sliced else name
     source_keys = {unit: wrap(unit) + ".weight" for unit in members[left]}
-    source_keys[right] = GLM_HEAD if sampled_head else right + ".weight"
+    source_keys[right] = "lm_head.weight" if sampled_head else right + ".weight"
     fixed = {"qkv": fmt} if change.startswith("singleton") else {}
     variable = [n for n in order if n not in fixed]
     def alias(name):
@@ -989,16 +989,17 @@ def head_campaign(tmp_path):
 
 @pytest.mark.parametrize(("mode", "refusal"), [
     *((mode, None) for mode in ("selected", "fixed", "auto", "tp", "default_activation", "fixed_default_activation")),
+    *((mode, None) for mode in ("qwen_bf16", "qwen_fp8", "qwen_nvfp4", "qwen_prefixed")),
     ("auto_tied", "must be untied"), ("unplaced", "needs TP column placement"),
-    ("unsupported_tp", "supports head families"), ("padded_tp", "needs vocabulary padding at TP2"),
+    ("unsupported_tp", "no contract-supported TP2 candidate"), ("padded_tp", "only unpadded"),
     ("tied", "must be untied"), ("live_tied", "shares the input embeddings"),
     ("missing", "exactly one checkpoint tensor"), ("ambiguous", "exactly one checkpoint tensor"),
     ("pinned", "is pinned"), ("fixed_bf16", "is in fixed_bf16"),
-    ("qwen4", "Tessera refused output head.*unsupported output head architecture"),
+    ("uncensused", "Tessera refused output head.*no offered ParallelLMHead"),
     ("not_admitted", "did not admit the exact output head"),
     ("body_gap", "block roster differs"), ("body_at_head", "block roster differs"),
-    ("family", "supports head families"), ("fixed_family", "supports head families"),
-    ("padding", "needs vocabulary padding at TP1"), ("fixed_padding", "needs vocabulary padding at TP1"),
+    ("family", "no producer-supported head candidate"), ("fixed_family", "no producer-supported head candidate"),
+    ("padding", "only unpadded"), ("fixed_padding", "only unpadded"),
     *((mode, "uniform bootstrap family") for mode in ("mixed", "mixed_variable_head", "mixed_bootstrap")),
     ("mixed_two_body", "alternating held-out placement"),
     *((mode, "one exact format") for mode in ("rung", "fixed_rung", "other_activation")),
@@ -1021,8 +1022,17 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
         monkeypatch.setattr(planner, "_registered_model_buffers", lambda *_: (set(), set(), True))
     if mode == "missing":
         del tensors[head]
-    if mode in ("ambiguous", "not_admitted"):
-        tensors[alias] = tensors[head].clone() if mode == "ambiguous" else tensors.pop(head)
+    if mode == "ambiguous":
+        tensors[alias] = tensors[head].clone()
+    if mode == "not_admitted":
+        surface = planner.tessera_surface()
+        quantizable = surface.quantizable
+
+        def omit_head(model, **_):
+            return quantizable(model)
+
+        surface.quantizable = omit_head
+        monkeypatch.setattr(planner, "tessera_surface", lambda: surface)
     if mode == "pinned":
         monkeypatch.setattr(Glm5NextProfile, "pinned_names", lambda _: (recipe,))
     spec.update({
@@ -1030,9 +1040,27 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
         "conflict": {"fixed_wire_manifest": {recipe: "TESSERA_E4M3_K1_R1088"}},
         "mixed_variable_head": {"fixed_wire": 81, "fixed_wire_manifest": {body_recipe: bf16}},
     }.get(mode, {}))
-    if mode == "qwen4":
+    if mode == "uncensused":
         config.update(model_type="qwen4_exp", architectures=["Qwen4ExpForConditionalGeneration"])
         menus[recipe] = menus.pop(alias)
+    head_entry = dict(grid="E4M3", q256=1024)
+    if mode.startswith("qwen_") or mode == "other_activation":
+        config.update(model_type="qwen4_moe", architectures=[QWEN4_ARCH])
+        spec["environment"] = dict(serving=dict(image=QWEN4_IMAGE))
+    if mode.startswith("qwen_"):
+        head_fmt, head_entry = {
+            "qwen_bf16": (bf16, dict(grid="BF16", q256=1024)),
+            "qwen_fp8": ("TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2",
+                         dict(grid="E4M3", q256=1088, activation_contract="e4m3_per_row_unfloored_t2")),
+            "qwen_nvfp4": ("TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2",
+                           dict(grid="E2M1x2", q256=896, activation_contract="e2m1_group16_ue4m3_dynamic_t2")),
+        }["qwen_fp8" if mode == "qwen_prefixed" else mode]
+        if mode == "qwen_prefixed":
+            tensors[alias] = tensors.pop(head)
+            head = alias
+        body_fmt = head_fmt
+        menus.update(dense=[body_fmt], lm_head=[head_fmt])
+        del menus[alias]
     if mode == "unknown_alias":
         config.update(model_type="qwen3", architectures=["Qwen3ForCausalLM"])
     if mode in ("body_gap", "mixed_two_body", "mixed_bootstrap"):
@@ -1040,7 +1068,7 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
     if mode in ("body_at_head", "mixed_two_body", "mixed_bootstrap"):
         tensors[body.replace(".0.", ".1.")] = tensors[body].clone()
     if alternative := {
-        "family": bf16, "fixed_family": bf16, "unsupported_tp": bf16,
+        "family": "TESSERA_E2M1_K1_R768", "fixed_family": "TESSERA_E2M1_K1_R768", "unsupported_tp": bf16,
         "rung": "TESSERA_E4M3_K1_R1088", "fixed_rung": "TESSERA_E4M3_K1_R1088",
         "default_activation": head_fmt + "@fp8_per_token_dynamic",
         "fixed_default_activation": head_fmt + "@fp8_per_token_dynamic",
@@ -1088,12 +1116,13 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
     parsed = ModelTopology.from_json(topology)
     runtime = "language_model.lm_head"
     assert plan["source_keys"] == {body_recipe: body, recipe: head}
-    assert (plan["producer_modules"][recipe], plan["runtime_modules"][recipe]) == (recipe, runtime)
+    assert plan["output_head_tensor"] == head
+    producer = head.removesuffix(".weight")
+    assert (plan["producer_modules"][recipe], plan["runtime_modules"][recipe]) == (producer, runtime)
     assert plan["fixed_source_bytes"] == {"model.language_model.embed_tokens.weight": 2_097_152}
     quantizable = 524_288 if fixed else 1_572_864
     assert (plan["total_unique_params"], plan["quantizable_params"], plan["unquantizable_unique_params"]) == (
         2_621_440, quantizable, 2_621_440 - quantizable)
-    head_entry = dict(grid="E4M3", q256=1024)
     assignment = {body_recipe: body_fmt}
     if fixed:
         assert [b.module for b in parsed.blocks] == [body_recipe] and parsed.fixed_wire is None
@@ -1107,15 +1136,16 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
         assert parsed.trace_edges() == [dict(edge_id="mlp.down_proj->lm_head", left=0, right=1, multiplicity=1)]
     if mode == "tp":
         assert plan["rank_shapes"] == {body_recipe: [256, 1024], recipe: [256, 2048]}
-    source = tmp_path / "model"
-    part, = _dense_partitions(config, recipe, runtime, {head: 512}, source=source)
+    part, = _dense_partitions(config, producer, runtime, {head: 512}, head_tensor=head)
     assert (part.tensor, part.row_offset, part.source_rows, part.padding_rows) == (head, 0, 512, 0)
     with pytest.raises(ValueError, match="lacks output partitions"):
         owner = "model.language_model.layers.0.mlp.unsurveyed"
-        _dense_partitions(config, owner, runtime, {owner + ".weight": 63}, source=source)
+        _dense_partitions(config, owner, runtime, {owner + ".weight": 63}, head_tensor=head)
     refs["assignment"] = write(tmp_path, "assignment.json", codec.encoded(assignment))
     planner.export_plan(refs, tmp_path, tmp_path)
-    assert campaign_json((tmp_path / "plan.json").read_bytes()) == {body: dict(grid="E4M3", q256=1024), head: head_entry}
+    assert campaign_json((tmp_path / "plan.json").read_bytes()) == {
+        body: head_entry if mode.startswith("qwen_") else dict(grid="E4M3", q256=1024), head: head_entry,
+    }
 
 
 @pytest.mark.parametrize("declaration", ["default", "role", "fixed"])
@@ -1303,12 +1333,15 @@ def test_live_cell_requires_the_literal_qualified_image(batch, body_m, regime):
     record = dict(symbol=launch[0], decoder=launch[1], kind="dense", policy="TESSERA_BF16:resident",
                   shape=f"M{batch}:N14336:K2048", platform="sm_121", contract="bf16_unquantized", state="served", reason=None)
     geometry = dict(local_shape=(14336, 2048), family="TESSERA_BF16", contract=record["contract"])
-    modules = {n: dict(geometry, source_roles=[{"tensor": t}]) for n, t in (("gate", GLM_HEAD), ("body", "body.weight"))}
+    head = "model.language_model.lm_head.weight"
+    plan = dict(output_head_tensor=head)
+    modules = {n: dict(geometry, source_roles=[{"tensor": t}])
+               for n, t in (("gate", head), ("body", "model.layers.0.aux.lm_head.weight"))}
     body, prompts = dict(record, shape=f"M{body_m}:N14336:K2048"), [list(range(16))] * batch
-    require_forward_geometry([{"records": {"gate": record, "body": body}}], modules, prompts)
+    require_forward_geometry([{"records": {"gate": record, "body": body}}], modules, prompts, plan)
     for name, wrong in (("gate", body), ("body", record)):
         with pytest.raises(ValueError, match=name):
-            require_forward_geometry([{"records": {name: wrong}}], modules, prompts)
+            require_forward_geometry([{"records": {name: wrong}}], modules, prompts, plan)
     op = SimpleNamespace(modules=("gate",), family="TESSERA_BF16_K1", structure="dense",
                          reference_rungs=(1024,), launches={phase:launch}, activation_contract=record["contract"])
     scope = SimpleNamespace(phases={phase:SimpleNamespace(M=body_m, batch_size=batch)}, execution_mode="eager")
@@ -2299,7 +2332,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
             scope.update(structure=scenario, routing_trace_sha256="b"*64, routing_histogram={"0": 1})
     coordinates = {p: {"windows": [0], "context_length": shape["M"]} for p, shape in scope["phases"].items()}
     topology = put("topology", {"blocks": [{"module": "q", "members": ["q"]}], "fixed_wire_manifest": {}})
-    tensor = GLM_HEAD if head else "q.weight"
+    tensor = "lm_head.weight" if head else "q.weight"
     plan_doc = {"topology_sha256": topology["sha256"], "source_keys": {"q": tensor},
                 "fixed_members": {}, "expert_units": {}, "rank_shapes": {},
                 "tensor_parallel": 2 if scenario == "different_tp" else 1}

@@ -140,7 +140,7 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
         census = evidence(census_key)
         manifest = evidence(f"manifest/{arm}")
         modules = manifest["modules"] if historical else deployed(inputs, topo_doc, manifest)[0]
-        head = next((name for name, info in modules.items() if is_output_head(info)), None)
+        head = next((name for name, info in modules.items() if is_output_head(info, inputs)), None)
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
                 and set(modules) == set(order) | pinned.keys(), f"manifest or census differs for {arm}")

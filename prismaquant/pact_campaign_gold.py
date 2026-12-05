@@ -14,7 +14,7 @@ from .pact_campaign_io import (
 def kl_head_module(modules, plan):
     from .pact_campaign_plan import is_output_head, local_geometry
 
-    heads = [(name, info) for name, info in modules.items() if is_output_head(info)]
+    heads = [(name, info) for name, info in modules.items() if is_output_head(info, plan)]
     if heads:
         (name, info), = heads
         return name, dict(info, local_shape=local_geometry(info, plan)[1])

@@ -300,6 +300,13 @@ TESSERA_SOURCE_STATES = {
         "commit": "d983ef2dc9f42a8c42dfbe2559d4b4ee05674160",
         "export.py": "17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318",
         "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
+        "grammar.py": "9f7b3d5be84802ce3f5ae3288b02a0e03ea230d40fa47946b136bf1b31e95606",
+    },
+    "reader-pin-47c9d81b": {
+        "commit": "47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea",
+        "export.py": "17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318",
+        "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
+        "grammar.py": "a63724def606fde4cd531c6525084598ae944011add8c147a2ff086a0a324f6a",
     },
     "unpinned-working-checkout-a9eb572e": {
         "commit": "a9eb572e1b90b17f716562192910681e65430fba",
@@ -330,6 +337,7 @@ TESSERA_GRAMMAR_DIGESTS = frozenset({
     "f2545274c8e03534d040c64fb4fd1a02085de7b5eb106f80e8fb31b05454fac8",
     "9ae1f824afd316950e2ea224df994a9048e90a616d78300a2baf054783786da4",
     "9f7b3d5be84802ce3f5ae3288b02a0e03ea230d40fa47946b136bf1b31e95606",
+    "a63724def606fde4cd531c6525084598ae944011add8c147a2ff086a0a324f6a",
 })
 
 #: The states whose ``export.py`` bytes produce the same wire for the two
@@ -348,7 +356,7 @@ TESSERA_EQUIVALENT_SOURCE_STATES = (
     "reader-pin-09d6559d", "reader-pin-f94929de", "reader-pin-38e96012",
     "reader-pin-a5f3b232", "reader-pin-b40c93cb",
     "reader-pin-2dbac191", "reader-pin-fca4c6ce0", "reader-pin-8bf496ab",
-    "reader-pin-ea05d50e", "reader-pin-d983ef2d",
+    "reader-pin-ea05d50e", "reader-pin-d983ef2d", "reader-pin-47c9d81b",
 )
 
 
@@ -380,6 +388,7 @@ def tessera_source_state() -> dict[str, object]:
         name for name, state in TESSERA_SOURCE_STATES.items()
         if state["export.py"] == export_digest
         and state.get("wire_recipes.py") == wire_recipes_digest
+        and state.get("grammar.py", grammar_digest) == grammar_digest
     ]
     state = named[0] if len(named) == 1 else None
     return {
@@ -663,11 +672,11 @@ def live_pins() -> DomainPins:
 #: At 130ae767 the exporter, wire recipes, and grammar match reader-pin-ea05d50e.
 #: The v81 pin uses the same exporter, grammar, and wire-recipe bytes as v78.
 FROZEN_PINS = DomainPins(
-    reader_dev_pin_commit="d983ef2dc9f42a8c42dfbe2559d4b4ee05674160",
+    reader_dev_pin_commit="47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea",
     reader_dev_pin_contract_sha256=(
         "a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0"
     ),
-    serving_runtime_pinned_commit="d983ef2dc9f42a8c42dfbe2559d4b4ee05674160",
+    serving_runtime_pinned_commit="47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea",
     serving_runtime_pinned_version="0.1.0",
     serving_runtime_pinned_contract_sha256=(
         "a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0"

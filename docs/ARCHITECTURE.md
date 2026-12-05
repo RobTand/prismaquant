@@ -2781,7 +2781,7 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The producer and serving pin is `d983ef2dc9f42a8c42dfbe2559d4b4ee05674160` under schema v2.
+The producer and serving pin is `47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea` under schema v2.
 Contract v81 uses lane schema v12, has 38 cells, and has SHA-256
 `a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
@@ -25903,7 +25903,9 @@ after the decoder layers when the Tessera producer admits that tensor. A head
 alias in `candidate_formats` or `fixed_wire_manifest` selects the exact
 checkpoint tensor. Decoder roles and modules can also end in `.lm_head`.
 If both fields declare the output head, they must use the same alias and format.
-The planner uses Tessera's FP8 and vocabulary geometry checks at each TP degree.
+Tessera maps the selected tensor to a `ParallelLMHead` in the construction census.
+The planner uses the producer's dense admission and vocabulary geometry checks
+for BF16, FP8, and NVFP4 at the requested TP degree.
 Head campaigns use canonical candidate names for the exact control across
 variable blocks and fixed Tessera frames. The plan checks whether mixed
 family counts can fit both a blocked and an alternating placement. For each
@@ -25981,7 +25983,8 @@ the LFM convolution inputs and outputs, have explicit checkpoint-name entries.
 
 Run `plan configs/pact/qwen4-35b-a3b.json OUT` with the same module to enumerate
 checkpoint tensors, profile fusion groups, producer-ordered expert leaves, and
-per-block candidate formats. The plan lists checkpoint-name `PASSTHROUGH`
+per-block candidate formats. The terminal block selects the untied
+`lm_head.weight` and has its own dense menu. The plan lists checkpoint-name `PASSTHROUGH`
 entries. `export-plan` expands an assignment into a producer plan.
 Stage 2 supplies physical execution order and unique resident storage by rank.
 The exact solver uses a block and its measured adjacent edges as its unit of
@@ -30870,9 +30873,9 @@ checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
 digests (#5807). The fill reads and hashes the shards through an open checkpoint
 snapshot. It refuses a symlink at the checkpoint root or a weight manifest
-that differs from the shard bytes. The pinned Tessera commit `d983ef2dc` omits this field in
-`tools/tessera_route_census.py`. A real census can close `route.census` after
-the producer change in RobTand/tessera#2440 and a PrismaQuant pin update.
+that differs from the shard bytes. At the pinned Tessera commit `47c9d81b1`,
+`tools/tessera_route_census.py` emits `checkpoint_identity` after the
+checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight
 content manifest. RobTand/prismaquant#5826 tracks engine-load binding for
 the separate `route.trace` slot.
