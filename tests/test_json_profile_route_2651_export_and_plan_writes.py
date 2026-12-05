@@ -44,7 +44,8 @@ def _export_writes(root, monkeypatch):
     recipe = root / "layer_config.json"
     recipe.write_text(json.dumps({vision: "FP8_E4M3"}))
     output = root / "export"
-    # Replace the text-body GPU sweep. Keep the export writes on CPU.
+    # Replace text-model setup and the GPU sweep. Keep the export writes on CPU.
+    monkeypatch.setattr(exporter, "_native_export_skeleton", lambda *a, **k: torch.nn.Module())
     monkeypatch.setattr(exporter, "materialize_tensors_streaming", lambda *a, **k: ({}, {}))
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *a, **k: torch.device("cpu"))
     monkeypatch.setattr(exporter, "_ALLOCATOR_TARGET_PROFILE", "research")

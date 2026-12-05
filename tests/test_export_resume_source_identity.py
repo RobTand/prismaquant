@@ -29,7 +29,7 @@ from torch import nn  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
 
 from prismaquant import export_native_compressed as export  # noqa: E402
-from prismaquant import sensitivity_probe, streaming_model  # noqa: E402
+from prismaquant import sensitivity_probe, streaming_model, streaming_skeleton  # noqa: E402
 from prismaquant.streamed_model_identity import build_source_checkpoint_identity  # noqa: E402
 
 # Two FP32 values inside one BF16 ulp at 0.5, as in test_export_buffer_*: a
@@ -88,7 +88,7 @@ def _exporter(tmp_path, monkeypatch):
         AutoConfig, "from_pretrained", lambda *a, **kw: SimpleNamespace())
     monkeypatch.setattr(sensitivity_probe, "stage_text_only", lambda p: p)
     monkeypatch.setattr(
-        streaming_model, "_skeleton_config_and_class",
+        streaming_skeleton, "_skeleton_config_and_class",
         lambda config, **kw: (config, Skeleton))
     monkeypatch.setattr(streaming_model, "_init_rotary_inplace", lambda *a: None)
     monkeypatch.setattr(export, "_PRODUCTION_WEIGHT_CACHE", None)

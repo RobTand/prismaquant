@@ -57,10 +57,12 @@ hand-coded patterns to drift.
 
 The profile pins the MoE router ``feed_forward.gate`` and the two mixer
 Linears ``conv.in_proj`` and ``conv.out_proj``. Stock vLLM v0.26.0 creates
-``ShortConv`` without a quantization config in ``lfm2_moe.py:348``.
-Compressed-tensors serving failed at ``short_conv.out_proj.input_global_scale``
-in the original LFM validation. The newer Tessera census offers both Linears,
-but cached export refuses the three row partitions of ``short_conv.in_proj``.
+``ShortConv`` without a quantization config. Compressed-tensors load failed
+with ``KeyError`` for ``short_conv.out_proj.input_global_scale``. Stock vLLM v0.28
+passes ``quant_config`` to ``ShortConv`` and its ``out_proj`` Linear.
+The 2026-09-06 Tessera run refused strict cell qualification for
+``short_conv.out_proj``. Cached export with ``--cached-units`` refuses the
+three row slices of ``short_conv.in_proj``.
 
 Text-only family: no multimodal umbrella and no MTP head, so
 ``live_to_recipe_name`` / ``source_tensor_name`` are identity and

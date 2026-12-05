@@ -9,7 +9,7 @@ from torch import nn
 from safetensors.torch import load_file, save_file
 
 from prismaquant import export_native_compressed as export
-from prismaquant import layer_streaming, sensitivity_probe, streaming_model
+from prismaquant import layer_streaming, sensitivity_probe, streaming_model, streaming_skeleton
 
 
 @pytest.fixture(scope="module")
@@ -53,7 +53,7 @@ def _export_fixture(tmp_path, monkeypatch, export_sources, layers=1):
     from transformers import AutoConfig
     monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *a, **kw: SimpleNamespace())
     monkeypatch.setattr(sensitivity_probe, "stage_text_only", lambda path: path)
-    monkeypatch.setattr(streaming_model, "_skeleton_config_and_class",
+    monkeypatch.setattr(streaming_skeleton, "_skeleton_config_and_class",
                         lambda config, **kw: (config, Skeleton))
     monkeypatch.setattr(streaming_model, "_init_rotary_inplace", lambda *a: None)
     monkeypatch.setattr(export, "_PRODUCTION_WEIGHT_CACHE", None)

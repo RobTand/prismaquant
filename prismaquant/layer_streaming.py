@@ -1096,6 +1096,7 @@ def _materialize(model: nn.Module, prefixes: list[str],
                  device: torch.device, dtype: torch.dtype,
                  fp8_scale_inv_map: dict[str, tuple[str, str]] | None = None,
                  *, source_authentication=None, observe_source_read=nullcontext,
+                 source_dtypes: dict[str, torch.dtype] | None = None,
                  ) -> int:
     """Load all tensors whose model-side name starts with any prefix in
     `prefixes` onto `device`, with parameters as `dtype` and buffers in their declared dtype. Uses the checkpoint-side key to
@@ -1111,6 +1112,7 @@ def _materialize(model: nn.Module, prefixes: list[str],
     if original:
         source_authentication.require_material_device(device)
     buffer_dtypes = _model_tensor_dtypes(model, dtype)
+    buffer_dtypes.update(source_dtypes or {})
     # The one selection every declared readset is built from (PQ #1095).
     by_shard = select_source_tensors(model_to_shard, model_to_ckpt, prefixes)
     # Collect loaded tensors first so we can batch the scale-read pass.

@@ -955,6 +955,19 @@ def _assert_unique(label: str, values: Iterable[str]) -> None:
         raise ValueError(f"model graph has duplicate {label}: {sample}")
 
 
+def structural_passthrough_tensors(model: nn.Module, profile) -> set[str]:
+    """Return live tensor names outside the Linear and packed expert weights."""
+    packed_names = set(profile.packed_expert_param_names())
+    modules = dict(model.named_modules())
+    names = {name for name, _ in model.named_buffers(remove_duplicate=False)}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        qname, attr = _split_param_name(name)
+        role = _infer_role(attr, tuple(param.shape), qname, modules.get(qname), packed_names)
+        if role not in {"linear_weight", "packed_expert_weight"}:
+            names.add(name)
+    return names
+
+
 def _split_param_name(full_name: str) -> tuple[str, str]:
     if "." not in full_name:
         return full_name, ""

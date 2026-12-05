@@ -32962,9 +32962,16 @@ The pin audit in #5827 leaves three specs with explicit names.
 
 | Profile | Pins | Reason |
 | --- | --- | --- |
-| `lfm2_moe` | 3 | The MoE router and the two `ShortConv` Linears. Stock vLLM v0.26 constructs `ShortConv` without a quantization config. The Tessera census offers both Linears, and `--cached-units` refuses the three row slices of `in_proj`. |
+| `lfm2_moe` | 3 | The MoE router and the two `ShortConv` Linears. See the version-specific evidence below. |
 | `glm5_next` | 18 | KDA, MLA, and indexer Linears lack stock compressed-tensors routes. Tessera's selective constructor has a separate census. The stock router and the draft `eh_proj` also lack stock quantization routes. |
 | `qwen4_exp` | 10 | The shared expert gate and eight hyper-connection Linears take no quantization config in the reference vLLM source. QSA can fold the indexer Linear into QKV when their quantization methods match. The pinned Tessera contract has no Qwen4 construction census. |
+
+Stock vLLM v0.26.0 creates `ShortConv` without `quant_config`.
+Compressed-tensors load failed with `KeyError` for `short_conv.out_proj.input_global_scale`.
+Stock vLLM v0.28 passes `quant_config` to `ShortConv` and its `out_proj` Linear.
+The 2026-09-06 Tessera run refused strict cell qualification for `short_conv.out_proj`.
+[Strict check log](/mnt/shared/tessera-measurements/mixed-lfm-237-2026-09-06/serve-03/strict-check.log)
+Cached export with `--cached-units` refuses the three row slices of `short_conv.in_proj`.
 
 `ModelProfile.is_pinned_name` checks the raw module name and the recipe name.
 Both names can include a trailing `.weight`. GLM's KDA forget projections

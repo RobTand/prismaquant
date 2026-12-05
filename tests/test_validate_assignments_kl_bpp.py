@@ -128,6 +128,41 @@ def test_selectable_bf16_head_counts_once_in_validator_bpp():
                      "excluded_entries": 1, "scope": "body_assignment_tensor_payload"}
 
 
+@pytest.mark.parametrize("has_immutable_stats", [False, True])
+def test_lfm_bpp_excludes_non_linear_tensors(tmp_path, has_immutable_stats):
+    from transformers import Lfm2MoeConfig
+
+    from prismaquant.model_profiles.lfm2_moe import Lfm2MoeProfile
+    from prismaquant.validate_assignments_kl import _structural_bpp_exclusions
+
+    Lfm2MoeConfig(
+        vocab_size=128, hidden_size=128, intermediate_size=256, num_hidden_layers=2,
+        num_dense_layers=1, num_experts=2, num_experts_per_tok=1, moe_intermediate_size=64,
+        num_attention_heads=4, num_key_value_heads=2, layer_types=["full_attention", "conv"],
+    ).save_pretrained(tmp_path)
+    profile = Lfm2MoeProfile()
+    structural = _structural_bpp_exclusions(str(tmp_path), profile)
+    linear = "model.layers.0.self_attn.out_proj"
+    immutable = (
+        "model.embed_tokens", "model.embedding_norm", "model.layers.0.operator_norm",
+        "model.layers.0.ffn_norm", "model.layers.0.self_attn.q_layernorm",
+        "model.layers.0.self_attn.k_layernorm", "model.layers.1.conv.conv",
+        "model.layers.1.feed_forward.expert_bias",
+    )
+    stats = {linear: {"n_params": 16384, "in_features": 128, "out_features": 128}}
+    if has_immutable_stats:
+        stats.update(dict.fromkeys(immutable, stats[linear]))
+    assignment = {**dict.fromkeys(immutable, "BF16"), linear: "FP8_E4M3"}
+    specs = {fmt: fr.get_format(fmt) for fmt in ("BF16", "FP8_E4M3")}
+    details = _assignment_bpp_details(
+        stats, assignment, specs, profile=profile, structural_passthrough=structural)
+    assert (details["bpp"], details["quantizable_entries"], details["quantizable_params"]) == (8.25, 1, 16384)
+    assert details["excluded_entries"] == (len(immutable) if has_immutable_stats else 0)
+    del stats[linear]
+    with pytest.raises(ValueError, match=r"missing probe stats for 1 mutable.*self_attn.out_proj"):
+        _assignment_bpp_details(stats, assignment, specs, profile=profile, structural_passthrough=structural)
+
+
 def test_kl_repeat_summary_reports_stderr_and_ucb():
     summary = _kl_repeat_summary([0.10, 0.20, 0.30], ucb_z=2.0)
 

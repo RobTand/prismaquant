@@ -211,6 +211,9 @@ def _profile_excludes_bpp_name(name: str, fmt: str, profile) -> bool:
     is_pinned = getattr(profile, "is_pinned_name", None)
     if callable(is_pinned) and bool(is_pinned(name)):
         return True
+    embedding_name = getattr(profile, "embedding_name", None)
+    if callable(embedding_name) and name.removesuffix(".weight") == embedding_name():
+        return True
     passthrough_prefixes = getattr(profile, "source_passthrough_prefixes", None)
     if callable(passthrough_prefixes):
         for raw_prefix in passthrough_prefixes():
@@ -222,6 +225,17 @@ def _profile_excludes_bpp_name(name: str, fmt: str, profile) -> bool:
     return False
 
 
+def _structural_bpp_exclusions(model_path: str, profile) -> set[str]:
+    from .model_profiles.structure import structural_passthrough_tensors
+    from .streaming_skeleton import build_streaming_skeleton, load_streaming_auto_config
+
+    config = load_streaming_auto_config(model_path, model_path, trust_remote_code=profile.trust_remote_code)
+    model = build_streaming_skeleton(config, multimodal=profile.requires_multimodal_skeleton(),
+                                     log_prefix="[validate-kl]")
+    return {profile.live_to_recipe_name(name).removesuffix(".weight")
+            for name in structural_passthrough_tensors(model, profile)}
+
+
 def _assignment_bpp_details(
     stats: Mapping,
     assignment: Mapping[str, str],
@@ -229,6 +243,7 @@ def _assignment_bpp_details(
     *,
     profile=None,
     head_formats: frozenset[str] | None = None,
+    structural_passthrough: frozenset[str] | set[str] = frozenset(),
     where: str = "assignment bpp",
 ) -> dict[str, float | int | str]:
     from .output_head import is_lm_head_name
@@ -238,7 +253,8 @@ def _assignment_bpp_details(
             if fmt != "BF16" and fmt not in head_formats:
                 raise ValueError(f"{where}: {name} has no output head route for {fmt}")
             return not head_formats
-        return _profile_excludes_bpp_name(str(name), str(fmt), profile)
+        return (name.removesuffix(".weight") in structural_passthrough
+                or _profile_excludes_bpp_name(name, fmt, profile))
 
     names = [name for name, fmt in assignment.items() if not excluded(name, fmt)]
     missing = [name for name in names if name not in stats]
@@ -1246,16 +1262,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         len(assignments) != 1 or assignments[0][0] != base_assignment
     ):
         parser.error("additivity requires one current base assignment")
-    for assignment, row in assignments:
-        # Price every assignment before loading a multi-billion-parameter
-        # model, so a format the registry refuses fails here.
-        assignment_bit_total(
-            stats,
-            assignment,
-            specs_by_name,
-            where=f"assignment {row['label']!r} ({row['path']})",
-        )
-
     # Load the render cache before tokenizer/model construction.
     dtype = _dtype_from_name(args.dtype)
     production_cache = None
@@ -1269,14 +1275,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.model, local_files_only=args.local_files_only,
     ))
     profile = detect_profile_with_warning(args.model, entrypoint="validate-kl")
+    head_formats_by_row = {}
     bpp_by_row = {}
     for assignment, row in assignments:
-        head_formats = fr.output_head_formats(
+        head_formats_by_row[row["label"], row["path"]] = fr.output_head_formats(
             args.model, profile, tessera_scope=row.get("tessera_serving_scope"), assignment=assignment,
             **({"export_container": row["export_container"]} if "export_container" in row else {}),
         )
+    structural_passthrough = _structural_bpp_exclusions(args.model, profile) if profile else frozenset()
+    for assignment, row in assignments:
         bpp_by_row[row["label"], row["path"]] = _assignment_bpp_details(
-            stats, assignment, specs_by_name, profile=profile, head_formats=head_formats,
+            stats, assignment, specs_by_name, profile=profile,
+            head_formats=head_formats_by_row[row["label"], row["path"]],
+            structural_passthrough=structural_passthrough,
             where=f"assignment {row['label']!r} ({row['path']})",
         )
     native_source = source_model_decode_contract(args.model) is not None
@@ -1409,6 +1420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             for assignment, row in assignments:
                 bpp_by_row[row["label"], row["path"]] = _assignment_bpp_details(
                     stats, assignment, specs_by_name, profile=profile, head_formats=frozenset(),
+                    structural_passthrough=structural_passthrough,
                     where=f"assignment {row['label']!r} ({row['path']})",
                 )
         model.eval()

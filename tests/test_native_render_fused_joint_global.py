@@ -1123,6 +1123,7 @@ def _streaming_export(rendered, source: Path, device: str, monkeypatch) -> dict:
 
     import prismaquant.sensitivity_probe as sensitivity_probe
     import prismaquant.streaming_model as streaming_model
+    import prismaquant.streaming_skeleton as streaming_skeleton
 
     class Skeleton:
         @staticmethod
@@ -1135,7 +1136,7 @@ def _streaming_export(rendered, source: Path, device: str, monkeypatch) -> dict:
             AutoConfig, "from_pretrained", lambda *a, **kw: SimpleNamespace())
         patch.setattr(sensitivity_probe, "stage_text_only", lambda path: path)
         patch.setattr(
-            streaming_model, "_skeleton_config_and_class",
+            streaming_skeleton, "_skeleton_config_and_class",
             lambda config, **kw: (config, Skeleton))
         patch.setattr(streaming_model, "_init_rotary_inplace", lambda *a: None)
         enc.materialize_tensors_streaming(

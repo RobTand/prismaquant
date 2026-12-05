@@ -72,7 +72,6 @@ import os
 import re
 import shutil
 import time
-from contextlib import contextmanager
 from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
@@ -83,13 +82,6 @@ import torch
 import torch.nn as nn
 from .digests import DIRECT_ASCII_SPACED_LAX, INSERTION_ASCII_INDENT2_LAX
 from .cost_stage_checkpoint import atomic_write_bytes, unique_temp_suffix
-try:
-    from accelerate import init_empty_weights
-except ModuleNotFoundError:
-    @contextmanager
-    def init_empty_weights():
-        with torch.device("meta"):
-            yield
 from safetensors.torch import save_file
 
 from . import io_spans
@@ -114,7 +106,6 @@ from .layer_config import (
     canonicalize_format,
 )
 from .layer_config import (
-    is_layer_config_meta_key as _is_layer_config_meta_key,
     layer_config_metadata as _layer_config_metadata,
 )
 from .schemas import refuse_retired_codebook_format, validate_layer_config_payload
@@ -2238,6 +2229,8 @@ def _fp8_source_config_overlay(
     assignment: dict[str, str],
     bf16_passthrough: set[str],
     profile,
+    *,
+    structural_passthrough: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[dict[str, str], set[str], set[str]]:
     """Mirror streaming materialization's FP8_SOURCE passthrough in config.
 
@@ -2259,7 +2252,7 @@ def _fp8_source_config_overlay(
         fp8_source_map,
         source_dtype_by_name,
         profile,
-    )
+    ) - structural_passthrough
     if not source_recipe_keys:
         return dict(assignment), set(bf16_passthrough), set()
 
@@ -2301,6 +2294,18 @@ def _compressed_tensor_key(base_name: str, suffix: str) -> str:
     return f"{base_name}.{suffix}"
 
 
+def _native_export_skeleton(model_path: str, *, multimodal: bool) -> nn.Module:
+    from .sensitivity_probe import stage_multimodal, stage_text_only
+    from .streaming_skeleton import build_streaming_skeleton, load_streaming_auto_config
+
+    if multimodal:
+        print("[export-stream] using the multimodal skeleton", flush=True)
+    staged = stage_multimodal(model_path) if multimodal else stage_text_only(model_path)
+    config = load_streaming_auto_config(model_path, staged)
+    model = build_streaming_skeleton(config, multimodal=multimodal, log_prefix="[export-stream]")
+    return model.eval().requires_grad_(False)
+
+
 def materialize_tensors_streaming(
     model_path: str,
     assignment: dict[str, str],
@@ -2313,16 +2318,13 @@ def materialize_tensors_streaming(
     tensor_sink: Callable[[dict[str, torch.Tensor]], None] | None = None,
     export_cache_dir: str | None = None,
     layer_range: tuple[int, int] | None = None,
+    model: nn.Module | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict]:
     """Export selected layers, or emit the checkpoint's head and all layers.
 
     Each cached layer carries tensors, histogram rows, and do-no-harm counts.
     A tensor sink consumes one batch at a time. Without a sink, return tensors.
     """
-    from prismaquant.model_runtime import initialize_model_runtime
-    initialize_model_runtime()
-    from transformers import AutoConfig, AutoModelForCausalLM
-
     from .layer_streaming import (
         _build_concat_merger,
         _build_expert_packer,
@@ -2337,15 +2339,9 @@ def materialize_tensors_streaming(
         _resolve_base_prefix,
         _unload,
     )
-    from .sensitivity_probe import stage_multimodal, stage_text_only
-    from .streaming_model import read_ahead_source_files
+    from .model_profiles.structure import structural_passthrough_tensors
+    from .streaming_model import _init_rotary_inplace, read_ahead_source_files
     read_ahead_seen: set = set()
-    # Canonical rotary init (profile-driven multi-layer-type dispatch).
-    from .streaming_model import (
-        _init_rotary_inplace,
-        _mask_cuda_queries_during_meta_init,
-        _skeleton_config_and_class,
-    )
 
     # ----- 1. Meta skeleton + manual head materialization -----
     # Pure `init_empty_weights` path — avoids accelerate's
@@ -2365,29 +2361,8 @@ def materialize_tensors_streaming(
     # visual tower stays on meta either way — export ships it via the
     # source-passthrough merge, never through the body walk.
     multimodal_skeleton = bool(profile.requires_multimodal_skeleton())
-    if multimodal_skeleton:
-        print("[export-stream] profile has no text-only skeleton route; "
-              "using the multimodal construction", flush=True)
-        staged = stage_multimodal(model_path)
-    else:
-        staged = stage_text_only(model_path)
-    config = AutoConfig.from_pretrained(staged, trust_remote_code=True)
-    config, model_cls = _skeleton_config_and_class(
-        config, multimodal=multimodal_skeleton,
-        log_prefix="[export-stream]")
-    # _init_weights is globally no-op'd by prismaquant.__init__'s
-    # _polyfill_transformers (wasted work + transformers-5.x compat
-    # landmine on remote modeling files).
-    with _mask_cuda_queries_during_meta_init("[export-stream]"):
-        with init_empty_weights():
-            if model_cls is AutoModelForCausalLM:
-                model = AutoModelForCausalLM.from_config(
-                    config, trust_remote_code=True)
-            else:
-                model = model_cls._from_config(config)
-    model.eval()
-    for p in model.parameters():
-        p.requires_grad_(False)
+    if model is None:
+        model = _native_export_skeleton(model_path, multimodal=multimodal_skeleton)
     base_model, layers = _get_layer_list(model)
     base_prefix = _resolve_base_prefix(model, base_model)
     num_layers = len(layers)
@@ -2414,6 +2389,12 @@ def materialize_tensors_streaming(
         name: value.dtype
         for name, value in model.named_buffers(remove_duplicate=False)
     }
+    passthrough_dtypes = {
+        name: source_dtype_by_name[name]
+        for name in structural_passthrough_tensors(model, profile)
+        if name in source_dtype_by_name
+    }
+    declared_buffer_dtypes.update(passthrough_dtypes)
     # Per-expert -> packed-3D bridge for checkpoints that ship MoE experts
     # unfused while the live module is packed (driven by the model profile;
     # None for every other model). Keeps the exporter's source read aligned
@@ -2490,7 +2471,8 @@ def materialize_tensors_streaming(
     if layer_range is None:
         loaded_n = _materialize(model, head_pfxs, weight_shard, weight_ckpt,
                                 device, dtype,
-                                fp8_scale_inv_map=fp8_scale_inv_map)
+                                fp8_scale_inv_map=fp8_scale_inv_map,
+                                source_dtypes=passthrough_dtypes)
 
     # Rotary's `inv_freq` isn't in the state_dict — compute from config.
     if layer_range is None:
@@ -2511,16 +2493,10 @@ def materialize_tensors_streaming(
     head_ignored = any(is_lm_head_name(name, profile) for name in bf16_passthrough)
 
     def _emit_head_param(full_qname: str, param: nn.Parameter):
-        recipe_key = profile.live_to_recipe_name(full_qname).removesuffix(".weight")
-        is_output_head = full_qname.endswith(".weight") and is_lm_head_name(recipe_key, profile)
-        if is_output_head and head_key is not None:
-            recipe_key = head_key
-        recipe_fmt = assignment.get(recipe_key)
-        fmt = recipe_fmt
-        if recipe_key in bf16_passthrough or (is_output_head and head_ignored):
-            fmt = "BF16"
-        if fmt is not None:
-            fmt = _native_render_codec.canonical_export_format(fmt)
+        is_output_head = full_qname.endswith(".weight") and is_lm_head_name(
+            profile.live_to_recipe_name(full_qname), profile)
+        fmt = (_native_render_codec.canonical_export_format(assignment[head_key])
+               if is_output_head and head_key is not None and not head_ignored else "BF16")
         if fmt == "FP8_SOURCE":
             raise NotImplementedError(
                 f"[export-stream] FP8_SOURCE not wired for head params "
@@ -2529,16 +2505,16 @@ def materialize_tensors_streaming(
                 f"allocator's passthrough-integrity filter should reject "
                 f"FP8_SOURCE for these. If a future model ships FP8 "
                 f"head weights, add the passthrough path here.")
-        if fmt is not None and fmt != "BF16":
+        if fmt != "BF16":
             compressed = _pack_production_cached_2d(
-                recipe_key, recipe_fmt, nvfp4_global_real_override=None, device=device,
+                head_key, fmt, nvfp4_global_real_override=None, device=device,
             )
             if compressed is None:
                 compressed = _native_render_codec.quantize_2d(
                     param.detach().float(), fmt,
                     nvfp4_global_real_override=None,
-                    linear_name=recipe_key,
-                 cached_activations=(_CACHED_ACTIVATIONS.get(recipe_key) if _CACHED_ACTIVATIONS is not None else None), input_global_scale_override=_native_render_codec.resolve_nvfp4_input_global_scale(target=recipe_key, calibrated_scales=_INPUT_GLOBAL_SCALES), levers=_export_render_options())
+                    linear_name=head_key,
+                 cached_activations=(_CACHED_ACTIVATIONS.get(head_key) if _CACHED_ACTIVATIONS is not None else None), input_global_scale_override=_native_render_codec.resolve_nvfp4_input_global_scale(target=head_key, calibrated_scales=_INPUT_GLOBAL_SCALES), levers=_export_render_options())
             for suffix, t in compressed.items():
                 out_key = _compressed_tensor_key(full_qname.removesuffix(".weight"), suffix)
                 out[out_key] = t.cpu()
@@ -4848,22 +4824,33 @@ def _main_impl(argv: Sequence[str] | None = None):
     if args.layer_config is None:
         ap.error("--layer-config is required unless --perturbed-x-dir is supplied")
 
-    with open(args.layer_config) as _lc_for_cache:
-        _layer_config_payload_for_cache = json.load(_lc_for_cache)
-    validate_layer_config_payload(_layer_config_payload_for_cache, args.layer_config)
-    _native_head_key(_layer_config_payload_for_cache, profile)
+    with open(args.layer_config) as recipe_file:
+        raw_recipe = json.load(recipe_file)
+    validate_layer_config_payload(raw_recipe, args.layer_config)
+    _native_head_key(raw_recipe, profile)
     from .research_cost_acceptance import enforce_research_export_acknowledgement
     enforce_research_export_acknowledgement(
-        _layer_config_payload_for_cache,
+        raw_recipe,
         acknowledged=args.allow_research_cost_selection,
         where="export_native_compressed",
     )
-    _assignment_for_cache = _canonicalize_assignment(_layer_config_payload_for_cache)
-    _assignment_for_cache, _ = _coerce_runtime_legal_assignment(
-        args.model,
-        _assignment_for_cache,
-        profile,
-    )
+    from .model_profiles.structure import structural_passthrough_tensors
+
+    _allocator_meta = _layer_config_metadata(raw_recipe)
+    if _allocator_meta.get("target_profile"):
+        _ALLOCATOR_TARGET_PROFILE = str(_allocator_meta["target_profile"])
+        print(f"[export] allocator target profile (from layer_config): "
+              f"{_ALLOCATOR_TARGET_PROFILE}", flush=True)
+    model = _native_export_skeleton(args.model, multimodal=profile.requires_multimodal_skeleton())
+    structural_passthrough = {
+        profile.live_to_recipe_name(name).removesuffix(".weight")
+        for name in structural_passthrough_tensors(model, profile)
+    } - output_head_aliases(profile)
+    assignment = {
+        name: "BF16" if name.removesuffix(".weight") in structural_passthrough else fmt
+        for name, fmt in _canonicalize_assignment(raw_recipe).items()
+    }
+    assignment, runtime_coerced = _coerce_runtime_legal_assignment(args.model, assignment, profile)
 
     dtype = torch.bfloat16
     if args.production_weight_cache:
@@ -4889,7 +4876,7 @@ def _main_impl(argv: Sequence[str] | None = None):
         _PRODUCTION_CACHE_PREFETCH_MODE = str(
             args.production_cache_prefetch or "warn").lower()
         expected_keys, missing_keys = _production_cache_expected_keys(
-            _assignment_for_cache
+            assignment
         )
         if missing_keys:
             mtp_missing = [k for k in missing_keys
@@ -5009,11 +4996,7 @@ def _main_impl(argv: Sequence[str] | None = None):
         else:
             # Pull candidate names from the recipe — ActivationIndex
             # only loads for names that actually have a cached file.
-            with open(args.layer_config) as _lc:
-                _recipe_payload = json.load(_lc)
-            validate_layer_config_payload(_recipe_payload, args.layer_config)
-            _recipe_names = [n for n in _recipe_payload.keys()
-                             if not _is_layer_config_meta_key(n)]
+            _recipe_names = list(assignment)
             idx = ActivationIndex(cache_dir, _recipe_names)
             _ACTIVATION_CACHE_FINGERPRINT = _activation_index_fingerprint(
                 idx, cache_dir)
@@ -5054,18 +5037,6 @@ def _main_impl(argv: Sequence[str] | None = None):
                   f"{len(scales)}/{len(_recipe_names)} Linears from "
                   f"{cache_dir}", flush=True)
 
-    raw_recipe = _layer_config_payload_for_cache
-    _allocator_meta = _layer_config_metadata(raw_recipe)
-    if _allocator_meta.get("target_profile"):
-        _ALLOCATOR_TARGET_PROFILE = str(_allocator_meta["target_profile"])
-        print(f"[export] allocator target profile (from layer_config): "
-              f"{_ALLOCATOR_TARGET_PROFILE}", flush=True)
-    assignment = _canonicalize_assignment(raw_recipe)
-    assignment, runtime_coerced = _coerce_runtime_legal_assignment(
-        args.model,
-        assignment,
-        profile,
-    )
     if runtime_coerced:
         print(_runtime_coercion_report(runtime_coerced), flush=True)
     whole_artifact_budget_from_assignment_payload(
@@ -5082,7 +5053,7 @@ def _main_impl(argv: Sequence[str] | None = None):
         args.ignore,
         profile,
         _allocator_meta,
-    )
+    ) | (structural_passthrough & assignment.keys())
     head_key = _native_head_key(assignment, profile)
     if head_key is not None and assignment[head_key] != "BF16":
         if any(is_lm_head_name(name, profile) for name in bf16_passthrough):
@@ -5095,6 +5066,7 @@ def _main_impl(argv: Sequence[str] | None = None):
             assignment,
             bf16_passthrough,
             profile,
+            structural_passthrough=structural_passthrough,
         )
     )
     if fp8_source_overrides:
@@ -5157,6 +5129,7 @@ def _main_impl(argv: Sequence[str] | None = None):
         tensor_sink=lambda batch: writer.add_tensors(_rename_body_batch(batch)) if writer else None,
         export_cache_dir=args.export_cache_dir,
         layer_range=args.layer_range,
+        model=model,
     )
     if args.layer_range is not None:
         return

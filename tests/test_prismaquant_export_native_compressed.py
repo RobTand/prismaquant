@@ -89,6 +89,7 @@ def lfm_source(tmp_path, monkeypatch):
         model = Lfm2MoeForCausalLM(cfg)
         source = {key: torch.randn(value.shape).bfloat16()
                   for key, value in model.state_dict().items() if key != "lm_head.weight"}
+        source["model.embedding_norm.weight"] = torch.randn(cfg.hidden_size)
     save_file(source, src / "model.safetensors")
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
     return src, source
@@ -106,6 +107,33 @@ def test_lfm_streaming_export_preserves_final_norm(tmp_path, lfm_source):
     name = "model.embedding_norm.weight"
     assert written[name].dtype == source[name].dtype
     assert torch.equal(written[name].view(torch.uint8), source[name].view(torch.uint8))
+
+
+def test_lfm_streaming_export_ignores_non_linear_assignments(tmp_path, lfm_source):
+    from safetensors.torch import load_file
+
+    src, source = lfm_source
+    recipe, out = tmp_path / "recipe.json", tmp_path / "export"
+    embedding = "model.embed_tokens"
+    norm = "model.embedding_norm"
+    linear = "model.layers.0.self_attn.out_proj"
+    recipe.write_text(json.dumps(dict.fromkeys((embedding, norm, linear), "FP8_E4M3")))
+    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+    written = {key: value for shard in out.glob("*.safetensors")
+               for key, value in load_file(shard).items()}
+    for base, dtype in ((embedding, torch.bfloat16), (norm, torch.float32)):
+        name = base + ".weight"
+        assert written[name].dtype == dtype
+        assert torch.equal(written[name].view(torch.uint8), source[name].view(torch.uint8))
+        assert {key for key in written if key.startswith(base + ".")} == {name}
+    assert written[linear + ".weight"].dtype == torch.float8_e4m3fn
+    assert linear + ".weight_scale" in written
+    config = json.loads((out / "config.json").read_text())["quantization_config"]
+    targets = {target for group in config["config_groups"].values() for target in group["targets"]}
+    assert targets == {"re:^model[.]layers[.]0[.]self_attn[.]out_proj$"}
+    assert {embedding, norm} <= set(config["ignore"])
+    manifest = json.loads((out / "mixed_native_manifest.json").read_text())
+    assert manifest["bf16_audit"]["counts"] == {"passthrough_or_immutable": 2}
 
 
 @pytest.fixture
