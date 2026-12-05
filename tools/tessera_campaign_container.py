@@ -11,8 +11,10 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 
 import runpy
 
@@ -31,6 +33,8 @@ GPU_RUNTIME_FLAGS = _spec_contract["GPU_RUNTIME_FLAGS"]
 DEFAULT_GPU_RUNTIME = _spec_contract["DEFAULT_GPU_RUNTIME"]
 container_memory_budget_gb = _spec_contract["container_memory_budget_gb"]
 validate_container = _spec_contract["validate_container"]
+PACT_KERNEL_CACHE_TARGET = _spec_contract["PACT_KERNEL_CACHE_TARGET"]
+PACT_KERNEL_CACHE_ENV = _spec_contract["PACT_KERNEL_CACHE_ENV"]
 
 from tools.tessera_campaign_namespace import (
     establish_namespace_temporaries, namespace_adapter_request,
@@ -640,9 +644,29 @@ def gpu_attachment(admission: dict, environ) -> tuple:
     return True, f"nvidia.com/gpu={index}"
 
 
+def _prepare_pact_kernel_cache(spec: dict, command: list[str]) -> Path | None:
+    if not _spec_contract["pact_container_stage"](spec, command):
+        return None
+    parent = "/var/tmp" if (os.path.isdir("/var/tmp") and os.access("/var/tmp", os.W_OK | os.X_OK)) else None
+    root = Path(tempfile.mkdtemp(prefix="pq-pact-cache-", dir=parent))
+    os.chmod(root, 0o700)
+    for _key, subdir in PACT_KERNEL_CACHE_ENV:
+        (root / subdir).mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _cleanup_pact_kernel_cache(cache_dir: Path | None, record: dict) -> None:
+    if cache_dir is None:
+        return
+    try:
+        shutil.rmtree(cache_dir)
+    except OSError as exc:
+        record["cleanup_errors"].append(f"pact-kernel-cache: {exc}")
+
+
 def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
                    admission: dict, cidfile, content_sha256=None, environ=None,
-                   bounded=False, checkout_commit=None) -> list[str]:
+                   bounded=False, checkout_commit=None, pact_kernel_cache_dir=None) -> list[str]:
     validate_container(spec, bounded=bounded)
     environ = environ if environ is not None else {}
     attached, device = gpu_attachment(admission, environ)
@@ -673,8 +697,14 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
         workspace = spec["checkout_mount"]
     staged_env, staged_mounts = staged_input_environment(spec, environ)
     mounts = [*spec["container"].get("mounts", []), *staged_mounts]
+    pact_cache_env = {}
     if stage:
         _spec_contract["validate_pact_mounts"](spec, stage, mounts, Path(cwd))
+        if pact_kernel_cache_dir is not None:
+            mounts = [*mounts, dict(source=str(pact_kernel_cache_dir),
+                                    target=str(PACT_KERNEL_CACHE_TARGET), readonly=False)]
+            pact_cache_env = {key: str(PACT_KERNEL_CACHE_TARGET / subdir)
+                              for key, subdir in PACT_KERNEL_CACHE_ENV}
     for mount in [workspace, *mounts]:
         value = f"type=bind,src={mount['source']},dst={mount['target']}"
         if mount.get("readonly", False):
@@ -684,7 +714,7 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     scratch = _forwarded_local_scratch_environment(spec, environ)
     cache_defaults, _pinned = container_cache_environment(spec, scratch)
     publication = {key: environ[key] for key in ("FLUX_JOB_ID", "OUT") if key in environ}
-    forwarded = {SAFE_PATH_ENV: "1", **cache_defaults, **spec.get("env", {}),
+    forwarded = {SAFE_PATH_ENV: "1", **pact_cache_env, **cache_defaults, **spec.get("env", {}),
                  **bounded_defaults, **staged_env, **scratch, **publication}
     for key, value in sorted(forwarded.items()):
         argv += ["--env", f"{key}={value}"]
@@ -765,11 +795,16 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
 
     handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGINT)}
     attached = None
+    pact_cache_dir = None
     code = EXIT_CREATE_FAILED
     try:
+        pact_cache_dir = _prepare_pact_kernel_cache(spec, command)
+        if pact_cache_dir is not None:
+            record["pact_kernel_cache_dir"] = str(pact_cache_dir)
         argv = podman_command(spec, command, cwd=cwd, image_id=image_id, admission=admission,
                               cidfile=cidfile, content_sha256=content_sha256, environ=environ,
-                              bounded=bounded, checkout_commit=checkout_commit)
+                              bounded=bounded, checkout_commit=checkout_commit,
+                              pact_kernel_cache_dir=pact_cache_dir)
         made = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         record["creation_returncode"] = made.returncode
         (record_dir / "container.create.stdout").write_text(made.stdout)
@@ -818,6 +853,7 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
         except (OSError, subprocess.SubprocessError) as exc:
             record["cleanup_errors"].append(str(exc))
         finally:
+            _cleanup_pact_kernel_cache(pact_cache_dir, record)
             _save_record(path, record)
             from prismaquant.digests import bytes_sha256hex
             digest = bytes_sha256hex(path.read_bytes())

@@ -5,8 +5,9 @@ import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import shutil
+import sys
 import tempfile
-from tempfile import TemporaryDirectory
 
 from .pact_campaign_io import (
     SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, pin, read_pin, require, require_spark_host,
@@ -94,39 +95,61 @@ _SCRATCH_DEFAULTS = (
 )
 
 
-_LOCAL_CACHE_KEYS = frozenset(("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "FLASHINFER_WORKSPACE_BASE"))
+@contextmanager
+def _staging_dir(parent: Path, prefix: str):
+    """Owned staging directory: surface cleanup failures on success, preserve stage errors on failure."""
+    tmp = Path(tempfile.mkdtemp(dir=parent, prefix=prefix))
+    stage_failed = False
+    try:
+        yield tmp
+    except BaseException:
+        stage_failed = True
+        raise
+    finally:
+        try:
+            shutil.rmtree(tmp)
+        except OSError as exc:
+            if stage_failed:
+                print(f"warning: failed to remove staging directory {tmp}: {exc}", file=sys.stderr)
+            else:
+                raise
 
 
 @contextmanager
-def _stage_scratch(root: Path, *, vllm_rpc: bool = False, local_kernel_cache: bool = False):
+def _stage_scratch(root: Path, *, vllm_rpc: bool = False, resolve_fla_config: bool = False):
     """Bind writable job-owned temp, cache and local socket dirs outside a read-only checkout."""
     scratch = root / "scratch"
     saved = {}
     previous_tempdir = tempfile.tempdir
-    rpc_dir = None
-    kernel_cache_dir = None
+    rpc_dir: Path | None = None
+    stage_failed = False
     try:
         caller_tmpdir = os.environ.get("TMPDIR")
-        need_local_cache = local_kernel_cache and any(not os.environ.get(key) for key in _LOCAL_CACHE_KEYS)
-        if need_local_cache and os.path.isdir("/tmp") and os.access("/tmp", os.W_OK | os.X_OK):
-            kernel_cache_dir = TemporaryDirectory(dir="/tmp", prefix="pq-cache-", ignore_cleanup_errors=True)
         for key, subdir in _SCRATCH_DEFAULTS:
             current = os.environ.get(key)
             if key == "PRISMAQUANT_TMPDIR" and not current and caller_tmpdir:
                 continue
             if current and (key != "HOME" or (os.path.isdir(current) and os.access(current, os.W_OK | os.X_OK))):
                 continue
-            base_dir = Path(kernel_cache_dir.name) if (kernel_cache_dir is not None and key in _LOCAL_CACHE_KEYS) else scratch
-            path = base_dir / subdir
+            path = scratch / subdir
             path.mkdir(parents=True, exist_ok=True)
             saved[key] = current
             os.environ[key] = str(path)
         if vllm_rpc and not os.environ.get("VLLM_RPC_BASE_PATH"):
-            rpc_dir = TemporaryDirectory(dir="/tmp", prefix="pq-rpc-", ignore_cleanup_errors=True)
+            rpc_dir = Path(tempfile.mkdtemp(dir="/tmp", prefix="pq-rpc-"))
             saved["VLLM_RPC_BASE_PATH"] = os.environ.get("VLLM_RPC_BASE_PATH")
-            os.environ["VLLM_RPC_BASE_PATH"] = rpc_dir.name
+            os.environ["VLLM_RPC_BASE_PATH"] = str(rpc_dir)
+        if resolve_fla_config and os.environ.get("FLA_CACHE_MODE") == "strict" and not os.environ.get("FLA_CONFIG_DIR"):
+            from .fla_config_pin import resolve_fla_config_dir
+            resolved = resolve_fla_config_dir(arch="gb10")
+            if resolved is not None:
+                saved["FLA_CONFIG_DIR"] = None
+                os.environ["FLA_CONFIG_DIR"] = str(resolved)
         tempfile.tempdir = None
         yield scratch
+    except BaseException:
+        stage_failed = True
+        raise
     finally:
         for key, previous in saved.items():
             if previous is None:
@@ -135,9 +158,13 @@ def _stage_scratch(root: Path, *, vllm_rpc: bool = False, local_kernel_cache: bo
                 os.environ[key] = previous
         tempfile.tempdir = previous_tempdir
         if rpc_dir is not None:
-            rpc_dir.cleanup()
-        if kernel_cache_dir is not None:
-            kernel_cache_dir.cleanup()
+            try:
+                shutil.rmtree(rpc_dir)
+            except OSError as exc:
+                if stage_failed:
+                    print(f"warning: failed to remove vLLM RPC directory {rpc_dir}: {exc}", file=sys.stderr)
+                else:
+                    raise
 
 
 def main(argv=None):
@@ -156,13 +183,11 @@ def main(argv=None):
         base = args.spec.resolve().parent
         output = args.output.absolute()
         output.parent.mkdir(parents=True, exist_ok=True)
-        from .campaign_container_spec import PACT_CONTAINER_STAGES
-        with TemporaryDirectory(
-            dir=output.parent, prefix=f".{output.name}-", ignore_cleanup_errors=True
-        ) as tmp, _stage_scratch(
-            Path(tmp),
+        from .campaign_container_spec import PACT_CAPTURE_STAGES
+        with _staging_dir(output.parent, f".{output.name}-") as tmp, _stage_scratch(
+            tmp,
             vllm_rpc=args.stage in ("stage2", "stage4"),
-            local_kernel_cache=args.stage in PACT_CONTAINER_STAGES,
+            resolve_fla_config=args.stage in PACT_CAPTURE_STAGES,
         ):
             staged = Path(tmp) / "result"
             staged.mkdir()

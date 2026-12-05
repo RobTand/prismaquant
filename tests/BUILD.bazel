@@ -8335,6 +8335,7 @@ pq_py_library(
         "//:prismaquant/commingling_receipt",
         "//:prismaquant/container_runtime_identity",
         "//:prismaquant/digests",
+        "//:prismaquant/fla_config_pin",
         "//:prismaquant/footprint",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/lane_eligibility",
@@ -12323,6 +12324,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/fla_config_pin",
+        "@pq_pip//pytest",
     ],
 )
 

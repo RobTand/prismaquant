@@ -440,6 +440,21 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
     refused["container"]["mounts"].append(dict(source=str(model), target=target+"/extra", readonly=True))
     with pytest.raises(RuntimeError, match="overlaps"):
         command(refused)
+    refused_cache = deepcopy(launch)
+    refused_cache["container"]["mounts"].append(dict(source=str(model), target="/run/prismaquant/kernel-cache/x", readonly=True))
+    with pytest.raises(RuntimeError, match="overlaps"):
+        command(refused_cache)
+    cache_host = tmp_path / "host-kcache"
+    cache_host.mkdir()
+    argv_with_cache = podman_command(
+        launch, row["argv"][6:], cwd=str(cwd), image_id="sha256:"+"a"*64,
+        admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
+        cidfile=tmp_path/"cid", pact_kernel_cache_dir=cache_host,
+    )
+    assert f"type=bind,src={cache_host},dst=/run/prismaquant/kernel-cache" in argv_with_cache
+    assert "TRITON_CACHE_DIR=/run/prismaquant/kernel-cache/triton" in argv_with_cache
+    assert "TORCHINDUCTOR_CACHE_DIR=/run/prismaquant/kernel-cache/inductor" in argv_with_cache
+    assert "FLASHINFER_WORKSPACE_BASE=/run/prismaquant/kernel-cache/flashinfer" in argv_with_cache
     if producer:
         exporter = root / "tessera/export.py"
         original = exporter.read_bytes()
@@ -2053,7 +2068,7 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
             assert launch["checkout_mount"] == dict(source=str(checkout), target="/workspace", readonly=True, commit=commit)
             assert launch["env"]["PYTHONPATH"] == "/workspace" and argv[5] == "--"
             assert launch["env"]["FLA_CACHE_MODE"] == "strict"
-            assert launch["env"]["FLA_CONFIG_DIR"] == "/workspace/prismaquant/fla_configs/gb10"
+            assert "FLA_CONFIG_DIR" not in launch["env"]
             argv = argv[6:]
         else:
             assert row["gpus"] == 0
@@ -3139,36 +3154,45 @@ def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monk
         assert not rpc_observed["rpc_dir"].exists()
         assert "VLLM_RPC_BASE_PATH" not in os.environ
 
-        # Containerized GPU stages place compiled kernel caches under local /tmp (avoiding NFS ENOTEMPTY on open .so)
-        # and never let staging-dir cleanup errors mask a stage exception.
-        cache_observed = {}
-        cleanup_flags = []
+        # Capture stages resolve runtime-scoped FLA_CONFIG_DIR under FLA_CACHE_MODE=strict without
+        # masking stage errors on staging cleanup failures, while surfacing cleanup failures on success.
+        import shutil as _shutil
+        from prismaquant import fla_config_pin, pact_campaign_hessian
+        fla_seen = {}
+        leftovers = []
 
         def fake_capture_hessians(_spec, _base, _staged, *, final_output):
-            cache_observed["triton"] = Path(os.environ["TRITON_CACHE_DIR"])
-            cache_observed["inductor"] = Path(os.environ["TORCHINDUCTOR_CACHE_DIR"])
-            cache_observed["flashinfer"] = Path(os.environ["FLASHINFER_WORKSPACE_BASE"])
+            fla_seen["dir"] = os.environ.get("FLA_CONFIG_DIR")
             raise ValueError("sentinel capture failure")
 
-        from prismaquant import pact_campaign_hessian
-        real_rmtree = pact_campaign.TemporaryDirectory._rmtree
-
-        def checked_rmtree(cls, name, ignore_errors=False, repeated=False):
-            cleanup_flags.append(bool(ignore_errors))
-            if not ignore_errors:
-                raise OSError(39, "Directory not empty", name)
-            return real_rmtree(name, ignore_errors=True, repeated=repeated)
-
+        monkeypatch.setenv("FLA_CACHE_MODE", "strict")
+        monkeypatch.delenv("FLA_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(fla_config_pin, "installed_triton_version", lambda: "3.8.0")
         monkeypatch.setattr(pact_campaign_hessian, "capture_hessians", fake_capture_hessians)
-        monkeypatch.setattr(pact_campaign.TemporaryDirectory, "_rmtree", classmethod(checked_rmtree))
+        real_rmtree = _shutil.rmtree
+
+        def failing_rmtree(path, *a, **kw):
+            leftovers.append(Path(path))
+            raise OSError(16, "Device or resource busy", str(path))
+
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", failing_rmtree)
         with pytest.raises(SystemExit) as err:
-            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-local-cache")])
-        assert err.value.code == 2
-        assert "sentinel capture failure" in capsys.readouterr().err
-        assert cleanup_flags and all(cleanup_flags)
-        for key in ("triton", "inductor", "flashinfer"):
-            assert cache_observed[key].is_relative_to(Path("/tmp"))
-            assert not cache_observed[key].exists()
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-fail")])
+        stderr = capsys.readouterr().err
+        assert err.value.code == 2 and "sentinel capture failure" in stderr
+        assert str(leftovers[-1]) in stderr
+        assert Path(fla_seen["dir"]).name == "gb10-triton-3.8"
+        assert "FLA_CONFIG_DIR" not in os.environ
+
+        # On a successful CPU plan, staging cleanup EBUSY surfaces loudly instead of returning 0 silently.
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["plan", str(spec_path), str(deep_parent / "plan-ebusy")])
+        stderr = capsys.readouterr().err
+        assert err.value.code == 2 and "Device or resource busy" in stderr and str(leftovers[-1]) in stderr
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", real_rmtree)
+        monkeypatch.delenv("FLA_CACHE_MODE", raising=False)
+        for p in leftovers:
+            real_rmtree(p, ignore_errors=True)
 
         # Caller-supplied TMPDIR alone is preserved for model staging without PRISMAQUANT_TMPDIR override.
         caller_tmp = tmp_path / "caller-tmp"
