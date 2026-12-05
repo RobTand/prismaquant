@@ -2407,7 +2407,11 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
     export_container = args.export_container
     if export_container is None and (
         tessera_serving_target is not None or any(
-            fmt == "TESSERA" or ((family := fr.format_family_of(fmt)) is not None and family.lane == "tessera")
+            fmt == "TESSERA" or (
+                (family := fr.format_family_of(fmt)) is not None
+                and family.lane == "tessera"
+                and fmt.startswith(family.name_prefix)
+            )
             for fmt in requested_formats
         )
     ):
