@@ -223,6 +223,27 @@ def select_source_tensors(model_to_shard: Mapping[str, str],
     return by_shard
 
 
+def source_geometry(selected, headers, *, mxfp4=()):
+    """Read indexed tensor shapes for the streaming layout bridges."""
+    import torch
+
+    geometry = {}
+    for shard, pairs in selected.items():
+        if shard not in headers:
+            headers[shard] = read_safetensors_header(shard)
+        header, base, size = headers[shard]
+        for name, key in pairs:
+            tensor_span(header, base, size, shard, key)
+            shape = header[key].get("shape")
+            if (not isinstance(shape, list)
+                    or any(type(dim) is not int or dim < 0 for dim in shape)):
+                raise ValueError(f"{name}: source shape is invalid: {shape!r}")
+            if name in mxfp4:
+                shape = [*shape[:-1], shape[-1] * 2]
+            geometry[name] = torch.empty(shape, device="meta", dtype=torch.float32)
+    return geometry
+
+
 def selection_checkpoint_names(selection: Mapping[str, Sequence[tuple[str, str]]]
                                ) -> list[list[str]]:
     """``[[shard file name, checkpoint name], ...]``, sorted: a selection's identity.

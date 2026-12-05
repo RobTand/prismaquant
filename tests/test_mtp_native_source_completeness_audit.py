@@ -55,6 +55,8 @@ def complete_source():
     }
     expected["norm.weight"].fill_(0.123456)
     raw["mtp.norm.weight"] = expected["norm.weight"].clone()
+    expected["fc.weight"].fill_(0.234567)
+    raw["mtp.fc.weight"] = expected["fc.weight"].clone()
     for expert in range(experts):
         for projection, shape, value in (
             ("gate_proj", (inter, hidden), (expert + 1) / 8),
@@ -109,7 +111,7 @@ def test_native_mtp_materialization_requires_complete_source(tmp_path, monkeypat
         output = materialize()
         for name, value in load(expected_bytes).items():
             actual = output["mtp." + name]
-            dtype = torch.float32 if name == "norm.weight" else torch.bfloat16
+            dtype = torch.float32 if name in {"norm.weight", "fc.weight", GATE, DOWN} else torch.bfloat16
             assert actual.dtype == dtype
             assert torch.equal(actual, value.to(dtype)), name
         return

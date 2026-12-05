@@ -2080,7 +2080,9 @@ class PerturbedActivationCache:
                 reason="frozen weight cache fill",
             )
             production = (
-                self._production_weight_cache.get(param_plan.name, fmt)
+                self._production_weight_cache.get(
+                    param_plan.name, fmt, expected_shape=param.shape,
+                )
                 if self._production_weight_cache is not None
                 else None
             )
@@ -2356,7 +2358,7 @@ class PerturbedActivationCache:
             if q is None and self._production_weight_cache is not None:
                 fmt_canon = fr.canonical_format_name(param_plan.spec.name)
                 production = self._production_weight_cache.get(
-                    param_plan.name, fmt_canon,
+                    param_plan.name, fmt_canon, expected_shape=param.shape,
                 )
                 if production is not None:
                     q = production.to(

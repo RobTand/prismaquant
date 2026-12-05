@@ -31,7 +31,7 @@ from .streaming_skeleton import (
     _streaming_auto_model_options, build_streaming_skeleton, init_empty_weights, load_streaming_auto_config,
 )
 from .source_read_plan import (
-    select_source_tensors, check_sealed_selection,
+    select_source_tensors, check_sealed_selection, source_geometry,
     _PACKED_BYTE_DTYPES,
     declared_expert_dtype_covers,
     declared_fp4_expert_dtype,
@@ -470,26 +470,6 @@ class _ResidentSourceDemand(NamedTuple):
                                device_bytes=remaining + self.device_transient_bytes)
 
 
-def _source_geometry(selected, headers, *, mxfp4=()):
-    from .source_read_plan import read_safetensors_header, tensor_span
-
-    geometry = {}
-    for shard, pairs in selected.items():
-        if shard not in headers:
-            headers[shard] = read_safetensors_header(shard)
-        header, base, size = headers[shard]
-        for name, key in pairs:
-            tensor_span(header, base, size, shard, key)
-            shape = header[key].get("shape")
-            if (not isinstance(shape, list)
-                    or any(type(dim) is not int or dim < 0 for dim in shape)):
-                raise ValueError(f"{name}: source shape is invalid: {shape!r}")
-            if name in mxfp4:
-                shape = [*shape[:-1], shape[-1] * 2]
-            geometry[name] = torch.empty(shape, device="meta", dtype=torch.float32)
-    return geometry
-
-
 def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
                             weight_shard, weight_ckpt, fp8_scale_inv_map,
                             pack_experts, merge_concat):
@@ -550,7 +530,7 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
         scales = [fp8_scale_inv_map[name] for pairs in selected.values()
                   for name, _ in pairs if name in fp8_scale_inv_map]
         raw, scale = payload_bytes(weights), payload_bytes(scales)
-        geometry = _source_geometry(selected, headers)
+        geometry = source_geometry(selected, headers)
         if window != "head":
             if pack_experts is not None:
                 pack_experts(geometry)
@@ -1186,7 +1166,7 @@ class StreamingContext:
     def require_source_layer_coverage(self):
         """Check all body slots from headers before the cache builder writes renders."""
         selected = select_source_tensors(self.weight_shard, self.weight_ckpt, [self.layers_prefix])
-        geometry = _source_geometry(
+        geometry = source_geometry(
             selected, {}, mxfp4=getattr(self.fp8_scale_inv_map, "mxfp4_names", ()))
         if self.expert_packer is not None:
             self.expert_packer(geometry)

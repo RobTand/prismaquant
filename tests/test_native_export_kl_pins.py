@@ -9,6 +9,47 @@ from prismaquant import export_native_compressed as enc
 from native_export_fixtures import lfm_source, untied_gemma4_source
 
 
+def test_sparse_lfm_recipe_requires_final_norm(tmp_path, lfm_source):
+    from safetensors.torch import save_file
+
+    src, tensors = lfm_source
+    del tensors["model.embedding_norm.weight"]
+    save_file(tensors, src / "model.safetensors")
+    recipe, out = tmp_path / "recipe", tmp_path / "out"
+    recipe.write_text('{"model.layers.0.self_attn.out_proj":"FP8_E4M3"}')
+    with pytest.raises(ValueError, match=r"missing source slots.*model\.embedding_norm\.weight"):
+        enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("stamp_suffix", ["", ".weight"])
+def test_native_budget_binds_producer_spelling(tmp_path, lfm_source, stamp_suffix):
+    from prismaquant.footprint import whole_artifact_budget_stamp
+    from safetensors.torch import load_file
+
+    src, _ = lfm_source
+    owner = "model.layers.0.self_attn.out_proj"
+    key = owner + ".weight"
+    recipe, out = tmp_path / "recipe", tmp_path / "out"
+    recipe.write_text(json.dumps({
+        "schema": "prismaquant.allocator.pareto_assignment.v2",
+        "assignment": {key: "FP8_E4M3"},
+        "whole_artifact_budget": whole_artifact_budget_stamp(
+            budget_bytes=2_000_000, selection_tensor_payload_bytes=16_384,
+            selection_non_tensor_reserve_bytes=500_000,
+            selection_assignment={owner + stamp_suffix: "FP8_E4M3"},
+        ),
+    }))
+    argv = ["--model", str(src), "--layer-config", str(recipe), "--output", str(out)]
+    if stamp_suffix:
+        enc.main(argv)
+        assert load_file(out / "model.safetensors")[key].dtype == torch.float8_e4m3fn
+    else:
+        with pytest.raises(ValueError, match="budget was priced for assignment"):
+            enc.main(argv)
+        assert not out.exists()
+
+
 @pytest.mark.parametrize("policy", ["default", "lift", "ignore"])
 def test_lfm_export_and_strict_kl_share_pin_policy(tmp_path, lfm_source, monkeypatch, policy):
     import pickle
@@ -115,7 +156,7 @@ def test_untied_gemma_export_requires_head(tmp_path, untied_gemma4_source, head)
     recipe = tmp_path / "recipe"
     recipe.write_text(json.dumps({"model.layers.0.self_attn.o_proj": "FP8_E4M3", **head}))
     out = tmp_path / "out"
-    with pytest.raises(ValueError, match=r"lm_head.*did not emit"):
+    with pytest.raises(ValueError, match=r"missing source slots.*lm_head\.weight"):
         enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
     assert not out.exists()
 
@@ -131,7 +172,7 @@ def test_untied_export_requires_input_embedding(tmp_path, untied_gemma4_source):
     recipe = tmp_path / "recipe"
     recipe.write_text('{"lm_head": "BF16"}')
     out = tmp_path / "out"
-    with pytest.raises(ValueError, match="input embedding weight"):
+    with pytest.raises(ValueError, match=r"missing source slots.*embed_tokens\.weight"):
         enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
     assert not out.exists()
 

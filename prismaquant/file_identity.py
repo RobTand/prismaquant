@@ -44,23 +44,6 @@ def file_stat_signature(value: os.stat_result) -> tuple[int, int, int, int, int]
             value.st_mtime_ns, value.st_ctime_ns)
 
 
-def read_production_cache_index(path, digest_file, *, expected_sha256=None):
-    """Read a trusted cache index and verify the bytes of the open file."""
-    import pickle
-
-    path = Path(path)
-    with path.open("rb") as stream:
-        signature = file_stat_signature(os.fstat(stream.fileno()))
-        digest = digest_file(stream)
-        if expected_sha256 is not None and digest != expected_sha256:
-            raise ValueError("Production cache index SHA-256 differs from the KL receipt")
-        stream.seek(0)
-        cache = pickle.load(stream)
-        if signature != file_stat_signature(path.stat()):
-            raise ValueError("Production cache index changed while it was open")
-    return cache, digest
-
-
 def descriptor_statx(fd, mask):
     """Read Linux struct statx for an open descriptor with AT_EMPTY_PATH."""
     import ctypes

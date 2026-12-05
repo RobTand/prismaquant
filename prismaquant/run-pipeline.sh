@@ -1643,13 +1643,23 @@ PY
     if [[ "$VALIDATED_DISABLE_FROZEN_WEIGHT_CACHE" != "0" && "$VALIDATED_DISABLE_FROZEN_WEIGHT_CACHE" != "false" && "$VALIDATED_DISABLE_FROZEN_WEIGHT_CACHE" != "False" ]]; then
       VAK_COMMON_ARGS+=(--disable-frozen-weight-cache)
     fi
+    FRONTIER_DRAW_DIGEST="$(python3 -m prismaquant.pipeline --calibration-hash \
+      "$MODEL_PATH" "$VALIDATED_FRONTIER_DATASET" "$VALIDATED_FRONTIER_NSAMPLES" \
+      "$VALIDATED_FRONTIER_SEQLEN" 42 --calibration-repeats "$VALIDATED_FRONTIER_CALIB_REPEATS" \
+      --calibration-skip-first "$VALIDATED_FRONTIER_CALIB_SKIP_FIRST")"
+    frontier_stale_parts() {
+      local frontier_cache="$1"; shift
+      python3 - "$MODEL_PATH" "$frontier_cache" "$PROD_CACHE_DIR" "$FRONTIER_DRAW_DIGEST" \
+        "$VALIDATED_FRONTIER_KL_SCOPE" "$@" <<'PYCHECK'
+import sys
+from prismaquant.pipeline import stale_frontier_measurements
+
+model, cache, cache_dir, draw, scope, *parts = sys.argv[1:]
+for part in stale_frontier_measurements(parts, model, cache, cache_dir, draw, scope):
+    print(part)
+PYCHECK
+    }
     if [[ "$VALIDATED_FRONTIER_MATERIALIZATION" == "inplace" ]]; then
-      # inplace requires exactly one assignment per process (weights are
-      # installed destructively); loop the Pareto points and merge the
-      # per-point JSONs. This is the memory-fit path for 35B-class MoE —
-      # hooks mode needs model + all renders co-resident and OOMs the
-      # 128 GB unified pool.
-      echo "[pipeline] [4/4] measuring real KL for ${VALIDATED_ASSIGNMENT_COUNT} Pareto assignments (inplace, one process per point) ..."
       VAK_PART_DIR="${WORK_DIR}/artifacts/validated_frontier_kl_parts"
       mkdir -p "$VAK_PART_DIR"
       VAK_PART_FILES=()
@@ -1657,47 +1667,45 @@ PY
         VAK_SPEC="${VALIDATED_ASSIGNMENT_ARGS[vi + 1]}"
         VAK_LABEL="${VAK_SPEC%%=*}"
         VAK_LABEL_SAFE="${VAK_LABEL//[^A-Za-z0-9._-]/_}"
-        VAK_PART="${VAK_PART_DIR}/vak_${VAK_LABEL_SAFE}.json"
-        VAK_PART_FILES+=("$VAK_PART")
         VAK_REQUEST_DIGEST="$(python3 - "${WORK_DIR}/artifacts/layer_config.json" \
-          "${VAK_SPEC#*=}" "$VALIDATED_FRONTIER_DATASET" <<'PYDIGEST'
+          "${VAK_SPEC#*=}" "$VALIDATED_FRONTIER_DATASET" "$FRONTIER_DRAW_DIGEST" <<'PYDIGEST'
 import sys
 from prismaquant.pipeline import frontier_request_digest
 print(frontier_request_digest(*sys.argv[1:]))
 PYDIGEST
 )"
+        VAK_PART="${VAK_PART_DIR}/vak_${VAK_LABEL_SAFE}_${VAK_REQUEST_DIGEST}.json"
+        VAK_PART_FILES+=("$VAK_PART")
         require_stage_settings "$VAK_PART" frontier-kl-point \
           "FRONTIER_REQUEST_DIGEST=$VAK_REQUEST_DIGEST"
-        if [[ -f "$VAK_PART" ]]; then
-          echo "[pipeline] [4/4] ${VAK_LABEL}: per-point KL exists, skipping"
-          continue
-        fi
-        python3 -m prismaquant.validate_assignments_kl \
-          "${VAK_COMMON_ARGS[@]}" \
-          --assignment "$VAK_SPEC" \
-          --assignment-materialization inplace \
-          --output "$VAK_PART" \
-          2>&1 | tee "${WORK_DIR}/logs/validated_frontier_kl_${VAK_LABEL_SAFE}.log"
+      done
+      # Lazy expert fill can extend the shared index after an earlier point.
+      # Recheck all rows before selection.
+      for ((pass = 0; pass <= VALIDATED_ASSIGNMENT_COUNT; pass++)); do
+        stale="$(frontier_stale_parts "$PROD_CACHE_RAW" "${VAK_PART_FILES[@]}")"
+        [[ -n "$stale" ]] || break
+        for vi in "${!VAK_PART_FILES[@]}"; do
+          VAK_PART="${VAK_PART_FILES[vi]}"
+          if ! grep -Fxq -- "$VAK_PART" <<< "$stale"; then
+            continue
+          fi
+          VAK_SPEC="${VALIDATED_ASSIGNMENT_ARGS[vi * 2 + 1]}"
+          python3 -m prismaquant.validate_assignments_kl \
+            "${VAK_COMMON_ARGS[@]}" --assignment "$VAK_SPEC" \
+            --assignment-materialization inplace --output "$VAK_PART" \
+            2>&1 | tee "${WORK_DIR}/logs/$(basename "$VAK_PART" .json).log"
+        done
       done
       python3 - "$VALIDATION_JSON" "${VAK_PART_FILES[@]}" <<'PY'
 import json
 import sys
 from pathlib import Path
+from prismaquant.pipeline import merge_frontier_measurements
 
 out_path, *parts = sys.argv[1:]
-merged = None
-for part in parts:
-    payload = json.loads(Path(part).read_text())
-    if merged is None:
-        merged = payload
-    else:
-        merged["results"].extend(payload.get("results", []))
-if merged is None:
-    raise SystemExit("[pipeline] ERROR: no per-point validation JSONs to merge")
-merged["assignment_materialization"] = "inplace"
+merged = merge_frontier_measurements(parts)
 Path(out_path).write_text(json.dumps(merged, indent=2) + "\n")
-print(f"[pipeline] merged {len(parts)} per-point KL JSONs -> {out_path} "
-      f"({len(merged['results'])} results)")
+print(f"[pipeline] merged {len(parts)} per-point KL JSONs into {out_path}")
 PY
     else
       echo "[pipeline] [4/4] measuring real KL for ${VALIDATED_ASSIGNMENT_COUNT} Pareto assignments ..."
@@ -1709,6 +1717,11 @@ PY
         2>&1 | tee "${WORK_DIR}/logs/validated_frontier_kl.log"
     fi
 
+    stale="$(frontier_stale_parts "$PROD_CACHE_RAW" "$VALIDATION_JSON")"
+    if [[ -n "$stale" ]]; then
+      echo "[pipeline] Frontier inputs changed before selection." >&2
+      exit 2
+    fi
     echo "[pipeline] [4/4] selecting measured frontier point ..."
     FRONTIER_SELECT_ARGS=()
     if [[ -n "$TARGET_DISK_GB" ]]; then
@@ -1725,10 +1738,6 @@ PY
       2>&1 | tee "${WORK_DIR}/logs/validated_frontier_select.log"
 
     if [[ "$VALIDATED_FRONTIER_KL_SCOPE" == "full_sequence" ]]; then
-      FRONTIER_DRAW_DIGEST="$(python3 -m prismaquant.pipeline --calibration-hash \
-        "$MODEL_PATH" "$VALIDATED_FRONTIER_DATASET" "$VALIDATED_FRONTIER_NSAMPLES" \
-        "$VALIDATED_FRONTIER_SEQLEN" 42 --calibration-repeats "$VALIDATED_FRONTIER_CALIB_REPEATS" \
-        --calibration-skip-first "$VALIDATED_FRONTIER_CALIB_SKIP_FIRST")"
       python3 -m prismaquant.pipeline --assignment-kl "$VALIDATION_JSON" \
         --assignment-path "${WORK_DIR}/artifacts/layer_config.json" \
         --measurement-cache "$PROD_CACHE_RAW" --measurement-cache-dir "$PROD_CACHE_DIR" \
@@ -1767,6 +1776,32 @@ PY
           2>&1 | tee "${WORK_DIR}/logs/production_recache.log"
       else
         echo "[pipeline] [4/4] selected-assignment recached production cache exists, skipping"
+      fi
+      RECACHED_VALIDATION="${WORK_DIR}/artifacts/validated_frontier_recached_kl.json"
+      SELECTED_ASSIGNMENT="${WORK_DIR}/artifacts/layer_config_validated_assignment.json"
+      python3 -m prismaquant.validate_assignments_kl \
+        "${VAK_COMMON_ARGS[@]}" --assignment "recached=$SELECTED_ASSIGNMENT" \
+        --production-weight-cache "$PROD_CACHE_RECACHED" \
+        --assignment-materialization inplace --output "$RECACHED_VALIDATION" \
+        2>&1 | tee "${WORK_DIR}/logs/validated_frontier_recached_kl.log"
+      stale="$(frontier_stale_parts "$PROD_CACHE_RECACHED" "$RECACHED_VALIDATION")"
+      if [[ -n "$stale" ]]; then
+        echo "[pipeline] Recached frontier inputs changed during measurement." >&2
+        exit 2
+      fi
+      python3 -m prismaquant.select_validated_frontier \
+        --validation-json "$RECACHED_VALIDATION" --mode best-kl \
+        "${FRONTIER_SELECT_ARGS[@]}" \
+        --output-layer-config "${WORK_DIR}/artifacts/layer_config.json" \
+        --output-assignment "$SELECTED_ASSIGNMENT" \
+        --output-summary "${WORK_DIR}/artifacts/validated_frontier_recached_selection.json" \
+        2>&1 | tee "${WORK_DIR}/logs/validated_frontier_recached_select.log"
+      if [[ "$VALIDATED_FRONTIER_KL_SCOPE" == "full_sequence" ]]; then
+        python3 -m prismaquant.pipeline --assignment-kl "$RECACHED_VALIDATION" \
+          --assignment-path "${WORK_DIR}/artifacts/layer_config.json" \
+          --measurement-cache "$PROD_CACHE_RECACHED" --measurement-cache-dir "$PROD_CACHE_DIR" \
+          --draw-digest "$FRONTIER_DRAW_DIGEST" \
+          --assignment-kl-mode bind --stage-settings "$STAGE_SETTINGS_PATH" >/dev/null
       fi
       PRODUCTION_CACHE_PATH="$PROD_CACHE_RECACHED"
     else
@@ -1910,7 +1945,8 @@ if [[ "$COST_MODE" == "aura" && "$AURA_ADDITIVITY_GATE" != "0" \
       --assignment-path "${WORK_DIR}/artifacts/layer_config.json" \
       --stage-settings "$STAGE_SETTINGS_PATH"
   }
-  for AURA_KL_RECORD in "${WORK_DIR}/artifacts/validated_frontier_kl.json" \
+  for AURA_KL_RECORD in "${WORK_DIR}/artifacts/validated_frontier_recached_kl.json" \
+                        "${WORK_DIR}/artifacts/validated_frontier_kl.json" \
                         "${WORK_DIR}/artifacts/aura_additivity_kl.json"; do
     read -r AURA_MEASURED_KL AURA_MEASURED_KL_STDERR <<<"$(aura_assignment_kl "$AURA_KL_RECORD" reuse)"
     [[ -z "$AURA_MEASURED_KL" ]] || {

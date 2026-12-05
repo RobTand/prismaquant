@@ -740,6 +740,7 @@ def measured_rows(
             "changed_vs_base": int(row.get("changed_vs_base", 0) or 0),
             "assignment_hash": row.get("assignment_hash"),
             "assignment_sha256": digest,
+            **({"measurement_inputs": row["measurement_inputs"]} if "measurement_inputs" in row else {}),
             **({"comparison_only": True} if comparison_only else {}),
             "mse": dict(row.get("mse", {}) or {}),
             **_row_surrogate(row),
@@ -1623,6 +1624,7 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
     carried.pop("quantizable_population", None)
     carried.pop("assignment_sha256", None)
     carried.pop("profile_pins", None)
+    carried.pop("measurement_inputs", None)
     carried.pop("selected_achieved_bits_scope", None)
     carried.pop("selected_bpp_quantizable_params", None)
     population = None if served else (resolved_payload or selected).get("quantizable_population")
@@ -1645,6 +1647,11 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
     ) else {}
     if not served:
         carried.update(pin_policy)
+        if "measurement_inputs" in selected:
+            carried["measurement_inputs"] = {
+                **selected["measurement_inputs"],
+                "assignment_sha256": assignment_serialization_sha256(assignment),
+            }
         carried["selected_by"] = f"validated_frontier:{args.mode}"
         carried["selected_label"] = selected.get("label")
         carried["selected_achieved_bits"] = selected.get("bpp")
@@ -1659,7 +1666,7 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
         "selection_mode": args.mode,
         "selected": selected,
         "assignment": dict(sorted(assignment.items())),
-        **({LAYER_CONFIG_META_KEY: carried} if pin_policy else {}),
+        **({LAYER_CONFIG_META_KEY: carried} if pin_policy or "measurement_inputs" in carried else {}),
         **population_metadata,
         **({} if served else serving),
         **({

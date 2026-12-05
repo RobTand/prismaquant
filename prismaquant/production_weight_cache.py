@@ -333,6 +333,24 @@ class _WindowTrackedWeights(dict):
         return dict, (dict(self),)
 
 
+def render_file_digest(path: Path, observed: dict) -> str:
+    """Hash an open cache file and record the identity used for the read."""
+    if path not in observed:
+        entry = file_stat_signature(path.lstat())
+        with path.open("rb") as stream:
+            signature = file_stat_signature(os.fstat(stream.fileno()))
+            digest = file_digest_sha256hex(stream)
+        observed[path] = ((entry, signature), digest)
+        require_render_files_unchanged({path: observed[path]})
+    return observed[path][1]
+
+
+def require_render_files_unchanged(observed: dict) -> None:
+    for path, (signature, _) in observed.items():
+        if (file_stat_signature(path.lstat()), file_stat_signature(path.stat())) != signature:
+            raise ValueError(f"Cache file changed during render or replay: {path}")
+
+
 @dataclass
 class ProductionWeightCache:
     """Dict-like cache of production-faithful dequantized weights.
@@ -1222,17 +1240,8 @@ class ProductionWeightCache:
     def assignment_file_digests(self, assignment, observed):
         """Bind each disk render key to bytes at its current cache location."""
         files, _, _ = self._assignment_file_sources(assignment, include_packed_experts=True)
-        evidence = []
-        for (name, fmt), path in sorted(files.items()):
-            if path not in observed:
-                with path.open("rb") as stream:
-                    signature = file_stat_signature(os.fstat(stream.fileno()))
-                    digest = file_digest_sha256hex(stream)
-                    if signature != file_stat_signature(path.stat()):
-                        raise ValueError(f"Production cache render changed while hashing {path}")
-                observed[path] = signature, digest
-            evidence.append([name, fmt, observed[path][1]])
-        return evidence
+        return [[name, fmt, render_file_digest(path, observed)]
+                for (name, fmt), path in sorted(files.items())]
 
     def prefetch_assignment_file_pages(
         self,

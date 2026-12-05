@@ -17,6 +17,20 @@ from tools.tessera_fleet import dispatch_model
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_lfm_router_export_refusal(tmp_path):
+    from prismaquant.tessera_export_lane import TesseraExportLaneError, export_setup
+
+    router = "model.layers.2.feed_forward.gate.weight"
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["Lfm2MoeForCausalLM"], "model_type": "lfm2_moe",
+        "num_hidden_layers": 3, "hidden_size": 2048, "num_experts": 32,
+    }))
+    save_file({router: torch.zeros((32, 2048), dtype=torch.bfloat16)},
+              tmp_path / "model.safetensors")
+    with pytest.raises(TesseraExportLaneError, match="unsupported module kind for quantization: router"):
+        export_setup(tmp_path, {router: {"grid": "E4M3", "q256": 1024}})
+
+
 def source_fixture(root, layout):
     source = root / layout
     source.mkdir()

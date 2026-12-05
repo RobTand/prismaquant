@@ -14329,6 +14329,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/export_native_compressed",
         "//:prismaquant/fixed_head",
+        "//:prismaquant/footprint",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/registry",
         "//:prismaquant/production_weight_cache",
@@ -24468,7 +24469,6 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/calibration_data",
         "//:prismaquant/digests",
-        "//:prismaquant/file_identity",
         "//:prismaquant/footprint",
         "//:prismaquant/layer_config",
         "//:prismaquant/model_runtime",
@@ -43052,6 +43052,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
+        "//:prismaquant/tessera_export_lane",
         "//:prismaquant/tessera_plan_writer",
         "//:tools/__init__",
         "//:tools/tessera_fleet/__init__",

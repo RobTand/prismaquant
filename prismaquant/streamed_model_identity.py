@@ -8,12 +8,12 @@ from pathlib import Path
 import re
 
 from prismaquant.dev_mode import dev_mode_enabled, dev_stamp, dev_warning, seal_check
-from .digests import DIRECT_ASCII_LAX, DIRECT_UTF8_INDENT2_STRICT, SafetensorsSpanDigests, file_sha256hex
+from .digests import DIRECT_ASCII_LAX, DIRECT_UTF8_INDENT2_STRICT, SafetensorsSpanDigests, file_digest_sha256hex, file_sha256hex
 from .streamed_identity_cache import (
     STREAMED_MODEL_IDENTITY_CACHE_SCHEMA, STREAMED_MODEL_IDENTITY_SCHEMA,
     TENSOR_INDEX_ORIGIN,
     _CLIENT_LOCAL_DEVICE_FILESYSTEMS, _FINGERPRINT_FIELDS, _MOUNTINFO, _REUSE_FINGERPRINT_FIELDS,
-    _local_checkpoint_shards, _mount_filesystem_type, _read_streamed_model_identity_cache,
+    _local_checkpoint_shards, indexed_checkpoint_tensors, _mount_filesystem_type, _read_streamed_model_identity_cache,
     _well_formed_fingerprint, device_number_is_client_local, stat_fingerprint,
     stat_fingerprint_reuse, stat_fingerprint_reusable, validate_streamed_model_identity,
 )
@@ -570,6 +570,61 @@ def source_model_decode_contract(original_checkpoint_root: str | Path) -> str | 
             name, shape, tuple(row(scale_shard, scale_name).get("shape", ())), block,
         )
     return NATIVE_FP8_SOURCE_DECODE
+
+
+def read_production_cache_index(path, digest_file=file_digest_sha256hex, *, expected_sha256=None):
+    """Read a trusted cache index and verify the bytes of the open file."""
+    import pickle
+
+    path = Path(path)
+    with path.open("rb") as stream:
+        signature = stat_fingerprint(path, os.fstat(stream.fileno()))
+        digest = digest_file(stream)
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise ValueError("Production cache index SHA-256 differs from the KL receipt")
+        stream.seek(0)
+        cache = pickle.load(stream)
+        if signature != stat_fingerprint(path, path.stat()):
+            raise ValueError("Production cache index changed while it was open")
+    return cache, digest
+
+
+def indexed_source_geometry(model_path, prefixes):
+    from .source_read_plan import source_geometry
+
+    return source_geometry({
+        str(shard): [(key, key) for key in keys]
+        for shard, keys in indexed_checkpoint_tensors(model_path, prefixes).items()
+    }, {})
+
+
+def checkpoint_read_fence(root: str | Path) -> dict:
+    """Record the directory entries and files used by checkpoint loaders."""
+    root = Path(root)
+    def signature(path):
+        return stat_fingerprint(path, path.lstat()), stat_fingerprint(path, path.stat())
+
+    paths = {root, *root.glob("*.py")}
+    paths.update(root / name for name in SOURCE_CHECKPOINT_METADATA_FILES
+                 if (root / name).exists())
+    fence = {path: signature(path) for path in paths}
+    weight_map, _ = _local_checkpoint_shards(root)
+    if not weight_map:
+        raise ValueError(f"Checkpoint has no indexed safetensors under {root}")
+    fence.update({root / name: signature(root / name) for name in set(weight_map.values())})
+    require_checkpoint_read_fence(fence)
+    return fence
+
+
+def require_checkpoint_read_fence(fence: dict) -> None:
+    """Refuse changes to a checkpoint entry or its target during a load."""
+    for path, expected in fence.items():
+        try:
+            actual = (stat_fingerprint(path, path.lstat()), stat_fingerprint(path, path.stat()))
+        except OSError as exc:
+            raise ValueError(f"Checkpoint source changed during load: {path}") from exc
+        if actual != expected:
+            raise ValueError(f"Checkpoint source changed during load: {path}")
 
 
 def build_source_model_binding(

@@ -76,9 +76,13 @@ def load_complete_mtp_state_dict(
     raw: dict,
     *,
     where: str,
+    assign: bool = False,
 ) -> None:
     """Admit a complete source before an MTP module is measured or emitted."""
-    unmatched_source, module_unset = profile.load_mtp_state_dict(mtp_module, raw)
+    if assign:
+        unmatched_source, module_unset = profile.load_mtp_state_dict(mtp_module, raw, assign=True)
+    else:
+        unmatched_source, module_unset = profile.load_mtp_state_dict(mtp_module, raw)
     if unmatched_source or module_unset:
         raise RuntimeError(
             f"{where}: MTP source/module coverage failure: "
@@ -584,30 +588,28 @@ class ModelProfile(ABC):
         `num_nextn_predict_layers` from the base config while stripping
         the weights, and callers detect the empty dict and emit an empty
         shard artifact. See PR #1."""
-        import torch  # local: keep profile import cost off the CLI path
+        from safetensors.torch import safe_open
 
         prefix = self.mtp_source_prefix()
         if not prefix:
             return {}
         src = Path(model_path)
         index = src / "model.safetensors.index.json"
-        if index.is_file():
-            weight_map = json.loads(index.read_text())["weight_map"]
-            mtp_files = sorted({path for key, path in weight_map.items() if key.startswith(prefix)})
-        else:
-            mtp_files = ["model.safetensors"]
-        from safetensors.torch import safe_open
-        out: dict[str, torch.Tensor] = {}
-        for fn in mtp_files:
-            with safe_open(str(src / fn), framework="pt") as sf:
-                for key in sf.keys():
-                    if not key.startswith(prefix):
-                        continue
-                    out[key[len(prefix):]] = sf.get_tensor(key)
+        if not index.is_file():
+            with safe_open(str(src / "model.safetensors"), framework="pt") as sf:
+                return {key[len(prefix):]: sf.get_tensor(key) for key in sf.keys() if key.startswith(prefix)}
+        by_shard = {}
+        for key, shard in json.loads(index.read_text())["weight_map"].items():
+            if key.startswith(prefix):
+                by_shard.setdefault(shard, []).append(key)
+        out = {}
+        for shard, keys in by_shard.items():
+            with safe_open(str(src / shard), framework="pt") as sf:
+                out.update((key[len(prefix):], sf.get_tensor(key)) for key in keys)
         return out
 
     def load_mtp_state_dict(self, mtp_module: nn.Module,
-                            raw: dict) -> tuple[list[str], list[str]]:
+                            raw: dict, *, assign: bool = False) -> tuple[list[str], list[str]]:
         """Load MTP tensors (source prefix already stripped) into
         `mtp_module`. Return `(unmatched_keys, module_params_without_weight)`.
 
@@ -659,6 +661,10 @@ class ModelProfile(ABC):
                     "MTP source/module coverage failure: "
                     f"source={k!r} cannot address packed shape={tuple(packed.shape)}"
                 )
+            if assign and packed.dtype != v.dtype:
+                if packed_name in loaded_packed_slices:
+                    raise ValueError(f"MTP source dtypes differ within {packed_name}")
+                packed.data = packed.data.new_empty(packed.shape, dtype=v.dtype)
             if proj == "down_proj":
                 target = packed.data[expert_id]
             else:
@@ -686,7 +692,7 @@ class ModelProfile(ABC):
 
         # Load exact-name tensors through state_dict for everything that
         # isn't a packed expert tensor filled manually above.
-        mtp_module.load_state_dict(mapped, strict=False)
+        mtp_module.load_state_dict(mapped, strict=False, assign=assign)
         extra = [k for k in sd if k not in loaded_module_keys]
         return missing, extra
 

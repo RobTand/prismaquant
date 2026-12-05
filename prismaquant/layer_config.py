@@ -44,7 +44,7 @@ def layer_config_metadata(payload: Mapping) -> dict:
 
 
 def require_bound_assignment_policy(row, resolved) -> None:
-    for field in ("profile_pins", "ignore", "explicit_ignore", "allow_pinned"):
+    for field in ("profile_pins", "ignore", "explicit_ignore", "allow_pinned", "measurement_inputs"):
         if field in row and row[field] != resolved.get(field):
             raise ValueError(f"Measured {field} is outside the verified assignment payload. Remeasure KL.")
 

@@ -31,9 +31,20 @@ def build_mtp_wrapper(config, profile) -> nn.Module:
 
 
 def visual_recipe_prefixes(profile) -> tuple[str, ...]:
-    roots = profile.visual_root_prefixes() if profile is not None else ()
+    roots = getattr(profile, "visual_root_prefixes", tuple)()
     return tuple(prefix + "." for root in roots or ("model.visual",)
                  for prefix in (root, root.removeprefix("model.")))
+
+
+def require_source_shapes(expected, geometry, *, where):
+    """Check that the index supplies every expected slot at its live shape."""
+    missing = expected.keys() - geometry.keys()
+    if missing:
+        raise ValueError(f"{where} missing source slots: {sorted(missing)[:8]}")
+    for name, shape in expected.items():
+        actual = tuple(geometry[name].shape)
+        if actual != shape:
+            raise ValueError(f"{where} {name} source shape {actual} != {shape}")
 
 
 def assignment_structure(model_path, model, profile, assignment_names=None, *, sidecar_shapes=None) -> set[str]:

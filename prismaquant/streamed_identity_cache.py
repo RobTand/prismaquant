@@ -122,6 +122,16 @@ def _local_checkpoint_shards(
     return None, None
 
 
+def indexed_checkpoint_tensors(root: str | Path, prefixes: tuple[str, ...] = ("",)):
+    """Group checkpoint keys by the shard selected in the index."""
+    weight_map, _ = _local_checkpoint_shards(root)
+    by_shard = {}
+    for name, shard in (weight_map or {}).items():
+        if name.startswith(prefixes):
+            by_shard.setdefault(Path(root) / shard, []).append(name)
+    return by_shard
+
+
 #: The stat fields that prove the bytes did not change. ``device`` is
 #: deliberately absent: it names the client's mount of a shared export, not
 #: the file, and differs across hosts for identical shards (sparky/sparklina

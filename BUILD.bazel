@@ -10363,6 +10363,8 @@ pq_py_library(
         ":prismaquant/serving_profiles",
         ":prismaquant/shipcard",
         ":prismaquant/source_format_contracts",
+        ":prismaquant/source_read_plan",
+        ":prismaquant/streamed_identity_cache",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
         ":prismaquant/streaming_skeleton",
@@ -13317,6 +13319,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/safetensors_header",
+        "@pq_pip//torch",
     ],
 )
 
@@ -14502,7 +14505,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/calibration_data",
         ":prismaquant/digests",
-        ":prismaquant/file_identity",
         ":prismaquant/footprint",
         ":prismaquant/layer_config",
         ":prismaquant/model_profiles/__init__",
@@ -16582,7 +16584,6 @@ pq_py_library(
         ":prismaquant/build_rtn_cache",
         ":prismaquant/calibration_data",
         ":prismaquant/digests",
-        ":prismaquant/file_identity",
         ":prismaquant/footprint",
         ":prismaquant/format_registry",
         ":prismaquant/gpu_guard",
@@ -16606,6 +16607,7 @@ pq_py_library(
         ":prismaquant/serving_scope_metadata",
         ":prismaquant/source_load_contract",
         ":prismaquant/source_prefetch",
+        ":prismaquant/streamed_identity_cache",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
         ":prismaquant/streaming_skeleton",

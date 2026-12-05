@@ -90,7 +90,7 @@ from .recipe_names import recipe_owner_name
 from . import nvfp4_activation_contract as _nvfp4_activation_contract
 from .output_head import assignment_profile_pins as _bf16_passthrough_for_assignment
 from .output_head import (
-    config_declares_tied_embeddings, is_lm_head_name,
+    checkpoint_config, config_declares_tied_embeddings, is_lm_head_name,
     native_output_head_formats, output_head_aliases,
 )
 from prismaquant.source_format_contracts import PASSTHROUGH_SOURCE_REQUIREMENTS
@@ -107,6 +107,7 @@ from prismaquant.probe_inventory import (
     packed_experts_param_names as _packed_experts_param_names,
 )
 from .layer_streaming import _build_source_dtype_map
+from .streamed_identity_cache import indexed_checkpoint_tensors
 from .layer_config import (
     canonicalize_assignment as _canonicalize_assignment,
     canonicalize_format,
@@ -123,6 +124,7 @@ from .export_output_safety import (
     validate_fresh_export_directory,
 )
 from .footprint import (
+    assignment_serialization_sha256,
     enforce_whole_artifact_budget,
     whole_artifact_budget_from_assignment_payload,
 )
@@ -195,21 +197,15 @@ def _resolve_perturbed_x_export_inputs(root: str | Path) -> tuple[Path, Path]:
     return layer_config, cache_dir
 
 
-def _activation_index_fingerprint(index, cache_dir: Path) -> dict[str, object]:
-    """Cheap cache identity for export-cache invalidation.
-
-    The layer export cache stores quantized tensors whose values depend
-    on activation-cache contents. Hash names plus file size/mtime so
-    changing the activation cache or pointing at a different cache dir
-    invalidates stale layer_NNN.pt files without reading tensor bytes.
-    """
+def _activation_index_fingerprint(index, cache_dir: Path, observed=None) -> dict[str, object]:
+    """Bind retained export layers to activation file contents."""
     from .digests import DIRECT_ASCII_LAX
+    from .production_weight_cache import render_file_digest
 
     paths = getattr(index, "_paths", {})
-    rows = []
-    for name, path in sorted(paths.items()):
-        st = path.stat()
-        rows.append([name, path.name, st.st_size, st.st_mtime_ns])
+    observed = {} if observed is None else observed
+    rows = [[name, path.name, render_file_digest(path, observed)]
+            for name, path in sorted(paths.items())]
     digest = DIRECT_ASCII_LAX.sha256(rows)[:16]
     return {
         "path": str(cache_dir.resolve()),
@@ -278,19 +274,16 @@ def _production_cache_expected_keys(
 def _production_cache_fingerprint(
     cache,
     expected_keys: Sequence[tuple[str, str]],
+    observed=None,
 ) -> dict[str, object]:
-    """Cheap identity for direct production-cache export.
-
-    The direct path packs already-rendered GPTQ/scale-sweep weights. Bind the
-    export layer cache to the backing shard names, mtimes, lever metadata, and
-    activation-scale summary so a stale export cache cannot be reused across
-    production-cache changes.
-    """
+    """Bind retained export layers to renders, levers, and activation scales."""
     from .digests import DIRECT_ASCII_LAX, DIRECT_ASCII_LAX_DEFAULT_STR, bytes_sha256hex
+    from .production_weight_cache import activation_hook_scope_of, render_file_digest
     from .tensor_digests import tensor_payload_buffer
 
     weights = getattr(cache, "weights", {}) or {}
     cache_dir = getattr(cache, "cache_dir", None)
+    observed = {} if observed is None else observed
     rows = []
     for key in sorted(set(expected_keys)):
         value = weights.get(key)
@@ -305,11 +298,7 @@ def _production_cache_fingerprint(
         path = Path(str(value))
         if cache_dir and not path.is_absolute():
             path = Path(cache_dir) / path
-        try:
-            st = path.stat()
-            rows.append([key[0], key[1], path.name, st.st_size, st.st_mtime_ns])
-        except OSError:
-            rows.append([key[0], key[1], path.name, "missing"])
+        rows.append([key[0], key[1], path.name, render_file_digest(path, observed)])
     act = getattr(cache, "activation_max_abs", None) or {}
     act_digest = DIRECT_ASCII_LAX.sha256(act)[:16]
     metadata = dict(getattr(cache, "metadata", {}) or {})
@@ -319,8 +308,6 @@ def _production_cache_fingerprint(
     # consumer 3): a shipped artifact records which enumeration its bytes
     # saw, so a cost table priced from one rendering cannot be silently
     # served from another. ``None`` for caches that predate the stamp.
-    from prismaquant.production_weight_cache import activation_hook_scope_of
-
     return {
         "path": str(Path(cache_dir).resolve()) if cache_dir else None,
         "n_entries": len(rows),
@@ -2274,32 +2261,14 @@ def materialize_tensors_streaming(
     # know and drop the three it expects, so the 3e passthrough skips the
     # merged live param and copies the SOURCE tensors verbatim instead.
     concat_groups = tuple(profile.concat_merge_groups())
-    _src_tensor_index: dict[str, Path] | None = None
+    source_paths = {key: shard for shard, keys in indexed_checkpoint_tensors(model_path).items()
+                    for key in keys} if concat_groups else {}
 
     def _read_source_tensor_verbatim(ckpt_key: str) -> torch.Tensor:
-        nonlocal _src_tensor_index
         from safetensors import safe_open
-        if _src_tensor_index is None:
-            _src_tensor_index = {}
-            src_root = Path(model_path)
-            index_path = src_root / "model.safetensors.index.json"
-            if index_path.exists():
-                with open(index_path) as fh:
-                    for key, shard in json.load(fh)["weight_map"].items():
-                        _src_tensor_index[key] = src_root / shard
-            else:
-                for shard in sorted(src_root.glob("*.safetensors")):
-                    with safe_open(str(shard), framework="pt") as sf:
-                        for key in sf.keys():
-                            _src_tensor_index[key] = shard
-        shard_path = _src_tensor_index.get(ckpt_key)
-        if shard_path is None:
-            raise KeyError(
-                f"[export-stream] concat-merge source tensor {ckpt_key!r} "
-                f"not present in the source checkpoint — the profile's "
-                f"concat_merges declaration disagrees with the shards.")
-        with safe_open(str(shard_path), framework="pt") as sf:
+        with safe_open(str(source_paths[ckpt_key]), framework="pt") as sf:
             return sf.get_tensor(ckpt_key)
+
     # Native-FP8 dequant map, keyed by live weight-qname. Passed to
     # every `_read_layer_to_device` / `_materialize` call so fp8 source
     # weights land on the module as TRUE dequanted bf16 — not raw fp8
@@ -2309,6 +2278,40 @@ def materialize_tensors_streaming(
     # by-hidden-factor codes. Empty dict for BF16-native checkpoints.
     fp8_scale_inv_map = _build_fp8_scale_inv_map(
         model_path, multimodal=multimodal_skeleton, profile=profile)
+    from .source_read_plan import select_source_tensors, source_geometry
+    from .streamed_model_identity import indexed_source_geometry
+    from .streaming_skeleton import require_source_shapes, visual_recipe_prefixes
+
+    visual_prefixes = visual_recipe_prefixes(profile)
+    geometry = source_geometry(
+        select_source_tensors(weight_shard, weight_ckpt, ("",)), {},
+        mxfp4=fp8_scale_inv_map.mxfp4_names,
+    )
+    for bridge in (expert_packer, concat_merger):
+        if bridge is not None:
+            bridge(geometry)
+    expected = {name: tuple(tensor.shape) for name, tensor in model.state_dict().items()
+                if not name.startswith(visual_prefixes)}
+    config = getattr(model, "config", None)
+    if config_declares_tied_embeddings(config):
+        output = getattr(model, "get_output_embeddings", lambda: None)()
+        for name, module in model.named_modules():
+            if module is output and f"{name}.weight" not in geometry:
+                expected.pop(f"{name}.weight", None)
+    require_source_shapes(expected, geometry, where="Native export")
+
+    source_config = {} if multimodal_skeleton else checkpoint_config(model_path)
+    if multimodal_skeleton or any(source_config.get(key) is not None
+                                  for key in ("vision_config", "audio_config")):
+        sidecar_prefixes = (*visual_prefixes, *profile.source_passthrough_prefixes())
+        full = model if multimodal_skeleton else _native_export_skeleton(model_path, multimodal=True)
+        expected_sidecars = {recipe_owner_name(key, profile): tuple(value.shape)
+                             for key, value in full.state_dict().items() if key.startswith(sidecar_prefixes)}
+        sidecar_geometry = {recipe_owner_name(key, profile): value
+                            for key, value in indexed_source_geometry(model_path, sidecar_prefixes).items()}
+        require_source_shapes(expected_sidecars, sidecar_geometry, where="Visual or auxiliary")
+        del full
+
     if fp8_scale_inv_map:
         print(f"[export-stream] fp8 scale_inv map: "
               f"{len(fp8_scale_inv_map)} weights will be dequanted "
@@ -4631,6 +4634,10 @@ def _main_impl(argv: Sequence[str] | None = None):
     )
 
     from .model_profiles import detect_profile, DefaultProfile
+    from .production_weight_cache import require_render_files_unchanged
+    from .streamed_model_identity import checkpoint_read_fence, require_checkpoint_read_fence
+
+    source_fence = checkpoint_read_fence(args.model)
     profile = detect_profile(args.model)
     print(f"[export-stream] model profile: {profile.name}", flush=True)
     if isinstance(profile, DefaultProfile):
@@ -4666,6 +4673,11 @@ def _main_impl(argv: Sequence[str] | None = None):
 
     raw_recipe = read_layer_config_json(args.layer_config)
     entries = layer_config_entries(raw_recipe, where=args.layer_config)
+    producer_entries = {name: canonicalize_format(entry) for name, entry in entries.items()
+                        if name != "__prismaquant__"}
+    budget = whole_artifact_budget_from_assignment_payload(
+        raw_recipe, where="export_native_compressed preflight", assignment=producer_entries,
+    )
     _native_head_key(entries, profile)
     from .research_cost_acceptance import enforce_research_export_acknowledgement
     enforce_research_export_acknowledgement(
@@ -4677,17 +4689,20 @@ def _main_impl(argv: Sequence[str] | None = None):
     from .streaming_skeleton import assignment_structure
 
     _allocator_meta = _layer_config_metadata(raw_recipe)
+    measured = _allocator_meta.get("measurement_inputs")
+    if "measurement_inputs" in _allocator_meta and (
+        not isinstance(measured, Mapping) or not args.production_weight_cache
+    ):
+        raise ValueError("Native export requires the measured production cache for this recipe")
     if _allocator_meta.get("target_profile"):
         _ALLOCATOR_TARGET_PROFILE = str(_allocator_meta["target_profile"])
         print(f"[export] allocator target profile (from layer_config): "
               f"{_ALLOCATOR_TARGET_PROFILE}", flush=True)
     dtype = torch.bfloat16
     if args.production_weight_cache:
-        import pickle
-        from prismaquant.streamed_model_identity import build_source_model_binding
+        from prismaquant.streamed_model_identity import build_source_model_binding, read_production_cache_index
 
-        with open(args.production_weight_cache, "rb") as fh:
-            production_cache = pickle.load(fh)
+        production_cache, cache_sha256 = read_production_cache_index(args.production_weight_cache)
         expected_source_binding = build_source_model_binding(args.model, dtype=dtype)
         production_cache.require_source_binding(
             expected_source_binding, where="native export cache attachment",
@@ -4713,6 +4728,9 @@ def _main_impl(argv: Sequence[str] | None = None):
     multimodal = profile.requires_multimodal_skeleton()
     model = _native_export_skeleton(args.model, multimodal=multimodal)
     assignment = _canonicalize_assignment(entries, profile)
+    canonical_budget = {"whole_artifact_budget": dict(
+        budget, selection_assignment_sha256=assignment_serialization_sha256(assignment),
+    )} if budget is not None else {}
     sidecar_shapes = {}
     structural_passthrough = assignment_structure(
         args.model, model, profile, assignment, sidecar_shapes=sidecar_shapes,
@@ -4728,6 +4746,15 @@ def _main_impl(argv: Sequence[str] | None = None):
     bf16_passthrough.update(immutable)
     head_key = _native_head_key(assignment, profile)
     assignment, runtime_coerced = _coerce_runtime_legal_assignment(args.model, assignment, profile)
+    render_fence = {}
+    if measured is not None:
+        if _ALLOW_PACKED_EXPERT_RTN:
+            raise ValueError("Native export requires measured renders for packed experts")
+        if (measured.get("source_binding") != expected_source_binding
+                or measured.get("cache_sha256") != cache_sha256
+                or measured.get("assignment_sha256") != assignment_serialization_sha256(assignment)
+                or measured.get("render_files") != production_cache.assignment_file_digests(assignment, render_fence)):
+            raise ValueError("Native export source, assignment or renders differ from the KL measurement")
 
     if args.production_weight_cache:
         expected_keys, missing_keys = _production_cache_expected_keys(
@@ -4762,8 +4789,7 @@ def _main_impl(argv: Sequence[str] | None = None):
                 f"missing: {len(files['missing'])} sample={files['missing'][:8]}"
             )
         _PRODUCTION_CACHE_FINGERPRINT = _production_cache_fingerprint(
-            production_cache,
-            expected_keys,
+            production_cache, expected_keys, render_fence,
         )
         production_cache.require_assignment_shapes(assignment, sidecar_shapes)
         print(
@@ -4848,10 +4874,12 @@ def _main_impl(argv: Sequence[str] | None = None):
         else:
             # Pull candidate names from the recipe — ActivationIndex
             # only loads for names that actually have a cached file.
-            _recipe_names = list(assignment)
-            idx = ActivationIndex(cache_dir, _recipe_names)
-            _ACTIVATION_CACHE_FINGERPRINT = _activation_index_fingerprint(
-                idx, cache_dir)
+            _recipe_names = set(assignment)
+            _recipe_names.update(profile.export_tensor_name(name) for name in assignment)
+            _recipe_names.update(name.split(".experts.", 1)[0] + ".experts"
+                                 for name in assignment if ".experts." in name)
+            idx = ActivationIndex(cache_dir, sorted(_recipe_names))
+            _ACTIVATION_CACHE_FINGERPRINT = _activation_index_fingerprint(idx, cache_dir, render_fence)
             scales: dict[str, float] = {}
             for name in idx.names():
                 try:
@@ -4892,7 +4920,7 @@ def _main_impl(argv: Sequence[str] | None = None):
     if runtime_coerced:
         print(_runtime_coercion_report(runtime_coerced), flush=True)
     whole_artifact_budget_from_assignment_payload(
-        raw_recipe,
+        canonical_budget,
         where="export_native_compressed preflight",
         assignment=assignment,
     )
@@ -4965,16 +4993,25 @@ def _main_impl(argv: Sequence[str] | None = None):
             flush=True,
         )
 
-    tensors, hist = materialize_tensors_streaming(
-        args.model, assignment,
-        profile=profile, bf16_passthrough=bf16_passthrough,
-        dtype=dtype, device=device,
-        offload_folder=args.offload_folder,
-        tensor_sink=lambda batch: writer.add_tensors(_rename_body_batch(batch)) if writer else None,
-        export_cache_dir=args.export_cache_dir,
-        layer_range=args.layer_range,
-        model=model,
-    )
+    try:
+        tensors, hist = materialize_tensors_streaming(
+            args.model, assignment,
+            profile=profile, bf16_passthrough=bf16_passthrough,
+            dtype=dtype, device=device,
+            offload_folder=args.offload_folder,
+            tensor_sink=lambda batch: writer.add_tensors(_rename_body_batch(batch)) if writer else None,
+            export_cache_dir=args.export_cache_dir,
+            layer_range=args.layer_range,
+            model=model,
+        )
+    finally:
+        try:
+            require_checkpoint_read_fence(source_fence)
+            require_render_files_unchanged(render_fence)
+        except (OSError, ValueError):
+            if args.export_cache_dir:
+                (Path(args.export_cache_dir) / "manifest.json").unlink(missing_ok=True)
+            raise
     if args.layer_range is not None:
         return
     print(f"[export-stream] streamed materialization complete "
@@ -5034,23 +5071,13 @@ def _main_impl(argv: Sequence[str] | None = None):
     # instantiates during model-construction time. Without an explicit
     # ignore entry, compressed-tensors' `find_matched_target` raises
     # `ValueError: Unable to find matching target for visual.merger.*`.
-    src_dir = Path(args.model)
-
     def _source_shape_iter():
-        if not src_dir.exists():
-            return
         from safetensors import safe_open
-        import os as _os
-        for f in sorted(_os.listdir(src_dir)):
-            if not f.endswith(".safetensors"):
-                continue
-            with safe_open(str(src_dir / f), framework="pt") as sf:
-                for k in sf.keys():
-                    try:
-                        shape = list(sf.get_slice(k).get_shape())
-                    except Exception:
-                        shape = None
-                    yield k, shape
+
+        for shard, keys in indexed_checkpoint_tensors(args.model).items():
+            with safe_open(str(shard), framework="pt") as sf:
+                for key in keys:
+                    yield key, list(sf.get_slice(key).get_shape())
 
     extra_ignore = compute_extra_ignore(
         _source_shape_iter(),
@@ -5104,10 +5131,12 @@ def _main_impl(argv: Sequence[str] | None = None):
 
     budget_attestation = enforce_whole_artifact_budget(
         out_dir,
-        raw_recipe,
+        canonical_budget,
         where="export_native_compressed",
         assignment=assignment,
     )
+    require_checkpoint_read_fence(source_fence)
+    require_render_files_unchanged(render_fence)
     if budget_attestation is not None:
         print(
             "[export-stream] whole-artifact budget passed: "
@@ -5355,19 +5384,11 @@ def _materialize_mtp_tensors(src_model: str,
     """
     raw = profile.read_mtp_source_state_dict(src_model)
     from prismaquant.model_profiles.base import load_complete_mtp_state_dict
-    from prismaquant.model_profiles.structure import structural_passthrough_tensors
-
     from .streaming_skeleton import build_mtp_wrapper, load_streaming_auto_config
 
     config = load_streaming_auto_config(src_model, src_model, trust_remote_code=profile.trust_remote_code)
-    wrapper = build_mtp_wrapper(config, profile).to(dtype=torch.bfloat16)
-    inner = wrapper.mtp
-    immutable = structural_passthrough_tensors(wrapper, profile)
-    inner.load_state_dict({name: tensor for name, tensor in raw.items()
-                           if f"mtp.{name}" in immutable
-                           or f"mtp.{name}".removesuffix(".weight") in bf16_passthrough},
-                          strict=False, assign=True)
-    load_complete_mtp_state_dict(profile, inner, raw, where="native MTP export")
+    wrapper = build_mtp_wrapper(config, profile)
+    load_complete_mtp_state_dict(profile, wrapper.mtp, raw, where="native MTP export", assign=True)
     # Move the whole MTP module to the export device so
     # _materialize_tensors_inmemory's per-linear quant runs on GPU when
     # EXPORT_DEVICE=cuda. Previously defaulted to CPU, costing ~10× on
@@ -5401,17 +5422,12 @@ def _load_source_passthrough(src_model: str,
     MTP head weights that the recipe doesn't touch but vLLM expects to
     find at load time.
     """
-    import os
-    from safetensors.torch import safe_open
-    src_dir = Path(src_model)
-    out: dict[str, torch.Tensor] = {}
-    for f in sorted(os.listdir(src_dir)):
-        if not f.endswith(".safetensors"):
-            continue
-        with safe_open(str(src_dir / f), framework="pt") as sf:
-            for k in sf.keys():
-                if any(k.startswith(p) for p in prefix_filters):
-                    out[k] = sf.get_tensor(k)
+    from safetensors import safe_open
+
+    out = {}
+    for shard, keys in indexed_checkpoint_tensors(src_model, prefix_filters).items():
+        with safe_open(str(shard), framework="pt") as sf:
+            out.update((key, sf.get_tensor(key)) for key in keys)
     return out
 
 

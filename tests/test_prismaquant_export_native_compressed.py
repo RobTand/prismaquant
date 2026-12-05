@@ -120,7 +120,7 @@ def test_native_export_implicit_tie_requires_input_embedding(tmp_path, lfm_sourc
     if missing:
         del source[embedding]
         save_file(source, src / "model.safetensors")
-        with pytest.raises(ValueError, match="did not emit its input embedding weight"):
+        with pytest.raises(ValueError, match=r"missing source slots.*embed_tokens\.weight"):
             enc.main(argv)
         assert not (out / "config.json").exists()
     else:
@@ -245,8 +245,8 @@ def test_gemma4_exports_per_layer_input_head(tmp_path, untied_gemma4_source, cas
     recipe.write_text(json.dumps(assignment))
     args = ["--model", str(src), "--layer-config", str(recipe), "--output", str(out)]
     failure = {"block64": "FP8_SOURCE.*block size", "bad_grid": "expected .out_blocks, in_blocks.",
-               "missing": "quantized resident Linear", "missing_bf16": "resident Linear",
-               "omitted": "resident Linear", "disabled": "absent from model skeleton"}.get(case)
+               "missing": "missing source slots", "missing_bf16": "missing source slots",
+               "omitted": "missing source slots", "disabled": "absent from model skeleton"}.get(case)
     if failure:
         with pytest.raises(ValueError, match=f"(?=.*{failure})(?=.*per_layer_model_projection)"):
             enc.main(args)

@@ -61,7 +61,7 @@ from prismaquant.model_profiles.structure import (
     resolve_effective_assignment,
 )
 from .recipe_names import recipe_owner_entries, recipe_owner_name
-from .output_head import assignment_profile_pins, output_head_aliases
+from .output_head import assignment_profile_pins, checkpoint_config, output_head_aliases
 from prismaquant.footprint import (
     assignment_serialization_sha256,
     whole_artifact_budget_from_assignment_payload,
@@ -90,7 +90,7 @@ from prismaquant.source_prefetch import (
     prefetch_safetensors_checkpoint,
 )
 from .digests import DIRECT_UTF8_STRICT, file_digest_sha256hex
-from .file_identity import file_stat_signature, read_production_cache_index
+from .production_weight_cache import require_render_files_unchanged
 
 
 def _load_probe_stats(path: str | Path, *, calib_hashes_out: set | None = None) -> dict:
@@ -152,7 +152,7 @@ def _resolved_quantizable_population(payload, assignment, *, where):
 
 
 def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *,
-                             base_metadata=None, profile=None, spellings=None):
+                             base_metadata=None, base_policy=None, profile=None, spellings=None):
     """Bind the measured assignment and its source claims to the same file read."""
     payload = _load_json(path)
     where = f"assignment {label!r} ({path})"
@@ -178,7 +178,14 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *
     if population is not None:
         row["quantizable_population"] = resolved["quantizable_population"] = population
     row.update(metadata)
-    row.update({key: value for key, value in layer_config_metadata(payload).items()
+    policy = base_policy or {}
+    candidate_policy = layer_config_metadata(payload)
+    if "profile_pins" in policy and "profile_pins" in candidate_policy:
+        def pins(meta):
+            return {recipe_owner_name(name, profile) for name in assignment_profile_pins(None, profile, meta)}
+        if pins(policy) != pins(candidate_policy):
+            raise ValueError(f"{where}: candidate profile pins differ from the base assignment")
+    row.update({key: value for key, value in (policy | candidate_policy).items()
                 if key in {"lm_head_mode", "lm_head_format", "profile_pins"}})
     resolved.update(metadata)
     standing = [*base_standing, *assignment_standing(payload)]
@@ -207,6 +214,7 @@ def _validation_assignments(base_path, candidates, *, profile=None, spellings_by
     for label, path in map(_parse_labeled_path, candidates):
         row_spellings = spellings.copy()
         rows.append(_resolved_assignment_row(label, str(path), base, standing, base_metadata=metadata,
+                                             base_policy=layer_config_metadata(payload),
                                              profile=profile, spellings=row_spellings))
         if spellings_by_row is not None:
             spellings_by_row[label, str(path)] = row_spellings
@@ -254,6 +262,19 @@ def _profile_excludes_bpp_name(name: str, fmt: str, profile, *, structural_passt
             if name == prefix.rstrip(".") or name.startswith(prefix):
                 return True
     return False
+
+
+def _require_visual_source_shapes(model_path, profile, sidecar_shapes):
+    from .streamed_model_identity import indexed_source_geometry
+    from .streaming_skeleton import require_source_shapes, visual_recipe_prefixes
+
+    prefixes = visual_recipe_prefixes(profile)
+    expected = {owner: shape for owner, shape in sidecar_shapes.items() if owner.startswith(prefixes)}
+    if expected:
+        geometry = {recipe_owner_name(key, profile): tensor
+                    for key, tensor in indexed_source_geometry(model_path, prefixes).items()
+                    if key.endswith(".weight")}
+        require_source_shapes(expected, geometry, where="Visual Linear")
 
 
 def _structural_bpp_exclusions(model_path: str, profile, assignment_names=None, *, sidecar_shapes=None) -> set[str]:
@@ -1290,13 +1311,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     production_cache = None
     pristine_cache_dir: object = "__unset__"
     from prismaquant.streamed_model_identity import (
-        build_source_model_binding, resolve_source_checkpoint_path,
-        source_model_decode_contract,
+        build_source_model_binding, checkpoint_read_fence, read_production_cache_index,
+        require_checkpoint_read_fence,
+        resolve_source_checkpoint_path, source_model_decode_contract,
     )
 
     args.model = str(resolve_source_checkpoint_path(
         args.model, local_files_only=args.local_files_only,
     ))
+    source_fence = checkpoint_read_fence(args.model)
     profile = detect_profile_with_warning(args.model, entrypoint="validate-kl")
     spellings_by_row = {}
     base_assignment, assignments = _validation_assignments(
@@ -1321,6 +1344,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.model, profile, assignment_names, sidecar_shapes=sidecar_shapes,
     ) if profile else set()
     structural_passthrough -= output_head_aliases(profile)
+    if _strict_production_cache_enabled():
+        _require_visual_source_shapes(args.model, profile, sidecar_shapes)
     bpp_by_row = {}
     effective_assignments = []
     for assignment, row in assignments:
@@ -1402,8 +1427,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     work_root.mkdir(parents=True, exist_ok=True)
     remove_work_root = args.work_dir is None
     try:
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
+        if staged != args.model:
+            source_fence.update(checkpoint_read_fence(staged))
+        require_checkpoint_read_fence(source_fence)
         tokenizer_kwargs = {
             "trust_remote_code": True,
             "local_files_only": bool(args.local_files_only or Path(staged).exists()),
@@ -1445,6 +1473,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "reason": "native FP8 uses the resident source owner's bounded prefetch",
             }
         else:
+            from .streamed_identity_cache import indexed_checkpoint_tensors
+
+            single = Path(staged) / "model.safetensors"
+            weights_file = (
+                single.name if indexed_checkpoint_tensors(staged).keys() == {single}
+                else "model.safetensors.index.json"
+            )
+            if weights_file != single.name or checkpoint_config(staged).get("transformers_weights"):
+                config = AutoConfig.from_pretrained(staged, **tokenizer_kwargs)
+                config.transformers_weights = weights_file
+                load_kwargs["config"] = config
+            load_kwargs["use_safetensors"] = True
             source_prefetch_stats = prefetch_safetensors_checkpoint(
                 staged,
                 mode=args.source_prefetch,
@@ -1479,6 +1519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .output_head import output_head_shares_storage
 
         restore_replay_source_dtypes(model, args.model, profile, compute_dtype=dtype)
+        require_checkpoint_read_fence(source_fence)
         if output_head_shares_storage(model):
             for assignment, row in assignments:
                 bpp_by_row[row["label"], row["path"]] = _assignment_bpp_details(
@@ -1658,10 +1699,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             for assignment, row in assignments:
                 row["measurement_inputs"] = {
                     "draw_digest": calib_provenance["calib_hash"],
+                    "kl_scope": args.kl_scope,
+                    "measurement_purpose": args.measurement_purpose,
                     "source_binding": expected_source_binding,
                     "cache_sha256": cache_sha256,
                     "render_files": production_cache.assignment_file_digests(assignment, cache_files),
                 }
+                resolved = row["resolved_assignment_payload"]
+                resolved["measurement_inputs"] = row["measurement_inputs"]
+                row["resolved_assignment_payload_sha256"] = DIRECT_UTF8_STRICT.sha256(resolved)
             for assignment, _ in assignments:
                 production_cache.require_assignment_shapes(assignment, sidecar_shapes)
         if production_cache is not None and _strict_production_cache_enabled():
@@ -1836,6 +1882,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 read_gb_per_token=read_traffic.assignment_read_traffic_claim(
                     assignment, stats, model_path=args.model, profile=profile, context=f"assignment {label!r} ({path})"),
             )
+            result["measurement_purpose"] = args.measurement_purpose
             if costs is not None:
                 result["mse"] = _assignment_cost_summary(costs, assignment, stats=stats)
             if cache_diagnostics is not None:
@@ -1863,9 +1910,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        if any(file_stat_signature(path.stat()) != signature
-               for path, (signature, _) in cache_files.items()):
-            raise ValueError("Production cache backing files changed during KL")
+        require_render_files_unchanged(cache_files)
+        require_checkpoint_read_fence(source_fence)
         git = _git_provenance()
         out = {
             "model": args.model,

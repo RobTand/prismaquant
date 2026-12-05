@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -77,7 +78,7 @@ def test_production_metadata_routes_through_default_str(monkeypatch, tmp_path):
 
 def test_values_match_inline(tmp_path):
     fp = export._activation_index_fingerprint(_index(tmp_path), tmp_path)
-    rows = [["a", "a.pt", 10, (tmp_path / "a.pt").stat().st_mtime_ns]]
+    rows = [["a", "a.pt", hashlib.sha256(b"0" * 10).hexdigest()]]
     assert fp["hash"] == hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()[:16]
@@ -93,3 +94,17 @@ def test_production_inline_fingerprint_changes_with_render_bytes(tmp_path):
     after = export._production_cache_fingerprint(cache, [key])
     assert before["hash"] != after["hash"]
     assert before["activation_max_abs_hash"] == after["activation_max_abs_hash"]
+
+
+def test_disk_fingerprints_change_with_same_size_and_mtime(tmp_path):
+    index, cache = _index(tmp_path), _cache(tmp_path)
+    key = ("m", "w")
+    for path, read in (
+        (index._paths["a"], lambda: export._activation_index_fingerprint(index, tmp_path)),
+        (Path(cache.weights[key]), lambda: export._production_cache_fingerprint(cache, [key])),
+    ):
+        before = read()
+        stamp = path.stat()
+        path.write_bytes(b"z" * stamp.st_size)
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert read()["hash"] != before["hash"]

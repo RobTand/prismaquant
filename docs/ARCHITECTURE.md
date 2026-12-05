@@ -33063,9 +33063,17 @@ The pin audit in #5827 leaves three specs with explicit names.
 
 | Profile | Pins | Reason |
 | --- | --- | --- |
-| `lfm2_moe` | 3 | The MoE router and the two `ShortConv` Linears. See the version-specific evidence below. |
+| `lfm2_moe` | 3 | Tessera export refuses the MoE router. The two `ShortConv` Linears have the constraints below. |
 | `glm5_next` | 18 | KDA, MLA, and indexer Linears lack stock compressed-tensors routes. Tessera's selective constructor has a separate census. The stock router and the draft `eh_proj` also lack stock quantization routes. |
 | `qwen4_exp` | 10 | The shared expert gate and eight hyper-connection Linears take no quantization config in the reference vLLM source. QSA can fold the indexer Linear into QKV when their quantization methods match. The pinned Tessera contract has no Qwen4 construction census. |
+
+The LFM2.5-8B-A1B router has 32 experts and a hidden size of 2048.
+Its `feed_forward.gate.weight` has shape 32 × 2048.
+Stock vLLM v0.28.0 passes `quant_config` to its `ReplicatedLinear`.
+The stock FP8 block shape check applies to split or merged outputs.
+The 32-row replicated output does not trigger that check.
+Tessera `export_setup` refuses this weight as an unsupported router before encoding.
+The router test in `tests/test_tessera_export_setup.py` exercises this refusal.
 
 Stock vLLM v0.26.0 creates `ShortConv` without `quant_config`.
 Compressed-tensors load failed with `KeyError` for `short_conv.out_proj.input_global_scale`.
@@ -33086,6 +33094,11 @@ Both classify visual and MTP tensors by the module that owns them. Structural te
 The pipeline passes `ALLOW_PINNED` to KL as `--allow-pinned`. Replay, cache lookup, and bpp use the resolved pins.
 Each validation result records those pins in `profile_pins`.
 The pipeline binds cached KL results to `ALLOW_PINNED` before reuse.
+Before ranking, the pipeline verifies each frontier row against the checkpoint,
+calibration draw, measurement scope, and render cache. It measures stale rows again.
+Both selected recipes carry the checkpoint and render identities. Native export
+checks them before it writes the artifact. The pipeline measures a recached
+selection with the recached renders before it sends the recipe to export.
 KL loads passthrough weights at source precision. Mixed-dtype Linears, convolutions, and norms return the activation dtype.
 Native FP8 export requires declared 128 × 128 blocks and a scale grid that matches the weight shape.
 Runtime-native readers use `weight_scale_inv`. Compressed-tensors uses `weight_scale`.

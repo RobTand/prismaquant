@@ -61,6 +61,7 @@
   "moe": {
     "per_expert_regex": "re:^model[.]layers[.][0-9]+[.]feed_forward[.]experts[.][0-9]+[.](w1|w2|w3)$"
   },
+  "$comment": "Tessera export_setup refuses the 32 x 2048 LFM2.5-8B-A1B router. See the pin audit in docs/ARCHITECTURE.md.",
   "pinned_names": [
     "conv.in_proj",
     "conv.out_proj",

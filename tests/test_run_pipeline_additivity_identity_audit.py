@@ -30,7 +30,7 @@ def stage_request():
 
 def write_measurement(values, assignment_path, output, *, kl=0.125, stderr=0.01):
     from prismaquant.digests import DIRECT_UTF8_STRICT, file_digest_sha256hex
-    from prismaquant.file_identity import read_production_cache_index
+    from prismaquant.streamed_model_identity import read_production_cache_index
     from prismaquant.footprint import assignment_serialization_sha256
     from prismaquant.layer_config import RESOLVED_ASSIGNMENT_SCHEMA, load_assignment
 
@@ -39,23 +39,25 @@ def write_measurement(values, assignment_path, output, *, kl=0.125, stderr=0.01)
     cache, cache_digest = read_production_cache_index(
         values["PRODUCTION_RENDER_COST_CACHE_PATH"], file_digest_sha256hex)
     draw = values["AUDIT_DRAW_HASH"]
+    evidence = {
+        "draw_digest": draw, "kl_scope": "full_sequence", "cache_sha256": cache_digest,
+        "source_binding": cache.metadata["source_binding"],
+        "render_files": cache.assignment_file_digests(assignment, {}),
+    }
     resolved = {
         "schema": RESOLVED_ASSIGNMENT_SCHEMA, "assignment": assignment,
         "assignment_sha256": digest, "effective_assignment_sha256": digest, "profile_pins": [],
+        "measurement_inputs": evidence,
     }
     Path(output).write_text(json.dumps({
         "model": values["MODEL_PATH"],
         "production_cache": {"sha256": cache_digest, "path": str(values["PRODUCTION_RENDER_COST_CACHE_PATH"])},
         "calibration": {"calib_hash": draw, "kl_scope": "full_sequence"},
         "results": [{
-            "label": "selected", "kl_mean": kl, "kl_stderr": stderr, "profile_pins": [],
+            "label": "selected", "kl_scope": "full_sequence", "kl_mean": kl, "kl_stderr": stderr, "profile_pins": [],
             "assignment_sha256": digest, "resolved_assignment_payload": resolved,
             "resolved_assignment_payload_sha256": DIRECT_UTF8_STRICT.sha256(resolved),
-            "measurement_inputs": {
-                "draw_digest": draw, "cache_sha256": cache_digest,
-                "source_binding": cache.metadata["source_binding"],
-                "render_files": cache.assignment_file_digests(assignment, {}),
-            },
+            "measurement_inputs": evidence,
         }],
     }))
 
@@ -279,6 +281,42 @@ def test_bound_record_rejects_changed_inputs(tmp_path, drift):
     assert pipeline.assignment_kl_measurement(record, assignment, document, **kwargs) is None
     if drift != "result_bytes":
         assert pipeline.assignment_kl_measurement(record, assignment, document, record=True, **kwargs) is None
+
+
+def test_frontier_rechecks_losing_disk_render(tmp_path):
+    import torch
+    from prismaquant import pipeline
+
+    values, _ = measurement_environment(tmp_path)
+    root = tmp_path / "artifacts"
+    control, candidate = root / "control.json", root / "candidate.json"
+    fixed = root / "fixed.json"
+    fixed.write_text('{"q":"BF16"}')
+    write_measurement(values, fixed, control, kl=0.1)
+    write_measurement(values, root / "layer_config.json", candidate, kl=0.5)
+    paths = [control, candidate]
+    args = (values["MODEL_PATH"], values["PRODUCTION_RENDER_COST_CACHE_PATH"],
+            root, values["AUDIT_DRAW_HASH"], "full_sequence")
+    assert pipeline.stale_frontier_measurements(paths, *args) == []
+    torch.save(torch.zeros(2, 2), root / "render.pt")
+    assert pipeline.stale_frontier_measurements(paths, *args) == [candidate]
+
+
+@pytest.mark.parametrize("field", ["kl_scope", "token_scope", "eval_protocol"])
+def test_frontier_merge_refuses_incompatible_scope(tmp_path, field):
+    from prismaquant import pipeline
+
+    values, _ = measurement_environment(tmp_path)
+    root = tmp_path / "artifacts"
+    first, second = root / "first.json", root / "second.json"
+    write_measurement(values, root / "layer_config.json", first)
+    receipt = json.loads(first.read_text())
+    second.write_text(json.dumps(receipt))
+    assert len(pipeline.merge_frontier_measurements([first, second])["results"]) == 2
+    receipt["calibration"][field] = "other"
+    second.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="scope|incompatible"):
+        pipeline.merge_frontier_measurements([first, second])
 
 
 @pytest.fixture
