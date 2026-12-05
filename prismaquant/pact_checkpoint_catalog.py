@@ -6,7 +6,6 @@ from binascii import a2b_base64, b2a_base64
 from bisect import bisect_right
 from dataclasses import dataclass
 from functools import cached_property
-from os import fstat
 from stat import S_ISREG
 
 from .contract_checks import Contract, strict_json_loads
@@ -30,7 +29,7 @@ MTP_COUNTS = ("mtp_num_hidden_layers", "num_mtp_layers", "num_nextn_predict_laye
 MTP_ENGINE_ARGS = ("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}')
 CHECK = Contract()
 require = CHECK.require
-_FILE_PUNCTUATION = str.maketrans("", "", "_.@+-")
+_FILE_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.@+-"
 SCHEMA = "prismaquant.pact_checkpoint_catalog"
 INDEX_SCHEMA = f"{SCHEMA}.index.v2"
 SENSITIVITY_SCHEMA = f"{SCHEMA}.sensitivity.v2"
@@ -44,7 +43,7 @@ CARD_WINDOWS = (
 
 
 def flat_filename(name):
-    return name.isascii() and name[:1].isalnum() and name.translate(_FILE_PUNCTUATION).isalnum()
+    return name[:1].isalnum() and not name.strip(_FILE_CHARACTERS)
 
 
 def gb_bytes(value):
@@ -89,21 +88,6 @@ def _checked_json(raw, digest, schema):
     expected = {"index": INDEX_SCHEMA, "sensitivity": SENSITIVITY_SCHEMA}.get(schema, f"{SCHEMA}.{schema}.v1")
     require(isinstance(doc, dict) and doc.get("schema") == expected, f"invalid {schema} schema")
     return doc
-
-
-def freeze_file(source, destination, digest, size=None):
-    """Copy one stream into private package storage and verify the written bytes."""
-    from .io_buffers import copy_extent
-
-    with source.open("rb") as src, destination.open("xb") as dst:
-        observed = fstat(src.fileno())
-        require(S_ISREG(observed.st_mode), f"expected a regular file at {source}")
-        count = observed.st_size
-        require((size is None or size == count)
-                and copy_extent(src.fileno(), dst.fileno(), 0, count) == digest
-                and fstat(src.fileno()).st_size == count, f"file identity differs for {source.name}")
-    destination.chmod(0o444)
-    return dict(bytes=count, sha256=digest)
 
 
 def verify_revision_trees(output):
@@ -376,6 +360,8 @@ class CheckpointCatalog:
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
+        from .pact_checkpoint_files import freeze_file
+
         require(not choice.required_engine_args or acknowledge_engine_args is True,
                 f"acknowledge required engine arguments: {' '.join(choice.required_engine_args)}")
         recipe = _checked_json(Path(fetch(SERVING)).read_bytes(), self.index["serving_sha256"], "serving")
@@ -396,78 +382,17 @@ class CheckpointCatalog:
                 handle.write(codec.encoded(doc))
 
     def _checkpoint_documents(self, choice, recipe):
-        from tessera.metadata import fp4_predicate_record, module_activation_contract, requires_input_global_scale
-
-        from .activation_operators import checkpoint_method
+        from .pact_checkpoint_files import checkpoint_documents
 
         config = component_config(recipe["config"], vision=choice.vision, mtp=choice.mtp)
-        modules, groups, mapping = _checkpoint_parts(recipe, choice.shards)
-        if choice.mtp and (refusal := mtp_head_error(config, mapping)):
-            raise ValueError(refusal)
         args = required_engine_args(config, choice.vision, choice.mtp)
+        counts, _, _ = _mtp_fields(config)
+        layers = counts[0][0][counts[0][1]] if counts else 0
+        documents = checkpoint_documents(self, choice, recipe, config, args, layers)
+        if choice.mtp and (refusal := mtp_head_error(config, documents[1]["weight_map"])):
+            raise ValueError(refusal)
         require(args == choice.required_engine_args, "checkpoint engine arguments differ")
-        selected = set(choice.shards)
-        for key, enabled in zip(HEADS, (choice.vision, choice.mtp), strict=True):
-            names = set(self.components[key]["shards"])
-            require((bool(names) and names <= selected) if enabled else names.isdisjoint(selected),
-                    f"selected {key} shard roster differs")
-        require(set(mapping.values()) == selected, "checkpoint shard roster differs")
-        from .pact_checkpoint_files import verify_manifest_formats
-
-        for shard in selected:
-            row = recipe["shards"][shard]
-            fmt = self.frame_formats.get(shard)
-            require(fmt is None or fmt in self.allowed[choice.edition] or shard in self.fixed_formats,
-                    f"{choice.edition} checkpoint contains an excluded format")
-            verify_manifest_formats(shard, row, fmt, self.mixed_formats)
-        method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
-                                   for name, g in groups.items())
-        config["quantization_config"] = recipe["quantization"] | dict(quant_method=method, config_groups=groups)
-        checkpoint_size = sum(self.shards[name]["bytes"] for name in selected)
-        payload = sum(recipe["shards"][name]["payload_bytes"] for name in selected)
-        passthrough = sum(recipe["shards"][name]["passthrough_bytes"] for name in selected)
-        totals = _manifest_totals(modules, passthrough, checkpoint_size)
-        evidence = recipe["manifest"]
-        routed = {name: row for name, row in modules.items() if row.get("structure") == "routed_moe"}
-        moe = evidence["routed_moe"]
-        roles = [role for row in routed.values() for role in row["roles"]]
-        if evidence["per_rank"]:
-            counts, _, _ = _mtp_fields(config)
-            layers = counts[0][0][counts[0][1]] if counts else 0
-            items = dict(
-                routed_moe_resident_mode_bytes=sum(row["resident_bytes_resident_mode"] for row in routed.values()),
-                dense_static_input_scale_bytes=4 * sum(
-                    requires_input_global_scale(module_activation_contract(row["family"], row, name))
-                    for name, row in modules.items() if name not in routed and evidence["pricing_backend"] == "cuda"),
-                mtp_draft_embed_head_duplicate_bytes=recipe["mtp_duplicate_bytes"] if choice.mtp else 0)
-            totals["per_rank"] = dict(tp_size=1, mtp_draft_layers=layers,
-                                      ranks=[dict(rank=0, items=items, total_bytes=sum(items.values()))],
-                                      note="These line items exclude other dense tensors and passthrough tensors.")
-        manifest = {key: evidence[key] for key in ("git", "source", "serving_gate", "requires_lanes")}
-        manifest.update(modules=modules, totals=totals, catalog_sha256=codec.sha256(self.index),
-                        optional_heads=dict(vision=choice.vision, mtp=choice.mtp), required_engine_args=list(args),
-                        vllm_fp4_predicate=fp4_predicate_record(method, recipe["quantization"]["format"],
-                                                              evidence["fp4_attested"]),
-                        routed_moe=moe | dict(
-                            disposition=("mixed" if moe["modules"] else "quantized") if routed else "passed_through_bf16",
-                            quantized_stacks=sorted(routed), quantized_logical_units=len(roles),
-                            quantized_source_tensors=len({role.get("source_tensor", role["tensor"]) for role in roles})))
-        return {CONFIG: config, WEIGHT_INDEX: dict(metadata=dict(total_size=payload), weight_map=mapping),
-                MANIFEST: manifest}
-
-
-def _checkpoint_parts(recipe, shards):
-    modules, groups, mapping = {}, {}, {}
-    for name in shards:
-        row = recipe["shards"][name]
-        tensors = row["tensors"]
-        require(tensors and mapping.keys().isdisjoint(tensors), "selected shards have duplicate or missing tensors")
-        require(modules.keys().isdisjoint(row["modules"]) and groups.keys().isdisjoint(row["groups"]),
-                "selected shards have duplicate Tessera modules")
-        modules.update(row["modules"])
-        groups.update(row["groups"])
-        mapping.update(dict.fromkeys(tensors, name))
-    return modules, groups, mapping
+        return dict(zip(LOADER_FILES, documents, strict=True))
 
 
 def _verify_catalog_revisions(output, revisions):
@@ -511,28 +436,6 @@ def _verify_catalog_revisions(output, revisions):
                                         for file, doc in catalog._checkpoint_documents(choice, recipe).items()}
         for file, digest in loader_digests[identity].items():
             require(actual[file]["sha256"] == digest, f"loader document {file} differs in revision {name}")
-
-
-def _manifest_totals(modules, passthrough, checkpoint_size):
-    def summarize(rows):
-        roles = [role for module in rows for role in module["roles"]]
-        params = sum(role["rows"] * role["cols"] for role in roles)
-        wire = sum(row["wire_bytes"] for row in rows)
-        resident = sum(row["resident_bytes_resident_mode"] for row in rows)
-        return dict(modules=len(rows), units=len(roles), quantized_params=params, wire_bytes=wire,
-                    wire_bpp=8 * wire / params if params else None, resident_mode_bytes=resident,
-                    resident_mode_bpp=8 * resident / params if params else None)
-
-    rows = modules.values()
-    totals = summarize(rows)
-    disk = sum(row.get("checkpoint_tensor_bytes", row["container_bytes"]) for row in rows)
-    params = totals["quantized_params"]
-    return totals | dict(
-        on_disk_bytes=disk, on_disk_bpp=8 * disk / params if params else None,
-        by_family={family: summarize([row for row in rows if row["family"] == family])
-                   for family in sorted({row["family"] for row in rows})},
-        passthrough_bytes=passthrough, checkpoint_bytes=checkpoint_size,
-        streamed_mode_note="Dense streamed storage depends on the reader. Routed WINDOW classes require resident mode.")
 
 
 def _budget_label(size):

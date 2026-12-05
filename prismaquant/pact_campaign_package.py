@@ -17,12 +17,12 @@ from .pact_checkpoint_catalog import (
     CONFIG, EDITIONS, HEADS, INDEX, INDEX_SCHEMA, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
     SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
     UPLOAD_PLAN, WEIGHT_INDEX,
-    CheckpointCatalog, available_heads, encode_block_menus, encode_choices, flat_filename, freeze_file, mtp_head_error,
+    CheckpointCatalog, available_heads, encode_block_menus, encode_choices, flat_filename, mtp_head_error,
     require, required_engine_args,
     tier_grid, verify_revision_trees,
 )
 from .pact_checkpoint_files import (
-    checked_tensor_header, frame_identity, frame_price_identity, operative_frame_scales, tensor_parts,
+    checked_tensor_header, frame_identity, frame_price_identity, freeze_file, operative_frame_scales, tensor_parts,
     verified_module_tensors,
 )
 from .tessera_formats import parse_tessera_format_name

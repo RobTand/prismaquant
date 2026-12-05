@@ -373,7 +373,10 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
     spec = _make_campaign(tmp_path, monkeypatch)
     imports = {name for name in sys.modules if name.startswith("tessera.serving")}
     root = _package(tmp_path, spec)
-    assert {name for name in sys.modules if name.startswith("tessera.serving")} == imports
+    scheme_modules = {"tessera.serving", "tessera.serving.scheme", "tessera.serving.dispatch_spec",
+                      "tessera.serving.contract", "tessera.serving.activation_attestation", "tessera.serving.ext"}
+    assert "tessera.serving.scheme" in sys.modules
+    assert {name for name in sys.modules if name.startswith("tessera.serving")} <= imports | scheme_modules
     catalog = root / "catalog"
     opened = _open(root)
     choice = opened.select(gb_bytes("19"), "blackwell")
@@ -911,7 +914,7 @@ assert not loaded, loaded
 
 
 @pytest.mark.parametrize(("edition", "targets"), [
-    ("a16", "a16 sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 m1 m2 m3 m4"),
+    ("a16", "a16 sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 apple-silicon m1 m2 m3 m4"),
     ("fp8", "fp8 sm_89 ada sm_90 hopper gfx1201 rdna4 gfx942 cdna3 m5"),
     ("blackwell", "blackwell sm_100 sm_120 sm_121 gb10"),
 ])
@@ -934,6 +937,25 @@ def test_platform_targets_refuse_unknown(tmp_path, capsys, target):
     with pytest.raises(SystemExit, match="2"):
         main([str(tmp_path), "select", "--budget", "30", "--platform", target])
     assert "--platform" in capsys.readouterr().err
+
+
+def test_selector_rejects_invalid_pins_and_json(tmp_path, monkeypatch, capsys):
+    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True))
+    path = root / "catalog"
+    index, data = ((path / name).read_bytes() for name in (INDEX, SENSITIVITY))
+    catalog = CheckpointCatalog(index, data, index_sha256=bytes_sha256hex(index))
+    assert catalog.select(gb_bytes("24"), "a16").formats == (FORMATS[2],)
+    with pytest.raises(ValueError, match="index: SHA-256 differs"):
+        CheckpointCatalog(index, data, index_sha256="0" * 64)
+    with pytest.raises(ValueError, match="sensitivity: SHA-256 differs"):
+        CheckpointCatalog(index, data + b" ")
+    for field, error in ((b'"schema":false,', "duplicate field schema"), (b'"extra":NaN,', "invalid number NaN")):
+        broken = b"{" + field + data[1:]
+        with pytest.raises(ValueError, match=error):
+            CheckpointCatalog(codec.encoded(catalog.index | {"sensitivity_sha256": bytes_sha256hex(broken)}), broken)
+    with pytest.raises(SystemExit, match="2"):
+        main([str(root), "select", "--budget", "24", "--edition", "a16", "--platform", "SM_80"])
+    assert "requires one of --edition and --platform" in capsys.readouterr().err
 
 
 DENSE = "model.layers.0.self_attn.qkv_proj"

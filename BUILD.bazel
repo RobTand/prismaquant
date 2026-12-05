@@ -5095,13 +5095,10 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/activation_operators",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
-        ":prismaquant/io_buffers",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_files",
-        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -5189,8 +5186,10 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/io_buffers",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/source_read_plan",
         "@pq_pip//safetensors",
@@ -9383,6 +9382,7 @@ pq_py_library(
         ":prismaquant/flux_jobs",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_roles",
         ":prismaquant/tessera_serving_runtime_pin",
     ],
 )

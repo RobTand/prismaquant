@@ -26019,7 +26019,7 @@ The catalog refuses INT8 and unknown formats.
 
 | Tier | Weight families | Hardware target aliases |
 |---|---|---|
-| `a16` | `TESSERA_BF16_K1` | `sm_80`, `sm_86`, `ampere`, `gfx1100`, `gfx1151`, `rdna3`, `rdna3.5`, `m1`, `m2`, `m3`, `m4` |
+| `a16` | `TESSERA_BF16_K1` | `sm_80`, `sm_86`, `ampere`, `gfx1100`, `gfx1151`, `rdna3`, `rdna3.5`, `apple-silicon`, `m1`, `m2`, `m3`, `m4` |
 | `fp8` | A16 families and `TESSERA_E4M3_K1` | `sm_89`, `ada`, `sm_90`, `hopper`, `gfx1201`, `rdna4`, `gfx942`, `cdna3`, `m5` |
 | `blackwell` | FP8 families and `TESSERA_E2M1_K2` | `sm_100`, `sm_120`, `sm_121`, `gb10` |
 
@@ -26031,13 +26031,15 @@ Give `exports` a list of `checkpoint` directories and pinned `binding` files
 from `export-arm`. The packager accepts direct and partition-merged Tessera exports.
 Together they must cover all measured block choices. Each fixed or variable
 frame must match the priced role hash and operative activation scales.
-A fixed frame must use the native module name in the plan's `runtime_modules`.
+Each frame must use the native module name in the plan's `runtime_modules`.
 The packager reads each fused frame and checks its role names, row counts,
 and cached blob digests. It also reads the physical scale tensors.
 The routed check uses the pinned loader's FP32 reciprocal reduction for `w13` and `w2`.
 Each fused block or routed stack uses one family and activation contract.
 The flat assignment can give its members different `q256` rates.
+Placement counts each block as one family and checks that all members share an activation contract.
 The export plan writes one entry per dense source tensor.
+It checks the tier, weight grid, rate and activation contract of each planned wire entry.
 Its fused scheme writes the rate list in physical role order.
 The plan writes one entry per routed source stack, with the first member's rate
 as `q256` and other rates in `unit_q256`. The override keys omit `.weight`.
@@ -26083,6 +26085,7 @@ A uniform choice uses its format as its ID. A mixed choice uses the SHA-256
 of its canonical map from logical units to formats.
 Stage 3 price records key each frame by `<choice_id>/<block_module>`.
 Mixed shard names use a digest of the block module and this choice ID.
+Frontier rows use up to 16 bits per choice index. Each block can have up to 65,536 choices.
 Every tier and rung that selects the same choice reuses its shard.
 The output head uses an independent `lm-head-<format>.safetensors`
 file. The fixed base, vision and MTP each use dedicated files. The PLE files
@@ -26111,17 +26114,24 @@ The verifier checks the published revision roster against the catalog.
 It regenerates the complete config, weight index and serving manifest for each
 published revision and compares their SHA-256 digests with the published bytes.
 The packager and verifier use the native safetensors parser to check tensor
-types, shapes and byte spans. The index pins the priced role hashes and
-operative scales in shard order. For fixed frames, it also pins the native
-module names.
+types, shapes and byte spans.
+The index pins each frame's priced role hash, operative scales and native module name.
+The packager and verifier run the pinned Tessera scheme validator for every frame.
+They compare the scheme's geometry and rates with the manifest roles.
+Each routed group must declare the size of its largest wire blob as its stride.
 It checks that all required files are present in the upload plan and revision trees.
 Upload each revision as a complete tree.
 
 Serve a tier with `vllm serve REPO --revision NATIVE_REVISION` on its admitted runtime.
-Use the `native_revision` field from the tier record. A null value marks a
-catalog-only tier. Native tiers and `main` require zero additional engine
-arguments. Qwen4's multimodal loader needs `--language-model-only` for a
-text-only checkpoint. The model config cannot enforce this argument.
+Use the tier record's `native_revision` for a Hugging Face pull with only
+`--revision`. A null value means that this pull has no native revision.
+Qwen4's multimodal loader needs `--language-model-only` for a text-only
+checkpoint. The model config cannot enforce this argument.
+On Apple Silicon, use `CheckpointCatalog.select(budget, edition="a16", vision=False)`
+to select the Qwen4 text-only tier. The CLI accepts `--platform apple-silicon`
+and `--platform m4` for this selection. The A16 menu can include the BF16
+rungs R2560, R3072 and R3584. Call `materialize(..., acknowledge_engine_args=True)`
+to prepare the text-only checkpoint directly from the catalog.
 An MTP checkpoint needs `--speculative-config` with the specified MTP config.
 The catalog requires a passthrough `lm_head.weight` or tied embeddings for MTP.
 Selection, materialization and publication refuse MTP with a Tessera wire output head.
