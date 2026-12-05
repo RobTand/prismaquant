@@ -33113,13 +33113,15 @@ The pin audit in #5827 leaves three specs with explicit names.
 | `qwen4_exp` | 10 | The shared expert gate and eight hyper-connection Linears take no quantization config in the reference vLLM source. QSA can fold the indexer Linear into QKV when their quantization methods match. The pinned Tessera contract has no Qwen4 construction census. |
 
 Cached native export and KL validation verify safetensors on open file
-descriptors. They read tensor ranges from those same descriptors. Text-only
+descriptors. They read tensor ranges from those same descriptors. Both paths
+reject `configuration_files` in the verified config before publication. Text-only
 KL staging can omit keys from a verified original shard, including when text
 and visual tensors share it. The staged index must preserve the original shard
 owner for each retained key. Native export verifies each lazy activation read
 against its fingerprint before it decodes the file. Frontier merge and
 selection require ordinary KL rows to share one checkpoint binding and
-production cache digest.
+production cache digest. Each shared disk render key must have the same
+content digest in all rows that use it.
 
 The LFM2.5-8B-A1B router has 32 experts and a hidden size of 2048.
 Its `feed_forward.gate.weight` has shape 32 × 2048.

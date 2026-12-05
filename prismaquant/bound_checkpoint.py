@@ -6,7 +6,7 @@ from pathlib import Path
 import os
 import stat
 
-from .checkpoint_read_scope import use_checkpoint_reader
+from .checkpoint_read_scope import require_single_checkpoint_config, use_checkpoint_reader
 from .contract_checks import checkpoint_index_json
 from .digests import bytes_sha256hex, file_digest_sha256hex
 from .file_identity import file_stat_signature
@@ -31,6 +31,8 @@ class BoundCheckpoint:
                 raw = stream.read(row["size"] + 1)
             self._require_bytes(path, row, len(raw), bytes_sha256hex(raw))
             self.metadata[row["name"]] = raw
+        if "config.json" in self.metadata:
+            require_single_checkpoint_config(self.read_json(self.root / "config.json"))
         for row in checkpoint["shards"]:
             path = self.root / row["name"]
             stream = resources.enter_context(self._open(path))
@@ -61,9 +63,15 @@ class BoundCheckpoint:
     @staticmethod
     @contextmanager
     def _open(path):
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError(f"Checkpoint entry is not a regular file: {path}")
+            stream = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
             yield stream
 
     @staticmethod

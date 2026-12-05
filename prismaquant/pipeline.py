@@ -517,9 +517,7 @@ def merge_frontier_measurements(parts):
     if merged is None:
         raise ValueError("No frontier point receipts to merge")
     require_common_kl_input_binding(
-        (verified_resolved_assignment_payload(row) if "resolved_assignment_payload" in row else row)
-        .get("measurement_inputs", {})
-        for row in merged["results"]
+        verified_resolved_assignment_payload(row).get("measurement_inputs") for row in merged["results"]
     )
     return merged
 

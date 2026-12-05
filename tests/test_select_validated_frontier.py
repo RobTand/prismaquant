@@ -50,6 +50,7 @@ def _selector_args(validation, layer_config, assignment, summary, *options, mode
 
 @pytest.mark.parametrize("change", [
     "outer-absent", "outer-conflict", "missing-scope", "mixed-scope", "mixed-cache", "mixed-checkpoint",
+    "mixed-render",
 ])
 def test_selector_binds_verified_inputs_and_checks_every_scope(tmp_path, change):
     source = tmp_path / "source"
@@ -73,16 +74,27 @@ def test_selector_binds_verified_inputs_and_checks_every_scope(tmp_path, change)
         worse_resolved = worse["resolved_assignment_payload"]
         worse_resolved["measurement_inputs"] = dict(evidence, kl_scope="full_sequence")
         worse["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(worse_resolved)
-    if change in ("mixed-cache", "mixed-checkpoint"):
+    if change in ("mixed-cache", "mixed-checkpoint", "mixed-render"):
         worse_resolved = worse["resolved_assignment_payload"]
         binding = evidence["source_binding"]
         checkpoint = dict(binding["checkpoint"], shards=[{"name": "model.safetensors", "size": 32, "sha256": "e" * 64}])
         del checkpoint["content_sha256"]
         checkpoint["content_sha256"] = _canonical_payload_sha256(checkpoint)
-        changes = ({"cache_sha256": "d" * 64} if change == "mixed-cache"
-                   else {"source_binding": dict(binding, checkpoint=checkpoint)})
+        unit, fmt = next(iter(assignment.items()))
+        if change == "mixed-render":
+            evidence = dict(evidence, render_files=[[unit, fmt, "a" * 64]])
+            resolved["measurement_inputs"] = evidence
+            better["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(resolved)
+        changes = {
+            "mixed-cache": {"cache_sha256": "d" * 64},
+            "mixed-checkpoint": {"source_binding": dict(binding, checkpoint=checkpoint)},
+            "mixed-render": {"render_files": [[unit, fmt, "b" * 64]]},
+        }[change]
         worse_resolved["measurement_inputs"] = dict(evidence, **changes)
         worse["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(worse_resolved)
+        for select in (measured_frontier, select_frontier_point):
+            with pytest.raises(ValueError, match="common checkpoint binding|Conflicting disk render digests"):
+                select([better, worse])
     validation, flat, envelope, summary = (tmp_path / name for name in ("validation", "flat", "envelope", "summary"))
     validation.write_text(json.dumps(receipt))
     args = _selector_args(validation, flat, envelope, summary)
@@ -92,7 +104,8 @@ def test_selector_binds_verified_inputs_and_checks_every_scope(tmp_path, change)
         for output in (flat, envelope):
             assert json.loads(output.read_text())["__prismaquant__"]["measurement_inputs"] == expected
     else:
-        with pytest.raises(ValueError, match="outside the verified assignment payload|differs from its measurement scope|common checkpoint binding"):
+        with pytest.raises(ValueError, match=("outside the verified assignment payload|differs from its measurement scope|"
+                                              "common checkpoint binding|Conflicting disk render digests")):
             main(args)
         assert not any(path.exists() for path in (flat, envelope, summary))
 

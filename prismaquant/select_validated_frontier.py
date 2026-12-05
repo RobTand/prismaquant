@@ -43,7 +43,7 @@ from prismaquant.footprint import (
 )
 from .serving_scope_metadata import recipe_serving_metadata
 from .contract_checks import strict_json_loads
-from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, is_sha256hex
+from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT
 from .pact_v2_promotion import (
     ACCOUNTING_FIELDS, DECODE_METRICS, PACT_V2_PAYLOAD_BPP_SCOPE, canonical_decode_workload,
     frontier_observations, validated_pact_v2_receipt, whole_model_bpp,
@@ -719,14 +719,9 @@ def measured_rows(
         legacy = not served and "resolved_assignment_payload" not in row
         if legacy and _verify_identity and path:
             digest = _legacy_measured_digest(row, source)
-        if kl_scope is not None and not served and row not in _campaign_controls:
-            if not row_matches_kl_scope(row, kl_scope, evidence):
+        if not served and row not in _campaign_controls:
+            if kl_scope is not None and not row_matches_kl_scope(row, kl_scope, evidence):
                 raise ValueError("Frontier row differs from its measurement scope. Remeasure KL.")
-            if (not isinstance(evidence, Mapping) or not isinstance(evidence.get("source_binding"), Mapping)
-                    or not is_sha256hex(evidence.get("cache_sha256"))
-                    or not isinstance(evidence.get("render_files"), list)
-                    or not draw or evidence.get("draw_digest") != draw):
-                raise ValueError("Frontier row lacks a source and render binding. Remeasure KL.")
             kl_inputs.append(evidence)
         kl = _row_metric(row, metric)
         bpp = row.get("bpp")
@@ -789,7 +784,10 @@ def measured_rows(
                 if row.get(column) is not None
             },
         })
-    require_common_kl_input_binding(kl_inputs)
+    if kl_scope is not None or any(inputs is not None for inputs in kl_inputs):
+        require_common_kl_input_binding(kl_inputs)
+    if kl_scope is not None and any(not draw or inputs.get("draw_digest") != draw for inputs in kl_inputs):
+        raise ValueError("Frontier row lacks a source and render binding for its calibration draw. Remeasure KL.")
     counts = {row.get("quantizable_params") for row in rows}
     if len({row["bpp_scope"] for row in rows}) > 1 or len(counts) > 1:
         raise ValueError("frontier comparison requires a common bpp measurement population")

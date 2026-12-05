@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from .contract_checks import strict_json_loads
-from .digests import DIRECT_UTF8_STRICT, text_sha256hex
+from .digests import DIRECT_UTF8_STRICT, is_sha256hex, text_sha256hex
 from .recipe_names import recipe_owner_entries, strip_weight_leaf as strip_weight
 from prismaquant.schemas import (
     LAYER_CONFIG_META_KEY, RECIPE_SERVING_FIELDS,
@@ -84,13 +84,27 @@ def row_matches_kl_scope(row, scope, evidence=None):
 
 
 def require_common_kl_input_binding(rows):
-    bindings = iter(rows)
-    first = next(bindings, {})
-    for inputs in bindings:
-        fields = ("source_binding", "cache_sha256")
-        if any(inputs.get(field) != first.get(field) for field in fields):
+    common = None
+    digests = {}
+    for inputs in rows:
+        if (not isinstance(inputs, Mapping) or not isinstance(inputs.get("source_binding"), Mapping)
+                or not is_sha256hex(inputs.get("cache_sha256"))
+                or not isinstance(inputs.get("render_files"), list)):
+            raise ValueError("Frontier row lacks a source and render binding. Remeasure KL.")
+        binding = inputs["source_binding"], inputs["cache_sha256"]
+        if common is None:
+            common = binding
+        elif binding != common:
             raise ValueError(
                 "Frontier comparison requires a common checkpoint binding and production cache digest. Remeasure KL.")
+        for render in inputs["render_files"]:
+            if (not isinstance(render, list) or len(render) != 3
+                    or not all(isinstance(value, str) and value for value in render[:2])
+                    or not is_sha256hex(render[2])):
+                raise ValueError("Invalid frontier render binding. Remeasure KL.")
+            unit, fmt, digest = render
+            if digests.setdefault((unit, fmt), digest) != digest:
+                raise ValueError(f"Conflicting disk render digests for {unit} at {fmt}. Remeasure KL.")
 
 
 def quantizable_population_counts(population: Mapping) -> tuple[int, int]:

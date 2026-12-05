@@ -24,6 +24,53 @@ def test_bound_shard_reads_survive_source_directory_rename(tmp_path, lfm_source)
         source.require_unchanged()
 
 
+def test_bound_checkpoint_refuses_versioned_config(lfm_source):
+    from prismaquant.bound_checkpoint import open_bound_checkpoint
+    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
+
+    src, _ = lfm_source
+    path = src / "config.json"
+    config = json.loads(path.read_bytes())
+    version = "config.5.0.0.json"
+    (src / version).write_text(json.dumps(config))
+    path.write_text(json.dumps(dict(config, configuration_files=[version])))
+    checkpoint = build_source_checkpoint_identity(src, current_bytes=True)
+    with pytest.raises(RuntimeError, match="configuration_files"):
+        with open_bound_checkpoint(src, checkpoint):
+            pytest.fail("Admitted a versioned checkpoint config")
+
+
+def test_bound_checkpoint_closes_directory_descriptor(lfm_source, monkeypatch):
+    import errno
+    import os
+
+    from prismaquant.bound_checkpoint import open_bound_checkpoint
+    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
+
+    src, _ = lfm_source
+    checkpoint = build_source_checkpoint_identity(src, current_bytes=True)
+    shard = src / "model.safetensors"
+    shard.unlink()
+    shard.mkdir()
+    opened = []
+    real_open = os.open
+
+    def record_shard(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if path == shard:
+            opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(os, "open", record_shard)
+    with pytest.raises(ValueError, match="not a regular file"):
+        with open_bound_checkpoint(src, checkpoint):
+            pytest.fail("Admitted a directory as a checkpoint shard")
+    fd, = opened
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
+
+
 def test_lazy_activation_refuses_bytes_outside_export_fingerprint(tmp_path, monkeypatch):
     from prismaquant.activation_index import ActivationIndex
 

@@ -13203,9 +13203,6 @@ pq_py_library(
     srcs = [
         "prismaquant/source_load_contract.py",
     ],
-    deps = [
-        "@pq_pip//transformers",
-    ],
 )
 
 pq_py_library(
@@ -18242,6 +18239,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_profiles/structure/__init__",

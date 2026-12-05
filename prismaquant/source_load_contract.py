@@ -47,23 +47,3 @@ def pretrained_initialization_contract(model):
     """
     return validate_pretrained_initialization_contract(
         getattr(model, _INITIALIZATION_CONTRACT_ATTRIBUTE, None))
-def load_bound_causal_lm(config, config_root, **kwargs):
-    """Resolve the HF model class, then load only the supplied state dict."""
-    from transformers import AutoModelForCausalLM
-    from transformers.dynamic_module_utils import get_class_from_dynamic_module
-    from transformers.models.auto.auto_factory import _get_model_class
-
-    models = AutoModelForCausalLM._model_mapping
-    model_class = _get_model_class(config, models) if type(config) in models else None
-    reference = (getattr(config, "auto_map", None) or {}).get("AutoModelForCausalLM")
-    if reference and (model_class is None or model_class.__module__.startswith("transformers.")):
-        model_class = get_class_from_dynamic_module(reference, config_root, local_files_only=True)
-    if model_class is None:
-        raise ValueError(f"{config_root}: no CausalLM class for {type(config).__name__}")
-    text_config_class = config.sub_configs.get("text_config")
-    if text_config_class is not None and text_config_class is getattr(model_class, "config_class", None):
-        text_config = config.get_text_config()
-        if getattr(config, "quantization_config", None) is not None:
-            text_config.quantization_config = config.quantization_config
-        config = text_config
-    return model_class.from_pretrained(None, config=config, **kwargs)

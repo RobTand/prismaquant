@@ -62,7 +62,8 @@ from prismaquant.model_profiles.structure import (
 )
 from .recipe_names import recipe_owner_entries, recipe_owner_name
 from .output_head import assignment_profile_pins, output_head_aliases
-from .source_load_contract import load_bound_causal_lm, require_complete_pretrained_load
+from .model_runtime import load_bound_causal_lm
+from .source_load_contract import require_complete_pretrained_load
 from prismaquant.footprint import (
     assignment_serialization_sha256,
     whole_artifact_budget_from_assignment_payload,
@@ -1437,7 +1438,8 @@ def _run_kl_validation(argv, resources) -> int:
     work_root.mkdir(parents=True, exist_ok=True)
     remove_work_root = args.work_dir is None
     try:
-        from transformers import AutoConfig, AutoTokenizer
+        from transformers import AutoTokenizer
+        from .streaming_skeleton import load_streaming_auto_config
 
         weight_map = source.weight_map
         if staged != args.model:
@@ -1458,7 +1460,10 @@ def _run_kl_validation(argv, resources) -> int:
             load_kwargs["device_map"] = args.device_map
         elif device.type == "cuda":
             load_kwargs["device_map"] = device_str
-        tokenizer = AutoTokenizer.from_pretrained(staged, **tokenizer_kwargs)
+        config_root = str(source.resolved_root) if staged == args.model else staged
+        config = (None if native_source else
+                  load_streaming_auto_config(args.model, config_root, **tokenizer_kwargs))
+        tokenizer = AutoTokenizer.from_pretrained(staged, config=config, **tokenizer_kwargs)
         calibration_draw = calibration_data.load_validation_calibration(
             tokenizer, calibration_data.CalibrationRequest.from_namespace(args))
         calib_repeats = calibration_draw.selection_repeats
@@ -1485,8 +1490,6 @@ def _run_kl_validation(argv, resources) -> int:
                 "reason": "native FP8 uses the resident source owner's bounded prefetch",
             }
         else:
-            config_root = str(source.resolved_root) if staged == args.model else staged
-            config = AutoConfig.from_pretrained(config_root, **tokenizer_kwargs)
             load_kwargs["state_dict"] = source.state_dict(weight_map)
             source_prefetch_stats = prefetch_safetensors_checkpoint(
                 staged,

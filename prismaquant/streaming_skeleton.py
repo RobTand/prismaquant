@@ -377,6 +377,7 @@ def _skeleton_config_and_class(config, *, multimodal: bool,
 def load_streaming_auto_config(source_model: str, staged_model: str, *,
                                local_files_only: bool = False, trust_remote_code: bool = True):
     """Keep stock HF config loading behind one streaming input boundary."""
+    from .checkpoint_read_scope import bound_checkpoint_for
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     from transformers import AutoConfig
@@ -384,6 +385,13 @@ def load_streaming_auto_config(source_model: str, staged_model: str, *,
     options = {"local_files_only": True} if local_files_only else {}
     from prismaquant.staged_tier_policy import active_policy
 
+    config_path = Path(source_model) / "config.json"
+    owner = bound_checkpoint_for(config_path)
+    if owner is not None:
+        staged_config = Path(staged_model) / "config.json"
+        raw = (owner.metadata["config.json"] if bound_checkpoint_for(staged_config) is owner
+               else staged_config.read_bytes())
+        return load_streaming_config_from_bytes(staged_model, raw, trust_remote_code=trust_remote_code)
     if active_policy() is None or Path(source_model).resolve() != Path(staged_model).resolve():
         return AutoConfig.from_pretrained(
             staged_model, trust_remote_code=trust_remote_code, **options)
@@ -391,12 +399,13 @@ def load_streaming_auto_config(source_model: str, staged_model: str, *,
     from prismaquant.staged_whole_file import read_staged_source_metadata_bytes
 
     raw = read_staged_source_metadata_bytes(
-        Path(source_model) / "config.json", label="streaming AutoConfig input")
+        config_path, label="streaming AutoConfig input")
     return load_streaming_config_from_bytes(source_model, raw)
 
 
-def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None):
+def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None, trust_remote_code=False):
     """The existing stock AutoConfig adapter over verified config bytes."""
+    from .checkpoint_read_scope import require_single_checkpoint_config
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     from transformers import AutoConfig
@@ -405,10 +414,9 @@ def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None):
     if not isinstance(raw, bytes):
         raise ValueError("streaming AutoConfig requires immutable config bytes")
     config_dict = json.loads(raw)
-    if config_dict.get("configuration_files"):
-        raise RuntimeError("undeclared configuration-file indirection is unsupported")
+    require_single_checkpoint_config(config_dict)
     auto_map = config_dict.get("auto_map", {})
-    if isinstance(auto_map, dict) and auto_map.get("AutoConfig"):
+    if not trust_remote_code and isinstance(auto_map, dict) and auto_map.get("AutoConfig"):
         raise RuntimeError("undeclared dynamic AutoConfig execution is unsupported")
 
     if reserve_bytes is not None:
@@ -417,7 +425,7 @@ def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None):
         config.write(raw)
         config.flush()
         return AutoConfig.from_pretrained(
-            source_model, trust_remote_code=False, local_files_only=True,
+            source_model, trust_remote_code=trust_remote_code, local_files_only=True,
             _configuration_file=config.name)
 
 
