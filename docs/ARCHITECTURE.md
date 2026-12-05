@@ -25828,6 +25828,13 @@ The frontier's `latency_selection` records the rational budget, both point IDs, 
 Replay uses the original budget and verifies the complete frontier bytes. A stopped search supplies no selection.
 GB10 served A/B qualification remains pending for #5792. No measured speed improvement is claimed.
 
+For a balanced selection, set `--pact-balanced-loss-weight` or `--pact-balanced-latency-weight`.
+The other weight defaults to one. For `workload_ms`, the pinned workload sets the decode and prefill weights.
+The selector scales loss and workload ticks to their ranges on the complete frontier.
+It minimizes their weighted sum with exact fractions. A constant axis contributes zero.
+The optional `--pact-max-loss-rel` and `--pact-max-latency-rel` limit each increase relative to its own optimum.
+Replay verifies the selected point, both optimum points, and the score.
+
 The results distinguish a complete solution, infeasibility, missing coverage and a search limit. A limit returns no points.
 The default limits allow 100,000 retained states and 8,000,000 transitions across menu construction, family-set coverage and search.
 With uniform peaks and two varying resources, a Fenwick sweep checks dominance in three dimensions, including loss.
@@ -26005,6 +26012,10 @@ and a zero tolerance are different policies.
 in each other edition that fits its resident byte budget on every rank.
 Ties favor lower workload latency, then point ID. The exact deltas are target
 minus source, as rational strings.
+Each matched row reports isolated, site, boundary, and checkpoint latency changes.
+The last three components give the commingling change. Their sum with isolated latency must reproduce the workload ticks exactly.
+The family count describes the variant menu. The `a16`, `fp8`, and `blackwell` tiers admit one, two, and three precision families.
+The registry maps hardware names to these menus. Serving still requires the pinned runtime evidence.
 
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.

@@ -9,7 +9,8 @@ from .pact_campaign_io import (
     campaign_case_inputs, campaign_json, campaign_label, catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c,
     require, require_spark_host, role_digest, source_model_accounting, wire_roles, write,
 )
-from .pact_v2_binder import PhysicalSchedule, replay_pareto_v2
+from .pact_platform_tiers import PLATFORM_TIERS, format_family, platform_tier
+from .pact_v2_binder import PhysicalSchedule, WorkloadSpec, replay_pareto_v2
 from .pact_v2_cli import replay_proposal_bytes
 from .pact_v2_promotion import frontier_observations, whole_model_bpp
 
@@ -158,7 +159,9 @@ def _case_policy(frontier):
     selection = frontier.get("latency_selection", {})
     return {key: frontier[key] for key in ("goal", "objective", "workload", "time_claim")} | dict(
         caps=frontier["caps"] | {"max_loss_rel": selection.get("max_loss_rel")},
-        selection_rule=selection.get("rule"))
+        selection_rule=selection.get("rule"),
+        **({"balanced_selection": {k: selection[k] for k in ("loss_weight", "latency_weight", "max_latency_rel")}}
+           if selection.get("rule") == "balanced_workload_loss_v1" else {}))
 
 
 def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
@@ -279,6 +282,30 @@ def _shared_catalog_pins(doc):
                 **{k: inputs[k]["sha256"] for k in ("scope", "receipt", "catalog")})
 
 
+def _point_latency_decomposition(point, frontier):
+    """Price the published signed receipt components in workload ticks and milliseconds."""
+    weights = [weight for _, weight in WorkloadSpec(**frontier["workload"]).active]
+    breakdown = point["breakdown"]
+
+    def weighted(ticks):
+        return sum(weight * value for weight, value in zip(weights, ticks, strict=True))
+
+    isolated = site = boundary = Fraction(0)
+    for block in breakdown["blocks"]:
+        isolated += weighted(block["isolated_ticks"])
+        site += weighted(sum(sites.values()) for sites in block["site_ticks"])
+    for edge in breakdown["edges"]:
+        phase = edge["phase"]
+        require(type(phase) is int and 0 <= phase < len(weights), "invalid boundary phase")
+        boundary += weights[phase] * edge["ticks"]
+    checkpoint = weighted(breakdown["checkpoint_ticks"])
+    commingling = site + boundary + checkpoint
+    require(isolated + commingling == point["workload_ticks"], "receipt components differ from workload ticks")
+    ticks = dict(isolated=isolated, site=site, boundary=boundary, checkpoint=checkpoint, commingling=commingling)
+    return {f"{k}_workload_ticks": v for k, v in ticks.items()} | {
+        f"{k}_latency_ms": v / frontier["ticks_per_ms"] for k, v in ticks.items()}
+
+
 def _matched_resident_budgets(source, target):
     def loss(point, case):
         return Fraction(point["loss_ticks"], case["loss_scale"])
@@ -304,10 +331,28 @@ def _matched_resident_budgets(source, target):
     return rows
 
 
-def compare_variant_frontiers(variant_reports, base):
+def _matched_tier_budgets(source, target, case):
+    src, dst = source["cases"][case], target["cases"][case]
+    rows = _matched_resident_budgets(src, dst)
+    source_count, target_count = source["family_count"], target["family_count"]
+    for row in rows:
+        before = src["latency_decomposition"][row["point_id"]]
+        after = dst["latency_decomposition"][row["matched_point_id"]] if row["matched_point_id"] else None
+        row.update(source_family_count=source_count, target_family_count=target_count,
+                   tier_transition=f"{source_count}-family->{target_count}-family",
+                   source_commingling_latency_ms=before["commingling_latency_ms"],
+                   target_commingling_latency_ms=after["commingling_latency_ms"] if after else None,
+                   **{f"delta_{k}": str(Fraction(after[k]) - Fraction(value)) if after else None
+                      for k, value in before.items() if k.endswith("_latency_ms")})
+    return rows
+
+
+def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
     """Read pinned Stage 3 reports and return curves and exact target-minus-source deltas."""
     require(len(variant_reports) >= 2, "comparison requires at least two variants")
     shared = cases_by_name = None
+    overrides = {} if tier_by_variant is None else tier_by_variant
+    require(not (overrides.keys() - variant_reports.keys()), "tier mapping names an unknown variant")
     variants = {}
     for name, refs in sorted(variant_reports.items()):
         campaign_label(name)
@@ -333,7 +378,19 @@ def compare_variant_frontiers(variant_reports, base):
         require(track["cases"].keys() == solve["cases"].keys(), f"{name}: reported case roster differs")
         require(track["allowed_formats"] == prices.get("allowed_formats"), f"{name}: allowed_formats differ")
         require(track["schedule"]["sha256"] == prices["schedule"]["sha256"], f"{name}: report schedule differs")
-        pinned_bytes(summary_dir, track["schedule"])
+        schedule = read_pin(summary_dir, track["schedule"])
+        candidates = {fmt for menu in schedule["blocks"] for option in menu for fmt in option["assignment"].values()}
+        allowed = track["allowed_formats"]
+        if allowed is not None:
+            require(isinstance(allowed, list) and allowed and candidates <= set(allowed),
+                    f"{name}: allowed_formats differ from schedule")
+        families = {format_family(fmt) for fmt in (candidates if allowed is None else allowed)}
+        tier = platform_tier(overrides[name]) if name in overrides else PLATFORM_TIERS.get(name.lower())
+        if tier:
+            require(name.lower() not in PLATFORM_TIERS or tier.name == name.lower(), f"{name}: conflicting tier")
+            fixed = {format_family(receipt["scope"]["operators"][op]["family"]) for op, _ in prices["stock"]}
+            fixed.update(format_family(family) for family in schedule.get("fixed_families", ()))
+            require((families | fixed) <= tier.allowed_families, f"{name}: formats outside {tier.name} tier")
         cases = {}
         contracts = {}
         fixed_wire = sum(prices["fixed_frames"].values())
@@ -354,14 +411,20 @@ def compare_variant_frontiers(variant_reports, base):
             contracts[case_name] = policy
             curve = [_stage3_curve_point(point, frontier, accounting, fixed_wire) for point in frontier["points"]]
             cases[case_name] = dict(**policy, loss_scale=frontier["loss_scale"], ticks_per_ms=frontier["ticks_per_ms"],
-                                    pareto_curve=_pareto_curve(curve, frontier["loss_scale"]))
+                                    pareto_curve=_pareto_curve(curve, frontier["loss_scale"]),
+                                    latency_decomposition={p["point_id"]: {k: str(v) for k, v in
+                                        _point_latency_decomposition(p, frontier).items()} for p in frontier["points"]})
         require(contracts and (cases_by_name is None or cases_by_name == contracts), f"{name}: solve cases differ")
         cases_by_name = contracts
         variants[name] = dict(prices_sha256=refs["prices"]["sha256"], summary_sha256=refs["summary"]["sha256"],
-                              allowed_formats=track["allowed_formats"], cases=cases)
-    budgets = {source: {target: {case: _matched_resident_budgets(variants[source]["cases"][case], data)
-                                 for case, data in variants[target]["cases"].items()}
-                        for target in variants if target != source}
-               for source in variants}
+                              allowed_formats=allowed, family_count=len(families), tier=tier.name if tier else None, cases=cases)
+    budgets = {source: {target: {case: _matched_tier_budgets(src, dst, case) for case in dst["cases"]}
+                        for target, dst in variants.items() if target != source}
+               for source, src in variants.items()}
     return dict(schema="prismaquant.pact_campaign.variant_frontier_comparison.v1", stage0_2=shared,
                 variants=variants, matched_resident_budgets=budgets)
+
+
+def format_mixing_tier_breakdown(variant_reports, base, *, tier_by_variant=None):
+    """Return exact mixing costs for each ordered pair, case, and resident budget."""
+    return compare_variant_frontiers(variant_reports, base, tier_by_variant=tier_by_variant)["matched_resident_budgets"]

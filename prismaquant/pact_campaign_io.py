@@ -8,7 +8,7 @@ import socket
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_exact_v2 import Limits
-from .pact_v2_binder import PinnedFile, WorkloadCaps, WorkloadSpec
+from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
 
@@ -76,7 +76,9 @@ def campaign_case_inputs(spec, case, *, receipt, schedule, scope):
     return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=scope["execution_mode"],
                 goal=spec["goal"], limits=Limits(**spec["limits"]), backend=spec.get("backend", "python"),
                 workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
-                objective=case["objective"], max_loss_rel=case.get("max_loss_rel"))
+                objective=case["objective"], max_loss_rel=case.get("max_loss_rel"),
+                **({"balanced_selection": BalancedSelectionPolicy(**case["balanced_selection"])}
+                   if "balanced_selection" in case else {}))
 
 
 def source_model_accounting(plan):

@@ -182,7 +182,7 @@ def main(argv=None):
             elif args.stage == "report":
                 report_campaign(spec, base, staged)
             elif args.stage == "compare-variants":
-                comparison = compare_variant_frontiers(spec["variants"], base)
+                comparison = compare_variant_frontiers(spec["variants"], base, tier_by_variant=spec.get("tier_by_variant"))
                 write(staged, "variant_frontier_comparison.json", codec.encoded(comparison))
             elif args.stage == "price":
                 price(spec, base, staged)

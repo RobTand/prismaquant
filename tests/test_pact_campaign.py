@@ -2776,13 +2776,13 @@ def test_routed_scale_refuses_another_campaign_reply(monkeypatch):
         read(5)
 
 
-@pytest.mark.parametrize("change", ["none", "buffer", "plan_count", "truncated", "failed"])
+@pytest.mark.parametrize("change", ["none", "buffer", "plan_count", "truncated", "failed", "mixing"])
 def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_path, monkeypatch, change, put):
     from dataclasses import asdict
 
     from prismaquant import pact_campaign
     from prismaquant.pact_campaign_prices import subset_priced_schedule
-    from prismaquant.pact_campaign_report import compare_variant_frontiers, report_campaign
+    from prismaquant.pact_campaign_report import compare_variant_frontiers, format_mixing_tier_breakdown, report_campaign
     from prismaquant.pact_v2_binder import BlockOption, OperatorUse, WorkloadCaps
     from prismaquant.pact_v2_cli import replay_proposal_bytes
     from tests.pact_v2_fixtures import D, FP4, P, census_row, one_block, price
@@ -2839,6 +2839,9 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     scope["phases"] = scope["phases"] | {P: scope["phases"][P] | {"batch_size": scope["phases"][P]["M"]}}
     scope["tessera_e4m3_decode_once"] = "0"
     menu, records, catalog, b2, frames = [], [], {}, {}, {}
+    mixing = change == "mixing"
+    if mixing:
+        scope["fixed_launches"] = {p: [["stock", "head"]] for p in (D, P)}
     for family, rung, wire, resident, loss, times in (
         (FP4, 896, 100, 60, 3, (1, 4)), (FP8, 1088, 200, 110, 4, ("1/2", 2)), (BF, 1024, 400, 150, 1, (2, 5)),
     ):
@@ -2847,8 +2850,15 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         op = op_row(family, "x", ("x",), (rung,))
         scope["operators"][key] = op
         records.append(census_row(0, fmt, resident, [(key, "x", "weight")]))
+        if mixing and family == BF:
+            loss = 6
         for phase in scope["phases"]:
-            receipt["checkpoint_rows"].append(dict(phase=phase, active_set=[family], price=price(0)))
+            checkpoint = 0
+            if mixing:
+                boundary, checkpoint = {BF: (300000, 60000), FP8: (90000, 120000), FP4: (30000, -30000)}[family]
+                receipt["boundary_rows"].append(dict(phase=phase, edge="exit", left=op["launches"][phase],
+                                                     right=["stock", "head"], price=price(boundary)))
+            receipt["checkpoint_rows"].append(dict(phase=phase, active_set=[family], price=price(checkpoint)))
         menu.append(BlockOption({"x": fmt}, loss, wire, dict(zip((D, P), times)), (OperatorUse(key, "x", ("x",)),),
                                 None, (0,), (0,)))
         catalog[fmt] = {"x": {"blob_sha256": "a" * 64}}
@@ -2862,6 +2872,9 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         backings=[{k: v for k, v in row.items() if k != "evidence"} for row in records]))
     receipt["resident_inventory"] = [dict(row, evidence="resident_tensors") for row in records]
     schedule = asdict(one_block(tmp_path, receipt, menu[0], blocks=(tuple(menu),)).schedule)
+    if mixing:
+        schedule["edges"] = {p: [dict(edge_id="exit", left=0, right="head")] for p in (D, P)}
+        schedule["fixed_launches"] = {p: {"head": ["stock", "head"]} for p in (D, P)}
     shared = {k: put(f"{k}.json", data) for k, data in dict(receipt=receipt, scope=scope, catalog={"catalog": catalog}).items()}
     shared["sensitivity"] = [put("b2.json", {"per_unit": {"x": b2}})]
     full = list(catalog)
@@ -2889,6 +2902,27 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         assert (output / "report/solved.json").read_bytes() == solved.read_bytes()
         files = {"prices": output / "prices.json", "summary": output / "report/stage3_frontier_summary.json"}
         return {k: file_pin(p) for k, p in files.items()}, frontier, report_spec
+
+    if mixing:
+        settings = case | {"max_loss_rel": None, "balanced_selection": {"loss_weight": "1/3"}}
+        reports = {name: edition(name, allowed, settings)[0] for name, allowed in (
+            ("a16", full[-1:]), ("fp8", universal), ("blackwell", full))}
+        pairs = format_mixing_tier_breakdown(reports, tmp_path)
+        for source, target, width, loss, isolated, boundary, checkpoint, commingling, total in (
+            ("a16", "fp8", "1-family->2-family", "-2", "-5/2", "-21/100", "3/50", "-3/20", "-53/20"),
+            ("fp8", "blackwell", "2-family->3-family", "-1", "3/2", "-3/50", "-3/20", "-21/100", "129/100"),
+            ("a16", "blackwell", "1-family->3-family", "-3", "-1", "-27/100", "-9/100", "-9/25", "-34/25"),
+        ):
+            row = pairs[source][target]["decode"][0]
+            assert (row["tier_transition"], row["delta_surrogate_loss"], row["delta_isolated_latency_ms"],
+                    row["delta_boundary_latency_ms"], row["delta_checkpoint_latency_ms"], row["delta_commingling_latency_ms"],
+                    row["delta_workload_latency_ms"]) == (width, loss, isolated, boundary, checkpoint, commingling, total)
+        assert pairs["a16"]["blackwell"]["decode"][0]["source_commingling_latency_ms"] == "9/25"
+        assert pairs["a16"]["blackwell"]["decode"][0]["target_commingling_latency_ms"] == "0"
+        with pytest.raises(ValueError, match="outside a16 tier"):
+            format_mixing_tier_breakdown({"other": reports["fp8"], "blackwell": reports["blackwell"]},
+                                        tmp_path, tier_by_variant={"other": "a16"})
+        return
 
     variants = {}
     for name, allowed in (("blackwell", full), ("universal", universal)):
@@ -3251,3 +3285,19 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     looser_guard = campaign_capture_guard("cuda")
     assert looser_guard.device_bytes == expected_device
     assert allocator_state["set_calls"] == [(0, pytest.approx(expected_device / gb10_total))]
+
+
+def test_signed_latency_decomposition_conserves_each_tick():
+    from fractions import Fraction
+    from prismaquant.pact_campaign_report import _point_latency_decomposition
+
+    frontier = dict(workload=dict(unit="request", denominator=3, phases=[[4, 0], [512, 2], [1, 1]]), ticks_per_ms=7)
+    point = dict(workload_ticks=12, breakdown=dict(
+        blocks=[dict(isolated_ticks=[8, 5], site_ticks=[{"x": 1, "y": 3}, {"x": -2}])],
+        edges=[dict(phase=1, ticks=7), dict(phase=0, ticks=-2)], checkpoint_ticks=[4, -2]))
+    parts = _point_latency_decomposition(point, frontier)
+    assert [parts[k + "_workload_ticks"] for k in ("isolated", "site", "boundary", "checkpoint", "commingling")] == [
+        7, 2, 1, 2, 5]
+    assert parts["commingling_latency_ms"] == Fraction(5, 7)
+    with pytest.raises(ValueError, match="workload ticks"):
+        _point_latency_decomposition(point | {"workload_ticks": 13}, frontier)

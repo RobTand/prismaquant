@@ -1,0 +1,71 @@
+"""Hardware names and fixed and variable formats share one offline registry."""
+import json
+import subprocess
+import sys
+
+import pytest
+
+from prismaquant import pact_platform_tiers as tiers
+from prismaquant.activation_operators import FAMILY_ACTIVATIONS
+
+BF, FP8, FP4 = "TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"
+
+
+@pytest.mark.parametrize("name,targets,label,families", [
+    ("a16", "sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 m1 m2 m3 m4", "W16A16", [BF]),
+    ("fp8", "sm_89 ada sm_90 hopper gfx1201 rdna4 gfx942 cdna3 m5", "W8A8+W16A16", [BF, FP8]),
+    ("blackwell", "sm_100 sm_120 sm_121 blackwell gb10", "W4A4+W8A8+W16A16", [BF, FP8, FP4]),
+])
+def test_registry(name, targets, label, families):
+    assert tiers.TIER_ORDER == tuple(tiers.PLATFORM_TIERS) == ("a16", "fp8", "blackwell")
+    tier = tiers.PLATFORM_TIERS[name]
+    for raw in [name, *targets.split()]:
+        assert tiers.resolve_platform_tier(f" {raw.upper()} ") == name
+        assert tiers.platform_tier(raw) is tier
+        assert tiers.tier_family_count(raw) == len(families)
+        assert json.loads(json.dumps(tiers.tier_metadata(raw))) == dict(
+            tier=name, hardware_targets=targets.split(), family_count=len(families), allowed_families=sorted(families),
+            label=label, description=tier.description)
+    formats = {"stock": BF, "PASSTHROUGH": BF, "BF16": BF, BF+"_R3072": BF, BF+"_R3584": BF,
+               "FP8": FP8, "FP8_E4M3": FP8, "FP4": FP4, "NVFP4": FP4, "E2M1": FP4,
+               FP8+"_R1024_A8_DYN": FP8, FP4+"_R896_A4_DYN": FP4, FP4+"_R896_T2": FP4,
+               "INT8": "INT8", "TESSERA_INT8_K1_R1024": "INT8", "W8A8_INT8": "INT8"}
+    for family in (BF, FP8, FP4):
+        for operator in FAMILY_ACTIVATIONS[family]:
+            formats[family + "_R1024@" + operator] = formats[family + "_G0_ACT_" + operator] = family
+    for fmt, family in formats.items():
+        assert tiers.format_family(fmt) == family
+        assert tiers.tier_admits_format(name, fmt) == tiers.tier_admits_family(name, family) == (family in families)
+    assert tiers.allowed_formats_for_tier(name, [*formats, *formats]) == tuple(f for f, fam in formats.items() if fam in families)
+
+
+def test_registry_rejects_unknown_inputs():
+    for target in (None, 8, "", "?", "int8", "dp4a", "w8a8_int8"):
+        with pytest.raises(ValueError):
+            tiers.allowed_formats_for_tier(target, [])
+    for bad in (None, "", "unknown", FP8+"_Rx", FP8+"_R3_suffix", FP4+"_R1@fp8_per_token_dynamic"):
+        with pytest.raises(ValueError):
+            tiers.allowed_formats_for_tier("a16", [BF, bad])
+        with pytest.raises(ValueError):
+            tiers.tier_admits_family("gb10", bad)
+    with pytest.raises(TypeError):
+        tiers.PLATFORM_TIERS["x"] = tiers.platform_tier("gb10")
+
+
+def test_registry_imports_only_stdlib(record_property):
+    process = subprocess.run([sys.executable, "-S", "-c", """
+import sys
+from time import perf_counter_ns
+start = perf_counter_ns()
+import prismaquant
+loaded = perf_counter_ns()
+from prismaquant import pact_platform_tiers
+end = perf_counter_ns()
+print(loaded - start, end - loaded)
+roots = {m.split('.')[0] for m in sys.modules}
+assert roots <= sys.stdlib_module_names | {'prismaquant', '__main__'}, roots - sys.stdlib_module_names
+assert {m for m in sys.modules if m.startswith('prismaquant.')} == {pact_platform_tiers.__name__}
+"""], check=True, capture_output=True, text=True)
+    package_ns, tier_ns = map(int, process.stdout.split())
+    record_property("prismaquant_import_ns", package_ns)
+    record_property("platform_tier_import_ns", tier_ns)

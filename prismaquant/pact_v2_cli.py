@@ -14,7 +14,7 @@ from .cost_stage_checkpoint import atomic_write_bytes, publish_new_bytes
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, is_sha256hex
 from .layer_config import LAYER_CONFIG_META_KEY, PACT_V2_ASSIGNMENT_SCHEMA
 from .pact_exact_v2 import Limits, exact_column
-from .pact_v2_binder import SCHEMA, PinnedFile, WorkloadCaps, replay_pareto_v2, solve_and_publish_v2
+from .pact_v2_binder import SCHEMA, BalancedSelectionPolicy, PinnedFile, WorkloadCaps, replay_pareto_v2, solve_and_publish_v2
 
 _FILE_FLAGS = {"receipt": "commingling-receipt", "schedule": "physical-schedule",
                "expected_scope": "expected-scope", "workload": "workload"}
@@ -68,6 +68,7 @@ class PactV2Sweep:
     limits: Limits
     backend: str | None = None
     max_loss_rel: Fraction | None = None
+    balanced_selection: BalancedSelectionPolicy | None = None
 
     @classmethod
     def from_args(cls, args):
@@ -78,14 +79,22 @@ class PactV2Sweep:
                         max_dominance_checks=args.pact_max_dominance_checks)
         if min(limits.max_states, limits.max_transitions, limits.max_dominance_checks) < 1:
             raise ValueError("PACT search limits require positive integers")
+        loss, latency = args.pact_balanced_loss_weight, args.pact_balanced_latency_weight
+        balanced = None
+        if loss is not None or latency is not None:
+            balanced = BalancedSelectionPolicy(1 if loss is None else loss, 1 if latency is None else latency,
+                                               args.pact_max_loss_rel, args.pact_max_latency_rel)
+        elif args.pact_max_latency_rel is not None:
+            raise ValueError("--pact-max-latency-rel requires a balanced selection weight")
         return cls(**pins, caps=caps, objective=args.pact_objective, goal=args.pact_goal,
                    mode=args.pact_execution_mode, limits=limits, backend=args.pact_backend,
-                   max_loss_rel=args.pact_max_loss_rel)
+                   max_loss_rel=None if balanced else args.pact_max_loss_rel, balanced_selection=balanced)
 
     def solve_inputs(self):
         return dict(receipt=self.receipt, schedule=self.schedule, expected_scope=self.expected_scope.read_json(),
                     workload=self.workload, caps=self.caps, objective=self.objective, goal=self.goal,
                     mode=self.mode, limits=self.limits, max_loss_rel=self.max_loss_rel,
+                    **({"balanced_selection": self.balanced_selection} if self.balanced_selection else {}),
                     **({"backend": self.backend} if self.backend else {}))
 
 
@@ -159,6 +168,12 @@ def build_parser(*, replay: bool) -> argparse.ArgumentParser:
     parser.add_argument("--pact-latency-cap-ms", type=_nonnegative_fraction, required=True)
     parser.add_argument("--pact-max-loss-rel", type=_nonnegative_fraction,
                         help="With --pact-goal frontier, select the fastest point within this relative loss budget.")
+    parser.add_argument("--pact-balanced-loss-weight", type=_nonnegative_fraction,
+                        help="Positive weight for normalized loss in balanced frontier selection.")
+    parser.add_argument("--pact-balanced-latency-weight", type=_nonnegative_fraction,
+                        help="Positive weight for normalized workload latency in balanced frontier selection.")
+    parser.add_argument("--pact-max-latency-rel", type=_nonnegative_fraction,
+                        help="Maximum relative latency increase above the fastest point for balanced selection.")
     parser.add_argument("--pact-wire-cap-bytes", type=_byte_cap, required=True)
     parser.add_argument("--pact-resident-cap-bytes", type=_rank_caps, metavar="N[,N...]")
     parser.add_argument("--pact-placement-cap-bytes", type=_rank_caps, metavar="N[,N...]")
