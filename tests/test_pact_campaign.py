@@ -3043,3 +3043,61 @@ def test_stage3_budget_matches_each_rank():
     assert [p["matched_point_id"] for p in _matched_resident_budgets(source, target)] == ["balanced", "skewed"]
     with pytest.raises(ValueError, match="rank counts differ"):
         _matched_resident_budgets(source, frontier(("single", [80], 1)))
+
+
+def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monkeypatch):
+    import os
+    from prismaquant import pact_campaign
+    from prismaquant.sensitivity_probe import _prismaquant_temp_parent
+
+    readonly_cwd = tmp_path / "ro-workspace"
+    readonly_cwd.mkdir()
+    readonly_cwd.chmod(0o555)
+    unwritable_home = tmp_path / "missing-home"
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text("{}")
+    out_dir = tmp_path / "out" / "stage"
+    observed = {}
+    keys = (
+        "PRISMAQUANT_TMPDIR", "TMPDIR", "XDG_CACHE_HOME", "HF_HOME",
+        "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "VLLM_CACHE_ROOT",
+        "FLASHINFER_WORKSPACE_BASE",
+    )
+    try:
+        monkeypatch.chdir(readonly_cwd)
+        for key in keys:
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("HOME", str(unwritable_home))
+
+        def fake_plan(_spec, _base, staged):
+            observed["temp_parent"] = _prismaquant_temp_parent()
+            observed["env"] = {key: os.environ.get(key) for key in (*keys, "HOME")}
+            (staged / "ok.txt").write_text("ok")
+
+        monkeypatch.setattr(pact_campaign, "build_campaign_plan", fake_plan)
+        pact_campaign.main(["plan", str(spec_path), str(out_dir)])
+
+        assert (out_dir / "ok.txt").read_text() == "ok"
+        assert list(readonly_cwd.iterdir()) == []
+        assert list(out_dir.iterdir()) == [out_dir / "ok.txt"]
+        assert observed["temp_parent"].is_relative_to(out_dir.parent)
+        assert not observed["temp_parent"].exists()
+        for key in (*keys, "HOME"):
+            value = observed["env"][key]
+            assert value is not None and Path(value).is_relative_to(out_dir.parent)
+            assert not Path(value).exists()
+        for key in keys:
+            assert key not in os.environ
+        assert os.environ["HOME"] == str(unwritable_home)
+
+        explicit_tmp = tmp_path / "caller-tmp"
+        writable_home = tmp_path / "caller-home"
+        writable_home.mkdir()
+        monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(explicit_tmp))
+        monkeypatch.setenv("HOME", str(writable_home))
+        observed.clear()
+        pact_campaign.main(["plan", str(spec_path), str(tmp_path / "out" / "stage2")])
+        assert observed["env"]["PRISMAQUANT_TMPDIR"] == str(explicit_tmp)
+        assert observed["env"]["HOME"] == str(writable_home)
+    finally:
+        readonly_cwd.chmod(0o755)

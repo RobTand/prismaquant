@@ -26027,7 +26027,12 @@ the LFM convolution inputs and outputs, have explicit checkpoint-name entries.
 
 Run `plan configs/pact/qwen4-35b-a3b.json OUT` with the same module to enumerate
 checkpoint tensors, profile fusion groups, producer-ordered expert leaves, and
-per-block candidate formats. The terminal block selects the untied
+per-block candidate formats. Each `pact_campaign` CLI stage binds unset temp
+and cache paths (`PRISMAQUANT_TMPDIR`, `TMPDIR`, `XDG_CACHE_HOME`, `HF_HOME`,
+`TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `VLLM_CACHE_ROOT`,
+`FLASHINFER_WORKSPACE_BASE`, and any unwritable `HOME`) into a sibling scratch
+directory inside its owned temporary staging directory so containerized stages
+never write to a read-only checkout or leak scratch into published outputs. The terminal block selects the untied
 `lm_head.weight` and has its own dense menu. The plan lists checkpoint-name `PASSTHROUGH`
 entries. `export-plan` expands an assignment into a producer plan.
 Stage 2 supplies physical execution order and unique resident storage by rank.

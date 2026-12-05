@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -78,6 +80,42 @@ def replay_campaign(spec, base, output):
         require(file_sha256hex(output / path) == digest, f"recorded result differs at {path}")
 
 
+_SCRATCH_DEFAULTS = (
+    ("PRISMAQUANT_TMPDIR", "tmp"),
+    ("TMPDIR", "tmp"),
+    ("HOME", "home"),
+    ("XDG_CACHE_HOME", "cache"),
+    ("HF_HOME", "hf"),
+    ("TRITON_CACHE_DIR", "triton"),
+    ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+    ("VLLM_CACHE_ROOT", "vllm"),
+    ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+)
+
+
+@contextmanager
+def _stage_scratch(root: Path):
+    """Bind writable job-owned temp and cache dirs outside a read-only checkout."""
+    scratch = root / "scratch"
+    saved = {}
+    try:
+        for key, subdir in _SCRATCH_DEFAULTS:
+            current = os.environ.get(key)
+            if current and (key != "HOME" or (os.path.isdir(current) and os.access(current, os.W_OK))):
+                continue
+            path = scratch / subdir
+            path.mkdir(parents=True, exist_ok=True)
+            saved[key] = current
+            os.environ[key] = str(path)
+        yield scratch
+    finally:
+        for key, previous in saved.items():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("wire-shard", "capture-routes", "capture-hessians", "placements", "jobs",
@@ -94,7 +132,7 @@ def main(argv=None):
         base = args.spec.resolve().parent
         output = args.output.absolute()
         output.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
+        with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp, _stage_scratch(Path(tmp)):
             staged = Path(tmp) / "result"
             staged.mkdir()
             if args.stage == "capture-hessians":

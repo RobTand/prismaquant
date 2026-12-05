@@ -8362,6 +8362,7 @@ pq_py_library(
         "//:prismaquant/pact_v2_promotion",
         "//:prismaquant/pact_v2_schedule_builder",
         "//:prismaquant/select_validated_frontier",
+        "//:prismaquant/sensitivity_probe",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/streaming_model",
         "//:prismaquant/tessera_contract_resource",
