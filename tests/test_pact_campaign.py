@@ -3047,31 +3047,47 @@ def test_stage3_budget_matches_each_rank():
 
 def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monkeypatch):
     import os
+    import socket
+    import tempfile
     from prismaquant import pact_campaign
     from prismaquant.sensitivity_probe import _prismaquant_temp_parent
 
     readonly_cwd = tmp_path / "ro-workspace"
     readonly_cwd.mkdir()
     readonly_cwd.chmod(0o555)
-    unwritable_home = tmp_path / "missing-home"
+    no_search_home = tmp_path / "home-0600"
+    no_search_home.mkdir()
+    no_search_home.chmod(0o600)
     spec_path = tmp_path / "spec.json"
     spec_path.write_text("{}")
-    out_dir = tmp_path / "out" / "stage"
+    deep_parent = tmp_path / ("campaign-long-prefix-" * 3)
+    out_dir = deep_parent / "stage2-uniform_bf16"
     observed = {}
     keys = (
         "PRISMAQUANT_TMPDIR", "TMPDIR", "XDG_CACHE_HOME", "HF_HOME",
         "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "VLLM_CACHE_ROOT",
-        "FLASHINFER_WORKSPACE_BASE",
+        "FLASHINFER_WORKSPACE_BASE", "VLLM_RPC_BASE_PATH",
     )
+    primed_dir = tmp_path / "primed-before"
+    primed_dir.mkdir()
     try:
         monkeypatch.chdir(readonly_cwd)
         for key in keys:
             monkeypatch.delenv(key, raising=False)
-        monkeypatch.setenv("HOME", str(unwritable_home))
+        monkeypatch.setenv("HOME", str(no_search_home))
+        monkeypatch.setattr(tempfile, "tempdir", str(primed_dir))
 
         def fake_plan(_spec, _base, staged):
             observed["temp_parent"] = _prismaquant_temp_parent()
+            observed["gettempdir"] = Path(tempfile.gettempdir())
+            with tempfile.NamedTemporaryFile() as handle:
+                observed["named_temp"] = Path(handle.name)
             observed["env"] = {key: os.environ.get(key) for key in (*keys, "HOME")}
+            rpc_path = Path(os.environ["VLLM_RPC_BASE_PATH"]) / ("u" * 36)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.bind(str(rpc_path))
+                observed["rpc_len"] = len(str(rpc_path).encode())
+            rpc_path.unlink()
             (staged / "ok.txt").write_text("ok")
 
         monkeypatch.setattr(pact_campaign, "build_campaign_plan", fake_plan)
@@ -3081,23 +3097,39 @@ def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monk
         assert list(readonly_cwd.iterdir()) == []
         assert list(out_dir.iterdir()) == [out_dir / "ok.txt"]
         assert observed["temp_parent"].is_relative_to(out_dir.parent)
+        assert observed["gettempdir"] == observed["temp_parent"]
+        assert observed["named_temp"].is_relative_to(out_dir.parent)
+        assert observed["rpc_len"] < 100
         assert not observed["temp_parent"].exists()
+        assert not Path(observed["env"]["VLLM_RPC_BASE_PATH"]).exists()
         for key in (*keys, "HOME"):
             value = observed["env"][key]
-            assert value is not None and Path(value).is_relative_to(out_dir.parent)
-            assert not Path(value).exists()
+            assert value is not None and not Path(value).exists()
+            if key != "VLLM_RPC_BASE_PATH":
+                assert Path(value).is_relative_to(out_dir.parent)
         for key in keys:
             assert key not in os.environ
-        assert os.environ["HOME"] == str(unwritable_home)
+        assert os.environ["HOME"] == str(no_search_home)
+        assert tempfile.tempdir == str(primed_dir)
+        with tempfile.NamedTemporaryFile() as after:
+            assert Path(after.name).parent == primed_dir
 
-        explicit_tmp = tmp_path / "caller-tmp"
+        # Caller-supplied TMPDIR alone is preserved for model staging without PRISMAQUANT_TMPDIR override.
+        caller_tmp = tmp_path / "caller-tmp"
+        caller_tmp.mkdir()
         writable_home = tmp_path / "caller-home"
         writable_home.mkdir()
-        monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(explicit_tmp))
+        monkeypatch.setenv("TMPDIR", str(caller_tmp))
         monkeypatch.setenv("HOME", str(writable_home))
+        monkeypatch.setattr(tempfile, "tempdir", None)
         observed.clear()
-        pact_campaign.main(["plan", str(spec_path), str(tmp_path / "out" / "stage2")])
-        assert observed["env"]["PRISMAQUANT_TMPDIR"] == str(explicit_tmp)
+        pact_campaign.main(["plan", str(spec_path), str(deep_parent / "stage2-caller")])
+        assert observed["temp_parent"] == caller_tmp
+        assert observed["env"]["PRISMAQUANT_TMPDIR"] is None
+        assert observed["env"]["TMPDIR"] == str(caller_tmp)
         assert observed["env"]["HOME"] == str(writable_home)
+        with tempfile.NamedTemporaryFile() as after:
+            assert Path(after.name).parent == caller_tmp
     finally:
         readonly_cwd.chmod(0o755)
+        no_search_home.chmod(0o755)

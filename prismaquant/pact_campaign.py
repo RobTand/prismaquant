@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import tempfile
 from tempfile import TemporaryDirectory
 
 from .pact_campaign_io import (
@@ -81,8 +82,8 @@ def replay_campaign(spec, base, output):
 
 
 _SCRATCH_DEFAULTS = (
-    ("PRISMAQUANT_TMPDIR", "tmp"),
     ("TMPDIR", "tmp"),
+    ("PRISMAQUANT_TMPDIR", "tmp"),
     ("HOME", "home"),
     ("XDG_CACHE_HOME", "cache"),
     ("HF_HOME", "hf"),
@@ -95,18 +96,28 @@ _SCRATCH_DEFAULTS = (
 
 @contextmanager
 def _stage_scratch(root: Path):
-    """Bind writable job-owned temp and cache dirs outside a read-only checkout."""
+    """Bind writable job-owned temp, cache and local socket dirs outside a read-only checkout."""
     scratch = root / "scratch"
     saved = {}
+    previous_tempdir = tempfile.tempdir
+    rpc_dir = None
     try:
+        caller_tmpdir = os.environ.get("TMPDIR")
         for key, subdir in _SCRATCH_DEFAULTS:
             current = os.environ.get(key)
-            if current and (key != "HOME" or (os.path.isdir(current) and os.access(current, os.W_OK))):
+            if key == "PRISMAQUANT_TMPDIR" and not current and caller_tmpdir:
+                continue
+            if current and (key != "HOME" or (os.path.isdir(current) and os.access(current, os.W_OK | os.X_OK))):
                 continue
             path = scratch / subdir
             path.mkdir(parents=True, exist_ok=True)
             saved[key] = current
             os.environ[key] = str(path)
+        if not os.environ.get("VLLM_RPC_BASE_PATH"):
+            rpc_dir = TemporaryDirectory(dir="/tmp", prefix="pq-rpc-")
+            saved["VLLM_RPC_BASE_PATH"] = os.environ.get("VLLM_RPC_BASE_PATH")
+            os.environ["VLLM_RPC_BASE_PATH"] = rpc_dir.name
+        tempfile.tempdir = None
         yield scratch
     finally:
         for key, previous in saved.items():
@@ -114,6 +125,9 @@ def _stage_scratch(root: Path):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = previous
+        tempfile.tempdir = previous_tempdir
+        if rpc_dir is not None:
+            rpc_dir.cleanup()
 
 
 def main(argv=None):
