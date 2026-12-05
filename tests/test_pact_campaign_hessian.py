@@ -236,27 +236,40 @@ def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reaso
 
 
 def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path):
+    import sys
     from prismaquant.row_embedding import RowEmbedding
 
     shard = tmp_path / "ngram.safetensors"
     table = torch.arange(1024 * 128, dtype=torch.bfloat16).reshape(1024, 128)
     shard.write_bytes(save({"ngram.shard_0.weight": table}))
 
-    class _Qwen4HeadTeacher(nn.Module):
+    cfg = SimpleNamespace(
+        text_config=SimpleNamespace(
+            vocab_size=32,
+            hidden_size=2048,
+            ple_embed_dim=2048,
+            heads_per_ngram=8,
+            ngram_size=3,
+        )
+    )
+
+    class _BaselineHeadTeacher(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.config = SimpleNamespace(
-                text_config=SimpleNamespace(
-                    vocab_size=32,
-                    hidden_size=2048,
-                    ple_embed_dim=2048,
-                    heads_per_ngram=8,
-                    ngram_size=3,
-                )
-            )
+            self.config = cfg
+            self.lm_head = torch.nn.Linear(2048, 32, bias=False)
+
+        def forward(self, input_ids, use_cache=False):
+            rows = torch.zeros((input_ids.shape[0], input_ids.shape[1], 2048), dtype=torch.float32)
+            return SimpleNamespace(logits=self.lm_head(rows))
+
+    class _Qwen4HeadTeacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = cfg
             self.ngram = RowEmbedding((1024, 128), [(shard, "ngram.shard_0.weight")],
                                       device="cpu", dtype=torch.bfloat16)
-            self.lm_head = nn.Linear(2048, 32, bias=False)
+            self.lm_head = torch.nn.Linear(2048, 32, bias=False)
             self.calls = 0
 
         def forward(self, input_ids, use_cache=False):
@@ -275,29 +288,64 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path):
         def __iter__(self):
             return iter(self._t)
 
-    teacher = _Qwen4HeadTeacher()
-    recorded = []
-
-    def check(label, *, reserve_bytes=0, reserve_device_bytes=0):
-        recorded.append((label, reserve_bytes, reserve_device_bytes))
-
-    check.separates_cpu_and_device_reservations = True
-    guard = SimpleNamespace(check=check)
+    def run_recording(model, fit_obj):
+        recorded = []
+        def check(label, *, reserve_bytes=0, reserve_device_bytes=0):
+            recorded.append((label, reserve_bytes, reserve_device_bytes))
+        check.separates_cpu_and_device_reservations = True
+        grams = stage._fit_chunk(model, fit_obj, [[({"lm_head": model.lm_head}, None)]], {}, 1,
+                                 SimpleNamespace(check=check))
+        return grams, recorded
 
     fit = _SimulatedCudaFit(torch.arange(64, dtype=torch.long).reshape(1, 64))
-    grams = stage._fit_chunk(teacher, fit, [[({"lm_head": teacher.lm_head}, None)]], {}, 1, guard)
+    _, base_recorded = run_recording(_BaselineHeadTeacher(), fit)
+    assert len(base_recorded) == 1
+    _, base_cpu, base_device = base_recorded[0]
+    assert base_cpu == 4 * 2048 * 1
+
+    teacher = _Qwen4HeadTeacher()
+    grams, row_recorded = run_recording(teacher, fit)
     assert ("lm_head",) in grams and grams[("lm_head",)].count == 64
     assert teacher.calls == 1
-    assert len(recorded) == 1
-    label, cpu_bytes, device_bytes = recorded[0]
+    assert len(row_recorded) == 1
+    label, row_cpu, row_device = row_recorded[0]
     assert label == "before fit Hessian pass"
-    prefix_bytes = 4 * 2048 * 1
-    actual_row_buffer_bytes = 64 * 16 * 128 * 2  # 262,144 B contiguous BF16 host lookup buffer.
-    assert cpu_bytes >= prefix_bytes + actual_row_buffer_bytes
-    assert device_bytes > 0
+
+    # Measure live scattered span + tolist footprint for 1024 unique non-contiguous rows.
+    lookups = 3 * 8
+    ids_count = 64 * lookups
+    unique_rows = 1024
+    scattered = [(i, i + 1, i * 512) for i in range(unique_rows)]
+    unique_list = list(range(unique_rows))
+    measured_span_bytes = (
+        sys.getsizeof(scattered) + sum(sys.getsizeof(t) + sum(sys.getsizeof(v) for v in t) for t in scattered)
+        + sys.getsizeof(unique_list) + sum(sys.getsizeof(v) for v in unique_list)
+    )
+    expected_cpu_tensors = unique_rows * 128 * 2 + (2 * ids_count + unique_rows) * 8
+    expected_device_extra = (unique_rows + ids_count) * 128 * 2 + ids_count * 8
+    assert row_cpu - base_cpu >= expected_cpu_tensors + measured_span_bytes
+    assert row_device - base_device >= expected_device_extra
+
+    # Repeated-row table (num_embeddings=2): span + row buffers are < 2 KiB, isolating CPU index charges.
+    small_shard = tmp_path / "ngram_small.safetensors"
+    small_shard.write_bytes(save({"ngram.shard_0.weight": table[:2].contiguous()}))
+    small_teacher = _Qwen4HeadTeacher()
+    small_teacher.ngram = RowEmbedding((2, 128), [(small_shard, "ngram.shard_0.weight")],
+                                       device="cpu", dtype=torch.bfloat16)
+    small_teacher.forward = lambda input_ids, use_cache=False: SimpleNamespace(
+        logits=small_teacher.lm_head(
+            small_teacher.ngram((input_ids.reshape(-1, 1) % 2).expand(-1, 16).reshape(
+                input_ids.shape[0], input_ids.shape[1], 16
+            )).reshape(input_ids.shape[0], input_ids.shape[1], 2048).float()
+        )
+    )
+    _, small_recorded = run_recording(small_teacher, fit)
+    _, small_cpu, small_device = small_recorded[0]
+    assert small_cpu - base_cpu >= 2 * 128 * 2 + (2 * ids_count + 2) * 8
+    assert small_device - base_device >= (2 + ids_count) * 128 * 2 + ids_count * 8
 
     def refuse_tight_cpu(label, *, reserve_bytes=0, reserve_device_bytes=0):
-        if reserve_bytes > prefix_bytes + 64 * 1024:
+        if reserve_bytes >= base_cpu + expected_cpu_tensors + measured_span_bytes:
             raise RuntimeError("capture CPU memory refusal")
 
     refuse_tight_cpu.separates_cpu_and_device_reservations = True

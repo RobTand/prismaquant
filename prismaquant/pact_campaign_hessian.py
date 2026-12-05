@@ -121,8 +121,10 @@ def _row_lookup_workspace_bytes(model, text_config, seq_len):
         )
         ids_count = seq_len * lookups
         unique_rows = min(table.num_embeddings, ids_count)
-        # Host: ids.cpu(), unique, inverse (int64) plus contiguous source-dtype row buffer.
-        cpu_bytes += unique_rows * table.embedding_dim * src_elem + (2 * ids_count + unique_rows) * 8
+        # Host: ids.cpu(), unique, inverse (int64), contiguous source-dtype row buffer,
+        # plus unique.tolist() and worst-case scattered read-span tuples in RowEmbedding.forward.
+        span_overhead = unique_rows * 256 + len(table.parts) * 256
+        cpu_bytes += unique_rows * table.embedding_dim * src_elem + (2 * ids_count + unique_rows) * 8 + span_overhead
         # Device: transferred unique rows, inverse index, and gathered output tensor.
         device_bytes += (unique_rows + ids_count) * table.embedding_dim * dst_elem + ids_count * 8
     return cpu_bytes, device_bytes
