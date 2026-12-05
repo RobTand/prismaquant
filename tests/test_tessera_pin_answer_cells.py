@@ -114,6 +114,8 @@ def test_every_cell_id_follows_the_derived_grammar(lane_table):
     a row whose id names a different cell than its fields do -- which is the
     failure an id grammar exists to prevent.
     """
+    from prismaquant.activation_operators import resolve_activation_contract
+
     for row in lane_table["cells"]:
         stem = "_".join((
             str(row["family"]).lower(),
@@ -127,6 +129,10 @@ def test_every_cell_id_follows_the_derived_grammar(lane_table):
         residencies = sorted(residency_flags[0].split("=", 1)[1].split("|"))
         assert set(residencies) <= {"resident", "streamed"}, row["id"]
         base = stem if len(residencies) == 2 else f"{stem}_{residencies[0]}"
+        if row["activation_contract"] != resolve_activation_contract(row["family"]):
+            base += "_" + row["activation_contract"]
+        if row["runtime"].get("graph_mode", "none") != "none":
+            base += "_" + row["runtime"]["graph_mode"]
         encoded = json.dumps({
             "image": row["runtime"]["image"],
             "execution_modes": sorted(row["runtime"]["execution_modes"]),
@@ -162,10 +168,12 @@ def test_the_projection_keeps_positional_columns_and_optional_launch_scopes(monk
     for row in rows:
         offset = int("launch_scopes" in row[13])
         assert len(row) == 18 + offset
-        assert isinstance(row[13 + offset], dict) and set(row[13 + offset]) == {
-            "image", "execution_modes", "kernel_build"}
-        assert len(row[16 + offset]) == 7, row[0]
         cell = parsed[row[0]]
+        fields = {"image", "execution_modes", "kernel_build"}
+        if cell.runtime_exact_image_only:
+            fields |= {"exact_image_only", "must_understand"}
+        assert isinstance(row[13 + offset], dict) and set(row[13 + offset]) == fields
+        assert len(row[16 + offset]) == 7, row[0]
         assert row[17 + offset] == {
             "run_tables": [list(table) for table in sorted(cell.run_tables)],
             "covered_rungs_q256": sorted(cell.covered_rungs_q256),

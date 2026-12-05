@@ -7,8 +7,10 @@ from math import isfinite, prod
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import (
-    catalog_record, pin, read_pin, recorded_wave2c, require, role_digest, source_model_accounting, wire_roles, write,
+    catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
+    require, require_campaign_runtime, require_plan_serving_image, role_digest, source_model_accounting, wire_roles, write,
 )
+from .pact_campaign_plan import deployed, is_output_head, local_geometry, require_launch_geometry
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
@@ -92,12 +94,23 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
         ref = ev[key]
         return read_pin(source.path.parent, {"path": ref.path, "sha256": ref.sha256})
 
-    contract = read_pin(base, spec["runtime_contract"])
-    require(scope["contract_sha256"] == spec["runtime_contract"]["sha256"]
-            and spec["image"].endswith("@" + scope["runtime_image_digest"]), "runtime contract or image differs")
-    from .tessera_runtime_contract import contract_path
-    from .digests import file_sha256hex
-    require(file_sha256hex(contract_path()) == scope["contract_sha256"], "installed runtime contract differs")
+    historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
+        k: replay_recipe[k] for k in ("scope", "receipt")})
+    _, cells, contract, image = require_campaign_runtime(
+        receipt.scope.tessera_commit, receipt.scope.contract_sha256, receipt.scope.serving_source_sha256,
+        receipt.scope.runtime_image_digest, image=spec["image"],
+        contract_raw=pinned_bytes(base, spec["runtime_contract"]), require_installed=True,
+        recorded_runtime=recorded_wave2c_runtime(replay_recipe) if historical else None)
+    plan_ref = spec.get("plan_inputs")
+    require(historical or plan_ref is not None, "current prices require the Stage 2 plan")
+    inputs = read_pin(base, plan_ref) if plan_ref is not None else {}
+    if plan_ref is not None:
+        require(receipt.scope.profile_sha256 == plan_ref["sha256"], "price plan differs from Stage 2")
+    if not historical:
+        require_plan_serving_image(inputs, image, contract=contract)
+        require(inputs["tensor_parallel"] == degree, "price inputs differ from tensor parallel degree")
+    if planned:
+        require(inputs["topology_sha256"] == spec["topology"]["sha256"], "price inputs differ from topology")
     costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe)
     catalog_doc = read_pin(base, spec["catalog"])
     catalog = catalog_doc["catalog"]
@@ -108,17 +121,10 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     edges = trace["edges"]
     legacy_order = [edges[0][1], *(e[2] for e in edges)] if edges else []
     order = trace.get("order", legacy_order)
-    require(order and [(e[1], e[2]) for e in edges] == list(zip(order, order[1:]))
-            and (edges or planned and len(planned.blocks) == len(order) == 1),
+    require(order and [(e[1], e[2]) for e in edges] == list(zip(order, order[1:])),
             "disconnected measured trace")
     require(len(set(order)) == len(order), "repeated block in measured trace")
     fixed_frames = {}
-    inputs = read_pin(base, spec["plan_inputs"]) if "plan_inputs" in spec else {}
-    if "plan_inputs" in spec:
-        require(receipt.scope.profile_sha256 == spec["plan_inputs"]["sha256"], "price plan differs from Stage 2")
-    if planned:
-        require(inputs["topology_sha256"] == spec["topology"]["sha256"] and inputs["tensor_parallel"] == degree,
-                "price inputs differ from topology or tensor parallel degree")
     shared = inputs.get("shared_files", {}).get("payload_bytes", 0)
     names = {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}
     wanted = {(arm, rank): f"census/{arm}" + (f"/rank-{rank}" if degree > 1 else "")
@@ -133,12 +139,8 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     for (arm, rank), census_key in sorted(wanted.items()):
         census = evidence(census_key)
         manifest = evidence(f"manifest/{arm}")
-        modules = manifest["modules"]
-        head = None
-        if planned:
-            from .pact_campaign_plan import deployed, is_output_head, local_geometry, require_launch_geometry
-            modules, _ = deployed(inputs, topo_doc, manifest)
-            head = next((name for name, info in modules.items() if is_output_head(info)), None)
+        modules = manifest["modules"] if historical else deployed(inputs, topo_doc, manifest)[0]
+        head = next((name for name, info in modules.items() if is_output_head(info)), None)
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
                 and set(modules) == set(order) | pinned.keys(), f"manifest or census differs for {arm}")
@@ -159,34 +161,39 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
             label = f"{fmt}/{module}"
             require(op.rank == rank and key == (f"rank{rank}/{label}" if rank else label) and operator["role_order"] == list(op.role_order), f"wrong operator {key}")
             info = modules[module]
-            if planned:
-                rows, shape = local_geometry(info, inputs["rank_shapes"])
+            roles = info["roles"] if historical else info["source_roles"]
+            units = (tuple(r["tensor"].removesuffix(".weight") for r in roles) if historical
+                     else tuple(info["member_order"]))
+            require(units == op.role_order, f"operator role order differs at {module}")
+            if not historical:
+                rows, shape = local_geometry(info, inputs)
                 require(tuple(rows) == op.role_rows and shape[1] == op.columns, f"rank geometry differs for {key}")
                 info["local_shape"] = shape
+                require(info["contract"] == op.activation_contract, f"operator activation contract differs for {key}")
             for phase in phases:
                 rec = census["launch_records"][phase][module]
                 pair = rec["symbol"], rec["decoder"]
                 require(pair == op.launches[phase] and rec["state"] == "served" and rec["reason"] is None,
                         f"unserved launch {phase}/{key}")
                 existing = qualified.setdefault(key, {})
-                if planned or phase not in existing:
+                if not historical or phase not in existing:
                     shape = receipt.scope.phases[phase]
                     m = shape.batch_size if module == head else shape.M
-                    if planned:
+                    if not historical:
                         require_launch_geometry(module, info, rec, m)
-                    match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, spec["image"],
-                                             measured=bool(planned), m=m)
+                    match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, image,
+                                             measured=not historical, m=m, cells=cells)
+                    if not historical:
+                        require(match["agreement"]["agrees"] is True and not match["problems"],
+                                f"unqualified measured launch for {key}/{phase}")
                     require(existing.setdefault(phase, match) == match, f"cell qualification differs for {key}/{phase}")
-            if planned:
+            if not historical:
                 scales = census.get("operative_scales", {}).get(module)
                 require(operative_scales(info) == scales,
                         f"physical activation scales differ from Stage 2 at {module}")
                 identity = frame_identity(info, scales)
                 measured = proofs.setdefault(label, identity.copy())
                 require(all(measured[k] == v for k,v in identity.items()), "same frame has different producer roles or activation scales")
-            roles = info["source_roles"] if planned else info["roles"]
-            units = tuple(info["member_order"]) if planned else tuple(r["tensor"].removesuffix(".weight") for r in roles)
-            require(units == op.role_order, f"operator role order differs at {module}")
             for unit, role in zip(units, roles, strict=True):
                 records = wire_roles(catalog_record(catalog, fmt, unit))
                 require(role["cached_blob_sha256"] == role_digest([r["blob_sha256"] for r in records]),
@@ -198,7 +205,7 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                 local = frame if degree == 1 else census["rank_wire_bytes"][module]
                 require(local > 0 and rank_wire[label].setdefault(rank, local) == local, "fixed local wire differs")
                 continue
-            if planned:
+            if not historical:
                 bind_static_costs(info, units, costs, catalog_doc.get("input_scales"), scales)
             require(members.setdefault(module, units) == units, f"arm role orders differ at {module}")
             structures[module] = op.structure

@@ -51,6 +51,8 @@ FUSED_LANES = ("tessera_routed_fused_e4m3", "tessera_routed_fused_value",
                "tessera_routed_fused_mma_e4m3", "tessera_routed_fused_e2m1")
 REGDIRECT_LANE = "tessera_regdirect_routed"
 TWO_TERM_FP8_QUANT_LANE = "tessera_two_term_fp8_quant"
+RDNA_LANES = ("tessera_rdna_regdirect_a4_", "tessera_rdna_regdirect_bf16_",
+              "tessera_rdna_regdirect_e4m3_")
 #: Exact routed cells whose declared launches invoke a ``FUSED_LANES``
 #: extension decoder (IMG-G routed E4M3 and routed E2M1; contract v70 scoped
 #: IMG-N routed E4M3 exclusively to ``native_routed_window_classes_e4m3mma``).
@@ -171,11 +173,10 @@ def _canonical(requires):
 def test_the_installed_predicate_is_read_closed_at_tesseras_vocabulary(table, payload):
     claims = {claim.extension: claim for claim in table.lanes}
     assert set(claims) == {
-        WINDOW_LANE, *FUSED_LANES, REGDIRECT_LANE, TWO_TERM_FP8_QUANT_LANE
-    }, (
-        "contract v76 publishes the window-GEMV lane, four fused routed lanes, "
-        "and the Order 6C regdirect routed + two-term FP8 quantizer lanes")
-    for lane_name in (*FUSED_LANES, REGDIRECT_LANE):
+        WINDOW_LANE, *FUSED_LANES, REGDIRECT_LANE, TWO_TERM_FP8_QUANT_LANE,
+        *RDNA_LANES, "tessera_rdna_quant_",
+    }
+    for lane_name in (*FUSED_LANES, REGDIRECT_LANE, *RDNA_LANES):
         assert claims[lane_name].decoder == _row(payload, lane_name)["lane"]["decoder"]
         assert claims[lane_name].requires == _canonical(_row(payload, lane_name)["lane"]["requires"])
     # Contract v76's two_term_fp8_quant helper carries no ``requires`` predicate
@@ -196,7 +197,7 @@ def test_the_installed_predicate_is_read_closed_at_tesseras_vocabulary(table, pa
     # PQ #1702).  A requirement a lane grows beyond that is refused by name
     # below, never skipped.
     published = set(window.requires)
-    for lane_name in (*FUSED_LANES, REGDIRECT_LANE):
+    for lane_name in (*FUSED_LANES, REGDIRECT_LANE, *RDNA_LANES):
         published |= set(claims[lane_name].requires)
     assert "column_rates_routed_moe" in published
     assert set(lane.LANE_REQUIREMENT_FIELDS) == published
@@ -442,9 +443,15 @@ def _assert_current_plan(cell, rung, table):
 
 
 def test_the_pinned_lane_gated_cells_check_the_producer_plan(table):
-    gated = {cell.id for cell in table.cells
-             if lane.lane_claim_for_cell(cell, table.lanes) is not None}
-    assert gated == FUSED_ROUTED_CELLS
+    gated = [cell for cell in table.cells if lane.lane_claim_for_cell(cell, table.lanes)]
+    assert {cell.id for cell in gated if not cell.runtime_exact_image_only} == FUSED_ROUTED_CELLS
+    assert {(cell.family, cell.structure, cell.activation_contract, cell.regime)
+            for cell in gated if cell.runtime_exact_image_only} == {
+        (family, "routed_moe", operator, regime)
+        for family, operator in ((E4M3, "e4m3_per_row_unfloored_t2"),
+                                 (CLAIMING_FAMILY, "e2m1_group16_ue4m3_static"))
+        for regime in ("batch", "decode")
+    }
     for cell in table.cells:
         for rung in cell.rungs_q256:
             _assert_current_plan(cell, rung, table)
@@ -452,8 +459,8 @@ def test_the_pinned_lane_gated_cells_check_the_producer_plan(table):
 
 def test_lane_gated_cells_on_a_synthetic_table_check_the_producer_plan(payload):
     table = _table(_gated_carrier(payload))
-    gated = {cell.id for cell in table.cells
-             if lane.lane_claim_for_cell(cell, table.lanes) is not None}
+    gated = {cell.id for cell in table.cells if not cell.runtime_exact_image_only
+             and lane.lane_claim_for_cell(cell, table.lanes) is not None}
     assert gated == {GATED_CARRIER} | FUSED_ROUTED_CELLS
     for cell_id in gated:
         cell = _parsed_cell(table, cell_id)
@@ -477,7 +484,8 @@ def test_routed_e4m3_launches_keep_their_per_rung_scope(payload):
     assert {claim.decoder for claim in table.lanes if claim.requires is not None} == {
         "window_gemv", "native_routed_fused_window", "native_routed_fused_window_bf16",
         "native_routed_fused_window_e4m3mma", "native_routed_fused_window_e2m1",
-        "native_routed_regdirect_e4m3_t2"}
+        "native_routed_regdirect_e4m3_t2", "native_rdna_regdirect_routed_bf16",
+        "native_rdna_regdirect_routed_e4m3", "native_rdna_regdirect_routed_e2m1"}
 
 
 def _lane_beside_compact(payload, rung):
@@ -651,13 +659,7 @@ def test_the_lane_predicate_is_part_of_the_reviewed_answer(payload):
     assert rows[WINDOW_LANE]["lane"] == {
         "decoder": "window_gemv",
         "requires": _row(payload, WINDOW_LANE)["lane"]["requires"]}
-    # The retired nvfp4 row also carried {"decoder": "native_span2",
-    # "requires": None} until the v32 withdrawals; the answer's rows are the
-    # published ones: the window row, the fused routed rows, and since v76
-    # the Order 6C regdirect routed and two-term FP8 quantizer rows.
-    assert set(rows) == {
-        WINDOW_LANE, *FUSED_LANES, REGDIRECT_LANE, TWO_TERM_FP8_QUANT_LANE
-    }
+    assert set(rows) == {row["module_name_prefix"] for row in payload["native_extensions"]}
     moved = _mutate(payload, **{"requires.column_rates": [1, 2, 4, 8]})
     after = contract.contract_answer(
         contract._parse(moved, commit="fixture", sha="fixture", path="fixture"))

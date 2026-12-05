@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import json
 
 import pytest
@@ -44,7 +45,6 @@ def _gfx1201_bf16_cell(payload: dict) -> dict:
     return base
 
 def _regdirect_payload(payload: dict) -> tuple[dict, dict]:
-    payload["lane_eligibility"]["platforms"]["sm_121"]["activation_contracts"]["TESSERA_E4M3_K1"].append(FP8_T2)
     cell = deepcopy(next(c for c in payload["lane_eligibility"]["cells"]
                          if c["family"] == "TESSERA_E4M3_K1" and c["structure"] == "routed_moe" and c["regime"] == "decode"))
     cell.update(
@@ -56,13 +56,20 @@ def _regdirect_payload(payload: dict) -> tuple[dict, dict]:
     return payload, cell
 
 
-def test_v78_pin_publishes_arithmetic_identities_and_order6c_extensions():
+def test_current_pin_retains_arithmetic_identities_and_publishes_rdna_extensions():
     require_pinned_tessera_runtime()
     payload = _installed_payload()
     contract, table, pin = _parse_contract(payload), _parse_table(payload), load_tessera_serving_runtime_pin()
-    assert contract.contract_version == 78 and len(contract.cells) == 18 and len(contract.native_extensions) == 7
+    assert contract.contract_version == 81 and len(contract.cells) == 38 and len(contract.native_extensions) == 11
     runtime.require_pin_native_extensions_match_contract(contract, pin)
-    assert {"tessera_regdirect_routed", "tessera_two_term_fp8_quant"} <= {e.module_name_prefix for e in pin.serving_native_extensions}
+    assert {
+        "tessera_regdirect_routed", "tessera_two_term_fp8_quant",
+        "tessera_rdna_quant_", "tessera_rdna_regdirect_a4_",
+        "tessera_rdna_regdirect_bf16_", "tessera_rdna_regdirect_e4m3_",
+    } <= {e.module_name_prefix for e in pin.serving_native_extensions}
+    qwen4, = (row for row in payload["construction"]["architectures"]
+              if row["architecture"] == "Qwen4MoeForConditionalGeneration")
+    assert qwen4["selected_targets"]
     assert table.platform_arithmetic_identities("TESSERA_E2M1_K2", "sm_121") == ("sm_121.mma.mxf4nvf4.v1",)
     assert table.platform_arithmetic_identities("TESSERA_E4M3_K1", "sm_121") == ()
     assert table.platform_arithmetic_identities("TESSERA_BF16_K1", "gfx1151") == ("gfx1151.wmma.ones_complement.v1:bf16",)
@@ -71,6 +78,37 @@ def test_v78_pin_publishes_arithmetic_identities_and_order6c_extensions():
     assert table.platform_entries["gfx1201"].answer()["arithmetic_identities"]["TESSERA_BF16_K1"] == ["gfx1201.wmma.rne.v1:bf16"]
     with pytest.raises(KeyError, match="UNKNOWN_FAMILY"):
         table.platform_arithmetic_identities("UNKNOWN_FAMILY", "sm_121")
+
+
+def test_v81_qwen4_cells_bind_image_and_keep_the_smoke_gate():
+    snapshot = runtime.installed_runtime_snapshot()
+    pin = snapshot.require_exact_pin()
+    assert pin.serving_source_sha256 is None
+    cells = [cell for cell in snapshot.eligibility.cells if cell.runtime_exact_image_only]
+    assert len(cells) == 20
+    refused = set()
+    for cell in cells:
+        assert cell.qualification == "device_qualified"
+        assert cell.runtime_must_understand == ("exact_image_only",)
+        assert cell.runtime_tessera_commit == "5d683aa93ccb31cc09e1e7908bdee747da97a115"
+        assert cell.runtime_serving_source_sha256 == "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41"
+        assert cell.runtime_image.endswith("@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799")
+        context = lane.ServingContext(
+            platform="sm_121", structure=cell.structure, residency="resident",
+            runtime_image=cell.runtime_image, execution_mode="eager",
+            kernel_build=cell.runtime_kernel_build, activation_contract=cell.activation_contract)
+        assert lane.cell_serving_code_admits(cell) == (True, "")
+        assert lane.cell_matches_serving_context(cell, context)
+        assert lane.cell_matches_serving_context(cell, replace(context, kernel_build=None))
+        assert not lane.cell_matches_serving_context(cell, replace(context, kernel_build="wrong-build"))
+        foreign = "example/alias@" + cell.runtime_image.split("@")[1]
+        assert not lane.cell_matches_serving_context(cell, replace(context, runtime_image=foreign))
+        admits, reason = lane.cell_evidence_admits(cell)
+        if not admits:
+            assert "evidence.smoke.status='repetitive'" in reason
+            refused.add((cell.activation_contract, cell.structure, cell.regime))
+    assert refused == {("fp8_per_token_dynamic", structure, regime)
+                       for structure in ("dense", "routed_moe") for regime in ("batch", "decode")}
 
 
 def test_v76_regdirect_t2_in_plugin_launch_admits_and_blocks_bypasses(monkeypatch):

@@ -53,8 +53,8 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -66,6 +66,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN_SOURCE = ROOT / "prismaquant" / "tessera_runtime_contract.py"
+_source_tree = runpy.run_path(str(ROOT / "prismaquant" / "tessera_producer_tree.py"))
+MANIFEST = _source_tree["MANIFEST"]
+tree_digest = _source_tree["tree_digest"]
+source_manifest_holds = _source_tree["source_manifest_holds"]
+_write_manifest = _source_tree["write_source_manifest"]
+_reject_symlinks = _source_tree["reject_symlinks"]
+_raise_walk_error = _source_tree["raise_walk_error"]
 PIN_NAME = "TESSERA_DEV_PIN_COMMIT"
 SHA_NAME = "TESSERA_DEV_PIN_CONTRACT_SHA256"
 DEFAULT_PINS_ROOT = Path("/mnt/shared/tessera-pins")
@@ -112,59 +119,6 @@ def reviewed_pin(source: Path = PIN_SOURCE) -> tuple[str, str]:
     return commit, sha
 
 
-MANIFEST = ".pinned-source.json"
-#: Compiled bytecode is not source and does not travel with a commit, so it is
-#: excluded from every digest here.  A tree's identity would otherwise depend
-#: on whether anything had imported it, which is how an encoder identity hash
-#: once came to cover ``.pyc`` files.
-SKIP_DIRS = {"__pycache__", ".git"}
-#: Excluded by name: it is written into the tree it describes.
-SKIP_NAMES = {MANIFEST}
-
-
-def _raise_walk_error(exc: OSError) -> None:
-    raise exc
-
-
-def _reject_symlinks(root: Path, *, skip_dirs: frozenset[str] = frozenset({".git"})) -> None:
-    """Refuse symlinks and non-regular files inside ``root`` with traversal errors fatal."""
-    st = os.lstat(root)
-    if stat.S_ISLNK(st.st_mode):
-        raise ValueError(f"symlink root refused: {root}")
-    if not stat.S_ISDIR(st.st_mode):
-        raise ValueError(f"non-directory root refused: {root}")
-    root_str = str(root)
-    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error, followlinks=False):
-        for name in dirnames:
-            full = os.path.join(dirpath, name)
-            dst = os.lstat(full)
-            if stat.S_ISLNK(dst.st_mode):
-                raise ValueError(f"symlink directory refused: {full}")
-            if not stat.S_ISDIR(dst.st_mode):
-                raise ValueError(f"non-directory entry refused: {full}")
-        if dirpath == root_str:
-            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
-        else:
-            dirnames.sort()
-        for name in filenames:
-            full = os.path.join(dirpath, name)
-            fst = os.lstat(full)
-            if stat.S_ISLNK(fst.st_mode):
-                raise ValueError(f"symlink file refused: {full}")
-            if not stat.S_ISREG(fst.st_mode):
-                raise ValueError(f"non-regular file refused: {full}")
-
-
-def _verify_readable_regular(full: str) -> None:
-    """Confirm ``full`` is a readable regular file (never following symlinks or blocking)."""
-    fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"non-regular file refused: {full}")
-    finally:
-        os.close(fd)
-
-
 def _ensure_user_writable(root: Path) -> None:
     """Grant owner write/exec bits on a private staging copy of a read-only source."""
     os.chmod(root, os.stat(root).st_mode | 0o700)
@@ -177,50 +131,6 @@ def _ensure_user_writable(root: Path) -> None:
             full = os.path.join(dirpath, name)
             if not os.path.islink(full):
                 os.chmod(full, os.stat(full).st_mode | 0o200)
-
-
-def tree_digest(root: Path, skip=None) -> tuple[str, int]:
-    """``(sha256 over the tree's paths and bytes, file count)``.
-
-    Path-and-content, not content alone: a tree that lost a file entirely, and
-    a tree whose bytes moved, are both things this has to see, and a digest
-    over concatenated contents would miss a rename.
-    """
-    _reject_symlinks(root)
-    entries: list[tuple[Path, Path]] = []
-    root_str = str(root)
-    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error, followlinks=False):
-        if dirpath == root_str:
-            dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        else:
-            dirnames.sort()
-        for name in filenames:
-            full = os.path.join(dirpath, name)
-            fst = os.lstat(full)
-            if stat.S_ISLNK(fst.st_mode):
-                raise ValueError(f"symlink file refused: {full}")
-            if not stat.S_ISREG(fst.st_mode):
-                raise ValueError(f"non-regular file refused: {full}")
-            path = Path(full)
-            rel = path.relative_to(root)
-            if rel.parent.name == "__pycache__" and path.suffix in {".pyc", ".pyo"}:
-                _verify_readable_regular(full)
-                continue
-            if rel.name in SKIP_NAMES:
-                continue
-            if skip is not None and skip(rel):
-                continue
-            entries.append((rel, path))
-    entries.sort(key=lambda item: item[0])
-    h = hashlib.sha256()
-    n = 0
-    for rel, path in entries:
-        h.update(str(rel).encode("utf-8"))
-        h.update(b"\0")
-        h.update(hashlib.sha256(path.read_bytes()).hexdigest().encode("ascii"))
-        h.update(b"\n")
-        n += 1
-    return h.hexdigest(), n
 
 
 def unshipped_packages(source: Path) -> list[str]:
@@ -345,37 +255,6 @@ def _archive_into(commit: str, clone: Path, dest: Path) -> None:
                    check=True, input=archive.stdout)
 
 
-def _manifest_holds(target: Path, commit: str) -> bool:
-    """Does ``target`` still digest to what its own manifest recorded?"""
-
-    manifest = target / MANIFEST
-    if not manifest.is_file():
-        return False
-    try:
-        held = json.loads(manifest.read_text(encoding="utf-8"))
-    except ValueError:
-        return False
-    if held.get("commit") != commit:
-        return False
-    digest, count = tree_digest(target)
-    return digest == held.get("tree_sha256") and count == held.get("files")
-
-
-def _write_manifest(target: Path, commit: str) -> None:
-    """Record what ``target`` digests to, atomically, beside itself.
-
-    The manifest lives inside the tree it describes, so ``tree_digest``
-    excludes it by name; otherwise writing it would change the thing it
-    records and no cached tree could ever verify.
-    """
-    digest, count = tree_digest(target)
-    body = json.dumps({"commit": commit, "tree_sha256": digest,
-                       "files": count}, indent=1)
-    scratch = target / f".{MANIFEST}.writing"
-    scratch.write_text(body, encoding="utf-8")
-    os.replace(scratch, target / MANIFEST)
-
-
 class _PinsLock:
     """One writer at a time per commit, across hosts on the shared root.
 
@@ -410,7 +289,7 @@ def verified_source(commit: str, pins_root: Path) -> Path | None:
     against is not read-only.
     """
     target = pins_root / commit
-    return target if _manifest_holds(target, commit) else None
+    return target if source_manifest_holds(target, commit, strict=True) else None
 
 
 def materialise(commit: str, clone: Path, pins_root: Path,
@@ -451,14 +330,14 @@ def materialise(commit: str, clone: Path, pins_root: Path,
     removed by name, which is a directory another box may be extracting into.
     """
     target = pins_root / commit
-    if _manifest_holds(target, commit):
+    if verified_source(commit, pins_root):
         return target
 
     pins_root.mkdir(parents=True, exist_ok=True)
     with _PinsLock(pins_root, commit):
         # Re-checked under the lock: another box may have published it while
         # this one waited, and that tree is as good as one written here.
-        if _manifest_holds(target, commit):
+        if verified_source(commit, pins_root):
             return target
 
         staging = Path(tempfile.mkdtemp(dir=pins_root,
@@ -474,7 +353,7 @@ def materialise(commit: str, clone: Path, pins_root: Path,
             _write_manifest(fresh, commit)
 
             if target.exists():
-                if tree_digest(target)[0] == tree_digest(fresh)[0]:
+                if tree_digest(target, strict=True) == tree_digest(fresh, strict=True):
                     # Already the commit, only unattested.  Attest in place.
                     _write_manifest(target, commit)
                     if report is not None:
@@ -753,7 +632,7 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(build, ignore_errors=True)
 
     # And proved rather than argued: the tree still answers its own manifest.
-    report["source_intact_after_install"] = _manifest_holds(source, commit)
+    report["source_intact_after_install"] = verified_source(commit, args.pins_root) == source
 
     after, after_absent = installed_identity(args.python, unshipped)
     report["installed_after"] = after

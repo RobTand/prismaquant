@@ -228,6 +228,8 @@ def test_the_packaged_contract_prices_m44e1_as_served():
         }
         for platform, entry in _contract()[0].items()
     }
+    expected_executes["sm_121"]["TESSERA_E4M3_K1"] += ("e4m3_per_row_unfloored_t2",)
+    expected_executes["sm_121"]["TESSERA_E2M1_K2"] += ("e2m1_group16_ue4m3_dynamic_t2",)
     assert executes == expected_executes
     verdict = gate.compare_route_traces(
         _traces(), expected_ranks=2, config=_config(), platform="sm_121",

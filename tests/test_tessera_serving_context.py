@@ -35,9 +35,9 @@ def test_activation_and_graph_modes_cannot_share_a_cache_key():
     assert _context(graph_mode="cuda_graph").key() == _context(graph_mode="full_replay").key()
 
 
-def test_explicit_kernel_build_keys_ignore_only_the_image():
+def test_explicit_kernel_build_keys_keep_the_image():
     image = "example/rebuilt@sha256:" + "b" * 64
-    assert _context(kernel_build="build").key() == _context(kernel_build="build", runtime_image=image).key()
+    assert _context(kernel_build="build").key() != _context(kernel_build="build", runtime_image=image).key()
     assert _context(kernel_build=image).key() != _context(runtime_image=image).key()
 
 

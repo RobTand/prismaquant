@@ -13,16 +13,10 @@ checks those tests exist for.
 So the v37 cells are quoted in ``fixtures/tessera_cells_withdrawn_v38.json``,
 byte-for-byte from Tessera's own ``tests/fixtures/
 lane_eligibility_cells_withdrawn_v38.json`` at af7a86d43 (its ``source`` field
-names the v37 document it quotes). Nothing here resolves that file as a
-contract. :func:`with_quoted_evidence` splices ONLY the quoted ``evidence``
-block onto the shipped cells of the same id -- the shipped rung, image and
-launch stay what v38 publishes -- so a test that re-validates through
-Tessera's own ``validate_serving_contract`` still checks a document Tessera's
-current grammar accepts.
-
-Each module that uses this also asserts what the shipped table now says
-(see :func:`shipped_routed_smoke_statuses`), so the downgrade is stated, not
-hidden.
+names the v37 document it quotes). The historical smoke fixtures keep the
+portable cells. They replace only the evidence on the two quoted cell IDs.
+``shipped_routed_smoke_statuses`` reads the current status of those two cells
+before substitution.
 """
 from __future__ import annotations
 
@@ -55,11 +49,13 @@ def shipped_routed_smoke_statuses(payload: dict) -> dict[str, str]:
 
 
 def with_quoted_evidence(payload: dict) -> dict:
-    """A copy of ``payload`` whose routed cells carry the quoted v37 evidence."""
+    """The portable cells with their quoted v37 routed smoke evidence."""
     quoted = {cell["id"]: cell["evidence"] for cell in withdrawn_v38_cells()}
     moved = copy.deepcopy(payload)
     spliced = 0
-    for cell in moved["lane_eligibility"]["cells"]:
+    block = moved["lane_eligibility"]
+    block["cells"] = [cell for cell in block["cells"] if not cell["runtime"].get("exact_image_only")]
+    for cell in block["cells"]:
         if cell["id"] in quoted:
             cell["evidence"] = copy.deepcopy(quoted[cell["id"]])
             spliced += 1

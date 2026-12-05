@@ -1,10 +1,10 @@
 {
   "schema": "prismaquant.tessera_serving_runtime_pin.v2",
   "repository": "https://github.com/RobTand/tessera.git",
-  "commit": "304bcd597387a3c7f34f31c0901b9bb20d2ffea6",
+  "commit": "d983ef2dc9f42a8c42dfbe2559d4b4ee05674160",
   "version": "0.1.0",
   "version_is_release": false,
-  "contract_sha256": "dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa",
+  "contract_sha256": "a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0",
   "runtime_contract_schema": "tessera.runtime-contract.v1",
   "plugin_entry_point": "tessera = tessera.serving:register",
   "serving_residency_env": "TESSERA_SERVE_MODE",
@@ -102,6 +102,66 @@
     {
       "module_name_prefix": "tessera_two_term_fp8_quant",
       "filename_glob": "tessera_two_term_fp8_quant*.so",
+      "match": "basename_fnmatch",
+      "when_unavailable": {
+        "resident": {
+          "status": "refused",
+          "decoder": null
+        },
+        "streamed": {
+          "status": "refused",
+          "decoder": null
+        }
+      }
+    },
+    {
+      "module_name_prefix": "tessera_rdna_quant_",
+      "filename_glob": "tessera_rdna_quant_*.so",
+      "match": "basename_fnmatch",
+      "when_unavailable": {
+        "resident": {
+          "status": "refused",
+          "decoder": null
+        },
+        "streamed": {
+          "status": "refused",
+          "decoder": null
+        }
+      }
+    },
+    {
+      "module_name_prefix": "tessera_rdna_regdirect_e4m3_",
+      "filename_glob": "tessera_rdna_regdirect_e4m3_*.so",
+      "match": "basename_fnmatch",
+      "when_unavailable": {
+        "resident": {
+          "status": "refused",
+          "decoder": null
+        },
+        "streamed": {
+          "status": "refused",
+          "decoder": null
+        }
+      }
+    },
+    {
+      "module_name_prefix": "tessera_rdna_regdirect_bf16_",
+      "filename_glob": "tessera_rdna_regdirect_bf16_*.so",
+      "match": "basename_fnmatch",
+      "when_unavailable": {
+        "resident": {
+          "status": "refused",
+          "decoder": null
+        },
+        "streamed": {
+          "status": "refused",
+          "decoder": null
+        }
+      }
+    },
+    {
+      "module_name_prefix": "tessera_rdna_regdirect_a4_",
+      "filename_glob": "tessera_rdna_regdirect_a4_*.so",
       "match": "basename_fnmatch",
       "when_unavailable": {
         "resident": {

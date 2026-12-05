@@ -1,5 +1,8 @@
 """The producer uses kernel build and module kind for cell scope."""
 from types import SimpleNamespace
+
+import pytest
+
 from prismaquant import lane_eligibility as lane
 
 
@@ -105,3 +108,35 @@ def _assert_legacy_table_refuses_kernel(schema):
     assert requested.route_status == lane.ROUTE_STATUS_UNATTESTED
     assert "no per-cell runtime scope" in requested.unattested_reason
     assert requested.regimes == ()
+
+
+@pytest.mark.parametrize("repo,valid", [
+    ("registry.example:1/a", True),
+    ("192.168.1.107:5000/a__b/c-d.e", True),
+    ("registry.example:65535/a", True),
+    ("vllm/vllm-openai", True),
+    ("registry.example:0/a", False),
+    ("registry.example:080/a", False),
+    ("registry.example:65536/a", False),
+    ("registry.example:50a0/a", False),
+    ("registry.example:5000", False),
+    ("registry.example:5000/a:latest", False),
+    ("a/../b", False),
+    ("a//b", False),
+    ("Example/a", False),
+])
+def test_digest_image_registry_port_and_repository_grammar(repo, valid):
+    image = repo + "@sha256:" + "a" * 64
+    assert (lane._DIGEST_IMAGE.fullmatch(image) is not None) is valid
+
+
+@pytest.mark.parametrize("schema", ["tessera.lane-eligibility.v3", "tessera.lane-eligibility.v4"])
+@pytest.mark.parametrize("policy", [{"exact_image_only": False}, {"must_understand": []}])
+def test_unscoped_schema_refuses_runtime_image_policy(schema, policy):
+    from test_lane_eligibility_v4 import _contract, _parse
+
+    block, formats = _contract()
+    block["schema"] = schema
+    block["cells"][0]["runtime"] = policy
+    with pytest.raises(lane.LaneEligibilityError, match="requires a scoped lane schema"):
+        _parse(block, formats)

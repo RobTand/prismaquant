@@ -108,8 +108,7 @@ def installed_contract_bytes():
 def legacy_payload_json(installed_contract_bytes):
     """Convert the installed lane table to v8.
 
-    Restore the quoted v37 smoke evidence before conversion. Keep the installed
-    families, rungs, route statuses, launches, and images.
+    Restore the quoted v37 evidence for the portable cells before conversion.
     """
     return json.dumps(down_convert_lane_table(
         with_quoted_evidence(json.loads(installed_contract_bytes)),
@@ -465,7 +464,7 @@ def test_the_routed_moe_refusal_names_the_control_and_the_rule_it_did_not_apply(
             "chose not to decide on it, and where that decision is held")
 
 
-def test_no_dense_cell_is_refused(table):
+def test_legacy_dense_cells_admit_on_their_smoke(table):
     for cell in table.cells:
         if cell.structure == lane.STRUCTURE_DENSE:
             assert lane.cell_evidence_admits(cell)[0], cell.id
