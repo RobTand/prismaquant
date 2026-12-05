@@ -3043,3 +3043,116 @@ def test_stage3_budget_matches_each_rank():
     assert [p["matched_point_id"] for p in _matched_resident_budgets(source, target)] == ["balanced", "skewed"]
     with pytest.raises(ValueError, match="rank counts differ"):
         _matched_resident_budgets(source, frontier(("single", [80], 1)))
+
+
+def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monkeypatch):
+    import os
+    import socket
+    import tempfile
+    from prismaquant import pact_campaign
+    from prismaquant.sensitivity_probe import _prismaquant_temp_parent
+
+    readonly_cwd = tmp_path / "ro-workspace"
+    readonly_cwd.mkdir()
+    readonly_cwd.chmod(0o555)
+    no_search_home = tmp_path / "home-0600"
+    no_search_home.mkdir()
+    no_search_home.chmod(0o600)
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text("{}")
+    deep_parent = tmp_path / ("campaign-long-prefix-" * 3)
+    out_dir = deep_parent / "plan-stage"
+    observed = {}
+    scratch_keys = (
+        "PRISMAQUANT_TMPDIR", "TMPDIR", "XDG_CACHE_HOME", "HF_HOME",
+        "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "VLLM_CACHE_ROOT",
+        "FLASHINFER_WORKSPACE_BASE",
+    )
+    primed_dir = tmp_path / "primed-before"
+    primed_dir.mkdir()
+    real_access = os.access
+    try:
+        monkeypatch.chdir(readonly_cwd)
+        for key in (*scratch_keys, "VLLM_RPC_BASE_PATH"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("HOME", str(no_search_home))
+        monkeypatch.setattr(tempfile, "tempdir", str(primed_dir))
+        if os.geteuid() == 0:
+            # Root ignores mode 0600 search bits; simulate an unprivileged write-only dir.
+            monkeypatch.setattr(
+                os,
+                "access",
+                lambda p, mode: (False if mode & os.X_OK else True)
+                if Path(p) == no_search_home
+                else real_access(p, mode),
+            )
+
+        def fake_plan(_spec, _base, staged):
+            observed["temp_parent"] = _prismaquant_temp_parent()
+            observed["gettempdir"] = Path(tempfile.gettempdir())
+            with tempfile.NamedTemporaryFile() as handle:
+                observed["named_temp"] = Path(handle.name)
+            observed["env"] = {key: os.environ.get(key) for key in (*scratch_keys, "VLLM_RPC_BASE_PATH", "HOME")}
+            (staged / "ok.txt").write_text("ok")
+
+        monkeypatch.setattr(pact_campaign, "build_campaign_plan", fake_plan)
+        pact_campaign.main(["plan", str(spec_path), str(out_dir)])
+
+        assert (out_dir / "ok.txt").read_text() == "ok"
+        assert list(readonly_cwd.iterdir()) == []
+        assert list(out_dir.iterdir()) == [out_dir / "ok.txt"]
+        assert observed["temp_parent"].is_relative_to(out_dir.parent)
+        assert observed["gettempdir"] == observed["temp_parent"]
+        assert observed["named_temp"].is_relative_to(out_dir.parent)
+        assert observed["env"]["VLLM_RPC_BASE_PATH"] is None
+        assert not observed["temp_parent"].exists()
+        for key in (*scratch_keys, "HOME"):
+            value = observed["env"][key]
+            assert value is not None and Path(value).is_relative_to(out_dir.parent)
+            assert not Path(value).exists()
+        for key in (*scratch_keys, "VLLM_RPC_BASE_PATH"):
+            assert key not in os.environ
+        assert os.environ["HOME"] == str(no_search_home)
+        assert tempfile.tempdir == str(primed_dir)
+        with tempfile.NamedTemporaryFile() as after:
+            assert Path(after.name).parent == primed_dir
+
+        # vLLM serving stages (stage2/stage4) bind a short private AF_UNIX RPC dir under /tmp.
+        rpc_observed = {}
+
+        def fake_runtime(_argv, inputs):
+            rpc_dir = Path(os.environ["VLLM_RPC_BASE_PATH"])
+            rpc_path = rpc_dir / ("u" * 36)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.bind(str(rpc_path))
+                rpc_observed["rpc_len"] = len(str(rpc_path).encode())
+            rpc_path.unlink()
+            rpc_observed["rpc_dir"] = rpc_dir
+            (Path(inputs["output"]) / "served.txt").write_text("ok")
+
+        monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+        monkeypatch.setattr(pact_campaign, "runtime_command", fake_runtime)
+        pact_campaign.main(["stage2", str(spec_path), str(deep_parent / "stage2-uniform_bf16")])
+        assert rpc_observed["rpc_len"] < 100
+        assert not rpc_observed["rpc_dir"].exists()
+        assert "VLLM_RPC_BASE_PATH" not in os.environ
+
+        # Caller-supplied TMPDIR alone is preserved for model staging without PRISMAQUANT_TMPDIR override.
+        caller_tmp = tmp_path / "caller-tmp"
+        caller_tmp.mkdir()
+        writable_home = tmp_path / "caller-home"
+        writable_home.mkdir()
+        monkeypatch.setenv("TMPDIR", str(caller_tmp))
+        monkeypatch.setenv("HOME", str(writable_home))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        observed.clear()
+        pact_campaign.main(["plan", str(spec_path), str(deep_parent / "stage2-caller")])
+        assert observed["temp_parent"] == caller_tmp
+        assert observed["env"]["PRISMAQUANT_TMPDIR"] is None
+        assert observed["env"]["TMPDIR"] == str(caller_tmp)
+        assert observed["env"]["HOME"] == str(writable_home)
+        with tempfile.NamedTemporaryFile() as after:
+            assert Path(after.name).parent == caller_tmp
+    finally:
+        readonly_cwd.chmod(0o755)
+        no_search_home.chmod(0o755)

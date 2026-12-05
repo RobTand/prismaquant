@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import os
 from pathlib import Path
+import tempfile
 from tempfile import TemporaryDirectory
 
 from .pact_campaign_io import (
@@ -78,6 +81,55 @@ def replay_campaign(spec, base, output):
         require(file_sha256hex(output / path) == digest, f"recorded result differs at {path}")
 
 
+_SCRATCH_DEFAULTS = (
+    ("TMPDIR", "tmp"),
+    ("PRISMAQUANT_TMPDIR", "tmp"),
+    ("HOME", "home"),
+    ("XDG_CACHE_HOME", "cache"),
+    ("HF_HOME", "hf"),
+    ("TRITON_CACHE_DIR", "triton"),
+    ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+    ("VLLM_CACHE_ROOT", "vllm"),
+    ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+)
+
+
+@contextmanager
+def _stage_scratch(root: Path, *, vllm_rpc: bool = False):
+    """Bind writable job-owned temp, cache and local socket dirs outside a read-only checkout."""
+    scratch = root / "scratch"
+    saved = {}
+    previous_tempdir = tempfile.tempdir
+    rpc_dir = None
+    try:
+        caller_tmpdir = os.environ.get("TMPDIR")
+        for key, subdir in _SCRATCH_DEFAULTS:
+            current = os.environ.get(key)
+            if key == "PRISMAQUANT_TMPDIR" and not current and caller_tmpdir:
+                continue
+            if current and (key != "HOME" or (os.path.isdir(current) and os.access(current, os.W_OK | os.X_OK))):
+                continue
+            path = scratch / subdir
+            path.mkdir(parents=True, exist_ok=True)
+            saved[key] = current
+            os.environ[key] = str(path)
+        if vllm_rpc and not os.environ.get("VLLM_RPC_BASE_PATH"):
+            rpc_dir = TemporaryDirectory(dir="/tmp", prefix="pq-rpc-")
+            saved["VLLM_RPC_BASE_PATH"] = os.environ.get("VLLM_RPC_BASE_PATH")
+            os.environ["VLLM_RPC_BASE_PATH"] = rpc_dir.name
+        tempfile.tempdir = None
+        yield scratch
+    finally:
+        for key, previous in saved.items():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+        tempfile.tempdir = previous_tempdir
+        if rpc_dir is not None:
+            rpc_dir.cleanup()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("wire-shard", "capture-routes", "capture-hessians", "placements", "jobs",
@@ -94,7 +146,9 @@ def main(argv=None):
         base = args.spec.resolve().parent
         output = args.output.absolute()
         output.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
+        with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp, _stage_scratch(
+            Path(tmp), vllm_rpc=args.stage in ("stage2", "stage4")
+        ):
             staged = Path(tmp) / "result"
             staged.mkdir()
             if args.stage == "capture-hessians":
