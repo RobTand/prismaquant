@@ -132,10 +132,10 @@ Its existing regularizer maps the zero Gram to `(1 + sigma_reg) * I`.
 
 ## x86 checks
 
-Flux run  ran 456 tests successfully and skipped one
+Flux run `f6bezHKgVAF` passed 456 tests and skipped one
 CUDA-only test. Its static gate refused a dependency from the generic
 row reader to the I/O engine. The capture stage now supplies that dependency
-when it owns the teacher. Flux run  passed the static checks
+when it owns the teacher. Flux run `f6bnzRxwG2B` passed the static checks
 and compile checks. It passed 59 tests and skipped the same CUDA-only test.
 The logs are under `/mnt/shared/flux-jobs/pq5774-hessian-final-cpu-n6yLMqsi`
 and `/mnt/shared/flux-jobs/pq5774-hessian-capture-gate-nwimPmlR`.
