@@ -133,6 +133,15 @@ def fit_fixture(tmp_path, monkeypatch, case, width):
     return teacher, fit, calibration
 
 
+def load_hessian_descriptors(monkeypatch):
+    load = torch.load
+    def load_held(path, **kwargs):
+        with os.fdopen(os.dup(int(path.removeprefix("/proc/self/fd/"))), "rb") as handle:
+            return load(handle, **dict(kwargs, mmap=False))
+    monkeypatch.setattr(torch, "load", load_held)
+    return load
+
+
 @pytest.mark.parametrize("width", [1, 2])
 def test_published_fit_reference(tmp_path, monkeypatch, width):
     from tessera.export import ActivationSource
@@ -162,11 +171,7 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
                 rows[f"model.language_model.layers.{layer}.{expert}.{role}"] = selected * factor
     expected = {k: sum(torch.outer(row, row) for row in data) for k, data in rows.items()}
     # Use the authenticated open file directly on fleet hosts. Tessera normally reopens it through procfs for mmap.
-    load = torch.load
-    def load_held(path, **kwargs):
-        with os.fdopen(os.dup(int(path.removeprefix("/proc/self/fd/"))), "rb") as handle:
-            return load(handle, **dict(kwargs, mmap=False))
-    monkeypatch.setattr(torch, "load", load_held)
+    load = load_hessian_descriptors(monkeypatch)
     with open_hessian_reference(ref) as owner:
         assert set(owner) == rows.keys()
         for name, gram in expected.items():
@@ -288,27 +293,33 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
     zeros = {f"model.language_model.layers.{layer}.1.{role}" for layer in range(2)
              for role in ("gate_proj", "up_proj", "down_proj")}
     assert {name for name, count in census["counts"].items() if count == 0} == zeros
+    load = load_hessian_descriptors(monkeypatch)
     with stage.cache.open_hessian_reference(out / "hessian_capture.references.json") as owner:
         for name in zeros:
             path = out / manifest["entries"][name]["path"]
-            payload = torch.load(path, weights_only=True)
+            payload = load(path, weights_only=True)
             x, h = stage.cache._validate_tensors(name, payload, census, 2)
             assert x.shape == (0, 2) and x.dtype == torch.float32
             assert torch.equal(h, torch.zeros(2, 2)) and payload["max_abs"] == 0.0
+            assert torch.equal(owner[name], h)
             assert torch.equal(regularize_hessian(h, count=owner.counts[name]), 1.025 * torch.eye(2))
 
 
-def test_native_layer_replay_matches_llama():
-    from transformers import LlamaConfig, LlamaForCausalLM
+@pytest.mark.parametrize("model_type", ["llama", "qwen3", "lfm2"])
+def test_native_layer_replay_matches_full_forward(model_type):
+    from transformers import AutoConfig, AutoModelForCausalLM
     from prismaquant.model_profiles import profile_from_model
 
+    options = (dict(layer_types=["conv", "full_attention"], block_ff_dim=32)
+               if model_type == "lfm2" else dict(intermediate_size=32, head_dim=8))
+    config = AutoConfig.for_model(model_type, vocab_size=32, hidden_size=16,
+        num_attention_heads=2, num_key_value_heads=1, num_hidden_layers=2, **options)
     with torch.random.fork_rng():
         torch.manual_seed(164)
-        model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16, intermediate_size=32,
-            num_attention_heads=2, num_key_value_heads=1, num_hidden_layers=2)).eval()
+        model = AutoModelForCausalLM.from_config(config).eval()
     fit = torch.tensor([[0, 2, 1], [3, 0, 1]])
-    roster = {i: [(dict([(f"q{i}", layer.self_attn.q_proj)]), None)]
-              for i, layer in enumerate(model.model.layers)}
+    roster = {i: [({f"projection{i}": layer.self_attn.q_proj if hasattr(layer, "self_attn")
+                    else layer.conv.in_proj}, None)] for i, layer in enumerate(model.model.layers)}
     roster["lm_head"] = [({"lm_head": model.lm_head}, None)]
     guard = SimpleNamespace(check=lambda *_, **__: None)
     baseline = stage._fit_chunk(model, fit, list(roster.values()), {}, 2, guard)

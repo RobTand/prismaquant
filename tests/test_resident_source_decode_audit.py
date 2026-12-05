@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import os
 import sys
+from threading import Event
 
 import pytest
 import torch
@@ -48,6 +49,26 @@ def test_real_resident_native_source_values_and_requested_semantics(tmp_path, mo
     model = _load(root, tmp_path, guard, dtype=dtype, requires_grad=requires_grad)
     _check_values(model, expected, dtype, requires_grad)
     assert guard.last["label"] == "resident_source:complete"
+
+
+def test_resident_lookahead_overlaps_verified_layer_reads(tmp_path, monkeypatch):
+    root, expected = _source(tmp_path)
+    guard = _cpu_guard(tmp_path, monkeypatch)
+    successor_started = Event()
+    read = owner.StreamingContext._prefetch_worker
+
+    def observe_read(context, layer):
+        if layer == 0:
+            assert successor_started.wait(30), "successor read did not overlap layer zero"
+        elif layer == 1:
+            successor_started.set()
+        return read(context, layer)
+
+    monkeypatch.setattr(owner.StreamingContext, "_prefetch_worker", observe_read)
+    model = owner.load_resident_source_model(str(root), device="cpu", dtype=torch.bfloat16,
+        offload_folder=str(tmp_path / "offload"), resource_check=guard.check,
+        attn_implementation="eager", prefetch_headroom=guard.headroom_bytes)
+    _check_values(model, expected, torch.bfloat16, False)
 
 
 @pytest.mark.parametrize("native,tied", [(False, False), (True, True)], ids=["bf16_source", "tied_head"])

@@ -190,7 +190,8 @@ def campaign_capture_guard(device):
     return guard
 
 
-def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None):
+def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None,
+                   prefetch_headroom=None):
     require_spark_host()
     import os
     import torch
@@ -231,6 +232,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
             offload_folder=str(output / "source"), resource_check=resource_check or campaign_capture_guard(target).check,
             source_authentication=source_authentication,
             replica_binding=shared["row_binding"] if shared and source_authentication is not None else None,
+            prefetch_headroom=prefetch_headroom,
             attn_implementation="eager").eval().requires_grad_(False)
     if shared:
         from .row_embedding import RowEmbedding

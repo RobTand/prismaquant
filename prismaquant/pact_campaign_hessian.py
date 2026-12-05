@@ -485,7 +485,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
           cache.CaptureSourceAuthentication.recording(source, producer, resource_check=guard.check,
                                                       release_read_pages=True) as owner):
         model, profile, _ = native_teacher(plan, spec, base, output, device=device, source_authentication=owner,
-                                           resource_check=guard.check)
+            resource_check=guard.check, prefetch_headroom=(
+                lambda: min(guard.headroom_bytes(), guard.device_headroom_bytes())) if fit.is_cuda else None)
         receipt = owner.authenticate_complete_source()
         source_files = {row["name"]: row["sha256"] for row in receipt["verified_files"]}
         require_hessian_source(plan, expected, source_files)

@@ -1,6 +1,7 @@
 """Read the requested embedding rows from immutable safetensors files."""
 from bisect import bisect_right
 from collections import defaultdict
+from concurrent.futures import wait
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import torch
 from torch import nn
 
 from .file_identity import file_stat_signature
+from .io_engine import ENGINE
 from .mapped_weights import DescriptorShardReader
 from .residency_shard_reader import _pread_into
 
@@ -59,7 +61,7 @@ class RowEmbedding(nn.Module):
                 spans[-1] = (spans[-1][0], i + 1, spans[-1][2])
             else:
                 spans.append((i, i + 1, offset))
-        for (path, signature), requests in reads.items():
+        def read_shard(path, signature, requests):
             with open(path, "rb", buffering=0) as source:
                 fd = source.fileno()
                 if file_stat_signature(os.fstat(fd)) != signature:
@@ -69,6 +71,14 @@ class RowEmbedding(nn.Module):
                     _pread_into(fd, payload[begin * row_bytes:end * row_bytes], offset)
                 if file_stat_signature(os.fstat(fd)) != signature:
                     raise RuntimeError(f"embedding shard changed during lookup: {path}")
+        if len(reads) > 1 and ENGINE.width > 1:
+            jobs = [ENGINE.submit(read_shard, *binding, requests) for binding, requests in reads.items()]
+            wait(jobs)
+            for job in jobs:
+                job.result()
+        else:
+            for binding, requests in reads.items():
+                read_shard(*binding, requests)
         return rows.to(ids.device, self.weight.dtype)[inverse.to(ids.device)]
 
 
