@@ -233,3 +233,105 @@ def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reaso
     assert not out.exists()
     if case in ("corrupt", "disk"):
         assert teacher.calls == 0
+
+
+def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path, monkeypatch):
+    import sys
+    from prismaquant import row_embedding
+    from prismaquant.row_embedding import RowEmbedding
+
+    shard = tmp_path / "ngram.safetensors"
+    table = torch.arange(2048 * 128, dtype=torch.bfloat16).reshape(2048, 128)
+    shard.write_bytes(save({"ngram.shard_0.weight": table}))
+    cfg = SimpleNamespace(text_config=SimpleNamespace(
+        vocab_size=32, hidden_size=2048, ple_embed_dim=2048, heads_per_ngram=8, ngram_size=3,
+    ))
+
+    class _BaselineHeadTeacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config, self.lm_head = cfg, torch.nn.Linear(2048, 32, bias=False)
+
+        def forward(self, input_ids, use_cache=False):
+            return SimpleNamespace(logits=self.lm_head(torch.zeros((*input_ids.shape, 2048))))
+
+    class _Qwen4HeadTeacher(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config, self.calls = cfg, 0
+            self.ngram = RowEmbedding((2048, 128), [(shard, "ngram.shard_0.weight")], device="cpu", dtype=torch.bfloat16)
+            self.lm_head = torch.nn.Linear(2048, 32, bias=False)
+
+        def forward(self, input_ids, use_cache=False):
+            self.calls += 1
+            # Spaced even row IDs (0, 2, ..., 2046) force 1,024 separate scattered pread spans.
+            ids = ((input_ids.reshape(-1, 1) * 16 + torch.arange(16, dtype=torch.long)) * 2).reshape(*input_ids.shape, 16)
+            return SimpleNamespace(logits=self.lm_head(self.ngram(ids).reshape(*input_ids.shape, 2048).float()))
+
+    class _SimulatedCudaFit:
+        is_cuda = True
+        def __init__(self, tensor):
+            self._t, self.shape = tensor, tensor.shape
+        def __iter__(self):
+            return iter(self._t)
+
+    def run_recording(model, fit_obj):
+        recorded = []
+        def check(label, *, reserve_bytes=0, reserve_device_bytes=0):
+            recorded.append((label, reserve_bytes, reserve_device_bytes))
+        check.separates_cpu_and_device_reservations = True
+        return stage._fit_chunk(model, fit_obj, [[({"lm_head": model.lm_head}, None)]], {}, 1, SimpleNamespace(check=check)), recorded
+
+    pread_calls, real_pread = [], row_embedding._pread_into
+    monkeypatch.setattr(row_embedding, "_pread_into",
+                        lambda fd, buf, off: (pread_calls.append((len(buf), off)), real_pread(fd, buf, off))[1])
+
+    fit = _SimulatedCudaFit(torch.arange(64, dtype=torch.long).reshape(1, 64))
+    _, base_recorded = run_recording(_BaselineHeadTeacher(), fit)
+    assert len(base_recorded) == 1
+    _, base_cpu, base_device = base_recorded[0]
+    assert base_cpu == 4 * 2048 * 1
+
+    teacher = _Qwen4HeadTeacher()
+    grams, row_recorded = run_recording(teacher, fit)
+    assert ("lm_head",) in grams and grams[("lm_head",)].count == 64 and teacher.calls == 1
+    assert len(pread_calls) == 1024 and len(row_recorded) == 1
+    label, row_cpu, row_device = row_recorded[0]
+    assert label == "before fit Hessian pass"
+
+    ids_count = 64 * 3 * 8
+    unique_rows = min(2048, ids_count)
+    scattered = [(i, i + 1, i * 512) for i in range(unique_rows)]
+    unique_list = list(range(unique_rows))
+    measured_span_bytes = (
+        sys.getsizeof(scattered) + sum(sys.getsizeof(t) + sum(sys.getsizeof(v) for v in t) for t in scattered)
+        + sys.getsizeof(unique_list) + sum(sys.getsizeof(v) for v in unique_list)
+    )
+    expected_cpu_tensors = unique_rows * 128 * 2 + (2 * ids_count + unique_rows) * 8
+    expected_device_extra = (unique_rows + ids_count) * 128 * 2 + ids_count * 8
+    assert row_cpu - base_cpu >= expected_cpu_tensors + measured_span_bytes
+    assert row_device - base_device >= expected_device_extra
+
+    # Repeated-row table (num_embeddings=2): exact torch.unique sort + host unique-index peak.
+    small_shard = tmp_path / "ngram_small.safetensors"
+    small_shard.write_bytes(save({"ngram.shard_0.weight": table[:2].contiguous()}))
+    small_teacher = _Qwen4HeadTeacher()
+    small_teacher.ngram = RowEmbedding((2, 128), [(small_shard, "ngram.shard_0.weight")], device="cpu", dtype=torch.bfloat16)
+    small_teacher.forward = lambda input_ids, use_cache=False: SimpleNamespace(logits=small_teacher.lm_head(
+        small_teacher.ngram((input_ids.reshape(-1, 1) % 2).expand(-1, 16).reshape(*input_ids.shape, 16)
+                            ).reshape(*input_ids.shape, 2048).float()
+    ))
+    _, small_recorded = run_recording(small_teacher, fit)
+    _, small_cpu, small_device = small_recorded[0]
+    assert small_cpu - base_cpu == 5 * ids_count * 8 + 2 * 8
+    assert small_device - base_device == (2 + ids_count) * 128 * 2 + ids_count * 8
+
+    def refuse_tight_cpu(label, *, reserve_bytes=0, reserve_device_bytes=0):
+        if reserve_bytes >= base_cpu + expected_cpu_tensors + measured_span_bytes:
+            raise RuntimeError("capture CPU memory refusal")
+
+    refuse_tight_cpu.separates_cpu_and_device_reservations = True
+    teacher.calls = 0
+    with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
+        stage._fit_chunk(teacher, fit, [[({"lm_head": teacher.lm_head}, None)]], {}, 1, SimpleNamespace(check=refuse_tight_cpu))
+    assert teacher.calls == 0

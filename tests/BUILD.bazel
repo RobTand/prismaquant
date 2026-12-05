@@ -8356,6 +8356,7 @@ pq_py_library(
         "//:prismaquant/commingling_receipt",
         "//:prismaquant/container_runtime_identity",
         "//:prismaquant/digests",
+        "//:prismaquant/fla_config_pin",
         "//:prismaquant/footprint",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/lane_eligibility",
@@ -8368,6 +8369,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_campaign_control",
         "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/pact_campaign_hessian",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_jobs",
         "//:prismaquant/pact_campaign_offload",
@@ -8383,8 +8385,10 @@ pq_py_library(
         "//:prismaquant/pact_v2_promotion",
         "//:prismaquant/pact_v2_schedule_builder",
         "//:prismaquant/select_validated_frontier",
+        "//:prismaquant/sensitivity_probe",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/streaming_model",
+        "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_contract_resource",
         "//:prismaquant/tessera_export_lane",
         "//:prismaquant/tessera_formats",
@@ -12342,6 +12346,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/fla_config_pin",
+        "@pq_pip//pytest",
     ],
 )
 
@@ -27351,6 +27356,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_hessian",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/row_embedding",
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_calibration_cache",
         "//:prismaquant/tessera_export_lane",

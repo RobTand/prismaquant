@@ -6167,6 +6167,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_probe",
+        ":prismaquant/row_embedding",
         ":prismaquant/source_read_plan",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/streaming_initialization",
@@ -6776,6 +6777,10 @@ pq_py_library(
 pq_py_library(
     name = "prismaquant/fla_config_pin",
     srcs = [
+        "prismaquant/fla_config_pin.py",
+    ],
+    data = [
+        ":files/prismaquant/fla_configs",
         "prismaquant/fla_config_pin.py",
     ],
     deps = [
@@ -8966,7 +8971,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/campaign_container_spec",
         ":prismaquant/digests",
+        ":prismaquant/fla_config_pin",
         ":prismaquant/pact_campaign_hessian",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_jobs",

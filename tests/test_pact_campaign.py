@@ -7,6 +7,8 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
+from weakref import ref as weakref
 
 import pytest
 import torch
@@ -440,6 +442,27 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
     refused["container"]["mounts"].append(dict(source=str(model), target=target+"/extra", readonly=True))
     with pytest.raises(RuntimeError, match="overlaps"):
         command(refused)
+    refused_cache = deepcopy(launch)
+    refused_cache["container"]["mounts"].append(dict(source=str(model), target="/run/prismaquant/kernel-cache/x", readonly=True))
+    with pytest.raises(RuntimeError, match="overlaps"):
+        command(refused_cache)
+    cache_host = tmp_path / "host-kcache"
+    cache_host.mkdir()
+    argv_with_cache = podman_command(
+        launch, row["argv"][6:], cwd=str(cwd), image_id="sha256:"+"a"*64,
+        admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
+        cidfile=tmp_path/"cid", pact_kernel_cache_dir=cache_host,
+    )
+    assert f"type=bind,src={cache_host},dst=/run/prismaquant/kernel-cache" in argv_with_cache
+    assert "TRITON_CACHE_DIR=/run/prismaquant/kernel-cache/triton" in argv_with_cache
+    assert "TORCHINDUCTOR_CACHE_DIR=/run/prismaquant/kernel-cache/inductor" in argv_with_cache
+    assert "FLASHINFER_WORKSPACE_BASE=/run/prismaquant/kernel-cache/flashinfer" in argv_with_cache
+    from tools.tessera_campaign_container import _cleanup_pact_kernel_cache, _container_never_created
+    for rc in (0, -15, None):
+        rec = {"removed": False, "cleanup_errors": [], "creation_returncode": rc, "cid": None}
+        assert not _container_never_created(True, rec, tmp_path / "missing.cid")
+    _cleanup_pact_kernel_cache(cache_host, rec)
+    assert cache_host.exists() and any("removal was not confirmed" in e for e in rec["cleanup_errors"])
     if producer:
         exporter = root / "tessera/export.py"
         original = exporter.read_bytes()
@@ -2052,6 +2075,8 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
             launch = campaign_json(argv[4].encode())
             assert launch["checkout_mount"] == dict(source=str(checkout), target="/workspace", readonly=True, commit=commit)
             assert launch["env"]["PYTHONPATH"] == "/workspace" and argv[5] == "--"
+            assert launch["env"]["FLA_CACHE_MODE"] == "strict"
+            assert "FLA_CONFIG_DIR" not in launch["env"]
             argv = argv[6:]
         else:
             assert row["gpus"] == 0
@@ -3043,3 +3068,514 @@ def test_stage3_budget_matches_each_rank():
     assert [p["matched_point_id"] for p in _matched_resident_budgets(source, target)] == ["balanced", "skewed"]
     with pytest.raises(ValueError, match="rank counts differ"):
         _matched_resident_budgets(source, frontier(("single", [80], 1)))
+
+
+def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monkeypatch, capsys):
+    import os
+    import socket
+    import tempfile
+    from prismaquant import pact_campaign
+    from prismaquant.sensitivity_probe import _prismaquant_temp_parent
+
+    readonly_cwd = tmp_path / "ro-workspace"
+    readonly_cwd.mkdir()
+    readonly_cwd.chmod(0o555)
+    no_search_home = tmp_path / "home-0600"
+    no_search_home.mkdir()
+    no_search_home.chmod(0o600)
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text("{}")
+    deep_parent = tmp_path / ("campaign-long-prefix-" * 3)
+    out_dir = deep_parent / "plan-stage"
+    observed = {}
+    scratch_keys = (
+        "PRISMAQUANT_TMPDIR", "TMPDIR", "XDG_CACHE_HOME", "HF_HOME",
+        "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "VLLM_CACHE_ROOT",
+        "FLASHINFER_WORKSPACE_BASE",
+    )
+    primed_dir = tmp_path / "primed-before"
+    primed_dir.mkdir()
+    real_access = os.access
+    try:
+        monkeypatch.chdir(readonly_cwd)
+        for key in (*scratch_keys, "VLLM_RPC_BASE_PATH"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("HOME", str(no_search_home))
+        monkeypatch.setattr(tempfile, "tempdir", str(primed_dir))
+        if os.geteuid() == 0:
+            # Root ignores mode 0600 search bits; simulate an unprivileged write-only dir.
+            monkeypatch.setattr(
+                os,
+                "access",
+                lambda p, mode: (False if mode & os.X_OK else True)
+                if Path(p) == no_search_home
+                else real_access(p, mode),
+            )
+
+        def fake_plan(_spec, _base, staged):
+            observed["temp_parent"] = _prismaquant_temp_parent()
+            observed["gettempdir"] = Path(tempfile.gettempdir())
+            with tempfile.NamedTemporaryFile() as handle:
+                observed["named_temp"] = Path(handle.name)
+            observed["env"] = {key: os.environ.get(key) for key in (*scratch_keys, "VLLM_RPC_BASE_PATH", "HOME")}
+            (staged / "ok.txt").write_text("ok")
+
+        monkeypatch.setattr(pact_campaign, "build_campaign_plan", fake_plan)
+        pact_campaign.main(["plan", str(spec_path), str(out_dir)])
+
+        assert (out_dir / "ok.txt").read_text() == "ok"
+        assert list(readonly_cwd.iterdir()) == []
+        assert list(out_dir.iterdir()) == [out_dir / "ok.txt"]
+        assert observed["temp_parent"].is_relative_to(out_dir.parent)
+        assert observed["gettempdir"] == observed["temp_parent"]
+        assert observed["named_temp"].is_relative_to(out_dir.parent)
+        assert observed["env"]["VLLM_RPC_BASE_PATH"] is None
+        assert not observed["temp_parent"].exists()
+        for key in (*scratch_keys, "HOME"):
+            value = observed["env"][key]
+            assert value is not None and Path(value).is_relative_to(out_dir.parent)
+            assert not Path(value).exists()
+        for key in (*scratch_keys, "VLLM_RPC_BASE_PATH"):
+            assert key not in os.environ
+        assert os.environ["HOME"] == str(no_search_home)
+        assert tempfile.tempdir == str(primed_dir)
+        with tempfile.NamedTemporaryFile() as after:
+            assert Path(after.name).parent == primed_dir
+
+        # vLLM serving stages (stage2/stage4) bind a short private AF_UNIX RPC dir under /tmp.
+        rpc_observed = {}
+
+        def fake_runtime(_argv, inputs):
+            rpc_dir = Path(os.environ["VLLM_RPC_BASE_PATH"])
+            rpc_path = rpc_dir / ("u" * 36)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.bind(str(rpc_path))
+                rpc_observed["rpc_len"] = len(str(rpc_path).encode())
+            rpc_path.unlink()
+            rpc_observed["rpc_dir"] = rpc_dir
+            (Path(inputs["output"]) / "served.txt").write_text("ok")
+
+        monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+        monkeypatch.setattr(pact_campaign, "runtime_command", fake_runtime)
+        pact_campaign.main(["stage2", str(spec_path), str(deep_parent / "stage2-uniform_bf16")])
+        assert rpc_observed["rpc_len"] < 100
+        assert not rpc_observed["rpc_dir"].exists()
+        assert "VLLM_RPC_BASE_PATH" not in os.environ
+
+        # Capture stages resolve runtime-scoped FLA_CONFIG_DIR under FLA_CACHE_MODE=strict without
+        # masking stage errors on staging cleanup failures, while surfacing cleanup failures on success.
+        import shutil as _shutil
+        from prismaquant import fla_config_pin, pact_campaign_hessian
+        fla_seen = {}
+        leftovers = []
+
+        def fake_capture_hessians(_spec, _base, _staged, *, final_output):
+            fla_seen["dir"] = os.environ.get("FLA_CONFIG_DIR")
+            raise ValueError("sentinel capture failure")
+
+        monkeypatch.setenv("FLA_CACHE_MODE", "strict")
+        monkeypatch.delenv("FLA_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(fla_config_pin, "installed_triton_version", lambda: "3.8.0")
+        monkeypatch.setattr(pact_campaign_hessian, "capture_hessians", fake_capture_hessians)
+        real_rmtree = _shutil.rmtree
+
+        def failing_rmtree(path, *a, **kw):
+            leftovers.append(Path(path))
+            raise OSError(16, "Device or resource busy", str(path))
+
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", failing_rmtree)
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-fail")])
+        stderr = capsys.readouterr().err
+        assert err.value.code == 2 and "sentinel capture failure" in stderr
+        assert str(leftovers[-1]) in stderr
+        assert Path(fla_seen["dir"]).name == "gb10-triton-3.8"
+        assert "FLA_CONFIG_DIR" not in os.environ
+        # Empty inherited FLA_CONFIG_DIR is restored verbatim; mismatched dir or unknown Triton minor fails closed.
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", real_rmtree)
+        monkeypatch.setenv("FLA_CONFIG_DIR", "")
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-empty-env")])
+        assert err.value.code == 2 and os.environ.get("FLA_CONFIG_DIR") == ""
+        monkeypatch.setenv("FLA_CONFIG_DIR", str(Path(fla_seen["dir"]).parent / "gb10"))
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-mismatch")])
+        assert err.value.code == 2 and "does not match installed Triton" in capsys.readouterr().err
+        monkeypatch.delenv("FLA_CONFIG_DIR")
+        monkeypatch.setattr(fla_config_pin, "installed_triton_version", lambda: "3.9.0")
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-unknown")])
+        assert err.value.code == 2 and "no pinned GB10 FLA config set" in capsys.readouterr().err
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", failing_rmtree)
+
+        # On a successful CPU plan, staging cleanup EBUSY surfaces loudly instead of returning 0 silently.
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["plan", str(spec_path), str(deep_parent / "plan-ebusy")])
+        stderr = capsys.readouterr().err
+        assert err.value.code == 2 and "Device or resource busy" in stderr and str(leftovers[-1]) in stderr
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", real_rmtree)
+        monkeypatch.delenv("FLA_CACHE_MODE", raising=False)
+        for p in leftovers:
+            real_rmtree(p, ignore_errors=True)
+
+        # Caller-supplied TMPDIR alone is preserved for model staging without PRISMAQUANT_TMPDIR override.
+        caller_tmp = tmp_path / "caller-tmp"
+        caller_tmp.mkdir()
+        writable_home = tmp_path / "caller-home"
+        writable_home.mkdir()
+        monkeypatch.setenv("TMPDIR", str(caller_tmp))
+        monkeypatch.setenv("HOME", str(writable_home))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        observed.clear()
+        pact_campaign.main(["plan", str(spec_path), str(deep_parent / "stage2-caller")])
+        assert observed["temp_parent"] == caller_tmp
+        assert observed["env"]["PRISMAQUANT_TMPDIR"] is None
+        assert observed["env"]["TMPDIR"] == str(caller_tmp)
+        assert observed["env"]["HOME"] == str(writable_home)
+        with tempfile.NamedTemporaryFile() as after:
+            assert Path(after.name).parent == caller_tmp
+    finally:
+        readonly_cwd.chmod(0o755)
+        no_search_home.chmod(0o755)
+
+
+def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, monkeypatch):
+    import math
+    from prismaquant import memory_management
+    from prismaquant.pact_campaign_probe import _reserve_stage1, campaign_capture_guard
+
+    cgroup = tmp_path / "cgroup"
+    (cgroup / "job").mkdir(parents=True)
+    # Match Spark GB10 75% per-job cgroup cap (90.375 GiB) on a 120.5 GiB UMA box.
+    gb10_total = 129_386_000_000
+    (cgroup / "job" / "memory.max").write_text(str(97_039_495_168))
+    (cgroup / "job" / "memory.current").write_text(str(2_740_363_264))
+    (cgroup / "job" / "memory.stat").write_text(
+        "anon 2342641664\nfile 397721600\nshmem 0\nfile_dirty 0\nfile_writeback 0\n"
+    )
+    membership = tmp_path / "proc-cgroup"
+    membership.write_text("0::/job\n")
+
+    real_guard = memory_management.CaptureMemoryGuard
+
+    class _BoundGuard(real_guard):
+        def __init__(self, dev, *a, **kw):
+            super().__init__(dev, *a, cgroup_root=cgroup, membership=membership, **kw)
+
+    monkeypatch.setattr(memory_management, "CaptureMemoryGuard", _BoundGuard)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(total_memory=gb10_total))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev: 2_100_000_000)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    allocator_state = {"fractions": {0: 1.0}, "set_calls": []}
+
+    def get_fraction(device=None):
+        if isinstance(device, bool) or not isinstance(device, int):
+            raise ValueError(f"Expected integer device index, got {device!r}")
+        return allocator_state["fractions"][device]
+
+    def set_fraction(fraction, device=None):
+        if isinstance(device, bool) or not isinstance(device, int):
+            raise ValueError(f"Expected integer device index, got {device!r}")
+        allocator_state["fractions"][device] = fraction
+        allocator_state["set_calls"].append((device, fraction))
+
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", get_fraction)
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", set_fraction)
+
+    avail = [118_000_000_000]
+    monkeypatch.setattr(memory_management, "_host_memory_info", lambda: (avail[0], gb10_total))
+
+    cpu_guard = campaign_capture_guard("cpu")
+    assert not cpu_guard.separate_reservations and cpu_guard.device_bytes is None
+    assert allocator_state["set_calls"] == []
+
+    cuda_guard = campaign_capture_guard("cuda")
+    expected_device = gb10_total - max(
+        memory_management.DEFAULT_HOST_FLOOR_BYTES + real_guard.MARGIN_BYTES,
+        gb10_total // 8,
+    )
+    assert cuda_guard.separate_reservations and cuda_guard.device_bytes == expected_device
+    assert allocator_state["set_calls"] == [(0, pytest.approx(expected_device / gb10_total))]
+    # Admits Qwen4-35B-A3B layer-0 split reservation (7.0 GB CPU + 80.2 GB GPU) cleanly.
+    memory_management.reserve_allocation(
+        cuda_guard.check, "resident_source:before_layer:0", cpu_bytes=7_000_000_000, device_bytes=80_200_000_000
+    )
+    cuda_guard_dev = campaign_capture_guard("cuda")
+    with pytest.raises(RuntimeError, match="capture device memory refusal"):
+        memory_management.reserve_allocation(
+            cuda_guard_dev.check, "too-much-gpu", cpu_bytes=1_000_000, device_bytes=expected_device
+        )
+    avail[0] = 60_000_000_000
+    cuda_guard_low = campaign_capture_guard("cuda")
+    with pytest.raises(RuntimeError, match="capture physical memory refusal"):
+        memory_management.reserve_allocation(
+            cuda_guard_low.check, "too-low-host", cpu_bytes=7_000_000_000, device_bytes=80_200_000_000
+        )
+    # Preserves a tighter existing allocator fraction without widening it.
+    avail[0] = 118_000_000_000
+    allocator_state["fractions"][0] = 0.5
+    allocator_state["set_calls"].clear()
+    tighter_guard = campaign_capture_guard("cuda")
+    assert tighter_guard.device_bytes == math.floor(0.5 * gb10_total)
+    assert allocator_state["fractions"][0] == 0.5
+    assert allocator_state["set_calls"] == []
+    # Tightens a looser existing allocator fraction down to expected_device.
+    allocator_state["fractions"][0] = 0.95
+    looser_guard = campaign_capture_guard("cuda")
+    assert looser_guard.device_bytes == expected_device
+    assert allocator_state["set_calls"] == [(0, pytest.approx(expected_device / gb10_total))]
+
+    weight = torch.empty((248320, 2048), device="meta", dtype=torch.bfloat16)
+    roster = [(None, {"module": "lm_head"}, ["lm_head"], ["bf16"])]
+    workspace = (roster, [{"lm_head": weight}], {"lm_head"}, None, SimpleNamespace(device=torch.device("cuda")), {}, {}, {})
+    _reserve_stage1(looser_guard, *workspace)
+    assert looser_guard.last["future_allocation_bytes"] >= 1_017_118_720
+    (cgroup / "job/memory.max").write_text(str(2_342_641_664 + real_guard.MARGIN_BYTES + (2 << 20)))
+    with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
+        _reserve_stage1(looser_guard, *workspace)
+
+
+@pytest.mark.parametrize("width, wires", [(2, mode) for mode in ("local", "symlink", "absolute")]
+                         + [(width, "local") for width in ("omitted", None, 0, -1, True, "2")])
+def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
+    model, outside = tmp_path / "model", tmp_path / "external"
+    external, work = outside / "producer", (outside if wires == "symlink" else tmp_path) / "work"
+    model.mkdir()
+    work.mkdir(parents=True)
+    dense, moe, fixed, head = "model.layers.0.dense", "model.layers.2.experts", "model.layers.1.fixed", "lm_head"
+    expert_units = {f"{moe}.{i}.{role}": dict(expert=i) for i in range(2) for role in ("gate", "up")}
+    blocks = [dict(module=dense, layer_index=0, members=[dense]), dict(module=moe, layer_index=2, members=list(expert_units))]
+    topo = put("topo", dict(blocks=blocks, fixed_wire_manifest=dict.fromkeys((fixed, head), BF + "_R1024")))
+    plan = put("plan", dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1, shared_files={},
+                            stacks={moe: {}}, expert_units=expert_units, source_keys={head: "lm_head.weight"},
+                            fixed_members={name: [name] for name in (fixed, head)}))
+    bounds = [(dense, 0, 1), (moe, 0, 2), (moe, 2, 4), (head, 0, 1), (fixed, 0, 1)]
+    parts = []
+    for block, start, end in bounds:
+        entry = work / f"wire-{block}-{start}-{end}"
+        root = entry if wires == "local" else external / entry.name / "output"
+        identity = dict(block=block, start=start, end=end)
+        ref = write(root, "wire-shard.json", codec.encoded(dict(inputs=identity)))
+        absolute = ref | dict(path=str(root / ref["path"]))
+        write(entry if wires == "absolute" else root, "wire-shard.pin.json",
+              codec.encoded(absolute if wires == "absolute" else ref))
+        if wires == "symlink":
+            entry.symlink_to(root, target_is_directory=True)
+        parts.append(identity | dict(wire_shard=absolute))
+    out = (tmp_path if wires == "local" else external) / "jobs"
+    cache = {"source_digest_cache": str(outside / "cache")} if wires == "absolute" else {}
+    spec = dict(stage="stage1", image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement=cache,
+                work_dir=str(work), experts_per_shard=1)
+    if width != "omitted":
+        spec["layers_per_shard"] = width
+    if width not in ("omitted", 2):
+        with pytest.raises(ValueError, match="invalid layers_per_shard"):
+            jobs(spec, tmp_path, out, out)
+        assert not out.exists()
+        return
+    jobs(spec, tmp_path, out, out)
+    rows = campaign_json((out / "jobs.json").read_bytes())
+    payloads = [read_pin(out, row["spec"]) for row in rows]
+    if width == "omitted":
+        assert [row["name"] for row in rows] == [f"b2-{b}-{s}-{e}" for b, s, e in bounds]
+        assert [{k: payload[k] for k in part} for payload, part in zip(payloads, parts, strict=True)] == parts
+        return
+    assert [p["shards"] for p in payloads] == [[parts[0], parts[4]], parts[1:4]]
+    assert [row["name"] for row in rows] == ["b2-chunk-0-l0-1", "b2-chunk-1-l2-3"]
+    expected = {work: True, work / "b2-bundles": False} | ({external: True} if wires != "local" else {})
+    expected.update((Path(path), False) for path in cache.values())
+    for row, payload in zip(rows, payloads, strict=True):
+        assert not parts[0].keys() & payload.keys()
+        mounts = campaign_json(row["argv"][4].encode())["container"]["mounts"]
+        assert row["argv"][-1] == str(work / "b2-bundles" / row["name"])
+        assert {Path(m["target"]): (m["source"], m["readonly"]) for m in mounts
+                if Path(m["target"]).is_relative_to(work) or Path(m["target"]).is_relative_to(outside)} == {
+                    path: (str(path), ro) for path, ro in expected.items()}
+
+
+@pytest.fixture
+def stage1_bundle(tmp_path, monkeypatch, put):
+    from tessera.export import encode_linear_planes, served_recipe
+    from tessera.fixture_build import fixture_build
+    from tessera.tensor_digest import tensor_identity
+    from prismaquant import memory_management as memory, pact_campaign_probe as probe
+    from prismaquant.pact_campaign_wire import shard_roster
+    from prismaquant.tensor_digests import token_ids_int32_sha256
+    from prismaquant.tessera_formats import get_tessera_family
+
+    class Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up = torch.nn.Parameter(torch.randn(2, 64, 32, dtype=torch.bfloat16) / 8)
+
+        def forward(self, x, ids, weights):
+            out = torch.zeros_like(x)
+            for expert in range(2):
+                mask = ids[:, 0] == expert
+                if mask.any():
+                    gate, up = torch.nn.functional.linear(x[mask], self.gate_up[expert]).chunk(2, -1)
+                    out[mask] = gate + up
+            return x + out * weights
+
+    ids, forwards = torch.tensor([[0, 1, 0], [2, 4, 6]]), []
+    class Teacher(torch.nn.Module):
+        config = SimpleNamespace(vocab_size=4096, hidden_size=32, num_hidden_layers=2)
+        def __init__(self):
+            super().__init__()
+            self.emb = torch.nn.Embedding(8, 32, dtype=torch.bfloat16)
+            self.layers = torch.nn.ModuleList([torch.nn.ModuleDict(dict(
+                dense=torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16), experts=Experts())),
+                torch.nn.ModuleDict(dict(experts=Experts(), fixed=torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)))])
+
+        def forward(self, input_ids, use_cache):
+            forwards.append(tuple(input_ids.flatten().tolist()))
+            x = self.layers[0]["dense"](self.emb(input_ids[0]))
+            for i, layer in enumerate(self.layers):
+                route = (input_ids[0, :, None] + i) % 2
+                x = layer["experts"](x, route, torch.full_like(route, 0.5, dtype=x.dtype))
+            logits = self.layers[1]["fixed"](x).unsqueeze(0)
+            return SimpleNamespace(logits=logits.repeat(1, 1, self.config.vocab_size // logits.shape[-1]))
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5774)
+        model = Teacher().requires_grad_(False)
+    profile = SimpleNamespace(live_to_recipe_name=lambda name: name,
+                              packed_expert_parent_for_projection=lambda role: "gate_up",
+                              packed_expert_projection_names=lambda parent: ("gate", "up"))
+    menus = [BF + "_R1024", FP8 + "_R1024@e4m3_per_row_unfloored_t2",
+             FP4 + "_R896@e2m1_group16_ue4m3_dynamic_t2", FP8 + "_R1088@e4m3_per_row_unfloored_t2"]
+    dense, fixed = "layers.0.dense", "layers.1.fixed"
+    blocks = [dict(module=dense, layer_index=0, members=[dense], candidate_formats=[[f, f] for f in menus])]
+    stacks, units, bounds = {}, {}, [(dense, 0, 1)]
+    for i, name in enumerate(("layers.0.experts", "layers.1.experts")):
+        members = [f"{name}.{e}.{r}" for e in range(2) for r in ("gate", "up")]
+        units.update({member: dict(expert=j // 2) for j, member in enumerate(members)})
+        stacks[name] = dict(layer=i)
+        blocks.append(dict(module=name, layer_index=i, members=members, candidate_formats=[[f, f] for f in menus[:3]]))
+        bounds.extend([(name, 0, 2), (name, 2, 4)])
+    topo = dict(blocks=blocks, fixed_wire_manifest={fixed: menus[0]})
+    topo_ref = put("topology.json", topo)
+    plan = dict(topology_sha256=topo_ref["sha256"], fixed_members={fixed: [fixed]}, stacks=stacks,
+                expert_units=units, source_keys={n: n + ".weight" for n in (dense, fixed)})
+    save_file(dict(input_ids=ids), tmp_path / "ids")
+    save_file(probe.capture_routes(model, dict(enumerate(layer["experts"] for layer in model.layers)),
+                                   {"fit": ids}), tmp_path / "routes")
+    spec = dict(plan_inputs=put("plan.json", plan), topology=topo_ref, fit_ids=file_pin(tmp_path / "ids"),
+                source_files=put("source.json", {"teacher": "a" * 64}), image=QWEN4_IMAGE, capture_image=QWEN4_IMAGE,
+                hessian_reference=put("hessian.json", {}), k_probes=2, seed_base=5774,
+                routing_traces=file_pin(tmp_path / "routes"), calibration=put("calibration.json",
+                    dict(fit_ids_sha256=token_ids_int32_sha256(ids), fit_tokens=ids.numel())))
+    spec["gate_ids"] = spec["fit_ids"]
+    spec["route_capture"] = put("route_capture.json", dict(inputs=spec, routing_traces=spec["routing_traces"]))
+    parts = []
+    with fixture_build():
+        for j, (name, start, end) in enumerate([*bounds, (fixed, 0, 1)]):
+            item = dict(block=name, start=start, end=end)
+            block, members, formats = shard_roster(plan, topo, spec | item)
+            weights, _, packed = probe.block_projections(plan, block, members, dict(model.named_modules()), profile)
+            catalog = {}
+            for fmt in formats:
+                family, rung = fmt.split("@")[0].split("_R")
+                grid, q256 = get_tessera_family(family).payload_grid(), int(rung)
+                recipe = served_recipe(grid, q256, "routed_moe" if packed else "dense")
+                catalog[fmt] = {}
+                for k, (unit, w) in enumerate(weights.items()):
+                    filename = f"wire-{j}/{k}-{fmt}"
+                    blob = encode_linear_planes(w.float(), grid=grid, q256=q256, name=unit, body=recipe.body,
+                        span=recipe.span, scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
+                        window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
+                        channel_sigma=recipe.channel_sigma)[0].blob
+                    ref = write(tmp_path, filename, blob)
+                    catalog[fmt][unit] = dict(file=Path(filename).name, blob_sha256=ref["sha256"],
+                        source_wire_sha256=ref["sha256"], blob_bytes=ref["byte_count"], identity=dict(source=tensor_identity(w)))
+            parts.append(item | dict(wire_shard=put(f"wire-{j}/manifest.json", dict(inputs=spec | item, catalog=catalog))))
+    for name, value in {"memory.max": str(16 << 30), "memory.current": "0",
+                        "memory.stat": "anon 0\nfile 0\nshmem 0\nfile_dirty 0\nfile_writeback 0\n",
+                        "membership": "0::/\n"}.items():
+        (tmp_path / name).write_text(value)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+    monkeypatch.setattr(memory, "_host_memory_info", lambda: (32 << 30, 32 << 30))
+    def guard(budget):
+        return memory.CaptureMemoryGuard("cpu", cgroup_root=tmp_path, membership=tmp_path / "membership", device_bytes=budget)
+    teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"])))
+    snapshot = Mock(wraps=probe.pinned_snapshot)
+    monkeypatch.setattr(probe, "require_spark_host", lambda: None)
+    monkeypatch.setattr(probe, "native_teacher", teacher)
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
+    monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
+    return SimpleNamespace(spec=spec, parts=parts, guard=guard, teacher=teacher, snapshot=snapshot,
+                           forwards=forwards, stage=probe.stage1, model=model)
+
+
+def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundle):
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    run = stage1_bundle
+    single, bundled = [], tmp_path / "bundled"
+    for i, part in enumerate(run.parts):
+        out = tmp_path / f"single-{i}"
+        out.mkdir()
+        run.stage(run.spec | part, tmp_path, out, device="cpu")
+        single.append(file_pin(out / "shard.json"))
+    for call in (run.teacher, run.snapshot):
+        call.reset_mock()
+    run.forwards.clear()
+    prior, released = [], []
+    grad = torch.autograd.grad
+    def track_grads(*args, **kwargs):
+        grads = grad(*args, **kwargs)
+        prior.extend(weakref(g) for g in grads)
+        return grads
+    def check_prior(*_):
+        if prior:
+            released.append(all(g() is None for g in prior))
+    monkeypatch.setattr(torch.autograd, "grad", track_grads)
+    bundled.mkdir()
+    with run.model.register_forward_pre_hook(check_prior):
+        run.stage(run.spec | {"shards": run.parts}, tmp_path, bundled, device="cpu")
+    assert released == [True]
+    assert run.teacher.call_count == run.snapshot.call_count == 1
+    assert run.forwards == [(0, 1, 0), (2, 4, 6)]
+    refs = read_pin(bundled, read_pin(bundled, file_pin(bundled / "bundle.pin.json")))["shards"]
+    assert [ref["sha256"] for ref in refs] == [ref["sha256"] for ref in single]
+    expected_counts = [[2], [2, 2], [1, 1], [1, 1], [2, 2]]
+    for i, ref in enumerate(refs):
+        directory = (bundled / ref["path"]).parent
+        manifest = read_pin(bundled, ref)
+        assert read_pin(directory, file_pin(directory / "shard.pin.json"))["sha256"] == ref["sha256"]
+        if i < len(expected_counts):
+            cost = read_pin(directory, manifest["sensitivity"])
+            assert list(cost["sequences_with_gradient"].values()) == expected_counts[i]
+            assert any(cell["b2"] > 0 for menu in cost["per_unit"].values() for cell in menu.values())
+        else:
+            assert "sensitivity" not in manifest
+    flat = [ref | {"path": str(bundled / ref["path"])} for ref in refs]
+    for shards, name in ((single, "joined-single"), (flat, "joined-bundle")):
+        join_stage1(run.spec | {"shards": shards}, tmp_path, tmp_path / name)
+    assert (tmp_path / "joined-single/catalog.json").read_bytes() == (tmp_path / "joined-bundle/catalog.json").read_bytes()
+    fixed = tmp_path / "fixed-only"
+    run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
+    assert run.teacher.call_count == len(run.forwards) == 2
+    assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
+
+
+def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):
+    from prismaquant import pact_campaign_probe, pact_campaign_wire
+
+    run = stage1_bundle
+    spec = run.spec | {"shards": run.parts}
+    out = tmp_path / "refused"
+    out.mkdir()
+    for change, message in ((dict(shards=[]), "empty or invalid Stage 1 shards"),
+                            (dict(shards=[run.parts[0], run.parts[0]]), "overlapping Stage 1 shard members"),
+                            (dict(block=run.parts[0]["block"]), "single shard fields")):
+        with pytest.raises(ValueError, match=message):
+            run.stage(spec | change, tmp_path, out, device="cpu")
+    run.teacher.assert_not_called()
+    monkeypatch.setattr(run.model.config, "vocab_size", 32768)
+    monkeypatch.setattr(pact_campaign_probe, "campaign_capture_guard", lambda device: run.guard(1280 << 10))
+    monkeypatch.setattr(pact_campaign_wire, "scored_wires", lambda *args: pytest.fail("decoded before admission"))
+    with pytest.raises(RuntimeError, match="capture device memory refusal"):
+        run.stage(spec, tmp_path, out, device="cpu")
+    assert not list(out.iterdir())

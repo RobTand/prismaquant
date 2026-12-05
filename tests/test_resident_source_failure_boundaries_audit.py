@@ -271,3 +271,31 @@ def test_factory_owns_its_pool_until_context_return(tmp_path, monkeypatch):
     assert contexts[0].prefetch_pool._shutdown
     assert all(not thread.is_alive() for thread in contexts[0].prefetch_pool._threads)
     assert not _real_parameters(contexts[0].model)
+
+
+def test_resident_source_layer_admission_excludes_finished_head_transient():
+    demand = owner._ResidentSourceDemand(
+        final_bytes={"head": 2_000, "0": 1_000, "1": 800},
+        cpu_transient_bytes=8_000,
+        device_transient_bytes=14_000,
+        tensor_dtypes={},
+        window_cpu_bytes={"head": 8_000, "0": 4_000, "1": 3_200},
+        window_device_bytes={"head": 14_000, "0": 7_000, "1": 5_600},
+    )
+    calls = []
+
+    def split_check(label, *, reserve_bytes=0, reserve_device_bytes=0):
+        calls.append((label, reserve_bytes, reserve_device_bytes))
+
+    split_check.separates_cpu_and_device_reservations = True
+    cuda = torch.device("cuda")
+    demand.admit_payload(split_check, cuda, 2, "resident_source:before_payload")
+    demand.admit(split_check, cuda, 1_800, "resident_source:before_layer:0", windows=("0", "1"))
+    demand.admit(split_check, cuda, 800, "resident_source:before_layer:1", windows=("1",))
+
+    assert calls == [
+        ("resident_source:before_payload", 8_000, 2_000 + 14_000),
+        ("resident_source:before_payload", 4_000, 3_800 + 7_000),
+        ("resident_source:before_layer:0", 4_000, 1_800 + 7_000),
+        ("resident_source:before_layer:1", 3_200, 800 + 5_600),
+    ]

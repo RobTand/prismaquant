@@ -1,0 +1,43 @@
+{
+ "autotune_entries": {
+  "164d0ee096eaad609075fcceefa9ba37": {
+   "autotune_key": [
+    64,
+    32,
+    false,
+    128,
+    128,
+    true,
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.float32",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.float32"
+   ],
+   "config": {
+    "ir_override": null,
+    "kwargs": {
+     "BK": 32,
+     "BV": 32
+    },
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  }
+ },
+ "kernel_name": "chunk_gated_delta_rule_bwd_kernel_wy_dqkg",
+ "triton_version": "3.8.0"
+}
