@@ -154,7 +154,7 @@ def jobs(spec, base, output, published):
         return
     require(capture or serving or stage in PACT_PRODUCER_STAGES, f"unknown measurement stage {stage}")
     from .flux_jobs import _source_identity
-    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
     source = _source_identity(Path(__file__).resolve().parents[1])
     checkout = dict(source=source["checkout"], target="/workspace", readonly=True, commit=source["commit"])
     plan = read_pin(base, spec["plan_inputs"])
@@ -176,7 +176,11 @@ def jobs(spec, base, output, published):
     else:
         image = spec["image"]
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
-    tessera_mount = pact_tessera_mount(stage, load_tessera_serving_runtime_pin())
+    tessera_mount = None
+    if not capture:
+        tessera_pin = load_tessera_serving_runtime_pin()
+        require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
+        tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
     if serving:
         contract = pinned_campaign_contract(Path(tessera_mount["source"]).read_bytes())
         serving_cell_code(qualified_image(plan, image, contract=contract))

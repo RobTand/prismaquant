@@ -4587,7 +4587,6 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/native_results",
         ":prismaquant/staged_manifest",
-        ":prismaquant/tessera_serving_runtime_pin",
         ":tools/__init__",
         ":tools/tessera_campaign_namespace",
     ],
@@ -13122,7 +13121,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
-        ":prismaquant/tessera_serving_runtime_pin",
     ],
 )
 

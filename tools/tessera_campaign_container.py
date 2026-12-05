@@ -701,8 +701,6 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
         TESSERA_CONTRACT_TARGET, TESSERA_PINS_ROOT, TESSERA_PRODUCER_TARGET,
         pact_container_environment, pact_tessera_mount,
     )
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
-
     if stage not in PACT_CAPTURE_STAGES | PACT_PRODUCER_STAGES | PACT_SERVING_STAGES:
         raise RuntimeError("unknown PACT container stage")
     image = spec["container"]["image"]
@@ -713,7 +711,8 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
     expected = None
     if stage not in PACT_CAPTURE_STAGES:
         pin_path = checkout / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"
-        expected = pact_tessera_mount(stage, load_tessera_serving_runtime_pin(pin_path))
+        pin = json.loads(pin_path.read_bytes())
+        expected = pact_tessera_mount(stage, pin.get("producer_commit", pin.get("commit")), pin["contract_sha256"])
         if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
             raise RuntimeError("missing read-only pinned Tessera mount")
     protected = (TESSERA_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, Path("/usr"), Path("/opt"))

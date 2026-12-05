@@ -22,17 +22,17 @@ TESSERA_CONTRACT_TARGET = Path("/run/prismaquant/tessera_runtime_contract.json")
 TESSERA_IMAGE_COMMIT = Path("/opt/tessera/commit")
 
 
-def pact_tessera_mount(stage, pin):
-    if stage in PACT_CAPTURE_STAGES:
-        return None
+def pact_tessera_mount(stage, producer_commit, contract_sha256):
     from .digests import file_sha256hex
-    from .tessera_serving_runtime_pin import require_exact_tessera_runtime_pin
 
-    src = TESSERA_PINS_ROOT / pin.producer_commit / "src"
+    if not isinstance(producer_commit, str) or not re.fullmatch("[0-9a-f]{40}", producer_commit):
+        raise ValueError("the Tessera producer commit must be a full Git SHA")
+    src = TESSERA_PINS_ROOT / producer_commit / "src"
     contract = src / "tessera/serving/runtime_contract.json"
     if contract.resolve(strict=True) != contract or not contract.is_file():
         raise ValueError("the Tessera producer contract must be a regular file at the pinned path")
-    require_exact_tessera_runtime_pin(pin, installed_contract_sha256=file_sha256hex(contract))
+    if file_sha256hex(contract) != contract_sha256:
+        raise ValueError("the mounted contract is not the pinned Tessera contract")
     source, target = ((src, TESSERA_PRODUCER_TARGET) if stage in PACT_PRODUCER_STAGES
                       else (contract, TESSERA_CONTRACT_TARGET))
     return dict(source=str(source), target=str(target), readonly=True)
