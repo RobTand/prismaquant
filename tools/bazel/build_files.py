@@ -12,7 +12,9 @@ tools/ci/gate_paths.py), with the rules PrismaBuild's generator settled on
 - library edges: import statements anywhere in a file, imports in embedded
   `python -c` snippets, literal import_module and __import__ names,
   pytest_plugins entries, exact loader paths, lazy package exports and, in
-  tests, exact paths to non-test modules and `-m` module launches;
+  tests, exact paths to non-test modules and `-m` module launches. A module
+  that loads a handwritten tools/bazel/*.py file by exact path takes that
+  file's edges, data and packages: no library holds it (#5669);
 - data: every file a module names by path (tests), or reads for every caller
   (production: exact files and with_name siblings);
 - a test's own inputs, which never reach other tests: modules it names in
@@ -1119,6 +1121,9 @@ class Evidence:
         self.gate_paths = self.gate_select.gate_paths
         self.modules = sorted(path for path in self.files if is_module(path))
         self.scripts = sorted(path for path in self.files if is_script(self.root, path))
+        # Python files in the handwritten Bazel tree have no library; a module that loads one takes its evidence.
+        self.handwritten = {path for path in self.files if path.startswith(HANDWRITTEN) and path.endswith('.py')}
+        scanned = self.modules + self.scripts + sorted(self.handwritten)
         self.files_by_directory, self.modules_by_basename = defaultdict(set), defaultdict(set)
         for path in self.files:
             for parent in PurePosixPath(path).parents:
@@ -1136,7 +1141,7 @@ class Evidence:
         self.pattern_matches, self.test_module_sets = {}, {}
         self.cache = cache or SourceCache(os.environ.get('GRAPH_IMPACT_CACHE') if gate_select is None else None)
         self.trees, self.syntax = {}, {}
-        for path in self.modules + self.scripts:
+        for path in scanned:
             syntax = self.cache.read('evidence', self.root, path,
                                      lambda path, source: source_facts(path, source, self.gate_paths), errors='replace')
             self.syntax[path] = syntax
@@ -1170,7 +1175,7 @@ class Evidence:
                     package = '.'.join(dotted_parts(path))
                     self.lazy[package] = {name: self.imported(self.relative_module(package, module))
                                           for name, module in table[1].items()}
-        self.facts = {path: self.read(path) for path in self.modules + self.scripts}
+        self.facts = {path: self.read(path) for path in scanned}
         self._runs, self._tree_reads = {}, {}
         modules = self.root / PIP_MODULES
         self.pip_modules = json.loads(modules.read_text()) if modules.is_file() else {}
@@ -1322,7 +1327,29 @@ class Evidence:
         return exact, matched - exact
 
     def of(self, path):
-        """(modules this module needs as libraries, files it reads)."""
+        """(modules this module needs as libraries, files it reads), with what the
+        handwritten Bazel-tree files it loads need."""
+        modules, data = self.own(path)
+        for file in self.carried(path):
+            carried_modules, carried_data = self.own(file)
+            modules |= carried_modules
+            data |= carried_data
+        modules.discard(path)
+        return modules, data
+
+    def carried(self, path):
+        """Handwritten Bazel-tree Python files `path` loads by exact path, and those they load."""
+        found, pending = set(), [path]
+        while pending:
+            loaders = self.facts[pending.pop()].loaders
+            new = (self.referenced({loader for loader in loaders if not wildcard(loader)})[0]
+                   & self.handwritten) - found
+            found |= new
+            pending += new
+        return found
+
+    def own(self, path):
+        """(modules, files) from the source of `path` alone."""
         facts = self.facts[path]
         modules = set().union(*(self.imported(name) for name in facts.names)) if facts.names else set()
         if is_test_side(path):
@@ -1355,7 +1382,6 @@ class Evidence:
                     modules |= self.imported(name)
                 modules |= self.data_named_modules(data, lane_plugins=syntax['lane_plugins'],
                                                    serving_profile_loaders=syntax['serving_profile_loaders'])
-        modules.discard(path)
         return modules, data
 
     def named_paths(self, path):
@@ -1491,18 +1517,18 @@ class Evidence:
         """The pip distributions a module imports: a top-level name no repository
         module answers, which an exported wheel provides."""
         found = set()
-        for name in self.facts[path].names | self.facts[path].launched_modules:
-            top = name.split('.', 1)[0]
-            if top in self.pip_modules and not self.aliases.get(top):
-                found.update(self.pip_modules[top])
+        for file in (path, *self.carried(path)):
+            for name in self.facts[file].names | self.facts[file].launched_modules:
+                top = name.split('.', 1)[0]
+                if top in self.pip_modules and not self.aliases.get(top):
+                    found.update(self.pip_modules[top])
         return found
 
-    def test_data(self, path, modules):
+    def test_data(self, path):
         """A test file's own extra inputs: the tree reads of the production
-        modules it imports directly, so the test that exercises a scanner has
+        modules it imports itself, so the test that exercises a scanner has
         what it scans."""
-        return set().union(*(self.tree_reads(module) for module in modules if not is_test_side(module))) \
-            if modules else set()
+        return set().union(*(self.tree_reads(module) for module in self.own(path)[0] if not is_test_side(module)))
 
 
 class Graph:
@@ -1561,7 +1587,7 @@ class Graph:
         deps = self.evidence.test_modules(test)
         modules = self.closure([test, *conftests, *deps])
         return {'conftests': conftests, 'deps': deps, 'modules': modules,
-                'own_data': self.evidence.test_data(test, self.edges[test]), 'launched': self.launched(modules)}
+                'own_data': self.evidence.test_data(test), 'launched': self.launched(modules)}
 
     def test_files(self, test):
         """Every repository file a test target needs: a change to any of them selects it."""

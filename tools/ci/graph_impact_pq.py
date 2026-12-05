@@ -79,7 +79,7 @@ def load_snapshot(root, *, files=None, population=None, source_roots=SOURCE_ROOT
         mask = 0
         for start_node in [test, *graph.conftests_for(test), *evidence.test_modules(test)]:
             mask |= masks[start_node]
-        for leaf in evidence.test_data(test, graph.edges[test]):
+        for leaf in evidence.test_data(test):
             mask |= bit.get(leaf, 0)
         reached = set()
         while mask:

@@ -462,7 +462,28 @@ def test_production_tree_reads_reach_only_tests_that_import_the_module(tmp_path)
         'tests/test_scan.py': 'import scan\n', 'tests/helper.py': 'import scan\n'})
     _, data = found.of('tools/scan.py')
     assert data - {'tools/scan.py'} == {'tools/table.json'}
-    assert found.test_data('tests/test_scan.py', found.of('tests/test_scan.py')[0]) >= {'docs/a.md', 'docs/b.md'}
+    assert found.test_data('tests/test_scan.py') >= {'docs/a.md', 'docs/b.md'}
+
+
+def test_a_module_takes_the_evidence_of_bazel_tree_files_it_loads(tmp_path):
+    load = "import importlib.util\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[2]\n"
+    found = graph(tmp_path, {
+        'tools/bazel/pip_modules.json': json.dumps({'yaml': ['pyyaml']}),
+        'tools/bazel/tool.py': load + ("import yaml\nTABLE = ROOT / 'tools/table.json'\n"
+                                       "importlib.util.spec_from_file_location('i', ROOT / 'tools/bazel/inner.py')\n"),
+        'tools/bazel/inner.py': load + "importlib.util.spec_from_file_location('s', ROOT / 'tools/ci/selector.py')\n",
+        'tools/ci/selector.py': load + "FILES = sorted((ROOT / 'docs').rglob('*.md'))\n",
+        'tools/table.json': '{}', 'docs/a.md': '',
+        'tools/ci/reader.py': load + "importlib.util.spec_from_file_location('t', ROOT / 'tools/bazel/tool.py')\n",
+        'tests/test_tool.py': load.replace('[2]', '[1]') + (
+            "importlib.util.spec_from_file_location('t', ROOT / 'tools/bazel/tool.py')\n")})
+    for path in ('tools/ci/reader.py', 'tests/test_tool.py'):
+        assert found.edges[path] == {'tools/ci/selector.py'}
+        assert 'tools/table.json' in found.data[path]
+        assert found.evidence.packages(path) == {'pyyaml'}
+    # The selector is not the test's own import, so its tree reads stay out of the test's own inputs.
+    assert 'docs/a.md' in found.evidence.tree_reads('tools/ci/selector.py')
+    assert 'docs/a.md' not in found.test_inputs('tests/test_tool.py')['own_data']
 
 
 def test_conftest_contributes_imports_and_exact_paths_only(tmp_path):

@@ -5848,9 +5848,24 @@ pq_py_library(
         "tools/ci/graph_impact_imports.py",
     ],
     data = [
+        "//tools/bazel:BUILD.bazel",
         "//tools/bazel:build_files.py",
+        "//tools/bazel:generate.sh",
+        "//tools/bazel:pip_modules.json",
+        "//tools/bazel:test_inputs.bzl",
+        "BUILD.bazel",
+        "prismaquant/__init__.py",
+        "prismaquant/lane_spec.py",
+        "prismaquant/serving_profiles.py",
         "tools/ci/gate_durations.json",
+        "tools/ci/gate_select.py",
         "tools/ci/graph_impact_imports.py",
+        "tools/ci/graph_impact_pq.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":tools/ci/gate_select",
     ],
 )
 

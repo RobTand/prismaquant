@@ -758,6 +758,12 @@ impl Graph {
         let catalog = Catalog::read(&root)?;
         let mut population = catalog.modules.clone();
         population.extend(&catalog.scripts);
+        // Python files in the handwritten Bazel tree have no library; a module that loads one takes its evidence.
+        let handwritten = bits(catalog.tracked.ones().filter(|&id| {
+            let path = &catalog.paths[id];
+            path.starts_with(HANDWRITTEN) && path.ends_with(".py")
+        }));
+        population.extend(handwritten.ones());
         let scanned: Vec<_> = population
             .par_iter()
             .map(|&id| {
@@ -787,6 +793,7 @@ impl Graph {
         let mut wheels = vec![BTreeSet::new(); n];
         let mut runs = vec![Bits::new(); n];
         let mut tree_reads = vec![Bits::new(); n];
+        let mut carried = vec![Bits::new(); n];
         for &id in &population {
             let path = &catalog.paths[id];
             let Some(fact) = &facts[id] else {
@@ -800,7 +807,7 @@ impl Graph {
                 uncertain.entry(id).or_default().insert(LAUNCH);
             }
             runs[id] = evidence.runs(id, fact, &facts)?;
-            if !is_module(path) {
+            if !is_module(path) && !handwritten.contains(id) {
                 continue;
             }
             let mut imports = evidence.imports(fact.names.iter().map(String::as_str));
@@ -813,6 +820,7 @@ impl Graph {
                     false,
                 )
                 .0;
+            carried[id] = &loaded & &handwritten;
             imports.union_with(&bits(loaded.ones().filter(|&id| {
                 let path = &catalog.paths[id];
                 is_module(path) && (test_side || !is_test_side(path))
@@ -880,6 +888,35 @@ impl Graph {
                 .cloned()
                 .collect();
         }
+        // A test's own data stay the tree reads of the modules it imports itself.
+        let mut direct = Map::default();
+        for &id in &catalog.modules {
+            let mut reached = carried[id].clone();
+            let mut pending = reached.clone();
+            while !pending.is_clear() {
+                let mut next = Bits::new();
+                for file in pending.ones() {
+                    next.union_with(&carried[file]);
+                }
+                next.difference_with(&reached);
+                reached.union_with(&next);
+                pending = next;
+            }
+            if reached.is_clear() {
+                continue;
+            }
+            direct.insert(id, edges[id].clone());
+            for file in reached.ones() {
+                let (more_edges, more_data) = (edges[file].clone(), data[file].clone());
+                edges[id].union_with(&more_edges);
+                data[id].union_with(&more_data);
+                let more_wheels = wheels[file].clone();
+                wheels[id].extend(more_wheels);
+            }
+            if id < edges[id].len() {
+                edges[id].set(id, false);
+            }
+        }
         let (components, reach) = reachability(&catalog, &edges);
         let tests: Vec<_> = catalog
             .modules
@@ -921,7 +958,7 @@ impl Graph {
                     }
                 }
                 let mut own_data = Bits::new();
-                for target in edges[id].ones() {
+                for target in direct.get(&id).unwrap_or(&edges[id]).ones() {
                     own_data.union_with(&tree_reads[target]);
                 }
                 let mut modules = reach[id].clone();
