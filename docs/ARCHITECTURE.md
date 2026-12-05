@@ -23938,7 +23938,16 @@ Reserved `__prismaquant__` metadata does not enter either digest.
 A timer-only allocator rewrite permits frontier point reuse
 (`pipeline.frontier_request_digest`, `layer_config.load_assignment`).
 The point settings bind draw geometry and render options.
-The frontier-cache guard owns the cache-build identity.
+The frontier cache, production cache, and both recache guards bind the
+normalized `ALLOW_PINNED` tokens. A change in the pin policy requires a new cache.
+Standalone `validate_assignments_kl --ignore` uses the exact passthrough list,
+as native export does. With no `--ignore` option, KL uses the profile pins
+that remain after `--allow-pinned`, or the recipe's default pin policy.
+KL receipts record the passthrough list and hash the canonical assignment.
+`assignment-kl` checks that list before it binds or reuses a measurement.
+For an explicit ignore list, the binding request supplies comma-separated `IGNORE`.
+The causal LM forward excludes MTP sidecars. Artifact bpp and cache diagnostics
+include the assigned MTP projections.
 Probe provenance, cost provenance and cache-index metadata do not enter the point digest.
 An assignment or corpus change prevents reuse.
 A point without the request binding requires a rebuild

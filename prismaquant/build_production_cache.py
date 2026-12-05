@@ -43,6 +43,7 @@ import torch.nn as nn
 from prismaquant.build_rtn_cache import (
     iter_quantizable_tensors,
     stage_multimodal,
+    staged_causal_lm_key_mapping,
 )
 from prismaquant.calibration_data import (
     _dtype_from_name,
@@ -670,6 +671,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         calib_ids = _load_cache_calibration(tokenizer, args)
         load_kwargs = {
             "torch_dtype": dtype,
+            "key_mapping": staged_causal_lm_key_mapping(args.model, staged),
             "trust_remote_code": True,
             "local_files_only": local_only,
         }

@@ -25,7 +25,7 @@ def stage_request():
     from prismaquant.pipeline import STAGE_SETTINGS_KEYS
 
     return {source: "unchanged" for keys in STAGE_SETTINGS_KEYS.values()
-            for _, source in keys}
+            for _, source in keys if source != "IGNORE"}
 
 
 def run_shell(tmp_path, body, values):
@@ -48,7 +48,7 @@ import os
 assignment = load_assignment(args[args.index("--base-assignment") + 1])
 Path(args[args.index("--output") + 1]).write_text(json.dumps({
     "calibration": {"calib_hash": os.environ["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
-    "results": [{"label": "selected", "kl_mean": 0.75, "kl_stderr": 0.02,
+    "results": [{"label": "selected", "kl_mean": 0.75, "kl_stderr": 0.02, "profile_pins": [],
                  "assignment_sha256": assignment_serialization_sha256(assignment)}]
 }))
 PYSTUB
@@ -170,7 +170,7 @@ def test_bound_assignment_and_draw_reuses_measurement(tmp_path, record_name):
     record = tmp_path / "artifacts" / record_name
     record.write_text(json.dumps({
         "calibration": {"calib_hash": values["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
-        "results": [{"label": "selected", "kl_mean": 0.125, "kl_stderr": 0.01,
+        "results": [{"label": "selected", "kl_mean": 0.125, "kl_stderr": 0.01, "profile_pins": [],
                      "assignment_sha256": assignment_serialization_sha256({"q": "FP8_DYNAMIC"})}],
     }))
     projection, missing = pipeline.stage_settings_projection(
@@ -200,7 +200,7 @@ def test_bound_record_rejects_changed_inputs(tmp_path, drift):
     record = tmp_path / "artifacts/aura_additivity_kl.json"
     record.write_text(json.dumps({
         "calibration": {"calib_hash": values["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
-        "results": [{"label": "selected", "kl_mean": 0.125, "kl_stderr": 0.01,
+        "results": [{"label": "selected", "kl_mean": 0.125, "kl_stderr": 0.01, "profile_pins": [],
                      "assignment_sha256": assignment_serialization_sha256({"q": "FP8_DYNAMIC"})}],
     }))
     document = pipeline.stage_settings_document(settings)
@@ -300,7 +300,8 @@ def test_additivity_request_runs_real_validator_intake(
     monkeypatch.setattr(validator, "stage_multimodal", lambda path: (path, None))
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: Tokenizer())
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
-                        lambda *a, **k: torch.nn.Linear(32, 32, bias=False))
+                        lambda *a, **k: (torch.nn.Linear(32, 32, bias=False),
+                                         {"missing_keys": [], "mismatched_keys": [], "error_msgs": []}))
     monkeypatch.setattr(validator, "prefetch_safetensors_checkpoint", lambda *a, **k: {})
     monkeypatch.setattr(validator, "cache_reference_log_probs", lambda *a, **k: None)
     monkeypatch.setattr(validator, "_measure_inplace_assignment_kl",

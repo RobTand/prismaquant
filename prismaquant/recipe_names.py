@@ -31,7 +31,7 @@ def recipe_owner_entries(entries, profile=None, *, where: str) -> dict:
     for name, value in entries.items():
         owner = recipe_owner_name(name, profile)
         if owner in owners:
-            raise ValueError(f"{where}: ambiguous aliases for {owner}: {spellings[owner]!r} and {name!r}")
+            raise ValueError(f"{where}: ambiguous aliases for {owner}: {spellings[owner]!r} and {name!r} (duplicate canonical owner)")
         owners[owner] = value
         spellings[owner] = name
     return owners

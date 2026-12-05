@@ -316,7 +316,7 @@ def restore_replay_source_dtypes(model, model_path, profile, *, compute_dtype):
             if value.is_meta:
                 raise ValueError(f"KL replay requires resident storage to restore the source dtype of {live}")
             by_shard[shards[name]].append((keys[name], live, value))
-    updated_modules = set()
+    restored = set()
     for shard, entries in by_shard.items():
         with safe_open(shard, framework="pt") as source:
             for key, live, value in entries:
@@ -324,14 +324,16 @@ def restore_replay_source_dtypes(model, model_path, profile, *, compute_dtype):
                 if tensor.shape != value.shape:
                     raise ValueError(f"KL replay source shape differs from the loaded shape of {live}")
                 value.data = tensor.to(value.device)
-                updated_modules.add(model.get_submodule(live.rpartition(".")[0]))
-    for module in updated_modules:
+                restored.add(id(value))
+    for module in model.modules():
         if isinstance(module, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Conv3d)):
-            _align_replay_input(module)
-        elif type(module).__name__.endswith("Norm"):
-            module.register_forward_hook(_replay_norm_output, with_kwargs=True)
+            if module.weight.dtype != compute_dtype or (module.bias is not None and module.bias.dtype != compute_dtype):
+                _align_replay_input(module)
         elif isinstance(module, nn.Embedding) and module.weight.dtype != compute_dtype:
             module.register_forward_hook(lambda _module, _inputs, output: output.to(compute_dtype))
+        elif type(module).__name__.endswith("Norm"):
+            if any(id(value) in restored for value in (*module.parameters(recurse=False), *module.buffers(recurse=False))):
+                module.register_forward_hook(_replay_norm_output, with_kwargs=True)
 
 
 def construction_multimodal(profile, multimodal: bool) -> bool:

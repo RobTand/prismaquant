@@ -32,6 +32,7 @@ import torch.nn as nn
 
 from .source_scope import SourceScope
 from ..incremental_shards import build_layer_shard_regexes
+from ..recipe_names import recipe_owner_name, strip_weight_leaf
 
 
 def _read_config_value(config, name):
@@ -472,12 +473,11 @@ class ModelProfile(ABC):
 
     def is_pinned_name(self, qname: str, *, pins: Iterable[str] | None = None) -> bool:
         """Match direct pins and declared fused owners whose members are all pinned."""
-        targets = tuple(str(pin).removesuffix(".weight")
+        targets = tuple(recipe_owner_name(pin, self)
                         for pin in (self.pinned_names() if pins is None else pins))
         if not targets:
             return False
-        name = str(qname).removesuffix(".weight")
-        names = (name, self.live_to_recipe_name(name))
+        names = (strip_weight_leaf(qname), recipe_owner_name(qname, self))
 
         def matches(candidate: str) -> bool:
             return any(candidate == target or candidate.endswith("." + target) for target in targets)

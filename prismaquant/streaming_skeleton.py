@@ -50,7 +50,8 @@ def assignment_structure(model_path, model, profile, assignment_names=None) -> s
 
     def classify(skeleton, assigned):
         names = structural_passthrough_recipe_names(skeleton, profile)
-        modules = {recipe_owner_name(name, profile) for name, _ in skeleton.named_modules()}
+        modules = {recipe_owner_name(name, profile) for name, module in skeleton.named_modules()
+                   if isinstance(module, nn.Linear)}
         missing = assigned - names - modules
         if missing:
             raise ValueError(f"assigned auxiliary projection absent from model skeleton: {sorted(missing)}")
@@ -59,6 +60,8 @@ def assignment_structure(model_path, model, profile, assignment_names=None) -> s
     if resident:
         classify(model, resident)
     classify_mtp = profile.has_mtp() and (mtp or assignment_names is None)
+    if mtp and not classify_mtp:
+        raise ValueError(f"assigned auxiliary projection absent from model profile: {sorted(mtp)}")
     if visual or classify_mtp:
         config = load_streaming_auto_config(model_path, model_path, trust_remote_code=profile.trust_remote_code)
         if visual:

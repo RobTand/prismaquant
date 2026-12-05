@@ -36,6 +36,7 @@ from prismaquant.build_rtn_cache import (
     cache_reference_log_probs,
     kl_divergence,
     stage_multimodal,
+    staged_causal_lm_key_mapping,
 )
 from prismaquant.calibration_data import (
     _dtype_from_name,
@@ -59,8 +60,8 @@ from prismaquant.model_profiles.structure import (
     recipe_keeps_source,
     resolve_effective_assignment,
 )
-from .recipe_names import recipe_owner_entries
-from .output_head import assignment_profile_pins, output_head_aliases, remaining_profile_pins
+from .recipe_names import recipe_owner_entries, recipe_owner_name
+from .output_head import assignment_profile_pins, output_head_aliases
 from prismaquant.footprint import (
     assignment_serialization_sha256,
     whole_artifact_budget_from_assignment_payload,
@@ -113,20 +114,23 @@ def _load_costs(path: str | Path, *, calib_hashes_out: set | None = None) -> dic
 
 
 def load_assignment_json(path: str | Path, base: Mapping[str, str] | None = None) -> dict[str, str]:
-    return _assignment_from_json(_load_json(path), path, base)
+    return _assignment_from_json(_load_json(path), path,
+                                 {name: canonicalize_format(fmt) for name, fmt in (base or {}).items()})
 
 
-def _assignment_from_json(payload, path, base=None) -> dict[str, str]:
+def _assignment_from_json(payload, path, base=None, *, profile=None, spellings=None) -> dict[str, str]:
     if not isinstance(payload, Mapping):
         raise ValueError(f"unsupported assignment JSON shape: {path}")
     raw = payload.get("assignment")
     if not isinstance(raw, Mapping):
         raw = payload
     metadata = RECIPE_SERVING_FIELDS | assignment_standing_fields(payload).keys() if raw is payload else ()
-    merged = {str(k): canonicalize_format(v) for k, v in (base or {}).items()}
-    merged.update((str(k), canonicalize_format(v)) for k, v in raw.items()
-                  if not is_layer_config_meta_key(k) and k not in metadata)
-    return merged
+    entries = {str(k): canonicalize_format(v) for k, v in raw.items()
+               if not is_layer_config_meta_key(k) and k not in metadata}
+    owners = recipe_owner_entries(entries, profile, where=str(path))
+    if spellings is not None:
+        spellings.update((recipe_owner_name(name, profile), name) for name in entries)
+    return recipe_owner_entries(base or {}, profile, where="base assignment") | owners
 
 
 def _resolved_quantizable_population(payload, assignment, *, where):
@@ -139,12 +143,13 @@ def _resolved_quantizable_population(payload, assignment, *, where):
     return population
 
 
-def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *, base_metadata=None):
+def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *,
+                             base_metadata=None, profile=None, spellings=None):
     """Bind the measured assignment and its source claims to the same file read."""
     payload = _load_json(path)
     where = f"assignment {label!r} ({path})"
     metadata = recipe_serving_metadata(payload, base=base_metadata, where=where)
-    assignment = _assignment_from_json(payload, path, base_assignment)
+    assignment = _assignment_from_json(payload, path, base_assignment, profile=profile, spellings=spellings)
     budget = whole_artifact_budget_from_assignment_payload(payload, where=where, assignment=assignment)
     population = _resolved_quantizable_population(payload, assignment, where=where)
     digest = assignment_serialization_sha256(assignment)
@@ -181,13 +186,20 @@ def _parse_labeled_path(value: str) -> tuple[str, Path]:
     return path.stem, path
 
 
-def _validation_assignments(base_path, candidates):
+def _validation_assignments(base_path, candidates, *, profile=None, spellings_by_row=None):
     payload = _load_json(base_path)
     metadata = recipe_serving_metadata(payload, where=f"base assignment ({base_path})")
-    base = _assignment_from_json(payload, base_path)
+    spellings = {}
+    base = _assignment_from_json(payload, base_path, profile=profile, spellings=spellings)
     standing = list(assignment_standing(payload))
-    return base, [_resolved_assignment_row(label, str(path), base, standing, base_metadata=metadata)
-                  for label, path in map(_parse_labeled_path, candidates)]
+    rows = []
+    for label, path in map(_parse_labeled_path, candidates):
+        row_spellings = spellings.copy()
+        rows.append(_resolved_assignment_row(label, str(path), base, standing, base_metadata=metadata,
+                                             profile=profile, spellings=row_spellings))
+        if spellings_by_row is not None:
+            spellings_by_row[label, str(path)] = row_spellings
+    return base, rows
 
 
 def _measured_assignment_row(row, kl_summary, bpp_details, *, read_gb_per_token, kl_scope, mode, replay_runs):
@@ -251,6 +263,7 @@ def _assignment_bpp_details(
     head_formats: frozenset[str] | None = None,
     structural_passthrough: frozenset[str] | set[str] = frozenset(),
     pins=None,
+    spellings=None,
     where: str = "assignment bpp",
 ) -> dict[str, float | int | str]:
     from .output_head import is_lm_head_name
@@ -263,7 +276,7 @@ def _assignment_bpp_details(
         return _profile_excludes_bpp_name(name, fmt, profile, structural_passthrough=structural_passthrough, pins=pins)
 
     names = [name for name, fmt in assignment.items() if not excluded(name, fmt)]
-    missing = [name for name in names if name not in stats]
+    missing = [(spellings or {}).get(name, name) for name in names if name not in stats]
     if missing:
         raise ValueError(
             f"{where}: missing probe stats for {len(missing)} mutable assigned "
@@ -1245,6 +1258,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=24.0,
     )
     parser.add_argument("--allow-pinned", help="Comma-separated profile pins to lift, as in ALLOW_PINNED.")
+    parser.add_argument("--ignore", nargs="*", help="Use this exact passthrough list, as in native export.")
     args = parser.parse_args(argv)
 
     if args.disable_frozen_weight_cache:
@@ -1266,11 +1280,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     specs_by_name = {spec.name: spec for spec in specs}
     specs_by_name.update({fr.canonical_format_name(spec.name): spec for spec in specs})
 
-    base_assignment, assignments = _validation_assignments(args.base_assignment, args.assignment)
-    if args.measurement_purpose == "additivity" and (
-        len(assignments) != 1 or assignments[0][0] != base_assignment
-    ):
-        parser.error("additivity requires one current base assignment")
     # Load the render cache before tokenizer/model construction.
     dtype = _dtype_from_name(args.dtype)
     production_cache = None
@@ -1284,11 +1293,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.model, local_files_only=args.local_files_only,
     ))
     profile = detect_profile_with_warning(args.model, entrypoint="validate-kl")
+    spellings_by_row = {}
+    base_assignment, assignments = _validation_assignments(
+        args.base_assignment, args.assignment, profile=profile, spellings_by_row=spellings_by_row,
+    )
+    if args.measurement_purpose == "additivity" and (
+        len(assignments) != 1 or assignments[0][0] != base_assignment
+    ):
+        parser.error("additivity requires one current base assignment")
     stats = recipe_owner_entries(stats, profile, where="probe stats")
     if costs is not None:
         costs = recipe_owner_entries(costs, profile, where="cost table")
-    assignment_names = {name for assignment, _ in assignments
-                        for name in recipe_owner_entries(assignment, profile, where="assignment")}
+    assignment_names = {name for assignment, _ in assignments for name in assignment}
     head_formats_by_row = {}
     for assignment, row in assignments:
         head_formats_by_row[row["label"], row["path"]] = fr.output_head_formats(
@@ -1301,10 +1317,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     effective_assignments = []
     for assignment, row in assignments:
         row_key = row["label"], row["path"]
-        pins = () if profile is None else (
-            assignment_profile_pins(None, profile, row) if args.allow_pinned is None
-            else remaining_profile_pins(profile, allow_pinned=args.allow_pinned)
-        )
+        pins = assignment_profile_pins(args.ignore, profile, row, allow_pinned=args.allow_pinned)
         row["profile_pins"] = sorted(pins)
         effective, immutable = resolve_effective_assignment(
             assignment, profile, structural_passthrough=structural_passthrough, pins=pins,
@@ -1313,6 +1326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stats, effective, specs_by_name, profile=profile, head_formats=head_formats_by_row[row_key],
             structural_passthrough=immutable,
             pins=pins,
+            spellings=spellings_by_row[row_key],
             where=f"assignment {row['label']!r} ({row['path']})",
         )
         effective_assignments.append((effective, row))
@@ -1384,6 +1398,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "torch_dtype": dtype,
             "trust_remote_code": True,
             "local_files_only": bool(args.local_files_only or Path(staged).exists()),
+            "key_mapping": staged_causal_lm_key_mapping(args.model, staged),
+            "output_loading_info": True,
         }
         if args.device_map:
             load_kwargs["device_map"] = args.device_map
@@ -1429,7 +1445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log_prefix="[validate-kl/source]",
             )
             try:
-                model = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
+                model, loading = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
             except ValueError as exc:
                 if (
                     "requires `accelerate`" not in str(exc)
@@ -1437,9 +1453,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ):
                     raise
                 load_kwargs.pop("device_map", None)
-                model = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
+                model, loading = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
                 if device.type == "cuda":
                     model.to(device)
+            incomplete = {key: sorted(loading[key], key=str)[:8]
+                          for key in ("missing_keys", "mismatched_keys", "error_msgs") if loading[key]}
+            if incomplete:
+                raise ValueError(f"KL teacher did not load the source model weights: {incomplete}")
             if not args.device_map and device.type != "cuda":
                 model.to(device)
         from .layer_streaming import restore_replay_source_dtypes
@@ -1452,6 +1472,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     stats, assignment, specs_by_name, profile=profile, head_formats=frozenset(),
                     structural_passthrough=structural_passthrough,
                     pins=row["profile_pins"],
+                    spellings=spellings_by_row[row["label"], row["path"]],
                     where=f"assignment {row['label']!r} ({row['path']})",
                 )
         model.eval()
@@ -1671,6 +1692,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         results = []
         for assignment, row in assignments:
             label, path = row["label"], row["path"]
+            replay_assignment = assignment
+            if profile is not None and profile.has_mtp() and getattr(model, "mtp", None) is None:
+                replay_assignment = {name: fmt for name, fmt in assignment.items() if not name.startswith("mtp.")}
             torch.cuda.empty_cache() if torch.cuda.is_available() else None
             prefetch_stats = None
             cache_diagnostics = _production_cache_assignment_diagnostics(
@@ -1683,7 +1707,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ):
                 if materialization_mode == "inplace":
                     prefetch_stats = production_cache.prefetch_assignment_file_pages(
-                        assignment,
+                        replay_assignment,
                         mode=args.production_cache_prefetch,
                         max_resident_bytes=(
                             int(float(args.production_cache_file_prefetch_max_gb) * 1024**3)
@@ -1702,7 +1726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         getattr(production_cache, "_lru_max_bytes", 0) or None
                     )
                     prefetch_stats = production_cache.prefetch_assignment(
-                        assignment,
+                        replay_assignment,
                         max_resident_bytes=preload_budget,
                         max_workers=args.production_cache_prefetch_workers,
                         require=args.production_cache_prefetch == "require",
@@ -1726,7 +1750,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if materialization_mode == "inplace":
                     kl_value, kl_seq, replay_stats = _measure_inplace_assignment_kl(
                         model,
-                        assignment,
+                        replay_assignment,
                         calib_ids,
                         ref_log_probs,
                         work_root=work_root,
@@ -1746,7 +1770,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else:
                     kl_value, kl_seq, replay_stats = measure_assignment_kl(
                         model,
-                        assignment,
+                        replay_assignment,
                         calib_ids,
                         ref_log_probs,
                         work_root=work_root,

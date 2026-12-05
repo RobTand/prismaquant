@@ -89,7 +89,10 @@ from . import name_projection
 from .recipe_names import recipe_owner_name
 from . import nvfp4_activation_contract as _nvfp4_activation_contract
 from .output_head import assignment_profile_pins as _bf16_passthrough_for_assignment
-from .output_head import is_lm_head_name, native_output_head_formats, output_head_aliases
+from .output_head import (
+    checkpoint_config, config_declares_tied_embeddings, is_lm_head_name,
+    native_output_head_formats, output_head_aliases,
+)
 from prismaquant.source_format_contracts import PASSTHROUGH_SOURCE_REQUIREMENTS
 from prismaquant.allocator_candidates import (
     _scan_source_dtype_manifest,
@@ -330,10 +333,13 @@ def _production_cache_fingerprint(
 
 
 def _production_cache_scales(cache, *, profile=None) -> dict[str, float]:
-    activation_max_abs = getattr(cache, "activation_max_abs", None) or {}
+    maxima = cache.recipe_activation_max_abs(profile)
+    if not maxima:
+        return {}
+    levers = _export_render_options(cache)
     scales = {
-        name: _native_render_codec.nvfp4_input_global_scale_from_max_abs(float(max_abs), levers=_export_render_options())
-        for name, max_abs in activation_max_abs.items()
+        name: _native_render_codec.nvfp4_input_global_scale_from_max_abs(float(max_abs), levers=levers)
+        for name, max_abs in maxima.items()
         if max_abs and float(max_abs) > 0.0
     }
     return _unify_input_global_scales_across_fused_siblings(
@@ -2406,8 +2412,9 @@ def materialize_tensors_streaming(
         hist[("head", fmt)] += 1
 
     if layer_range is None:
+        tied = config_declares_tied_embeddings(checkpoint_config(model_path))
         for name, (key, fmt) in resident_linears.items():
-            if fmt == "BF16" and is_lm_head_name(key, profile):
+            if tied and fmt == "BF16" and is_lm_head_name(key, profile):
                 continue
             suffixes = ["weight_packed" if fmt in {"NVFP4", "MXFP4"} else "weight"]
             if fmt != "BF16":
@@ -4654,22 +4661,6 @@ def _main_impl(argv: Sequence[str] | None = None):
         _ALLOCATOR_TARGET_PROFILE = str(_allocator_meta["target_profile"])
         print(f"[export] allocator target profile (from layer_config): "
               f"{_ALLOCATOR_TARGET_PROFILE}", flush=True)
-    multimodal = profile.requires_multimodal_skeleton()
-    model = _native_export_skeleton(args.model, multimodal=multimodal)
-    assignment = _canonicalize_assignment(raw_recipe, profile)
-    structural_passthrough = assignment_structure(args.model, model, profile, assignment) - output_head_aliases(profile)
-    bf16_passthrough = {recipe_owner_name(name, profile)
-                        for name in _bf16_passthrough_for_assignment(args.ignore, profile, _allocator_meta)}
-    head_key = _native_head_key(assignment, profile)
-    if head_key is not None and any(is_lm_head_name(name, profile) for name in bf16_passthrough):
-        bf16_passthrough.add(head_key)
-    assignment, immutable = resolve_effective_assignment(
-        assignment, profile, structural_passthrough=structural_passthrough, pins=bf16_passthrough,
-    )
-    bf16_passthrough.update(immutable)
-    head_key = _native_head_key(assignment, profile)
-    assignment, runtime_coerced = _coerce_runtime_legal_assignment(args.model, assignment, profile)
-
     dtype = torch.bfloat16
     if args.production_weight_cache:
         import pickle
@@ -4694,6 +4685,28 @@ def _main_impl(argv: Sequence[str] | None = None):
         )
         _PRODUCTION_CACHE_PREFETCH_MODE = str(
             args.production_cache_prefetch or "warn").lower()
+        _INPUT_GLOBAL_SCALES = _production_cache_scales(
+            production_cache,
+            profile=profile,
+        )
+
+    multimodal = profile.requires_multimodal_skeleton()
+    model = _native_export_skeleton(args.model, multimodal=multimodal)
+    assignment = _canonicalize_assignment(raw_recipe, profile)
+    structural_passthrough = assignment_structure(args.model, model, profile, assignment) - output_head_aliases(profile)
+    bf16_passthrough = {recipe_owner_name(name, profile)
+                        for name in _bf16_passthrough_for_assignment(args.ignore, profile, _allocator_meta)}
+    head_key = _native_head_key(assignment, profile)
+    if head_key is not None and any(is_lm_head_name(name, profile) for name in bf16_passthrough):
+        bf16_passthrough.add(head_key)
+    assignment, immutable = resolve_effective_assignment(
+        assignment, profile, structural_passthrough=structural_passthrough, pins=bf16_passthrough,
+    )
+    bf16_passthrough.update(immutable)
+    head_key = _native_head_key(assignment, profile)
+    assignment, runtime_coerced = _coerce_runtime_legal_assignment(args.model, assignment, profile)
+
+    if args.production_weight_cache:
         expected_keys, missing_keys = _production_cache_expected_keys(
             assignment
         )
@@ -4728,10 +4741,6 @@ def _main_impl(argv: Sequence[str] | None = None):
         _PRODUCTION_CACHE_FINGERPRINT = _production_cache_fingerprint(
             production_cache,
             expected_keys,
-        )
-        _INPUT_GLOBAL_SCALES = _production_cache_scales(
-            production_cache,
-            profile=profile,
         )
         print(
             "[export-stream] production-weight-cache direct path: "

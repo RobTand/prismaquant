@@ -35,7 +35,7 @@ def _run_tail(tmp_path, *, external, gate="measure"):
     record = artifacts / "validated_frontier_kl.json"
     record.write_text(json.dumps({
         "calibration": {"calib_hash": values["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
-        "results": [{"label": "selected", "kl_mean": 0.0, "kl_stderr": 0.0,
+        "results": [{"label": "selected", "kl_mean": 0.0, "kl_stderr": 0.0, "profile_pins": [],
                      "assignment_sha256": assignment_serialization_sha256(assignment)}],
     }))
     assert assignment_kl_measurement(

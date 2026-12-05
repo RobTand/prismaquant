@@ -9,11 +9,11 @@ from prismaquant import export_native_compressed as enc
 from native_export_fixtures import lfm_source, untied_gemma4_source
 
 
-@pytest.mark.parametrize("lift", [False, True])
-def test_lfm_export_and_strict_kl_share_pin_policy(tmp_path, lfm_source, monkeypatch, lift):
+@pytest.mark.parametrize("policy", ["default", "lift", "ignore"])
+def test_lfm_export_and_strict_kl_share_pin_policy(tmp_path, lfm_source, monkeypatch, policy):
     import pickle
 
-    from safetensors.torch import load_file
+    from safetensors.torch import load_file, save_file
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from prismaquant import validate_assignments_kl as kl
@@ -25,13 +25,19 @@ def test_lfm_export_and_strict_kl_share_pin_policy(tmp_path, lfm_source, monkeyp
     src, source = lfm_source
     fmt, body = "FP8_E4M3", "model.layers.0.self_attn.out_proj"
     fixed, toggle = (f"model.layers.1.conv.{leaf}" for leaf in ("in_proj", "out_proj"))
+    lift = policy != "default"
     allow = "conv.out_proj" if lift else ""
     pins = remaining_profile_pins(detect_profile(str(src)), allow_pinned=allow)
+    if policy == "ignore":
+        pins = (*pins, body + ".weight")
+    embedding = source["model.embed_tokens.weight"].float() + 0.000123456
+    source["model.embed_tokens.weight"] = embedding
+    save_file(source, src / "model.safetensors")
     recipe, out, probe, cache_path, receipt = (tmp_path / name for name in ("recipe", "out", "probe", "cache", "kl"))
     recipe.write_text(json.dumps(dict.fromkeys((body, fixed, toggle), fmt)))
     enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out), "--ignore", *pins])
     written = load_file(out / "model.safetensors")
-    selected = (body, toggle) if lift else (body,)
+    selected = {"default": (body,), "lift": (body, toggle), "ignore": (toggle,)}[policy]
     weights = {(name + ".weight", fmt): (written[name + ".weight"].float() * written[name + ".weight_scale"]).bfloat16()
                for name in selected}
     cache = ProductionWeightCache(weights=weights, levers={}, metadata={
@@ -43,8 +49,9 @@ def test_lfm_export_and_strict_kl_share_pin_policy(tmp_path, lfm_source, monkeyp
     loaded = []
 
     def load_model(*args, **kwargs):
-        loaded.append(actual_loader(*args, **kwargs))
-        return loaded[-1]
+        model, loading = actual_loader(*args, **kwargs)
+        loaded.append(model)
+        return model, loading
 
     monkeypatch.setenv("PRISMAQUANT_STRICT_PRODUCTION_CACHE", "1")
     monkeypatch.setattr(kl, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
@@ -52,14 +59,19 @@ def test_lfm_export_and_strict_kl_share_pin_policy(tmp_path, lfm_source, monkeyp
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
     monkeypatch.setattr(kl.calibration_data, "load_validation_calibration",
                         lambda *_: kl.calibration_data.CalibrationDraw((torch.tensor([[1, 2, 3]]),)))
+    ignore = ["--ignore", *pins] if policy == "ignore" else []
     assert kl.main(["--model", str(src), "--probe", str(probe), "--base-assignment", str(recipe),
                     "--assignment", str(recipe), "--allow-pinned", allow, "--output", str(receipt),
+                    *ignore,
                     "--production-weight-cache", str(cache_path), "--source-prefetch", "off",
                     "--production-cache-prefetch", "off", "--work-dir", str(tmp_path / "work")]) == 0
     row, = json.loads(receipt.read_text())["results"]
     assert row["profile_pins"] == sorted(pins)
     assert row["bpp_quantizable_params"] == 16384 * len(selected)
     assert row["production_cache_diagnostics"]["cache_hit_count"] == len(selected)
+    torch.testing.assert_close(loaded[0].get_output_embeddings().weight, embedding, rtol=0, atol=0)
+    if policy == "ignore":
+        torch.testing.assert_close(loaded[0].get_submodule(body).weight, written[body + ".weight"], rtol=0, atol=0)
     for name in selected:
         replay = loaded[0].get_submodule(name).weight
         torch.testing.assert_close(replay, weights[name + ".weight", fmt].to(replay.dtype), rtol=0, atol=0)
@@ -95,3 +107,43 @@ def test_gemma_probe_resolves_checkpoint_alias(tmp_path, untied_gemma4_source, m
         stats[disk + ".weight"] = stats[owner]
         with pytest.raises(ValueError, match="probe stats: ambiguous aliases"):
             kl.main(argv)
+
+
+@pytest.mark.parametrize("head", [{}, {"lm_head": "BF16"}])
+def test_untied_gemma_export_requires_head(tmp_path, untied_gemma4_source, head):
+    src, _ = untied_gemma4_source()
+    recipe = tmp_path / "recipe"
+    recipe.write_text(json.dumps({"model.layers.0.self_attn.o_proj": "FP8_E4M3", **head}))
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=r"lm_head.*did not emit"):
+        enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+    assert not out.exists()
+
+
+def test_gemma_teacher_refuses_missing_text_weight(tmp_path, untied_gemma4_source, monkeypatch):
+    import pickle
+
+    from safetensors.torch import load_file, save_file
+    from transformers import AutoTokenizer
+
+    from prismaquant import validate_assignments_kl as kl
+
+    src, _ = untied_gemma4_source("lm_head")
+    shard = src / "model.safetensors"
+    tensors = load_file(shard)
+    name = "model.layers.0.self_attn.o_proj"
+    missing = "model.language_model.layers.0.mlp.down_proj.weight"
+    del tensors[missing]
+    save_file(tensors, shard)
+    recipe, probe, out = (tmp_path / filename for filename in ("recipe", "probe", "kl"))
+    recipe.write_text(json.dumps({name: "BF16"}))
+    probe.write_bytes(pickle.dumps({"stats": {name: {"n_params": 1024}}}))
+    monkeypatch.setattr(kl, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: object())
+    monkeypatch.setattr(kl.calibration_data, "load_validation_calibration",
+                        lambda *_: kl.calibration_data.CalibrationDraw((torch.tensor([[1, 2, 3]]),)))
+    with pytest.raises(ValueError, match=r"KL teacher .*model\.layers\.0\.mlp\.down_proj\.weight"):
+        kl.main(["--model", str(src), "--probe", str(probe), "--base-assignment", str(recipe),
+                 "--assignment", str(recipe), "--output", str(out), "--source-prefetch", "off",
+                 "--work-dir", str(tmp_path / "work")])
+    assert not out.exists()

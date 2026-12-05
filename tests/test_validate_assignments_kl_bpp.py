@@ -342,7 +342,8 @@ def test_tied_embeddings_complete_body_only_kl_validation(tmp_path, monkeypatch)
         model = TiedModel()
     monkeypatch.setattr(kl, "require_cuda_hot_path", lambda *args: torch.device("cpu"))
     monkeypatch.setattr(kl, "stage_multimodal", lambda *args, **kwargs: (str(tmp_path), None))
-    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *args, **kwargs: model)
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *args, **kwargs: (
+        model, {"missing_keys": [], "mismatched_keys": [], "error_msgs": []}))
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
     monkeypatch.setattr(kl.calibration_data, "load_validation_calibration",
                         lambda *args: kl.calibration_data.CalibrationDraw((torch.tensor([[1, 2]]),)))

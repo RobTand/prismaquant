@@ -36,7 +36,7 @@ def config_declares_tied_embeddings(cfg: Any) -> bool:
             value = section.get("tie_word_embeddings")
         else:
             value = getattr(section, "tie_word_embeddings", None)
-        if bool(value):
+        if value is True:
             return True
     return False
 
@@ -77,10 +77,14 @@ def remaining_profile_pins(profile, *, allow_pinned=None) -> tuple[str, ...]:
     ))
 
 
-def assignment_profile_pins(explicit_ignore, profile, allocator_meta) -> set[str]:
+def assignment_profile_pins(explicit_ignore, profile, allocator_meta, *, allow_pinned=None) -> set[str]:
     """Read profile pins and the historical recipe's output head policy."""
     if explicit_ignore is not None:
         return set(explicit_ignore)
+    if profile is None:
+        return set()
+    if allow_pinned is not None:
+        return set(remaining_profile_pins(profile, allow_pinned=allow_pinned))
     meta = allocator_meta or {}
     mode = str(meta.get("lm_head_mode") or "")
     fmt = str(meta.get("lm_head_format") or "BF16").strip().upper()

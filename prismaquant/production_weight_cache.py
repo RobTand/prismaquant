@@ -89,7 +89,7 @@ import prismaquant.native_render_codec as _native_render_codec
 from .perturbed_x_cache import _check_resumed_render_score_policies
 from .mapped_weights import load_mapped_weights
 from . import name_projection
-from .recipe_names import recipe_owner_name
+from .recipe_names import recipe_owner_entries, recipe_owner_name
 from .native_render_levers import NativeRenderLevers
 from .render_cache_paths import (
     cache_weight_filename, require_injective_cache_filenames,
@@ -387,9 +387,10 @@ class ProductionWeightCache:
     # caches unpickled from older pickles that predate the field.
     _injectivity_checked_keys: int | None = None
     _recipe_cache_aliases = None
+    _recipe_cache_profile = None
 
     def __getstate__(self):
-        return {name: value for name, value in vars(self).items() if name != "_recipe_cache_aliases"}
+        return {name: value for name, value in vars(self).items() if not name.startswith("_recipe_cache_")}
 
     def __post_init__(self) -> None:
         # Normalize to ``activation_max_abs`` if a caller used the legacy
@@ -1099,6 +1100,12 @@ class ProductionWeightCache:
             if owner != name:
                 aliases.setdefault(owner, set()).add(name)
         self._recipe_cache_aliases = aliases
+        self._recipe_cache_profile = profile
+
+    def recipe_activation_max_abs(self, profile=None) -> dict[str, float]:
+        """Return per-owner maxima. Keep the stored keys for provenance and writes."""
+        return recipe_owner_entries(self.activation_max_abs or self.activation_scales or {},
+                                    profile or self._recipe_cache_profile, where="production cache activation maxima")
 
     def resolve_key(self, name: str, fmt: str) -> tuple[str, str] | None:
         """Resolve recipe aliases to the concrete stored cache key."""

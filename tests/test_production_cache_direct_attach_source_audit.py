@@ -146,6 +146,11 @@ def _check_independent_attachment(tmp_path, monkeypatch, case, cache_source, *, 
     argv = ["--model", str(attach_source), "--production-weight-cache", str(produced),
             "--production-cache-lru-gb", "0"]
     if validation:
+        from prismaquant import streaming_skeleton
+
+        monkeypatch.setattr(streaming_skeleton, "load_streaming_auto_config", lambda *a, **k: None)
+        monkeypatch.setattr(streaming_skeleton, "build_streaming_skeleton", lambda *a, **k: _TinyChain())
+
         def validated_source(path):
             assert Path(path) == Path(expected_source)
             raise _ReachedAttachment

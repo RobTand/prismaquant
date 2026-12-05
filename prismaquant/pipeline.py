@@ -23,6 +23,7 @@ from typing import Any
 from prismaquant.digests import (
     DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, bytes_sha256hex, file_sha256hex)
 from prismaquant.source_read_plan import read_safetensors_header
+from prismaquant.output_head import parse_allow_pinned
 
 
 APPROVED_RESOURCE_OWNERS: dict[str, frozenset[str]] = {
@@ -362,20 +363,20 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     "frontier-cache": _key_pairs(
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN",
         "FORMATS<-CACHE_FORMATS",
-        "OUTPUT_HEAD_FORMATS",
+        "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED",
         *_RENDER_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
     "frontier-recache": _key_pairs(
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN",
-        "OUTPUT_HEAD_FORMATS",
+        "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED",
         *_RENDER_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
     "production-cache-recached": _key_pairs(
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN", "FORMATS", "TARGET_BITS",
         "ASSIGNMENT_DIGEST",
-        "OUTPUT_HEAD_FORMATS",
+        "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED",
         *_RENDER_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
@@ -383,7 +384,7 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN",
         "FORMATS<-CACHE_FORMATS", "ASSIGNMENT_DIGEST",
         "RENDER_SCOPE<-PRODUCTION_CACHE_RENDER_SCOPE",
-        "OUTPUT_HEAD_FORMATS",
+        "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED",
         *_RENDER_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
@@ -402,7 +403,7 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "assignment-kl": _key_pairs(
         "MODEL_PATH", "FORMATS", "ASSIGNMENT_DIGEST", "DRAW_DIGEST", "MEASUREMENT_DIGEST", "MEASUREMENT_CACHE_DIGEST",
-        "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED", *_RENDER_SETTINGS, *_CB_SERIALIZATION_SETTINGS,
+        "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED", "IGNORE", *_RENDER_SETTINGS, *_CB_SERIALIZATION_SETTINGS,
     ),
     # --- GGUF lane ---------------------------------------------------------
     # llama.cpp's converter reads only the checkpoint.
@@ -509,23 +510,17 @@ def assignment_kl_measurement(
         return None
 
     from prismaquant.footprint import assignment_serialization_sha256
-    from prismaquant.layer_config import canonicalize_assignment
+    from prismaquant.layer_config import canonicalize_assignment, layer_config_metadata
+    from prismaquant.model_profiles import profile_from_config
+    from prismaquant.output_head import assignment_profile_pins, checkpoint_config
+    from prismaquant.recipe_names import recipe_owner_name
     from prismaquant.schemas import validate_layer_config_payload
 
     assignment_bytes = Path(assignment_path).read_bytes()
     assignment_payload = json.loads(assignment_bytes)
     validate_layer_config_payload(assignment_payload, str(assignment_path))
-    assignment_digest = assignment_serialization_sha256(canonicalize_assignment(assignment_payload))
     results = payload.get("results", [])
     if not isinstance(results, list):
-        return None
-    rows = [row for row in results if isinstance(row, Mapping)
-            and row.get("assignment_sha256") == assignment_digest]
-    if not rows:
-        return None
-    kl, stderr = rows[0].get("kl_mean"), rows[0].get("kl_stderr", 0.0)
-    if any(isinstance(value, bool) or not isinstance(value, (int, float))
-           or not math.isfinite(value) or value < 0 for value in (kl, stderr)):
         return None
     projection, missing = _stage_request_projection("assignment-kl", document, overrides={
         "ASSIGNMENT_DIGEST": bytes_sha256hex(assignment_bytes),
@@ -535,6 +530,21 @@ def assignment_kl_measurement(
     })
     if missing:
         raise ValueError(f"assignment KL binding lacks settings: {missing}")
+    profile = profile_from_config(checkpoint_config(projection["MODEL_PATH"]))
+    assignment_digest = assignment_serialization_sha256(canonicalize_assignment(assignment_payload, profile))
+    explicit_ignore = parse_allow_pinned(projection["IGNORE"]) if "IGNORE" in projection else None
+    pins = {recipe_owner_name(name, profile) for name in assignment_profile_pins(
+        explicit_ignore, profile, layer_config_metadata(assignment_payload), allow_pinned=projection["ALLOW_PINNED"],
+    )}
+    rows = [row for row in results if isinstance(row, Mapping)
+            and row.get("assignment_sha256") == assignment_digest and isinstance(row.get("profile_pins"), list)
+            and {recipe_owner_name(name, profile) for name in row["profile_pins"]} == pins]
+    if not rows:
+        return None
+    kl, stderr = rows[0].get("kl_mean"), rows[0].get("kl_stderr", 0.0)
+    if any(isinstance(value, bool) or not isinstance(value, (int, float))
+           or not math.isfinite(value) or value < 0 for value in (kl, stderr)):
+        return None
     manifest = Path(str(path) + ".settings.json")
     if record:
         _record_stage_settings(manifest, "assignment-kl", projection)
@@ -603,7 +613,11 @@ def stage_settings_projection(
                 and (source in _TESSERA_SCOPE_SETTINGS or source == "PLAN_ASSIGNMENT_DIGEST")
                 and not settings.get(source)):
             continue
-        if source in settings:
+        if source in {"ALLOW_PINNED", "IGNORE"} and source in settings:
+            projection[manifest_key] = ",".join(sorted(set(parse_allow_pinned(settings[source]))))
+        elif source == "IGNORE":
+            continue
+        elif source in settings:
             projection[manifest_key] = str(settings[source])
         else:
             unresolved.append(source)

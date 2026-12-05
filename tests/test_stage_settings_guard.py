@@ -91,7 +91,7 @@ def test_run_pipeline_supplies_every_declared_setting(pipeline_script):
         for keys in pipeline.STAGE_SETTINGS_KEYS.values()
         for _mk, source in keys
     }
-    missing = sorted(declared - supplied)
+    missing = sorted(declared - supplied - {"IGNORE"})
     assert not missing, (
         f"run-pipeline.sh supplies no value for {missing}; the guard would "
         "exit 2 on a partial key set")
@@ -412,6 +412,20 @@ def test_two_stages_can_own_one_path(tmp_path):
         _document(**dict(settings, NSAMPLES="999")))[0] == 2
 
 
+@pytest.mark.parametrize("stage", ["frontier-cache", "production-cache-raw", "frontier-recache",
+                                   "production-cache-recached"])
+def test_render_cache_guards_bind_pin_lifts(tmp_path, stage):
+    artifact = tmp_path / "cache.pkl"
+    settings = dict(_full_settings(), ALLOW_PINNED="conv.in_proj")
+    assert pipeline.check_stage_settings(artifact, stage, _document(**settings))[0] == 0
+    artifact.write_bytes(b"cache contents")
+    settings["ALLOW_PINNED"] = " conv.in_proj,conv.in_proj "
+    assert pipeline.check_stage_settings(artifact, stage, _document(**settings))[0] == 0
+    settings["ALLOW_PINNED"] = "conv.out_proj"
+    code, messages = pipeline.check_stage_settings(artifact, stage, _document(**settings))
+    assert code == 2 and any("ALLOW_PINNED" in message for message in messages)
+
+
 def test_unsupplied_declared_key_is_a_hard_stop(tmp_path):
     doc = _document(MODEL_PATH="m")  # DATASET/NSAMPLES/... missing
     code, messages = pipeline.check_stage_settings(
@@ -423,7 +437,7 @@ def test_unsupplied_declared_key_is_a_hard_stop(tmp_path):
 def test_late_override_resolves_a_missing_key(tmp_path):
     doc = _document(MODEL_PATH="m", DATASET="d", NSAMPLES="8", SEQLEN="512",
                     FORMATS="NVFP4", TARGET_BITS="4.75",
-                    OUTPUT_HEAD_FORMATS="",
+                    OUTPUT_HEAD_FORMATS="", ALLOW_PINNED="",
                     PRISMAQUANT_NVFP4_SCALE_RULE="", PRISMAQUANT_GPTQ_DAMP_SWEEP="0",
                     PRISMAQUANT_GPTQ_DAMP="", PRISMAQUANT_ACT_CLIP_QUANTILE="0.999",
                     PRODUCTION_CACHE_LEVERS="gptq", PRODUCTION_CACHE_DISABLE_LEVERS="",
