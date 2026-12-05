@@ -139,8 +139,14 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
 
 def campaign_capture_guard(device):
     """Split CPU cgroup and CUDA device envelopes for Spark capture stages."""
+    import math
     import torch
-    from .memory_management import CaptureMemoryGuard, DEFAULT_HOST_FLOOR_BYTES
+    from .memory_management import (
+        CaptureMemoryGuard,
+        DEFAULT_HOST_FLOOR_BYTES,
+        allocator_device,
+        enforce_device_envelope,
+    )
 
     target = torch.device(device)
     if target.type != "cuda":
@@ -149,7 +155,20 @@ def campaign_capture_guard(device):
     reserve = max(DEFAULT_HOST_FLOOR_BYTES + CaptureMemoryGuard.MARGIN_BYTES, total // 8)
     device_bytes = total - reserve
     require(device_bytes > 0, "CUDA device memory too small for capture guard reserve")
-    return CaptureMemoryGuard(target, device_bytes=device_bytes)
+    tighter_existing = False
+    get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+    if callable(get_fraction):
+        existing = float(get_fraction(allocator_device(target)))
+        if math.isfinite(existing) and 0.0 <= existing < 1.0:
+            existing_bytes = math.floor(existing * total)
+            require(existing_bytes > 0, "existing CUDA allocator envelope is too small for capture")
+            if existing_bytes <= device_bytes:
+                device_bytes = existing_bytes
+                tighter_existing = True
+    guard = CaptureMemoryGuard(target, device_bytes=device_bytes)
+    if not tighter_existing:
+        enforce_device_envelope(target, device_bytes, where="PACT campaign capture")
+    return guard
 
 
 def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None):

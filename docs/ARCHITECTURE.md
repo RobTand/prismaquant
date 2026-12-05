@@ -26038,9 +26038,12 @@ limits — resetting and
 restoring `tempfile.tempdir` on exit so containerized stages never write to a
 read-only checkout or leak scratch into published outputs. On CUDA Spark hosts,
 `campaign_capture_guard` splits the CPU cgroup cap from the device envelope
-(`total_memory - max(host_floor + margin, total_memory // 8)`) while keeping the
-unified physical `MemAvailable` floor enforced over CPU + device reservations,
-and resident-source layer admission scopes transient bounds to active windows. The terminal block selects the untied
+(`total_memory - max(host_floor + margin, total_memory // 8)`), enforces that
+CUDA allocator fraction via `enforce_device_envelope` while preserving any
+tighter existing allocator limit, keeps the unified physical `MemAvailable`
+floor enforced over CPU + device reservations, accounts for `RowEmbedding` host
+lookup buffers in `_fit_chunk`, and scopes resident-source layer admission
+transient bounds to active windows. The terminal block selects the untied
 `lm_head.weight` and has its own dense menu. The plan lists checkpoint-name `PASSTHROUGH`
 entries. `export-plan` expands an assignment into a producer plan.
 Stage 2 supplies physical execution order and unique resident storage by rank.

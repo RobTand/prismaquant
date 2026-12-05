@@ -98,6 +98,36 @@ class _FitGram:
         self.count += rows.shape[0]
 
 
+def _row_lookup_workspace_bytes(model, text_config, seq_len):
+    from .row_embedding import RowEmbedding
+
+    tables = [module for module in model.modules() if isinstance(module, RowEmbedding)]
+    if not tables:
+        return 0, 0
+    heads = max(1, int(getattr(text_config, "heads_per_ngram", 1) or 1))
+    ngram_size = max(1, int(getattr(text_config, "ngram_size", 1) or 1))
+    embed_width = max(
+        int(getattr(text_config, "ple_embed_dim", 0) or 0),
+        int(getattr(text_config, "hidden_size", 0) or 0),
+    )
+    per_token = ngram_size * heads
+    cpu_bytes = device_bytes = 0
+    for table in tables:
+        src_elem = torch.empty((), dtype=table.source_dtype).element_size()
+        dst_elem = table.weight.element_size()
+        lookups = (
+            max(per_token, (embed_width + table.embedding_dim - 1) // table.embedding_dim)
+            if embed_width > 0 else per_token
+        )
+        ids_count = seq_len * lookups
+        unique_rows = min(table.num_embeddings, ids_count)
+        # Host: ids.cpu(), unique, inverse (int64) plus contiguous source-dtype row buffer.
+        cpu_bytes += unique_rows * table.embedding_dim * src_elem + (2 * ids_count + unique_rows) * 8
+        # Device: transferred unique rows, inverse index, and gathered output tensor.
+        device_bytes += (unique_rows + ids_count) * table.embedding_dim * dst_elem + ids_count * 8
+    return cpu_bytes, device_bytes
+
+
 def _fit_chunk(model, fit, chunk, traces, max_rows, guard):
     dense, packed, grams = {}, {}, defaultdict(_FitGram)
     for layer in chunk:
@@ -121,13 +151,14 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard):
     hessian_bytes = sum(4 * cols * cols for cols in widths.values())
     prefix_bytes = sum(4 * cols * max_rows for cols in widths.values())
     workspace_bytes = 4 * widest * (2 * widest + fit.shape[1]) + forward_workspace
+    row_cpu_bytes, row_device_bytes = _row_lookup_workspace_bytes(model, text_config, fit.shape[1])
     if fit.is_cuda:
         reserve_allocation(guard.check, "before fit Hessian pass",
-                           cpu_bytes=prefix_bytes,
-                           device_bytes=hessian_bytes + workspace_bytes)
+                           cpu_bytes=prefix_bytes + row_cpu_bytes,
+                           device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
     else:
         guard.check("before fit Hessian pass",
-                    reserve_bytes=hessian_bytes + prefix_bytes + workspace_bytes)
+                    reserve_bytes=hessian_bytes + prefix_bytes + workspace_bytes + row_cpu_bytes + row_device_bytes)
 
     def observe(names, x, weights, out):
         require(all(x.shape[-1] == w.shape[1] for w in weights), f"capture input width differs for {names}")

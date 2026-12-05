@@ -3159,6 +3159,7 @@ def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monk
 
 
 def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, monkeypatch):
+    import math
     from prismaquant import memory_management
     from prismaquant.pact_campaign_probe import campaign_capture_guard
 
@@ -3168,24 +3169,45 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     gb10_total = 129_386_000_000
     (cgroup / "job" / "memory.max").write_text(str(97_039_495_168))
     (cgroup / "job" / "memory.current").write_text(str(2_740_363_264))
-    (cgroup / "job" / "memory.stat").write_text("file 397721600\ninactive_file 397721600\n")
+    (cgroup / "job" / "memory.stat").write_text(
+        "anon 2342641664\nfile 397721600\nshmem 0\nfile_dirty 0\nfile_writeback 0\n"
+    )
     membership = tmp_path / "proc-cgroup"
     membership.write_text("0::/job\n")
 
     real_guard = memory_management.CaptureMemoryGuard
-    monkeypatch.setattr(
-        memory_management,
-        "CaptureMemoryGuard",
-        lambda dev, *a, **kw: real_guard(dev, *a, cgroup_root=cgroup, membership=membership, **kw),
-    )
+
+    class _BoundGuard(real_guard):
+        def __init__(self, dev, *a, **kw):
+            super().__init__(dev, *a, cgroup_root=cgroup, membership=membership, **kw)
+
+    monkeypatch.setattr(memory_management, "CaptureMemoryGuard", _BoundGuard)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(total_memory=gb10_total))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev: 2_100_000_000)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    allocator_state = {"fractions": {0: 1.0}, "set_calls": []}
+
+    def get_fraction(device=None):
+        if isinstance(device, bool) or not isinstance(device, int):
+            raise ValueError(f"Expected integer device index, got {device!r}")
+        return allocator_state["fractions"][device]
+
+    def set_fraction(fraction, device=None):
+        if isinstance(device, bool) or not isinstance(device, int):
+            raise ValueError(f"Expected integer device index, got {device!r}")
+        allocator_state["fractions"][device] = fraction
+        allocator_state["set_calls"].append((device, fraction))
+
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", get_fraction)
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", set_fraction)
 
     avail = [118_000_000_000]
     monkeypatch.setattr(memory_management, "_host_memory_info", lambda: (avail[0], gb10_total))
 
     cpu_guard = campaign_capture_guard("cpu")
     assert not cpu_guard.separate_reservations and cpu_guard.device_bytes is None
+    assert allocator_state["set_calls"] == []
 
     cuda_guard = campaign_capture_guard("cuda")
     expected_device = gb10_total - max(
@@ -3193,14 +3215,21 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
         gb10_total // 8,
     )
     assert cuda_guard.separate_reservations and cuda_guard.device_bytes == expected_device
+    assert allocator_state["set_calls"] == [(0, pytest.approx(expected_device / gb10_total))]
     # Admits Qwen4-35B-A3B layer-0 split reservation (7.0 GB CPU + 80.2 GB GPU) cleanly.
     memory_management.reserve_allocation(
         cuda_guard.check, "resident_source:before_layer:0", cpu_bytes=7_000_000_000, device_bytes=80_200_000_000
     )
+    # Still fails closed when CPU cgroup cap is exceeded.
+    with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
+        memory_management.reserve_allocation(
+            cuda_guard.check, "too-much-cpu", cpu_bytes=95_000_000_000, device_bytes=1_000_000
+        )
     # Still fails closed when device envelope is exceeded.
+    cuda_guard_dev = campaign_capture_guard("cuda")
     with pytest.raises(RuntimeError, match="capture device memory refusal"):
         memory_management.reserve_allocation(
-            cuda_guard.check, "too-much-gpu", cpu_bytes=1_000_000, device_bytes=expected_device
+            cuda_guard_dev.check, "too-much-gpu", cpu_bytes=1_000_000, device_bytes=expected_device
         )
     # Still fails closed when unified physical host memory is insufficient.
     avail[0] = 60_000_000_000
@@ -3209,3 +3238,16 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
         memory_management.reserve_allocation(
             cuda_guard_low.check, "too-low-host", cpu_bytes=7_000_000_000, device_bytes=80_200_000_000
         )
+    # Preserves a tighter existing allocator fraction without widening it.
+    avail[0] = 118_000_000_000
+    allocator_state["fractions"][0] = 0.5
+    allocator_state["set_calls"].clear()
+    tighter_guard = campaign_capture_guard("cuda")
+    assert tighter_guard.device_bytes == math.floor(0.5 * gb10_total)
+    assert allocator_state["fractions"][0] == 0.5
+    assert allocator_state["set_calls"] == []
+    # Tightens a looser existing allocator fraction down to expected_device.
+    allocator_state["fractions"][0] = 0.95
+    looser_guard = campaign_capture_guard("cuda")
+    assert looser_guard.device_bytes == expected_device
+    assert allocator_state["set_calls"] == [(0, pytest.approx(expected_device / gb10_total))]
