@@ -161,7 +161,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
 
 @pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire",
                                     "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture",
-                                    "singleton", "singleton_omitted", "singleton_wrong",
+                                    "singleton", "singleton_omitted", "singleton_wrong", "pricing",
                                     *(f"{case}-{batch}" for case in ("pricing", "body", "head") for batch in (1, 2))])
 def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, change, monkeypatch, put):
     from safetensors.torch import save
@@ -1252,7 +1252,7 @@ def test_cost_table_refuses_unbound_or_different_teacher_plan(tmp_path, other_pl
     ("wrong-layout", "layout differs"), ("pair-mismatch", "held-out family counts differ"),
     ("pair-match", None), ("pair-fit", None), ("pair-held", None),
     ("pair-order", "different execution orders"), ("default-fp8", None),
-])
+    ("unknown-fp8", "placement choice outside model.layers.0.mlp.gate_up_proj"),])
 def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path, head_campaign, put, campaign_checkout, case, refusal):
     from prismaquant.pact_campaign_jobs import plan_placements
     config, body, tensors, spec, save_source = head_campaign
@@ -1282,8 +1282,8 @@ def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path, head_campaign,
         tr = put("trials-"+name, dict(census_sha256=census["sha256"], measurement=measurement, rows=[dict(order=seq, phase="p", rep=0)]))
         return put("order-"+name, dict(ranks=[dict(census=census, trials=tr)], manifest_sha256="f"*64))
     execution, alternating = pin_order("a", order), [fp8, bf16, fp8, bf16, fp8]
-    pattern = {"impossible": [fp8, fp8, bf16, bf16, fp8], "counts": [fp8, fp8, fp8, bf16, fp8], "default-fp8": [fp8_default]}.get(case, alternating)
-    layout = "uniform" if case == "default-fp8" else ("blocked" if case in ("impossible", "counts", "wrong-layout") else "alternating")
+    pattern = {"impossible": [fp8, fp8, bf16, bf16, fp8], "counts": [fp8, fp8, fp8, bf16, fp8], "default-fp8": [fp8_default], "unknown-fp8": ["TESSERA_INVALID_K1@fp8_per_token_dynamic"]}.get(case, alternating)
+    layout = "uniform" if case in ("default-fp8", "unknown-fp8") else ("blocked" if case in ("impossible", "counts", "wrong-layout") else "alternating")
     arms = {"arm": (layout, pattern)}
     if paired:
         held = alternating if case == "pair-match" else ([fp8, fp8, fp8, bf16, bf16] if case == "pair-order" else [bf16, fp8, bf16, fp8, bf16])
@@ -1305,7 +1305,7 @@ def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path, head_campaign,
             for name, arm in campaign_json((out/"placements.json").read_bytes()).items():
                 assert arm["placement"]["execution_order"]["sha256"] == execution["sha256"]
                 assert [read_pin(out, arm["assignment"])[m] for m in order] == ([fp8]*len(order) if case == "default-fp8" else arms[name][1])
-    if case not in ("wrong-pin", "no-pin", "default-fp8"):
+    if case not in ("wrong-pin", "no-pin", "default-fp8", "unknown-fp8"):
         alt = pin_order("b", [order[i] for i in (0, 3, 1, 4, 2)]) if case == "pair-order" else execution
         submitted = {n: dict(checkpoint=str(tmp_path/"model"), placement=dict(layout=ly, execution_order=alt if n == "held" else execution),
                              assignment=put(n+".json", dict(zip(order, pat, strict=True)))) for n, (ly, pat) in arms.items()}

@@ -69,7 +69,7 @@ def plan_placements(spec, base, output):
                 if fmt is None and isinstance(choice, str):
                     try:
                         fmt = table.get(candidate_format(choice))
-                    except ValueError:
+                    except (KeyError, ValueError):
                         fmt = None
                 require(fmt is not None, f"placement choice outside {block['module']}")
             assignment.update(dict.fromkeys(block["members"], fmt))
