@@ -90,7 +90,8 @@ class _ShardSlice:
 
 
 _EMPTY_MASK_AXIS = object()
-_UNIT_PROXY = torch.empty(1, dtype=torch.uint8)
+with torch.inference_mode(False):
+    _UNIT_PROXY = torch.empty(1, dtype=torch.uint8, device="cpu")
 
 
 class _MetaIndexCapture(TorchDispatchMode):
@@ -213,7 +214,7 @@ def _indexed_slice_offsets(base_offset, base_shape, base_strides, indices, outpu
             if not empty:
                 flat = part.reshape(-1).to(dtype=torch.long)
                 values = torch.where(flat < 0, flat + size, flat)
-                key = torch.arange(values.numel(), dtype=torch.long).reshape(part.shape)
+                key = torch.arange(values.numel(), dtype=torch.long, device="cpu").reshape(part.shape)
                 compact.append(len(values))
                 offsets.append((values, stride))
                 keys.append(key)
@@ -221,10 +222,11 @@ def _indexed_slice_offsets(base_offset, base_shape, base_strides, indices, outpu
     if empty:
         return None
     with torch.inference_mode(False), torch.no_grad():
-        positions = torch.full(output_shape, base_offset, dtype=torch.long)
+        positions = torch.full(output_shape, base_offset, dtype=torch.long, device="cpu")
         for axis, (values, stride) in enumerate(offsets):
             if stride:
-                grid = (values if torch.is_tensor(values) else torch.as_tensor(values, dtype=torch.long)).reshape(
+                grid = (values if torch.is_tensor(values)
+                        else torch.as_tensor(values, dtype=torch.long, device="cpu")).reshape(
                     (1,) * axis + (len(values),) + (1,) * (len(compact) - axis - 1))
                 positions.add_(grid.expand(compact)[tuple(keys)], alpha=stride)
     return positions.numpy()
@@ -303,7 +305,7 @@ class DescriptorShardReader:
         if self._own_cpu_bytes:
             tensor = self._read_owned(name, index, start, end, dtype, shape)
         elif start == end:
-            tensor = torch.empty(shape, dtype=dtype)
+            tensor = torch.empty(shape, dtype=dtype, device="cpu")
         else:
             # Torch retains self._mapping until the last storage alias dies; never call .release() on it.
             if self._mapping is None:
@@ -331,11 +333,11 @@ class DescriptorShardReader:
         else:
             raw, shape = self._read_owned_slice(name, index, start, end, dtype.itemsize, shape)
         return (torch.frombuffer(raw, dtype=torch.uint8).view(dtype).reshape(shape)
-                if raw else torch.empty(shape, dtype=dtype))
+                if raw else torch.empty(shape, dtype=dtype, device="cpu"))
 
     def _read_owned_slice(self, name, index, start, end, width, shape):
         # Inference tensors omit the view metadata used to resolve basic indices.
-        with torch.inference_mode(False):
+        with torch.inference_mode(False), torch.device("cpu"):
             proxy = _UNIT_PROXY.as_strided(shape, (0,) * len(shape))
             meta = torch.empty(shape, dtype=torch.uint8, device="meta")
             capture = _MetaIndexCapture(proxy, meta)

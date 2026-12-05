@@ -321,3 +321,31 @@ def test_the_proof_flags_go_together_and_only_on_a_selected_row(monkeypatch, tmp
     with pytest.raises(SystemExit):
         campaign.main(_proof_argv(plain, tmp_path / 'p.json', '0' * 64))
     assert 'requires selected streaming capture reuse' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('context', ['meta', 'inference'])
+def test_mapped_weights_slice_after_first_import_under_torch_context(tmp_path, context):
+    import subprocess
+    import sys
+    from safetensors.torch import save_file
+
+    shard = tmp_path / 'cpu.safetensors'
+    save_file({'w': torch.arange(24).reshape(3, 4, 2)}, shard)
+    script = (
+        "import sys, torch\n"
+        "ctx = torch.device('meta') if sys.argv[1] == 'meta' else torch.inference_mode()\n"
+        "with ctx:\n"
+        "    import prismaquant.mapped_weights as mw\n"
+        "assert mw._UNIT_PROXY.device.type == 'cpu' and not mw._UNIT_PROXY.is_inference()\n"
+        "w = torch.arange(24).reshape(3, 4, 2)\n"
+        "with open(sys.argv[2], 'rb') as f, mw.DescriptorShardReader(f.fileno(), 'pt') as r:\n"
+        "    for ix in ([2, 0], True, torch.tensor(True), (True, [1])):\n"
+        "        assert torch.equal(r.get_slice('w')[ix], w[ix])\n"
+        "    with torch.device('meta'):\n"
+        "        out = r.get_slice('w')[[2, 0]]\n"
+        "        assert out.device.type == 'cpu' and torch.equal(out, w[[2, 0]])\n"
+    )
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    proc = subprocess.run([sys.executable, '-c', script, context, str(shard)],
+                          capture_output=True, text=True, check=False, env=env)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
