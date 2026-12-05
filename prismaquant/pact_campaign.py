@@ -142,8 +142,8 @@ def main(argv=None):
     try:
         if args.stage in SPARK_STAGES:
             require_spark_host()
-        read_spec = campaign_solve_json if args.stage in ("solve", "replay", "jobs") else campaign_json
-        spec = read_spec(args.spec.read_bytes())
+        raw = args.spec.read_bytes()
+        spec = campaign_solve_json(raw, stage=args.stage) if args.stage in ("solve", "replay", "jobs") else campaign_json(raw)
         base = args.spec.resolve().parent
         output = args.output.absolute()
         output.parent.mkdir(parents=True, exist_ok=True)

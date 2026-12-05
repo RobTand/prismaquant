@@ -1,7 +1,6 @@
 """Read pinned campaign inputs and write staged outputs."""
 from collections.abc import Mapping
 from contextlib import contextmanager
-from decimal import Decimal
 from pathlib import Path
 import os
 import re
@@ -43,18 +42,25 @@ def campaign_json(raw):
                              constant=lambda k: ValueError(f"invalid number {k}"))
 
 
-def campaign_solve_json(raw):
-    """Keep decimal policy tokens exact through solve, job publication, and replay."""
-    def numbers(value, in_policy=False):
-        if isinstance(value, dict):
-            return {k: numbers(v, in_policy or k == "balanced_selection") for k, v in value.items()}
-        if isinstance(value, list):
-            return [numbers(v, in_policy) for v in value]
-        if isinstance(value, Decimal):
-            return str(value) if in_policy else float(value)
-        return value
+def campaign_solve_json(raw, *, stage="solve"):
+    """Retain decimal tokens only in the balanced policy of each solve case."""
+    doc = campaign_json(raw)
+    if stage == "jobs" and doc["stage"] != "solve":
+        return doc
+    section = {"jobs": "measurement", "replay": "solve", "solved": "inputs", "solve": None}[stage]
 
-    return numbers(exact_receipt_json(raw))
+    def cases(document):
+        return (document[section] if section else document).get("cases", {})
+
+    rows = cases(doc)
+    fields = [(name, key) for name, case in rows.items()
+              if isinstance(policy := case.get("balanced_selection"), dict)
+              for key, value in policy.items() if isinstance(value, float)]
+    if fields:
+        exact = cases(exact_receipt_json(raw))
+        for name, key in fields:
+            rows[name]["balanced_selection"][key] = str(exact[name]["balanced_selection"][key])
+    return doc
 
 
 def recorded_wave2c(recipe):
