@@ -99,7 +99,7 @@ class EdgeTopology:
 class ModelTopology:
     blocks: tuple[BlockTopology, ...]
     edges: tuple[EdgeTopology, ...]
-    fixed_wire: int = 0
+    fixed_wire: int | None = 0
     fixed_resident: tuple[int, ...] = (0,)
     fixed_families: tuple[str, ...] = ()
     fixed_wire_manifest: Mapping[str, str] = field(default_factory=dict)
@@ -318,8 +318,8 @@ def build_physical_schedule(
 
     A block with no candidate_formats inherits the schedule-level menu.
     Uniform references use the formats that every block offers.
-    For a nonzero fixed_wire, fixed_wire_manifest maps each fixed module to its attested Tessera format.
-    The wire table must give those frames' byte counts. Their sum must equal fixed_wire.
+    The wire table must give the byte count of each frame in fixed_wire_manifest.
+    Their sum must equal fixed_wire when the topology specifies a total.
     Each named reader supplies one measured invocation time under the receipt's timing rule, including for TP.
     All shards bind by rank, module, family and reference rungs. Charge wire once per module.
     With a site, sum its isolated reader times. The binder adds the signed site residual.
@@ -329,7 +329,8 @@ def build_physical_schedule(
     check.require(expected_scope_digest is None or expected_scope_digest == digest, "scope digest mismatch")
     check.string(byte_scope, where="byte_scope")
     fixed = _rank_bytes(topology.fixed_resident, scope.tensor_parallel, "fixed_resident")
-    check.integer(topology.fixed_wire, where="fixed_wire", minimum=0)
+    if topology.fixed_wire is not None:
+        check.integer(topology.fixed_wire, where="fixed_wire", minimum=0)
     check.require(isinstance(topology.fixed_families, (list, tuple)) and
                   set(topology.fixed_families) <= {op.family for op in scope.operators.values()}, "unknown fixed_families")
     check.require(topology.blocks, "empty block topology")
@@ -359,7 +360,7 @@ def build_physical_schedule(
             check.require(row.keys() <= formats, f"B2 loss for {member!r} outside candidate formats")
     prices = _MeasuredOptions(receipt, b2_losses, wire_bytes, isolated_phase_ms, resident_bytes)
     fixed_wire, manifest_families, manifest_owners = prices.fixed_frame_bytes(topology.fixed_wire_manifest, modules)
-    check.require(fixed_wire == topology.fixed_wire,
+    check.require(topology.fixed_wire is None or fixed_wire == topology.fixed_wire,
                   f"fixed_wire {topology.fixed_wire} differs from fixed_wire_manifest total {fixed_wire}")
     cells = {(reader.module, fmt) for reader, formats in readers for fmt in formats}
     check.require(not (wire_bytes.keys() - cells - topology.fixed_wire_manifest.items()),

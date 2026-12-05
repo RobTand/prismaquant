@@ -6,7 +6,7 @@ from random import Random
 from statistics import mean
 import os
 
-from prismaquant.pact_campaign_plan import deployed, local_geometry
+from prismaquant.pact_campaign_plan import deployed, is_output_head, local_geometry, require_launch_geometry
 from prismaquant.pact_campaign_io import captured_trace, qualified_image, require_spark_host, runtime_result, serve_runtime_request
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, write
@@ -33,6 +33,14 @@ def measurement_manifest(checkpoint, digest, archive):
     ref = dict(path=name, sha256=digest)
     raw = pinned_bytes(checkpoint, ref)
     return campaign_json(raw), write(archive, name, raw) if archive is not None else ref
+
+
+def require_forward_geometry(rows, modules, prompts):
+    tokens = sum(map(len, prompts))
+    for row in rows:
+        for name, record in row["records"].items():
+            info = modules[name]
+            require_launch_geometry(name, info, record, len(prompts) if is_output_head(info) else tokens)
 
 
 def measure_arm(stage, spec, base, output):
@@ -101,6 +109,8 @@ def measure_arm(stage, spec, base, output):
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
         modules, assignment = deployed(plan, topo, manifest)
+        if stage == "stage4" and kind == "uniform":
+            require(len({info["format"] for info in modules.values()}) == 1, "uniform control requires one exact format")
         rank_frames = bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)
         from tools.pact_runtime_scales import checkpoint_scales
         scales = checkpoint_scales(checkpoint, loader_files, modules)
@@ -146,14 +156,8 @@ def measure_arm(stage, spec, base, output):
         call("begin", mode=mode, prompts=prompts, routes=routes, stop_after=stop_after)
         generations = llm.generate([dict(prompt_token_ids=p) for p in prompts],
             SamplingParams(temperature=0, max_tokens=1, logprobs=1, detokenize=False, ignore_eos=True), use_tqdm=False)
-        from tessera.serving.scheme import parse_eager_shape
         rows = call("finish")
-        for row in rows:
-            for name, record in row["records"].items():
-                info = modules[name]
-                require(parse_eager_shape(record["shape"]) == (sum(map(len, prompts)), *info["local_shape"])
-                        and record["contract"] == info["contract"] and record["policy"] == info["family"] + ":resident",
-                        f"wrong native launch geometry or contract for {name}")
+        require_forward_geometry(rows, modules, prompts)
         return rows, generations
     try:
         if stage == "stage4":

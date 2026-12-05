@@ -35,10 +35,11 @@ FINITE_SCRATCH_BYTES = 1 << 20
 
 def _capture_roster(plan, topology, profile, modules):
     header = read_artifact_header(plan["model"])
+    layer_prefix = profile.live_to_recipe_name(profile.body_layer_prefix() + ".")
     layers, keys, shapes, filenames = defaultdict(list), {}, {}, set()
     for block in producer_blocks(plan, topology):
         name = block["module"]
-        layer = block.get("layer_index", _prefix_layer_index(name, profile.body_layer_prefix() + "."))
+        layer = block.get("layer_index", _prefix_layer_index(name, layer_prefix))
         weights, dense, packed = block_projections(plan, block, block["members"], modules, profile)
         for member in block["members"]:
             weight = weights[member]
