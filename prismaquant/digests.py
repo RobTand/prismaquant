@@ -585,6 +585,11 @@ def git_blob_sha1hex(data: bytes | bytearray | memoryview) -> str:
     return digest.hexdigest()
 
 
+def bytes_md5hex(data: bytes | bytearray | memoryview) -> str:
+    """Upstream FLA AutotuneKey.key_hash compatibility (non-cryptographic cache key)."""
+    return hashlib.md5(data).hexdigest()
+
+
 def bytes_sha256hex(data: bytes | bytearray | memoryview) -> str:
     return hashlib.sha256(data).hexdigest()
 

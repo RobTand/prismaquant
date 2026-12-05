@@ -10,7 +10,6 @@ fla_config_identity() records it as data.
 """
 from __future__ import annotations
 
-import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
@@ -19,7 +18,7 @@ import os
 import sys
 from pathlib import Path
 
-from .digests import canonical_json_sha256, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT, bytes_md5hex, canonical_json_sha256, file_sha256hex
 
 #: fla kernels with a plain @triton.autotune, which strict mode does not read.
 #: fla-core 0.6.1 moved fused_norm_gate under fla.modules.norm.fused_norm_gate.
@@ -95,8 +94,11 @@ def _valid_pin_file(path: Path, target_minor: tuple[int, int]) -> int:
         cfg = entry.get("config")
         if not isinstance(cfg, dict) or not (_REQUIRED_CONFIG_KEYS <= cfg.keys()):
             return 0
-        key_json = json.dumps(entry["autotune_key"], separators=(",", ":"), sort_keys=True)
-        if key_hash != hashlib.md5(key_json.encode()).hexdigest():
+        try:
+            key_bytes = DIRECT_ASCII_STRICT.encoded(entry["autotune_key"])
+        except (TypeError, ValueError):
+            return 0
+        if key_hash != bytes_md5hex(key_bytes):
             return 0
     return len(entries)
 
