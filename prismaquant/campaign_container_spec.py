@@ -24,6 +24,16 @@ TESSERA_PINS_ROOT = Path("/mnt/shared/tessera-pins")
 TESSERA_PRODUCER_TARGET = Path("/tessera-producer")
 TESSERA_CONTRACT_TARGET = Path("/run/prismaquant/tessera_runtime_contract.json")
 TESSERA_IMAGE_COMMIT = Path("/opt/tessera/commit")
+PACT_KERNEL_CACHE_TARGET = Path("/run/prismaquant/kernel-cache")
+PACT_KERNEL_CACHE_ENV = (
+    ("TRITON_CACHE_DIR", "triton"),
+    ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+    ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+)
+PACT_PROTECTED_TARGETS = (
+    TESSERA_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, PACT_KERNEL_CACHE_TARGET,
+    Path("/usr"), Path("/opt"), Path("/workspace"),
+)
 
 
 def pact_tessera_mount(stage, producer_commit, contract_sha256):
@@ -41,14 +51,6 @@ def pact_tessera_mount(stage, producer_commit, contract_sha256):
     source, target = ((src, TESSERA_PRODUCER_TARGET) if stage in PACT_PRODUCER_STAGES
                       else (contract, TESSERA_CONTRACT_TARGET))
     return dict(source=str(source), target=str(target), readonly=True)
-
-
-PACT_KERNEL_CACHE_TARGET = Path("/run/prismaquant/kernel-cache")
-PACT_KERNEL_CACHE_ENV = (
-    ("TRITON_CACHE_DIR", "triton"),
-    ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
-    ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
-)
 
 
 def pact_container_environment(stage, image):
@@ -78,6 +80,10 @@ def pact_container_stage(spec, command):
     return None
 
 
+def mount_paths_overlap(left, right):
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
 def validate_pact_mounts(spec, stage, mounts, checkout):
     image = spec["container"]["image"]
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
@@ -91,15 +97,13 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
         expected = pact_tessera_mount(stage, pin.get("producer_commit", pin.get("commit")), pin["contract_sha256"])
         if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
             raise RuntimeError("missing read-only pinned Tessera mount")
-    protected = (TESSERA_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, PACT_KERNEL_CACHE_TARGET, Path("/usr"), Path("/opt"), Path("/workspace"))
     for mount in mounts:
         if mount == expected:
             continue
         target = Path(mount["target"])
         source = Path(mount["source"]).resolve()
-        if (any(target.is_relative_to(path) or path.is_relative_to(target) for path in protected)
-                or not mount.get("readonly") and
-                (source.is_relative_to(TESSERA_PINS_ROOT) or TESSERA_PINS_ROOT.is_relative_to(source))):
+        if (any(mount_paths_overlap(target, path) for path in PACT_PROTECTED_TARGETS)
+                or not mount.get("readonly") and mount_paths_overlap(source, TESSERA_PINS_ROOT)):
             raise RuntimeError("PACT mount overlaps the Tessera source, contract, or image runtime")
 
 
