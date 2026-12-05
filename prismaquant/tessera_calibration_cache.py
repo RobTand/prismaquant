@@ -893,7 +893,7 @@ class CaptureSourceAuthentication:
                 if previous is not None:
                     history.append({key: value for key, value in previous.items()
                                     if key != 'prior_deliveries'})
-                proof = dict(name=name, sha256=row.sha256, bytes_hashed=row.size, bytes_verified=0,
+                proof = dict(name=name, sha256=row.sha256, bytes_hashed=row.size,
                     delivery_index=1 if previous is None else previous['delivery_index'] + 1,
                     native_delivery=delivery, payload_reads=0, prior_deliveries=history)
                 state['proof'] = proof
