@@ -9,8 +9,43 @@ the same contract without importing ``prismaquant`` before Docker starts
 from __future__ import annotations
 
 import math
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
+
+
+PACT_PRODUCER_STAGES = frozenset(("wire-shard", "export-arm"))
+PACT_SERVING_STAGES = frozenset(("stage2", "stage4"))
+PACT_CAPTURE_STAGES = frozenset(("capture-routes", "capture-hessians", "stage1"))
+TESSERA_PINS_ROOT = Path("/mnt/shared/tessera-pins")
+TESSERA_PRODUCER_TARGET = Path("/tessera-producer")
+TESSERA_CONTRACT_TARGET = Path("/run/prismaquant/tessera_runtime_contract.json")
+TESSERA_IMAGE_COMMIT = Path("/opt/tessera/commit")
+
+
+def pact_tessera_mount(stage, pin):
+    if stage in PACT_CAPTURE_STAGES:
+        return None
+    from .digests import file_sha256hex
+    from .tessera_serving_runtime_pin import require_exact_tessera_runtime_pin
+
+    src = TESSERA_PINS_ROOT / pin.producer_commit / "src"
+    contract = src / "tessera/serving/runtime_contract.json"
+    if contract.resolve(strict=True) != contract or not contract.is_file():
+        raise ValueError("the Tessera producer contract must be a regular file at the pinned path")
+    require_exact_tessera_runtime_pin(pin, installed_contract_sha256=file_sha256hex(contract))
+    source, target = ((src, TESSERA_PRODUCER_TARGET) if stage in PACT_PRODUCER_STAGES
+                      else (contract, TESSERA_CONTRACT_TARGET))
+    return dict(source=str(source), target=str(target), readonly=True)
+
+
+def pact_container_environment(stage, image):
+    path = "/workspace"
+    if stage in PACT_PRODUCER_STAGES:
+        path += f":{TESSERA_PRODUCER_TARGET}"
+    env = dict(PYTHONPATH=path, PACT_IMAGE_DIGEST=image.rpartition("@")[2])
+    if stage in PACT_SERVING_STAGES:
+        env["TESSERA_SERVE_MODE"] = "resident"
+    return env
 
 
 #: The native staged-input names the launcher alone supplies (``staged_launch.launch`` exports

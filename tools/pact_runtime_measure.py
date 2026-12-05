@@ -7,7 +7,9 @@ from statistics import mean
 import os
 
 from prismaquant.pact_campaign_plan import deployed, is_output_head, local_geometry, require_launch_geometry
-from prismaquant.pact_campaign_io import captured_trace, qualified_image, require_spark_host, runtime_result, serve_runtime_request
+from prismaquant.campaign_container_spec import TESSERA_CONTRACT_TARGET, TESSERA_IMAGE_COMMIT
+from prismaquant.pact_campaign_io import captured_trace, pinned_campaign_contract, qualified_image, readonly_files
+from prismaquant.pact_campaign_io import require_spark_host, runtime_result, serve_runtime_request, serving_cell_code
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, write
 from tools.pact_runtime_live import live_probe_worker
@@ -43,31 +45,54 @@ def require_forward_geometry(rows, modules, prompts):
             require_launch_geometry(name, info, record, len(prompts) if is_output_head(info) else tokens)
 
 
+def serving_identity(plan, image):
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
+
+    digest = os.environ.get("PACT_IMAGE_DIGEST")
+    require(digest and image.endswith("@" + digest) and os.environ.get("TESSERA_SERVE_MODE") == "resident",
+            "different serving image or TESSERA_SERVE_MODE")
+    readonly_files([TESSERA_CONTRACT_TARGET])
+    raw = TESSERA_CONTRACT_TARGET.read_bytes()
+    contract = pinned_campaign_contract(raw)
+    commit, source = serving_cell_code(qualified_image(plan, image, contract=contract))
+    pin = load_tessera_serving_runtime_pin()
+    identity = dict(image_digest=digest, contract_sha256=pin.contract_sha256, tessera_commit=commit or pin.commit)
+    if source:
+        from tessera.serving.source_identity import serving_source_sha256
+
+        try:
+            live_commit = TESSERA_IMAGE_COMMIT.read_text().strip()
+        except FileNotFoundError:
+            live_commit = None if TESSERA_IMAGE_COMMIT.is_symlink() else os.environ.get("TESSERA_GIT")
+        require(live_commit == commit, "different Tessera serving commit")
+        live_source = serving_source_sha256()
+        require(live_source == source, "different Tessera serving source digest")
+        identity["serving_source_sha256"] = live_source
+    else:
+        require_pinned_tessera_runtime(pin)
+        require(os.environ.get("TESSERA_GIT") == pin.commit, "different Tessera serving commit")
+    return identity, contract, raw
+
+
 def measure_arm(stage, spec, base, output):
     require_spark_host()
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
+    plan = read_pin(base, spec["plan_inputs"])
+    measured_environment(plan, spec, "serving")
+    identity, contract, contract_raw = serving_identity(plan, spec["image"])
     from prismaquant.pact_campaign_probe import read_tensors
     from vllm import LLM, SamplingParams
     import torch
 
-    plan = read_pin(base, spec["plan_inputs"])
-    measured_environment(plan, spec, "serving")
-    if plan.get("environment"):
-        qualified_image(plan, spec["image"])
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different measurement topology")
     trace = captured_trace(plan, spec, base) if stage == "stage2" and plan["stacks"] else None
-    runtime_pin = load_tessera_serving_runtime_pin()
-    require_pinned_tessera_runtime(runtime_pin)
-    require(os.environ["TESSERA_GIT"] == runtime_pin.commit and os.environ["TESSERA_SERVE_MODE"] == "resident"
-            and spec["image"].endswith("@" + os.environ["PACT_IMAGE_DIGEST"]), "different runtime or serving image")
     options = serving_options(plan, spec)
     flags = {k: os.environ.get(k, "unset") for k in ("TESSERA_DENSE_FUSED", "TESSERA_FUSED_E4M3_MMA",
              "VLLM_ENABLE_V1_MULTIPROCESSING", "VLLM_PLUGINS")}
     flags["engine_options"] = codec.encoded({k: v for k, v in options.items() if k != "model"}).decode()
     from importlib.metadata import version
-    runtime = dict(packages={k:version(k) for k in ("vllm", "torch", "transformers")}, flags=flags, tp=plan["tensor_parallel"], image_digest=os.environ["PACT_IMAGE_DIGEST"],
-        execution_mode="eager", tessera_commit=runtime_pin.commit, contract_sha256=runtime_pin.contract_sha256,
+    runtime = dict(**identity, packages={k:version(k) for k in ("vllm", "torch", "transformers")}, flags=flags, tp=plan["tensor_parallel"],
+        execution_mode="eager",
         decode_once=os.environ.get("TESSERA_E4M3_DECODE_ONCE", "unset"))
     kind = spec.get("kind")
     is_teacher = stage == "stage4" and kind == "teacher"
@@ -104,7 +129,6 @@ def measure_arm(stage, spec, base, output):
                 and binding["source_files_sha256"] == spec["source_files"]["sha256"]
                 and binding["manifest_sha256"] == spec["manifest_sha256"], "different body export binding")
         manifest_path = checkpoint / "tessera_serving_manifest.json"
-        from prismaquant.pact_campaign_io import readonly_files
         readonly_files([manifest_path])
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
@@ -137,9 +161,12 @@ def measure_arm(stage, spec, base, output):
     labels = dispatch_labels({m:v["format"] for m,v in modules.items()}, degree)
     sequence = 0
     campaign = codec.sha256(dict(stage=stage, spec=spec, base=str(base), output=str(output)))
+    extension_patterns = [row["filename_glob"] for row in contract["native_extensions"]]
     def call(action, **args):
         nonlocal sequence
         sequence += 1
+        if action == "extensions":
+            args["patterns"] = extension_patterns
         request = dict(campaign_sha256=campaign, sequence=sequence, action=action, args=args)
         replies = llm.apply_model(partial(live_probe_worker, request=request))
         require(len(replies) == degree, "incomplete live worker replies")
@@ -162,7 +189,8 @@ def measure_arm(stage, spec, base, output):
     try:
         if stage == "stage4":
             from prismaquant.pact_campaign_gold import served_arm
-            served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales)
+            served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward,
+                       labels, manifest_ref, scope, scales, contract_raw=contract_raw)
             return
         split = "gate" if spec["placement"]["layout"] == "alternating" else "fit"
         ids_ref = spec[split+"_ids"]

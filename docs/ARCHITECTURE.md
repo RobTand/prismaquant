@@ -25866,8 +25866,17 @@ The generated solver and measurement jobs set Flux placement to `aarch64` (spark
 PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
 The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.
 Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
-Each row declares that checkout and its commit, a read-only mount at `/workspace`, and `PYTHONPATH=/workspace`.
+Each row declares that checkout and its commit, and mounts it read-only at `/workspace`.
 The container launcher checks the mount against the source admitted by Flux before it starts the job.
+Capture jobs and Stage 1 use the capture image with `PYTHONPATH=/workspace`.
+`wire-shard` and `export-arm` mount the pinned Tessera producer source read-only at `/tessera-producer`.
+The launcher checks the contract digest in that source and sets `PYTHONPATH=/workspace:/tessera-producer` for these jobs.
+Stage 2 and Stage 4 mount the pinned contract file read-only at `/run/prismaquant/tessera_runtime_contract.json`.
+They use the serving image's Python package and native extensions, with `PYTHONPATH=/workspace` and `TESSERA_SERVE_MODE=resident`.
+They check the file digest and select qualified cells for the exact image from those bytes.
+For cells with a serving code stamp, they check the installed source digest and the commit recorded in the image.
+Without a code stamp, they require the installed contract and `TESSERA_GIT` to match the tracked pin.
+The Stage 2 scope carries the measured serving commit and any source digest into pricing and served validation.
 Stage 3 solves the caps in order in one process. The campaign invokes the mounted
 `tools.pact_runtime_*` commands for vLLM measurements, rank-local wire cuts, routed
 scale reductions and launch checks. Each adapter returns the SHA-256 of its complete request.

@@ -24,7 +24,8 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured
     matched = [c["id"] for c in contract["lane_eligibility"]["cells"]
                if c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"
                and c["platform"] == record["platform"] and (c["structure"], c["family"], c["regime"]) == (op.structure, op.family, regime)
-               and cell_matches_runtime(c, image=image, execution_mode=scope.execution_mode)
+               and cell_matches_runtime(c, image=image, execution_mode=scope.execution_mode,
+                                        activation_contract=op.activation_contract)
                and "TESSERA_SERVE_MODE=resident" in c.get("requires_serve_flags", ()) and not c.get("predicates")
                and cell_covers_rung(c, rung, definition)
                and ("@" not in fmt or c.get("activation_contract") == op.activation_contract)

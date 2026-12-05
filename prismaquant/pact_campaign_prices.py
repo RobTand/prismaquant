@@ -98,6 +98,17 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     from .tessera_runtime_contract import contract_path
     from .digests import file_sha256hex
     require(file_sha256hex(contract_path()) == scope["contract_sha256"], "installed runtime contract differs")
+    from .pact_campaign_io import qualified_image_cells, serving_cell_code
+    cells = qualified_image_cells(contract, spec["image"])
+    commit, serving_source = serving_cell_code(cells) if cells else ("", "")
+    require((scope.get("serving_source_sha256") or "") == serving_source
+            and (not serving_source or scope["tessera_commit"] == commit),
+            "measured Tessera serving code differs from the qualified cells")
+    if serving_source:
+        from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
+
+        require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(),
+                                          installed_contract_sha256=scope["contract_sha256"])
     costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe)
     catalog_doc = read_pin(base, spec["catalog"])
     catalog = catalog_doc["catalog"]

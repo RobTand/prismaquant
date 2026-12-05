@@ -323,6 +323,11 @@ def assemble_stage2(spec, base, output):
         forward_compiled=False,profile_sha256=spec["plan_inputs"]["sha256"],protocol_sha256=evidence["protocol"]["sha256"],
         routing_trace_sha256=evidence.get("routing_traces",{}).get("sha256"),required_fused_strata=[])
     expected = spec["scope"]
+    if "serving_source_sha256" in runtime:
+        measured["serving_source_sha256"] = runtime["serving_source_sha256"]
+    require("serving_source_sha256" not in expected or
+            expected["serving_source_sha256"] == runtime.get("serving_source_sha256"),
+            "requested serving_source_sha256 differs from measurement")
     for field in expected.keys() & measured.keys():
         require(expected[field] == measured[field], f"requested {field} differs from measurement")
     scope = expected | measured

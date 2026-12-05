@@ -42,6 +42,7 @@ def uniform_control_standing(served_formats, allowed_formats, *, historical, nam
 
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
+    from .pact_campaign_gold import matches_serving_scope
     from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, read_tensors, require, write
 
     from .pact_campaign_io import recorded_wave2c, require_spark_host
@@ -67,11 +68,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             and teacher["teacher_logits"]["sha256"] == teacher_sha
             and teacher["model_sha256"] == scope.checkpoint_sha256
             and teacher["stage2_scope_digest"] == scope.digest(), "teacher or Stage 2 scope differs")
-    require(teacher["runtime"]["tp"] == scope.tensor_parallel
-            and teacher["runtime"]["image_digest"] == scope.runtime_image_digest
-            and teacher["runtime"]["execution_mode"] == scope.execution_mode
-            and teacher["runtime"]["tessera_commit"] == scope.tessera_commit
-            and teacher["runtime"]["decode_once"] == scope.tessera_e4m3_decode_once, "teacher runtime differs")
+    require(matches_serving_scope(teacher["runtime"], scope), "teacher runtime differs")
     roles = {unit: op.structure for op in scope.operators.values() for module in op.modules
              if module in priced["members"] for unit in priced["members"][module]}
     rows, arms = {}, {}
@@ -85,9 +82,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         arms[name] = arm
         metrics = arm["metrics"]
         require(arm["stage2_scope_digest"] == scope.digest()
-                and arm["runtime"]["contract_sha256"] == scope.contract_sha256
-                and all(arm["runtime"][key] == teacher["runtime"][key] for key in
-                        ("tp", "image_digest", "execution_mode", "tessera_commit", "decode_once"))
+                and matches_serving_scope(arm["runtime"], scope)
                 and metrics["gate_ids_sha256"] == gate and metrics["teacher_logits_sha256"] == teacher_sha
                 and metrics["kl_tail_domain"] == "sequence" and metrics["kl_max"] == max(metrics["kl_per_sample"])
                 and len(metrics["kl_per_sample"]) == metrics["eval_window_count"] == teacher["metrics"]["eval_window_count"]

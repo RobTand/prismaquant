@@ -662,14 +662,20 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     else:
         argv += ["--user=0:0"]
     workspace = dict(source=cwd, target="/workspace", readonly=True)
+    pact = command[1:2] == ["-m"] and command[2:3] == ["prismaquant.pact_campaign"]
+    if pact and "checkout_mount" not in spec:
+        raise RuntimeError("PACT campaign requires the admitted checkout mount")
     if "checkout_mount" in spec:
         source = admission["source"]
         if (source["checkout"] != cwd or spec["checkout_mount"] != dict(workspace, commit=source["commit"])
-                or spec.get("env", {}).get("PYTHONPATH") != workspace["target"]):
+                or not pact and spec.get("env", {}).get("PYTHONPATH") != workspace["target"]):
             raise RuntimeError("checkout mount or PYTHONPATH differs from the admitted source")
         workspace = spec["checkout_mount"]
     staged_env, staged_mounts = staged_input_environment(spec, environ)
-    for mount in [workspace, *spec["container"].get("mounts", []), *staged_mounts]:
+    mounts = [*spec["container"].get("mounts", []), *staged_mounts]
+    if pact:
+        validate_pact_mounts(spec, command[3] if len(command) > 3 else None, mounts, Path(cwd))
+    for mount in [workspace, *mounts]:
         value = f"type=bind,src={mount['source']},dst={mount['target']}"
         if mount.get("readonly", False):
             value += ",readonly"
@@ -687,6 +693,39 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     if checkout_commit is not None:
         argv += ["--env", f"{CHECKOUT_COMMIT_ENV}={checkout_commit}"]
     return [*argv, image_id, *command]
+
+
+def validate_pact_mounts(spec, stage, mounts, checkout):
+    from prismaquant.campaign_container_spec import (
+        PACT_CAPTURE_STAGES, PACT_PRODUCER_STAGES, PACT_SERVING_STAGES,
+        TESSERA_CONTRACT_TARGET, TESSERA_PINS_ROOT, TESSERA_PRODUCER_TARGET,
+        pact_container_environment, pact_tessera_mount,
+    )
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    if stage not in PACT_CAPTURE_STAGES | PACT_PRODUCER_STAGES | PACT_SERVING_STAGES:
+        raise RuntimeError("unknown PACT container stage")
+    image = spec["container"]["image"]
+    if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
+        raise RuntimeError("PACT container image must have a digest")
+    if spec.get("env") != pact_container_environment(stage, image):
+        raise RuntimeError("PACT container environment or PYTHONPATH differs from the stage")
+    expected = None
+    if stage not in PACT_CAPTURE_STAGES:
+        pin_path = checkout / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"
+        expected = pact_tessera_mount(stage, load_tessera_serving_runtime_pin(pin_path))
+        if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
+            raise RuntimeError("missing read-only pinned Tessera mount")
+    protected = (TESSERA_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, Path("/usr"), Path("/opt"))
+    for mount in mounts:
+        if mount == expected:
+            continue
+        target = Path(mount["target"])
+        source = Path(mount["source"]).resolve()
+        if (any(target.is_relative_to(path) or path.is_relative_to(target) for path in protected)
+                or not mount.get("readonly") and
+                (source.is_relative_to(TESSERA_PINS_ROOT) or TESSERA_PINS_ROOT.is_relative_to(source))):
+            raise RuntimeError("PACT mount overlaps the Tessera source, contract, or image runtime")
 
 
 def _save_record(path: Path, record: dict) -> None:

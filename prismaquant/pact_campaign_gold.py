@@ -24,18 +24,24 @@ def kl_chunk_rows(token_count):
 
 
 @lru_cache(maxsize=4)
-def kl_runtime_eligibility(commit, sha256):
-    from .tessera_runtime_contract import installed_runtime_snapshot
+def kl_runtime_eligibility(commit, sha256, image, source, contract_raw):
+    from .tessera_runtime_contract import RuntimeContractSnapshot, installed_runtime_snapshot
+    from .pact_campaign_io import qualified_image_cells, serving_cell_code
 
-    snapshot = installed_runtime_snapshot()
+    snapshot = (installed_runtime_snapshot() if contract_raw is None
+                else RuntimeContractSnapshot.from_bytes(contract_raw, "PACT serving contract"))
     pin = snapshot.require_exact_pin()
-    require((commit, sha256) == (pin.commit, snapshot.sha256), "KL head runtime differs from the pinned contract")
+    cells = qualified_image_cells(campaign_json(snapshot.raw), image)
+    cell_commit, cell_source = serving_cell_code(cells) if cells else ("", "")
+    require((commit, sha256, source or "") == (cell_commit or pin.commit, snapshot.sha256, cell_source),
+            "KL head runtime differs from the pinned contract")
     return snapshot.eligibility
 
 
-def kl_head_cell_matches(table, op, record, m, *, image, execution_mode):
+def kl_head_cell_matches(table, op, record, m, *, image, execution_mode, serving_source_sha256=None):
     from .lane_eligibility import (
-        LaneEligibilityError, ServingContext, cell_evidence_admits, cell_matches_serving_context, cell_rung_launches,
+        PINNED_SERVING_SOURCE, LaneEligibilityError, ServingContext, cell_evidence_admits,
+        cell_matches_serving_context, cell_rung_launches,
     )
 
     if type(m) is not int or m < 1 or (execution_mode == "compiled" and op.structure != "routed_moe"):
@@ -58,7 +64,9 @@ def kl_head_cell_matches(table, op, record, m, *, image, execution_mode):
                 or cell.family != op.family or cell.regime != regime or cell.predicates
                 or not cell.covers_rate(rung)):
             continue
-        if not cell_matches_serving_context(cell, context) or not cell_evidence_admits(cell)[0]:
+        if (not cell_matches_serving_context(cell, context,
+                                            serving_source_sha256=serving_source_sha256 or PINNED_SERVING_SOURCE)
+                or not cell_evidence_admits(cell)[0]):
             continue
         admits, _, launches = cell_rung_launches(cell, rung, table.lanes)
         if admits and pair in launches:
@@ -66,7 +74,7 @@ def kl_head_cell_matches(table, op, record, m, *, image, execution_mode):
     return False
 
 
-def kl_dispatch_counts(ranks, head, token_count, scope, checks, *, image=None):
+def kl_dispatch_counts(ranks, head, token_count, scope, checks, *, image=None, contract_raw=None):
     from .pact_campaign_plan import require_launch_geometry
 
     expected = {head[0]} if head else set()
@@ -101,8 +109,10 @@ def kl_dispatch_counts(ranks, head, token_count, scope, checks, *, image=None):
                     require(image and image.endswith("@" + scope.runtime_image_digest)
                             and record["platform"] in {c["platform"] for c in checks[operator].values()},
                             "KL head runtime differs from Stage 2")
-                    table = kl_runtime_eligibility(scope.tessera_commit, scope.contract_sha256)
-                    require(kl_head_cell_matches(table, op, record, m, image=image, execution_mode=scope.execution_mode),
+                    table = kl_runtime_eligibility(scope.tessera_commit, scope.contract_sha256, image,
+                                                   scope.serving_source_sha256, contract_raw)
+                    require(kl_head_cell_matches(table, op, record, m, image=image, execution_mode=scope.execution_mode,
+                                                 serving_source_sha256=scope.serving_source_sha256),
                             "unqualified KL head launch")
     return native, fallback
 
@@ -265,15 +275,20 @@ def campaign_export_metadata(scope, *, image, platform, modules, assignment, man
             **({"tessera_hessian": manifest["tessera_hessian"]} if manifest.get("tessera_hessian") else {})}
 
 
-def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales):
+def matches_serving_scope(runtime, scope):
+    return (runtime["contract_sha256"] == scope.contract_sha256 and runtime["tp"] == scope.tensor_parallel
+            and runtime["image_digest"] == scope.runtime_image_digest and runtime["tessera_commit"] == scope.tessera_commit
+            and runtime.get("serving_source_sha256") == scope.serving_source_sha256
+            and runtime["execution_mode"] == scope.execution_mode and runtime["decode_once"] == scope.tessera_e4m3_decode_once)
+
+
+def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
+               *, contract_raw=None):
     from .kl_measurement import summarize_per_sequence_kl
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
     from .pact_campaign_probe import read_tensors
 
-    require(runtime["contract_sha256"] == scope.contract_sha256 and runtime["tp"] == scope.tensor_parallel
-            and runtime["image_digest"] == scope.runtime_image_digest and runtime["tessera_commit"] == scope.tessera_commit
-            and runtime["flags"] == scope.runtime_flags and runtime["execution_mode"] == scope.execution_mode
-            and runtime["decode_once"] == scope.tessera_e4m3_decode_once, "different Stage 2 runtime")
+    require(matches_serving_scope(runtime, scope) and runtime["flags"] == scope.runtime_flags, "different Stage 2 runtime")
     teacher = spec["kind"] == "teacher"
     ids = read_tensors(base, spec["gate_ids"])["input_ids"].tolist()
     gate = spec["gate_ids"]["sha256"]
@@ -333,7 +348,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             ranks = [{k: v[k] for k in ("rank", "dispatch")} for v in scores]
             observed, substituted = kl_dispatch_counts(
                 ranks, head, len(tokens), scope, priced["cell_launch_agreement"],
-                image=priced["inputs"]["image"] if head else None)
+                image=priced["inputs"]["image"] if head else None, contract_raw=contract_raw)
             native += observed
             fallback += substituted
             if head:
