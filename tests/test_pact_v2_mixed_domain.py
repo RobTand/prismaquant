@@ -20,6 +20,7 @@ from prismaquant.pact_v2_schedule_builder import (
     BlockTopology, ModelTopology, assemble_commingling_receipt, build_physical_schedule, write_physical_schedule,
 )
 from tests.pact_v2_fixtures import BF, D, FP4, FP8, census_row, one_block, op_row, pin, receipt_fixture
+from tests.tessera_producer_process import run_producer_script
 
 
 def trial(lane, q, ticks):
@@ -70,19 +71,10 @@ def nested(table):
 
 
 def price_in_fresh_process(root, ref, cfg, expected):
-    import os
-    import subprocess
-    import sys
-    from tests.test_tessera_public_metadata_api import _FORBID_RUNTIME, _ROOT, _TESSERA_ROOT
-
     out = root / "fresh-schedule"
-    source = _FORBID_RUNTIME + "\nfrom prismaquant.pact_v2_schedule_builder import main\nmain()"
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, (_TESSERA_ROOT, _ROOT))))
-    result = subprocess.run([sys.executable, "-c", source, "--inputs", str(cfg.path),
-                             "--inputs-sha256", cfg.sha256, "--receipt", str(ref.path),
-                             "--receipt-sha256", ref.sha256, "--output", str(out)],
-                            cwd=root, env=env, capture_output=True, text=True, timeout=120)
-    assert result.returncode == 0, result.stdout + result.stderr
+    run_producer_script(root, "from prismaquant.pact_v2_schedule_builder import main\nmain()",
+                        "--inputs", str(cfg.path), "--inputs-sha256", cfg.sha256,
+                        "--receipt", str(ref.path), "--receipt-sha256", ref.sha256, "--output", str(out))
     assert out.read_bytes() == expected
 
 
