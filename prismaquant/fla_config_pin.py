@@ -109,7 +109,7 @@ def _valid_pin_file(path: Path, target_minor: tuple[int, int]) -> int:
         if not isinstance(entry, dict):
             return 0
         key = entry.get("autotune_key")
-        if not isinstance(key, list) or not key:
+        if not isinstance(key, list) or not key or any(isinstance(item, (list, dict)) for item in key):
             return 0
         if not _valid_config_dict(entry.get("config")):
             return 0

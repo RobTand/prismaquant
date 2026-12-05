@@ -41,10 +41,12 @@ def test_resolve_fla_config_dir_scopes_by_triton_minor(tmp_path):
     empty_dir.mkdir()
     valid_cfg = {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "maxnreg": None, "ir_override": None}
     null_hash = hashlib.md5(b"null").hexdigest()
+    nested_hash = hashlib.md5(b"[[1]]").hexdigest()
     good_hash = hashlib.md5(b"[1]").hexdigest()
     for bad in (
         {"kernel_name": "l2norm_fwd_kernel", "triton_version": "3.8.0", "autotune_entries": {}},
         {"kernel_name": "l2norm_fwd_kernel", "triton_version": "3.8.0", "autotune_entries": {null_hash: {"autotune_key": None, "config": valid_cfg}}},
+        {"kernel_name": "l2norm_fwd_kernel", "triton_version": "3.8.0", "autotune_entries": {nested_hash: {"autotune_key": [[1]], "config": valid_cfg}}},
         {"kernel_name": "l2norm_fwd_kernel", "triton_version": "3.8.0", "default_config": "bad", "autotune_entries": {good_hash: {"autotune_key": [1], "config": valid_cfg}}},
     ):
         (empty_dir / "l2norm_fwd_kernel.json").write_text(json.dumps(bad))
