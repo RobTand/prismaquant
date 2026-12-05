@@ -4845,12 +4845,30 @@ def _main_impl(argv: Sequence[str] | None = None):
         _ALLOCATOR_TARGET_PROFILE = str(_allocator_meta["target_profile"])
         print(f"[export] allocator target profile (from layer_config): "
               f"{_ALLOCATOR_TARGET_PROFILE}", flush=True)
-    model = _native_export_skeleton(args.model, multimodal=profile.requires_multimodal_skeleton())
+    multimodal = profile.requires_multimodal_skeleton()
+    model = _native_export_skeleton(args.model, multimodal=multimodal)
+    assignment = _canonicalize_assignment(raw_recipe)
     structural_passthrough = {
         profile.live_to_recipe_name(name).removesuffix(".weight")
         for name in structural_passthrough_tensors(model, profile)
     } - output_head_aliases(profile)
-    assignment = _canonicalize_assignment(raw_recipe)
+    visual_prefixes = _visual_prefixes(profile)
+    visual_names = {name for name in assignment if name.startswith(visual_prefixes)}
+    if visual_names:
+        visual_model = model if multimodal else _native_export_skeleton(args.model, multimodal=True)
+        visual_linears = {
+            name.removeprefix("model.") for name, owner in visual_model.named_modules()
+            if name.startswith(visual_prefixes) and isinstance(owner, nn.Linear)
+        }
+        structural_passthrough.update(name for name in visual_names
+                                      if name.removeprefix("model.") not in visual_linears)
+        del visual_model
+    if profile.has_mtp() and any(name.startswith("mtp.") for name in assignment):
+        with torch.device("meta"):
+            mtp = _build_mtp_export_wrapper(args.model, profile)
+        structural_passthrough.update(name.removesuffix(".weight")
+                                      for name in structural_passthrough_tensors(mtp, profile))
+        del mtp
     bf16_passthrough = _bf16_passthrough_for_assignment(args.ignore, profile, _allocator_meta)
     pinned_assignment = {name for name in assignment
                          if profile.is_pinned_name(name, pins=bf16_passthrough)}
@@ -5487,6 +5505,20 @@ def write_config_with_quantization(
         f.write(INSERTION_ASCII_INDENT2_LAX.text(cfg))
 
 
+def _build_mtp_export_wrapper(src_model: str, profile) -> nn.Module:
+    from prismaquant.model_runtime import initialize_model_runtime
+    initialize_model_runtime()
+    from transformers import AutoConfig
+
+    cfg = AutoConfig.from_pretrained(src_model, trust_remote_code=True)
+    inner = profile.build_mtp_module(getattr(cfg, "text_config", cfg))
+    if inner is None:
+        raise RuntimeError(f"profile '{profile.name}' declares MTP but does not build an MTP module")
+    wrapper = nn.Module()
+    wrapper.add_module("mtp", inner)
+    return wrapper
+
+
 def _materialize_mtp_tensors(src_model: str,
                              assignment: dict[str, str],
                              *,
@@ -5510,26 +5542,17 @@ def _materialize_mtp_tensors(src_model: str,
     `mtp.layers.0.<rest>`). vLLM's `qwen3_5_mtp.load_weights` remaps
     `mtp.→model.` at load time.
     """
-    from prismaquant.model_runtime import initialize_model_runtime
-    initialize_model_runtime()
-    from transformers import AutoConfig
-
-    # Build an MTP wrapper with source weights.
-    cfg = AutoConfig.from_pretrained(src_model, trust_remote_code=True)
-    text_config = getattr(cfg, "text_config", cfg)
-    inner = profile.build_mtp_module(text_config)
-    if inner is None:
-        raise RuntimeError(
-            f"profile '{profile.name}' declares has_mtp() but "
-            f"build_mtp_module() returned None — MTP tensors cannot be "
-            f"rendered. Either implement build_mtp_module() or take the "
-            f"passthrough route (has_mtp() -> False + "
-            f"source_passthrough_prefixes()).")
-    wrapper = nn.Module()
-    wrapper.add_module("mtp", inner)
-    wrapper.to(dtype=torch.bfloat16)
     raw = profile.read_mtp_source_state_dict(src_model)
     from prismaquant.model_profiles.base import load_complete_mtp_state_dict
+    from prismaquant.model_profiles.structure import structural_passthrough_tensors
+
+    wrapper = _build_mtp_export_wrapper(src_model, profile).to(dtype=torch.bfloat16)
+    inner = wrapper.mtp
+    immutable = structural_passthrough_tensors(wrapper, profile)
+    inner.load_state_dict({name: tensor for name, tensor in raw.items()
+                           if f"mtp.{name}" in immutable
+                           or f"mtp.{name}".removesuffix(".weight") in bf16_passthrough},
+                          strict=False, assign=True)
     load_complete_mtp_state_dict(profile, inner, raw, where="native MTP export")
     # Move the whole MTP module to the export device so
     # _materialize_tensors_inmemory's per-linear quant runs on GPU when
@@ -5626,6 +5649,15 @@ def _filter_source_passthrough_against_materialized(
     }
 
 
+def _visual_prefixes(profile) -> tuple[str, ...]:
+    roots = profile.visual_root_prefixes() if profile is not None else ()
+    return tuple(
+        prefix + "."
+        for root in roots or ("model.visual",)
+        for prefix in ((root, root[6:]) if root.startswith("model.") else (root,))
+    )
+
+
 def _apply_visual_recipe_quant(
     src_extra: dict[str, torch.Tensor],
     assignment: dict[str, str],
@@ -5641,21 +5673,14 @@ def _apply_visual_recipe_quant(
     visual namespace when no roots are declared. Measured per-Linear choices
     and the explicit uniform control use the same native codec.
 
-    Non-Linear tensors (norms, conv1d, biases, buffers) and visual
-    keys WITHOUT a recipe entry are passed through unchanged —
-    consistent with the source census, which only admits rank-2 Linears.
+    The effective assignment admits only weights owned by visual Linears.
+    Other visual tensors keep their source representation.
 
     `device` is the compute device for quant arithmetic; outputs are
     moved to CPU before storage so they're ready for the sharded
     safetensors writer.
     """
-    roots = profile.visual_root_prefixes() if profile is not None else ()
-    roots = roots or ("model.visual",)
-    prefixes = tuple(
-        prefix + "."
-        for root in roots
-        for prefix in ((root, root[6:]) if root.startswith("model.") else (root,))
-    )
+    prefixes = _visual_prefixes(profile)
     out: dict[str, torch.Tensor] = {}
     touched = 0
     for key, tensor in src_extra.items():
@@ -5672,17 +5697,16 @@ def _apply_visual_recipe_quant(
         if fmt is None or fmt == "BF16":
             out[key] = tensor
             continue
-        if tensor.ndim != 2:
-            # Non-2D visual weights aren't Linear modules — skip them.
-            out[key] = tensor
-            continue
         weight = tensor.to(device=device, dtype=torch.float32)
         try:
             compressed = _native_render_codec.quantize_2d(
                 weight, fmt,
                 nvfp4_global_real_override=None,
                 linear_name=base,
-             cached_activations=(_CACHED_ACTIVATIONS.get(base) if _CACHED_ACTIVATIONS is not None else None), input_global_scale_override=_native_render_codec.resolve_nvfp4_input_global_scale(target=base, calibrated_scales=_INPUT_GLOBAL_SCALES), levers=_export_render_options())
+                cached_activations=(_CACHED_ACTIVATIONS.get(base) if _CACHED_ACTIVATIONS is not None else None),
+                input_global_scale_override=_native_render_codec.resolve_nvfp4_input_global_scale(target=base, calibrated_scales=_INPUT_GLOBAL_SCALES),
+                levers=_export_render_options(),
+            )
         except Exception as e:
             raise RuntimeError(
                 f"[export-stream] visual quant failed for {base} ({fmt}); "

@@ -2305,6 +2305,7 @@ pq_py_library(
         "//:prismaquant/model_profiles/gemma4",
         "//:prismaquant/model_profiles/lfm2_moe",
         "//:prismaquant/model_profiles/qwen3_5",
+        "//:prismaquant/model_profiles/registry",
         "//:prismaquant/mx_formats",
         "//:prismaquant/name_projection",
         "//:prismaquant/native_render_codec",

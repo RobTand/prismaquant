@@ -57,6 +57,15 @@ def test_native_main_emits_gemma_visual_recipe_and_matching_config(
     # recipe admission, visual codec, shard writer and config emission are real.
     monkeypatch.setattr(exporter, "materialize_tensors_streaming",
                         lambda *args, **kwargs: ({}, {}))
+    skeleton = torch.nn.Module()
+    for name in (VISION, PROJECTOR):
+        parent = skeleton
+        for component in name.split(".")[:-1]:
+            if not hasattr(parent, component):
+                parent.add_module(component, torch.nn.Module())
+            parent = getattr(parent, component)
+        parent.add_module(name.rsplit(".", 1)[-1], torch.nn.Linear(32, 32, device="meta"))
+    monkeypatch.setattr(exporter, "_native_export_skeleton", lambda *args, **kwargs: skeleton)
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path",
                         lambda *args, **kwargs: torch.device("cpu"))
     monkeypatch.setattr(exporter, "_ALLOCATOR_TARGET_PROFILE", "research")

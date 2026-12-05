@@ -143,6 +143,54 @@ def test_lfm_streaming_export_ignores_immutable_assignments(tmp_path, lfm_source
     assert manifest["bf16_audit"]["counts"] == {"passthrough_or_immutable": 4}
 
 
+def test_qwen_vl_export_keeps_visual_embedding_and_mtp_norm(tmp_path, monkeypatch):
+    from safetensors.torch import load_file, save_file
+    from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+
+    from prismaquant import gpu_guard
+    from prismaquant.model_profiles import detect_profile
+
+    src, out, recipe = (tmp_path / name for name in ("source", "export", "recipe.json"))
+    src.mkdir()
+    cfg = Qwen3_5Config(
+        text_config=dict(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                         num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+                         layer_types=["full_attention"]),
+        vision_config=dict(depth=1, num_heads=2, hidden_size=32, intermediate_size=64,
+                           out_hidden_size=32, num_position_embeddings=16),
+    )
+    cfg.architectures = ["Qwen3_5ForConditionalGeneration"]
+    cfg.save_pretrained(src)
+    profile = detect_profile(str(src))
+    with torch.device("meta"):
+        state = Qwen3_5ForConditionalGeneration(cfg).state_dict()
+        state.update({f"mtp.{name}": tensor
+                      for name, tensor in profile.build_mtp_module(cfg.text_config).state_dict().items()})
+    source = {name: torch.full(tensor.shape, 0.125, dtype=torch.bfloat16) for name, tensor in state.items()}
+    source["mtp.norm.weight"] = torch.full((32,), 0.123456, dtype=torch.float32)
+    save_file(source, src / "model.safetensors")
+    (src / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": dict.fromkeys(source, "model.safetensors"),
+    }))
+    immutable = ("model.visual.pos_embed", "mtp.norm")
+    linears = ("model.visual.blocks.0.attn.proj", "mtp.fc")
+    recipe.write_text(json.dumps(dict.fromkeys((*immutable, *linears), "FP8_E4M3")))
+    monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
+    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+    written = load_file(out / "model.safetensors")
+    quant = json.loads((out / "config.json").read_text())["quantization_config"]
+    targets = {target for group in quant["config_groups"].values() for target in group["targets"]}
+    assert targets == {"re:^visual[.]blocks[.]0[.]attn[.]proj$", "re:^mtp[.]fc$"}
+    for name in immutable:
+        key = name + ".weight"
+        assert written[key].dtype == source[key].dtype
+        assert torch.equal(written[key].view(torch.uint8), source[key].view(torch.uint8))
+        assert name + ".weight_scale" not in written
+    for name in linears:
+        assert written[name + ".weight"].dtype == torch.float8_e4m3fn
+        assert name + ".weight_scale" in written
+
+
 @pytest.fixture
 def untied_gemma4_source(tmp_path, monkeypatch):
     from safetensors.torch import save_file
