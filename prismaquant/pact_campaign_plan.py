@@ -6,6 +6,7 @@ from functools import lru_cache
 from itertools import groupby
 from math import prod
 
+from .activation_operators import candidate_format
 from .source_read_plan import read_artifact_header
 from .lane_declarations import load_lane_spec
 from .model_profiles import detect_profile
@@ -262,11 +263,13 @@ def build_campaign_plan(spec, base, output):
         if explicit_head:
             menus = _bind_head_alias(menus, head_aliases, head_recipe)
             manifest = _bind_head_alias(manifest, head_aliases, head_recipe)
-            if head_recipe in menus and head_recipe in manifest:
-                common = spec["candidate_formats"].keys() & spec["fixed_wire_manifest"].keys()
-                require(tuple(menus[head_recipe]) == (manifest[head_recipe],)
-                        and any(declared[name] in head_aliases for name in common),
-                        "conflicting output head declarations in candidate_formats and fixed_wire_manifest")
+        menus = {key: [candidate_format(fmt) for fmt in formats] for key, formats in menus.items()}
+        manifest = {name: candidate_format(fmt) for name, fmt in manifest.items()}
+        if head_recipe in menus and head_recipe in manifest:
+            common = spec["candidate_formats"].keys() & spec["fixed_wire_manifest"].keys()
+            require(tuple(menus[head_recipe]) == (manifest[head_recipe],)
+                    and any(declared[name] in head_aliases for name in common),
+                    "conflicting output head declarations in candidate_formats and fixed_wire_manifest")
     header = read_artifact_header(model)
     sizes = {k: row["data_offsets"][1] - row["data_offsets"][0] for k, row in header.items()}
     fixed = {}
@@ -506,7 +509,6 @@ def local_geometry(info, rank_shapes):
 
 
 def manifest_format(info):
-    from .activation_operators import candidate_format
     from tessera.metadata import ROUTES
     from tessera.export_serving import PAYLOAD_FAMILY_BY_ROUTE
 

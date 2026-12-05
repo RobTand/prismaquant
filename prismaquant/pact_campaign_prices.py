@@ -187,8 +187,9 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                         f"unserved launch {phase}/{key}")
                 existing = qualified.setdefault(key, {})
                 if planned or phase not in existing:
-                    m = receipt.scope.phases[phase].batch_size if module == head else None
-                    if m is not None:
+                    shape = receipt.scope.phases[phase]
+                    m = shape.batch_size if module == head else shape.M
+                    if planned:
                         require_launch_geometry(module, info, rec, m)
                     match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, spec["image"],
                                              measured=bool(planned), m=m)

@@ -179,8 +179,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 require(frontier["receipt_sha256"] == receipt_ref["sha256"], f"{name}: different workload receipt")
                 phases = workload_phases(frontier, scope)
             checks = priced["cell_launch_agreement"]
-            expected = workload_evidence(phases, protocol["gate_phases"], scope, labels, checks)
             head = kl_head_module(modules, plan)
+            expected = workload_evidence(phases, protocol["gate_phases"], scope, labels, checks,
+                                         head=head[0] if head else None)
             token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
             verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
                                      token_count=token_count, scope=scope, checks=checks,

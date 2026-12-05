@@ -187,7 +187,7 @@ def workload_launch(op, check, phase):
     return [*op.launches[phase], op.activation_contract, check["platform"]]
 
 
-def workload_evidence(phases, gate_coords, scope, labels, checks):
+def workload_evidence(phases, gate_coords, scope, labels, checks, *, head=None):
     require(len(labels) == scope.tensor_parallel and all(labels), "incomplete workload ranks")
     evidence = {}
     for phase in phases:
@@ -205,14 +205,14 @@ def workload_evidence(phases, gate_coords, scope, labels, checks):
                 op = scope.operators[operator]
                 check = checks[operator][phase]
                 require(op.rank == rank and tuple(op.modules) == (name,), f"unqualified workload operator {operator}/{phase}")
-                records[operator] = workload_launch(op, check, phase)
+                records[operator] = (["dense"] if name == head else []) + workload_launch(op, check, phase)
             ranks.append(records)
         evidence[phase] = dict(coordinates=coords, ranks=ranks)
     return evidence
 
 
-def run_workload(phases, gate_coords, ids, scope, labels, checks, forward):
-    expected = workload_evidence(phases, gate_coords, scope, labels, checks)
+def run_workload(phases, gate_coords, ids, scope, labels, checks, forward, *, head=None):
+    expected = workload_evidence(phases, gate_coords, scope, labels, checks, head=head)
     coverage, platforms = {}, set()
     for phase, proof in expected.items():
         coords = proof["coordinates"]
@@ -222,7 +222,8 @@ def run_workload(phases, gate_coords, ids, scope, labels, checks, forward):
         ranks = []
         for rank, (row, owners) in enumerate(zip(rows, labels, strict=True)):
             require(row["rank"] == rank and row["records"].keys() == owners.keys(), "incomplete workload dispatch")
-            records = {owners[n]: launch_identity(r) for n, r in row["records"].items()}
+            records = {owners[n]: ([r.get("kind")] if n == head else []) + launch_identity(r)
+                       for n, r in row["records"].items()}
             ranks.append(records)
             platforms.update(r[-1] for r in records.values())
         coverage[phase] = dict(coordinates=coords, ranks=ranks)
@@ -280,10 +281,11 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         if spec["kind"] == "pact":
             frontier = read_pin(base,spec["frontier"])
             phases = workload_phases(frontier, scope)
-        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, labels,
-                                            priced["cell_launch_agreement"], forward)
-        native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
         head = kl_head_module(modules, plan)
+        head_name = head[0] if head else None
+        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, labels,
+                                            priced["cell_launch_agreement"], forward, head=head_name)
+        native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
         head_dispatches = []
     for i,tokens in enumerate(ids):
         rows,generations = forward([tokens], mode="logits", routes={})
@@ -294,7 +296,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                 require(row["records"].keys() == owners.keys(), "incomplete KL dispatch")
                 for name, rec in row["records"].items():
                     key = owners[name]
-                    require(all(scope.operators[key].launches[p] == (rec["symbol"],rec["decoder"])
+                    require((name != head_name or rec.get("kind") == "dense")
+                            and all(scope.operators[key].launches[p] == (rec["symbol"],rec["decoder"])
                                 and priced["cell_launch_agreement"][key][p]["agreement"]["agrees"] is True
                                 and priced["cell_launch_agreement"][key][p]["platform"] == rec["platform"] for p in matches),
                             "KL dispatch differs from qualified phase")

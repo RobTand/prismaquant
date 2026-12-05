@@ -25829,17 +25829,19 @@ alias in `candidate_formats` or `fixed_wire_manifest` selects the exact
 checkpoint tensor. Decoder roles and modules can also end in `.lm_head`.
 If both fields declare the output head, they must use the same alias and format.
 The planner uses Tessera's FP8 and vocabulary geometry checks at each TP degree.
-Head campaigns need one bootstrap family and one exact control format across
-all variable blocks and fixed Tessera frames. The plan checks whether mixed
-family counts can fit both a blocked and an alternating placement.
-Mixed jobs check both layouts with those counts in the pinned execution order.
+Head campaigns use canonical candidate names for the exact control across
+variable blocks and fixed Tessera frames. The plan checks whether mixed
+family counts can fit both a blocked and an alternating placement. For each
+family set with both layouts, each held-out arm needs a submitted fit arm
+with the same counts in the pinned execution order.
 Stage 2 records a lone variable block so Stage 3 can price it with zero edges.
 Stage 3 sums the measured fixed frame bytes and checks any declared total.
 A whole trial includes the selected head. A prefix trial ends at its cut.
 With one generated token per request, the sampled head launch has one row
 per prompt. Body launches use the total prompt tokens. Stage 3 qualifies
-launches with those row counts. Stage 4 checks each dense full-vocabulary
-logits chunk against the sampled head launch for its rank and row count.
+launches with those row counts on every rank. Stage 4 records the sampled
+head's dense dispatch kind in the workload evidence. It checks each
+full-vocabulary logits chunk against the sampled head launch for its rank and row count.
 For unmeasured row counts it checks the pinned Tessera cell.
 The served record includes those dispatches. Stage 5 repeats both checks.
 
