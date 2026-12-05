@@ -76,6 +76,20 @@ def installed_triton_version() -> str | None:
     return None
 
 
+def _valid_config_dict(cfg: object) -> bool:
+    if not isinstance(cfg, dict) or not (_REQUIRED_CONFIG_KEYS <= cfg.keys()):
+        return False
+    if not isinstance(cfg["kwargs"], dict):
+        return False
+    if any(type(cfg[k]) is not int or cfg[k] <= 0 for k in ("num_warps", "num_stages", "num_ctas")):
+        return False
+    maxnreg = cfg.get("maxnreg")
+    if maxnreg is not None and (type(maxnreg) is not int or maxnreg <= 0):
+        return False
+    ir_override = cfg.get("ir_override")
+    return ir_override is None or isinstance(ir_override, str)
+
+
 def _valid_pin_file(path: Path, target_minor: tuple[int, int]) -> int:
     try:
         data = json.loads(path.read_text())
@@ -85,17 +99,22 @@ def _valid_pin_file(path: Path, target_minor: tuple[int, int]) -> int:
         return 0
     if _triton_minor(data.get("triton_version")) != target_minor:
         return 0
+    default_config = data.get("default_config")
+    if default_config is not None and not _valid_config_dict(default_config):
+        return 0
     entries = data.get("autotune_entries")
     if not isinstance(entries, dict) or not entries:
         return 0
     for key_hash, entry in entries.items():
-        if not isinstance(entry, dict) or "autotune_key" not in entry:
+        if not isinstance(entry, dict):
             return 0
-        cfg = entry.get("config")
-        if not isinstance(cfg, dict) or not (_REQUIRED_CONFIG_KEYS <= cfg.keys()):
+        key = entry.get("autotune_key")
+        if not isinstance(key, list) or not key:
+            return 0
+        if not _valid_config_dict(entry.get("config")):
             return 0
         try:
-            key_bytes = DIRECT_ASCII_STRICT.encoded(entry["autotune_key"])
+            key_bytes = DIRECT_ASCII_STRICT.encoded(key)
         except (TypeError, ValueError):
             return 0
         if key_hash != bytes_md5hex(key_bytes):

@@ -39,10 +39,16 @@ def test_resolve_fla_config_dir_scopes_by_triton_minor(tmp_path):
     assert resolve_fla_config_dir(triton_version="3.9.0") is None
     empty_dir = tmp_path / "empty_pins"
     empty_dir.mkdir()
-    (empty_dir / "l2norm_fwd_kernel.json").write_text(
-        json.dumps({"kernel_name": "l2norm_fwd_kernel", "triton_version": "3.8.0", "autotune_entries": {}})
-    )
-    assert not dir_matches_triton_version(empty_dir, "3.8.0")
+    valid_cfg = {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "maxnreg": None, "ir_override": None}
+    null_hash = hashlib.md5(b"null").hexdigest()
+    good_hash = hashlib.md5(b"[1]").hexdigest()
+    for bad in (
+        {"kernel_name": "l2norm_fwd_kernel", "triton_version": "3.8.0", "autotune_entries": {}},
+        {"kernel_name": "l2norm_fwd_kernel", "triton_version": "3.8.0", "autotune_entries": {null_hash: {"autotune_key": None, "config": valid_cfg}}},
+        {"kernel_name": "l2norm_fwd_kernel", "triton_version": "3.8.0", "default_config": "bad", "autotune_entries": {good_hash: {"autotune_key": [1], "config": valid_cfg}}},
+    ):
+        (empty_dir / "l2norm_fwd_kernel.json").write_text(json.dumps(bad))
+        assert not dir_matches_triton_version(empty_dir, "3.8.0")
     cfg = SimpleNamespace(kwargs={}, num_warps=4, num_stages=2, num_ctas=1, maxnreg=None, ir_override="alt.ttir")
     assert not _config_matches(cfg, {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "maxnreg": None, "ir_override": None})
 

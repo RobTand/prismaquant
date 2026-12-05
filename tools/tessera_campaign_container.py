@@ -702,7 +702,7 @@ def _container_never_created(create_started: bool, record: dict, cidfile: Path) 
     if not create_started:
         return True
     rc = record.get("creation_returncode")
-    return isinstance(rc, int) and rc != 0 and record.get("cid") is None and not cidfile.exists()
+    return type(rc) is int and rc > 0 and record.get("cid") is None and not cidfile.exists()
 
 
 def _cleanup_pact_kernel_cache(cache_dir: Path | None, record: dict) -> None:
