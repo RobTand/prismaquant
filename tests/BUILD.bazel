@@ -26027,6 +26027,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/shipcard",
         "//:prismaquant/tessera_glm_ownership",

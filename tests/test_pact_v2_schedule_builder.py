@@ -877,5 +877,5 @@ def test_negative_tuple_extension_count_refuses_uniform_schedule(tmp_path):
     from prismaquant.pact_v2_mixed_domain import ComposedBlockMenu
     with pytest.raises(ValueError, match="tuple_extensions"):
         ComposedBlockMenu((), -1)
-    with pytest.raises(ValueError, match="ComposedBlockMenu"):
+    with pytest.raises(TypeError, match="extra_block_options"):
         build_physical_schedule(receipt=receipt, extra_block_options={0: ()}, **schedule_args)

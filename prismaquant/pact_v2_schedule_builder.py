@@ -25,7 +25,7 @@ from .pact_v2_binder import (
     BlockOption, Number, OperatorUse, PinnedFile, _Inventory, _bind_option, _check_site_bindings, exact_column, parse_tessera_format_name,
 )
 
-from .pact_v2_mixed_domain import ComposedBlockMenu, mixed_wire_bytes
+from .pact_v2_mixed_domain import MixedSpec, RateBracketSpec, compose_spec_menus, mixed_spec_from_json
 
 check = Contract(prefix="PACT builder: ")
 
@@ -314,9 +314,8 @@ class _MeasuredOptions:
 def build_physical_schedule(
     topology: ModelTopology, receipt: ComminglingReceipt, b2_losses: Mapping[str, Mapping[str, Number]],
     wire_bytes: Mapping[tuple[str, str], int], isolated_phase_ms: Mapping[tuple[str, str], Number],
-    *, extra_block_options: Mapping[int, ComposedBlockMenu] | None = None,
+    *, mixed_specs: Mapping[int, MixedSpec | Sequence[MixedSpec]] | None = None,
     role_blob_bytes: Mapping[tuple[str, str], int] | None = None,
-    dense_wire_roles: Mapping[str, Sequence[str | Sequence[str]]] | None = None,
     resident_bytes: Mapping[tuple[str, str], tuple[int, ...]] | None = None,
     candidate_formats: Sequence[tuple[str, str]] | None = None, byte_scope: str, expected_scope_digest: str | None = None,
 ) -> BuiltSchedule:
@@ -353,47 +352,31 @@ def build_physical_schedule(
             menus.append(default_menu)
         else:
             menus.append(_validated_menu(block.candidate_formats, where=where))
-    extras = extra_block_options or {}
+    extras = defaultdict(list)
     extra_formats = defaultdict(set)
     bracket_cells = set()
-    for i, extra in extras.items():
-        check.integer(i, where="extra option block", minimum=0, maximum=len(menus)-1)
+    tuple_extensions = 0
+    for i, requested in (mixed_specs or {}).items():
+        check.integer(i, where="mixed spec block", minimum=0, maximum=len(menus)-1)
         block = topology.blocks[i]
-        owners = {(r.module, tuple(r.members)) for r in block.readers}
-        members = {m for r in block.readers for m in r.members}
-        seen = {tuple(sorted(dict.fromkeys(members, fmt).items())) for fmt in menus[i]}
-        check.require(isinstance(extra, ComposedBlockMenu), "expected ComposedBlockMenu with tuple_extensions")
-        for option in extra.options:
-            assignment = tuple(sorted(option.assignment.items()))
-            check.require(option.assignment.keys() == members and assignment not in seen,
-                          "extra option has different members or duplicate assignment")
-            seen.add(assignment)
-            loss = Fraction()
-            for member, fmt in assignment:
-                extra_formats[member].add(fmt)
-                loss += _price(_price_entry(b2_losses[member], fmt, "extra option B2 loss"))
-            check.require(loss == _price(option.loss), "extra option differs from B2 loss")
-            check.require({(u.module, tuple(u.members)) for u in option.operators} == owners and len(owners) == 1,
-                          "extra option changes operator ownership")
-            if option.time_source == "rate_bracket_v1":
-                check.require(len(set(option.assignment.values())) == 1, "nonuniform rate bracket")
-                cell = block.module, assignment[0][1]
-                bracket_cells.add(cell)
-                expected_wire = check.integer(_price_entry(wire_bytes, cell, "bracket wire bytes"),
-                                              where="bracket wire bytes", minimum=1)
-                check.require(option.wire_bytes == expected_wire, "bracket differs from catalog wire bytes")
-            else:
-                check.require(len(set(option.assignment.values())) > 1, "extra option requires a mixed assignment")
-                for use in option.operators:
-                    op = _price_entry(scope.operators, use.operator, "extra operator")
-                    expected_wire = mixed_wire_bytes(op, use, option.assignment, role_blob_bytes,
-                                                     (dense_wire_roles or {}).get(use.module))
-                    check.require(option.wire_bytes == expected_wire, "mixed option differs from producer wire bytes")
-                    if option.time_source == "measured_whole_tuple":
-                        for phase in scope.phases:
-                            measured = _price_entry(isolated_phase_ms, (phase, use.operator), "measured whole-tuple timing")
-                            check.require(_price(_price_entry(option.phase_ms, phase, "phase time")) == _price(measured),
-                                          "whole-tuple timing differs from measurement")
+        check.require(not block.additional_readers, "mixed spec requires one whole operator")
+        seen = {tuple(sorted(dict.fromkeys(block.members, fmt).items())) for fmt in menus[i]}
+        specs = requested if isinstance(requested, (list, tuple)) else (requested,)
+        check.require(specs, "empty mixed specs")
+        for spec in specs:
+            composed = compose_spec_menus(spec, receipt, block.module, block.members, block.input_alias,
+                                          b2_losses, wire_bytes, role_blob_bytes, isolated_phase_ms)
+            for menu in composed:
+                tuple_extensions += menu.tuple_extensions
+                for m, formats in menu.admitted_formats.items():
+                    extra_formats[m].update(formats)
+                for option in menu.options:
+                    assignment = tuple(sorted(option.assignment.items()))
+                    check.require(assignment not in seen, "duplicate mixed assignment")
+                    seen.add(assignment)
+                    if isinstance(spec, RateBracketSpec):
+                        bracket_cells.add((block.module, assignment[0][1]))
+                    extras[i].append(option)
     readers = [(r, menu.keys()) for block, menu in zip(topology.blocks, menus) for r in block.readers]
     modules = {r.module for r, _ in readers}
     members = [m for r, _ in readers for m in r.members]
@@ -438,7 +421,6 @@ def build_physical_schedule(
                             resident_bytes=sum(resident), resident_by_rank=resident,
                             loss_b2=str(sum(Fraction(o.loss) for o in options)),
                             isolated_ms={p: str(sum(Fraction(o.phase_ms[p]) for o in options)) for p in scope.phases})
-    tuple_extensions = sum(menu.tuple_extensions for menu in extras.values())
     blocks = [[asdict(option) for option in menu.values()] for menu in priced]
     if extras:
         inventory = _Inventory(receipt)
@@ -447,17 +429,12 @@ def build_physical_schedule(
             for module in op.modules:
                 rank_owners[module].add((op.rank, module))
         for i, extra in extras.items():
-            for option in sorted(extra.options, key=lambda o: sorted(o.assignment.items())):
+            for option in sorted(extra, key=lambda o: sorted(o.assignment.items())):
                 check.require(option.time_source != "isolated" and set(option.phase_ms) == scope.phases.keys(),
                               "extra option requires whole-operator phase prices")
                 modeled = defaultdict(list)
                 labels = tuple(scope.phases)
                 _bind_option(receipt, labels, option, modeled, rank_owners, inventory, 0, (0,)*len(labels))
-                if option.time_source == "rate_bracket_v1":
-                    for use in option.operators:
-                        for phase in labels:
-                            model, = receipt.timing_models[phase, use.operator, option.time_source]
-                            inventory.censuses[use.operator, use.module].verify_bracket_times(model, isolated_phase_ms)
                 for phase, _, ticks in chain.from_iterable(modeled.values()):
                     check.require(_price(option.phase_ms[labels[phase]]) * receipt.ticks_per_ms == ticks,
                                   "extra option differs from timing model")
@@ -590,15 +567,13 @@ def main(argv=None):
         receipt = load_commingling_penalties(args.receipt, expected_sha256=args.receipt_sha256,
                                              expected_scope=check.mapping(spec.pop("expected_scope"), where="expected_scope"))
         topology = ModelTopology.from_json(spec.pop("topology"))
-        if spec.get("extra_block_options") is not None:
-            menus = {}
-            for key, value in check.mapping(spec["extra_block_options"], where="extra_block_options").items():
+        if spec.get("mixed_specs") is not None:
+            mixed = {}
+            for key, value in check.mapping(spec["mixed_specs"], where="mixed_specs").items():
                 index = int(key)
-                check.require(str(index) == key, "invalid extra block index")
-                fields = check.exact_mapping(value, keys={"options", "tuple_extensions"}, where="composed block menu")
-                menus[index] = ComposedBlockMenu(tuple(map(BlockOption.from_json, fields["options"])),
-                                                 fields["tuple_extensions"])
-            spec["extra_block_options"] = menus
+                check.require(str(index) == key, "invalid mixed spec block index")
+                mixed[index] = tuple(map(mixed_spec_from_json, value if isinstance(value, list) else [value]))
+            spec["mixed_specs"] = mixed
         for name in ("b2_losses", "wire_bytes", "isolated_phase_ms", "resident_bytes", "role_blob_bytes"):
             if name in ("resident_bytes", "role_blob_bytes") and spec.get(name) is None:
                 continue

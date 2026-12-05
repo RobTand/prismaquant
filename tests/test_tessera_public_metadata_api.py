@@ -69,6 +69,14 @@ snapshot = installed_runtime_snapshot()
 assert len(snapshot.eligibility.cells) == 38
 assert snapshot.sha256 == 'a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0'
 snapshot.require_exact_pin()
+from types import SimpleNamespace
+from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_T2
+from prismaquant.commingling_receipt import _admit_rungs, _routed_library
+_admit_rungs(SimpleNamespace(family='TESSERA_BF16_K1', structure='dense'), [2048, 2560, 3072, 3584])
+_admit_rungs(SimpleNamespace(family='TESSERA_E4M3_K1', structure='routed_moe', activation_contract=FP8_T2),
+             [512, 768, 1024, 1280])
+assert _routed_library(('tessera::routed_window_classes', 'native_routed_window_classes_bf16'),
+                       BF16_ACTIVATION_CONTRACT, uniform=False) == 'value'
 from prismaquant.tessera_runtime_contract import TESSERA_DEV_PIN_COMMIT
 from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
 pin = load_tessera_serving_runtime_pin()

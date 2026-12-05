@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from functools import lru_cache
 from itertools import product
@@ -31,9 +31,51 @@ PhasePrices = Mapping[tuple[str, str], Number]
 
 
 @dataclass(frozen=True)
+class DenseMixedSpec:
+    role_names: tuple[str, ...]
+    member_wire_roles: tuple[tuple[str, ...], ...] | None = None
+    measured_tuples: tuple[tuple[int, ...], ...] | None = None
+    max_extensions: int = 8_000_000
+    max_dominance_checks: int = 8_000_000
+
+
+@dataclass(frozen=True)
+class RoutedMixedSpec:
+    granularity: str
+    max_strata: int = 4
+    max_extensions: int = 8_000_000
+    max_dominance_checks: int = 8_000_000
+
+
+@dataclass(frozen=True)
+class RateBracketSpec:
+    pass
+
+
+MixedSpec = DenseMixedSpec | RoutedMixedSpec | RateBracketSpec
+
+
+def mixed_spec_from_json(row):
+    data = dict(coverage.mapping(row, where="mixed spec"))
+    kind = data.pop("kind", None)
+    types = {"dense_mixed": DenseMixedSpec, "routed_mixed": RoutedMixedSpec, "rate_bracket": RateBracketSpec}
+    coverage.require(kind in types, "unknown mixed spec kind")
+    if kind == "dense_mixed":
+        for key in ("role_names", "member_wire_roles", "measured_tuples"):
+            if data.get(key) is not None:
+                coverage.require(isinstance(data[key], list), f"{key} must be an array")
+                if key != "role_names":
+                    coverage.require(all(isinstance(row, list) for row in data[key]), f"{key} must contain arrays")
+                    data[key] = map(tuple, data[key])
+                data[key] = tuple(data[key])
+    return types[kind](**data)
+
+
+@dataclass(frozen=True)
 class ComposedBlockMenu:
     options: tuple[BlockOption, ...]
     tuple_extensions: int
+    admitted_formats: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
     def __post_init__(self):
         coverage.require(isinstance(self.options, tuple) and all(isinstance(o, BlockOption) for o in self.options),
@@ -66,20 +108,6 @@ def _dense_header(groups):
 
 def _routed_role_wire(role, table, cell):
     return frame_bytes([role.rsplit(".", 1)[-1]]) + _blob_size(table, cell)
-
-
-def mixed_wire_bytes(op, use, assignment, blob_bytes, wire_roles):
-    coverage.require(blob_bytes is not None, "missing role blob bytes")
-    cells = [(m, assignment[m]) for m in use.members]
-    if op.structure == "routed_moe":
-        return sum(_routed_role_wire(role, blob_bytes, cell) for role, cell in zip(op.role_order, cells, strict=True))
-    groups = dense_role_groups(use.members, op.role_order if wire_roles is None else wire_roles)
-    if isinstance(use, SlicedOperatorUse):
-        coverage.require(groups == dense_role_groups(use.members, use.member_wire_roles), "dense wire role ownership differs")
-    else:
-        coverage.require(all(len(group) == 1 for group in groups), "missing dense slice ownership")
-    return _dense_header(groups) + sum(_blob_size(blob_bytes, cell) for cell in cells)
-
 
 
 @lru_cache(maxsize=4096)
@@ -122,9 +150,10 @@ class UniformCensuses:
         coverage.require(len(scheme) == 1, "mixed module scheme")
         coverage.require(all(q in self.anchors for q in qs), "missing uniform census")
         keys = {self.anchors[q] for q in qs} | {self.use.operator}
-        shared = {tuple(sorted((names, n, backing) for names,n,backing in self.rows[key] if backing is not None))
-                  for key in keys}
-        coverage.require(len(shared) == 1, "shared backing differs across censuses")
+        coverage.require(len({self.shared(key) for key in keys}) == 1, "shared backing differs across censuses")
+
+    def shared(self, key):
+        return tuple(sorted(row for row in self.rows[key] if row[2] is not None))
 
     def total(self, q):
         return sum(n for _, n, _ in self.rows[self.anchors[q]])
@@ -132,6 +161,7 @@ class UniformCensuses:
     def reconcile(self, rungs, total):
         key = self.exact.get(tuple(rungs))
         if key is not None:
+            coverage.require(self.shared(key) == self.shared(self.use.operator), "shared backing differs on exact capture")
             coverage.require(total == sum(n for _, n, _ in self.rows[key]), f"{key}: price differs from exact census")
         return total
 
@@ -147,6 +177,9 @@ class UniformCensuses:
         op = self.op
         coverage.require(op.structure == "dense", "requires dense census")
         groups = dense_role_groups(op.role_order, op.role_order if member_wire_roles is None else member_wire_roles)
+        if self.use.module.rsplit(".", 1)[-1] == "in_proj_qkvz" and len(groups) == 2:
+            # The Qwen4 loader maps the qkv source to shards 0..2 and z to shard 3.
+            coverage.require(groups == (("q", "k", "v"), ("z",)), "qkvz wire role ownership differs")
         owners = [i for i, group in enumerate(groups) for _ in group]
         fixed, by_q = None, {}
         for key in {self.anchors[q] for q in qs} | {self.use.operator}:
@@ -188,11 +221,9 @@ def _projection_layout(family, structure, rows, cols, q):
 
 
 def expert_profiles(op: OperatorScope, rungs: Sequence[int]) -> tuple[tuple[int, int], ...]:
-    from tessera.serving.scheme import e2m1_expert_rate_reason
     matrix = [(rungs[g], rungs[u], rungs[d]) for g,u,d in expert_role_indices(op.role_order)]
     if op.family == "TESSERA_E2M1_K2":
-        reason = e2m1_expert_rate_reason(matrix)
-        coverage.require(reason is None, str(reason))
+        coverage.require(len(set(matrix)) == 1, "experts disagree on their run tables")
     for g,u in {(g,u) for g,u,_ in matrix}:
         validate_gate_up_schedule(g, u, op.columns)
         coverage.require(g == u, "gate and up must share one rung")
@@ -291,11 +322,16 @@ def modeled_use(census: UniformCensuses, rungs, source, labels, use):
         total = verify_routed_mixed_resident_bytes(census, rungs)
     else:
         total = verify_dense_mixed_resident_bytes(census, rungs, groups)
+    exact = census.exact.get(tuple(rungs))
+    if exact is not None:
+        launches = census.receipt.scope.operators[exact].launches
+        coverage.require(all(launches[m.phase] == m.lane for m in models), "model differs from exact capture dispatch")
     return total, {m.phase: (m.ticks_for(coordinates, lane=m.lane), m.lane) for m in models}
 
 
 class _Menu:
-    def __init__(self, receipt, operators, losses, source):
+    def __init__(self, receipt, operators, losses, source, isolated_phase_ms):
+        self.times = isolated_phase_ms
         self.receipt = receipt
         self.uses = tuple(operators)
         coverage.require(self.uses, "empty mixed binding")
@@ -337,6 +373,12 @@ class _Menu:
             size, phases = modeled_use(census, qs, source, self.phases, use)
             if measured is None:
                 coverage.require(phases.keys() == set(self.phases), "missing mixed phase")
+                exact = census.exact.get(tuple(qs))
+                for p, (predicted, _) in phases.items():
+                    if exact is not None and self.times is not None and (p, exact) in self.times:
+                        (n,), scale = exact_column((self.times[p, exact],))
+                        coverage.require(n * receipt.ticks_per_ms == predicted * scale,
+                                         f"{p}/{exact}: model differs from exact capture timing")
                 times = tuple(phases[p][0] for p in self.phases)
                 coverage.require(ticks is None or times == ticks, "phase timing differs across ranks")
                 ticks = times
@@ -362,7 +404,7 @@ class _Binding:
 def compose_dense_mixed_options(
     receipt: ComminglingReceipt, operators: Sequence[OperatorUse], b2_losses: LossTable, blob_bytes: BlobTable,
     *, role_names: Sequence[str] | None = None, member_wire_roles: Sequence[Sequence[str]] | None = None,
-    measured_ticks: Mapping[tuple[int, ...], Mapping[str, int]] | None = None,
+    isolated_phase_ms: PhasePrices | None = None, measured_ticks: Mapping[tuple[int, ...], Mapping[str, int]] | None = None,
     max_extensions: int = 8_000_000, max_dominance_checks: int = 8_000_000,
 ) -> ComposedBlockMenu:
     """Use the producer's wire role names in operator order. Blob sizes exclude the fused frame."""
@@ -373,7 +415,7 @@ def compose_dense_mixed_options(
         coverage.require(role_names is None or tuple(role_names) == tuple(r for group in groups for r in group),
                          "wire role order differs from member slices")
         operators = tuple(SlicedOperatorUse(u.operator, u.module, u.members, groups) for u in operators)
-    menu = _Menu(receipt, operators, b2_losses, source)
+    menu = _Menu(receipt, operators, b2_losses, source, isolated_phase_ms)
     op = menu.op
     coverage.require(op.structure == "dense" and len(menu.members) >= 2, "invalid dense operator")
     if measured_ticks is None:
@@ -396,6 +438,7 @@ def compose_dense_mixed_options(
                 rank_bytes[rank] = prices[q][i]
             deltas = tuple(m.role_deltas[i][q].delta_ticks for m in menu.models.values())
             alts.append(RoleAlternative(member, fmt, q, menu.loss[member, fmt], wire, tuple(rank_bytes), deltas, (), q))
+    admitted = {m: frozenset(a.fmt for a in alts) for m, alts in members.items()}
     measured_options = {}
     if measured_ticks is not None:
         bindings = []
@@ -409,10 +452,10 @@ def compose_dense_mixed_options(
             measured_options[key] = option
             bindings.append(MeasuredTuplePrice(_Binding(option.assignment, source), wire, option.resident_bytes, ticks))
         if not bindings:
-            return ComposedBlockMenu((), len(measured_ticks))
+            return ComposedBlockMenu((), len(measured_ticks), admitted)
         result = compose_enumerated_domain(menu.uses[0].module, members, bindings, phases=menu.phases,
                                            max_dominance_checks=max_dominance_checks)
-        return ComposedBlockMenu(tuple(measured_options[t.assignment] for t in _complete(result)), len(measured_ticks))
+        return ComposedBlockMenu(tuple(measured_options[t.assignment] for t in _complete(result)), len(measured_ticks), admitted)
 
     result = compose_factorized_domain(menu.uses[0].module, members, phases=tuple(menu.models), lane=source,
         base_ticks=tuple(m.reference_ticks for m in menu.models.values()), initial_state=None,
@@ -424,7 +467,7 @@ def compose_dense_mixed_options(
         assignment = dict(t.assignment)
         rates = tuple(lookup[assignment[m]] for m in menu.members)
         options.append(menu.option(rates, t.wire_bytes + header))
-    return ComposedBlockMenu(tuple(options), result.attempted_extensions)
+    return ComposedBlockMenu(tuple(options), result.attempted_extensions, admitted)
 
 
 def compose_rate_bracket_options(
@@ -432,7 +475,7 @@ def compose_rate_bracket_options(
     wire_bytes: BlobTable, isolated_phase_ms: PhasePrices,
 ) -> ComposedBlockMenu:
     """Use exact whole-container catalog sizes for the common interior of all phase brackets."""
-    menu = _Menu(receipt, operators, b2_losses, "rate_bracket_v1")
+    menu = _Menu(receipt, operators, b2_losses, "rate_bracket_v1", isolated_phase_ms)
     for census in menu.censuses:
         for phase in menu.phases:
             for model in receipt.timing_models.get((phase, census.use.operator, menu.source), ()):
@@ -440,9 +483,12 @@ def compose_rate_bracket_options(
     interior = set.intersection(*(set(m.covered_rungs[1:-1]) for m in menu.models.values()))
     options = []
     for q in sorted(interior):
-        wire = coverage.integer(wire_bytes[menu.uses[0].module, menu.op.candidate(q)], where="frame bytes", minimum=1)
+        cell = menu.uses[0].module, menu.op.candidate(q)
+        coverage.require(cell in wire_bytes, f"missing bracket wire bytes for {cell}")
+        wire = coverage.integer(wire_bytes[cell], where="bracket wire bytes", minimum=1)
         options.append(menu.option((q,) * len(menu.members), wire))
-    return ComposedBlockMenu(tuple(options), len(options))
+    covered = set.intersection(*(set(m.covered_rungs) for m in menu.models.values()))
+    return ComposedBlockMenu(tuple(options), len(options), dict.fromkeys(menu.members, frozenset(map(menu.op.candidate, covered))))
 
 
 def _strata(spreads, granularity, limit):
@@ -460,10 +506,10 @@ def _strata(spreads, granularity, limit):
 
 def compose_routed_moe_mixed_options(
     receipt: ComminglingReceipt, operators: Sequence[OperatorUse], b2_losses: LossTable, blob_bytes: BlobTable,
-    *, granularity: str, max_strata: int = 4, max_extensions: int = 8_000_000, max_dominance_checks: int = 8_000_000,
+    *, granularity: str, isolated_phase_ms: PhasePrices | None = None, max_strata: int = 4, max_extensions: int = 8_000_000, max_dominance_checks: int = 8_000_000,
 ) -> ComposedBlockMenu:
     """Fold coupled projection profiles. Keep class identities until all class-dependent costs are known."""
-    menu = _Menu(receipt, operators, b2_losses, "routed_class_additive_v1")
+    menu = _Menu(receipt, operators, b2_losses, "routed_class_additive_v1", isolated_phase_ms)
     op = menu.op
     coverage.require(op.structure == "routed_moe", "requires a routed operator")
     role_count = len(expert_role_indices(op.role_order))
@@ -478,9 +524,10 @@ def compose_routed_moe_mixed_options(
     coverage.require(lane_counts, "no common routed domain")
     options = []
     extensions = 0
+    admitted = defaultdict(set)
     for lanes, counts in sorted(lane_counts.items()):
         models = [next(m for m in choices if m.lane == lane) for choices, lane in zip(by_phase, lanes)]
-        result = _compose_routed_lane(menu, models, counts, blob_bytes, granularity, max_strata,
+        result = _compose_routed_lane(menu, models, counts, admitted, blob_bytes, granularity, max_strata,
                                       max_extensions - extensions, max_dominance_checks)
         selected = _complete(result)
         options.extend(BlockOption.from_fused(replace(t, provenance=menu.source), phases=menu.phases,
@@ -488,10 +535,10 @@ def compose_routed_moe_mixed_options(
             scratch_peak=menu.zero, activation_peak=menu.zero) for t in selected)
         extensions += result.attempted_extensions
         max_dominance_checks -= result.dominance_checks
-    return ComposedBlockMenu(tuple(options), extensions)
+    return ComposedBlockMenu(tuple(options), extensions, {m: frozenset(v) for m, v in admitted.items()})
 
 
-def _compose_routed_lane(menu, models, counts, blob_bytes, granularity, max_strata, max_extensions, max_dominance_checks):
+def _compose_routed_lane(menu, models, counts, admitted, blob_bytes, granularity, max_strata, max_extensions, max_dominance_checks):
     receipt, op = menu.receipt, menu.op
     roles = expert_role_indices(op.role_order)
     gates, downs = (sorted(set.intersection(*(set(getattr(m, key)) for m in models)))
@@ -505,6 +552,8 @@ def _compose_routed_lane(menu, models, counts, blob_bytes, granularity, max_stra
         losses, sizes = [], []
         for g,d in profiles:
             cells = [(menu.members[i], op.candidate(q)) for i,q in zip(group, (g,g,d))]
+            for member, fmt in cells:
+                admitted[member].add(fmt)
             losses.append(sum(menu.loss[cell] for cell in cells))
             sizes.append(sum(_routed_role_wire(op.role_order[i], blob_bytes, cell) for i,cell in zip(group, cells)))
         costs.append(losses)
@@ -556,3 +605,77 @@ def _compose_routed_lane(menu, models, counts, blob_bytes, granularity, max_stra
         admits_state=lambda mask: mask not in uniform_masks and mask.bit_count() in counts,
         remaining_key=join, complete_vector=finish, max_extensions=max_extensions,
         max_dominance_checks=max_dominance_checks)
+
+
+def _measured_ticks(censuses, tuples, times):
+    result = {}
+    for qs in tuples:
+        for c in censuses:
+            key = c.exact.get(qs)
+            coverage.require(key is not None, f"missing measured tuple census for {qs}")
+            ticks = {}
+            for p in c.receipt.scope.phases:
+                coverage.require((p, key) in times, f"missing measured whole-tuple timing for {p}/{key}")
+                (n,), scale = exact_column((times[p, key],))
+                t, remainder = divmod(n * c.receipt.ticks_per_ms, scale)
+                coverage.require(t >= 0 and not remainder, "whole-tuple measurement requires exact nonnegative ticks")
+                ticks[p] = t
+            coverage.require(result.setdefault(qs, ticks) == ticks, "whole-tuple timing differs across ranks")
+    return result
+
+
+def compose_spec_menus(spec: MixedSpec, receipt: ComminglingReceipt, module: str, members: Sequence[str],
+                       alias: str, losses: LossTable, wire: BlobTable, blobs: BlobTable | None,
+                       times: PhasePrices) -> tuple[ComposedBlockMenu, ...]:
+    """Find the spec's reference operators on every participating rank before composing any prices."""
+    measured = None
+    if isinstance(spec, (DenseMixedSpec, RoutedMixedSpec)):
+        coverage.integer(spec.max_extensions, where="max_extensions", minimum=0)
+        coverage.integer(spec.max_dominance_checks, where="max_dominance_checks", minimum=0)
+    if isinstance(spec, DenseMixedSpec):
+        coverage.require(isinstance(spec.role_names, (tuple, list)) and spec.role_names and
+                         all(isinstance(role, str) and role for role in spec.role_names), "invalid dense wire roles")
+        kind = "lane_additive_fused_v1"
+        if spec.measured_tuples is not None:
+            coverage.require(0 < len(spec.measured_tuples) <= spec.max_extensions, "empty measured domain or search_limit")
+            measured = tuple(tuple(qs) for qs in spec.measured_tuples)
+            coverage.require(len(set(measured)) == len(measured) and
+                             all(len(qs) == len(members) and all(type(q) is int and q > 0 for q in qs) for qs in measured),
+                             "invalid measured tuples")
+    elif isinstance(spec, RoutedMixedSpec):
+        kind = "routed_class_additive_v1"
+    else:
+        coverage.require(isinstance(spec, RateBracketSpec), "expected a declarative mixed spec")
+        kind = "rate_bracket_v1"
+    refs = {m.operator for m in receipt.fused_models if m.kind == kind}
+    groups = defaultdict(list)
+    for key, op in receipt.scope.operators.items():
+        if module not in op.modules or op.alias != alias:
+            continue
+        reference = key in refs if measured is None else op.structure == "dense" and op.reference_rungs == measured[0]
+        if reference:
+            groups[op.format_scope].append(OperatorUse(key, module, tuple(members)))
+    coverage.require(groups, f"{module}: no reference operator for mixed spec")
+    menus = []
+    for uses in groups.values():
+        uses.sort(key=lambda u: receipt.scope.operators[u.operator].rank)
+        if isinstance(spec, RateBracketSpec):
+            menu = compose_rate_bracket_options(receipt, uses, losses, wire, times)
+        else:
+            coverage.require(blobs is not None, "missing role blob bytes")
+            if isinstance(spec, DenseMixedSpec):
+                header = frame_bytes(spec.role_names)
+                for fmt in losses[members[0]]:
+                    if (module, fmt) in wire and all((m, fmt) in blobs for m in members):
+                        coverage.require(header + sum(_blob_size(blobs, (m, fmt)) for m in members) == wire[module, fmt],
+                                         f"{module}/{fmt}: dense frame differs from wire catalog")
+                ticks = None if measured is None else _measured_ticks([UniformCensuses(receipt, u) for u in uses], measured, times)
+                menu = compose_dense_mixed_options(receipt, uses, losses, blobs, role_names=spec.role_names,
+                    member_wire_roles=spec.member_wire_roles, measured_ticks=ticks, isolated_phase_ms=times,
+                    max_extensions=spec.max_extensions, max_dominance_checks=spec.max_dominance_checks)
+            else:
+                menu = compose_routed_moe_mixed_options(receipt, uses, losses, blobs, isolated_phase_ms=times,
+                    granularity=spec.granularity, max_strata=spec.max_strata, max_extensions=spec.max_extensions,
+                    max_dominance_checks=spec.max_dominance_checks)
+        menus.append(menu)
+    return tuple(menus)

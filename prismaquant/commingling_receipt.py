@@ -604,52 +604,83 @@ def _model_fields(cls, raw, scope, evidence, kind, predicate):
     return d, op
 
 
+@lru_cache(maxsize=1)
+def _pricing_metadata():
+    from .lane_eligibility import _allowable_rung_tables
+    from .tessera_runtime_contract import installed_runtime_snapshot
+
+    snapshot = installed_runtime_snapshot()
+    snapshot.require_exact_pin()
+    rates = {family: _allowable_rung_tables(row, family) for family, row in snapshot.published_formats.items()}
+    launches = defaultdict(set)
+    for cell in snapshot.eligibility.cells:
+        if cell.structure == "routed_moe":
+            launches[cell.activation_contract].update(cell.executes)
+    return rates, launches
+
+
 def _admit_rungs(op, domain):
-    from tessera.serving.contract import format_entry, rung_allowable, rung_rates
     from tessera.window_layout import WINDOW_GEMM_RATE_MAX
     from tessera.fragment_rates import FRAGMENT_RATES
     from tessera.metadata import FP8_T2
     from .tessera_formats import tessera_served_wire_recipe, validate_body_rate_q256
 
-    entry = format_entry(op.family)
+    tables = _pricing_metadata()[0].get(op.family, {})
     for q in set(domain):
-        check.require(entry and rung_allowable(entry, q), f"rung {q} outside family allowable_rungs")
+        check.require(q in tables, f"rung {q} outside family allowable_rungs")
         if op.structure == "routed_moe":
-            check.require(max(rung_rates(entry, q)) <= WINDOW_GEMM_RATE_MAX, f"unsupported routed rung {q}")
+            check.require(max(tables[q]) <= WINDOW_GEMM_RATE_MAX, f"unsupported routed rung {q}")
         recipe = tessera_served_wire_recipe(op.family, q, structure=op.structure, refuse_unattested=False)
         validate_body_rate_q256(op.family, q, recipe=recipe)
         if op.structure == "routed_moe" and op.activation_contract == FP8_T2:
             check.require(q % 256 == 0 and q // 256 in FRAGMENT_RATES, f"unsupported fragment rung {q}")
 
 
+# The contract uses the uniform symbol as the census alias for the class launch.
+_WINDOW_CLASS_SYMBOL = "tessera::routed_window_classes"
+
+
+@lru_cache(maxsize=1)
+def _window_decoders():
+    from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT
+    launches = _pricing_metadata()[1]
+    return {(symbol, decoder): (contract, library)
+            for contract, library, decoder in (
+                (BF16_ACTIVATION_CONTRACT, "value", "native_routed_window_classes_bf16"),
+                (FP8_ACTIVATION_CONTRACT, "e4m3mma", "native_routed_window_classes_e4m3mma"),
+                (FP8_ACTIVATION_CONTRACT, "e4m3", "native_routed_window_classes"))
+            for symbol, observed in launches[contract]
+            if observed == decoder or (library == "e4m3" and observed == "native_routed_fused_window")}
+
+
+@lru_cache(maxsize=32)
+def _window_uniform(lane):
+    if lane in _window_decoders():
+        return True
+    if lane[0] == _WINDOW_CLASS_SYMBOL and any(decoder == lane[1] for _, decoder in _window_decoders()):
+        return False
+    return None
+
+
 def _routed_library(lane, contract, *, uniform):
-    from tessera.metadata import FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2, TESSERA_NVFP4
+    from tessera.metadata import FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2
     from tessera.regdirect_launch import REGDIRECT_T2_PAIR
-    from tessera.serving.dispatch_spec import (
-        ROUTE_LAUNCHES, ROUTED_FUSED_WINDOW_E2M1_SYMBOL, ROUTED_WINDOW_NVFP4_T2, WINDOW_CLASS_LAUNCHES,
-        routed_class_launch_pair,
-    )
 
     if contract == FP8_T2:
         check.require(lane == REGDIRECT_T2_PAIR, "wrong register-direct launch")
         return None
     if contract in (NVFP4_ACTIVATION_CONTRACT, NVFP4_T2):
-        check.require(uniform and any((row["symbol"], row["decoder"]) == lane and
-                      row["activation_contract"] == contract and "routed_moe" in row["structures"]
-                      and row["symbol"] in (ROUTED_FUSED_WINDOW_E2M1_SYMBOL, ROUTED_WINDOW_NVFP4_T2[0])
-                      for row in ROUTE_LAUNCHES[TESSERA_NVFP4]),
-                      "wrong E2M1 routed launch")
+        check.require(uniform and lane in _pricing_metadata()[1][contract], "wrong E2M1 routed launch")
         return None
-    libraries = [lib for lib, row in WINDOW_CLASS_LAUNCHES.items() if row["activation_contract"] == contract
-                 and routed_class_launch_pair(lib, uniform=uniform) == lane]
-    check.require(len(libraries) == 1, "wrong routed class-count launch pair")
-    return libraries[0]
+    libraries = {library for (_, decoder), (activation, library) in _window_decoders().items()
+                 if activation == contract and decoder == lane[1]}
+    check.require(_window_uniform(lane) is uniform and len(libraries) == 1, "wrong routed class-count launch pair")
+    return libraries.pop()
 
 
 @lru_cache(maxsize=128)
 def expert_role_indices(role_order):
-    from tessera.serving.dispatch_spec import MOE_GROUP_PROJECTIONS
-    projections = (*MOE_GROUP_PROJECTIONS["w13"], *MOE_GROUP_PROJECTIONS["w2"])
+    projections = ("gate_proj", "up_proj", "down_proj")
     groups = defaultdict(dict)
     for i, role in enumerate(role_order):
         match = re.search(r"(?:^|\.)([0-9]+)\.([^.]+)$", role)
@@ -660,16 +691,6 @@ def expert_role_indices(role_order):
     check.require(set(groups) == set(range(len(groups))) and all(set(g) == set(projections) for g in groups.values()),
                      "incomplete expert roster")
     return tuple(tuple(groups[e][p] for p in projections) for e in range(len(groups)))
-
-
-@lru_cache(maxsize=32)
-def _window_uniform(lane):
-    from tessera.serving.dispatch_spec import WINDOW_CLASS_LAUNCHES, WINDOW_UNIFORM_LAUNCHES
-
-    for uniform, launches in ((True, WINDOW_UNIFORM_LAUNCHES), (False, WINDOW_CLASS_LAUNCHES)):
-        if any((row["symbol"], row["decoder"]) == lane for row in launches.values()):
-            return uniform
-    return None
 
 
 @dataclass(frozen=True)
@@ -699,9 +720,6 @@ class RoutedClassAdditiveModel:
         return uniform is None or uniform == (count == 1)
 
     def ticks_for(self, expert_profiles, *, lane: LaunchPair) -> int:
-        from tessera.serving.scheme import e2m1_expert_rate_reason
-        from tessera.regdirect_launch import REGDIRECT_T2_PAIR
-
         check.require(lane == self.lane, "routed lane crossing")
         pairs = tuple(tuple(p) for p in expert_profiles)
         check.require(len(pairs) == len(self.routing_histogram), "wrong expert count")
@@ -713,9 +731,6 @@ class RoutedClassAdditiveModel:
             check.require(len(pair) == 2 and all(type(q) is int for q in pair)
                           and pair[0] in self.w13_deltas and pair[1] in self.w2_deltas, "uncovered expert profile")
             total += count * (self.w13_deltas[pair[0]].delta_ticks + self.w2_deltas[pair[1]].delta_ticks)
-        if _window_uniform(lane) is None and lane != REGDIRECT_T2_PAIR:
-            reason = e2m1_expert_rate_reason([(g, g, d) for g, d in pairs])
-            check.require(reason is None, reason)
         return self.reference_ticks + round(Fraction(total, sum(self.routing_histogram))) + self.class_overhead_ticks[k].delta_ticks
 
     @classmethod
@@ -756,14 +771,17 @@ class RoutedClassAdditiveModel:
         check.require(d["reference_ticks"] + sum(min(t.delta_ticks for t in d[field].values())
                       for field in ("w13_deltas", "w2_deltas", "class_overhead_ticks")) >= 0, "negative routed time")
         model = cls(**d)
-        changed = multiclass = False
+        needs_independent = any(g != d and ref not in (g, d) for g, d in product(*domains))
+        mixed = independent = multiclass = False
         for t in model.held_out:
             check.require(len(t.q) == 2 * len(weights), "wrong held-out expert count")
             pairs = tuple(zip(t.q[::2], t.q[1::2]))
-            changed |= any(pair != (ref, ref) for pair in pairs)
+            mixed |= len(set(t.q)) > 1
+            independent |= any(g != d and ref not in (g, d) for g, d in pairs)
             multiclass |= len(set(pairs)) > 1
             _residual(t, model.ticks_for(pairs, lane=t.lane))
-        check.require(changed and (bounds[1] == 1 or multiclass), "missing independent routed class held-out trial")
+        check.require(mixed and (bounds[1] == 1 or multiclass) and (not needs_independent or independent or multiclass),
+                      "missing independent routed class held-out trial")
         return model
 
 
