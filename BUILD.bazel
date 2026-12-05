@@ -12197,7 +12197,6 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/file_identity",
-        ":prismaquant/io_engine",
         ":prismaquant/mapped_weights",
         ":prismaquant/ngram_source",
         ":prismaquant/residency_shard_reader",

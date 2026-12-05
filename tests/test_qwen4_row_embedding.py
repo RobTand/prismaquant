@@ -1,4 +1,5 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -7,8 +8,9 @@ from safetensors.torch import save_file
 from prismaquant.row_embedding import RowEmbedding
 
 
-def test_requested_rows_cross_shards_and_restore_order(tmp_path, monkeypatch):
-    # One CPU thread, under 1 MiB. The first logical part is in the last file.
+@pytest.mark.parametrize("parallel", [False, True])
+def test_requested_rows_cross_shards_and_restore_order(tmp_path, monkeypatch, parallel):
+    # At most two readers, under 1 MiB. The first logical part is in the last file.
     table = torch.arange(28, dtype=torch.float32).reshape(7, 4)
     a, z = tmp_path / "a", tmp_path / "z"
     save_file({"shard_0": table[:2], "unrelated": torch.ones(13)}, z)
@@ -25,7 +27,9 @@ def test_requested_rows_cross_shards_and_restore_order(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "preadv", observe)
     ids = torch.tensor([[6, 0, 6], [2, 5, 0]])
-    torch.testing.assert_close(embedding(ids), table[ids].double(), rtol=0, atol=0)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        actual = embedding(ids, submit_read=pool.submit if parallel else None)
+    torch.testing.assert_close(actual, table[ids].double(), rtol=0, atol=0)
     assert sorted(reads) == [16, 16, 32]
     assert embedding.weight.untyped_storage().nbytes() == 0
     assert embedding(ids[:, :0]).shape == (2, 0, 4)

@@ -487,6 +487,11 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         model, profile, _ = native_teacher(plan, spec, base, output, device=device, source_authentication=owner,
             resource_check=guard.check, prefetch_headroom=(
                 lambda: min(guard.headroom_bytes(), guard.device_headroom_bytes())) if fit.is_cuda else None)
+        if fit.is_cuda and ENGINE.width > 1:
+            from .row_embedding import RowEmbedding
+            for table in model.modules():
+                if isinstance(table, RowEmbedding):
+                    table.forward = partial(table.forward, submit_read=ENGINE.submit)
         receipt = owner.authenticate_complete_source()
         source_files = {row["name"]: row["sha256"] for row in receipt["verified_files"]}
         require_hessian_source(plan, expected, source_files)

@@ -10,7 +10,6 @@ import torch
 from torch import nn
 
 from .file_identity import file_stat_signature
-from .io_engine import ENGINE
 from .mapped_weights import DescriptorShardReader
 from .residency_shard_reader import _pread_into
 
@@ -45,7 +44,7 @@ class RowEmbedding(nn.Module):
         if total != self.num_embeddings:
             raise ValueError(f"embedding has {total} source rows, expected {self.num_embeddings}")
 
-    def forward(self, ids):
+    def forward(self, ids, *, submit_read=None):
         unique, inverse = torch.unique(ids.detach().cpu(), sorted=True, return_inverse=True)
         rows = torch.empty((len(unique), self.embedding_dim), dtype=self.source_dtype, device="cpu")
         payload = memoryview(rows.view(torch.uint8).numpy()).cast("B") if rows.numel() else None
@@ -71,8 +70,8 @@ class RowEmbedding(nn.Module):
                     _pread_into(fd, payload[begin * row_bytes:end * row_bytes], offset)
                 if file_stat_signature(os.fstat(fd)) != signature:
                     raise RuntimeError(f"embedding shard changed during lookup: {path}")
-        if len(reads) > 1 and ENGINE.width > 1:
-            jobs = [ENGINE.submit(read_shard, *binding, requests) for binding, requests in reads.items()]
+        if len(reads) > 1 and submit_read is not None:
+            jobs = [submit_read(read_shard, *binding, requests) for binding, requests in reads.items()]
             wait(jobs)
             for job in jobs:
                 job.result()
