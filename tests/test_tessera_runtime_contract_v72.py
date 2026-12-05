@@ -34,6 +34,64 @@ def _lanes(payload):
         payload, version="", commit=TESSERA_REF, sha256="fixture", path=str(FIXTURE))
 
 
+@pytest.mark.parametrize("policy", [
+    {"exact_image_only": True},
+    {"exact_image_only": True, "must_understand": []},
+    {"exact_image_only": True, "must_understand": "exact_image_only"},
+    {"exact_image_only": True, "must_understand": ["exact_image_only", 1]},
+    {"exact_image_only": True, "must_understand": ["exact_image_only", ""]},
+    {"exact_image_only": True, "must_understand": ["exact_image_only", "exact_image_only"]},
+    {"exact_image_only": True, "must_understand": ["exact_image_only", "image"]},
+    {"exact_image_only": True, "must_understand": ["exact_image_only", "future_policy"]},
+    {"must_understand": ["exact_image_only"]},
+    {"exact_image_only": "true", "must_understand": ["exact_image_only"]},
+])
+def test_runtime_image_policy_refuses_invalid_fields(payload, policy):
+    payload["lane_eligibility"]["cells"][0]["runtime"].update(policy)
+    with pytest.raises(lane.LaneEligibilityError, match="must.understand|must be a boolean"):
+        _lanes(payload)
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_runtime_image_policy_round_trips(payload, exact):
+    row = payload["lane_eligibility"]["cells"][0]
+    policy = {"exact_image_only": exact, "must_understand": ["exact_image_only"]}
+    row["runtime"].update(policy)
+    cell = _lanes(payload).cells[0]
+    for key, value in policy.items():
+        assert cell.as_dict()["runtime"][key] == value
+    row["runtime"].update(cell.as_dict()["runtime"])
+    assert _lanes(payload).cells[0] == cell
+    answer = runtime.contract_answer(_contract(payload))["cells"]
+    projection = next(item for item in answer if item[0] == cell.id)
+    scope = next(value for value in projection if isinstance(value, dict) and "image" in value)
+    assert {key: scope[key] for key in policy} == policy
+
+
+@pytest.mark.parametrize("first_exact,second_exact", [(True, True), (True, False), (False, True)])
+def test_exact_cell_overlap_uses_image_and_build(payload, first_exact, second_exact):
+    from prismaquant.digests import canonical_json_sha256
+
+    first = payload["lane_eligibility"]["cells"][0]
+    second = deepcopy(first)
+    new_image = "registry.example:5000/serving/runtime@sha256:" + "a" * 64
+    second["runtime"]["image"] = new_image
+    scope = {"image": new_image, "execution_modes": second["runtime"]["execution_modes"]}
+    second["id"] = first["id"].split("_runtime_")[0] + "_runtime_" + canonical_json_sha256(
+        scope, where="fixture")
+    for row, exact in ((first, first_exact), (second, second_exact)):
+        row["runtime"]["kernel_build"] = "shared-build"
+        if exact:
+            row["runtime"].update(exact_image_only=True, must_understand=["exact_image_only"])
+    payload["lane_eligibility"]["cells"] = [first, second]
+    if first_exact and second_exact:
+        cells = _lanes(payload).cells
+        assert lane.cell_kernel_key(cells[0]) != lane.cell_kernel_key(cells[1])
+    else:
+        with pytest.raises(lane.LaneEligibilityError, match="overlapping serving scopes"):
+            _lanes(payload)
+
+
 def _receipt(payload, name):
     return payload["activation_quantizers"]["platforms"][PLATFORM][1]["contracts"][name]["vectors"]
 

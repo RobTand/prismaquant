@@ -3,6 +3,7 @@ import subprocess
 from collections import Counter
 from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,18 +15,71 @@ from tessera.export_serving import GLM_HEAD
 
 from prismaquant.commingling_receipt import ComminglingScope
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+from prismaquant.lane_eligibility import ServingContext
 from prismaquant.pact_campaign import main as campaign_main
 from prismaquant.pact_campaign_gold import run_workload, score_window
-from prismaquant.pact_campaign_io import campaign_json, read_pin, write
+from prismaquant.pact_campaign_io import campaign_json, qualified_image, read_pin, write
 from prismaquant.pact_campaign_jobs import jobs
 from prismaquant.pact_campaign_offload import arm_view, bind_export, body_source
 from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan, shared_files
 from prismaquant.pact_campaign_prices import assemble_prices, cost_table
 from prismaquant.pact_campaign_probe import measure_b2, source_activation_scales
 from prismaquant.pact_campaign_select import select, verify_workload_dispatch
+from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 from tests.pact_v2_fixtures import BF, FP8, op_row, receipt_fixture
 from tools.pact_runtime_live import LiveProbe
 from tools.pact_runtime_prices import launch_agreement
+
+
+def test_qwen4_plan_serves_all_candidates_only_on_its_pinned_image():
+    path = Path(__file__).resolve().parents[1] / "configs/pact/qwen4-35b-a3b.json"
+    plan = campaign_json(path.read_bytes())
+    image = plan["environment"]["serving"]["image"]
+    assert image.endswith("@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799")
+    capture = plan["environment"]["capture"]["image"]
+    assert capture.endswith("@sha256:9ac6aa7cf7b7e49de82b1f36ab5e432cdc084b6f2625fc01c449bbeaab29eab7")
+    assert plan["tensor_parallel"] == 1
+    assert {structure: len(set(formats)) for structure, formats in plan["candidate_formats"].items()} == {
+        "dense": 4, "routed_moe": 3,
+    }
+    assert "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2" in plan["candidate_formats"]["dense"]
+    qwen4 = {"architectures": ["Qwen4MoeForConditionalGeneration"]}
+    glm = "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"
+    unknown_image = image.split("@")[0] + "@sha256:" + "0" * 64
+    qualified_image(qwen4, image)
+    with pytest.raises(ValueError, match="serving image differs from the construction census"):
+        qualified_image(qwen4, glm)
+    with pytest.raises(ValueError, match="serving image has no qualified Tessera cell"):
+        qualified_image(qwen4, unknown_image)
+    snapshot = installed_runtime_snapshot()
+    snapshot.require_exact_pin()
+    for structure, formats in plan["candidate_formats"].items():
+        context = ServingContext(
+            platform="sm_121", structure=structure, residency="resident",
+            runtime_image=image, execution_mode="eager",
+            kernel_build="legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130")
+        for fmt in formats:
+            verdict = snapshot.native_rung_verdict(fmt, serving_context=context)
+            assert verdict.admitted, verdict.reason
+            assert sorted(cell.regime for cell in verdict.cells) == ["batch", "decode"]
+            assert all(cell.qualification == "device_qualified" and cell.runtime_exact_image_only
+                       for cell in verdict.cells)
+            for foreign in (unknown_image, capture):
+                refused = snapshot.native_rung_verdict(
+                    fmt, serving_context=replace(context, runtime_image=foreign))
+                assert refused.kind == "regime_population" and not refused.cells
+
+
+@pytest.mark.parametrize(("architecture", "image"), [
+    ("Glm5NextForConditionalGeneration",
+     "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"),
+    ("Lfm2MoeForCausalLM",
+     "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5"),
+    ("Qwen3ForCausalLM",
+     "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14"),
+])
+def test_campaign_accepts_the_qualified_image_for_its_construction_census(architecture, image):
+    qualified_image({"architectures": [architecture]}, image)
 
 
 def test_frozen_independent_projection_b2_and_missing_cotangent():

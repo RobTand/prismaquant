@@ -212,10 +212,17 @@ def qualified_image(plan, image):
     require_pinned_tessera_runtime()
     contract = packaged_contract_payload()
     census = construction_entry(plan["architectures"], contract)
-    require(census and census["runtime"]["image"] == image, "serving image differs from the construction census")
-    require(any(c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"
-                and c["runtime"]["image"] == image for c in contract["lane_eligibility"]["cells"]),
-            "serving image has no qualified Tessera cell")
+    mismatch = "serving image differs from the construction census"
+    require(census, mismatch)
+    runtimes = [cell["runtime"] for cell in contract["lane_eligibility"]["cells"]
+                if cell["qualification"] == "device_qualified" and cell["requires_plugin"] == "tessera"
+                and cell["runtime"]["image"] == image]
+    require(runtimes, "serving image has no qualified Tessera cell")
+    source = census["runtime"]
+    vllm, build = source.get("vllm"), source.get("kernel_build")
+    require(source["image"] == image or (vllm and all(
+        runtime.get("vllm") == vllm and (build is None or runtime.get("kernel_build") == build)
+        for runtime in runtimes)), mismatch)
 
 
 def wire_roles(record):

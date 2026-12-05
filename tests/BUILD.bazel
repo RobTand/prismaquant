@@ -8299,6 +8299,10 @@ pq_py_library(
     srcs = [
         "test_pact_campaign.py",
     ],
+    data = [
+        "//:configs/pact/qwen4-35b-a3b.json",
+        "test_pact_campaign.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/commingling_receipt",
@@ -8306,6 +8310,7 @@ pq_py_library(
         "//:prismaquant/digests",
         "//:prismaquant/footprint",
         "//:prismaquant/kl_fisher",
+        "//:prismaquant/lane_eligibility",
         "//:prismaquant/memory_management",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/glm5_next",
@@ -19307,6 +19312,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/lane_declarations",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/tessera_formats",
@@ -19458,6 +19464,8 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/__init__",
+        "//:prismaquant/pact_campaign",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
@@ -19585,6 +19593,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/digests",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/tessera_runtime_contract",
         ":tessera_runtime_contract_v72_fixtures",
@@ -44764,6 +44773,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/tessera_render",
         "//:prismaquant/tessera_runtime_contract",

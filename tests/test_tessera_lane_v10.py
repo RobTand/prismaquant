@@ -131,19 +131,18 @@ def test_the_packaged_table_publishes_the_three_platforms():
 def test_the_cell_roster_matches_the_reviewed_pin_answer():
     """Read the scope roster from its one reviewed owner, not a second list.
 
-    The unchanged status-only gate permits each route-only/not-recorded cell.
-    This is not a served-KL claim. The image/structure crossing is checked
-    independently by test_tessera_pin_v38_scope.py.
+    Compare the evidence gate with the reviewed smoke status.
     """
     table = _packaged_table()
     routed = [c for c in table.cells if c.structure == "routed_moe"]
     expected_routed = {row[0] for row in contract.TESSERA_DEV_PIN_ANSWER["cells"]
                        if row[3] == "routed_moe"}
     assert {c.id for c in routed} == expected_routed
+    reviewed = {row[0]: row[-2][1] for row in contract.TESSERA_DEV_PIN_ANSWER["cells"]}
     for cell in table.cells:
+        assert cell.evidence.smoke_status == reviewed[cell.id]
         admits, why = lane.cell_evidence_admits(cell)
-        assert admits, (cell.id, why)
-        assert cell.evidence.smoke_status == "not_recorded", cell.id
+        assert admits is (reviewed[cell.id] in {"recorded", "not_recorded"}), (cell.id, why)
     for cell in routed:
         assert cell.qualification == lane.QUALIFICATION_DEVICE_QUALIFIED
         assert cell.route_status == lane.ROUTE_STATUS_BACKED_WITH_SERVE_FLAG

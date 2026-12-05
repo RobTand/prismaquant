@@ -323,8 +323,17 @@ _RULE_COVERAGE_SCHEMAS = frozenset({
     LANE_ELIGIBILITY_SCHEMA_TESSERA_V12,
     LANE_ELIGIBILITY_SCHEMA_TESSERA_V11,
 })
+#: ``[host[:port]/]path@sha256:<64 hex>`` in the distribution reference
+#: grammar, lowercase only: a registry port (1..65535) is part of a pinnable name.
+_IMAGE_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_IMAGE_HOST = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+_IMAGE_PORT = (
+    r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}"
+    r"|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
+)
 _DIGEST_IMAGE = re.compile(
-    r"[a-z0-9][a-z0-9._/-]*[a-z0-9]@sha256:[0-9a-f]{64}")
+    rf"(?:(?:{_IMAGE_HOST}\.)*{_IMAGE_HOST}:{_IMAGE_PORT}/)?"
+    rf"{_IMAGE_PATH}(?:/{_IMAGE_PATH})*@sha256:[0-9a-f]{{64}}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -601,10 +610,7 @@ class ServingContext:
         return values
 
     def key(self) -> tuple[tuple[str, str], ...]:
-        values = self.as_dict()
-        if self.kernel_build is not None:
-            values.pop("runtime_image")
-        return tuple(values.items())
+        return tuple(self.as_dict().items())
 
 
 #: The default of every serving-code check: read the tracked pin's digest
@@ -671,14 +677,18 @@ def cell_matches_serving_context(
     Since #1561 the scope includes the serving code: see
     :func:`cell_serving_code_admits`. The default reads the tracked pin, so a
     v2 pin (no digest) matches exactly as before and a v3 pin cannot be
-    skipped by a caller that passes nothing.
+    skipped by a caller that passes nothing. A kernel build stands in for the
+    image only on a portable cell; an ``exact_image_only`` cell matches its own
+    image reference and nothing else (tessera#2428).
     """
     return (
         cell.platform == context.platform
         and cell.structure == context.structure
         and context.residency in cell.residency_modes
-        and ((cell_kernel_build(cell) == context.kernel_build)
-             if context.kernel_build is not None else cell.runtime_image == context.runtime_image)
+        and (context.kernel_build is None or cell_kernel_build(cell) == context.kernel_build)
+        and (cell.runtime_image == context.runtime_image
+             or (context.kernel_build is not None
+                 and not getattr(cell, "runtime_exact_image_only", False)))
         and context.execution_mode in cell.execution_modes
         and cell_matches_activation_scope(
             cell, activation_contract=context.activation_contract, graph_mode=context.graph_mode)
@@ -2323,6 +2333,8 @@ class EligibilityCell:
     covered_rungs_q256: tuple[int, ...] = ()
     run_tables: tuple[tuple[int, ...], ...] | None = None
     runtime_kernel_build: str = ""
+    runtime_exact_image_only: bool = False
+    runtime_must_understand: tuple[str, ...] = ()
     graph_mode: str = "none"
     legacy_activation_contract: str = ""
     #: Optional per-platform arithmetic identity (Tessera contract v78, #1841).
@@ -2433,12 +2445,19 @@ class EligibilityCell:
         runtime_vllm = ""
         runtime_torch = ""
         runtime_commit = runtime_digest = ""
+        runtime_exact_image_only = False
+        runtime_must_understand: tuple[str, ...] = ()
+        raw_runtime = payload.get("runtime", {})
         if is_scoped:
-            runtime_image, execution_modes, runtime_vllm, runtime_torch = (
-                parse_runtime_scope(payload["runtime"], where + ".runtime",
-                                    require_versions=has_evidence))
+            (runtime_image, execution_modes, runtime_vllm, runtime_torch,
+             runtime_exact_image_only, runtime_must_understand) = parse_runtime_scope(
+                 raw_runtime, where + ".runtime", require_versions=has_evidence)
             runtime_commit, runtime_digest = parse_runtime_code(
-                payload["runtime"], where + ".runtime")
+                raw_runtime, where + ".runtime")
+        elif isinstance(raw_runtime, Mapping) and (
+                {"exact_image_only", record_fields.MUST_UNDERSTAND} & raw_runtime.keys()):
+            raise LaneEligibilityError(
+                f"{where}.runtime image policy requires a scoped lane schema, got {schema!r}")
         evidence: CellEvidence | None = None
         if has_evidence:
             evidence = parse_cell_evidence(
@@ -2510,8 +2529,10 @@ class EligibilityCell:
             runtime_serving_source_sha256=runtime_digest,
             covered_rungs_q256=covered_rungs_q256,
             run_tables=run_tables,
-            runtime_kernel_build=parse_kernel_build(payload.get("runtime", {}), where),
-            graph_mode=payload.get("runtime", {}).get("graph_mode", "none"),
+            runtime_kernel_build=parse_kernel_build(raw_runtime, where),
+            runtime_exact_image_only=runtime_exact_image_only,
+            runtime_must_understand=runtime_must_understand,
+            graph_mode=raw_runtime.get("graph_mode", "none"),
             legacy_activation_contract=legacy_activation_contract,
             arithmetic_identity=arithmetic_identity,
         )
@@ -2523,6 +2544,12 @@ class EligibilityCell:
             self.qualification == QUALIFICATION_DEVICE_QUALIFIED
             and self.route_status in NATIVE_ROUTE_STATUSES
         )
+
+    def runtime_image_policy(self) -> dict[str, Any]:
+        if self.runtime_must_understand:
+            return {"exact_image_only": self.runtime_exact_image_only,
+                    record_fields.MUST_UNDERSTAND: list(self.runtime_must_understand)}
+        return {}
 
     def launch_covers_rate(self, index: int, rate_q256: int) -> bool:
         """Whether the launch at ``executes[index]`` covers ``rate_q256``.
@@ -2601,6 +2628,7 @@ class EligibilityCell:
         if self.runtime_image:
             payload["runtime"] = {
                 "image": self.runtime_image, "execution_modes": list(self.execution_modes),
+                **self.runtime_image_policy(),
             }
             if self.runtime_kernel_build:
                 payload["runtime"]["kernel_build"] = self.runtime_kernel_build
@@ -3220,7 +3248,9 @@ def resolve_unit_route(
         and cell.family == facts.payload_family
         and cell.structure == facts.structure
         and (not is_v4 or residency in cell.residency_modes)
-        and (is_scoped or cell_matches_activation_scope(cell, activation_contract=activation_contract))
+        and (is_scoped or (
+            not cell.runtime_exact_image_only
+            and cell_matches_activation_scope(cell, activation_contract=activation_contract)))
         and (not is_scoped or cell_matches_serving_context(
             cell, serving_context, serving_source_sha256=None))
         and cell.covers_rung(facts)
@@ -3424,7 +3454,9 @@ def native_rung_cells(
         and (ignore_evidence or cell_evidence_admits(cell)[0])
         and (ignore_evidence or cell_lane_admits(cell, int(rate_q256), population.lanes)[0])
         and (cell_matches_serving_context(cell, serving_context)
-             if scoped else cell_matches_activation_scope(cell))
+             if scoped else (
+                 not cell.runtime_exact_image_only
+                 and cell_matches_activation_scope(cell)))
     )
     if scoped and {cell.regime for cell in matched} != set(population.regimes):
         return ()
@@ -4146,21 +4178,27 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
                         "launch through an extension is read by that "
                         "extension's lane, and a cell that names another "
                         "decoder for it would escape the lane's predicate")
+        # Exact cells on different images can share a build. A portable cell
+        # on that build can match the same context as either exact cell.
+        collides = {"image": ("image",), "unscoped": ("unscoped",),
+                    "build": ("build", "exact_build"), "exact_build": ("build",)}
         scopes: dict[tuple, str] = {}
         for cell in cells:
+            build_kind = "exact_build" if cell.runtime_exact_image_only else "build"
             for mode in cell.residency_modes:
                 for execution in cell.execution_modes if is_scoped else ("",):
                     base = (cell.platform, cell.family, cell.structure, cell.regime, mode, execution,
                             cell.activation_contract, cell.graph_mode)
                     keys = (("image", cell.runtime_image, base),
-                            ("build", cell_kernel_build(cell), base)) if is_scoped else (("unscoped", base),)
+                            (build_kind, cell_kernel_build(cell), base)) if is_scoped else (("unscoped", base),)
                     for scope in keys:
-                        previous = scopes.get(scope)
-                        if previous is not None:
-                            raise LaneEligibilityError(
-                                f"{where}.cells {previous!r} and {cell.id!r} both cover "
-                                f"{scope}; overlapping serving scopes make route "
-                                "resolution depend on cell order")
+                        for kind in collides[scope[0]]:
+                            previous = scopes.get((kind, *scope[1:]))
+                            if previous is not None:
+                                raise LaneEligibilityError(
+                                    f"{where}.cells {previous!r} and {cell.id!r} both cover "
+                                    f"{scope}; overlapping serving scopes make route "
+                                    "resolution depend on cell order")
                         scopes[scope] = cell.id
 
     return EligibilityTable(
@@ -4224,7 +4262,9 @@ def _check_derived_cell_id(cell: EligibilityCell, where: str) -> None:
 
 def cell_kernel_key(cell: Any) -> tuple:
     """Identify a kernel build and its complete execution scope."""
-    return (cell_kernel_build(cell), cell.structure, cell.platform, cell.family, cell.regime,
+    build = cell_kernel_build(cell)
+    build_key = (build, cell.runtime_image) if getattr(cell, "runtime_exact_image_only", False) else build
+    return (build_key, cell.structure, cell.platform, cell.family, cell.regime,
             cell.residency_modes, _canonical_execution_modes(cell.execution_modes),
             getattr(cell, "activation_contract", ""),
             getattr(cell, "graph_mode", "none"))
@@ -4240,25 +4280,24 @@ def _canonical_execution_modes(modes: Sequence[str]) -> tuple[str, ...]:
 
 
 def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = False
-                        ) -> tuple[str, tuple[str, ...], str, str]:
-    """The per-cell ``runtime`` grammar, shared by both contract readers.
-
-    v5 published ``{image, execution_modes}``; v6 requires ``{image,
-    execution_modes, vllm, torch}`` and withdrew the global
-    ``versions.attested_on``. The two are parsed by ONE function with a flag
-    rather than by two, because the only difference is which keys are required
-    and a second copy is how the image check and the mode check drift apart.
-
-    Returned as ``(image, execution_modes, vllm, torch)``; the two version
-    strings are ``""`` under the v5 grammar, which published neither.
-    """
+                        ) -> tuple[str, tuple[str, ...], str, str, bool, tuple[str, ...]]:
+    """Read a cell's image, execution modes, versions, and image policy."""
     if not isinstance(payload, Mapping):
         raise LaneEligibilityError(f"{where} must be a JSON object")
     required = {"image", "execution_modes"}
     if require_versions:
         required |= {"vllm", "torch"}
-    _require_keys(payload, where, required=required, optional={"kernel_build", "graph_mode", *RUNTIME_CODE_KEYS})
-    parse_kernel_build(payload, where)
+    _require_keys(payload, where, required=required,
+                  optional={"kernel_build", "graph_mode", "exact_image_only", *RUNTIME_CODE_KEYS})
+    marked = tuple(payload.get(record_fields.MUST_UNDERSTAND, ()))
+    if marked and (marked != ("exact_image_only",) or "exact_image_only" not in payload):
+        raise LaneEligibilityError(
+            f"{where}.must_understand must name a present, understood image policy field")
+    exact = payload.get("exact_image_only", False)
+    if not isinstance(exact, bool):
+        raise LaneEligibilityError(f"{where}.exact_image_only must be a boolean")
+    if exact and not marked:
+        raise LaneEligibilityError(f"{where}.must_understand must include exact_image_only when true")
     if payload.get("graph_mode", "none") not in TESSERA_GRAPH_MODES:
         raise LaneEligibilityError(f"{where}.graph_mode must be none or full_replay")
     image = payload["image"]
@@ -4281,7 +4320,7 @@ def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = Fa
                 raise LaneEligibilityError(
                     f"{where}.{name} must be the non-empty version string this "
                     f"cell was measured under, got {value!r}")
-    return image, _canonical_execution_modes(modes), str(vllm), str(torch_version)
+    return image, _canonical_execution_modes(modes), str(vllm), str(torch_version), exact, marked
 
 
 #: The code half of a cell's ``runtime`` block (Tessera contract v41), spelled

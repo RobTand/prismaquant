@@ -64,8 +64,8 @@ _BASE_FILES = {
     },
     "prismaquant/tessera_runtime": {
         "tessera_serving_runtime_pin.json": {
-            "bytes": 3853,
-            "sha256": "b611ffffb01537810037e996d50bc4f2be97b6a468b496686bf78986d394cc10",
+            "bytes": 5359,
+            "sha256": "eacef6d02b58d029c36c2b02d7695c80379381f12a01a6c2efc2fa60d4be4150",
         },
     },
     "tools": {

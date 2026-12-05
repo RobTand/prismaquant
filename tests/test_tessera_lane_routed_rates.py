@@ -49,11 +49,13 @@ def _v44(payload):
         requires = _row(payload, name)["lane"]["requires"]
         requires.pop(FIELD)
         requires["column_rates"] = [4]
-    # The MMA extension did not exist at v44; it is not a historical launch.
+    block = payload["lane_eligibility"]
+    block["cells"] = [cell for cell in block["cells"] if not cell["runtime"].get("exact_image_only")]
     payload["native_extensions"] = [
         row for row in payload["native_extensions"]
-        if row["module_name_prefix"] != "tessera_routed_fused_mma_e4m3"]
-    for cell in payload["lane_eligibility"]["cells"]:
+        if row["module_name_prefix"] != FUSED_LANES[2]
+        and not row["module_name_prefix"].startswith("tessera_rdna_")]
+    for cell in block["cells"]:
         cell["executes"] = [launch for launch in cell["executes"]
                             if launch["decoder"] != "native_routed_fused_window_e4m3mma"]
     return payload

@@ -90,7 +90,7 @@ def test_vanilla_retains_dense_e4m3_q1024(residency):
 
 
 def test_glm_image_carries_only_its_qualified_families():
-    """Read each current cell's scope from the packaged contract."""
+    """Read the portable GLM and vanilla scopes from the packaged contract."""
     cells = json.loads(_packaged_bytes())["lane_eligibility"]["cells"]
     glm = [c for c in cells if c["runtime"]["image"] == NEW_IMAGE]
     assert {(c["family"], c["structure"], c["regime"]) for c in glm} == {
@@ -107,7 +107,7 @@ def test_glm_image_carries_only_its_qualified_families():
         if cell["runtime"]["image"] == VANILLA_IMAGE:
             assert (cell["family"], cell["structure"], cell["rungs_q256"]) == (
                 "TESSERA_E4M3_K1", "dense", [1024])
-        elif cell not in glm:
+        elif cell not in glm and not cell["runtime"].get("exact_image_only"):
             assert cell["runtime"]["image"] == (
                 "localhost/prismaquant/spark-vllm-nccl230@sha256:"
                 "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a")
