@@ -23,6 +23,12 @@ class OperatorUse:
     members: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class SlicedOperatorUse(OperatorUse):
+    """The producer's contiguous wire slices in allocator member order."""
+    member_wire_roles: tuple[tuple[str, ...], ...]
+
+
 def _check_fused_timing(source, sites):
     coverage.require(source in ("measured_whole_tuple", "lane_additive_fused_v1", "routed_class_additive_v1", "rate_bracket_v1"), f"unknown fused timing source {source!r}")
     coverage.require(not sites, f"{source} includes the site effect. Only isolated split-reader times can declare sites")
@@ -61,6 +67,21 @@ class BlockOption:
             return str(value) if isinstance(value, (Fraction, Decimal)) else value
         object.__setattr__(self, "loss", token(self.loss))
         object.__setattr__(self, "phase_ms", {p: token(ms) for p, ms in self.phase_ms.items()})
+
+    @classmethod
+    def from_json(cls, row):
+        uses = []
+        for u in row["operators"]:
+            fields = dict(u, members=tuple(u["members"]))
+            if "member_wire_roles" in fields:
+                uses.append(SlicedOperatorUse(**fields))
+            else:
+                uses.append(OperatorUse(**fields))
+        return cls(**(row | {
+            "operators": tuple(uses),
+            "sites": {p: tuple((site, tuple(readers), tuple(aliases)) for site, readers, aliases in keys)
+                      for p, keys in row.get("sites", {}).items()},
+        }))
 
     @classmethod
     def from_quality(cls, resolver: QualityResolver, scope: QualityScopeKey, fmt: str, **physical):

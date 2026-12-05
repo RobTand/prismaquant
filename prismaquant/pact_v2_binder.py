@@ -114,12 +114,6 @@ class PhysicalSchedule:
         if not isinstance(data, Mapping):
             raise ValueError("physical schedule must be a JSON object")
 
-        def option(row):
-            return BlockOption(**(row | {
-                "operators": tuple(OperatorUse(**u) for u in row["operators"]),
-                "sites": {p: tuple((site, tuple(readers), tuple(aliases)) for site, readers, aliases in keys)
-                          for p, keys in row.get("sites", {}).items()},
-            }))
         extra = {}
         if data.get("fixed_owners") is not None:
             raw_owners = data["fixed_owners"]
@@ -130,7 +124,7 @@ class PhysicalSchedule:
             )
             extra["fixed_owners"] = tuple((k, m) for k, m in raw_owners)
         return cls(**(data | extra | {
-            "blocks": tuple(tuple(map(option, menu)) for menu in data["blocks"]),
+            "blocks": tuple(tuple(map(BlockOption.from_json, menu)) for menu in data["blocks"]),
             "edges": {p: tuple(TraceEdge(**edge) for edge in edges) for p, edges in data["edges"].items()},
             "placement": PlacementRule(**{k: tuple(v) if isinstance(v, list) else v for k, v in data["placement"].items()}),
         }))
@@ -283,7 +277,7 @@ class _Inventory:
         return remaining, shared, frozenset(owner_families)
 
 
-def _bind_option(receipt, labels, option, models, model_ticks, rank_owners, inventory, loss, isolated):
+def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, loss, isolated):
     coverage.require(type(option.wire_bytes) is int and option.wire_bytes >= 0, "invalid whole-block wire bytes")
     assignment = tuple(sorted(option.assignment.items()))
     input_groups = defaultdict(list)
@@ -323,8 +317,7 @@ def _bind_option(receipt, labels, option, models, model_ticks, rank_owners, inve
             try:
                 if (key, module) not in inventory.censuses:
                     inventory.censuses[key, module] = UniformCensuses(receipt, binding)
-                total, phases = modeled_use(inventory.censuses[key, module], rungs, source,
-                                            [models.get((p, key, source)) for p in labels])
+                total, phases = modeled_use(inventory.censuses[key, module], rungs, source, labels, binding)
             except (ValueError, GrammarError) as exc:
                 raise CoverageError(f"{key}: {exc}") from exc
             verified[key, module] = total
@@ -335,7 +328,8 @@ def _bind_option(receipt, labels, option, models, model_ticks, rank_owners, inve
         elif other_rungs or modeled:
             coverage.require(source not in ("routed_class_additive_v1", "rate_bracket_v1"), "model requires full census")
             for i, p in enumerate(labels):
-                model = models.get((p, key, "lane_additive_fused_v1"))
+                matches = receipt.timing_models.get((p, key, "lane_additive_fused_v1"), ())
+                model = matches[0] if len(matches) == 1 else None
                 coverage.require(model is not None and len(rungs) > 1 and len(binding.members) == len(option.assignment),
                                  f"{p}/{key}: missing whole-tuple lane model")
                 try:
@@ -427,7 +421,6 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     labels = _active_labels(receipt, workload)
     weights = tuple(w for _, w in workload.active)
     inventory = _Inventory(receipt)
-    models = {(m.phase, m.operator, m.kind): m for m in receipt.fused_models}
     model_ticks = defaultdict(list)
     rank_owners = defaultdict(set)
     for op in receipt.scope.operators.values():
@@ -444,7 +437,7 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     if require_positive_times:
         coverage.require(all(t > 0 for t in times[2:]), "latency-aware selection requires positive active phase timings")
     loss, ticks = iter(losses), iter(times[2:])
-    blocks = tuple(tuple(_bind_option(receipt, labels, o, models, model_ticks, rank_owners, inventory,
+    blocks = tuple(tuple(_bind_option(receipt, labels, o, model_ticks, rank_owners, inventory,
                                       next(loss), tuple(next(ticks) for _ in labels)) for o in menu)
                    for menu in schedule.blocks)
     physical_owner = {}

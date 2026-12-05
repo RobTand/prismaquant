@@ -664,7 +664,7 @@ def test_register_direct_bracket_rungs(bad, document):
               role_rows=[128]*3, columns=128, activation_contract=FP8_T2, reference_rungs=[512]*3,
               launches=dict.fromkeys(scope["phases"], REGDIRECT_T2_PAIR))
     qs = sorted({512, 768, 1024, 1280} | ({bad} if bad else set()))
-    trial = dict(stratum="center", q=[768], lane=REGDIRECT_T2_PAIR, observed_interval_ticks=[768]*2,
+    trial = dict(stratum="center", q=[768]*3, lane=REGDIRECT_T2_PAIR, observed_interval_ticks=[768]*2,
                  aa_band_ticks=0, aa_evidence="trials")
     row = dict(kind="rate_bracket_v1", predicate="executed_lane_and_rate_bracket_v1", operator="qk", phase="decode",
                lane=REGDIRECT_T2_PAIR, covered_rungs=qs, anchor_lo_q256=512, anchor_hi_q256=qs[-1],

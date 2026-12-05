@@ -6670,6 +6670,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/pact_v2_binder",
+        ":prismaquant/pact_v2_mixed_domain",
     ],
 )
 

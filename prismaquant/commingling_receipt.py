@@ -11,10 +11,10 @@ import os
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import product
 from pathlib import Path
 from types import MappingProxyType
@@ -84,7 +84,7 @@ def _tick_integer(value: Any) -> int:
 
 
 def _record_fields(cls, value):
-    return dict(check.exact_mapping(value, keys=frozenset(f.name for f in fields(cls)), where=cls.__name__))
+    return dict(check.exact_mapping(value, keys=frozenset(f.name for f in fields(cls) if not f.metadata.get("derived")), where=cls.__name__))
 
 
 def _bound_label(value, names, label):
@@ -730,7 +730,9 @@ class RoutedClassAdditiveModel:
         for module in op.modules:
             layer = re.search(r"(?:^|\.)layers\.(\d+)\.", module)
             prefix = f"{layer[1]}/" if layer else ""
-            check.require(all(scope.routing_histogram.get(f"{prefix}{e}") == n for e,n in enumerate(weights)),
+            layer_weights = {k: n for k, n in scope.routing_histogram.items()
+                             if (k.startswith(prefix) if prefix else "/" not in k)}
+            check.require(layer_weights == {f"{prefix}{e}": n for e, n in enumerate(weights)},
                           "expert weights differ from scope routing histogram")
         bounds = d["class_count_bounds"] = _rungs(d["class_count_bounds"])
         check.require(len(bounds) == 2 and bounds[0] <= bounds[1] <= len(weights), "invalid class_count_bounds")
@@ -754,10 +756,14 @@ class RoutedClassAdditiveModel:
         check.require(d["reference_ticks"] + sum(min(t.delta_ticks for t in d[field].values())
                       for field in ("w13_deltas", "w2_deltas", "class_overhead_ticks")) >= 0, "negative routed time")
         model = cls(**d)
-        check.require(model.held_out and any(len(set(t.q)) > 1 for t in model.held_out), "missing mixed held-out trial")
+        changed = multiclass = False
         for t in model.held_out:
             check.require(len(t.q) == 2 * len(weights), "wrong held-out expert count")
-            _residual(t, model.ticks_for(zip(t.q[::2], t.q[1::2]), lane=t.lane))
+            pairs = tuple(zip(t.q[::2], t.q[1::2]))
+            changed |= any(pair != (ref, ref) for pair in pairs)
+            multiclass |= len(set(pairs)) > 1
+            _residual(t, model.ticks_for(pairs, lane=t.lane))
+        check.require(changed and (bounds[1] == 1 or multiclass), "missing independent routed class held-out trial")
         return model
 
 
@@ -776,9 +782,12 @@ class RateBracketModel:
     held_out: tuple[HeldOutTuple, ...]
     evidence: str
 
+    expected_width: int = field(metadata={"derived": True})
+
     def ticks_for(self, q_or_rungs, *, lane: LaunchPair) -> int:
         check.require(lane == self.lane, "rate bracket lane crossing")
         qs = (q_or_rungs,) if type(q_or_rungs) is int else _rungs(q_or_rungs)
+        check.require(type(q_or_rungs) is int or len(qs) == self.expected_width, "bracket tuple width differs from role_order")
         check.require(len(set(qs)) == 1 and qs[0] in self.covered_rungs, "outside covered bracket rungs")
         fraction = Fraction(qs[0] - self.anchor_lo_q256, self.anchor_hi_q256 - self.anchor_lo_q256)
         return round(self.anchor_lo_ticks + fraction * (self.anchor_hi_ticks - self.anchor_lo_ticks))
@@ -797,7 +806,7 @@ class RateBracketModel:
             _routed_library(d["lane"], op.activation_contract, uniform=True)
         for key in ("anchor_lo_ticks", "anchor_hi_ticks"):
             d[key] = _positive_coordinate(_tick_integer(d[key]), key)
-        model = cls(**d)
+        model = cls(**d, expected_width=len(op.role_order))
         check.require(len(domain) == 2 or model.held_out, "missing interior bracket trial")
         for trial in model.held_out:
             predicted = model.ticks_for(trial.q, lane=trial.lane)
@@ -813,7 +822,7 @@ def parse_timing_models(raw, scope, evidence):
     for row in _row_array(raw, "fused_models"):
         kind = _bound_label(check.mapping(row, where="timing model").get("kind"), parsers, "timing model kind")
         models.append(parsers[kind].parse(row, scope, evidence))
-    _distinct(((m.phase, m.operator, m.kind) for m in models), "fused model", allow_empty=True)
+    _distinct(((m.phase, m.operator, m.kind, m.lane) for m in models), "fused model", allow_empty=True)
     return tuple(models)
 
 
@@ -892,6 +901,13 @@ class ComminglingReceipt:
     fused_models: tuple[FusedAdditiveModel | RoutedClassAdditiveModel | RateBracketModel, ...]
     inventory_basis: str
     resident_inventory: tuple[ResidentInventoryRow, ...]
+
+    @cached_property
+    def timing_models(self):
+        by_key = defaultdict(list)
+        for m in self.fused_models:
+            by_key[m.phase, m.operator, m.kind].append(m)
+        return MappingProxyType({k: tuple(v) for k, v in by_key.items()})
 
     @property
     def scope_digest(self) -> str:

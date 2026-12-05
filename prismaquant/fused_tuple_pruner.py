@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from heapq import merge
 from operator import add
 from typing import Any, Literal, Protocol
@@ -64,6 +64,7 @@ class FusedPruneResult:
     attempted_extensions: int
     surviving_per_role: tuple[int, ...]
     refusal_detail: Mapping[str, Any] | None = None
+    dominance_checks: int = 0
 
 
 _Vector = tuple[int, ...]  # loss, wire bytes, rank bytes, phase ticks
@@ -292,8 +293,9 @@ def compose_factorized_domain(
             partials = _tuple_skyline(merge(*streams, key=_Choice.order), budget)
             if not partials:
                 break
-        return _complete_group(group_name, partials, len(phases), attempts, survivors,
+        result = _complete_group(group_name, partials, len(phases), attempts, survivors,
                                "lane_additive_fused_v1" if phases else "quality_and_bytes", skipped, role=role, lane=lane)
+        return replace(result, dominance_checks=budget.checks)
     except _SearchLimit as exc:
         return exc.result(group_name, attempts, tuple(map(len, frontiers.values())), role=role)
     except (ValueError, TypeError) as exc:

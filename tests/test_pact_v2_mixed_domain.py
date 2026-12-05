@@ -1,5 +1,5 @@
 """One CPU worker. The largest fixture owns 768 projections and folds two expert strata."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from fractions import Fraction
 
 import pytest
@@ -13,7 +13,7 @@ from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from prismaquant.pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2
 from prismaquant.pact_v2_block import OperatorUse
 from prismaquant.pact_v2_mixed_domain import (
-    UniformCensuses, compose_dense_mixed_options, compose_rate_bracket_options, compose_routed_moe_mixed_options,
+    ComposedBlockMenu, UniformCensuses, compose_dense_mixed_options, compose_rate_bracket_options, compose_routed_moe_mixed_options,
     expert_profiles, verify_dense_mixed_resident_bytes, verify_rate_bracket_resident_bytes,
 )
 from prismaquant.pact_v2_schedule_builder import (
@@ -69,8 +69,8 @@ def backing(key, module, name, size):
     return dict(census_row(0, f"{key}/{name}", size, [(key,module,name)]), evidence="resident_tensors")
 
 
-def dense_case(root, roles=("gate", "up")):
-    module = "qkv_proj" if len(roles) == 3 else "gate_up_proj"
+def dense_case(root, roles=("gate", "up"), module=None):
+    module = module or ("qkv_proj" if len(roles) == 3 else "gate_up_proj")
     qs = (1024, 1088)
     raw = setup_scope(root, module, roles, qs)
     uses = (OperatorUse(f"1024/{module}", module, roles),)
@@ -94,13 +94,14 @@ def dense_case(root, roles=("gate", "up")):
 def test_dense_frame_and_storage(tmp_path, roles):
     raw, uses, losses, blobs = dense_case(tmp_path, roles)
     receipt, _ = seal(tmp_path, raw)
-    options, extensions = compose_dense_mixed_options(receipt, uses, losses, blobs, role_names=roles)
+    result = compose_dense_mixed_options(receipt, uses, losses, blobs, role_names=roles)
+    options = result.options
     assignment = {r: BF + ("_R1088" if i == 1 else "_R1024") for i,r in enumerate(roles)}
     option, = [o for o in options if o.assignment == assignment]
     assert option.resident_bytes == (3 + sum(10+i for i in range(len(roles))) + 4,)
     assert option.phase_ms == {D: "12"}
     assert option.wire_bytes == len(pack_fused([(r, 256, bytes(blobs[r,assignment[r]])) for r in roles]))
-    assert extensions > len(options)
+    assert result.tuple_extensions > len(options)
     with pytest.raises(ValueError, match="search_limit"):
         compose_dense_mixed_options(receipt, uses, losses, blobs, role_names=roles, max_extensions=1)
 
@@ -132,8 +133,10 @@ def test_bracket_prices_high_bf16_and_checks_both_anchors(tmp_path):
     raw["resident_inventory"] = [backing(f"{q}/lm_head","lm_head","native",expected(q)) for q in (qs[0],qs[-1])]
     receipt, ref = seal(tmp_path, raw)
     model, = receipt.fused_models
-    options,_ = compose_rate_bracket_options(receipt, uses, {"logits": {BF+f"_R{q}": 1 for q in qs}},
-                                             {("lm_head",BF+f"_R{q}"): 456+q for q in qs[1:-1]})
+    times = {(D, "2048/lm_head"): 100, (D, "3584/lm_head"): 111}
+    menu = compose_rate_bracket_options(receipt, uses, {"logits": {BF+f"_R{q}": 1 for q in qs}},
+                                             {("lm_head",BF+f"_R{q}"): 456+q for q in qs[1:-1]}, times)
+    options = menu.options
     assert [(o.phase_ms[D],o.resident_bytes,o.wire_bytes) for o in options] == [
         ("104",(expected(2560),),3016), ("107",(expected(3072),),3528)]
     case = one_block(tmp_path,ref.read_json(),options[0])
@@ -153,6 +156,30 @@ def test_bracket_prices_high_bf16_and_checks_both_anchors(tmp_path):
         with pytest.raises(ValueError, match="formula differs"):
             verify_rate_bracket_resident_bytes(UniformCensuses(bad, uses[0]), [2560], model)
         b["byte_count"] -= 1
+    losses = {"logits": {BF+f"_R{q}": 1 for q in qs}}
+    frames = {("lm_head", BF+f"_R{q}"): q+456 for q in qs}
+    kwargs = dict(candidate_formats=[(str(q), BF+f"_R{q}") for q in (2048,3584)],
+                  extra_block_options={0: menu}, byte_scope="frames")
+    topo = single_topology(uses[0])
+    assert build_physical_schedule(topo, receipt, losses, frames, times, **kwargs).schedule["tuple_extensions"] == 2
+    for cell in times:
+        for bad in (times | {cell: times[cell]+1}, {k:v for k,v in times.items() if k != cell}):
+            with pytest.raises(ValueError, match="anchor timing"):
+                compose_rate_bracket_options(receipt, uses, losses, frames, bad)
+            with pytest.raises(ValueError, match="timing"):
+                build_physical_schedule(topo, receipt, losses, frames, bad, **kwargs)
+    for bad in (frames | {("lm_head",BF+"_R3072"): 1}, {k:v for k,v in frames.items() if k[1] != BF+"_R3072"}):
+        with pytest.raises(ValueError, match="wire bytes"):
+            build_physical_schedule(topo, receipt, losses, bad, times, **kwargs)
+    raw["scope"]["operators"]["3072/lm_head"] = dict(raw["scope"]["operators"][uses[0].operator], reference_rungs=[3072])
+    raw["resident_inventory"].append(backing("3072/lm_head","lm_head","native",expected(3072)+1))
+    exact,_ = seal(tmp_path,raw)
+    with pytest.raises(ValueError, match="exact census"):
+        compose_rate_bracket_options(exact, uses, losses, frames, times)
+    row["held_out"][0]["q"] = [2560]*7
+    with pytest.raises(ValueError, match="tuple width"):
+        seal(tmp_path, raw)
+    row["held_out"][0]["q"] = [2560]
     row["held_out"][0]["observed_interval_ticks"] = [105,105]
     with pytest.raises(ValueError, match="exceeds"):
         seal(tmp_path, raw)
@@ -210,7 +237,7 @@ def routed_case(root, family, experts, multiclass):
 def test_routed_class_prices(tmp_path, family, method):
     multi = method != "per_projection" and family != FP4
     receipt, _, uses, losses, blobs, size = routed_case(tmp_path, family, 2, multi)
-    options, _ = compose_routed_moe_mixed_options(receipt, uses, losses, blobs, granularity=method, max_strata=2)
+    options = compose_routed_moe_mixed_options(receipt, uses, losses, blobs, granularity=method, max_strata=2).options
     assert options
     op = receipt.scope.operators[uses[0].operator]
     for option in options:
@@ -237,9 +264,9 @@ def test_routed_class_prices(tmp_path, family, method):
 def test_256_expert_strata_bounded_solve_and_replay(tmp_path, family):
     # Qwen4-35B-A3B text_config owns 256 experts, 2048 hidden channels and 512 intermediate channels.
     receipt, ref, uses, losses, blobs, _ = routed_case(tmp_path, family, 256, True)
-    options, work = compose_routed_moe_mixed_options(receipt,uses,losses,blobs,granularity="expert_strata",
+    mixed = compose_routed_moe_mixed_options(receipt,uses,losses,blobs,granularity="expert_strata",
                                                      max_strata=2,max_extensions=20)
-    assert 0 < len(options) <= 12 and work == 20
+    assert 0 < len(mixed.options) <= 12 and mixed.tuple_extensions == 20
     module = uses[0].module
     op = receipt.scope.operators[uses[0].operator]
     menu = tuple((str(q),op.candidate(q)) for q in (768,1024))
@@ -247,8 +274,8 @@ def test_256_expert_strata_bounded_solve_and_replay(tmp_path, family):
     uniform_wire = {(module,fmt):sum(len(pack_fused([(m.split(".")[-1],256,bytes(blobs[m,fmt]))]))
                                     for m in uses[0].members) for _,fmt in menu}
     built = build_physical_schedule(topo,receipt,losses,uniform_wire,{(D,k):100 for k in receipt.scope.operators},
-                                    candidate_formats=menu,byte_scope="frames",extra_block_options={0:options},
-                                    tuple_extensions=work)
+                                    candidate_formats=menu,byte_scope="frames",extra_block_options={0:mixed},
+                                    role_blob_bytes=blobs)
     import json
     inputs = dict(receipt=ref,expected_scope=json.loads(ref.path.read_bytes())["scope"],
                   schedule=write_physical_schedule(built,tmp_path/"schedule"),workload=decode_workload(),
@@ -268,11 +295,26 @@ def test_measured_dense_tuple_uses_exact_census_and_whole_invocation(tmp_path):
     for name,size in (("fixed.scale",3),("tessera_native.roles.0.words",14),("tessera_native.roles.1.words",11)):
         raw["resident_inventory"].append(backing(key,use.module,name,size))
     receipt,_ = seal(tmp_path, raw)
-    options,work = compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=use.members,
+    menu = compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=use.members,
                                                measured_ticks={(1088,1024): {D:7}})
-    option, = options
+    option, = menu.options
     assert option.time_source == "measured_whole_tuple" and option.phase_ms == {D:"7"}
-    assert option.operators[0].operator == key and option.resident_bytes == (28,) and work == 1
+    assert option.operators[0].operator == key and option.resident_bytes == (28,) and menu.tuple_extensions == 1
+
+    topo = single_topology(use)
+    frames = {(use.module,BF+f"_R{q}"): n for q,n in [(1024,84),(1088,94)]}
+    times = {(D,use.operator): 10, (D,"1088/"+use.module): 13}
+    args = (topo, receipt, losses, frames)
+    kwargs = dict(candidate_formats=[(str(q),BF+f"_R{q}") for q in (1024,1088)], byte_scope="frames",
+                  role_blob_bytes=blobs, extra_block_options={0:menu})
+    assert build_physical_schedule(*args, times | {(D,key):7}, **kwargs).schedule["blocks"][0][-1]["phase_ms"] == {D:"7"}
+    for bad in (times, times | {(D,key): 8}):
+        with pytest.raises(ValueError, match="whole-tuple timing"):
+            build_physical_schedule(*args, bad, **kwargs)
+    raw["resident_inventory"][-1]["byte_count"] += 1
+    bad, _ = seal(tmp_path, raw)
+    with pytest.raises(ValueError, match="exact census"):
+        verify_dense_mixed_resident_bytes(UniformCensuses(bad, use), (1088,1024))
 
 
 def test_bracket_and_additive_models_share_operator_but_reject_duplicate_kind(tmp_path):
@@ -295,7 +337,7 @@ def test_bracket_and_additive_models_share_operator_but_reject_duplicate_kind(tm
 def test_weighted_window_prices_match_exhaustive_profiles_and_bound_launch(tmp_path):
     from itertools import product
     receipt, ref, uses, losses, blobs, size = routed_case(tmp_path,BF,2,True)
-    options, _ = compose_routed_moe_mixed_options(receipt,uses,losses,blobs,granularity="per_expert")
+    options = compose_routed_moe_mixed_options(receipt,uses,losses,blobs,granularity="per_expert").options
     members = uses[0].members
     candidates = []
     for pairs in product(product((768,1024), repeat=2), repeat=2):
@@ -327,7 +369,7 @@ def test_mixed_full_census_binds_exact_bytes_and_ticks(tmp_path):
 
     raw, uses, losses, blobs = dense_case(tmp_path)
     receipt, ref = seal(tmp_path, raw)
-    options, _ = compose_dense_mixed_options(receipt, uses, losses, blobs, role_names=uses[0].members)
+    options = compose_dense_mixed_options(receipt, uses, losses, blobs, role_names=uses[0].members).options
     option = next(o for o in options if o.assignment["up"] == BF+"_R1088")
     wire = ref.read_json()
     case = one_block(tmp_path, wire, option)
@@ -353,14 +395,15 @@ def test_build_mixed_menu_preserves_uniform_bytes_and_replays(tmp_path):
     args = (topology,receipt,losses,frames,{(D,f"1024/{module}"):10,(D,f"1088/{module}"):13})
     kwargs = dict(candidate_formats=candidates,byte_scope="whole frames")
     uniform = build_physical_schedule(*args,**kwargs)
-    assert uniform.raw_bytes == build_physical_schedule(*args,extra_block_options={},tuple_extensions=0,**kwargs).raw_bytes
-    options, work = compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=member_order)
-    built = build_physical_schedule(*args,extra_block_options={0:options},tuple_extensions=work,**kwargs)
-    assert built.uniform_reference_stats == uniform.uniform_reference_stats and built.schedule["tuple_extensions"] == work
-    for bad in ((options[0],options[0]), (replace(options[0],resident_bytes=(1,)),),
+    assert uniform.raw_bytes == build_physical_schedule(*args,extra_block_options={},**kwargs).raw_bytes
+    menu = compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=member_order)
+    options = menu.options
+    built = build_physical_schedule(*args,extra_block_options={0:menu},role_blob_bytes=blobs,**kwargs)
+    assert built.uniform_reference_stats == uniform.uniform_reference_stats and built.schedule["tuple_extensions"] == menu.tuple_extensions
+    for bad in ((options[0],options[0]), (replace(options[0], wire_bytes=1),), (replace(options[0],resident_bytes=(1,)),),
                 (replace(options[0],operators=(replace(uses[0],members=member_order[::-1]),)),)):
         with pytest.raises(ValueError):
-            build_physical_schedule(*args,extra_block_options={0:bad},**kwargs)
+            build_physical_schedule(*args,extra_block_options={0:replace(menu, options=bad)},role_blob_bytes=blobs,**kwargs)
     inputs = dict(receipt=ref,expected_scope=raw["scope"],schedule=write_physical_schedule(built,tmp_path/"mixed"),
                   workload=decode_workload(),caps=WorkloadCaps(None,None,None,12),objective="decode_ms",goal="frontier")
     result = solve_and_publish_v2(**inputs)
@@ -386,3 +429,127 @@ def test_mixed_backing_identity_and_scope_pin(tmp_path):
         compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=uses[0].members)
     with pytest.raises(ValueError,match="runtime pin"):
         UniformCensuses(replace(receipt,scope=replace(receipt.scope,tessera_commit="0"*40)),uses[0])
+
+
+def single_topology(use):
+    return ModelTopology((BlockTopology(0, use.module, use.module, use.members, "input", use.module),), ())
+
+
+def test_mixed_tuple_survives_dominating_uniform_outside_menu(tmp_path):
+    from prismaquant.pact_exact_v2 import Limits
+    raw, uses, losses, blobs = dense_case(tmp_path)
+    use, = uses
+    for prices in losses.values():
+        prices.update({BF+"_R1024": 0, BF+"_R1088": 1})
+    receipt, ref = seal(tmp_path,raw)
+    menu = compose_dense_mixed_options(receipt, uses, losses, blobs, role_names=use.members)
+    option, = menu.options
+    assert (option.assignment, option.wire_bytes) == ({"gate":BF+"_R1088","up":BF+"_R1024"},89)
+    # Both uniform tuples have controls. Only R1088 is available as a measured schedule choice.
+    schedule_losses = {m: {f: losses[m][f] for f in {BF+"_R1088", option.assignment[m]}} for m in use.members}
+    args = (single_topology(use), receipt, schedule_losses, {(use.module,BF+"_R1088"):94}, {(D,"1088/"+use.module):13})
+    kwargs = dict(byte_scope="frames", candidate_formats=[("1088",BF+"_R1088")], extra_block_options={0:menu})
+    with pytest.raises(ValueError, match="missing role blob bytes"):
+        build_physical_schedule(*args, **kwargs)
+    with pytest.raises(ValueError, match="tuple_extensions"):
+        replace(menu, tuple_extensions=0)
+    built = build_physical_schedule(*args, role_blob_bytes=blobs, **kwargs)
+    inputs = dict(receipt=ref, expected_scope=raw["scope"], schedule=write_physical_schedule(built,tmp_path/"physical"),
+                  workload=decode_workload(), caps=WorkloadCaps(89,None,None,None), objective="decode_ms")
+    point, = solve_and_publish_v2(**inputs)["points"]
+    assert point["assignment"] == option.assignment and point["wire_bytes"] == 89
+    assert solve_and_publish_v2(**inputs, limits=Limits(max_transitions=menu.tuple_extensions-1))["status"] == "search_limit"
+    key = "mixed/"+use.module
+    raw["scope"]["operators"][key] = dict(raw["scope"]["operators"][use.operator], reference_rungs=[1088,1024])
+    for name, size in (("fixed.scale",3),("tessera_native.roles.0.words",14),("tessera_native.roles.1.words",11)):
+        raw["resident_inventory"].append(backing(key,use.module,name,size))
+    receipt, _ = seal(tmp_path,raw)
+    measured = compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=use.members,
+                                            measured_ticks={(1024,1024):{D:10},(1088,1024):{D:11}})
+    assert [o.assignment for o in measured.options] == [option.assignment]
+
+
+def test_qwen4_sliced_qkvz_schedule_cli_round_trip(tmp_path):
+    from prismaquant.pact_v2_schedule_builder import main
+    roles = ("in_proj_qkv","in_proj_z")
+    raw, uses, losses, blobs = dense_case(tmp_path, roles, "model.layers.0.linear_attn.in_proj_qkvz")
+    use, = uses
+    groups = (("q","k","v"),("z",))
+    for i,q in enumerate((1024,1088)):
+        key = f"{q}/{use.module}"
+        raw["scope"]["operators"][key]["role_rows"] = [8192,4096]
+        raw["resident_inventory"].extend(backing(key,use.module,f"tessera_native.roles.{j}.words",n)
+                                         for j,n in ((2,12+4*i),(3,13+4*i)))
+    receipt, ref = seal(tmp_path,raw)
+    menu = compose_dense_mixed_options(receipt,uses,losses,blobs,member_wire_roles=groups)
+    # Low q/k/v private backings occupy 10+11+12 bytes. High z occupies 17 bytes, plus 3 fixed bytes.
+    option, = [o for o in menu.options if o.assignment[roles[1]] == BF+"_R1088"]
+    assert option.resident_bytes == (53,) and option.phase_ms == {D:"12"}
+    assert option.wire_bytes == len(pack_fused([("q",2048,b"q"*5),("k",2048,b"k"*5),
+                                                ("v",4096,b"v"*10),("z",4096,b"z"*25)]))
+    with pytest.raises(ValueError, match="role index"):
+        compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=roles)
+    topo = single_topology(use)
+    fmts = [(str(q),BF+f"_R{q}") for q in (1024,1088)]
+    frames = {(use.module,fmt): len(pack_fused([(r,1,b"x") for r in "qkvz"]))-4+sum(blobs[m,fmt] for m in roles)
+              for _,fmt in fmts}
+    times = {(D,f"{q}/{use.module}"): t for q,t in ((1024,10),(1088,13))}
+    args = dict(candidate_formats=fmts,byte_scope="frames",extra_block_options={0:menu},role_blob_bytes=blobs)
+    with pytest.raises(ValueError, match="wire role ownership"):
+        build_physical_schedule(topo,receipt,losses,frames,times,dense_wire_roles={use.module:[["q"],["k","v","z"]]},**args)
+    built = build_physical_schedule(topo,receipt,losses,frames,times,dense_wire_roles={use.module:groups},**args)
+    def nested(table):
+        return {a:{k:v for (j,k),v in table.items() if j == a} for a,_ in table}
+    cfg = pin(tmp_path,"inputs",dict(expected_scope=raw["scope"],topology=asdict(topo),b2_losses=losses,
+        wire_bytes=nested(frames),isolated_phase_ms=nested(times),dense_wire_roles={use.module:groups},
+        candidate_formats=fmts,byte_scope="frames",extra_block_options={"0":asdict(menu)},role_blob_bytes=nested(blobs)))
+    out = tmp_path/"from-cli"
+    main(["--inputs",str(cfg.path),"--inputs-sha256",cfg.sha256,"--receipt",str(ref.path),
+          "--receipt-sha256",ref.sha256,"--output",str(out)])
+    assert out.read_bytes() == built.raw_bytes
+    result = solve_and_publish_v2(receipt=ref,expected_scope=raw["scope"],schedule=write_physical_schedule(built,out),
+        workload=decode_workload(),caps=WorkloadCaps(None,None,None,12),objective="decode_ms")
+    assert result["points"][0]["assignment"] == option.assignment
+
+
+def test_routed_holdout_and_histogram_expert_roster(tmp_path):
+    from prismaquant.commingling_receipt import RoutedClassAdditiveModel
+    receipt, ref, _, _, _, _ = routed_case(tmp_path, FP8, 2, False)
+    model, = ref.read_json()["fused_models"]
+    lane = model["lane"]
+    model.update(class_count_bounds=[1,2],class_overhead_ticks=controls(lane, [(1,0),(2,999)]))
+    with pytest.raises(ValueError, match="class held-out"):
+        RoutedClassAdditiveModel.parse(model,receipt.scope,receipt.evidence)
+    model["held_out"] = [trial(lane,[768,768,1024,768],1101)]
+    assert RoutedClassAdditiveModel.parse(model,receipt.scope,receipt.evidence).admits_classes(2)
+    for histogram in ({"0/0":1},{"0/0":1,"0/1":2,"0/2":1000}):
+        with pytest.raises(ValueError, match="routing histogram"):
+            RoutedClassAdditiveModel.parse(model,replace(receipt.scope,routing_histogram=histogram),receipt.evidence)
+
+
+def test_same_window_operator_binds_uniform_and_class_lane(tmp_path):
+    _, single_ref, _, _, _, _ = routed_case(tmp_path, BF, 2, False)
+    _, multi_ref, uses, losses, blobs, _ = routed_case(tmp_path, BF, 2, True)
+    wire = multi_ref.read_json()
+    wire["fused_models"].extend(single_ref.read_json()["fused_models"])
+    receipt = ComminglingReceipt.parse(wire,expected_scope=wire["scope"],directory=tmp_path)
+    menu = compose_routed_moe_mixed_options(receipt,uses,losses,blobs,granularity="per_expert")
+    use, = uses
+    # Uniform-by-expert mixed projections must survive separately from the class launch.
+    def classes(option):
+        values = [option.assignment[m] for m in use.members]
+        return 1 if values[:3] == values[3:] else 2
+    assert {classes(o) for o in menu.options} == {1,2}
+    fmts = [(str(q),BF+f"_R{q}") for q in (768,1024)]
+    sizes = {(use.module,fmt): sum(len(pack_fused([(m.rsplit(".",1)[-1],256,bytes(blobs[m,fmt]))]))
+                                   for m in use.members) for _,fmt in fmts}
+    built = build_physical_schedule(single_topology(use),receipt,losses,sizes,{(D,k):100 for k in receipt.scope.operators},
+        candidate_formats=fmts,byte_scope="frames",extra_block_options={0:menu},role_blob_bytes=blobs)
+    inputs = dict(schedule=write_physical_schedule(built,tmp_path/"both"),receipt=pin(tmp_path,"both-receipt",wire),
+                  expected_scope=wire["scope"],workload=decode_workload(),caps=WorkloadCaps(None,None,None,None),
+                  objective="decode_ms",goal="frontier")
+    result = solve_and_publish_v2(**inputs)
+    assert result["status"] == "complete"
+    launches = {tuple(point["breakdown"]["blocks"][0]["entry"][0]) for point in result["points"]
+                if len(set(point["assignment"].values())) > 1}
+    assert launches == {routed_class_launch_pair("value",uniform=is_uniform) for is_uniform in (True, False)}

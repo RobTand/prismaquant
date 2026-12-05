@@ -874,5 +874,8 @@ def test_rank_lookup_uses_the_activation_operator(tmp_path):
 def test_negative_tuple_extension_count_refuses_uniform_schedule(tmp_path):
     receipt_args, schedule_args = case(tmp_path)
     _, receipt = open_receipt(tmp_path, receipt_args)
+    from prismaquant.pact_v2_mixed_domain import ComposedBlockMenu
     with pytest.raises(ValueError, match="tuple_extensions"):
-        build_physical_schedule(receipt=receipt,tuple_extensions=-1,**schedule_args)
+        ComposedBlockMenu((), -1)
+    with pytest.raises(ValueError, match="ComposedBlockMenu"):
+        build_physical_schedule(receipt=receipt, extra_block_options={0: ()}, **schedule_args)
