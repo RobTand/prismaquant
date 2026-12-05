@@ -1,4 +1,5 @@
 """Write the campaign frontier with per-point wire and resident proofs."""
+from collections.abc import Mapping
 from fractions import Fraction
 from itertools import groupby
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 from .commingling_receipt import ComminglingReceipt, exact_receipt_json
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_campaign_io import (
-    campaign_case_inputs, campaign_json, campaign_label, catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c,
+    campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c,
     require, require_spark_host, role_digest, source_model_accounting, wire_roles, write,
 )
 from .pact_platform_tiers import PLATFORM_TIERS, format_family, platform_tier
@@ -81,6 +82,23 @@ def _read_b2(inputs_dir, inputs):
     return combined
 
 
+def _realized_wire_formats(prices, schedule, operators):
+    frames = prices["fixed_frames"]
+    require(all(type(n) is int and n > 0 for n in frames.values()), "invalid fixed frame size")
+    fixed = {}
+    owners = {(key, module) for key, module in prices["stock"] if module in frames}
+    if schedule.fixed_owners is not None:
+        require(owners == {(k, m) for k, m in schedule.fixed_owners if m in frames}, "fixed frame owners differ")
+    for key, module in owners:
+        op = operators[key]
+        require(module in op.modules and op.family != "stock" and len(set(op.reference_rungs)) == 1,
+                f"invalid fixed frame owner for {module}")
+        fmt = op.candidate(op.reference_rungs[0])
+        require(fixed.setdefault(module, fmt) == fmt, f"fixed frame format differs across ranks for {module}")
+    require(fixed.keys() == frames.keys(), "fixed frame lacks a receipt owner")
+    return set(fixed.values()).union(fmt for menu in schedule.blocks for option in menu for fmt in option.assignment.values())
+
+
 def _stage3_inputs(priced, price_dir, receipt, combined, solve):
     inputs = priced["inputs"]
     root = Path(priced["input_directory"])
@@ -101,7 +119,7 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve):
         require(bound.scope.profile_sha256 == inputs["plan_inputs"]["sha256"], "price plan differs from Stage 2")
     accounting = source_model_accounting(plan) | dict(quantizable_params=priced["quantizable_params"],
                                                       plan_quantizable_params=plan.get("quantizable_params"))
-    return sources, accounting
+    return sources, accounting, _realized_wire_formats(priced, schedule, bound.scope.operators), schedule.fixed_families
 
 
 def _replay_campaign_frontier(root, case, solve, name, sources):
@@ -168,7 +186,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
     priced = read_pin(base, spec["prices"])
     price_dir = pin(base, spec["prices"]).path.parent
     solved_raw = pinned_bytes(base, spec["solved"])
-    solved = campaign_json(solved_raw)
+    solved = campaign_solve_json(solved_raw)
     solved_dir = pin(base, spec["solved"]).path.parent
     track = Path(campaign_label(spec["track"]))
     inputs = priced["inputs"]
@@ -181,7 +199,7 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
     combined = _read_b2(inputs_dir, inputs)
     solve = solved["inputs"]
     if not history:
-        sources, accounting = _stage3_inputs(priced, price_dir, receipt, combined, solve)
+        sources, accounting, _, _ = _stage3_inputs(priced, price_dir, receipt, combined, solve)
         require(solve["cases"].keys() == solved["cases"].keys(), "solved case roster differs")
     receipt_dir = pin(inputs_dir, inputs["receipt"]).path.parent
     catalogue = read_pin(inputs_dir, inputs["catalog"])["catalog"]
@@ -352,6 +370,8 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
     require(len(variant_reports) >= 2, "comparison requires at least two variants")
     shared = cases_by_name = None
     overrides = {} if tier_by_variant is None else tier_by_variant
+    require(isinstance(overrides, Mapping) and all(isinstance(k, str) and isinstance(v, str) for k, v in overrides.items()),
+            "tier_by_variant must be a mapping of strings")
     require(not (overrides.keys() - variant_reports.keys()), "tier mapping names an unknown variant")
     variants = {}
     for name, refs in sorted(variant_reports.items()):
@@ -369,28 +389,27 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
         price_dir = pin(base, refs["prices"]).path.parent
         summary_dir = pin(base, refs["summary"]).path.parent
         require("solved" in report, f"{name}: report requires a pinned solve summary")
-        solve = read_pin(summary_dir, report["solved"])["inputs"]
+        solve = campaign_solve_json(pinned_bytes(summary_dir, report["solved"]))["inputs"]
         receipt = exact_receipt_json(pinned_bytes(root, inputs["receipt"]))
-        sources, accounting = _stage3_inputs(prices, price_dir, receipt, _read_b2(root, inputs), solve)
+        sources, accounting, realized, fixed_families = _stage3_inputs(prices, price_dir, receipt, _read_b2(root, inputs), solve)
         owner_index = _replay_owner_index(receipt)
         pinned_bytes(root, inputs["catalog"])
         track, = report["tracks"].values()
         require(track["cases"].keys() == solve["cases"].keys(), f"{name}: reported case roster differs")
-        require(track["allowed_formats"] == prices.get("allowed_formats"), f"{name}: allowed_formats differ")
-        require(track["schedule"]["sha256"] == prices["schedule"]["sha256"], f"{name}: report schedule differs")
-        schedule = read_pin(summary_dir, track["schedule"])
-        candidates = {fmt for menu in schedule["blocks"] for option in menu for fmt in option["assignment"].values()}
         allowed = track["allowed_formats"]
+        require(allowed == prices.get("allowed_formats") == inputs.get("allowed_formats"), f"{name}: allowed_formats differ")
+        require(track["schedule"]["sha256"] == prices["schedule"]["sha256"], f"{name}: report schedule differs")
+        pinned_bytes(summary_dir, track["schedule"])
         if allowed is not None:
-            require(isinstance(allowed, list) and allowed and candidates <= set(allowed),
-                    f"{name}: allowed_formats differ from schedule")
-        families = {format_family(fmt) for fmt in (candidates if allowed is None else allowed)}
+            require(isinstance(allowed, list) and all(isinstance(fmt, str) for fmt in allowed)
+                    and len(allowed) == len(realized) and set(allowed) == realized,
+                    f"{name}: allowed_formats differ from realized wire formats")
+        families = {format_family(fmt) for fmt in realized}
         tier = platform_tier(overrides[name]) if name in overrides else PLATFORM_TIERS.get(name.lower())
         if tier:
             require(name.lower() not in PLATFORM_TIERS or tier.name == name.lower(), f"{name}: conflicting tier")
-            fixed = {format_family(receipt["scope"]["operators"][op]["family"]) for op, _ in prices["stock"]}
-            fixed.update(format_family(family) for family in schedule.get("fixed_families", ()))
-            require((families | fixed) <= tier.allowed_families, f"{name}: formats outside {tier.name} tier")
+            require(families.union(map(format_family, fixed_families)) <= tier.allowed_families,
+                    f"{name}: formats outside {tier.name} tier")
         cases = {}
         contracts = {}
         fixed_wire = sum(prices["fixed_frames"].values())

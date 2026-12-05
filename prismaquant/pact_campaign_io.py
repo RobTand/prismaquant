@@ -1,10 +1,13 @@
 """Read pinned campaign inputs and write staged outputs."""
+from collections.abc import Mapping
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 import os
 import re
 import socket
 
+from .commingling_receipt import exact_receipt_json
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_exact_v2 import Limits
@@ -40,6 +43,20 @@ def campaign_json(raw):
                              constant=lambda k: ValueError(f"invalid number {k}"))
 
 
+def campaign_solve_json(raw):
+    """Keep decimal policy tokens exact through solve, job publication, and replay."""
+    def numbers(value, in_policy=False):
+        if isinstance(value, dict):
+            return {k: numbers(v, in_policy or k == "balanced_selection") for k, v in value.items()}
+        if isinstance(value, list):
+            return [numbers(v, in_policy) for v in value]
+        if isinstance(value, Decimal):
+            return str(value) if in_policy else float(value)
+        return value
+
+    return numbers(exact_receipt_json(raw))
+
+
 def recorded_wave2c(recipe):
     # This digest covers every original input and both expected output digests.
     return recipe is not None and codec.sha256(recipe) == "49ea32527ed6e5430e93580fee481424d5167f516aecb3c0cc6cd2554427c545"
@@ -73,12 +90,15 @@ def read_pin(root, record):
 
 
 def campaign_case_inputs(spec, case, *, receipt, schedule, scope):
+    policy = case.get("balanced_selection")
+    require(policy is None or isinstance(policy, Mapping), "balanced_selection must be a mapping")
+    if policy is not None:
+        policy = BalancedSelectionPolicy(**{k: str(v) if isinstance(v, float) else v for k, v in policy.items()})
     return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=scope["execution_mode"],
                 goal=spec["goal"], limits=Limits(**spec["limits"]), backend=spec.get("backend", "python"),
                 workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
                 objective=case["objective"], max_loss_rel=case.get("max_loss_rel"),
-                **({"balanced_selection": BalancedSelectionPolicy(**case["balanced_selection"])}
-                   if "balanced_selection" in case else {}))
+                **({"balanced_selection": policy} if policy is not None else {}))
 
 
 def source_model_accounting(plan):

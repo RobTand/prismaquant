@@ -25833,6 +25833,7 @@ The other weight defaults to one. For `workload_ms`, the pinned workload sets th
 The selector scales loss and workload ticks to their ranges on the complete frontier.
 It minimizes their weighted sum with exact fractions. A constant axis contributes zero.
 The optional `--pact-max-loss-rel` and `--pact-max-latency-rel` limit each increase relative to its own optimum.
+Campaigns preserve decimal weights and tolerances in `balanced_selection` through job publication and replay.
 Replay verifies the selected point, both optimum points, and the score.
 
 The results distinguish a complete solution, infeasibility, missing coverage and a search limit. A limit returns no points.
@@ -26014,7 +26015,9 @@ Ties favor lower workload latency, then point ID. The exact deltas are target
 minus source, as rational strings.
 Each matched row reports isolated, site, boundary, and checkpoint latency changes.
 The last three components give the commingling change. Their sum with isolated latency must reproduce the workload ticks exactly.
-The family count describes the variant menu. The `a16`, `fp8`, and `blackwell` tiers admit one, two, and three precision families.
+The family count includes variable block formats and fixed Tessera wire frames. Stock norms and embeddings contribute no wire family.
+If supplied, `allowed_formats` must match those formats and agree across the price inputs, prices, and report.
+The `a16`, `fp8`, and `blackwell` tiers admit one, two, and three precision families.
 The registry maps hardware names to these menus. Serving still requires the pinned runtime evidence.
 
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.

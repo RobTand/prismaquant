@@ -9,7 +9,7 @@ import tempfile
 from tempfile import TemporaryDirectory
 
 from .pact_campaign_io import (
-    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, pin, read_pin, require, require_spark_host,
+    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, read_pin, require, require_spark_host,
     runtime_command, write,
 )
 from .pact_campaign_select import select
@@ -142,7 +142,8 @@ def main(argv=None):
     try:
         if args.stage in SPARK_STAGES:
             require_spark_host()
-        spec = campaign_json(args.spec.read_bytes())
+        read_spec = campaign_solve_json if args.stage in ("solve", "replay", "jobs") else campaign_json
+        spec = read_spec(args.spec.read_bytes())
         base = args.spec.resolve().parent
         output = args.output.absolute()
         output.parent.mkdir(parents=True, exist_ok=True)

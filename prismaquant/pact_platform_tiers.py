@@ -35,12 +35,14 @@ _FAMILIES = {alias: family for family, aliases in (
     (_FP4, ("NVFP4", "FP4", "E2M1")), ("INT8", ("TESSERA_INT8_K1", "W8A8_INT8", "DP4A")),
 ) for alias in (family, *aliases)}
 _ACTIVATIONS = {
-    _BF: ("BF16_UNQUANTIZED",),
-    _FP8: ("FP8_PER_TOKEN_DYNAMIC", "E4M3_PER_ROW_UNFLOORED_T2"),
-    _FP4: ("E2M1_GROUP16_UE4M3_STATIC", "E2M1_GROUP16_UE4M3_DYNAMIC_T2"),
+    _BF: ("bf16_unquantized",),
+    _FP8: ("fp8_per_token_dynamic", "e4m3_per_row_unfloored_t2"),
+    _FP4: ("e2m1_group16_ue4m3_static", "e2m1_group16_ue4m3_dynamic_t2"),
 }
 _SUFFIXES = {_BF: (), _FP8: ("A8_DYN", "T2"), _FP4: ("A4_DYN", "T2")}
-_OPTION = re.compile(r"(TESSERA_[A-Z0-9]+_K[0-9]+)_[RG][0-9]+(?:(@|_ACT_|_)([A-Z0-9_]+))?")
+_RATE_BOUNDS = {_BF: (256, 3584), _FP8: (256, 2048), _FP4: (128, 1024), "TESSERA_INT8_K1": (256, 2048)}
+_OPTION = re.compile(r"(TESSERA_[A-Z0-9]+_K[0-9]+)_(?:R([1-9][0-9]*)|G(?:0|[1-9][0-9]*))"
+                     r"(?:(@|_ACT_|_)([a-zA-Z0-9_]+))?")
 
 
 def resolve_platform_tier(platform_or_tier: str) -> str:
@@ -73,14 +75,20 @@ def tier_admits_family(tier: str, family: str) -> bool:
 def format_family(format_name: str) -> str:
     """Map a fixed frame, family, rate, or group option to its precision family."""
     if isinstance(format_name, str):
-        name = format_name.upper()
-        if name in _FAMILIES:
-            return _FAMILIES[name]
-        match = _OPTION.fullmatch(name)
+        if format_name in _FAMILIES:
+            return _FAMILIES[format_name]
+        if format_name == "stock":
+            return _BF
+        match = _OPTION.fullmatch(format_name)
         if match:
-            family, marker, suffix = match.groups()
+            family, rate, marker, suffix = match.groups()
+            if family not in _RATE_BOUNDS:
+                raise ValueError(f"unknown precision family {family!r}")
+            low, high = _RATE_BOUNDS[family]
+            if rate is not None and not low <= int(rate) <= high:
+                raise ValueError(f"{family} rate must be in [{low}, {high}]")
             if marker is None:
-                return _canonical_family(family)
+                return _FAMILIES[family]
             allowed = _SUFFIXES if marker == "_" else _ACTIVATIONS
             if suffix in allowed.get(family, ()):
                 return family

@@ -52,6 +52,32 @@ def test_registry_rejects_unknown_inputs():
         tiers.PLATFORM_TIERS["x"] = tiers.platform_tier("gb10")
 
 
+def test_published_tier_rate_bounds():
+    from prismaquant.tessera_contract_resource import contract_resource_path
+    from prismaquant.tessera_formats import family_q256_bounds, tessera_served_wire_recipe
+
+    contract = json.loads(contract_resource_path().read_bytes())
+    for family in (BF, FP8, FP4):
+        entry, = (f for f in contract["formats"] if f.get("family") == family)
+        low, high = entry["allowable_rungs"]["range_q256"]
+        assert tiers._RATE_BOUNDS[family] == (low, high)
+        assert family_q256_bounds(family)[0] == low
+        served = tessera_served_wire_recipe(family, high, structure="dense", refuse_unattested=False)
+        assert family_q256_bounds(family, served)[1] >= high
+        assert all(tiers.tier_admits_format("blackwell", f"{family}_R{n}") for n in (low, high))
+        for n in (low - 1, high + 1):
+            with pytest.raises(ValueError):
+                tiers.format_family(f"{family}_R{n}")
+
+
+def test_tessera_option_spelling():
+    assert tiers.tier_admits_format("fp8", FP8 + "_R1024@fp8_per_token_dynamic")
+    for fmt in (BF + "_R0", BF + "_R00256", BF + "_R99999", BF + "_G00",
+                FP8 + "_R1024@FP8_PER_TOKEN_DYNAMIC", FP8 + "_R1024_ACT_FP8_PER_TOKEN_DYNAMIC"):
+        with pytest.raises(ValueError):
+            tiers.allowed_formats_for_tier("blackwell", [fmt])
+
+
 def test_registry_imports_only_stdlib(record_property):
     process = subprocess.run([sys.executable, "-S", "-c", """
 import sys

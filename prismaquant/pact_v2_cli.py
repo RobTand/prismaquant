@@ -167,7 +167,8 @@ def build_parser(*, replay: bool) -> argparse.ArgumentParser:
     parser.add_argument("--pact-goal", choices=("optimum", "frontier"), default="optimum")
     parser.add_argument("--pact-latency-cap-ms", type=_nonnegative_fraction, required=True)
     parser.add_argument("--pact-max-loss-rel", type=_nonnegative_fraction,
-                        help="With --pact-goal frontier, select the fastest point within this relative loss budget.")
+                        help="Limit loss relative to the lowest-loss frontier point. Select the fastest eligible point by default, "
+                             "or apply the limit before scoring when balanced weights are set.")
     parser.add_argument("--pact-balanced-loss-weight", type=_nonnegative_fraction,
                         help="Positive weight for normalized loss in balanced frontier selection.")
     parser.add_argument("--pact-balanced-latency-weight", type=_nonnegative_fraction,
