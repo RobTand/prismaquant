@@ -104,9 +104,13 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     protocol = evidence("protocol")
     cycles = protocol["trial_isolated_stream_prime_cycles"]
     require(cycles == protocol["census_isolated_stream_prime_cycles"] and int(cycles) > 0, "invalid stream priming")
-    edges = evidence(spec["trial_evidence"])["edges"]
-    require(edges and all(a[2] == b[1] for a, b in zip(edges, edges[1:])), "disconnected measured trace")
-    order = [edges[0][1], *(e[2] for e in edges)]
+    trace = evidence(spec["trial_evidence"])
+    edges = trace["edges"]
+    legacy_order = [edges[0][1], *(e[2] for e in edges)] if edges else []
+    order = trace.get("order", legacy_order)
+    require(order and [(e[1], e[2]) for e in edges] == list(zip(order, order[1:]))
+            and (edges or planned and len(planned.blocks) == len(order) == 1),
+            "disconnected measured trace")
     require(len(set(order)) == len(order), "repeated block in measured trace")
     fixed_frames = {}
     inputs = read_pin(base, spec["plan_inputs"]) if "plan_inputs" in spec else {}
@@ -130,9 +134,11 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
         census = evidence(census_key)
         manifest = evidence(f"manifest/{arm}")
         modules = manifest["modules"]
+        head = None
         if planned:
-            from .pact_campaign_plan import deployed, local_geometry
+            from .pact_campaign_plan import deployed, is_output_head, local_geometry, require_launch_geometry
             modules, _ = deployed(inputs, topo_doc, manifest)
+            head = next((name for name, info in modules.items() if is_output_head(info)), None)
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
                 and set(modules) == set(order) | pinned.keys(), f"manifest or census differs for {arm}")
@@ -153,6 +159,10 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
             label = f"{fmt}/{module}"
             require(op.rank == rank and key == (f"rank{rank}/{label}" if rank else label) and operator["role_order"] == list(op.role_order), f"wrong operator {key}")
             info = modules[module]
+            if planned:
+                rows, shape = local_geometry(info, inputs["rank_shapes"])
+                require(tuple(rows) == op.role_rows and shape[1] == op.columns, f"rank geometry differs for {key}")
+                info["local_shape"] = shape
             for phase in phases:
                 rec = census["launch_records"][phase][module]
                 pair = rec["symbol"], rec["decoder"]
@@ -160,11 +170,14 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                         f"unserved launch {phase}/{key}")
                 existing = qualified.setdefault(key, {})
                 if planned or phase not in existing:
-                    match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, spec["image"], measured=bool(planned))
+                    shape = receipt.scope.phases[phase]
+                    m = shape.batch_size if module == head else shape.M
+                    if planned:
+                        require_launch_geometry(module, info, rec, m)
+                    match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, spec["image"],
+                                             measured=bool(planned), m=m)
                     require(existing.setdefault(phase, match) == match, f"cell qualification differs for {key}/{phase}")
             if planned:
-                rows, shape = local_geometry(info, inputs["rank_shapes"])
-                require(tuple(rows) == op.role_rows and shape[1] == op.columns, f"rank geometry differs for {key}")
                 scales = census.get("operative_scales", {}).get(module)
                 require(operative_scales(info) == scales,
                         f"physical activation scales differ from Stage 2 at {module}")

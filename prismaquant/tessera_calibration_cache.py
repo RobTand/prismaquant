@@ -6,7 +6,9 @@ lives here. Readers verify inputs and prefetch their selected scope before use.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
+from collections import defaultdict
 import json
 import math
 import os
@@ -14,6 +16,7 @@ from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 import stat
+import struct
 import threading
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -26,14 +29,18 @@ from .digests import (
     DIRECT_ASCII_SPACED_STRICT,
     DIRECT_ASCII_STRICT,
     SOURCE_HASH_BLOCK_BYTES,
+    SOURCE_SLICE_BLOCK_BYTES,
+    SafetensorsSpanDigests,
     bytes_sha256hex,
+    chunks_sha256hex,
     file_digest_sha256hex,
     git_blob_sha1hex,
     hex_chain_sha256hex,
     indent2_json_file_bytes,
+    is_sha256hex,
 )
 from .exact_activation_contract import activation_cache_filename, normalize_verified_activation_load
-from .file_identity import file_stat_signature
+from .file_identity import descriptor_mount, file_stat_signature
 from .memory_management import reserve_allocation
 from .dev_mode import NOT_COMPUTED, dev_mode_enabled, dev_stamp, seal_check
 
@@ -55,6 +62,7 @@ RECORDING_RECEIPT_SCHEMA = 'prismaquant.capture_source_recording.v1'
 # No successful owner or reusable activation/weight enters this registry.
 _FAILED_ORIGINAL_COPY_OWNERS = set()
 _FAILED_ORIGINAL_COPY_LOCK = threading.Lock()
+_FS_IOC_MEASURE_VERITY = 0xC0046686
 
 
 #: The guarded source hash's read block is ``digests.SOURCE_HASH_BLOCK_BYTES``,
@@ -62,22 +70,24 @@ _FAILED_ORIGINAL_COPY_LOCK = threading.Lock()
 #: same number without importing this lane module.
 
 
-def sha256(path, *, resource_check=None, release_read_pages=False, file_descriptor=None):
+def sha256(path, *, resource_check=None, release_read_pages=False, file_descriptor=None,
+           consume=None, sliced=False):
     if file_descriptor is not None and (type(file_descriptor) is not int or file_descriptor < 0):
         raise ValueError('source hash descriptor must be an open file descriptor')
     with (Path(path).open('rb') if file_descriptor is None else
           open(file_descriptor, 'rb', closefd=False)) as handle:
-        if resource_check is not None or release_read_pages or file_descriptor is not None:
+        if resource_check is not None or release_read_pages or file_descriptor is not None or consume is not None:
             original = os.fstat(handle.fileno())
             if release_read_pages and not stat.S_ISREG(original.st_mode):
                 raise RuntimeError('source hash page release requires a regular file')
             digest = hashlib.sha256()
             consumed = advised = 0
+            block_size = SOURCE_SLICE_BLOCK_BYTES if sliced else SOURCE_HASH_BLOCK_BYTES
             while True:
                 if resource_check is not None:
                     resource_check(f'before_capture_hash:{Path(path).name}')
-                block = (handle.read(SOURCE_HASH_BLOCK_BYTES) if file_descriptor is None else
-                         os.pread(file_descriptor, SOURCE_HASH_BLOCK_BYTES, consumed))
+                block = (handle.read(block_size) if file_descriptor is None else
+                         os.pread(file_descriptor, block_size, consumed))
                 if not block:
                     after = os.fstat(handle.fileno())
                     named = Path(path).stat()
@@ -86,6 +96,8 @@ def sha256(path, *, resource_check=None, release_read_pages=False, file_descript
                         raise RuntimeError('source changed during guarded capture hashing')
                     return digest.hexdigest()
                 digest.update(block)
+                if consume is not None:
+                    consume(block)
                 consumed += len(block)
                 del block
                 if release_read_pages:
@@ -97,6 +109,17 @@ def sha256(path, *, resource_check=None, release_read_pages=False, file_descript
                 if resource_check is not None:
                     resource_check(f'after_capture_hash:{Path(path).name}')
         return file_digest_sha256hex(handle)
+
+
+def _descriptor_has_fsverity(fd):
+    # struct fsverity_digest takes a capacity, followed by space for SHA-512.
+    measurement = bytearray(struct.pack('=HH64x', 0, 64))
+    try:
+        fcntl.ioctl(fd, _FS_IOC_MEASURE_VERITY, measurement)
+        _, filesystem = descriptor_mount(fd)
+    except (OSError, ValueError):
+        return False
+    return filesystem in {b'btrfs', b'ext4', b'f2fs'}
 
 
 @contextmanager
@@ -308,7 +331,7 @@ SELECTED_SOURCE_LOAD_SCHEMAS = frozenset({
 
 
 def streamed_identity_proof_digests(root, cache_path, source_files=None, *, live_stat,
-                                    expected_sha256=None):
+                                    expected_sha256=None, tensor_proofs=None):
     """Check a streamed identity proof as adoption checks it; return its digests.
 
     The one test of whether a ``prismaquant.streamed_model.identity_cache.v1``
@@ -323,6 +346,7 @@ def streamed_identity_proof_digests(root, cache_path, source_files=None, *, live
     Returns ``({shard name: sha256}, proof sha256)``.
     """
     from .streamed_identity_cache import (
+        TENSOR_INDEX_ORIGIN,
         _local_checkpoint_shards,
         _read_streamed_model_identity_cache,
         stat_fingerprint,
@@ -376,6 +400,22 @@ def streamed_identity_proof_digests(root, cache_path, source_files=None, *, live
         digests[name] = source_files[name] if source_files is not None else row['sha256']
     if set(digests) != expected_shards:
         raise RuntimeError('streamed source proof omits canonical capture shards')
+    indexes = cached.get('shard_tensor_digests')
+    if (tensor_proofs is not None and expected_sha256 is not None and isinstance(indexes, dict)
+            and cached.get('shard_tensor_digests_origin') == TENSOR_INDEX_ORIGIN):
+        roster = defaultdict(set)
+        for tensor, name in checkpoint_map.items():
+            roster[name].add(tensor)
+        for row in shards:
+            name = Path(row['path']).name
+            proof = indexes.get(row['path'])
+            if isinstance(proof, dict) and row['sha256'] == digests[name]:
+                tensors = proof.get('tensor_sha256')
+                header = proof.get('header_sha256')
+                if (is_sha256hex(header) and isinstance(tensors, dict)
+                        and tensors.keys() == roster[name]
+                        and all(is_sha256hex(value) for value in tensors.values())):
+                    tensor_proofs[name] = dict(header_sha256=header, tensor_sha256=tensors)
     return digests, bytes_sha256hex(raw)
 
 
@@ -389,27 +429,31 @@ def _original_bootstrap_json(raw):
 
 
 class CaptureSourceAuthentication:
-    """One complete capture's source descriptors, not a weight/digest cache.
+    """Hold source descriptors for one complete capture.
 
     Header inspection may open an unconsumed shard without hashing its payload.
-    Certified tensor reads authenticate the held object once and retain the
-    original stat fences. Dev reads keep recorded source metadata without a
-    fresh source/proof hash, visibly uncertified; actual decoder and capture
-    payload structure, immutable original-material deliveries and resource
-    guards are unchanged. Construct through ``authenticate_selected_capture_source``.
+    Built-in mutable readers verify known header digests and verify owned
+    tensor bytes before decode. Lease exit checks descriptor and path identity.
+    Custom mutable readers also check the full digest at exit. Development
+    reads keep stored provenance and verify against a live digest.
+    Construct through ``authenticate_selected_capture_source``.
 
     **Explicit recording mode** (:meth:`recording`, PQ #1896) retains the
     descriptor/producer/stat contract; it does not qualify immutable source
     material. Automatic campaigns refuse until an enforced original-generation
     provider is qualified (Refs #2010). No sealed roster exists to compare
-    against, so the first
-    payload read of a file hashes all of it through the held descriptor and
-    records the digest; a declared producer digest is compared through the
-    central seal policy. The hash leaves the
-    file's clean pages cached for subsequent tensor reads; kernel reclamation
-    can still cause physical rereads. :meth:`release_retained_pages` drops a file's pages
-    after its last consumer, and :meth:`authenticate_complete_source` hashes
-    the files the capture never read.
+    against, so the first payload read of a file binds the source by hashing
+    it through the held descriptor — or, under strict tier policy, through a
+    verified whole-file staged extent when no expected digest is known yet (a
+    declared producer or adopted digest also admits a matching partial staged
+    extent) — and records the digest; a declared producer digest is compared
+    through the central seal policy. Held-descriptor
+    hashing leaves clean pages cached for subsequent tensor reads; kernel
+    reclamation can still cause physical rereads. :meth:`release_retained_pages`
+    drops a file's pages after its last consumer, and
+    :meth:`authenticate_complete_source` finishes every authorized file that
+    still lacks a complete digest (requiring whole-file staged verification
+    under strict tier policy).
     """
 
     def __init__(self, root, identity, producer_source, *, manifest_sha256,
@@ -737,10 +781,18 @@ class CaptureSourceAuthentication:
             state['readers'] += 1
 
     def _reader_finished(self, state):
-        self._readers -= 1
-        if self._original is not None:
-            state['readers'] -= 1
-            self._reap_original_material()
+        with state['lock']:
+            state['active_payload_leases'] -= 1
+        with self._lock:
+            self._readers -= 1
+            if self._original is not None:
+                state['readers'] -= 1
+                self._reap_original_material()
+
+    @staticmethod
+    def _lease_started(state):
+        with state['lock']:
+            state['active_payload_leases'] = state.get('active_payload_leases', 0) + 1
 
     def _setup(self, root, producer_source, *, manifest_sha256, resource_check,
                release_read_pages, source_files):
@@ -768,6 +820,7 @@ class CaptureSourceAuthentication:
         self._lock = threading.RLock()
         self._readers = 0
         self._closed = False
+        self._failure = None
         self._original = None
         self._original_copy_completions = set()
         self._original_close_in_progress = False
@@ -776,10 +829,17 @@ class CaptureSourceAuthentication:
         self._require_open()
         return self
 
-    def __exit__(self, *_args):
-        self.close()
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            self.close()
+        except BaseException as error:
+            if exc_val is None:
+                raise
+            exc_val.add_note(f'capture source close failed: {error}')
 
     def _require_open(self):
+        if self._failure is not None:
+            raise RuntimeError(f'capture source verification failed: {self._failure}')
         if self._closed:
             raise RuntimeError('capture source descriptor owner is closed')
 
@@ -851,7 +911,9 @@ class CaptureSourceAuthentication:
             if not stat.S_ISREG(before.st_mode):
                 raise RuntimeError('authenticated source must be a regular file')
             state = dict(fd=fd, before=before, sha256=None, sha256_source=None,
-                         payload_reads=0, lock=threading.Lock())
+                         payload_reads=0, bytes_hashed=0, bytes_verified=0,
+                         active_payload_leases=0, lock=threading.Lock(),
+                         immutable=_descriptor_has_fsverity(fd))
             self._check_file(name, state)
             self._check_fingerprint(name, before)
             return state
@@ -877,6 +939,8 @@ class CaptureSourceAuthentication:
             refusal=lambda: RuntimeError(f'source file changed since the capture prep stat it: {name}'))
 
     def _check_file(self, name, state):
+        if state.get('content_changed'):
+            raise RuntimeError(f'authenticated source content changed during consumption: {name}')
         if self._original is not None:
             state['buffer'].require_sealed()
             return
@@ -896,35 +960,77 @@ class CaptureSourceAuthentication:
         seal_check('capture source pathname stat', expected, pathname, where=name,
             refusal=lambda: RuntimeError(f'authenticated source changed during consumption: {name}'))
 
+    def _fail_verification(self, error):
+        with self._lock:
+            if self._failure is None:
+                self._failure = f'{type(error).__name__}: {error}'
+
+    @contextmanager
+    def _verifying(self):
+        try:
+            yield
+        except BaseException as error:
+            self._fail_verification(error)
+            raise
+
+    @staticmethod
+    def _verify_content(name, state, digest, expected, size):
+        if digest != expected:
+            state['content_changed'] = True
+            raise RuntimeError(f'authenticated source content changed during consumption: {name}')
+        state['bytes_verified'] += size
+
+    def _release_hash_pages(self, *, unconsumed=False):
+        return self.release_read_pages and (not self.is_recording or unconsumed)
+
+    def _hash_descriptor(self, name, state, *, unconsumed=False, consume=None, sliced=False):
+        digest = sha256(self.root/name, file_descriptor=state['fd'],
+                        resource_check=self.resource_check,
+                        release_read_pages=self._release_hash_pages(unconsumed=unconsumed),
+                        **({'consume': consume} if consume is not None else {}),
+                        **({'sliced': True} if sliced else {}))
+        self._check_file(name, state)
+        return digest
+
     def require_unchanged(self):
         with self._lock:
+            if self._readers:
+                raise RuntimeError('cannot verify capture source with active readers')
             self._require_open()
             for name, state in self._files.items():
-                self._check_file(name, state)
+                with state['lock']:
+                    if state.get('active_payload_leases'):
+                        raise RuntimeError(f'{name}: source has an active payload lease')
+                    self._check_file(name, state)
 
-    def _authenticate(self, name, state, *, unconsumed=False):
-        """Hash ``name`` once through its held descriptor; compare or record.
-
-        A sealed owner compares with the sealed digest. A recording owner
-        compares with a census producer's digest where one is declared and
-        records the digest otherwise. Its payload hash keeps the pages the
-        tensor reads need; ``unconsumed`` (a file no reader will consume)
-        drops them block by block under the bounded page policy.
-        """
+    def _authenticate(self, name, state, *, unconsumed=False, tensor_lease=False, sliced=False, staged=False):
+        """Bind the held file and index mutable tensor spans in one read."""
         with state['lock']:
             self._check_file(name, state)
-            if state['sha256'] is None:
-                if not self.is_recording and dev_mode_enabled():
-                    expected = self._expected[name]
-                    seal_check('capture source digest', expected, NOT_COMPUTED, where=name)
-                    state['sha256'] = expected
-                    state['sha256_source'] = 'dev_recorded_metadata'
-                    return
-                release = (self.release_read_pages if not self.is_recording
-                           else unconsumed and self.release_read_pages)
-                digest = sha256(self.root/name, file_descriptor=state['fd'],
-                    resource_check=self.resource_check, release_read_pages=release)
+            if staged:
+                from .staged_whole_file import hash_staged_source_file
+
+                size = state['before'].st_size
+                expected = state['sha256'] or self._expected.get(name)
+                digest = hash_staged_source_file(self.root / name, expected, size, self.resource_check)
+                self._verify_content(name, state, digest, expected or digest, size)
+                state.update(sha256=digest, sha256_source='verified_staged_whole_file')
                 self._check_file(name, state)
+                return
+            if (state['sha256'] is None and not self.is_recording and dev_mode_enabled()):
+                expected = self._expected[name]
+                seal_check('capture source digest', expected, NOT_COMPUTED, where=name)
+                state.update(sha256=expected, sha256_source='dev_recorded_metadata')
+            dev_proof = state['sha256_source'] == 'dev_recorded_metadata'
+            live_required = (tensor_lease and not state.get('live_lease_sha256')
+                             and 'tensor_sha256' not in state)
+            if state['sha256'] is not None and not live_required:
+                return
+            index = (SafetensorsSpanDigests(state['before'].st_size)
+                     if name.endswith('.safetensors') and not state['immutable'] else None)
+            digest = self._hash_descriptor(name, state, unconsumed=unconsumed, sliced=sliced,
+                                           consume=None if index is None else index.update)
+            if state['sha256'] is None:
                 expected = self._expected.get(name)
                 if expected is not None:
                     seal_check('capture producer source', expected, digest, where=name,
@@ -932,8 +1038,14 @@ class CaptureSourceAuthentication:
                             f'calibration source differs from census producer: {name}'
                             if self.is_recording else
                             f'calibration source content differs from sealed capture: {name}'))
-                state['sha256'] = digest
-                state['sha256_source'] = 'fresh_descriptor_sha256'
+                state.update(sha256=digest, sha256_source='fresh_descriptor_sha256')
+            elif not dev_proof and digest != state['sha256']:
+                state['content_changed'] = True
+                self._check_file(name, state)
+            state['bytes_hashed'] += state['before'].st_size
+            state['live_lease_sha256'] = digest
+            if index is not None:
+                state.update(index.record())
 
     @property
     def adopted_identity_cache_sha256(self):
@@ -961,7 +1073,7 @@ class CaptureSourceAuthentication:
         if self.is_recording:
             raise RuntimeError('a recording capture owner records digests from its own reads; '
                                'it adopts no identity proof')
-        held = {}
+        held, tensor_proofs = {}, {}
 
         def live_stat(name):
             _, held[name] = self._file(self.root / name)
@@ -969,15 +1081,21 @@ class CaptureSourceAuthentication:
 
         # The roster is the capture's own; producer digest disagreements go
         # through seal_check's certified refusal/development warning policy.
-        digests, proof_sha256 = streamed_identity_proof_digests(
-            self.root, cache_path, self._source_files, live_stat=live_stat,
-            expected_sha256=expected_sha256)
-        self.require_unchanged()
-        for name, digest in digests.items():
-            held[name]['sha256'] = digest
-            held[name]['sha256_source'] = ('dev_recorded_metadata' if dev_mode_enabled()
-                                          else 'verified_streamed_identity_cache')
-        self._adopted_cache_sha256 = proof_sha256
+        with self._lock:
+            digests, proof_sha256 = streamed_identity_proof_digests(
+                self.root, cache_path, self._source_files, live_stat=live_stat,
+                expected_sha256=expected_sha256, tensor_proofs=tensor_proofs)
+            self.require_unchanged()
+            for name, digest in digests.items():
+                state = held[name]
+                with state['lock']:
+                    state['sha256'] = digest
+                    if dev_mode_enabled():
+                        state['sha256_source'] = 'dev_recorded_metadata'
+                    else:
+                        state['sha256_source'] = 'verified_streamed_identity_cache'
+                        state.update(tensor_proofs.get(name, {}))
+            self._adopted_cache_sha256 = proof_sha256
         return len(digests)
 
     def adopt_identity_proof_or_hash(self, cache_path, expected_sha256):
@@ -1159,22 +1277,31 @@ class CaptureSourceAuthentication:
             if name.endswith('.safetensors'):
                 raise RuntimeError('source JSON reader cannot read a payload shard')
             self._reader_started(state)
+        self._lease_started(state)
         try:
-            self._authenticate(name, state)
-            size = state['before'].st_size
-            raw = bytearray()
-            while len(raw) < size:
-                chunk = os.pread(state['fd'], min(size - len(raw), SOURCE_HASH_BLOCK_BYTES), len(raw))
-                if not chunk:
-                    raise RuntimeError('source JSON ended before its declared size')
-                raw.extend(chunk)
-            text = raw.decode('utf-8')
-            result = _original_bootstrap_json(text) if self._original is not None else json.loads(text)
-            self._check_file(name, state)
-            return result
+            with self._verifying():
+                self._authenticate(name, state)
+                size = state['before'].st_size
+                raw = bytearray()
+                while len(raw) < size:
+                    chunk = os.pread(state['fd'], min(size - len(raw), SOURCE_HASH_BLOCK_BYTES), len(raw))
+                    if not chunk:
+                        raise RuntimeError('source JSON ended before its declared size')
+                    raw.extend(chunk)
+                with state['lock']:
+                    self._check_file(name, state)
+                    if self._original is None:
+                        digest = bytes_sha256hex(raw)
+                        if state['sha256_source'] == 'dev_recorded_metadata':
+                            state.setdefault('live_lease_sha256', digest)
+                        self._verify_content(name, state, digest,
+                                             state.get('live_lease_sha256', state['sha256']), len(raw))
+                text = raw.decode('utf-8')
+                value = _original_bootstrap_json(text) if self._original is not None else json.loads(text)
+                self._check_file(name, state)
+                return value
         finally:
-            with self._lock:
-                self._reader_finished(state)
+            self._reader_finished(state)
 
     def safe_open(self, factory, path, *args, **kwargs):
         """Open the declared path. A custom factory receives a borrowed integer file descriptor."""
@@ -1200,14 +1327,19 @@ class CaptureSourceAuthentication:
             if state['sha256'] is None:
                 raise RuntimeError('source payload descriptor has not been authenticated')
             self._reader_started(state)
+        self._lease_started(state)
         try:
-            yield state['fd']
+            with self._verifying():
+                yield state['fd']
         finally:
-            with self._lock:
-                self._reader_finished(state)
+            self._reader_finished(state)
 
     def receipt(self):
-        self.require_unchanged()
+        with self._lock:
+            self.require_unchanged()
+            return self._receipt_locked()
+
+    def _receipt_locked(self):
         if self._original is not None:
             with self._lock:
                 self._reap_original_material()
@@ -1222,6 +1354,9 @@ class CaptureSourceAuthentication:
                         material_windows=self._original['windows'].get(name, 0),
                         readers=0 if state is None else state['readers'],
                         storage_aliases=0 if state is None else len(state['storages'])))
+                verified = [{key: row[key] for key in ('name', 'sha256', 'bytes_hashed')}
+                            for name, row in sorted(self._original['verified'].items())
+                            if name.endswith('.safetensors')]
                 value = dict(schema='prismaquant.original_source_material.v1',
                     publisher_control_sha256=self.manifest_sha256,
                     publisher_id=self._original['publisher_id'],
@@ -1229,8 +1364,7 @@ class CaptureSourceAuthentication:
                     readset_sha256=self._original['readset_sha256'],
                     authentication='independent publisher/readset SHA256 and native Git auxiliary objects; kernel-sealed whole-file delivery',
                     automatic_capture_qualified=False,
-                    verified_files=[{key: row[key] for key in ('name', 'sha256', 'bytes_hashed')}
-                        for name, row in sorted(self._original['verified'].items()) if name.endswith('.safetensors')],
+                    verified_files=verified,
                     auxiliary_verified=sorted(name for name in self._original['verified']
                                               if not name.endswith('.safetensors')),
                     material_live_bytes=sum(state['before'].st_size for state in self._files.values()),
@@ -1245,20 +1379,15 @@ class CaptureSourceAuthentication:
         adopted = self.adopted_identity_cache_sha256 is not None
         uncertified = dev_mode_enabled() or any(
             state['sha256_source'] == 'dev_recorded_metadata' for state in self._files.values())
-        verified = [{"name": name, "sha256": state['sha256'],
-            "bytes_hashed": (state['before'].st_size if state['sha256_source'] ==
-                             'fresh_descriptor_sha256' else 0),
-            **({'proof_source': state['sha256_source']} if adopted or uncertified else {}),
-            "payload_reads": state['payload_reads']}
-            for name, state in sorted(self._files.items()) if state['sha256'] is not None]
+        verified = self._verified_file_rows('proof_source' if adopted or uncertified else None)
         return dict(schema='prismaquant.selected_source_authentication.v1',
             capture_manifest_sha256=self.manifest_sha256,
             census_sha256=json.loads(self._identity_json)['census_sha256'],
-            authentication=('recorded source metadata; live payload not rehashed (D32)'
+            authentication=('recorded source provenance with live lease integrity (D32)'
                             if uncertified else
-                            'cached full-file SHA256 bound to held source descriptors'
+                            'cached full-file SHA256 with verified source reads'
                             if adopted else
-                            'fresh SHA256 through held read-only source descriptors'),
+                            'SHA256 verified through held source descriptors or staged extents'),
             **(dev_stamp(timestamped=False) if uncertified else {}),
             **({'streamed_identity_cache_sha256': self._adopted_cache_sha256}
                if adopted else {}),
@@ -1269,25 +1398,36 @@ class CaptureSourceAuthentication:
             verified_files=verified,
             payload_bytes_hashed=sum(row['bytes_hashed'] for row in verified
                                      if row['name'].endswith('.safetensors')),
+            payload_bytes_verified=sum(row['bytes_verified'] for row in verified
+                                       if row['name'].endswith('.safetensors')),
             metadata_only_shards=sorted(name for name, state in self._files.items()
                 if name.endswith('.safetensors') and state['sha256'] is None))
 
+    def _verified_file_rows(self, proof_key):
+        rows = []
+        for name, state in sorted(self._files.items()):
+            with state['lock']:
+                self._check_file(name, state)
+                if state['sha256'] is not None:
+                    row = {key: state[key] for key in ('sha256', 'bytes_hashed', 'bytes_verified', 'payload_reads')}
+                    row['name'] = name
+                    if proof_key is not None:
+                        row[proof_key] = state['sha256_source']
+                    rows.append(row)
+        return rows
+
     def _recording_receipt(self):
         """What a recording owner read and recorded, the data a chain join consumes."""
-        verified = [{"name": name, "sha256": state['sha256'],
-            "sha256_source": state['sha256_source'],
-            "bytes_hashed": (state['before'].st_size if state['sha256_source'] ==
-                             'fresh_descriptor_sha256' else 0),
-            "payload_reads": state['payload_reads']}
-            for name, state in sorted(self._files.items()) if state['sha256'] is not None]
+        verified = self._verified_file_rows('sha256_source')
         return dict(schema=RECORDING_RECEIPT_SCHEMA, binding_sha256=self.manifest_sha256,
-            authentication='SHA256 recorded through the held read-only descriptors the '
-                           'capture read its source through',
+            authentication='SHA256 recorded from held source descriptors or staged extents',
             producer_verified=sorted(name for name in self._producer
                                      if (self._files.get(name) or {}).get('sha256') == self._producer[name]),
             verified_files=verified,
             payload_bytes_hashed=sum(row['bytes_hashed'] for row in verified
                                      if row['name'].endswith('.safetensors')),
+            payload_bytes_verified=sum(row['bytes_verified'] for row in verified
+                                       if row['name'].endswith('.safetensors')),
             released_files=sorted(self._released),
             metadata_only_shards=sorted(name for name, state in self._files.items()
                 if name.endswith('.safetensors') and state['sha256'] is None))
@@ -1295,36 +1435,30 @@ class CaptureSourceAuthentication:
     def authenticate_complete_source(self):
         """Finish a complete-capture consumer's full source-byte proof.
 
-        Selected consumers need only authenticate payload shards they read.
-        A joint preparation promises the complete canonical capture identity,
-        including auxiliary or MTP shards its streamed model never installs.
-        Its first-use readers have already authenticated their shards through
-        this owner; finish only the untouched files before publishing a
-        prepared artifact. Every hash uses the same held descriptor and stat
-        fences as a selected read, so a replaced or changed source refuses.
-
-        A recording owner (PQ #1896) finishes the files its capture never
-        read -- MTP sidecar shards, tokenizer and config files -- together on
-        the IO engine, since no other reader wants those bytes, and checks
-        them in name order so the first error is the serial loop's.
+        Strict tier policy requires whole staged proof for every authorized
+        file. Otherwise, hash files that lack a digest through their held
+        descriptors. Recording owners check the IO engine results in name order.
         """
-        names = sorted(self._authorized)
-        if not self.is_recording:
-            for name in names:
-                _, state = self._file(self.root / name)
-                self._authenticate(name, state)
-        else:
-            states = {name: self._file(self.root / name)[1] for name in names}
-            pending = [name for name in names if states[name]['sha256'] is None]
-            with _on_io_engine({name: partial(self._authenticate, name, states[name],
-                                              unconsumed=True)
-                                for name in pending}) as finished:
-                for name in pending:
-                    finished(name)
-        receipt = self.receipt()
-        if {row['name'] for row in receipt['verified_files']} != set(self._authorized):
-            raise RuntimeError('complete capture source authentication omitted a file')
-        return receipt
+        from .staged_tier_policy import policy_is_active
+
+        with self._verifying():
+            self.require_unchanged()
+            staged = policy_is_active() and self._original is None
+            states = {name: self._file(self.root / name)[1] for name in sorted(self._authorized)}
+            pending = {name: partial(self._authenticate, name, state, unconsumed=True, staged=staged)
+                       for name, state in states.items()
+                       if state['sha256'] is None or staged and state['sha256_source'] != 'verified_staged_whole_file'}
+            if self.is_recording:
+                with _on_io_engine(pending) as finished:
+                    for name in pending:
+                        finished(name)
+            else:
+                for authenticate in pending.values():
+                    authenticate()
+            receipt = self.receipt()
+            if {row['name'] for row in receipt['verified_files']} != self._authorized:
+                raise RuntimeError('complete capture source authentication omitted a file')
+            return receipt
 
     def _finish_close_locked(self):
         try:
@@ -1346,6 +1480,8 @@ class CaptureSourceAuthentication:
     def close(self):
         with self._lock:
             if self._closed:
+                if self._failure is not None:
+                    self._require_open()
                 return
             if self._readers:
                 raise RuntimeError('cannot close capture source with active readers')
@@ -1392,26 +1528,36 @@ class _CaptureSourceSafeOpen:
     def __init__(self, owner, factory, path, args, kwargs):
         self.owner, self.name = owner, owner._name(path)
         self.entered = self.closed = self.authenticated = False
+        self.header_verified = False
+        self.context = self.staged = None
+        self._slices = []
         with owner._lock:
             _, self.state = owner._file(path)
             owner._check_file(self.name, self.state)
             owner._reader_started(self.state)
-        self.context = None
-        self._slices = []
+        owner._lease_started(self.state)
         try:
             from safetensors import safe_open
-            if factory is safe_open:
-                from .mapped_weights import DescriptorShardReader
+            from .mapped_weights import DescriptorShardReader
+
+            self.descriptor = factory is safe_open or factory is DescriptorShardReader
+            self.owned = (self.descriptor and owner._original is None
+                          and not self.state['immutable'])
+            if self.descriptor:
                 factory = DescriptorShardReader
+                kwargs = dict(kwargs, own_cpu_bytes=self.owned)
+                if self.owned:
+                    kwargs['verify_bytes'] = self._verify_tensor
             self.context = factory(self.state['fd'], *args, **kwargs)
+            self.staged = getattr(self.context, 'bind_capture_source', None)
+            if self.staged is not None:
+                with self.state['lock']:
+                    self.staged(self.state['sha256'] or owner._expected.get(self.name),
+                                self._record_staged_verification, self._record_staged_header,
+                                expected_size=self.state['before'].st_size)
             owner._check_file(self.name, self.state)
-        except BaseException as exc:
-            try:
-                if self.context is not None:
-                    self.context.__exit__(type(exc), exc, exc.__traceback__)
-            finally:
-                with owner._lock:
-                    owner._reader_finished(self.state)
+        except BaseException as error:
+            self.__exit__(type(error), error, error.__traceback__)
             raise
 
     def __enter__(self):
@@ -1420,55 +1566,138 @@ class _CaptureSourceSafeOpen:
             self.owner._check_file(self.name, self.state)
             self.entered = True
             return self
-        except BaseException:
-            self.__exit__(None, None, None)
+        except BaseException as error:
+            self.__exit__(type(error), error, error.__traceback__)
             raise
 
-    def __exit__(self, *args):
+    def __exit__(self, exc_type, exc_val, exc_tb):
         if self.closed:
             return
+        owner, name, state = self.owner, self.name, self.state
+        errors = []
+        if exc_val is not None and owner._original is None:
+            owner._fail_verification(exc_val)
         try:
-            self.context.__exit__(*args)
-            self.owner._check_file(self.name, self.state)
+            if self.context is not None:
+                self.context.__exit__(exc_type, exc_val, exc_tb)
+        except BaseException as error:
+            errors.append(error)
+        try:
+            with state['lock']:
+                owner._check_file(name, state)
+                if (self.authenticated and not self.descriptor and self.staged is None
+                        and not state['immutable']):
+                    digest = owner._hash_descriptor(name, state)
+                    owner._verify_content(name, state, digest, state.get('live_lease_sha256', state['sha256']),
+                                          state['before'].st_size)
+        except BaseException as error:
+            errors.append(error)
         finally:
+            if errors:
+                owner._fail_verification(errors[0])
             self.closed = True
-            if self.owner._original is not None:
-                self.context = None
-                self.handle = None
+            if owner._original is not None:
+                self.context = self.handle = None
                 for item in self._slices:
                     item.value = None
                 self._slices.clear()
-            with self.owner._lock:
-                self.owner._reader_finished(self.state)
+            try:
+                owner._reader_finished(state)
+            except BaseException as error:
+                errors.append(error)
+                owner._fail_verification(error)
+        if exc_val is not None:
+            for error in errors:
+                exc_val.add_note(f'capture source lease failed: {error}')
+        elif errors:
+            for error in errors[1:]:
+                errors[0].add_note(f'capture source lease also failed: {error}')
+            raise errors[0]
 
     def _require_entered(self):
         if not self.entered or self.closed:
             raise RuntimeError('authenticated source reader is outside its read lease')
 
-    def _payload(self):
-        self._require_entered()
-        self.owner._check_file(self.name, self.state)
-        if not self.authenticated:
-            self.owner._authenticate(self.name, self.state)
-            self.authenticated = True
+    def _record_staged_verification(self, digest, size, *, whole):
         with self.state['lock']:
-            self.state['payload_reads'] += 1
+            self.owner._check_file(self.name, self.state)
+            if whole and size != self.state['before'].st_size:
+                raise RuntimeError(f'{self.name}: staged whole-file size differs from held source')
+            self.owner._verify_content(self.name, self.state, digest, self.state['sha256'] or digest, size)
+            if whole or self.state['sha256'] is None:
+                self.state.update(sha256=digest, sha256_source=(
+                    'verified_staged_whole_file' if whole else 'verified_staged_extent'))
+
+    def _record_staged_header(self, digest):
+        with self.state['lock']:
+            expected = self.state.setdefault('header_sha256', digest)
+            self.owner._verify_content(self.name, self.state, digest, expected, 0)
+            self.header_verified = True
+
+    def _verify_header(self, *, required=False, require_proof=False):
+        if self.header_verified or not (required or 'header_sha256' in self.state):
+            return
+        proof = getattr(self.handle, 'header_digest', None)
+        with self.state['lock']:
+            if not self.header_verified:
+                if proof is None:
+                    if required or require_proof:
+                        raise RuntimeError(f'{self.name}: source reader cannot prove header digest')
+                    return
+                digest, count = proof
+                self.owner._verify_content(self.name, self.state, digest,
+                                           self.state.get('header_sha256'), count)
+                self.header_verified = True
+
+    def _verify_tensor(self, name, digest, size):
+        with self.state['lock']:
+            self.owner._check_file(self.name, self.state)
+            self.owner._verify_content(self.name, self.state, digest,
+                                       self.state['tensor_sha256'].get(name), size)
+            if self.owner._release_hash_pages():
+                start, end, *_ = self.context.tensor_span(name)
+                page = os.sysconf('SC_PAGE_SIZE')
+                start = (start + page - 1) // page * page
+                end = end // page * page
+                if end > start:
+                    os.posix_fadvise(self.state['fd'], start, end - start, os.POSIX_FADV_DONTNEED)
+
+    def _payload(self, *, sliced=False):
+        self._require_entered()
+        owner, name, state = self.owner, self.name, self.state
+        if not self.authenticated:
+            if self.staged is None and owner._original is None:
+                owner._authenticate(name, state, tensor_lease=True, sliced=self.owned and sliced)
+            self._verify_header(required=self.owned)
+            self.authenticated = True
+        with state['lock']:
+            owner._check_file(name, state)
+            state['payload_reads'] += 1
 
     def keys(self):
-        self._require_entered()
-        return self.handle.keys()
+        return self._header_metadata('keys')
 
     def metadata(self):
+        return self._header_metadata('metadata')
+
+    def _header_metadata(self, operation, *args, target=None):
         self._require_entered()
-        return self.handle.metadata()
+        with self.owner._verifying():
+            self._verify_header(require_proof=True)
+            return getattr(self.handle if target is None else target, operation)(*args)
+
+    def _read_tensor(self, read, *args, sliced=False):
+        self._require_entered()
+        with self.owner._verifying():
+            self._payload(sliced=sliced)
+            return self.owner._retain_source_tensor(self.state, read(*args))
 
     def get_tensor(self, name):
-        self._payload()
-        return self.owner._retain_source_tensor(self.state, self.handle.get_tensor(name))
+        self._require_entered()
+        return self._read_tensor(self.handle.get_tensor, name)
 
     def get_slice(self, name):
-        self._require_entered()
-        value = _CaptureSourceSlice(self, self.handle.get_slice(name))
+        value = _CaptureSourceSlice(self, self._header_metadata('get_slice', name))
         if self.owner._original is not None:
             self._slices.append(value)
         return value
@@ -1479,16 +1708,14 @@ class _CaptureSourceSlice:
         self.reader, self.value = reader, value
 
     def get_shape(self):
-        self.reader._require_entered()
-        return self.value.get_shape()
+        return self.reader._header_metadata('get_shape', target=self.value)
 
     def get_dtype(self):
-        self.reader._require_entered()
-        return self.value.get_dtype()
+        return self.reader._header_metadata('get_dtype', target=self.value)
 
     def __getitem__(self, index):
-        self.reader._payload()
-        return self.reader.owner._retain_source_tensor(self.reader.state, self.value[index])
+        self.reader._require_entered()
+        return self.reader._read_tensor(self.value.__getitem__, index, sliced=index is not Ellipsis)
 
 
 def _validate_tensors(name, payload, census, max_rows, *, check_finite=True):
@@ -2336,11 +2563,11 @@ def record_capture_source(census_path, *, model, binding_sha256=None, fingerprin
 
     This operation does not qualify immutable original-source delivery.
     Automatic campaigns separately require enforced source qualification.
-    The streamed runner reads ``model`` through this owner, so every file the
-    capture consumes is hashed once, through the held descriptor its tensors
-    are read through, before its first tensor reaches the capture. The census
-    must name the same source: a capture that streams one checkpoint and
-    seals another's digests would be a lie the manifest tells downstream.
+    The census must name the source. The built-in reader verifies owned
+    tensor bytes before decode. The first payload read binds the source to
+    its held descriptor, or to staged extents under strict tier policy.
+    Strict completion verifies whole staged material for every authorized
+    file. Lease exit checks descriptor and path identity.
     """
     census = json.loads(Path(census_path).read_text())
     if (not isinstance(census.get('model'), str) or

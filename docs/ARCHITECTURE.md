@@ -18206,18 +18206,62 @@ auxiliaries. Existing streaming readers authenticate each consumed shard once
 per selected invocation through a held read-only descriptor, including early
 nonbody state, FP8 scales and projected expert reads. Header-only inspection of
 an unconsumed shard does not hash its payload. The descriptor owner is shared
-by existing reader/prefetch threads and remains alive through their completion;
-source mutation or pathname replacement fails closed. Files must remain stable
-through these read leases; stat fences reject changes and never authorize a
-cached digest. The preparation receipt reports consumed-file authentication
-separately from the unchanged canonical identity. There is no persistent hash
-cache, new source residency mechanism, or relaxed partial-capture acceptance.
-CPU regression and tamper/thread/descriptor tests qualify this ownership
-contract; native selected-row I/O, memory and timing still require a matched
-before/after run with the original complete GLM manifest and both profiler and
-host telemetry. No full-GLM speed or fit gain is claimed by this change.
-Gate: `tests/test_selected_source_authentication.py` and existing selected,
-streaming reader, capture and campaign tests.
+by existing reader/prefetch threads and remains alive through their completion.
+PQ #2010 binds each mutable safetensors read to the verified source bytes.
+The initial SHA-256 pass also indexes the header and each tensor span. The
+reader checks the header used to decode the shard and copies each requested
+tensor into owned memory. It checks the tensor digest before it returns the
+result. A slice read hashes the tensor in bounded blocks and retains the
+selected bytes. The tensor can outlive the source owner. The exit fence
+checks descriptor and pathname identity. Kernel-sealed original material and
+live-verified fs-verity descriptors can use private file mappings.
+
+The streamed identity cache records indexes from the same pass as each
+whole-file hash. A rebuild omits indexes for reused file digests. The
+declared SHA-256 of the proof file binds the index for #1497 adoption.
+The tensor roster must match the checkpoint index for each shard. If a
+usable index is absent, the first mutable tensor read makes one live pass.
+Built-in, G3, and staged descriptor readers check any known header digest
+before they return metadata; custom readers that do not expose a header
+digest fail closed when a known header digest exists. Slices check shape
+and dtype against a digest that a concurrent lease can establish after
+slice creation.
+
+The strict SSD reader binds each extent to the source digest and held
+source length and verifies the staged descriptor's bytes. Metadata reads check dedicated header extents
+against their declared digests. A shared extent's first tensor read verifies
+and indexes that extent, including its header bytes. Later leases check the
+header against the verified digest held by the owner. The reader checks later
+tensor reads against its extent index. A recording owner without a source
+digest requires a whole-file staged extent.
+Under strict tier policy, complete source authentication requires whole-file
+staged proof for every authorized file, including adopted shards and metadata
+such as `config.json`. Completion verifies missing proofs from staged
+material or refuses. It reads zero pool bytes.
+Custom readers on mutable descriptors use a guarded exit digest for payload reads.
+
+JSON readers verify the bytes they parse. Receipts refuse while readers are
+active or after a lease or source authentication fails. The selected-source
+and recording schemas put initial pool hash bytes in `bytes_hashed`. They
+put header checks, tensor checks, custom exit hashes, and staged extent
+verification in `bytes_verified`. The first staged extent index counts the
+full extent once, including any bytes used for the tensor. Later reads count
+the bytes they check again. The original-material schema charges the
+whole-file delivery hash to `bytes_hashed` and keeps its frozen
+`prismaquant.original_source_material.v1` fields with no read-time
+`bytes_verified` or `payload_bytes_verified` counters because its retained
+kernel-sealed bytes require no read-time checks.
+The `payload_bytes_*` totals on selected-source and recording receipts sum the applicable safetensors file rows.
+
+CPU Flux job `f6RdR8ZkxPq` ran four leases on a cold 64 MiB Btrfs shard
+with `lease_probe.py`. Each lease requested a 4 MiB tensor. The review
+revision read 320.1 MiB through read syscalls. The owned reader read
+80.0 MiB and recorded 64 MiB of initial hashing and 16 MiB of verification.
+The single-scalar `mincore` probe counted 1,025 resident pages at the
+main baseline, 16,385 at the review revision, and 2 with owned reads.
+The job directory `/mnt/shared/flux-jobs/pq-2010-certified-0YV2RPBr`
+contains the commands, cProfile reports, process I/O counters, Netdata
+series and page counts.
 
 Re-stamped (2026-09-08, `fix/verified-capture-load`) for explicit capture load
 policy `prismaquant.verified_activation_load.v1` (#405). Canonical capture
@@ -25842,6 +25886,28 @@ The driver prices the observed trace, solves and replays each cap, checks its wi
 and resident totals, admits the served proposals at 0 B per-rank tolerance, and
 runs the validated-frontier selector. The historical report retains the filenames
 and digests of its original producers. New campaigns can omit `recorded_producer`.
+
+`prismaquant/pact_campaign_plan.py` places an untied output head at the stage
+after the decoder layers when the Tessera producer admits that tensor. A head
+alias in `candidate_formats` or `fixed_wire_manifest` selects the exact
+checkpoint tensor. Decoder roles and modules can also end in `.lm_head`.
+If both fields declare the output head, they must use the same alias and format.
+The planner uses Tessera's FP8 and vocabulary geometry checks at each TP degree.
+Head campaigns use canonical candidate names for the exact control across
+variable blocks and fixed Tessera frames. The plan checks whether mixed
+family counts can fit both a blocked and an alternating placement. For each
+family set with both layouts, each held-out arm needs a submitted fit arm
+with the same counts in the pinned execution order.
+Stage 2 records a lone variable block so Stage 3 can price it with zero edges.
+Stage 3 sums the measured fixed frame bytes and checks any declared total.
+A whole trial includes the selected head. A prefix trial ends at its cut.
+With one generated token per request, the sampled head launch has one row
+per prompt. Body launches use the total prompt tokens. Stage 3 qualifies
+launches with those row counts on every rank. Stage 4 records the sampled
+head's dense dispatch kind in the workload evidence. It checks each
+full-vocabulary logits chunk against the sampled head launch for its rank and row count.
+For unmeasured row counts it checks the pinned Tessera cell.
+The served record includes those dispatches. Stage 5 repeats both checks.
 
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins
@@ -36214,14 +36280,12 @@ session and the fingerprints.
 **Quantum** (`--capture-chain quantum --capture-layer-range a:b`). The row
 builds its streamed model with a recording `CaptureSourceAuthentication`
 owner bound to the prep record's digest and its stat fingerprints
-(`authenticate_quantum_source`). Each file the quantum reads is hashed once,
-by its first payload read, through the held descriptor the tensors are then
-read through, and the digest is recorded; a census producer digest is
-compared there. Files it only inspects are not hashed. A quantum therefore
-hashes the head shards, its own layers' shards and the metadata files it
-reads, never the whole source. Shards the chain reads more than once are the
-head shards (every quantum) and a shard that straddles a range boundary (both
-neighbours); each such read is that quantum's one read, not a second pass.
+(`authenticate_quantum_source`). On first payload use the owner hashes the
+held descriptor and records the digest. It compares any census producer
+digest at that point. The pass supplies the span digests for owned tensor
+reads (PQ #2010). Header-only inspection skips the payload hash. Each quantum
+authenticates the head shards and its own layers' shards. Both neighbours
+authenticate a shard that straddles their range boundary.
 `ChainQuantum` refuses to run if:
 
 - the prep's ranges do not tile the loaded source's layers;

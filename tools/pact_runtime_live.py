@@ -16,6 +16,7 @@ class LiveProbe:
         import torch
         from tessera.serving import telemetry
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+        from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
         self.rank = get_tensor_model_parallel_rank()
         self.position_channels = position_channels
@@ -34,6 +35,7 @@ class LiveProbe:
                            callable(getattr(getattr(named[k], "quant_method", None), "resident_tensors", None))), None)
             require(module is not None and id(module) not in self.prefixes, f"missing or repeated CUDA owner {runtime}")
             self.prefixes[id(module)], self.live[name] = name, module
+        self.head = {name for name, module in self.live.items() if isinstance(module, ParallelLMHead)}
         try:
             for name, module in self.live.items():
                 method = module.quant_method
@@ -57,17 +59,20 @@ class LiveProbe:
             original = tracer.count
             def count(layer, record):
                 original(layer, record)
-                if self.mode:
-                    name = self.prefixes.get(id(layer))
-                    if not name or record["state"] != "served" or record["reason"] is not None:
-                        self.unmatched += 1
-                        return
-                    self.counts[name] += 1
-                    self.records[name] = dict(record)
+                self.record_dispatch(layer, record)
             self.stack.enter_context(patch.object(tracer, "count", count))
         except BaseException:
             self.stack.close()
             raise
+
+    def record_dispatch(self, layer, record):
+        if self.mode and not self.cut:
+            name = self.prefixes.get(id(layer))
+            if not name or record["state"] != "served" or record["reason"] is not None:
+                self.unmatched += 1
+                return
+            self.counts[name] += 1
+            self.records[name] = dict(record)
 
     def event(self):
         event = self.torch.cuda.Event(enable_timing=True)
@@ -78,7 +83,7 @@ class LiveProbe:
         from inspect import signature
         parameters = signature(original)
         def run(layer, x, *args, **kwargs):
-            if not self.mode:
+            if not self.mode or self.cut:
                 return original(layer, x, *args, **kwargs)
             require(layer is owner and name not in self.handles, f"duplicate native invocation at {name}")
             operands = (layer, x, *args)
@@ -97,16 +102,21 @@ class LiveProbe:
                 operands, kwargs = call.args, call.kwargs
             start = self.event() if self.mode in ("joined", "left") else None
             out = original(*operands, **kwargs)
-            self.handles[name] = (start, self.event()) if start is not None else None
+            end = self.event() if start is not None else None
+            self.handles[name] = (start, end) if start is not None else None
             if self.mode == "capture":
                 self.outputs[name] = out.detach().clone()
             if name == self.stop_after:
+                self.end, self.cut = end, True
                 raise PrefixComplete
+            if self.hidden is not None and self.handles.keys() == self.live.keys():
+                self.end = end if end is not None else self.event()
             return out
         return run
 
     def begin(self, mode, prompts, routes, stop_after=None):
         self.mode, self.prompts, self.stop_after = mode, prompts, stop_after
+        self.cut = False
         self.routes = {k: tuple(self.torch.as_tensor(x, device="cuda") for x in v) for k,v in routes.items()}
         if mode == "capture":
             self.inputs.clear()
@@ -123,7 +133,8 @@ class LiveProbe:
     def after(self, model, args, kwargs, hidden):
         if not self.mode:
             return
-        self.end = self.event()
+        if not self.cut and self.handles.keys() == self.live.keys():
+            self.end = self.event()
         ids = kwargs.get("input_ids", args[0] if args else None)
         pos = kwargs.get("positions", args[1] if len(args) > 1 else None)
         positions = [i for seq in self.prompts for i in range(len(seq))]
@@ -141,13 +152,27 @@ class LiveProbe:
             captured = list(self.inputs)
             expected = captured[:captured.index(self.stop_after)+1]
             require(list(self.handles) == expected, "cut prefix differs from the captured order")
-        require(self.hidden is not None and self.unmatched == 0 and self.counts == Counter(dict.fromkeys(expected, 1)),
-                "native dispatch census differs from the measured forward")
+        require(self.hidden is not None, "missing measured forward")
+        self.check_dispatches(expected)
         order = [k for k in self.handles if k in self.variable]
         timed = [k for k in order if self.handles[k] is not None]
         isolated = {k: self.handles[k][0].elapsed_time(self.handles[k][1]) for k in timed}
         joined = {r: self.handles[l][0].elapsed_time(self.handles[r][1]) for l,r in zip(timed, timed[1:])}
         return dict(rank=self.rank, whole=self.start.elapsed_time(self.end), order=order, elapsed=isolated, joined=joined, records=self.records)
+
+    def check_dispatches(self, expected):
+        require(set(self.handles) == set(expected) and self.unmatched == 0
+                and self.counts == Counter(dict.fromkeys(expected, 1)),
+                "native dispatch census differs from the measured call")
+
+    def score_logits(self, hidden):
+        self.begin("head_logits", (), {})
+        try:
+            logits = self.model.compute_logits(hidden)
+        finally:
+            self.mode = None
+        self.check_dispatches(self.head)
+        return logits, dict(records=self.records, fallback_dispatches=self.unmatched)
 
     def isolate(self, order, cycles):
         self.torch.cuda.synchronize()

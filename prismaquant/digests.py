@@ -463,6 +463,7 @@ FILE_BLOCK_BYTES = 8 << 20
 #: (``autoscale.selected_anchor_resources``, RobTand/prismaquant#1491), so the
 #: two read the same number from here.
 SOURCE_HASH_BLOCK_BYTES = 16 * 1024**2
+SOURCE_SLICE_BLOCK_BYTES = 4 * 1024**2
 
 
 def length_framed_bytes_sha256(frames: Iterable[bytes], *, prefix: bytes) -> str:
@@ -631,7 +632,111 @@ def sorted_newline_utf8_sha256(names: Iterable[str]) -> str:
     return newline_utf8_sha256(sorted(names))
 
 
-def file_sha256hex(path: str | os.PathLike, *, block_size: int = FILE_BLOCK_BYTES) -> str:
+class SafetensorsSpanDigests:
+    """Index contiguous tensor spans from the same blocks as the file hash."""
+
+    def __init__(self, size):
+        self._size = size
+        self._header = bytearray()
+        self._base = None
+        self._spans = iter(())
+        self._current = None
+        self._position = 0
+        self.header_sha256 = None
+        self.tensor_sha256 = {}
+
+    def _set_layout(self):
+        header = json.loads(self._header[8:].decode("utf-8"))
+        spans = []
+        for name, row in header.items():
+            if name == "__metadata__":
+                continue
+            start, end = row["data_offsets"]
+            if type(start) is not int or type(end) is not int or end < start:
+                raise ValueError("invalid tensor span")
+            spans.append((start, end, name))
+        spans.sort()
+        cursor = 0
+        for start, end, _ in spans:
+            if start != cursor:
+                raise ValueError("noncontiguous tensor spans")
+            cursor = end
+        if self._base + cursor != self._size:
+            raise ValueError("tensor spans differ from file size")
+        self._spans = iter(spans)
+        self.header_sha256 = bytes_sha256hex(self._header)
+
+    def update(self, block):
+        data = memoryview(block)
+        if self._header is not None:
+            if self._base is None:
+                count = min(8 - len(self._header), len(data))
+                self._header.extend(data[:count])
+                data = data[count:]
+                if len(self._header) < 8:
+                    return
+                self._base = 8 + int.from_bytes(self._header, "little")
+                if not 8 < self._base <= min(self._size, 100_000_008):
+                    self._header = None
+                    return
+            count = min(self._base - len(self._header), len(data))
+            self._header.extend(data[:count])
+            if len(self._header) < self._base:
+                return
+            try:
+                self._set_layout()
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                return
+            finally:
+                self._header = None
+            data = data[count:]
+        while self.header_sha256 is not None:
+            if self._current is None:
+                span = next(self._spans, None)
+                if span is None:
+                    break
+                self._current = (*span[1:], hashlib.sha256())
+            end, name, digest = self._current
+            count = min(len(data), end - self._position)
+            digest.update(data[:count])
+            self._position += count
+            if self._position != end:
+                break
+            self.tensor_sha256[name] = digest.hexdigest()
+            self._current = None
+            data = data[count:]
+
+    def record(self):
+        if self.header_sha256 is not None and self._position + self._base == self._size:
+            return dict(header_sha256=self.header_sha256, tensor_sha256=self.tensor_sha256)
+        return {}
+
+
+def indexed_extent_sha256(read, extent_start, extent_end, spans):
+    """Hash an extent and its ordered, disjoint spans through the same blocks."""
+    whole = hashlib.sha256()
+    digests = {}
+    cursor = extent_start
+    for start, end in [*sorted(spans), (extent_end, extent_end)]:
+        if cursor > start:
+            raise ValueError("extent hash spans overlap")
+        while cursor < start:
+            stop = min(start, cursor + SOURCE_HASH_BLOCK_BYTES)
+            whole.update(read(cursor, stop))
+            cursor = stop
+        digest = hashlib.sha256()
+        while cursor < end:
+            stop = min(end, cursor + SOURCE_HASH_BLOCK_BYTES)
+            block = read(cursor, stop)
+            whole.update(block)
+            digest.update(block)
+            cursor = stop
+        digests[start, end] = digest.hexdigest()
+    return whole.hexdigest(), digests
+
+
+def file_sha256hex(path: str | os.PathLike, *, block_size: int = FILE_BLOCK_BYTES,
+                   consume: Callable[[bytes], None] | None = None) -> str:
     """A file's SHA-256 hex digest, streamed in ``block_size`` reads.
 
     The block size changes only how the file is read, never the digest. A
@@ -654,6 +759,8 @@ def file_sha256hex(path: str | os.PathLike, *, block_size: int = FILE_BLOCK_BYTE
                 "advancing, so the file's bytes would never be read")
         while block := handle.read(read_size):
             digest.update(block)
+            if consume is not None:
+                consume(block)
     return digest.hexdigest()
 
 

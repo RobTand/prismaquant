@@ -14,6 +14,27 @@ class BoundReadLimitExceeded(ValueError):
     """A bound input cannot fit the caller's explicit byte limit."""
 
 
+def require_staged_span_digest(raw, expected):
+    from .digests import bytes_sha256hex
+    from .staged_lease import LeaseRefused
+
+    if bytes_sha256hex(raw) != expected:
+        raise LeaseRefused("staged extent content digest mismatch", kind="integrity")
+
+
+def index_verified_staged_extent(read, start, end, spans, expected):
+    from .digests import indexed_extent_sha256
+    from .staged_lease import LeaseRefused
+
+    try:
+        digest, index = indexed_extent_sha256(read, start, end, spans)
+    except ValueError as error:
+        raise LeaseRefused(str(error), kind="integrity") from error
+    if digest != expected:
+        raise LeaseRefused("staged extent content digest mismatch", kind="integrity")
+    return index
+
+
 def _verified_source_metadata_bytes(path: Path, *, label: str) -> tuple[bytes, str]:
     """Return staged metadata and its verified declared digest under one lease."""
     from .staged_tier_policy import refuse_pool_bulk_read
@@ -79,6 +100,52 @@ def read_source_metadata_sha256(path: Path, *, label: str,
 
         return file_sha256hex(path, block_size=block_size)
     _, digest = _verified_source_metadata_bytes(path, label=label)
+    return digest
+
+
+def hash_staged_source_file(path, expected_sha256, size, resource_check):
+    """Verify a whole staged source file with bounded reads."""
+    from .digests import SOURCE_HASH_BLOCK_BYTES, chunks_sha256hex
+    from .file_identity import file_stat_signature
+    from .residency_map import StagedReadRefused, residency_resolver
+    from .staged_lease import LeaseRefused, acquire_entry_window
+    from .staged_tier_policy import refuse_pool_bulk_read
+
+    resolver = residency_resolver()
+    try:
+        entry = None if resolver is None else resolver.staged_read(path, expected_sha256=expected_sha256)
+    except StagedReadRefused as error:
+        raise refuse_pool_bulk_read(str(path), str(error)) from error
+    if entry is None or entry['bytes'] != size:
+        raise refuse_pool_bulk_read(str(path), 'whole-source-not-staged')
+    window, key = acquire_entry_window(resolver, path, entry)
+    with window:
+        fd, serving = window.open(key)
+        before = os.fstat(fd)
+        if before.st_size != entry.get('object_bytes', size):
+            raise LeaseRefused('staged source size changed', kind='integrity')
+
+        def blocks():
+            offset = 0
+            while offset < size:
+                if resource_check is not None:
+                    resource_check(f'before_capture_hash:{path.name}')
+                raw = os.pread(fd, min(size - offset, SOURCE_HASH_BLOCK_BYTES),
+                               entry.get('object_offset', 0) + offset)
+                if not raw:
+                    raise LeaseRefused('staged source ended before its declared size', kind='integrity')
+                offset += len(raw)
+                yield raw
+
+        digest = chunks_sha256hex(blocks())
+        window.check_fd(fd)
+        if file_stat_signature(os.fstat(fd)) != file_stat_signature(before):
+            raise LeaseRefused('staged source changed while hashing', kind='integrity')
+        if digest != entry['sha256']:
+            raise LeaseRefused('staged extent content digest mismatch', kind='integrity')
+    resolver.record_serving_tier(path, 'stage', pin_id=str(serving.get('pin_id') or ''),
+                                 range_ref=str(serving.get('range_ref') or ''))
+    resolver.record_stage_read(path, size)
     return digest
 
 

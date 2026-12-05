@@ -1,16 +1,17 @@
 """Checkpoint and streamed-model identity, verification, and reuse."""
 from __future__ import annotations
 
-from functools import partial
+from contextvars import ContextVar, copy_context
 import json
 import os
 from pathlib import Path
 import re
 
 from prismaquant.dev_mode import dev_mode_enabled, dev_stamp, dev_warning, seal_check
-from .digests import DIRECT_ASCII_LAX, DIRECT_UTF8_INDENT2_STRICT, file_sha256hex
+from .digests import DIRECT_ASCII_LAX, DIRECT_UTF8_INDENT2_STRICT, SafetensorsSpanDigests, file_sha256hex
 from .streamed_identity_cache import (
     STREAMED_MODEL_IDENTITY_CACHE_SCHEMA, STREAMED_MODEL_IDENTITY_SCHEMA,
+    TENSOR_INDEX_ORIGIN,
     _CLIENT_LOCAL_DEVICE_FILESYSTEMS, _FINGERPRINT_FIELDS, _MOUNTINFO, _REUSE_FINGERPRINT_FIELDS,
     _local_checkpoint_shards, _mount_filesystem_type, _read_streamed_model_identity_cache,
     _well_formed_fingerprint, device_number_is_client_local, stat_fingerprint,
@@ -24,7 +25,17 @@ _STREAMED_MODEL_CONFIG_PROVENANCE_FIELDS = frozenset({
 })
 
 _SOURCE_IDENTITY_BLOCK_BYTES = 16 * 1024 * 1024
-_file_sha256 = partial(file_sha256hex, block_size=_SOURCE_IDENTITY_BLOCK_BYTES)
+_source_span_indexes = ContextVar("source_span_indexes", default=None)
+
+
+def _hash_streamed_identity_file(path: Path) -> str:
+    indexes = _source_span_indexes.get()
+    index = None if indexes is None else indexes.get(path)
+    return file_sha256hex(path, block_size=_SOURCE_IDENTITY_BLOCK_BYTES,
+                          consume=None if index is None else index.update)
+
+
+_file_sha256 = _hash_streamed_identity_file
 
 
 def _source_checkpoint_metadata_sha256(path: Path) -> str:
@@ -168,7 +179,7 @@ def _hash_source_shards(
     )
     try:
         futures = [
-            pool.submit(_hash_one_source_shard, path, fp) for path, fp in work
+            pool.submit(copy_context().run, _hash_one_source_shard, path, fp) for path, fp in work
         ]
         # `.result()` in submission order: the first failure in `ordered`
         # order is the one raised.
@@ -906,6 +917,7 @@ def build_streamed_model_identity(
     mutated_paths: list[str] = []
     recorded_by_path = {str(fp['path']): fp for fp in fingerprints}
     stat_drift = []
+    cached_shard_by_path = {}
     if cached is not None and cached_identity is not None:
         cached_fingerprints = cached.get("fingerprints")
         cached_shards = cached_identity.get("shards")
@@ -994,7 +1006,13 @@ def build_streamed_model_identity(
     misses = [(path, fingerprint)
               for path, fingerprint in zip(shard_paths, fingerprints, strict=True)
               if str(path.resolve()) not in reusable_sha]
-    for (path, _), digest in zip(misses, _hash_source_shards(misses), strict=True):
+    indexes = {path: SafetensorsSpanDigests(fp['size']) for path, fp in misses} if cache_path else {}
+    token = _source_span_indexes.set(indexes)
+    try:
+        hashes = _hash_source_shards(misses)
+    finally:
+        _source_span_indexes.reset(token)
+    for (path, _), digest in zip(misses, hashes, strict=True):
         reusable_sha[str(path.resolve())] = digest
     shards: list[dict[str, object]] = []
     for path in shard_paths:
@@ -1013,6 +1031,7 @@ def build_streamed_model_identity(
     if cache_path is not None:
         from prismaquant.cost_stage_checkpoint import atomic_write_bytes
 
+        span_proofs = {str(path.resolve()): index.record() for path, index in indexes.items()}
         atomic_write_bytes(
             cache_path,
             DIRECT_UTF8_INDENT2_STRICT.encoded(
@@ -1021,6 +1040,8 @@ def build_streamed_model_identity(
                     "source": str(source_model),
                     "fingerprints": [recorded_by_path[str(path.resolve())] for path in shard_paths],
                     "identity": identity,
+                    "shard_tensor_digests_origin": TENSOR_INDEX_ORIGIN,
+                    "shard_tensor_digests": {key: value for key, value in span_proofs.items() if value},
                 }
             ),
         )

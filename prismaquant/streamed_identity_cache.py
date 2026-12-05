@@ -14,6 +14,7 @@ STREAMED_MODEL_IDENTITY_SCHEMA = "prismaquant.streamed_model.identity.v1"
 STREAMED_MODEL_IDENTITY_CACHE_SCHEMA = (
     "prismaquant.streamed_model.identity_cache.v1"
 )
+TENSOR_INDEX_ORIGIN = "whole_file_hash.v1"
 
 
 def stat_fingerprint(path: str | Path, observed: os.stat_result) -> dict[str, object]:

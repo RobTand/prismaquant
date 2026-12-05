@@ -1,4 +1,4 @@
-"""A streamed capture reads its source once and its own output never (PQ #1896).
+"""A streamed capture authenticates its source and never rereads its own output.
 
 The streamed capture hashed every source file before its forward, then read
 the same bytes again for the tensors; a capture chain's prep did the same.
@@ -11,8 +11,7 @@ Automatic campaigns are separately refused by
 
 * the source is hashed by the read that consumes it, through the descriptor
   the tensors are read through, before the first tensor reaches the capture;
-* metadata-observable changes between the hash and a later read refuse;
-  same-signature mutation detection remains an unmet requirement (#2010);
+* mutable source reads refuse changed bytes before decode (#2010);
 * a census producer digest is compared at that first use and refuses before
   any tensor is read;
 * a chain prep hashes nothing, and its join refuses quanta that recorded
@@ -21,6 +20,7 @@ Automatic campaigns are separately refused by
   the seal holds it to the stat fingerprint taken then.
 """
 from collections import Counter
+import errno
 import hashlib
 import importlib
 import importlib.metadata
@@ -103,16 +103,31 @@ def _digest(path):
 
 # -- the source side ------------------------------------------------------------
 
-def test_the_read_that_consumes_a_file_hashes_it_through_its_own_descriptor(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('filesystem', 'verity'), [
+    (b'btrfs', False),
+    (b'fuse', True),
+    (b'btrfs', True),
+])
+def test_the_read_that_consumes_a_file_hashes_it_through_its_own_descriptor(
+        tmp_path, monkeypatch, filesystem, verity):
     from safetensors import safe_open
     source, census = _source(tmp_path)
     shard = source / 'model-00001.safetensors'
     hashes = []
     original = cc.sha256
 
+    def measure(fd, request, _buffer):
+        assert os.path.samestat(os.fstat(fd), shard.stat())
+        assert request == 0xC0046686
+        if not verity:
+            raise OSError(errno.ENODATA, 'fs-verity is inactive')
+
     def spy(path, **kwargs):
         hashes.append((Path(path).name, kwargs.get('file_descriptor')))
         return original(path, **kwargs)
+
+    monkeypatch.setattr(cc.fcntl, 'ioctl', measure)
+    monkeypatch.setattr(cc, 'descriptor_mount', lambda fd: (None, filesystem))
     monkeypatch.setattr(cc, 'sha256', spy)
     with cc.record_capture_source(census, model=source) as owner:
         with owner.safe_open(safe_open, shard, framework='pt') as reader:
@@ -120,12 +135,16 @@ def test_the_read_that_consumes_a_file_hashes_it_through_its_own_descriptor(tmp_
             assert torch.equal(reader.get_tensor('w'),
                                torch.arange(64, dtype=torch.float32).reshape(8, 8))
             reader.get_tensor('w')
-        held = owner._files[shard.name]['fd']
-        assert hashes == [(shard.name, held)]  # once, through the held descriptor
+            held = owner._files[shard.name]['fd']
+            assert hashes == [(shard.name, held)]
+        assert hashes == [(shard.name, held)]
         receipt = owner.receipt()
     assert receipt['schema'] == cc.RECORDING_RECEIPT_SCHEMA
     assert [(row['name'], row['sha256'], row['payload_reads'])
             for row in receipt['verified_files']] == [(shard.name, _digest(shard), 2)]
+    verified_bytes = 0 if verity and filesystem == b'btrfs' else 72 + 2 * 256
+    assert receipt['payload_bytes_verified'] == verified_bytes
+    assert receipt['verified_files'][0]['bytes_verified'] == verified_bytes
     assert receipt['metadata_only_shards'] == []
 
 
@@ -169,6 +188,265 @@ def test_a_change_after_the_last_read_refuses_at_the_read_lease_exit(tmp_path):
         owner.close()
 
 
+@pytest.mark.parametrize('recording', [False, True], ids=['sealed', 'recording'])
+@pytest.mark.parametrize('development', [False, True], ids=['certified', 'development'])
+def test_same_signature_payload_bytes_are_refused_before_decode(
+        tmp_path, monkeypatch, recording, development):
+    from safetensors import safe_open
+    source, census = _source(tmp_path)
+    shard = source / 'model-00001.safetensors'
+    expected = _digest(shard)
+    assert shard.stat().st_size == 328
+
+    monkeypatch.setenv('PRISMAQUANT_DEV_MODE', '1' if development else '0')
+    stored_digest = '0' * 64 if development else expected
+    owner = (cc.record_capture_source(census, model=source) if recording else
+             cc.CaptureSourceAuthentication(source, {'source_files': {shard.name: stored_digest}},
+                                           {}, manifest_sha256=None))
+    with owner.safe_open(safe_open, shard, framework='pt') as reader:
+        assert torch.equal(reader.get_tensor('w'), torch.arange(64).float().reshape(8, 8))
+    read = os.preadv
+
+    def corrupt_buffer(fd, buffers, offset):
+        count = read(fd, buffers, offset)
+        if fd == owner._files[shard.name]['fd'] and count:
+            buffers[0][0] ^= 1
+        return count
+
+    monkeypatch.setattr(os, 'preadv', corrupt_buffer)
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            with pytest.raises(RuntimeError, match='content changed during consumption'):
+                reader.get_tensor('w')
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        owner.receipt()
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        owner.close()
+    assert _digest(shard) == expected
+
+
+@pytest.mark.parametrize('recording', [False, True], ids=['sealed', 'recording'])
+@pytest.mark.parametrize(('operation', 'args'), [
+    ('get_tensor', ('w',)), ('keys', ()), ('metadata', ()), ('get_slice', ('w',)),
+])
+def test_changed_disk_bytes_refuse_with_the_same_stat_signature(
+        tmp_path, monkeypatch, recording, operation, args):
+    from safetensors import safe_open
+    from prismaquant.mount_facts import find_mount
+
+    source, census = _source(tmp_path)
+    shard = source / 'model-00001.safetensors'
+    raw = shard.read_bytes()
+    assert len(raw) == 328
+    expected_sha256 = hashlib.sha256(raw).hexdigest()
+    offset, updated = ((324, bytes(4)) if operation == 'get_tensor'
+                       else (8, raw[8:72].replace(b'"w"', b'"z"')))
+    signature = cc.file_stat_signature
+    mount = find_mount(shard, table='/proc/self/mounts')
+    zfs = mount is not None and mount.filesystem == 'zfs'
+    with shard.open('r+b', buffering=0) as handle:
+        fd = handle.fileno()
+        for attempt in range(1, 1025 if zfs else 2):
+            assert os.pwrite(fd, raw[offset:offset + len(updated)], offset) == len(updated)
+            owner = (cc.record_capture_source(census, model=source) if recording else
+                     cc.CaptureSourceAuthentication(source, {'source_files': {shard.name: expected_sha256}},
+                                                    {}, manifest_sha256=None))
+            with owner.safe_open(safe_open, shard, framework='pt') as reader:
+                assert reader.get_tensor('w')[7, 7].item() == 63.0
+            before = os.fstat(fd)
+            assert os.pwrite(fd, updated, offset) == len(updated)
+            os.utime(fd, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = shard.stat()
+            if signature(before) == signature(after):
+                break
+            if not zfs:
+                monkeypatch.setattr(cc, 'file_stat_signature', lambda observed: signature(
+                    before if os.path.samestat(observed, before) else observed))
+                break
+            with pytest.raises(RuntimeError, match='source changed during consumption'):
+                owner.close()
+        else:
+            pytest.fail('ZFS did not repeat the five-field stat signature')
+    assert signature(after)[:4] == signature(before)[:4] and _digest(shard) != expected_sha256
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            getattr(reader, operation)(*args)
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        owner.close()
+    if zfs:
+        print(f'{recording=} {operation=} {attempt=} identical_stat={signature(after)}')
+
+
+@pytest.mark.parametrize(('inference', 'selection'), [(True, 2), (False, [2])])
+def test_scalar_slice_verifies_64_mib_with_bounded_cpu_memory(tmp_path, monkeypatch, inference, selection):
+    import tracemalloc
+    from safetensors import safe_open
+
+    # A sparse fixture keeps setup below the 8 MiB working-memory budget.
+    size = 64 * 1024**2
+    shard = tmp_path / 'model.safetensors'
+    header = b'{"w":{"dtype":"F32","shape":[16777216],"data_offsets":[0,67108864]}}'
+    header += b' ' * (-len(header) % 8)
+    with shard.open('wb') as stream:
+        stream.write(len(header).to_bytes(8, 'little') + header)
+        stream.truncate(stream.tell() + size)
+        stream.seek(8, os.SEEK_CUR)
+        stream.write(b'\x00\x00\xd8\x41')  # 27.0 in little-endian FP32
+    with shard.open('rb') as stream:
+        identity = {'source_files': {shard.name: hashlib.file_digest(stream, 'sha256').hexdigest()},
+                    'census_sha256': '0' * 64}
+    payload_reads = []
+    info, preadv = shard.stat(), os.preadv
+
+    def read(fd, buffers, offset):
+        count = preadv(fd, buffers, offset)
+        if os.path.samestat(os.fstat(fd), info):
+            payload_reads.append((offset, count))
+        return count
+
+    monkeypatch.setattr(os, 'preadv', read)
+    with cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None) as owner:
+        with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU],
+                                        profile_memory=True) as profile:
+                tracemalloc.start()
+                try:
+                    with torch.inference_mode(inference):
+                        result = reader.get_slice('w')[selection]
+                    _, python_peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+        receipt = owner.receipt()
+    native_bytes = sum(max(0, event.self_cpu_memory_usage) for event in profile.events())
+    assert result.item() == 27.0 and result.untyped_storage().nbytes() == 4
+    assert receipt['payload_bytes_hashed'] == shard.stat().st_size
+    assert receipt['payload_bytes_verified'] == shard.stat().st_size
+    start = 8 + len(header)
+    assert payload_reads == [(start + offset, 4 * 1024**2) for offset in range(0, size, 4 * 1024**2)]
+    assert python_peak + native_bytes <= 8 * 1024**2
+    print(f'{selection=} {inference=} {python_peak=} {native_bytes=} verified={size}')
+
+
+def test_slice_matches_torch_for_byte_mask_bool_list_nested_list_and_empty_index(tmp_path):
+    import tracemalloc
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    weights = torch.arange(60, dtype=torch.float32).reshape(3, 4, 5)
+    shard = tmp_path / 'slices.safetensors'
+    save_file({
+        'w': weights,
+        'empty': torch.empty((1, 0), dtype=torch.float32),
+        'empty_mask': torch.empty((131072, 0), dtype=torch.float32),
+    }, shard)
+    identity = {'source_files': {shard.name: _digest(shard)}, 'census_sha256': '0' * 64}
+    byte_vec = torch.tensor([2, 0, 3], dtype=torch.uint8)
+    bool_vec = torch.tensor([True, False, True])
+    cases = (
+        torch.tensor(1, dtype=torch.uint8),
+        torch.tensor(0, dtype=torch.uint8),
+        torch.tensor(2, dtype=torch.uint8),
+        byte_vec,
+        (byte_vec, slice(None), 1),
+        (bool_vec, torch.tensor(1)),
+        (torch.tensor(1, dtype=torch.int32), torch.tensor([True, True, False, False])),
+        (True, torch.tensor(-1, dtype=torch.int16)),
+        [True, False, True],
+        [[0, 2], [1, 2]],
+        [[0, 1]] * 32,
+        [],
+        range(0),
+        (slice(None), range(2, 2)),
+        [0.0, 2.0],
+        [1, 2.0],
+        [1.99999999],
+        [-1.99999999],
+        [0, 1.99999999],
+        ((1.99999999, 0),),
+        torch.tensor([1, 2], dtype=torch.int16).numpy(),
+        torch.tensor([1, 0, 1], dtype=torch.uint8).numpy(),
+        list(torch.tensor([2, 0, 1], dtype=torch.uint8).numpy()),
+    )
+    with cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None) as owner:
+        with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            for inference in (False, True):
+                with torch.inference_mode(inference):
+                    for index in cases:
+                        assert torch.equal(reader.get_slice('w')[index], weights[index])
+            idx = torch.zeros(131072, dtype=torch.long)
+            mask = torch.ones(131072, dtype=torch.bool)
+            byte_mask = torch.full((131072,), 2, dtype=torch.uint8)
+            for tensor_name, selection in (('empty', idx), ('empty_mask', mask), ('empty_mask', byte_mask)):
+                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU],
+                                            profile_memory=True) as profile:
+                    tracemalloc.start()
+                    try:
+                        empty_out = reader.get_slice(tensor_name)[selection]
+                        _, py_peak = tracemalloc.get_traced_memory()
+                    finally:
+                        tracemalloc.stop()
+                native_bytes = sum(max(0, e.self_cpu_memory_usage) for e in profile.events())
+                assert list(empty_out.shape) == [131072, 0]
+                assert py_peak + native_bytes <= 64 * 1024
+    for bad_index, exc_type in (
+        (torch.tensor([1], dtype=torch.long), IndexError),
+        ((bool_vec, torch.tensor(9)), IndexError),
+        ([[0, 1]] * 31, IndexError),
+        (torch.tensor([1, 0, 1], dtype=torch.int8), IndexError),
+        (torch.tensor([1, 1, 1], dtype=torch.int8), IndexError),
+        ((False, bool_vec), IndexError),
+        (torch.tensor([0, 2], dtype=torch.int64).numpy()[::-1], ValueError),
+    ):
+        bad_owner = cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None)
+        target = 'empty' if torch.is_tensor(bad_index) and bad_index.dtype == torch.long else 'w'
+        with pytest.raises(exc_type):
+            with bad_owner.safe_open(safe_open, shard, framework='pt') as reader:
+                reader.get_slice(target)[bad_index]
+        with pytest.raises(RuntimeError, match='verification failed'):
+            bad_owner.close()
+
+
+@pytest.mark.parametrize('operation', ['get_shape', 'get_dtype'])
+def test_open_slice_checks_header_after_another_lease_proves_it(tmp_path, monkeypatch, operation):
+    from safetensors import safe_open
+
+    source, census = _source(tmp_path)
+    shard = source / 'model-00001.safetensors'
+    owner = cc.record_capture_source(census, model=source)
+    read = os.pread
+
+    def alternate_header(fd, size, offset):
+        raw = read(fd, size, offset)
+        return raw.replace(b'"F32"', b'"I32"') if offset == 8 else raw
+
+    with monkeypatch.context() as scope:
+        scope.setattr(os, 'pread', alternate_header)
+        first = owner.safe_open(safe_open, shard, framework='pt')
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        with owner, first as reader:
+            slab = reader.get_slice('w')
+            with owner.safe_open(safe_open, shard, framework='pt') as second:
+                assert second.get_tensor('w')[7, 7].item() == 63.0
+            getattr(slab, operation)()
+    print(f'{operation=} refused older header after second lease verified content')
+
+
+def test_returned_cpu_storage_outlives_the_source(tmp_path):
+    from safetensors import safe_open
+    source, census = _source(tmp_path)
+    shard = source / 'model-00001.safetensors'
+    expected = torch.arange(64).float().reshape(8, 8)
+    with cc.record_capture_source(census, model=source) as owner:
+        with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            weights = reader.get_tensor('w')
+        row, = owner.receipt()['verified_files']
+    with shard.open('r+b') as stream:
+        stream.seek(-expected.element_size() * expected.numel(), os.SEEK_END)
+        stream.write(bytes(expected.element_size() * expected.numel()))
+    assert torch.equal(weights, expected)
+    assert row['bytes_verified'] == shard.stat().st_size
+
+
 def test_a_census_producer_digest_refuses_before_the_first_tensor(tmp_path):
     source, census = _source(tmp_path, producer={'files': {'model-00001.safetensors': '0' * 64}})
     shard = source / 'model-00001.safetensors'
@@ -185,8 +463,8 @@ def test_a_census_producer_digest_refuses_before_the_first_tensor(tmp_path):
             reads.append(name)
             return torch.zeros(1)
 
-    with cc.record_capture_source(census, model=source) as owner:
-        with pytest.raises(RuntimeError, match='differs from census producer'):
+    with pytest.raises(RuntimeError, match='differs from census producer'):
+        with cc.record_capture_source(census, model=source) as owner:
             with owner.safe_open(lambda path, **_kw: _Handle(), shard) as handle:
                 handle.get_tensor('w')
     assert reads == []  # refused before the read, not after it
@@ -850,13 +1128,13 @@ def _run_in_bounded_capture_child(request, tmp_path):
 
 
 def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, device):
-    """The monolith hashes every file exactly once, each through the descriptor it reads.
+    """The monolith authenticates each file once through its held descriptor.
 
     The census pass runs first, unobserved. During the capture every whole-file
     hash of the source is recorded with the descriptor it read through, and
     every tensor payload read through the owner with its file. Each roster file
-    is hashed once; the files the forward reads are hashed by that read, and the
-    rest (the vision tower, the tokenizer assets) once at the seal.
+    is hashed once for initial authentication, plus one check at exit per
+    mutable tensor lease. Files with no tensor lease get one pass.
     """
     from prismaquant import tessera_campaign as campaign
     # Controlled legacy-mechanism fixture, not a qualified immutable provider.
@@ -886,9 +1164,10 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
             hashed.append((Path(path).name, kwargs.get('file_descriptor') is not None))
         return original_hash(path, **kwargs)
 
-    def payload_spy(self):
+    def payload_spy(self, **kwargs):
         payload.append(self.name)
-        return original_payload(self)
+        return original_payload(self, **kwargs)
+
     monkeypatch.setattr(cc, 'sha256', hash_spy)
     monkeypatch.setattr(cc._CaptureSourceSafeOpen, '_payload', payload_spy)
     out, cache_dir = tmp_path / 'capture', tmp_path / 'capture-cache'
@@ -898,7 +1177,7 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
         argv += ['--streaming-capture-policy', policy]
     assert campaign.main(argv) == 0
     roster = {path.name for path in cc.capture_source_files(source)}
-    assert Counter(name for name, _fd in hashed) == Counter(roster)  # once each
+    assert Counter(name for name, _fd in hashed) == Counter(roster)
     assert all(through_descriptor for _name, through_descriptor in hashed)
     read = set(payload)
     assert {'model-head.safetensors', *(f'model-layer-{i:03d}.safetensors' for i in range(3))} <= read
@@ -911,3 +1190,67 @@ def _reads_each_source_file_once(tmp_path, monkeypatch, request, policy, *, devi
     if policy == 'shared-inputs-bounded-v1':
         # Each file the forward read was released after its last layer.
         assert {name for name in read if name.endswith('.safetensors')} <= set(receipt['released_files'])
+
+
+@pytest.mark.parametrize('recording', [False, True], ids=['sealed', 'recording'])
+def test_failed_custom_lease_blocks_receipt_and_preserves_body(tmp_path, monkeypatch, recording):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    source, census = _source(tmp_path)
+    shard = source / 'model-00001.safetensors'
+    owner = (cc.record_capture_source(census, model=source) if recording else
+             cc.CaptureSourceAuthentication(source, {'source_files': {shard.name: _digest(shard)}},
+                                           {}, manifest_sha256=None))
+    checking, resume = Event(), Event()
+    original = cc.sha256
+    checks = []
+
+    def pause_exit(path, **kwargs):
+        checks.append(path)
+        if len(checks) == 2:
+            checking.set()
+            assert resume.wait(timeout=10)
+            raise OSError('exit verification stopped')
+        return original(path, **kwargs)
+
+    class Reader:
+        def __init__(self, fd, **_kwargs):
+            self.fd = fd
+
+        def __enter__(self):
+            return self
+
+        def get_tensor(self, _name):
+            return os.pread(self.fd, 1, 0)
+
+        def __exit__(self, *args):
+            raise OSError('reader cleanup stopped')
+
+    class BodyError(Exception):
+        pass
+
+    def consume():
+        with owner.safe_open(Reader, shard, framework='pt') as reader:
+            assert reader.get_tensor('w') == bytes([64])
+            raise BodyError('body stopped')
+
+    monkeypatch.setattr(cc, 'sha256', pause_exit)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(consume)
+        try:
+            assert checking.wait(timeout=10)
+            with pytest.raises(RuntimeError, match='active readers'):
+                owner.receipt()
+            with pytest.raises(RuntimeError, match='active readers'):
+                owner.close()
+        finally:
+            resume.set()
+        with pytest.raises(BodyError, match='body stopped') as raised:
+            future.result(timeout=10)
+    assert any('reader cleanup stopped' in note for note in raised.value.__notes__)
+    assert any('exit verification stopped' in note for note in raised.value.__notes__)
+    with pytest.raises(RuntimeError, match='source verification failed'):
+        owner.receipt()
+    with pytest.raises(RuntimeError, match='source verification failed'):
+        owner.close()

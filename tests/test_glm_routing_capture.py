@@ -176,7 +176,8 @@ def source(tmp_path, layer_shard):
     runner = StreamedCausalLM(context, profile, prefetch_lookahead=1,
                               require_prefetched_residency=True)
     yield runner, producer
-    owner.close()
+    if not owner._closed:
+        owner.close()
 
 
 def test_single_traversal_captures_all_owners_before_reading_late_source(source):
@@ -234,6 +235,9 @@ def test_corrupt_later_entry_refuses_before_its_consumer(source):
                                  lambda layer, *_: consumed.append(layer))
     assert consumed and max(consumed) < 9
     assert all(not m._forward_pre_hooks for m in runner.model.modules())
+    for op in (runner.context.owner.receipt, runner.context.owner.close):
+        with pytest.raises(RuntimeError, match='verification failed'):
+            op()
 
 
 def test_consumer_failure_unhooks_and_releases_current_layer(source):
