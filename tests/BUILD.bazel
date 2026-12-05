@@ -42748,6 +42748,7 @@ pq_py_library(
         "//:prismaquant/measure_quant_cost",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/glm5_next",
+        "//:prismaquant/model_profiles/lfm2_moe",
         "//:prismaquant/model_profiles/registry",
         "//:prismaquant/probe_inventory",
         "//:prismaquant/production_weight_cache",

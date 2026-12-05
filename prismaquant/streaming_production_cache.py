@@ -85,22 +85,29 @@ def _nonbf16_assignment(render_assignment: Mapping[str, str]) -> dict[str, str]:
     return out
 
 
+def _skip_dense_qname(qname: str, profile, skip_tokens: Sequence[str] | None) -> bool:
+    if skip_tokens is None:
+        return profile is not None and profile.is_pinned_name(qname)
+    parts = qname.split(".")
+    return any(token in parts or qname.endswith("." + token) or qname == token
+               for token in skip_tokens)
+
+
 def _eligible_dense_qname_modules(
     model: nn.Module,
     profile,
-    skip_tokens: Sequence[str],
+    skip_tokens: Sequence[str] | None,
     include_qnames: set[str] | None = None,
 ) -> dict[str, nn.Module]:
     """Map live qname -> module for every eligible dense Linear (resident
     selection semantics: same ``iter_quantizable_tensors`` + pinned-skip
     filter that ``build_production_cache`` applies)."""
     out: dict[str, nn.Module] = {}
-    skip = set(skip_tokens)
     for full_name, mod, attr in iter_quantizable_tensors(model, profile):
         if attr != "weight" or not isinstance(mod, nn.Linear):
             continue
         qname = full_name[:-7] if full_name.endswith(".weight") else full_name
-        if any(s in qname.split(".") for s in skip):
+        if _skip_dense_qname(qname, profile, skip_tokens):
             continue
         if include_qnames is not None and qname not in include_qnames:
             continue
@@ -998,7 +1005,7 @@ def run_streaming_render(
     levers: Mapping[str, object],
     cache_dir_path: Path | None,
     profile,
-    skip_tokens: Sequence[str],
+    skip_tokens: Sequence[str] | None,
     device: torch.device,
     expert_render_mode: str = "batched",
     expert_module_token_budget: int = 32768,
@@ -1303,19 +1310,12 @@ def fill_production_weight_cache_streaming(
         except DeadVendoredOverrideError:
             # The streaming twin of the render fixed in 0a0853f3, and the same
             # two consequences: the rendered bytes come from UPSTREAM
-            # modelling code, and `profile = None` empties `skip_tokens`
-            # below, so the components `pinned_names()` protects get rendered
+            # modelling code, and `profile = None` removes the default pins,
+            # so the components `pinned_names()` protects get rendered
             # too (#202).
             raise
         except Exception:
             profile = None
-        if skip_tokens is None:
-            skip_tokens = (
-                list(profile.pinned_names())
-                if profile is not None
-                and hasattr(profile, "pinned_names")
-                else []
-            )
         act_index = ActivationIndex(Path(activation_cache_dir), [])
         cache = run_streaming_render(
             model,

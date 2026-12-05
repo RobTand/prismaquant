@@ -64,9 +64,8 @@ The 2026-09-06 Tessera run refused strict cell qualification for
 ``short_conv.out_proj``. Cached export with ``--cached-units`` refuses the
 three row slices of ``short_conv.in_proj``.
 
-Text-only family: no multimodal umbrella and no MTP head, so
-``live_to_recipe_name`` / ``source_tensor_name`` are identity and
-``has_mtp`` stays False.
+This text-only family has no MTP head. Checkpoint and HF live names match.
+The profile also maps the vLLM ``short_conv`` spelling to the recipe name.
 """
 from __future__ import annotations
 
@@ -121,8 +120,7 @@ class Lfm2MoeProfile(ModelProfile):
             mapped = mapped.replace(".conv.", ".short_conv.")
         return mapped
 
-    # `source_tensor_name`, `export_tensor_name`, and `live_to_recipe_name`
-    # all stay identity (inherited): LFM2.5 is text-only with a flat
+    # Source and export tensor names stay identical. LFM2.5 has a flat
     # `model.layers.X.*` tree and no `language_model` infix. The export
     # path emits recipe-form keys (`...conv.in_proj`, `...experts.E.w1`);
     # vLLM's own `load_weights` applies the `.conv.` -> `.short_conv.` and

@@ -401,6 +401,29 @@ def _equivalence_body(workdir: Path) -> None:
     print("STREAMING_EQUIVALENCE_OK", flush=True)
 
 
+@pytest.mark.parametrize("conv_owner", ["conv", "short_conv"])
+def test_streaming_dense_selection_applies_lfm_pins(conv_owner):
+    from prismaquant.model_profiles.lfm2_moe import Lfm2MoeProfile
+    from prismaquant.streaming_production_cache import _eligible_dense_qname_modules
+
+    with torch.device("meta"):
+        model = nn.ModuleDict({
+            conv_owner: nn.ModuleDict({
+                "in_proj": nn.Linear(32, 32, bias=False),
+                "out_proj": nn.Linear(32, 32, bias=False),
+            }),
+            "feed_forward": nn.ModuleDict({"gate": nn.Linear(32, 32, bias=False)}),
+            "self_attn": nn.ModuleDict({"out_proj": nn.Linear(32, 32, bias=False)}),
+        })
+    profile = Lfm2MoeProfile()
+    pinned = {f"{conv_owner}.in_proj", f"{conv_owner}.out_proj", "feed_forward.gate"}
+    assert all(profile.is_pinned_name(name + ".weight") for name in pinned)
+    assert set(_eligible_dense_qname_modules(model, profile, None)) == {"self_attn.out_proj"}
+    assert set(_eligible_dense_qname_modules(model, profile, ())) == pinned | {"self_attn.out_proj"}
+    assert set(_eligible_dense_qname_modules(model, profile, ("feed_forward.gate",))) == (
+        pinned - {"feed_forward.gate"}) | {"self_attn.out_proj"}
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="resident parity uses CUDA")
 def test_streaming_render_matches_resident():
     """Drive the render-equivalence body in a fresh interpreter so the cuBLAS

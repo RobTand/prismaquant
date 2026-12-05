@@ -20,7 +20,12 @@
     "promote_inner_model_type": false
   },
   "naming": {
-    "live_to_recipe": [],
+    "live_to_recipe": [
+      {
+        "regex": "(^|\\.)short_conv\\.",
+        "replace": "\\1conv."
+      }
+    ],
     "recipe_to_source": [],
     "recipe_to_vllm": [
       {
