@@ -924,6 +924,7 @@ def native_qualification_set(payload: "Mapping[str, object] | None" = None
 
 
 def _native_qualification_set(cells: Sequence[AttestedCell]) -> frozenset[tuple[str, int, str]]:
+    from .activation_operators import candidate_format
     from .tessera_menu import _admission_runtime, _route_admission
 
     if not cells:
@@ -938,8 +939,8 @@ def _native_qualification_set(cells: Sequence[AttestedCell]) -> frozenset[tuple[
         key = (cell.family, cell.rate_q256, cell.structure)
         if key in triples:
             continue
-        name = f"{cell.family}_R{cell.rate_q256}"
         try:
+            name = candidate_format(f"{cell.family}_R{cell.rate_q256}", cell.activation_contract)
             admission = _route_admission(
                 name, runtime, serving_context=cell.serving_context())
         except Exception:

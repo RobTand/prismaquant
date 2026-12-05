@@ -62,8 +62,8 @@ def serving_identity(plan, image):
 
         try:
             live_commit = TESSERA_IMAGE_COMMIT.read_text().strip()
-        except FileNotFoundError:
-            live_commit = None if TESSERA_IMAGE_COMMIT.is_symlink() else os.environ.get("TESSERA_GIT")
+        except OSError:
+            live_commit = None
         require(live_commit == commit, "different Tessera serving commit")
         live_source = serving_source_sha256()
         require(live_source == source, "different Tessera serving source digest")

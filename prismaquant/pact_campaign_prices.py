@@ -7,7 +7,8 @@ from math import isfinite, prod
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import (
-    catalog_record, pin, read_pin, recorded_wave2c, require, role_digest, source_model_accounting, wire_roles, write,
+    catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
+    require, require_campaign_runtime, role_digest, source_model_accounting, wire_roles, write,
 )
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
@@ -92,23 +93,13 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
         ref = ev[key]
         return read_pin(source.path.parent, {"path": ref.path, "sha256": ref.sha256})
 
-    contract = read_pin(base, spec["runtime_contract"])
-    require(scope["contract_sha256"] == spec["runtime_contract"]["sha256"]
-            and spec["image"].endswith("@" + scope["runtime_image_digest"]), "runtime contract or image differs")
-    from .tessera_runtime_contract import contract_path
-    from .digests import file_sha256hex
-    require(file_sha256hex(contract_path()) == scope["contract_sha256"], "installed runtime contract differs")
-    from .pact_campaign_io import qualified_image_cells, serving_cell_code
-    cells = qualified_image_cells(contract, spec["image"])
-    commit, serving_source = serving_cell_code(cells) if cells else ("", "")
-    require((scope.get("serving_source_sha256") or "") == serving_source
-            and (not serving_source or scope["tessera_commit"] == commit),
-            "measured Tessera serving code differs from the qualified cells")
-    if serving_source:
-        from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
-
-        require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(),
-                                          installed_contract_sha256=scope["contract_sha256"])
+    historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
+        k: replay_recipe[k] for k in ("scope", "receipt")})
+    _, cells, contract = require_campaign_runtime(
+        receipt.scope.tessera_commit, receipt.scope.contract_sha256, receipt.scope.serving_source_sha256,
+        receipt.scope.runtime_image_digest, image=spec["image"],
+        contract_raw=pinned_bytes(base, spec["runtime_contract"]), require_installed=True,
+        recorded_runtime=recorded_wave2c_runtime(replay_recipe) if historical else None)
     costs = cost_table(spec, base, receipt, replay_recipe=replay_recipe)
     catalog_doc = read_pin(base, spec["catalog"])
     catalog = catalog_doc["catalog"]
@@ -186,7 +177,10 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                     if planned:
                         require_launch_geometry(module, info, rec, m)
                     match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, spec["image"],
-                                             measured=bool(planned), m=m)
+                                             measured=bool(planned), m=m, cells=cells)
+                    if planned:
+                        require(match["agreement"]["agrees"] is True and not match["problems"],
+                                f"unqualified measured launch for {key}/{phase}")
                     require(existing.setdefault(phase, match) == match, f"cell qualification differs for {key}/{phase}")
             if planned:
                 scales = census.get("operative_scales", {}).get(module)

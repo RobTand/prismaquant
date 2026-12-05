@@ -4,7 +4,7 @@ from itertools import groupby
 from pathlib import Path
 import re
 
-from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_PRODUCER_STAGES, PACT_SERVING_STAGES
+from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_SERVING_STAGES
 from .campaign_container_spec import pact_container_environment, pact_tessera_mount
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_plan import candidate_format, producer_blocks
@@ -147,7 +147,7 @@ def jobs(spec, base, output, published):
     require(root.is_absolute(), "work_dir must be absolute")
     def job_row(name, job, **resources):
         return dict(name=name, spec=job, hosts=1, **SPARK_PLACEMENT, **resources,
-                    argv=["python3", "-m", "prismaquant.pact_campaign", stage, str(published/job["path"]), str(root/name)])
+                    argv=["python3", "-m", PACT_MODULE, stage, str(published/job["path"]), str(root/name)])
     if stage in ("solve", "select"):
         job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
         write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
@@ -235,7 +235,7 @@ def jobs(spec, base, output, published):
         if tessera_mount:
             require(tessera_mount["target"] not in mounts, "campaign data overlaps the Tessera mount")
             mounts[tessera_mount["target"]] = tessera_mount
-        launch = dict(container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
+        launch = dict(pact_stage=stage, container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
                       env=pact_container_environment(stage, image))
         row = job_row(name, job, image=image, tensor_parallel=ranks)
         row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", codec.text(launch), "--", *row["argv"]]

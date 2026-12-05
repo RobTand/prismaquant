@@ -25866,17 +25866,19 @@ The generated solver and measurement jobs set Flux placement to `aarch64` (spark
 PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
 The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.
 Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
-Each row declares that checkout and its commit, and mounts it read-only at `/workspace`.
-The container launcher checks the mount against the source admitted by Flux before it starts the job.
+Each row declares the PACT stage and mounts the checkout read-only at `/workspace`.
+The launcher checks the command against the stage and the checkout against the commit that Flux admitted.
 Capture jobs and Stage 1 use the capture image with `PYTHONPATH=/workspace`.
 `wire-shard` and `export-arm` mount the pinned Tessera producer source read-only at `/tessera-producer`.
-The launcher checks the contract digest in that source and sets `PYTHONPATH=/workspace:/tessera-producer` for these jobs.
+The launcher checks the full tree against the provisioned manifest and verifies the contract digest.
+It sets `PYTHONPATH=/workspace:/tessera-producer` for these jobs.
 Stage 2 and Stage 4 mount the pinned contract file read-only at `/run/prismaquant/tessera_runtime_contract.json`.
 They use the serving image's Python package and native extensions, with `PYTHONPATH=/workspace` and `TESSERA_SERVE_MODE=resident`.
-They check the file digest and select qualified cells for the exact image from those bytes.
-For cells with a serving code stamp, they check the installed source digest and the commit recorded in the image.
+They check the file digest and require qualified cells for the exact image whose evidence admits them.
+For cells with a serving code stamp, they check the installed source digest and require a matching `/opt/tessera/commit` marker.
 Without a code stamp, they require the installed contract and `TESSERA_GIT` to match the tracked pin.
-The Stage 2 scope carries the measured serving commit and any source digest into pricing and served validation.
+Stage 2 checks the runtime identity before it publishes the receipt pin. Pricing and Stage 5 check the same identity against the priced image.
+Pricing and served validation use only launches from cells whose evidence admits them.
 Stage 3 solves the caps in order in one process. The campaign invokes the mounted
 `tools.pact_runtime_*` commands for vLLM measurements, rank-local wire cuts, routed
 scale reductions and launch checks. Each adapter returns the SHA-256 of its complete request.
@@ -30851,7 +30853,7 @@ checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
 digests (#5807). The fill reads and hashes the shards through an open checkpoint
 snapshot. It refuses a symlink at the checkpoint root or a weight manifest
-that differs from the shard bytes. The pinned Tessera commit `304bcd59` omits this field in
+that differs from the shard bytes. The pinned Tessera commit `d983ef2dc` omits this field in
 `tools/tessera_route_census.py`. A real census can close `route.census` after
 the producer change in RobTand/tessera#2440 and a PrismaQuant pin update.
 Open the shipcard before the census run so both snapshots include its weight

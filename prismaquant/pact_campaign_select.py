@@ -43,9 +43,9 @@ def uniform_control_standing(served_formats, allowed_formats, *, historical, nam
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
     from .pact_campaign_gold import matches_serving_scope
-    from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, read_tensors, require, write
+    from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, write
 
-    from .pact_campaign_io import recorded_wave2c, require_spark_host
+    from .pact_campaign_io import recorded_wave2c, recorded_wave2c_runtime, require_campaign_runtime, require_spark_host
     if spec.get("fill_control") is not None:
         require_spark_host()
     historical = recorded_wave2c(replay_recipe) and {k:v for k,v in spec.items() if k not in ("prices", "frontier_summary")} == (
@@ -59,6 +59,14 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             and priced["schedule"]["sha256"] == solved["inputs"]["schedule"]["sha256"], "different price schedule")
     receipt_ref = priced["inputs"]["receipt"]
     price_root = Path(priced["input_directory"])
+    image = priced["inputs"]["image"]
+    contract_ref = priced["inputs"]["runtime_contract"]
+    if historical:
+        require((image, contract_ref) == (replay_recipe["price"]["image"], replay_recipe["price"]["runtime_contract"]),
+                "different recorded runtime image or contract")
+    require_campaign_runtime(scope.tessera_commit, scope.contract_sha256, scope.serving_source_sha256,
+                             scope.runtime_image_digest, image=image, contract_raw=pinned_bytes(price_root, contract_ref),
+                             recorded_runtime=recorded_wave2c_runtime(replay_recipe) if historical else None)
     receipt_root = pin(price_root, receipt_ref).path.parent
     evidence = read_pin(price_root, receipt_ref)["evidence"]
     teacher = read_pin(base, spec["teacher"])

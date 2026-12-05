@@ -44,6 +44,11 @@ def recorded_wave2c(recipe):
     return recipe is not None and codec.sha256(recipe) == "49ea32527ed6e5430e93580fee481424d5167f516aecb3c0cc6cd2554427c545"
 
 
+def recorded_wave2c_runtime(recipe):
+    ref = recipe["price"]["runtime_contract"]
+    return Path(ref["path"]).parents[3].name, ref["sha256"]
+
+
 def pin(root, record):
     return PinnedFile(root / record["path"], record["sha256"])
 
@@ -211,10 +216,14 @@ def pinned_campaign_contract(raw):
     return campaign_json(raw)
 
 
-def qualified_image_cells(contract, image):
-    return [cell for cell in contract.get("lane_eligibility", {}).get("cells", [])
-            if cell["qualification"] == "device_qualified" and cell["requires_plugin"] == "tessera"
-            and cell["runtime"]["image"] == image]
+def evidence_admitted_cells(contract, *, table=None):
+    from .tessera_runtime_contract import RuntimeContractSnapshot, cell_evidence_admits
+
+    if table is None:
+        table = RuntimeContractSnapshot.from_bytes(codec.encoded(dict(contract)), "PACT runtime contract").eligibility
+    admitted = {cell.id for cell in table.cells if cell.qualification == "device_qualified"
+                and cell.requires_plugin == "tessera" and cell_evidence_admits(cell)[0]}
+    return [cell for cell in contract.get("lane_eligibility", {}).get("cells", []) if cell["id"] in admitted]
 
 
 def serving_cell_code(cells):
@@ -230,22 +239,59 @@ def serving_cell_code(cells):
     return codes.pop()
 
 
+def require_campaign_runtime(commit, digest, source, image_digest, *, image=None, contract_raw=None,
+                             recorded_runtime=None, require_installed=False):
+    from .tessera_runtime_contract import RuntimeContractSnapshot, installed_runtime_snapshot
+    from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
+
+    snapshot = (installed_runtime_snapshot() if contract_raw is None
+                else RuntimeContractSnapshot.from_bytes(contract_raw, "PACT runtime contract"))
+    if recorded_runtime is None:
+        if require_installed:
+            require_pinned_tessera_runtime()
+        pinned_commit = snapshot.require_exact_pin().commit
+    else:
+        pinned_commit, pinned_digest = recorded_runtime
+        require(snapshot.sha256 == pinned_digest, "different recorded runtime contract")
+        if require_installed:
+            require(installed_runtime_snapshot().sha256 == pinned_digest, "installed runtime contract differs")
+    require(digest == snapshot.sha256, "measured runtime contract differs from the pinned contract")
+    table = snapshot.eligibility
+    contract = campaign_json(snapshot.raw)
+    cells = evidence_admitted_cells(contract, table=table)
+    if image is None:
+        images = {c["runtime"]["image"] for c in cells if c["runtime"]["image"].endswith("@" + image_digest)}
+        require(len(images) == 1, "measured image does not identify one qualified Tessera image")
+        image = images.pop()
+    require(image.endswith("@" + image_digest), "measured runtime image differs from the priced image")
+    matched = [c for c in cells if c["runtime"]["image"] == image]
+    require(matched, "serving image has no qualified Tessera cell")
+    cell_commit, cell_source = serving_cell_code(matched)
+    require((commit, source or "") == (cell_commit or pinned_commit, cell_source),
+            "measured Tessera serving code differs from the qualified cells")
+    return table, cells, contract
+
+
 def qualified_image(plan, image, *, contract=None):
     from tessera.export_serving import construction_entry
-    from .tessera_contract_resource import contract_resource_path
+    from .tessera_runtime_contract import contract_path
 
     if contract is None:
-        contract = pinned_campaign_contract(contract_resource_path().read_bytes())
+        contract = pinned_campaign_contract(contract_path().read_bytes())
     census = construction_entry(plan["architectures"], contract)
     mismatch = "serving image differs from the construction census"
     require(census, mismatch)
-    cells = qualified_image_cells(contract, image)
+    admitted = evidence_admitted_cells(contract)
+    cells = [cell for cell in admitted if cell["runtime"]["image"] == image]
     require(cells, "serving image has no qualified Tessera cell")
     source = census["runtime"]
+    image_id = source.get("image_id")
+    if source["image"] == image or (image_id and image.endswith("@" + image_id)):
+        return cells
     vllm, build = source.get("vllm"), source.get("kernel_build")
-    require(source["image"] == image or (vllm and all(
-        runtime.get("vllm") == vllm and (build is None or runtime.get("kernel_build") == build)
-        for runtime in (cell["runtime"] for cell in cells))), mismatch)
+    images = {runtime["image"] for runtime in (cell["runtime"] for cell in admitted)
+              if vllm and runtime.get("vllm") == vllm and (build is None or runtime.get("kernel_build") == build)}
+    require(images == {image}, mismatch)
     return cells
 
 

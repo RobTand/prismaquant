@@ -4290,14 +4290,15 @@ def parse_runtime_scope(payload: Any, where: str, *, require_versions: bool = Fa
     _require_keys(payload, where, required=required,
                   optional={"kernel_build", "graph_mode", "exact_image_only", *RUNTIME_CODE_KEYS})
     marked = tuple(payload.get(record_fields.MUST_UNDERSTAND, ()))
-    if marked and (marked != ("exact_image_only",) or "exact_image_only" not in payload):
+    if any(field not in payload for field in marked):
         raise LaneEligibilityError(
-            f"{where}.must_understand must name a present, understood image policy field")
+            f"{where}.must_understand must name present runtime fields")
     exact = payload.get("exact_image_only", False)
     if not isinstance(exact, bool):
         raise LaneEligibilityError(f"{where}.exact_image_only must be a boolean")
-    if exact and not marked:
+    if exact and "exact_image_only" not in marked:
         raise LaneEligibilityError(f"{where}.must_understand must include exact_image_only when true")
+    parse_kernel_build(payload, where)
     if payload.get("graph_mode", "none") not in TESSERA_GRAPH_MODES:
         raise LaneEligibilityError(f"{where}.graph_mode must be none or full_replay")
     image = payload["image"]

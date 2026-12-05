@@ -25,17 +25,11 @@ def kl_chunk_rows(token_count):
 
 @lru_cache(maxsize=4)
 def kl_runtime_eligibility(commit, sha256, image, source, contract_raw):
-    from .tessera_runtime_contract import RuntimeContractSnapshot, installed_runtime_snapshot
-    from .pact_campaign_io import qualified_image_cells, serving_cell_code
+    from .pact_campaign_io import require_campaign_runtime
 
-    snapshot = (installed_runtime_snapshot() if contract_raw is None
-                else RuntimeContractSnapshot.from_bytes(contract_raw, "PACT serving contract"))
-    pin = snapshot.require_exact_pin()
-    cells = qualified_image_cells(campaign_json(snapshot.raw), image)
-    cell_commit, cell_source = serving_cell_code(cells) if cells else ("", "")
-    require((commit, sha256, source or "") == (cell_commit or pin.commit, snapshot.sha256, cell_source),
-            "KL head runtime differs from the pinned contract")
-    return snapshot.eligibility
+    table, _, _ = require_campaign_runtime(commit, sha256, source, image.rpartition("@")[2],
+                                           image=image, contract_raw=contract_raw)
+    return table
 
 
 def kl_head_cell_matches(table, op, record, m, *, image, execution_mode, serving_source_sha256=None):

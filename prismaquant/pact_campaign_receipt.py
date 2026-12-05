@@ -8,6 +8,7 @@ from statistics import mean, stdev
 from .commingling_receipt import ComminglingScope, load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import campaign_label, campaign_json, fit_placements, placement_layout, pin, read_pin, require, write
+from .pact_campaign_io import require_campaign_runtime
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
 
@@ -332,6 +333,8 @@ def assemble_stage2(spec, base, output):
         require(expected[field] == measured[field], f"requested {field} differs from measurement")
     scope = expected | measured
     parsed=ComminglingScope.parse(scope)
+    require_campaign_runtime(parsed.tessera_commit, parsed.contract_sha256, parsed.serving_source_sha256,
+                             parsed.runtime_image_digest, image=spec.get("image"))
     evidence["resident_tensors"]=write(output,"backings.json",codec.encoded(dict(scope_sha256=parsed.digest(),
                                      modules={k:v["modules"] for k,v in operators.items()},backings=backings)))
     def pooled(cases):

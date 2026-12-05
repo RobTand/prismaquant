@@ -41,9 +41,10 @@ def _lanes(payload):
     {"exact_image_only": True, "must_understand": ["exact_image_only", 1]},
     {"exact_image_only": True, "must_understand": ["exact_image_only", ""]},
     {"exact_image_only": True, "must_understand": ["exact_image_only", "exact_image_only"]},
-    {"exact_image_only": True, "must_understand": ["exact_image_only", "image"]},
+    {"exact_image_only": True, "must_understand": ["image"]},
     {"exact_image_only": True, "must_understand": ["exact_image_only", "future_policy"]},
     {"must_understand": ["exact_image_only"]},
+    {"must_understand": ["unknown"]},
     {"exact_image_only": "true", "must_understand": ["exact_image_only"]},
 ])
 def test_runtime_image_policy_refuses_invalid_fields(payload, policy):
@@ -52,10 +53,13 @@ def test_runtime_image_policy_refuses_invalid_fields(payload, policy):
         _lanes(payload)
 
 
-@pytest.mark.parametrize("exact", [False, True])
-def test_runtime_image_policy_round_trips(payload, exact):
+@pytest.mark.parametrize(("exact", "fields"), [
+    (False, ["exact_image_only"]), (True, ["exact_image_only"]),
+    (False, ["image"]), (True, ["image", "exact_image_only"]),
+])
+def test_runtime_image_policy_round_trips(payload, exact, fields):
     row = payload["lane_eligibility"]["cells"][0]
-    policy = {"exact_image_only": exact, "must_understand": ["exact_image_only"]}
+    policy = {"exact_image_only": exact, "must_understand": fields}
     row["runtime"].update(policy)
     cell = _lanes(payload).cells[0]
     for key, value in policy.items():
@@ -66,6 +70,12 @@ def test_runtime_image_policy_round_trips(payload, exact):
     projection = next(item for item in answer if item[0] == cell.id)
     scope = next(value for value in projection if isinstance(value, dict) and "image" in value)
     assert {key: scope[key] for key in policy} == policy
+
+
+def test_runtime_scope_refuses_invalid_kernel_build(payload):
+    scope = payload["lane_eligibility"]["cells"][0]["runtime"]
+    with pytest.raises(lane.LaneEligibilityError, match="kernel_build"):
+        lane.parse_runtime_scope(scope | {"kernel_build": 42}, "runtime")
 
 
 @pytest.mark.parametrize("first_exact,second_exact", [(True, True), (True, False), (False, True)])
