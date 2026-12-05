@@ -774,8 +774,22 @@ class RoutedClassAdditiveModel:
         check.require(bounds[1] <= len(domains[0]) * len(domains[1]), "unreachable class count")
         d["class_overhead_ticks"] = _controls(d["class_overhead_ticks"], range(bounds[0], bounds[1]+1),
                                               d["lane"], 1 if bounds[0] == 1 and uniform is not False else None)
-        min_routed = d["reference_ticks"] + sum(min(t.delta_ticks for t in d[field].values())
-                                                for field in ("w13_deltas", "w2_deltas", "class_overhead_ticks"))
+        reachable_ks = [k for k in range(bounds[0], bounds[1] + 1) if uniform is None or uniform == (k == 1)]
+        check.require(reachable_ks, "no reachable routed class count for launch pair")
+        sorted_weights = sorted(weights)
+        total_weight = sum(sorted_weights)
+        pair_deltas = sorted(w13.delta_ticks + w2.delta_ticks
+                             for w13 in d["w13_deltas"].values() for w2 in d["w2_deltas"].values())
+        min_routed = min(
+            d["reference_ticks"]
+            + round(Fraction(
+                sum(sorted_weights[k - 1:]) * pair_deltas[0]
+                + sum(sorted_weights[j] * pair_deltas[k - 1 - j] for j in range(k - 1)),
+                total_weight,
+            ))
+            + d["class_overhead_ticks"][k].delta_ticks
+            for k in reachable_ks
+        )
         check.require(min_routed >= 0, "negative routed time")
         check.require(not scope.phases[d["phase"]].single_token_decode or min_routed > 0,
                       f"{d['phase']}: isolated decode timing must be positive")

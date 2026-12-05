@@ -306,6 +306,12 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
         uses.append(((key, module), op))
         coverage.require(len(binding.members) == len(op.role_order) and set(binding.members) <= option.assignment.keys(),
                          f"{key}: assignment does not bind its role order")
+        if option.time_source != "isolated":
+            coverage.require(
+                all(role_names_match(m, r, op.structure, module=module)
+                    for m, r in zip(binding.members, op.role_order)),
+                f"{key}: mixed operator member order differs",
+            )
         rungs = []
         for member in binding.members:
             fmt = option.assignment[member]
@@ -323,10 +329,6 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
         if receipt.inventory_basis == "resident_tensors" and (other_rungs or modeled or mixed):
             coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
                              and len(binding.members) == len(option.assignment), f"{key}: full census does not cover {rungs}")
-            if tuple(binding.members) != op.role_order:
-                coverage.require(all(role_names_match(m, r, op.structure, module=module)
-                                     for m, r in zip(binding.members, op.role_order)),
-                                 f"{key}: mixed operator member order differs")
             try:
                 if (key, module) not in inventory.censuses:
                     inventory.censuses[key, module] = UniformCensuses(receipt, binding)

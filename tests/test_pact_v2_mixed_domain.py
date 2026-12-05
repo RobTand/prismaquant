@@ -685,6 +685,24 @@ def test_routed_holdout_and_histogram_expert_roster(tmp_path):
     )
     with pytest.raises(ValueError, match="class held-out"):
         RoutedClassAdditiveModel.parse(idle_independent, replace(receipt.scope, routing_histogram={"0/0": 2, "0/1": 0}), receipt.evidence)
+    # Routed minimum runtime must evaluate reachable class counts rather than summing incompatible minima.
+    tight = model | dict(
+        routing_histogram=[1, 2],
+        class_count_bounds=[1, 2],
+        class_overhead_ticks=controls(lane, [(1, 0), (2, -10)]),
+        w13_deltas=controls(lane, [(768, 0), (1024, -50)]),
+        w2_deltas=controls(lane, [(768, 0), (1024, -40)]),
+        held_out=[trial(lane, [1024, 1024, 1024, 768], 27)],
+    )
+    tight_scope = replace(receipt.scope, routing_histogram={"0/0": 1, "0/1": 2})
+    parsed_tight = RoutedClassAdditiveModel.parse(tight, tight_scope, receipt.evidence)
+    assert parsed_tight.ticks_for([(1024, 1024), (1024, 1024)], lane=tuple(lane)) == 10
+    assert parsed_tight.ticks_for([(1024, 768), (1024, 1024)], lane=tuple(lane)) == 13
+    with pytest.raises(ValueError, match="decode timing must be positive"):
+        RoutedClassAdditiveModel.parse(
+            tight | dict(reference_ticks=90, held_out=[trial(lane, [1024, 1024, 1024, 768], 17)]),
+            tight_scope, receipt.evidence,
+        )
 
 
 def test_same_window_operator_binds_uniform_and_class_lane(tmp_path):
@@ -834,6 +852,31 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
     assert refused_split["status"] == "coverage_error" and "decode timing must be positive" in refused_split["first_refusal"]
     infeasible_split = one_block(tmp_path, split_ref.read_json(), replace(split_opt, phase_ms={D: "1"})).run(caps=WorkloadCaps(None, None, None, 0))
     assert infeasible_split["status"] == "infeasible"
+    # Split-reader measured_whole_tuple must also reject swapped members and foreign-layer role_order.
+    swapped_split = replace(
+        split_opt, assignment={"gate": BF + "_R1088", "up": BF + "_R1024"}, phase_ms={D: "1"},
+        operators=(OperatorUse("r0", "m0", ("up",)), OperatorUse("r1", "m1", ("gate",))),
+    )
+    refused_swap = one_block(tmp_path, split_ref.read_json(), swapped_split).run(caps=WorkloadCaps(None, (21,), None, 1))
+    assert refused_swap["status"] == "coverage_error" and "member order differs" in refused_swap["first_refusal"]
+    foreign_split_raw = dict(split_raw)
+    foreign_split_raw["scope"] = dict(split_raw["scope"], operators={
+        "r0": dict(split_raw["scope"]["operators"]["r0"], modules=["model.layers.0.mlp.gate_proj"], role_order=["model.layers.1.mlp.gate_proj"]),
+        "r1": dict(split_raw["scope"]["operators"]["r1"], modules=["model.layers.0.mlp.up_proj"], role_order=["model.layers.1.mlp.up_proj"]),
+    })
+    foreign_split_raw["resident_inventory"] = [
+        backing("r0", "model.layers.0.mlp.gate_proj", "w", 10),
+        backing("r1", "model.layers.0.mlp.up_proj", "w", 11),
+    ]
+    _, foreign_split_ref = seal(tmp_path, foreign_split_raw)
+    foreign_opt = BlockOption(
+        {"model.layers.0.mlp.gate_proj": BF + "_R1024", "model.layers.0.mlp.up_proj": BF + "_R1088"}, 0, 20, {D: "1"},
+        (OperatorUse("r0", "model.layers.0.mlp.gate_proj", ("model.layers.0.mlp.gate_proj",)),
+         OperatorUse("r1", "model.layers.0.mlp.up_proj", ("model.layers.0.mlp.up_proj",))),
+        (21,), (0,), (0,), time_source="measured_whole_tuple",
+    )
+    refused_foreign_split = one_block(tmp_path, foreign_split_ref.read_json(), foreign_opt).run(caps=WorkloadCaps(None, (21,), None, 1))
+    assert refused_foreign_split["status"] == "coverage_error" and "member order differs" in refused_foreign_split["first_refusal"]
     for reference in (times | {(D,use.operator):20}, {k:v for k,v in times.items() if k != (D,use.operator)}):
         with pytest.raises(ValueError, match="reference timing"):
             build_physical_schedule(topo, receipt, tied, frames, reference, **kwargs)
