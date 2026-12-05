@@ -118,16 +118,17 @@ reference counts to match the complete census and all its unit names.
 A Hessian reference can commit a subset of the matrices. The complete
 count check still rejects a zero count with `GrammarError`.
 
-The proposed Tessera v83 contract requires integer counts greater than or
-equal to zero. A zero count requires `max_abs == 0.0`, an input tensor of
-shape `(0, cols)`, and `not torch.any(H)`. PrismaQuant permits these entries
-only for experts with zero routes in the authenticated fit trace. The
-capture manifest binds those expert names in `unrouted_experts`.
+The proposed Tessera v83 reader checks that each reference and census count
+has type `int` and is at least zero before it compares the two maps. A zero
+count requires `max_abs == 0.0` in the census and disk payload, and an input
+tensor with shape `[0, cols]`. Disk and resident Grams must contain only
+positive zero, with every bit zero. The first resident read also checks the
+disk payload.
 
-The end-to-end test applies the census and payload rules to the Tessera
-reader in memory. It accepts a zero Gram with an empty activation prefix
-and refuses a zero count with a nonzero maximum or Gram. The regularizer
-maps a valid zero Gram to `(1 + sigma_reg) * I`.
+PrismaQuant permits these entries only for experts with zero routes in the
+authenticated fit trace. The manifest binds their names in `unrouted_experts`.
+The test applies the v83 checks to the pinned reader in memory. The
+regularizer maps a valid zero Gram to `(1 + sigma_reg) * I`.
 
 The `shared-inputs-bounded-v1` autoscaler requires positive counts for its
 shared capture groups. The PACT fit reference uses the resident capture

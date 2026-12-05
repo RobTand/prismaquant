@@ -68,7 +68,7 @@ def _verified_policy():
                 max_buffer_bytes=1024**2, max_scratch_bytes=1024**2)
 
 
-@pytest.mark.parametrize('case', ['dense', 'routed', 'max', 'gram', 'inputs'])
+@pytest.mark.parametrize('case', ['dense', 'dense_index', 'routed', 'max', 'gram', 'inputs'])
 def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path, case):
     from prismaquant.activation_cache_io import write_activation_cache_entry
 
@@ -76,7 +76,8 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
     source.mkdir()
     (source/'config.json').write_text('{}')
     (source/'model.safetensors').write_bytes(b'fixture')
-    name = 'lm_head' if case == 'dense' else 'model.layers.0.mlp.experts.3.down_proj'
+    name = {'dense': 'lm_head', 'dense_index': 'model.decoder.layers.0.fc1'}.get(
+        case, 'model.layers.0.mlp.experts.6.gate_proj')
     maximum = 7.0 if case == 'max' else 0.0
     x = torch.empty((0, 1 if case == 'inputs' else 2))
     h = torch.eye(2) if case == 'gram' else torch.zeros(2, 2)
@@ -94,7 +95,8 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
     if case == 'routed':
         assert publish()['path'] == str(manifest)
     else:
-        reason = {'dense':'declared unrouted expert', 'inputs':'tensor geometry'}.get(case, 'nonzero statistics')
+        reason = {'dense':'declared unrouted expert', 'dense_index':'invalid unrouted expert scope',
+                  'inputs':'tensor geometry'}.get(case, 'nonzero statistics')
         with pytest.raises(RuntimeError, match=reason):
             publish()
         assert not manifest.exists()

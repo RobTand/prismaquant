@@ -40,7 +40,10 @@ class TinyFitTeacher(torch.nn.Module):
         self.calls = 0
         self.model = torch.nn.Module()
         body = self.model.language_model = torch.nn.Module()
-        body.layers = torch.nn.ModuleList([TinyPackedStack(), TinyPackedStack()])
+        body.layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+        for layer in body.layers:
+            layer.mlp = torch.nn.Module()
+            layer.mlp.experts = TinyPackedStack()
         self.lm_head = torch.nn.Linear(2, 2, bias=False, device="meta")
         self.lm_head.weight = torch.nn.Parameter(torch.eye(2))
         body.dense = torch.nn.Linear(2, 2, bias=False, device="meta")
@@ -55,8 +58,8 @@ class TinyFitTeacher(torch.nn.Module):
         routes = (ids % 2).unsqueeze(-1)
         body = self.model.language_model
         x = body.dense(torch.stack([ids, torch.ones_like(ids)], dim=-1).float())
-        for stack in body.layers:
-            x = stack(x, routes, torch.ones_like(routes).float())
+        for layer in body.layers:
+            x = layer.mlp.experts(x, routes, torch.ones_like(routes).float())
         return self.lm_head(x)
 
 
@@ -103,7 +106,7 @@ def fit_fixture(tmp_path, monkeypatch, case, width):
     keys = {"model.dense": "model.language_model.dense.weight", "lm_head": "lm_head.weight"}
     routes, units, stacks = {}, {}, {}
     for layer in range(2):
-        stack = f"model.layers.{layer}"
+        stack = f"model.layers.{layer}.mlp.experts"
         members = []
         for expert in range(2):
             for role in ("gate_proj", "up_proj", "down_proj"):
@@ -169,7 +172,7 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
         for expert in range(2):
             selected = 3**layer * x[fit.flatten() % 2 == expert]
             for role, factor in (("gate_proj", 1), ("up_proj", 1), ("down_proj", 3)):
-                rows[f"model.language_model.layers.{layer}.{expert}.{role}"] = selected * factor
+                rows[f"model.language_model.layers.{layer}.mlp.experts.{expert}.{role}"] = selected * factor
     expected = {k: sum(torch.outer(row, row) for row in data) for k, data in rows.items()}
     # Use the authenticated open file directly on fleet hosts. Tessera normally reopens it through procfs for mmap.
     load = load_hessian_descriptors(monkeypatch)
@@ -219,8 +222,8 @@ def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reaso
         def bypass_dense(input_ids, use_cache):
             routes = (input_ids.flatten() % 2).unsqueeze(-1)
             x = torch.ones((input_ids.numel(), 2))
-            for stack in teacher.model.language_model.layers:
-                x = stack(x, routes, torch.ones_like(routes).float())
+            for layer in teacher.model.language_model.layers:
+                x = layer.mlp.experts(x, routes, torch.ones_like(routes).float())
             return teacher.lm_head(x)
         monkeypatch.setattr(teacher, "forward", bypass_dense)
     if case == "source":
@@ -230,24 +233,37 @@ def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reaso
         monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=0))
     if case == "corrupt":
         (tmp_path / "model/model.safetensors").write_bytes(save({k: v+1 for k, v in teacher.state_dict().items()}))
+    trace = []
     if case == "publish":
-        rename, opened = Path.rename, stage.cache.open_hessian_reference
+        rename, fsync, opened = Path.rename, os.fsync, stage.cache.open_hessian_reference
         def before_rename(src, dst):
             if dst == out:
                 for name in ("inputs", "census.json", "capture_manifest.json", "hessians.json",
                              "hessian_capture.references.json", "hessian_capture.pin.json"):
                     assert (src / name).exists()
-            return rename(src, dst)
+            moved = rename(src, dst)
+            if dst == out:
+                trace.append("publish")
+            if src == out:
+                trace.append("rollback")
+            return moved
+        def sync(fd):
+            fsync(fd)
+            if os.path.samestat(os.fstat(fd), tmp_path.stat()):
+                trace.append("parent fsync")
         def post_publish(path):
             if path.parent == out:
                 raise ValueError("publish fault")
             return opened(path)
         monkeypatch.setattr(Path, "rename", before_rename)
+        monkeypatch.setattr(os, "fsync", sync)
         monkeypatch.setattr(stage.cache, "open_hessian_reference", post_publish)
     with pytest.raises(SystemExit) as err:
         pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
     assert err.value.code == 2 and reason in capsys.readouterr().err
     assert not out.exists()
+    if case == "publish":
+        assert trace == ["publish", "parent fsync", "rollback", "parent fsync"]
     if case in ("corrupt", "disk"):
         assert teacher.calls == 0
 
@@ -256,6 +272,8 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
     from tessera import hessian_capture
     from tessera.errors import GrammarError
     from tessera.compensate import regularize_hessian
+    from tessera.export import ActivationSource
+    from prismaquant.tessera_reuse_authority import CANONICAL_CAPTURE
 
     fit_fixture(tmp_path, monkeypatch, "zero", 2)
     out = tmp_path / "out"
@@ -281,33 +299,98 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(stage.cache, "write_hessian_reference", write_reference)
     import inspect
     import textwrap
-    def patch_reader(method, *changes):
-        source = textwrap.dedent(inspect.getsource(getattr(hessian_capture.ReferenceHessians, method)))
-        for old, new in changes:
-            assert source.count(old) == 1
-            source = source.replace(old, new)
-        namespace = {}
-        exec(source, vars(hessian_capture), namespace)
-        monkeypatch.setattr(hessian_capture.ReferenceHessians, method, namespace[method])
+    def patch_reader(*patches):
+        import struct
+        import torch
 
-    patch_reader("_validate",
-        ("_positive(n) for n in p['counts'].values()", "type(n) is int and n >= 0 for n in p['counts'].values()"),
+        def zero_max_abs(value):
+            if type(value) is int:
+                return value == 0
+            return (type(value) is float and
+                    struct.unpack(">Q", struct.pack(">d", value))[0] & 0x7FFFFFFFFFFFFFFF == 0)
+
+        class RoundedZero(float):
+            pass
+
+        def census_float(token):
+            value = float(token)
+            if zero_max_abs(value) and any(d in "123456789" for d in token.lower().partition("e")[0]):
+                return RoundedZero(value)
+            return value
+
+        def require_zero_gram(gram, message):
+            if bool(torch.any(gram.resolve_neg().view(torch.int32))):
+                raise hessian_capture.GrammarError(message)
+
+        globals_ = vars(hessian_capture) | dict(zero_max_abs=zero_max_abs, census_float=census_float,
+                                               require_zero_gram=require_zero_gram)
+        for method, *changes in patches:
+            source = textwrap.dedent(inspect.getsource(getattr(hessian_capture.ReferenceHessians, method)))
+            for old, new in changes:
+                assert source.count(old) == 1
+                source = source.replace(old, new)
+            namespace = {}
+            exec(source, globals_, namespace)
+            monkeypatch.setattr(hessian_capture.ReferenceHessians, method, namespace[method])
+
+    patch_reader(
+        ("__init__", ("p['census']['sha256'])", "p['census']['sha256'], parse_float=census_float)")),
+        ("_metadata", ("cap, expected=None):", "cap, expected=None, *, parse_float=None):"),
+         ("object_pairs_hook=_pairs)", "object_pairs_hook=_pairs, parse_float=parse_float)")),
+        ("_validate",
+        ("p['counts'] != census.get('counts') or",
+         "not isinstance(census.get('counts'), dict) or\n"
+         "            not all(type(n) is int and n >= 0\n"
+         "                    for counts in (p['counts'], census['counts']) for n in counts.values()) or\n"
+         "            p['counts'] != census['counts'] or"),
+        ("            not all(_positive(n) for n in p['counts'].values()) or\n", ""),
         ("    provenance = p['provenance']", "    for name, count in p['counts'].items():\n"
-         "        if count == 0 and census['max_abs'][name] != 0.0:\n"
-         "            raise GrammarError('nonzero census maximum at zero count')\n    provenance = p['provenance']"))
-    patch_reader("_read_and_verify", ("            # Detach the returned H",
-        "            if count == 0 and (payload['max_abs'] != 0.0 or X.shape != (0, columns) or H.any()):\n"
-        "                raise GrammarError('nonzero capture statistics at zero count')\n"
-        "            # Detach the returned H"))
+         "        if count == 0 and not zero_max_abs(census['max_abs'][name]):\n"
+         "            raise GrammarError('nonzero census maximum at zero count')\n    provenance = p['provenance']")))
+    patch_reader(
+        ("_read_and_verify", ("        if self._resident is not None:",
+         "        resident = self._resident is not None\n"
+         "        count = self._document['counts'][name]\n"
+         "        if resident and (count > 0 or name in self._verified):"),
+         ("payload['max_abs'] != self._census['max_abs'][name] or\n"
+          "                    not math.isfinite(float(payload['max_abs']))",
+          "(not zero_max_abs(payload['max_abs']) if count == 0 else\n"
+          "                     payload['max_abs'] != self._census['max_abs'][name] or\n"
+          "                     not math.isfinite(float(payload['max_abs'])))"),
+         ("            # Detach the returned H",
+          "            if count == 0:\n"
+          "                require_zero_gram(H, 'nonzero capture statistics at zero count')\n"
+          "            # Detach the returned H"),
+         ("            return result, expected['sha256']",
+          "            if resident:\n"
+          "                return self._resident_unit(name, expected), None\n"
+          "            return result, expected['sha256']")),
+        ("_resident_unit", ("    if name not in self._resident_finite:",
+         "    if self._document['counts'][name] == 0:\n"
+         "        require_zero_gram(H, 'resident Hessian must contain only +0.0 at zero count')\n"
+         "    elif name not in self._resident_finite:")))
     pact_campaign.main(argv)
     census = campaign_json((out / "census.json").read_bytes())
     manifest = campaign_json((out / "capture_manifest.json").read_bytes())
-    zeros = {f"model.language_model.layers.{layer}.1.{role}" for layer in range(2)
+    zeros = {f"model.language_model.layers.{layer}.mlp.experts.1.{role}" for layer in range(2)
              for role in ("gate_proj", "up_proj", "down_proj")}
     assert {name for name, count in census["counts"].items() if count == 0} == zeros
     assert manifest["identity"]["unrouted_experts"] == sorted(zeros)
+    zero = min(zeros)
+    ref = out / "hessian_capture.references.json"
+    descriptor = campaign_json(ref.read_bytes())
+    for value in (False, 0.0):
+        counts = census["counts"] | {zero: value}
+        suffix = type(value).__name__ + ".json"
+        bad_census = write(out, "invalid-census-" + suffix, codec.encoded(census | dict(counts=counts)))
+        identity = manifest["identity"] | dict(census_sha256=bad_census["sha256"])
+        bad_manifest = write(out, "invalid-manifest-" + suffix, codec.encoded(manifest | dict(identity=identity)))
+        with pytest.raises(GrammarError, match="counts/roster differ"):
+            write_reference(out / "invalid-reference.json", descriptor | dict(
+                census=dict(path=str(out / bad_census["path"]), sha256=bad_census["sha256"]),
+                canonical_capture=dict(path=str(out / bad_manifest["path"]), sha256=bad_manifest["sha256"])))
     load = load_hessian_descriptors(monkeypatch)
-    with stage.cache.open_hessian_reference(out / "hessian_capture.references.json") as owner:
+    with stage.cache.open_hessian_reference(ref) as owner:
         for name in zeros:
             path = out / manifest["entries"][name]["path"]
             payload = load(path, weights_only=True)
@@ -316,6 +399,17 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
             assert torch.equal(h, torch.zeros(2, 2)) and payload["max_abs"] == 0.0
             assert torch.equal(owner[name], h)
             assert torch.equal(regularize_hessian(h, count=owner.counts[name]), 1.025 * torch.eye(2))
+        resident = {name: owner[name] for name in owner}
+    for gram, valid in ((torch.zeros(2, 2), True), (torch.eye(2), False), (-torch.zeros(2, 2), False)):
+        activation = ActivationSource.from_capture(ref, canonical_capture=CANONICAL_CAPTURE,
+            refit_objective="hessian", ldlq_sigma=None, ldlq_block=2,
+            resident_hessians=resident | {zero: gram})
+        with activation.hessians:
+            if valid:
+                assert torch.equal(activation.for_unit(zero + ".weight", 2, "cpu")["refit_metric"], gram)
+            else:
+                with pytest.raises(GrammarError, match="resident Hessian must contain only"):
+                    activation.for_unit(zero + ".weight", 2, "cpu")
 
     native = stage._FitGram.host_tensors
     maximum = 7.0
@@ -337,29 +431,60 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
     pact_campaign.main(argv)
     with stage.cache.open_hessian_reference(bad / "hessian_capture.references.json") as owner:
         with pytest.raises(GrammarError, match="nonzero capture statistics"):
-            owner[min(zeros)]
+            owner[zero]
 
 
-@pytest.mark.parametrize("model_type", ["llama", "qwen3", "lfm2"])
-def test_native_layer_replay_matches_full_forward(model_type):
+@pytest.mark.parametrize("model_type, case", [
+    ("llama", "stock"), ("qwen3", "stock"), ("lfm2", "stock"),
+    ("llama", "first_pre"), ("llama", "last_post"), ("llama", "between_layers"),
+])
+def test_native_layer_replay_matches_full_forward(model_type, case):
     from transformers import AutoConfig, AutoModelForCausalLM
     from prismaquant.model_profiles import profile_from_model
 
     options = (dict(layer_types=["conv", "full_attention"], block_ff_dim=32)
                if model_type == "lfm2" else dict(intermediate_size=32, head_dim=8))
-    config = AutoConfig.for_model(model_type, vocab_size=32, hidden_size=16,
-        num_attention_heads=2, num_key_value_heads=1, num_hidden_layers=2, **options)
+    options.update(vocab_size=32, hidden_size=16, num_attention_heads=2,
+                   num_key_value_heads=1, num_hidden_layers=2)
     with torch.random.fork_rng():
         torch.manual_seed(164)
-        model = AutoModelForCausalLM.from_config(config).eval()
+        if model_type == "qwen3":
+            from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+            from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
+
+            model = Qwen3ForCausalLM(Qwen3Config(**options)).eval()
+        else:
+            model = AutoModelForCausalLM.from_config(AutoConfig.for_model(model_type, **options)).eval()
+    config = model.config
     fit = torch.tensor([[0, 2, 1], [3, 0, 1]])
     roster = {i: [({f"projection{i}": layer.self_attn.q_proj if hasattr(layer, "self_attn")
                     else layer.conv.in_proj}, None)] for i, layer in enumerate(model.model.layers)}
+    shift = torch.linspace(-0.1, 0.1, config.hidden_size)
+    if case == "first_pre":
+        model.model.layers[0].register_forward_pre_hook(lambda _, args: (args[0] + shift, *args[1:]))
+    if case == "last_post":
+        model.model.layers[-1].register_forward_hook(lambda _, args, output: output + shift)
+    if case == "between_layers":
+        class Wrapper(torch.nn.Module):
+            def forward(self, input_ids, use_cache):
+                x = self.model.embed_tokens(input_ids)
+                x = self.model.layers[0](x)
+                return self.lm_head(self.model.layers[1](x + shift))
+
+        with torch.random.fork_rng():
+            torch.manual_seed(165)
+            wrapper = Wrapper()
+            wrapper.config = config
+            wrapper.lm_head = model.lm_head
+            wrapper.model = torch.nn.Module()
+            wrapper.model.embed_tokens = model.model.embed_tokens
+            wrapper.model.layers = torch.nn.ModuleList([torch.nn.Linear(16, 16) for _ in range(2)])
+        model, roster = wrapper.eval(), {}
     roster["lm_head"] = [({"lm_head": model.lm_head}, None)]
     model.lm_head.register_forward_pre_hook(lambda _, args: (args[0] * 2,))
     guard = SimpleNamespace(check=lambda *_, **__: None)
     baseline = stage._fit_chunk(model, fit, list(roster.values()), {}, 2, guard)
-    layers = stage._fit_layers(model, profile_from_model(model), fit, roster, {}, 2, guard, 2)
+    layers = stage._fit_layers(model, profile_from_model(model), fit, roster, {}, 2, guard, len(roster))
     from unittest.mock import patch
     with patch.object(model.lm_head, "forward", side_effect=AssertionError("vocabulary logits")):
         capture = {key: gram for layer in layers for key, gram in layer.items()}
@@ -370,6 +495,7 @@ def test_native_layer_replay_matches_full_forward(model_type):
         old_h, old_x, old_maximum = baseline[key].host_tensors()
         assert torch.equal(x, old_x) and maximum == old_maximum
         assert torch.equal(h, old_h)
+    assert (stage._replay_layers(model) is not None) == (case == "stock")
 
 
 def test_qwen4_packed_gram_matches_projection_tap():
@@ -447,14 +573,17 @@ def test_fit_head_handoff_and_admission(monkeypatch, case):
         wrapper = model
     roster = {"lm_head": [({"lm_head": model.lm_head}, None)]}
     admitted = []
+    fallback = case in {"bypass", "repeat", "wrapper"}
+    assert (stage._replay_layers(wrapper) is None) == fallback
+    reservation = "before fit Hessian pass" if fallback else "before fit head Hessian"
     def check(label, *, reserve_bytes=0, reserve_device_bytes=0):
-        if label == "before fit head Hessian":
+        if label == reservation:
             if case == "denied":
                 raise ValueError("head admission denied")
             admitted.append((reserve_bytes, reserve_device_bytes))
     check.separates_cpu_and_device_reservations = case == "split"
     def observe(_, args):
-        assert admitted or case == "wrapper"
+        assert admitted
     model.lm_head.register_forward_pre_hook(observe)
     result = stage._fit_layers(wrapper, None, ids, roster, {}, 2, SimpleNamespace(check=check), 1)
     if case in {"bypass", "repeat", "width", "denied"}:
@@ -466,9 +595,7 @@ def test_fit_head_handoff_and_admission(monkeypatch, case):
         *_, head = list(result)
         gram = head[("lm_head",)]
         assert gram.count == ids.numel() and gram.hessian.nbytes == width**2 * 4
-        if case == "wrapper":
-            assert not admitted
-        elif case == "split":
+        if case == "split":
             assert admitted[0][0] >= 4 * 2 * width and admitted[0][1] >= 4 * (2 * width**2 + width * 3)
         else:
             assert admitted[0][0] >= 4 * (2 * width**2 + width * 5) and admitted[0][1] == 0

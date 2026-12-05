@@ -15,6 +15,7 @@ import os
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
+import re
 import stat
 import struct
 import threading
@@ -1938,7 +1939,7 @@ def _require_verified_entry(path, name, record, verified):
 def _unrouted_experts(identity):
     declared = identity.get('unrouted_experts', ())
     if (not isinstance(declared, (list, tuple)) or any(not isinstance(name, str) or
-            not name.rpartition('.')[0].rpartition('.')[2].isdecimal() for name in declared) or
+            not re.fullmatch(r'(?:.*\.)?experts\.[0-9]+\.[^.]+', name) for name in declared) or
             list(declared) != sorted(set(declared)) or not set(declared) <= set(identity['units'])):
         raise RuntimeError('invalid unrouted expert scope in calibration capture')
     return set(declared)

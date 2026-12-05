@@ -11,6 +11,7 @@ from shutil import disk_usage
 from unittest.mock import patch
 
 import torch
+from torch.nn.modules import module as nn_module
 from safetensors import safe_open
 from tessera.checkpoint_identity import SourceSnapshot
 from tessera.errors import GrammarError
@@ -287,9 +288,16 @@ def _replay_layers(model):
         body, layers = _get_layer_list(model)
     except RuntimeError:
         return None
-    if isinstance(layers, torch.nn.ModuleList) and len(layers) and callable(getattr(body, "embed_tokens", None)):
-        return config, head, layers
-    return None
+    if (not isinstance(layers, torch.nn.ModuleList) or not layers
+            or not callable(getattr(body, "embed_tokens", None))
+            or nn_module._global_forward_pre_hooks or nn_module._global_forward_hooks):
+        return None
+    for module in (model, body, *layers):
+        if (not type(module).__module__.startswith("transformers.models.")
+                or getattr(module.forward, "__func__", None) is not type(module).forward
+                or module._forward_pre_hooks or module._forward_hooks):
+            return None
+    return config, head, layers
 
 
 def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width):

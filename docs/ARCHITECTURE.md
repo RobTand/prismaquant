@@ -26139,7 +26139,8 @@ The source recorder hashes the checkpoint shards through the descriptors used by
 The resident loader can prefetch two layers when the capture guard admits both source windows.
 `RowEmbedding` reads independent shards on the shared I/O pool and restores the original row order.
 The stage checks the pinned row replica through the final layer. It checks every routed stack against the fit indices and weights.
-For compatible Qwen4, Qwen3, LFM2, and Llama decoders, the stage records the native layer arguments and runs each decoder layer once per fit window.
+The stage records native layer arguments for supported stock Qwen4, Qwen3, LFM2, and Llama decoders without forward hooks.
+It runs each decoder layer once per fit window.
 It passes the final hidden states through the native model tail and records the actual output-head inputs with the vocabulary projection disabled.
 Other teachers use full forwards in groups of `layers_per_pass`, which defaults to two.
 The stage reserves memory for its hidden states, Gram matrices, work buffers, and host writes.
@@ -26152,7 +26153,8 @@ The pinned Tessera reference reader refuses a zero census count.
 The shared I/O pool writes one completed group of layers while the GPU computes the next.
 Pin the resulting `hessian_capture.references.json` using `hessian_capture.pin.json` for `wire-shard` and `export-arm`.
 The wire producer checks the checkpoint file digests, fit file digest, window shape, and routed receipt and trace pins.
-The stage hashes and syncs each entry before it advises page release. It syncs the staged filesystem before the rename and the destination parent after it.
+The stage hashes and syncs each entry before it advises page release.
+It syncs the staged filesystem before publication and the destination parent after publication or rollback.
 Keep the capture directory at its published path. The reference binds its manifest and census by absolute path and digest.
 Stage 1 checks native routing against the fit trace. Stage 2 replays the appropriate split and derives the
 fit histogram from the pinned route IDs. It checks expected scope fields
