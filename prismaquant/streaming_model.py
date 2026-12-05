@@ -457,17 +457,45 @@ class _ResidentSourceDemand(NamedTuple):
     cpu_transient_bytes: int
     device_transient_bytes: int
     tensor_dtypes: dict[str, torch.dtype]
+    window_cpu_bytes: dict[str, int] | None = None
+    window_device_bytes: dict[str, int] | None = None
 
-    def admit(self, resource_check, device, remaining, label):
+    def _window_transients(self, windows):
+        if windows is None or not self.window_cpu_bytes or not self.window_device_bytes:
+            return self.cpu_transient_bytes, self.device_transient_bytes
+        selected = tuple(windows)
+        if not selected:
+            return 0, 0
+        return (
+            max(self.window_cpu_bytes[w] for w in selected),
+            max(self.window_device_bytes[w] for w in selected),
+        )
+
+    def admit(self, resource_check, device, remaining, label, *, windows=None):
         from .memory_management import reserve_allocation
 
+        cpu_transient, device_transient = self._window_transients(windows)
         if device.type == "cpu":
             reserve_allocation(resource_check, label,
-                               cpu_bytes=remaining + self.device_transient_bytes)
+                               cpu_bytes=remaining + device_transient)
         else:
             reserve_allocation(resource_check, label,
-                               cpu_bytes=self.cpu_transient_bytes,
-                               device_bytes=remaining + self.device_transient_bytes)
+                               cpu_bytes=cpu_transient,
+                               device_bytes=remaining + device_transient)
+
+    def admit_payload(self, resource_check, device, num_layers, label):
+        """Admit the worst single-window peak before head or layer materialization."""
+        if not num_layers:
+            self.admit(resource_check, device, self.final_bytes["head"], label, windows=("head",))
+            return
+        layers = tuple(str(index) for index in range(num_layers))
+        head_cpu, head_dev = self._window_transients(("head",))
+        layer_cpu, layer_dev = self._window_transients(layers)
+        head_total = self.final_bytes["head"]
+        all_total = sum(self.final_bytes.values())
+        if head_cpu > layer_cpu or head_total + head_dev > all_total + layer_dev:
+            self.admit(resource_check, device, head_total, label, windows=("head",))
+        self.admit(resource_check, device, all_total, label, windows=layers)
 
 
 def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
@@ -523,6 +551,8 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
         return total
 
     cpu_peak = device_peak = 0
+    window_cpu = {}
+    window_device = {}
     for window, prefixes in windows.items():
         selected = select_source_tensors(weight_shard, weight_ckpt, prefixes)
         weights = [(shard, key) for shard, pairs in selected.items()
@@ -543,9 +573,13 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
                     f"{name}: source shape {tuple(tensor.shape)} != configured shape {expected}")
         del geometry
         width = expanded[window]
-        cpu_peak = max(cpu_peak, 2 * raw + 2 * width + 2 * scale)
-        device_peak = max(device_peak, 2 * raw + 5 * width + 2 * scale)
-    return _ResidentSourceDemand(final, cpu_peak, device_peak, plan)
+        win_cpu = 2 * raw + 2 * width + 2 * scale
+        win_dev = 2 * raw + 5 * width + 2 * scale
+        window_cpu[window] = win_cpu
+        window_device[window] = win_dev
+        cpu_peak = max(cpu_peak, win_cpu)
+        device_peak = max(device_peak, win_dev)
+    return _ResidentSourceDemand(final, cpu_peak, device_peak, plan, window_cpu, window_device)
 
 
 def _cast_resident_source_tensors(tensors, tensor_dtypes, dtype):
@@ -1824,9 +1858,8 @@ def _build_streaming_context(model_path: str, *,
             weight_shard=weight_shard, weight_ckpt=weight_ckpt,
             fp8_scale_inv_map=fp8_scale_inv_map or {},
             pack_experts=expert_packer, merge_concat=concat_merger)
-        resident_demand.admit(resident_resource_check, device,
-                              sum(resident_demand.final_bytes.values()),
-                              "resident_source:before_payload")
+        resident_demand.admit_payload(resident_resource_check, device, num_layers,
+                                      "resident_source:before_payload")
     if source_snapshot_only and (fp8_scale_inv_map or fp4_source):
         raise RuntimeError('selected tensor snapshots require unscaled floating source weights')
     if fp8_scale_inv_map:
@@ -2075,9 +2108,11 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
         value = None
         remaining = sum(demand.final_bytes.values()) - demand.final_bytes["head"]
         context.begin_source_initialization_audit()
-        for layer in context.source_layers:
+        for position, layer in enumerate(context.source_layers):
+            remaining_windows = tuple(str(index) for index in context.source_layers[position:])
             demand.admit(resource_check, device, remaining,
-                         f"resident_source:before_layer:{layer}")
+                         f"resident_source:before_layer:{layer}",
+                         windows=remaining_windows)
             context.schedule_prefetch(layer)
             context.install(layer, require_prefetched=True, prefetch_following=False,
                             resident_tensor_dtypes=demand.tensor_dtypes)

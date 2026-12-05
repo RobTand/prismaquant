@@ -137,11 +137,44 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
     return result, dict(seen)
 
 
+def campaign_capture_guard(device):
+    """Split CPU cgroup and CUDA device envelopes for Spark capture stages."""
+    import math
+    import torch
+    from .memory_management import (
+        CaptureMemoryGuard,
+        DEFAULT_HOST_FLOOR_BYTES,
+        allocator_device,
+        enforce_device_envelope,
+    )
+
+    target = torch.device(device)
+    if target.type != "cuda":
+        return CaptureMemoryGuard(target)
+    total = int(torch.cuda.get_device_properties(target).total_memory)
+    reserve = max(DEFAULT_HOST_FLOOR_BYTES + CaptureMemoryGuard.MARGIN_BYTES, total // 8)
+    device_bytes = total - reserve
+    require(device_bytes > 0, "CUDA device memory too small for capture guard reserve")
+    tighter_existing = False
+    get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+    if callable(get_fraction):
+        existing = float(get_fraction(allocator_device(target)))
+        if math.isfinite(existing) and 0.0 <= existing < 1.0:
+            existing_bytes = math.floor(existing * total)
+            require(existing_bytes > 0, "existing CUDA allocator envelope is too small for capture")
+            if existing_bytes <= device_bytes:
+                device_bytes = existing_bytes
+                tighter_existing = True
+    guard = CaptureMemoryGuard(target, device_bytes=device_bytes)
+    if not tighter_existing:
+        enforce_device_envelope(target, device_bytes, where="PACT campaign capture")
+    return guard
+
+
 def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None):
     require_spark_host()
     import os
     import torch
-    from .memory_management import CaptureMemoryGuard
     from .model_profiles import detect_profile
     from .streaming_model import load_resident_source_model
     from .pact_campaign_io import campaign_json
@@ -176,7 +209,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
         if shared:
             os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
         model = load_resident_source_model(str(source), device=target, dtype=torch.bfloat16,
-            offload_folder=str(output / "source"), resource_check=resource_check or CaptureMemoryGuard(target).check,
+            offload_folder=str(output / "source"), resource_check=resource_check or campaign_capture_guard(target).check,
             source_authentication=source_authentication,
             replica_binding=shared["row_binding"] if shared and source_authentication is not None else None,
             attn_implementation="eager").eval().requires_grad_(False)
