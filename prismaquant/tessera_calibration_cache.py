@@ -1354,7 +1354,7 @@ class CaptureSourceAuthentication:
                         material_windows=self._original['windows'].get(name, 0),
                         readers=0 if state is None else state['readers'],
                         storage_aliases=0 if state is None else len(state['storages'])))
-                verified = [{key: row[key] for key in ('name', 'sha256', 'bytes_hashed', 'bytes_verified')}
+                verified = [{key: row[key] for key in ('name', 'sha256', 'bytes_hashed')}
                             for name, row in sorted(self._original['verified'].items())
                             if name.endswith('.safetensors')]
                 value = dict(schema='prismaquant.original_source_material.v1',
@@ -1365,7 +1365,6 @@ class CaptureSourceAuthentication:
                     authentication='independent publisher/readset SHA256 and native Git auxiliary objects; kernel-sealed whole-file delivery',
                     automatic_capture_qualified=False,
                     verified_files=verified,
-                    payload_bytes_verified=sum(row['bytes_verified'] for row in verified),
                     auxiliary_verified=sorted(name for name in self._original['verified']
                                               if not name.endswith('.safetensors')),
                     material_live_bytes=sum(state['before'].st_size for state in self._files.values()),
@@ -1576,7 +1575,7 @@ class _CaptureSourceSafeOpen:
             return
         owner, name, state = self.owner, self.name, self.state
         errors = []
-        if exc_val is not None:
+        if exc_val is not None and owner._original is None:
             owner._fail_verification(exc_val)
         try:
             if self.context is not None:

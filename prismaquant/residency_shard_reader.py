@@ -328,6 +328,8 @@ class StagedShardReader:
 
     def _parse(self) -> None:
         """Read the staged header once, when payload or metadata first needs it."""
+        if self._parsed:
+            return
         self._require_owner("header")
         with self._read_lock:
             self._parse_header()

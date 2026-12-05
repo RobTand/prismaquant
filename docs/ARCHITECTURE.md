@@ -18247,9 +18247,11 @@ put header checks, tensor checks, custom exit hashes, and staged extent
 verification in `bytes_verified`. The first staged extent index counts the
 full extent once, including any bytes used for the tensor. Later reads count
 the bytes they check again. The original-material schema charges the
-whole-file delivery hash to `bytes_hashed`. Its retained kernel-sealed
-bytes require no read-time checks, so `bytes_verified` is zero.
-The `payload_bytes_*` totals sum the applicable safetensors file rows.
+whole-file delivery hash to `bytes_hashed` and keeps its frozen
+`prismaquant.original_source_material.v1` fields with no read-time
+`bytes_verified` or `payload_bytes_verified` counters because its retained
+kernel-sealed bytes require no read-time checks.
+The `payload_bytes_*` totals on selected-source and recording receipts sum the applicable safetensors file rows.
 
 CPU Flux job `f6RdR8ZkxPq` ran four leases on a cold 64 MiB Btrfs shard
 with `lease_probe.py`. Each lease requested a 4 MiB tensor. The review
