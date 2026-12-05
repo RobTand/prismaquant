@@ -1469,6 +1469,7 @@ pq_py_library(
         "//:prismaquant/capture_layer_chain",
         "//:prismaquant/file_identity",
         "//:prismaquant/model_runtime",
+        "//:prismaquant/mount_facts",
         "//:prismaquant/streamed_boundary_artifacts",
         "//:prismaquant/streaming_model",
         "//:prismaquant/tessera_calibration_cache",
@@ -17359,8 +17360,10 @@ pq_py_library(
     deps = [
         "//:experiments/glm_tr3_full_vocab",
         "//:prismaquant/__init__",
+        "//:prismaquant/layer_streaming",
         "//:prismaquant/residency_map",
         "//:prismaquant/staged_manifest",
+        "//:prismaquant/staged_tier_policy",
         "//:prismaquant/tessera_calibration_cache",
         "//:tools/g3job/g3_lib",
         "//:tools/g3job/g3_offline_decoded_kl",
@@ -22083,6 +22086,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/mapped_weights",
+        "//:prismaquant/staged_tier_policy",
         "//:prismaquant/streamed_identity_cache",
         "//:prismaquant/streamed_model_identity",
         "//:prismaquant/tessera_calibration_cache",

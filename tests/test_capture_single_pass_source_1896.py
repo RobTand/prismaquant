@@ -229,37 +229,127 @@ def test_same_signature_payload_bytes_are_refused_before_decode(
 @pytest.mark.parametrize(('operation', 'args'), [
     ('get_tensor', ('w',)), ('keys', ()), ('metadata', ()), ('get_slice', ('w',)),
 ])
-def test_changed_disk_bytes_refuse_with_a_fixed_stat_observation(
+def test_changed_disk_bytes_refuse_with_the_same_stat_signature(
         tmp_path, monkeypatch, recording, operation, args):
     from safetensors import safe_open
+    from prismaquant.mount_facts import find_mount
 
     source, census = _source(tmp_path)
     shard = source / 'model-00001.safetensors'
-    expected_sha256 = _digest(shard)
-    owner = (cc.record_capture_source(census, model=source) if recording else
-             cc.CaptureSourceAuthentication(
-                 source, {'source_files': {shard.name: expected_sha256}},
-                 {}, manifest_sha256=None))
-    with owner.safe_open(safe_open, shard, framework='pt') as reader:
-        assert reader.get_tensor('w')[7, 7].item() == 63.0
-    before = shard.stat()
+    raw = shard.read_bytes()
+    assert len(raw) == 328
+    expected_sha256 = hashlib.sha256(raw).hexdigest()
+    offset, updated = ((324, bytes(4)) if operation == 'get_tensor'
+                       else (8, raw[8:72].replace(b'"w"', b'"z"')))
     signature = cc.file_stat_signature
-    monkeypatch.setattr(cc, 'file_stat_signature',
-                        lambda observed: signature(before if os.path.samestat(observed, before) else observed))
-    with shard.open('r+b') as handle:
-        if operation == 'get_tensor':
-            handle.seek(-4, os.SEEK_END)
-            handle.write(bytes(4))
+    mount = find_mount(shard, table='/proc/self/mounts')
+    zfs = mount is not None and mount.filesystem == 'zfs'
+    with shard.open('r+b', buffering=0) as handle:
+        fd = handle.fileno()
+        for attempt in range(1, 1025 if zfs else 2):
+            assert os.pwrite(fd, raw[offset:offset + len(updated)], offset) == len(updated)
+            owner = (cc.record_capture_source(census, model=source) if recording else
+                     cc.CaptureSourceAuthentication(source, {'source_files': {shard.name: expected_sha256}},
+                                                    {}, manifest_sha256=None))
+            with owner.safe_open(safe_open, shard, framework='pt') as reader:
+                assert reader.get_tensor('w')[7, 7].item() == 63.0
+            before = os.fstat(fd)
+            assert os.pwrite(fd, updated, offset) == len(updated)
+            os.utime(fd, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = shard.stat()
+            if signature(before) == signature(after):
+                break
+            if not zfs:
+                monkeypatch.setattr(cc, 'file_stat_signature', lambda observed: signature(
+                    before if os.path.samestat(observed, before) else observed))
+                break
+            with pytest.raises(RuntimeError, match='source changed during consumption'):
+                owner.close()
         else:
-            raw = handle.read(72)
-            handle.seek(0)
-            handle.write(raw.replace(b'"w"', b'"z"'))
-    assert shard.stat().st_size == 328 and _digest(shard) != expected_sha256
+            pytest.fail('ZFS did not repeat the five-field stat signature')
+    assert signature(after)[:4] == signature(before)[:4] and _digest(shard) != expected_sha256
     with pytest.raises(RuntimeError, match='content changed during consumption'):
         with owner.safe_open(safe_open, shard, framework='pt') as reader:
             getattr(reader, operation)(*args)
     with pytest.raises(RuntimeError, match='content changed during consumption'):
         owner.close()
+    if zfs:
+        print(f'{recording=} {operation=} {attempt=} identical_stat={signature(after)}')
+
+
+@pytest.mark.parametrize(('inference', 'selection'), [(True, 2), (False, [2])])
+def test_scalar_slice_verifies_64_mib_with_bounded_cpu_memory(tmp_path, monkeypatch, inference, selection):
+    import tracemalloc
+    from safetensors import safe_open
+
+    # A sparse fixture keeps setup below the 8 MiB working-memory budget.
+    size = 64 * 1024**2
+    shard = tmp_path / 'model.safetensors'
+    header = b'{"w":{"dtype":"F32","shape":[16777216],"data_offsets":[0,67108864]}}'
+    header += b' ' * (-len(header) % 8)
+    with shard.open('wb') as stream:
+        stream.write(len(header).to_bytes(8, 'little') + header)
+        stream.truncate(stream.tell() + size)
+        stream.seek(8, os.SEEK_CUR)
+        stream.write(b'\x00\x00\xd8\x41')  # 27.0 in little-endian FP32
+    with shard.open('rb') as stream:
+        identity = {'source_files': {shard.name: hashlib.file_digest(stream, 'sha256').hexdigest()},
+                    'census_sha256': '0' * 64}
+    payload_reads = []
+    info, preadv = shard.stat(), os.preadv
+
+    def read(fd, buffers, offset):
+        count = preadv(fd, buffers, offset)
+        if os.path.samestat(os.fstat(fd), info):
+            payload_reads.append((offset, count))
+        return count
+
+    monkeypatch.setattr(os, 'preadv', read)
+    with cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None) as owner:
+        with owner.safe_open(safe_open, shard, framework='pt') as reader:
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU],
+                                        profile_memory=True) as profile:
+                tracemalloc.start()
+                try:
+                    with torch.inference_mode(inference):
+                        result = reader.get_slice('w')[selection]
+                    _, python_peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+        receipt = owner.receipt()
+    native_bytes = sum(max(0, event.self_cpu_memory_usage) for event in profile.events())
+    assert result.item() == 27.0 and result.untyped_storage().nbytes() == 4
+    assert receipt['payload_bytes_hashed'] == shard.stat().st_size
+    assert receipt['payload_bytes_verified'] == shard.stat().st_size
+    start = 8 + len(header)
+    assert payload_reads == [(start + offset, 4 * 1024**2) for offset in range(0, size, 4 * 1024**2)]
+    assert python_peak + native_bytes <= 8 * 1024**2
+    print(f'{selection=} {inference=} {python_peak=} {native_bytes=} verified={size}')
+
+
+@pytest.mark.parametrize('operation', ['get_shape', 'get_dtype'])
+def test_open_slice_checks_header_after_another_lease_proves_it(tmp_path, monkeypatch, operation):
+    from safetensors import safe_open
+
+    source, census = _source(tmp_path)
+    shard = source / 'model-00001.safetensors'
+    owner = cc.record_capture_source(census, model=source)
+    read = os.pread
+
+    def alternate_header(fd, size, offset):
+        raw = read(fd, size, offset)
+        return raw.replace(b'"F32"', b'"I32"') if offset == 8 else raw
+
+    with monkeypatch.context() as scope:
+        scope.setattr(os, 'pread', alternate_header)
+        first = owner.safe_open(safe_open, shard, framework='pt')
+    with pytest.raises(RuntimeError, match='content changed during consumption'):
+        with owner, first as reader:
+            slab = reader.get_slice('w')
+            with owner.safe_open(safe_open, shard, framework='pt') as second:
+                assert second.get_tensor('w')[7, 7].item() == 63.0
+            getattr(slab, operation)()
+    print(f'{operation=} refused older header after second lease verified content')
 
 
 def test_returned_cpu_storage_outlives_the_source(tmp_path):

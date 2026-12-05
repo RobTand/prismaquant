@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from inspect import signature
+from operator import index as integer_index
 import os
 
 import torch
@@ -88,21 +89,80 @@ class _ShardSlice:
         return self._read(index)
 
 
+def _compact_slice_offsets(index, shape, strides, output_shape):
+    """Compute advanced-index offsets from the selected coordinates."""
+    import numpy as np
+
+    parts = index if isinstance(index, tuple) else (index,)
+    components = []
+    for part in parts:
+        if isinstance(part, (list, tuple, range, np.ndarray, torch.Tensor, bool)):
+            part = torch.as_tensor(part).cpu()
+            if part.dtype in (torch.bool, torch.uint8) and part.ndim:
+                components.extend(part.nonzero(as_tuple=True))
+                continue
+        components.append(part)
+    used = sum(part is not None and part is not Ellipsis and
+               not (torch.is_tensor(part) and part.ndim == 0 and part.dtype == torch.bool)
+               for part in components)
+    axes = iter(zip(shape, strides, strict=True))
+    compact, offsets, keys = [], [], []
+    if not any(part is Ellipsis for part in components):
+        components.append(Ellipsis)
+    for part in components:
+        if part is Ellipsis:
+            for _ in range(len(shape) - used):
+                size, stride = next(axes)
+                compact.append(size)
+                offsets.append((range(size), stride))
+                keys.append(slice(None))
+        elif part is None:
+            keys.append(None)
+        elif torch.is_tensor(part) and part.ndim == 0 and part.dtype == torch.bool:
+            compact.append(1)
+            offsets.append(((0,), 0))
+            keys.append([0] if part.item() else [])
+        else:
+            size, stride = next(axes)
+            axis = range(size)
+            if isinstance(part, slice):
+                values, key = axis[part], slice(None)
+            elif torch.is_tensor(part) and part.ndim:
+                values = [axis[integer_index(point)] for point in part.flatten().tolist()]
+                key = torch.tensor(range(len(values)), dtype=torch.long).reshape(part.shape)
+            else:
+                values, key = (axis[integer_index(part)],), 0
+            compact.append(len(values))
+            offsets.append((values, stride))
+            keys.append(key)
+
+    positions = torch.zeros(output_shape, dtype=torch.long)
+    if positions.numel():
+        for axis, (values, stride) in enumerate(offsets):
+            if stride:
+                grid = torch.as_tensor(values, dtype=torch.long).reshape(
+                    (1,) * axis + (len(values),) + (1,) * (len(compact) - axis - 1))
+                positions.add_(grid.expand(compact)[tuple(keys)], alpha=stride)
+    return positions.numpy()
+
+
 class DescriptorShardReader:
     """PyTorch safetensors on a borrowed FD with owned or private mapped storage."""
 
     def __init__(self, fd, framework, device="cpu", *, own_cpu_bytes=True,
-                 verify_bytes: Callable[[str, str, int], None] | None = None,
-                 consume_header: Callable[[bytes, bytes], None] | None = None):
+                 verify_bytes: Callable[[str, str, int], None] | None = None):
         if framework not in ("pt", "pytorch"):
             raise ValueError("capture source requires a PyTorch safetensors reader")
 
         def decode(blob):
             return strict_json_loads(blob.decode("utf-8"), duplicate=ValueError, constant=ValueError)
 
+        def record_digest(prefix, blob):
+            self.header_digest = chunks_sha256hex((prefix, blob)), len(prefix) + len(blob)
+
         self._verify_bytes = verify_bytes
         self._own_cpu_bytes = own_cpu_bytes
-        header, base, size = read_descriptor_header(fd, loads=decode, consume=consume_header)
+        header, base, size = read_descriptor_header(fd, loads=decode, consume=record_digest)
         self._metadata = header.pop("__metadata__", None)
         if self._metadata is not None and (type(self._metadata) is not dict
                 or any(type(v) is not str for v in self._metadata.values())):
@@ -190,8 +250,10 @@ class DescriptorShardReader:
                 if raw else torch.empty(shape, dtype=dtype))
 
     def _read_owned_slice(self, name, index, start, end, width, shape):
-        layout = torch.empty(shape, dtype=torch.uint8, device="meta")
-        selected = layout[index]
+        # Inference tensors omit the view metadata used to resolve basic indices.
+        with torch.inference_mode(False):
+            layout = torch.empty(shape, dtype=torch.uint8, device="meta")
+            selected = layout[index]
         if selected._base is not None and selected.is_contiguous():
             begin = selected.storage_offset() * width
             raw = bytearray(selected.numel() * width)
@@ -213,12 +275,7 @@ class DescriptorShardReader:
                     positions += (np.arange(size) * stride).reshape(
                         (1,) * axis + (size,) + (1,) * (selected.ndim - axis - 1))
             else:
-                positions = torch.zeros(selected.shape, dtype=torch.long)
-                for axis, (size, stride) in enumerate(zip(shape, layout.stride(), strict=True)):
-                    coordinates = torch.arange(size).view(
-                        (1,) * axis + (size,) + (1,) * (len(shape) - axis - 1))
-                    positions += coordinates.expand(shape)[index] * stride
-                positions = positions.numpy()
+                positions = _compact_slice_offsets(index, shape, layout.stride(), selected.shape)
             positions = positions.ravel()
             order = positions.argsort()
             positions = positions[order]

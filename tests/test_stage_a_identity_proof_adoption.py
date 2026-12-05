@@ -136,6 +136,64 @@ def test_pinned_index_matches_the_roster_and_checks_header_metadata(tmp_path, mo
         assert owner.receipt()['payload_bytes_hashed'] == (0 if variant == 'custom' else 328)
 
 
+@pytest.fixture
+def pinned_shard(tmp_path):
+    from safetensors.torch import save_file
+    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+
+    root = tmp_path / 'model'
+    root.mkdir()
+    path = root / 'model.safetensors'
+    save_file({'w': torch.arange(64).float().reshape(8, 8)}, path)
+    (root / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {'w': path.name}}))
+    proof, pin = _write_proof(root, tmp_path / 'proof.json')
+    identity = dict(source_files={path.name: hashlib.sha256(path.read_bytes()).hexdigest()},
+                    census_sha256='0' * 64)
+    owner = CaptureSourceAuthentication(root, identity, {}, manifest_sha256=None)
+    assert owner.adopt_streamed_identity_cache(proof, expected_sha256=pin) == 1
+    return path, owner
+
+
+@pytest.mark.parametrize('operation', ['keys', 'metadata', 'shape'])
+def test_pinned_custom_reader_verifies_header_for_metadata(pinned_shard, operation):
+    from prismaquant.mapped_weights import DescriptorShardReader
+
+    path, owner = pinned_shard
+
+    def opener(fd, **kwargs):
+        return DescriptorShardReader(fd, **kwargs)
+
+    with owner:
+        with owner.safe_open(opener, path, framework='pt') as reader:
+            if operation == 'keys':
+                assert reader.keys() == ['w']
+            elif operation == 'metadata':
+                assert reader.metadata() is None
+            else:
+                assert reader.get_slice('w').get_shape() == [8, 8]
+        receipt = owner.receipt()
+    assert receipt['payload_bytes_hashed'] == 0
+    assert receipt['payload_bytes_verified'] == 72
+    print(f'{operation=} header_verified=72 payload_hashed=0')
+
+
+def test_strict_completion_refuses_untouched_adopted_shard(monkeypatch, pinned_shard):
+    from prismaquant import staged_tier_policy
+
+    _, owner = pinned_shard
+    monkeypatch.setattr(staged_tier_policy, '_ACTIVE', frozenset({'ssd'}))
+
+    def read_pool(*_args):
+        pytest.fail('strict completion read unstaged source bytes')
+
+    monkeypatch.setattr(os, 'pread', read_pool)
+    monkeypatch.setattr(os, 'preadv', read_pool)
+    with pytest.raises(staged_tier_policy.TierPolicyRefused, match=r'whole-source-not-staged.*model\.safetensors'):
+        with owner:
+            owner.authenticate_complete_source()
+    print('untouched adopted shard refused pool_bytes=0')
+
+
 def _restamp(path):
     """Same bytes, a new ctime: the proof no longer names this object."""
     before = path.stat()

@@ -18214,16 +18214,22 @@ whole-file hash. A rebuild omits indexes for reused file digests. The
 declared SHA-256 of the proof file binds the index for #1497 adoption.
 The tensor roster must match the checkpoint index for each shard. If a
 usable index is absent, the first mutable tensor read makes one live pass.
-Metadata calls verify any known header digest before they return.
+Built-in and custom descriptor readers, including G3, check any known header
+digest before they return metadata. Slices check shape and dtype against a
+digest that a concurrent lease can establish after slice creation.
 
 The strict SSD reader binds each extent to the source digest and verifies
-the staged descriptor's bytes. Metadata calls read the header bytes. The first
-tensor read verifies and indexes shared extents, including deferred header
-bytes. The reader checks subsequent tensor reads against that index. A
-recording owner without a source digest requires a whole-file staged extent.
-Complete source authentication verifies a whole staged extent for each
-untouched shard or refuses. It reads zero pool payload bytes.
-Custom readers on mutable descriptors use a guarded exit digest.
+the staged descriptor's bytes. Metadata reads check dedicated header extents
+against their declared digests. A shared extent's first tensor read verifies
+and indexes that extent, including its header bytes. Later leases check the
+header against the verified digest held by the owner. The reader checks later
+tensor reads against its extent index. A recording owner without a source
+digest requires a whole-file staged extent.
+Under strict tier policy, complete source authentication requires whole-file
+staged proof for every authorized file, including adopted shards and metadata
+such as `config.json`. Completion verifies missing proofs from staged
+material or refuses. It reads zero pool bytes.
+Custom readers on mutable descriptors use a guarded exit digest for payload reads.
 
 JSON readers verify the bytes they parse. Receipts refuse while readers are
 active or after a lease or source authentication fails. The selected-source

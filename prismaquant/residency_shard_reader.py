@@ -20,6 +20,7 @@ import time
 import torch
 
 from .file_identity import file_stat_signature
+from .digests import chunks_sha256hex
 from .mapped_weights import DescriptorShardReader, _checked_shard_span, _SAFETENSORS_DTYPES, _ShardSlice
 from .safetensors_header import MAX_HEADER_BYTES, _read_shard_header, safetensors_prefix_length
 from .residency_map import RANGE_HIT, RANGE_UNDECLARED, residency_resolver
@@ -232,6 +233,7 @@ class StagedShardReader:
         self._expected_source_sha256 = None
         self._verified_extent = None
         self._verified_header = None
+        self._header_digest = None
 
     def bind_capture_source(self, expected_sha256, verified_extent, verified_header):
         self._expected_source_sha256 = expected_sha256
@@ -351,8 +353,6 @@ class StagedShardReader:
             self._base = 8 + header_bytes
             body = self._range_for(8, self._base)
             blob = self._read_staged_span(body, 8, self._base)
-            if self._verified_header is not None:
-                self._verified_header(prefix, blob)
             self._header = json.loads(blob)
             if type(self._header) is not dict:
                 raise ValueError('staged header is not an object')
@@ -365,6 +365,11 @@ class StagedShardReader:
                     self._verify_staged_span(row, bounds, raw)
                 else:
                     self._extent_headers[row[0]] = (bounds, raw)
+            if self._verified_header is not None:
+                digest = chunks_sha256hex((prefix, blob))
+                self._header_digest = digest, self._base
+                if not self._extent_headers:
+                    self._verified_header(digest)
         except (OSError, ValueError, UnicodeError, json.JSONDecodeError) as error:
             self._header = None
             if self._resolver is not None:
@@ -380,6 +385,11 @@ class StagedShardReader:
         if self._header is None:
             return None
         return _checked_shard_span(self._header.get(name), self._base, self._declared_size)
+
+    @property
+    def header_digest(self):
+        self._parse()
+        return self._header_digest
 
     def _range_for(self, start, end):
         """Retain a checked descriptor window per covering immutable extent."""
@@ -505,16 +515,20 @@ class StagedShardReader:
 
         start, end, _, _, entry, _ = row
         count = len(raw)
+        header = None
         if bounds == (start, end):
             require_staged_span_digest(raw, entry['sha256'])
         elif start in self._extent_indexes:
             require_staged_span_digest(raw, self._extent_indexes[start].get(bounds))
         else:
             self._extent_indexes[start] = self._index_staged_extent(row, bounds, raw)
-            self._extent_headers.pop(start, None)
+            header = self._extent_headers.pop(start, None)
             count = entry['bytes']
         if self._verified_extent is not None:
-            self._verified_extent(entry['source_sha256'], count)
+            self._verified_extent(entry['source_sha256'], count,
+                                  whole=start == 0 and end == self._declared_size)
+            if header is not None and not self._extent_headers:
+                self._verified_header(self._header_digest[0])
 
     def _index_staged_extent(self, row, bounds, raw):
         from .staged_whole_file import index_verified_staged_extent

@@ -103,16 +103,14 @@ def read_source_metadata_sha256(path: Path, *, label: str,
     return digest
 
 
-def hash_staged_shard_if_required(path, expected_sha256, size, resource_check):
-    """Verify a whole staged shard with bounded reads when SSD policy is active."""
+def hash_staged_source_file(path, expected_sha256, size, resource_check):
+    """Verify a whole staged source file with bounded reads."""
     from .digests import SOURCE_HASH_BLOCK_BYTES, chunks_sha256hex
     from .file_identity import file_stat_signature
     from .residency_map import StagedReadRefused, residency_resolver
     from .staged_lease import LeaseRefused, acquire_entry_window
-    from .staged_tier_policy import policy_is_active, refuse_pool_bulk_read
+    from .staged_tier_policy import refuse_pool_bulk_read
 
-    if not policy_is_active():
-        return None
     resolver = residency_resolver()
     try:
         entry = None if resolver is None else resolver.staged_read(path, expected_sha256=expected_sha256)
@@ -125,7 +123,7 @@ def hash_staged_shard_if_required(path, expected_sha256, size, resource_check):
         fd, serving = window.open(key)
         before = os.fstat(fd)
         if before.st_size != entry.get('object_bytes', size):
-            raise LeaseRefused('staged shard size changed', kind='integrity')
+            raise LeaseRefused('staged source size changed', kind='integrity')
 
         def blocks():
             offset = 0
@@ -135,14 +133,14 @@ def hash_staged_shard_if_required(path, expected_sha256, size, resource_check):
                 raw = os.pread(fd, min(size - offset, SOURCE_HASH_BLOCK_BYTES),
                                entry.get('object_offset', 0) + offset)
                 if not raw:
-                    raise LeaseRefused('staged shard ended before its declared size', kind='integrity')
+                    raise LeaseRefused('staged source ended before its declared size', kind='integrity')
                 offset += len(raw)
                 yield raw
 
         digest = chunks_sha256hex(blocks())
         window.check_fd(fd)
         if file_stat_signature(os.fstat(fd)) != file_stat_signature(before):
-            raise LeaseRefused('staged shard changed while hashing', kind='integrity')
+            raise LeaseRefused('staged source changed while hashing', kind='integrity')
         if digest != entry['sha256']:
             raise LeaseRefused('staged extent content digest mismatch', kind='integrity')
     resolver.record_serving_tier(path, 'stage', pin_id=str(serving.get('pin_id') or ''),

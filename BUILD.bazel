@@ -6829,6 +6829,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/file_identity",
         ":prismaquant/mapped_weights",
         ":prismaquant/mount_facts",
@@ -7193,6 +7194,7 @@ pq_py_library(
         ":prismaquant/schemas",
         ":prismaquant/source_load_contract",
         ":prismaquant/stage_inputs",
+        ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
         ":prismaquant/streamed_identity_cache",
         ":prismaquant/streaming_initialization",
