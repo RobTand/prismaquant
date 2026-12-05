@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::checkout::{Checkout, decode, text};
 use crate::paths::{REPOSITORY, normalize};
+use crate::profile::spec_modules;
 use crate::scan::{DASH_M, Facts, MAX_SOURCE_BYTES, STDLIB, embedded_paths, relative_module, scan};
 use crate::{Map, Set, basename, dirname, is_test_side, join};
 
@@ -27,54 +28,9 @@ const SYS_PATH: &str = "sys.path entry not followed";
 const DYNAMIC: &str = "dynamic import not followed";
 const SYNTAX: &str = "not parseable as Python";
 const PIP_MODULES: &str = "tools/bazel/pip_modules.json";
-const SERVING_PROFILE_STATIC_MODULES: &[&str] = &["prismaquant.runtime_shape_validators"];
 static DATA_MODULE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"["']([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)(?::[\w.]+)?["']"#).unwrap()
 });
-
-fn serving_profile_spec_modules(payload: &Value) -> Option<Vec<&str>> {
-    let fields: &[(&str, &[&str])] = &[
-        ("export_lane", &["codec_formats_from"]),
-        ("format_rules", &["allow_formats_from", "deny_formats_from"]),
-        ("shape_rules", &["formats_from"]),
-        ("serving_lanes", &["formats_from"]),
-        ("runtime_shape_validators", &["callable", "callable_path"]),
-    ];
-    let payload = payload.as_object()?;
-    let mut modules = Vec::new();
-    for (section, keys) in fields {
-        let Some(value) = payload.get(*section).filter(|value| !value.is_null()) else {
-            continue;
-        };
-        let rows = if *section == "export_lane" {
-            std::slice::from_ref(value)
-        } else {
-            value.as_array()?
-        };
-        for row in rows {
-            let row = row.as_object()?;
-            for key in *keys {
-                let Some(value) = row.get(*key).filter(|value| !value.is_null()) else {
-                    continue;
-                };
-                let refs = if *section == "runtime_shape_validators" {
-                    std::slice::from_ref(value)
-                } else {
-                    value.as_array()?
-                };
-                for value in refs {
-                    let name = value.as_str()?;
-                    let module = name
-                        .split_once(':')
-                        .or_else(|| name.rsplit_once('.'))
-                        .map_or(name, |(module, _)| module);
-                    modules.push(module);
-                }
-            }
-        }
-    }
-    Some(modules)
-}
 
 pub fn git(root: &Path, args: &[&str]) -> Result<String> {
     let result = Command::new("git").args(args).current_dir(root).output()?;
@@ -527,11 +483,8 @@ impl<'a> Evidence<'a> {
 
     fn data_modules(&self, data: &Bits, test_side: bool, proof: Option<&Facts>) -> Result<Bits> {
         let lane_plugins = proof.is_some_and(|fact| fact.lane_plugins);
-        let serving_profiles = proof.is_some_and(|fact| fact.serving_profile_loaders);
+        let profile = proof.and_then(|fact| fact.serving_profile_modules.as_deref());
         let mut found = Bits::new();
-        if serving_profiles {
-            found.union_with(&self.imports(SERVING_PROFILE_STATIC_MODULES.iter().copied()));
-        }
         for file in self.catalog.labels(data) {
             if ![".json", ".toml", ".yaml", ".yml"]
                 .iter()
@@ -542,7 +495,7 @@ impl<'a> Evidence<'a> {
             let Some(text) = self.root.optional(file)? else {
                 continue;
             };
-            let profile = (serving_profiles
+            let spec = (profile.is_some()
                 && dirname(file) == "prismaquant/serving_profile_specs"
                 && file.ends_with(".json"))
             .then(|| serde_json::from_str::<Value>(&text).ok())
@@ -552,7 +505,7 @@ impl<'a> Evidence<'a> {
                 let record: serde_json::Value = serde_json::from_str(&text)?;
                 let plugin = record["plugin"].as_str().unwrap_or("").trim();
                 found.union_with(&self.imports([plugin]));
-            } else if let Some(modules) = profile.as_ref().and_then(serving_profile_spec_modules) {
+            } else if let Some(modules) = spec.as_ref().and_then(spec_modules) {
                 found.union_with(&self.imports(modules));
             } else {
                 found.union_with(
@@ -571,11 +524,14 @@ impl<'a> Evidence<'a> {
                 }
             }
         }
-        Ok(bits(
+        let mut modules = bits(
             found
                 .ones()
                 .filter(|&id| !is_test_side(&self.catalog.paths[id])),
-        ))
+        );
+        // Python imports the proved table's modules without the test-side filter.
+        modules.union_with(&self.imports(profile.into_iter().flatten().map(String::as_str)));
+        Ok(modules)
     }
 
     fn reads(&mut self, path: &str, fact: &Facts) -> Bits {

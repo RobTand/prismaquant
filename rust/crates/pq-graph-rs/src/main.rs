@@ -3,6 +3,7 @@
 mod checkout;
 mod graph;
 mod paths;
+mod profile;
 mod render;
 mod scan;
 
