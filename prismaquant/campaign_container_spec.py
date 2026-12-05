@@ -24,7 +24,16 @@ TESSERA_PINS_ROOT = Path("/mnt/shared/tessera-pins")
 TESSERA_PRODUCER_TARGET = Path("/tessera-producer")
 TESSERA_CONTRACT_TARGET = Path("/run/prismaquant/tessera_runtime_contract.json")
 TESSERA_IMAGE_COMMIT = Path("/opt/tessera/commit")
-PACT_PROTECTED_TARGETS = (TESSERA_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, Path("/usr"), Path("/opt"), Path("/workspace"))
+PACT_KERNEL_CACHE_TARGET = Path("/run/prismaquant/kernel-cache")
+PACT_KERNEL_CACHE_ENV = (
+    ("TRITON_CACHE_DIR", "triton"),
+    ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+    ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+)
+PACT_PROTECTED_TARGETS = (
+    TESSERA_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, PACT_KERNEL_CACHE_TARGET,
+    Path("/usr"), Path("/opt"), Path("/workspace"),
+)
 
 
 def pact_tessera_mount(stage, producer_commit, contract_sha256):
@@ -49,6 +58,8 @@ def pact_container_environment(stage, image):
     if stage in PACT_PRODUCER_STAGES:
         path += f":{TESSERA_PRODUCER_TARGET}"
     env = dict(PYTHONPATH=path, PACT_IMAGE_DIGEST=image.rpartition("@")[2])
+    if stage in PACT_CAPTURE_STAGES:
+        env["FLA_CACHE_MODE"] = "strict"
     if stage in PACT_SERVING_STAGES:
         env["TESSERA_SERVE_MODE"] = "resident"
     return env
