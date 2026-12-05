@@ -471,17 +471,27 @@ class ModelProfile(ABC):
         return ""
 
     def is_pinned_name(self, qname: str, *, pins: Iterable[str] | None = None) -> bool:
-        """Match pins against the given module name and its recipe name."""
-        pins = self.pinned_names() if pins is None else pins
-        if not pins:
+        """Match direct pins and declared fused owners whose members are all pinned."""
+        targets = tuple(str(pin).removesuffix(".weight")
+                        for pin in (self.pinned_names() if pins is None else pins))
+        if not targets:
             return False
         name = str(qname).removesuffix(".weight")
         names = (name, self.live_to_recipe_name(name))
-        for pin in pins:
-            target = str(pin).removesuffix(".weight")
-            if any(candidate == target or candidate.endswith("." + target) for candidate in names):
-                return True
-        return False
+
+        def matches(candidate: str) -> bool:
+            return any(candidate == target or candidate.endswith("." + target) for target in targets)
+
+        if any(map(matches, names)):
+            return True
+        spec = self.structure_spec()
+        return any(
+            group.member_suffixes and all(matches(candidate.removesuffix(group.target_suffix) + member)
+                                          for member in group.member_suffixes)
+            for group in getattr(spec, "fused_groups", ())
+            for candidate in names
+            if candidate == group.target_suffix or candidate.endswith("." + group.target_suffix)
+        )
 
     def fast_kernel_requirements(self) -> tuple[tuple[str, str], ...]:
         """Required Python modules for production-speed forwards.

@@ -32976,6 +32976,9 @@ Cached export with `--cached-units` refuses the three row slices of `short_conv.
 `ModelProfile.is_pinned_name` checks the raw module name and the recipe name.
 Both names can include a trailing `.weight`. GLM's KDA forget projections
 use this lookup to share one pin per projection across both spellings.
+Both production cache builders use these names for explicit skip lists.
+An explicit empty list clears the skips. A declared fused runtime owner
+inherits a pin when each of its source members is pinned.
 
 Two implementation facts are load-bearing and measured (torch 2.11):
 `data_ptr()` is 0 for every meta storage, so identity keys on the
