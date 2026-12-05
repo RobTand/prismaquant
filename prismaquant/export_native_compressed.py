@@ -2394,6 +2394,10 @@ def materialize_tensors_streaming(
         for name in structural_passthrough_tensors(model, profile)
         if name in source_dtype_by_name
     }
+    passthrough_dtypes.update({
+        name: dtype for name, dtype in source_dtype_by_name.items()
+        if profile.live_to_recipe_name(name).removesuffix(".weight") in bf16_passthrough
+    })
     declared_buffer_dtypes.update(passthrough_dtypes)
     # Per-expert -> packed-3D bridge for checkpoints that ship MoE experts
     # unfused while the live module is packed (driven by the model profile;
@@ -4846,10 +4850,15 @@ def _main_impl(argv: Sequence[str] | None = None):
         profile.live_to_recipe_name(name).removesuffix(".weight")
         for name in structural_passthrough_tensors(model, profile)
     } - output_head_aliases(profile)
-    assignment = {
-        name: "BF16" if name.removesuffix(".weight") in structural_passthrough else fmt
-        for name, fmt in _canonicalize_assignment(raw_recipe).items()
-    }
+    assignment = _canonicalize_assignment(raw_recipe)
+    bf16_passthrough = _bf16_passthrough_for_assignment(args.ignore, profile, _allocator_meta)
+    pinned_assignment = {name for name in assignment
+                         if profile.is_pinned_name(name, pins=bf16_passthrough)}
+    bf16_passthrough.update(pinned_assignment | (structural_passthrough & assignment.keys()))
+    head_key = _native_head_key(assignment, profile)
+    if head_key is not None and any(is_lm_head_name(name, profile) for name in bf16_passthrough):
+        bf16_passthrough.add(head_key)
+    assignment.update(dict.fromkeys(bf16_passthrough & assignment.keys(), "BF16"))
     assignment, runtime_coerced = _coerce_runtime_legal_assignment(args.model, assignment, profile)
 
     dtype = torch.bfloat16
@@ -5049,16 +5058,8 @@ def _main_impl(argv: Sequence[str] | None = None):
     print(f"[export-stream] recipe: {len(assignment)} entries  mix={dict(fmts)}",
           flush=True)
 
-    bf16_passthrough = _bf16_passthrough_for_assignment(
-        args.ignore,
-        profile,
-        _allocator_meta,
-    ) | (structural_passthrough & assignment.keys())
-    head_key = _native_head_key(assignment, profile)
     if head_key is not None and assignment[head_key] != "BF16":
-        if any(is_lm_head_name(name, profile) for name in bf16_passthrough):
-            bf16_passthrough.add(head_key)
-        elif assignment[head_key] not in native_output_head_formats(args.model, profile):
+        if assignment[head_key] not in native_output_head_formats(args.model, profile):
             raise ValueError(f"output head has no compressed-tensors serving route: {head_key}={assignment[head_key]}")
     config_assignment, config_bf16_passthrough, fp8_source_overrides = (
         _fp8_source_config_overlay(

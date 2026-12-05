@@ -78,9 +78,9 @@ def lfm_source(tmp_path, monkeypatch):
     src = tmp_path / "source"
     src.mkdir()
     cfg = Lfm2MoeConfig(
-        vocab_size=128, hidden_size=128, intermediate_size=256, num_hidden_layers=1,
-        num_dense_layers=1, num_attention_heads=4, num_key_value_heads=2,
-        layer_types=["full_attention"], tie_word_embeddings=True,
+        vocab_size=128, hidden_size=128, intermediate_size=256, num_hidden_layers=2,
+        num_dense_layers=2, num_attention_heads=4, num_key_value_heads=2,
+        layer_types=["full_attention", "conv"], tie_word_embeddings=True,
     )
     cfg.architectures = ["Lfm2MoeForCausalLM"]
     cfg.save_pretrained(src)
@@ -90,6 +90,9 @@ def lfm_source(tmp_path, monkeypatch):
         source = {key: torch.randn(value.shape).bfloat16()
                   for key, value in model.state_dict().items() if key != "lm_head.weight"}
         source["model.embedding_norm.weight"] = torch.randn(cfg.hidden_size)
+        for projection in ("in_proj", "out_proj"):
+            name = f"model.layers.1.conv.{projection}.weight"
+            source[name] = torch.rand(source[name].shape)
     save_file(source, src / "model.safetensors")
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
     return src, source
@@ -109,7 +112,8 @@ def test_lfm_streaming_export_preserves_final_norm(tmp_path, lfm_source):
     assert torch.equal(written[name].view(torch.uint8), source[name].view(torch.uint8))
 
 
-def test_lfm_streaming_export_ignores_non_linear_assignments(tmp_path, lfm_source):
+@pytest.mark.parametrize("ignore", [(), ("--ignore", "conv.in_proj", "conv.out_proj")])
+def test_lfm_streaming_export_ignores_immutable_assignments(tmp_path, lfm_source, ignore):
     from safetensors.torch import load_file
 
     src, source = lfm_source
@@ -117,11 +121,13 @@ def test_lfm_streaming_export_ignores_non_linear_assignments(tmp_path, lfm_sourc
     embedding = "model.embed_tokens"
     norm = "model.embedding_norm"
     linear = "model.layers.0.self_attn.out_proj"
-    recipe.write_text(json.dumps(dict.fromkeys((embedding, norm, linear), "FP8_E4M3")))
-    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+    pins = ("model.layers.1.conv.in_proj", "model.layers.1.conv.out_proj")
+    recipe.write_text(json.dumps(dict.fromkeys((embedding, norm, linear, *pins), "FP8_E4M3")))
+    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out), *ignore])
     written = {key: value for shard in out.glob("*.safetensors")
                for key, value in load_file(shard).items()}
-    for base, dtype in ((embedding, torch.bfloat16), (norm, torch.float32)):
+    for base, dtype in ((embedding, torch.bfloat16), (norm, torch.float32),
+                        *((pin, torch.float32) for pin in pins)):
         name = base + ".weight"
         assert written[name].dtype == dtype
         assert torch.equal(written[name].view(torch.uint8), source[name].view(torch.uint8))
@@ -132,8 +138,9 @@ def test_lfm_streaming_export_ignores_non_linear_assignments(tmp_path, lfm_sourc
     targets = {target for group in config["config_groups"].values() for target in group["targets"]}
     assert targets == {"re:^model[.]layers[.]0[.]self_attn[.]out_proj$"}
     assert {embedding, norm} <= set(config["ignore"])
+    assert {pin.replace(".conv.", ".short_conv.") for pin in pins} <= set(config["ignore"])
     manifest = json.loads((out / "mixed_native_manifest.json").read_text())
-    assert manifest["bf16_audit"]["counts"] == {"passthrough_or_immutable": 2}
+    assert manifest["bf16_audit"]["counts"] == {"passthrough_or_immutable": 4}
 
 
 @pytest.fixture

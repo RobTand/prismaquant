@@ -470,9 +470,9 @@ class ModelProfile(ABC):
         """
         return ""
 
-    def is_pinned_name(self, qname: str) -> bool:
+    def is_pinned_name(self, qname: str, *, pins: Iterable[str] | None = None) -> bool:
         """Match pins against the given module name and its recipe name."""
-        pins = self.pinned_names()
+        pins = self.pinned_names() if pins is None else pins
         if not pins:
             return False
         name = str(qname).removesuffix(".weight")
