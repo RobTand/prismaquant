@@ -17,7 +17,7 @@ def kl_head_module(modules, plan):
     heads = [(name, info) for name, info in modules.items() if is_output_head(info)]
     if heads:
         (name, info), = heads
-        return name, dict(info, local_shape=local_geometry(info, plan["rank_shapes"])[1])
+        return name, dict(info, local_shape=local_geometry(info, plan)[1])
     return None
 
 
@@ -32,7 +32,7 @@ def cell_attests_launch(table, scope, op, pair, platform, m, image):
 
     regime = "decode" if m == 1 else "batch"
     rung, = set(op.reference_rungs)
-    context = ServingContext(platform=platform, structure=op.structure, residency="resident",
+    context = ServingContext(platform=platform, structure=op.structure, residency=scope.tessera_serve_mode,
                              runtime_image=image, execution_mode=scope.execution_mode,
                              activation_contract=op.activation_contract)
     symbol, decoder = pair
@@ -169,6 +169,7 @@ def stage4_scope(spec, base):
     from .commingling_receipt import ComminglingScope
 
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
+    require(scope.tessera_serve_mode == "resident", "Stage 4 requires a resident Stage 2 scope")
     require(scope.profile_sha256 == spec["plan_inputs"]["sha256"], "Stage 4 plan differs from Stage 2 scope")
     stage2 = read_pin(base, spec["receipt"])
     require(ComminglingScope.parse(stage2["scope"]).digest() == scope.digest()
@@ -211,8 +212,15 @@ def workload_launches(scope, checks, table, image, *, head):
     return launches
 
 
-def workload_evidence(phases, gate_coords, scope, labels, launches, *, head=None):
+def workload_evidence(phases, gate_coords, scope, modules, labels, launches, *, head=None):
     require(len(labels) == scope.tensor_parallel and all(labels), "incomplete workload ranks")
+    structures = {name: manifest_structure(info) for name, info in modules.items()}
+    for rank, owners in enumerate(labels):
+        require(owners.keys() == structures.keys(), "incomplete workload modules")
+        for name, operator in owners.items():
+            op = scope.operators[operator]
+            require(op.rank == rank and op.modules == (name,), f"unqualified workload operator {operator}")
+            require(op.structure == structures[name], f"workload structure differs for {operator}")
     evidence = {}
     for phase in phases:
         shape = scope.phases[phase]
@@ -223,19 +231,15 @@ def workload_evidence(phases, gate_coords, scope, labels, launches, *, head=None
                 and len(set(windows)) == len(windows) and all(type(i) is int and i >= 0 for i in windows),
                 f"held-out workload coordinates differ at {phase}")
         ranks = []
-        for rank, owners in enumerate(labels):
-            records = {}
-            for name, operator in owners.items():
-                op = scope.operators[operator]
-                require(op.rank == rank and tuple(op.modules) == (name,), f"unqualified workload operator {operator}/{phase}")
-                records[operator] = (["dense"] if name == head else []) + launches[operator, phase]
-            ranks.append(records)
+        for owners in labels:
+            ranks.append({operator: (["dense"] if name == head else []) + launches[operator, phase]
+                          for name, operator in owners.items()})
         evidence[phase] = dict(coordinates=coords, ranks=ranks)
     return evidence
 
 
-def run_workload(phases, gate_coords, ids, scope, labels, launches, forward, *, head=None):
-    expected = workload_evidence(phases, gate_coords, scope, labels, launches, head=head)
+def run_workload(phases, gate_coords, ids, scope, modules, labels, launches, forward, *, head=None):
+    expected = workload_evidence(phases, gate_coords, scope, modules, labels, launches, head=head)
     coverage, platforms = {}, set()
     for phase, proof in expected.items():
         coords = proof["coordinates"]
@@ -254,11 +258,16 @@ def run_workload(phases, gate_coords, ids, scope, labels, launches, forward, *, 
     return coverage, platforms
 
 
+def manifest_structure(info):
+    return "routed_moe" if "source_layout" in info else "dense"
+
+
 def campaign_export_metadata(scope, *, image, platform, modules, assignment, manifest):
     from .tessera_serving_scope import ServingTarget, scope_provenance
 
-    target = ServingTarget(platform, image, scope.execution_mode, "resident")
-    contexts = {unit: target.context("routed_moe" if "source_layout" in info else "dense")
+    require(scope.tessera_serve_mode == "resident", "export metadata requires a resident Stage 2 scope")
+    target = ServingTarget(platform, image, scope.execution_mode, scope.tessera_serve_mode)
+    contexts = {unit: target.context(manifest_structure(info))
                 for info in modules.values() for unit in info["member_order"] if unit in assignment}
     return {"tessera_serving_scope": scope_provenance(target, contexts, tp_degree=scope.tensor_parallel),
             **({"tessera_hessian": manifest["tessera_hessian"]} if manifest.get("tessera_hessian") else {})}
@@ -277,6 +286,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
     from .pact_campaign_probe import read_tensors
 
+    require(scope.tessera_serve_mode == "resident", "Gold requires a resident Stage 2 scope")
+    require(plan.get("tensor_parallel") == scope.tensor_parallel, "Gold plan differs from tensor parallel degree")
     require(matches_serving_scope(runtime, scope) and runtime["flags"] == scope.runtime_flags, "different Stage 2 runtime")
     teacher = spec["kind"] == "teacher"
     ids = read_tensors(base, spec["gate_ids"])["input_ids"].tolist()
@@ -318,7 +329,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             scope.runtime_image_digest, image=image, contract_raw=contract_raw)
         require_plan_serving_image(plan, image, contract=contract)
         launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head_name)
-        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, labels, launches, forward, head=head_name)
+        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, modules, labels,
+                                           launches, forward, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
         head_dispatches = []
     for i,tokens in enumerate(ids):
@@ -397,7 +409,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         receipt = dict(schema=PACT_V2_SERVED_VALIDATION_SCHEMA,frontier_sha256=spec["frontier"]["sha256"],
             point_id=point["point_id"],assignment_sha256=codec.sha256(assignment),scope_digest=scope.digest(),
             proposal_config_sha256=spec["proposal"]["sha256"],exported_wire_sha256=artifact["exported_wire_sha256"],
-            runtime_contract_sha256=scope.contract_sha256,serve_mode="resident",tessera_e4m3_decode_once=runtime["decode_once"],
+            runtime_contract_sha256=scope.contract_sha256,serve_mode=scope.tessera_serve_mode,tessera_e4m3_decode_once=runtime["decode_once"],
             teacher_logits_sha256=teacher_ref["sha256"],eval_window_count=len(ids),payload_bpp=artifact["payload_bpp"],
             quantizable_params=artifact["quantizable_params"],
             full_vocab_kl_mean=metrics["kl_mean"],full_vocab_kl_stderr=metrics["kl_stderr"],ppl=metrics["ppl"],

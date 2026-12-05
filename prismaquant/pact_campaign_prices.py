@@ -166,7 +166,7 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                      else tuple(info["member_order"]))
             require(units == op.role_order, f"operator role order differs at {module}")
             if not historical:
-                rows, shape = local_geometry(info, inputs["rank_shapes"])
+                rows, shape = local_geometry(info, inputs)
                 require(tuple(rows) == op.role_rows and shape[1] == op.columns, f"rank geometry differs for {key}")
                 info["local_shape"] = shape
                 require(info["contract"] == op.activation_contract, f"operator activation contract differs for {key}")
@@ -187,7 +187,7 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                         require(match["agreement"]["agrees"] is True and not match["problems"],
                                 f"unqualified measured launch for {key}/{phase}")
                     require(existing.setdefault(phase, match) == match, f"cell qualification differs for {key}/{phase}")
-            if planned:
+            if not historical:
                 scales = census.get("operative_scales", {}).get(module)
                 require(operative_scales(info) == scales,
                         f"physical activation scales differ from Stage 2 at {module}")
@@ -205,7 +205,7 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                 local = frame if degree == 1 else census["rank_wire_bytes"][module]
                 require(local > 0 and rank_wire[label].setdefault(rank, local) == local, "fixed local wire differs")
                 continue
-            if planned:
+            if not historical:
                 bind_static_costs(info, units, costs, catalog_doc.get("input_scales"), scales)
             require(members.setdefault(module, units) == units, f"arm role orders differ at {module}")
             structures[module] = op.structure

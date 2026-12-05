@@ -56,6 +56,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     solved = read_pin(frontier_base or base, spec["frontier_summary"])
     stage3 = pin(frontier_base or base, spec["frontier_summary"]).path.parent
     scope = ComminglingScope.parse(read_pin(base, spec["scope"]))
+    require(scope.tessera_serve_mode == "resident", "selection requires a resident Stage 2 scope")
     priced = read_pin(frontier_base or base, spec["prices"])
     require(priced["scope_digest"] == scope.digest()
             and priced["schedule"]["sha256"] == solved["inputs"]["schedule"]["sha256"], "different price schedule")
@@ -75,6 +76,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         plan = read_pin(price_root, inputs["plan_inputs"])
         require(inputs["plan_inputs"]["sha256"] == scope.profile_sha256
                 and plan["topology_sha256"] == inputs["topology"]["sha256"], "workload plan differs from scope")
+        require(plan.get("tensor_parallel") == scope.tensor_parallel, "selection plan differs from tensor parallel degree")
         require_plan_serving_image(plan, image, contract=contract)
     receipt_root = pin(price_root, receipt_ref).path.parent
     evidence = read_pin(price_root, receipt_ref)["evidence"]
@@ -190,7 +192,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             head = kl_head_module(modules, plan)
             head_name = head[0] if head else None
             launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head_name)
-            expected = workload_evidence(phases, protocol["gate_phases"], scope, labels, launches, head=head_name)
+            expected = workload_evidence(phases, protocol["gate_phases"], scope, modules, labels, launches, head=head_name)
             token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
             verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
                                      token_count=token_count, scope=scope, launches=launches, image=image, table=table)

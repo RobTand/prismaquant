@@ -25878,9 +25878,14 @@ They check the file digest and require qualified cells for the exact image whose
 For cells with a serving code stamp, they check the installed source digest and require a matching `/opt/tessera/commit` marker.
 Without a code stamp, they require the installed contract and `TESSERA_GIT` to match the tracked pin.
 Stage 2 checks the runtime identity and admits the measured image for the architecture in the pinned plan before it publishes the receipt pin.
-Current pricing, Gold and Stage 5 repeat the plan image check. The construction census fallback requires one declared kernel build across the matched cells.
-Both current pricing modes group producer slices by source role and check each operator and launch against the plan's rank placement.
-Pricing fixed frames requires a topology. Gold and Stage 5 check saved launches against the pinned contract for the priced image.
+Current pricing, Gold and Stage 5 repeat the plan image check. All matched architecture names must identify the same construction census entry.
+The construction census fallback requires one declared kernel build across the matched cells.
+Both current pricing modes group producer slices by source role and use recipe names for producer modules.
+They check the served activation scales against the manifest and bind static B2 costs to those scales.
+TP1 uses source geometry. A multi-rank plan must supply a rank shape for each member.
+Pricing fixed frames requires a topology. Gold and Stage 5 require a resident Stage 2 scope with the same TP degree as the plan.
+Gold and Stage 5 check the deployed structure of each module against the Stage 2 operator on each rank.
+They verify saved launches against the pinned contract for the priced image.
 Before promotion, Stage 5 derives the serving target and unit contexts from the verified image, workload platform, execution mode and deployed manifest.
 It checks those fields and the Hessian metadata against the served arm.
 Stage 3 solves the caps in order in one process. The campaign invokes the mounted

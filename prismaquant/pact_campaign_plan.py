@@ -502,9 +502,16 @@ def require_launch_geometry(name, info, record, m):
             f"wrong native launch geometry or contract for {name}")
 
 
-def local_geometry(info, rank_shapes):
+def local_geometry(info, plan):
     roles = info["source_roles"]
-    shapes = [rank_shapes.get(n,(r["rows"],r["cols"])) for n,r in zip(info["member_order"],roles,strict=True)]
+    if plan["tensor_parallel"] == 1:
+        shapes = [(r["rows"], r["cols"]) for r in roles]
+    else:
+        rank_shapes = plan.get("rank_shapes", {})
+        shapes = []
+        for unit in info["member_order"]:
+            require(unit in rank_shapes, f"missing rank shape for {unit}")
+            shapes.append(rank_shapes[unit])
     return [rows for rows,_ in shapes], launch_shape(info, roles, shapes)
 
 
@@ -532,13 +539,23 @@ def deployed(plan, topo, manifest):
     expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
     fixed = topo["fixed_wire_manifest"] if topo is not None else {}
     by_roster = {tuple(members):m for m,members in (expected | plan["fixed_members"]).items()}
+    if topo is None:
+        dense = plan.get("producer_modules", {})
+        stacks = plan.get("stacks", {})
+        sources = dense | {module: info["source"] for module, info in stacks.items()}
+        by_source = {source: module for module, source in sources.items()}
+        require(len(by_source) == len(dense) + len(stacks), "ambiguous producer module mapping")
     source_keys = {v: k for k,v in plan["source_keys"].items()}
     source_keys.update({v["tensor"]: k for k,v in plan["expert_units"].items()})
     modules, assignment = {}, {}
     for native, info in manifest["modules"].items():
         roles = [source_keys[r["tensor"]] for r in info["roles"]]
         grouped = list(dict.fromkeys(roles))
-        module = native if topo is None else by_roster[tuple(grouped)]
+        if topo is None:
+            require(not by_source or native in by_source, f"unexpected producer module {native}")
+            module = by_source.get(native, native)
+        else:
+            module = by_roster[tuple(grouped)]
         require(module not in modules, "ambiguous producer module")
         fmt, contract = manifest_format(info)
         source_roles = []

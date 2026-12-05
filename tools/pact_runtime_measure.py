@@ -109,6 +109,7 @@ def measure_arm(stage, spec, base, output):
     if stage == "stage4":
         from prismaquant.pact_campaign_gold import stage4_scope
         scope = stage4_scope(spec, base)
+        require(plan["tensor_parallel"] == scope.tensor_parallel, "Stage 4 plan differs from tensor parallel degree")
     if is_teacher:
         from tessera.checkpoint_identity import source_identity
         from prismaquant.pact_campaign_io import bind_source
@@ -150,7 +151,7 @@ def measure_arm(stage, spec, base, output):
                                              {b["module"] for b in topo["blocks"]})
     for name, info in modules.items():
         info["fixed"] = name in topo["fixed_wire_manifest"]
-        info["local_role_rows"], info["local_shape"] = local_geometry(info, plan["rank_shapes"])
+        info["local_role_rows"], info["local_shape"] = local_geometry(info, plan)
     names = {name: plan["runtime_modules"][name] for name in modules}
     snapshot.require_unchanged()
     llm = LLM(**options)
