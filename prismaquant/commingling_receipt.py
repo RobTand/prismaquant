@@ -778,6 +778,7 @@ class RoutedClassAdditiveModel:
         _check_held_out_strata(model.held_out, scope)
         needs_independent = any(g != d and ref not in (g, d) for g, d in product(*domains))
         multiclass_stratum = defaultdict(bool)
+        active_multiclass_stratum = defaultdict(bool)
         independent_stratum = defaultdict(bool)
         for t in model.held_out:
             check.require(len(t.q) == 2 * len(weights), "wrong held-out expert count")
@@ -786,6 +787,7 @@ class RoutedClassAdditiveModel:
             active_rungs = {q for pair in active_pairs for q in pair}
             check.require(len(active_rungs) > 1, "routed class held-out trial must mix rungs among routed experts")
             independent_stratum[t.stratum] |= any(g != d and ref not in (g, d) for g, d in active_pairs)
+            active_multiclass_stratum[t.stratum] |= len(set(active_pairs)) > 1
             multiclass_stratum[t.stratum] |= (
                 len(set(pairs)) > 1 and (len(active_pairs) == 1 or len(set(active_pairs)) > 1)
             )
@@ -793,7 +795,7 @@ class RoutedClassAdditiveModel:
         for stratum in scope.required_fused_strata:
             check.require(
                 (bounds[1] == 1 or multiclass_stratum[stratum])
-                and (not needs_independent or independent_stratum[stratum] or multiclass_stratum[stratum]),
+                and (not needs_independent or independent_stratum[stratum] or active_multiclass_stratum[stratum]),
                 "missing independent routed class held-out trial",
             )
         return model

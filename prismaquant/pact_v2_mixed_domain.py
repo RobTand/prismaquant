@@ -166,19 +166,22 @@ class UniformCensuses:
         require_pricing_pin(receipt.scope)
         self.receipt, self.use = receipt, use
         self.op = op = receipt.scope.operators[use.operator]
-        coverage.require(use.module in op.modules and len(use.members) == len(op.role_order), "wrong mixed operator binding")
+        identity = tuple(range(len(op.role_order)))
+        coverage.require(
+            use.module in op.modules and _role_permutation(use.members, op.role_order, op.structure) == identity,
+            "wrong mixed operator binding",
+        )
         self.exact = defaultdict(list)
         self.anchors = {}
         self.anchor_perms = {}
         self.anchor_prices = {}
-        identity = tuple(range(len(op.role_order)))
         for key, other in receipt.scope.operators.items():
             if (use.module not in other.modules or
                 (other.rank, other.family, other.structure, other.activation_contract) !=
                 (op.rank, op.family, op.structure, op.activation_contract)):
                 continue
             perm = _role_permutation(op.role_order, other.role_order, op.structure)
-            if perm is None:
+            if perm is None or _role_permutation(use.members, other.role_order, op.structure) != perm:
                 continue
             rungs = tuple(other.reference_rungs[j] for j in perm)
             rows = tuple(other.role_rows[j] for j in perm)
@@ -223,6 +226,9 @@ class UniformCensuses:
         cell = phase, key
         coverage.require(cell in times, f"missing {label} timing for {cell}")
         (ticks,), scale = exact_column((times[cell],))
+        min_ticks = 1 if self.receipt.scope.phases[phase].single_token_decode else 0
+        coverage.require(expected >= min_ticks and ticks >= min_ticks,
+                         f"{phase}: isolated decode timing must be positive")
         coverage.require(ticks * self.receipt.ticks_per_ms == expected * scale, f"{cell}: {label} timing differs")
 
     def verify_captures(self, source, times):
@@ -248,7 +254,7 @@ class UniformCensuses:
         op = self.op
         coverage.require(op.structure == "dense", "requires dense census")
         groups = dense_role_groups(op.role_order, op.role_order if member_wire_roles is None else member_wire_roles)
-        if self.use.module.rsplit(".", 1)[-1] == "in_proj_qkvz" and len(groups) == 2:
+        if self.use.module.rsplit(".", 1)[-1] == "in_proj_qkvz":
             # The Qwen4 loader maps the qkv source to shards 0..2 and z to shard 3.
             role_leaves = tuple(r.rsplit(".", 1)[-1] for r in op.role_order)
             member_leaves = tuple(m.rsplit(".", 1)[-1] for m in self.use.members)
@@ -553,6 +559,9 @@ class _Menu:
                 ticks = times
             uses.append(use)
             resident[census.op.rank] = size
+        for p, t in zip(self.phases, ticks, strict=True):
+            coverage.require(not receipt.scope.phases[p].single_token_decode or t > 0,
+                             f"{p}: isolated decode timing must be positive")
         assignment = {m: self.op.candidate(q) for m,q in zip(self.members, qs, strict=True)}
         return BlockOption(assignment, Fraction(sum(self.loss[item] for item in assignment.items()), self.scale),
                            wire, {p: Fraction(t, receipt.ticks_per_ms) for p,t in zip(self.phases, ticks, strict=True)},
@@ -796,7 +805,10 @@ def _measured_ticks(censuses, tuples, times):
                     coverage.require((p, key) in times, f"missing measured whole-tuple timing for {p}/{key}")
                     (n,), scale = exact_column((times[p, key],))
                     t, remainder = divmod(n * c.receipt.ticks_per_ms, scale)
-                    coverage.require(t >= 0 and not remainder, "whole-tuple measurement requires exact nonnegative ticks")
+                    min_ticks = 1 if c.receipt.scope.phases[p].single_token_decode else 0
+                    coverage.require(not remainder and t >= min_ticks,
+                                     f"{p}: isolated decode timing must be positive" if min_ticks and not remainder
+                                     else "whole-tuple measurement requires exact nonnegative ticks")
                     ticks[p] = t
                 coverage.require(result.setdefault(qs, ticks) == ticks,
                                  "whole-tuple timing differs across captures or ranks")

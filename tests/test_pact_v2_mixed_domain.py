@@ -592,6 +592,19 @@ def test_qwen4_sliced_qkvz_schedule_cli_round_trip(tmp_path):
     with pytest.raises(ValueError, match="wire role ownership"):
         build_physical_schedule(single_topology(rev_uses[0]), rev_receipt, rev_losses, rev_frames, dense_times(rev_uses),
                                 mixed_specs={0: spec}, candidate_formats=fmts, byte_scope="frames", role_blob_bytes=rev_blobs)
+    # Three-member Qwen4 in_proj_qkvz must also fail closed rather than bypassing the two-owner check.
+    three_roles = ("in_proj_qkv", "in_proj_z", "in_proj_a")
+    three_raw, three_uses, three_losses, three_blobs = dense_case(tmp_path, three_roles, "model.layers.0.linear_attn.in_proj_qkvz")
+    for i, q in enumerate((1024, 1088)):
+        key = f"{q}/{three_uses[0].module}"
+        three_raw["scope"]["operators"][key]["role_rows"] = [8192, 4096, 256]
+        three_raw["resident_inventory"].append(backing(key, three_uses[0].module, "tessera_native.roles.3.words", 13 + 4 * i))
+    three_receipt, _ = seal(tmp_path, three_raw)
+    three_frames = dense_catalog(three_uses, three_blobs, wire_roles=tuple("qkvz"))
+    with pytest.raises(ValueError, match="wire role ownership"):
+        build_physical_schedule(single_topology(three_uses[0]), three_receipt, three_losses, three_frames, dense_times(three_uses),
+                                mixed_specs={0: DenseMixedSpec(tuple("qkvz"), (("q", "k"), ("v",), ("z",)))},
+                                candidate_formats=fmts, byte_scope="frames", role_blob_bytes=three_blobs)
     built = build_physical_schedule(topo,receipt,losses,frames,times,mixed_specs={0:spec},**args)
     cfg = pin(tmp_path,"inputs",dict(expected_scope=raw["scope"],topology=asdict(topo),b2_losses=losses,
         wire_bytes=nested(frames),isolated_phase_ms=nested(times),
@@ -660,6 +673,18 @@ def test_routed_holdout_and_histogram_expert_roster(tmp_path):
     )
     with pytest.raises(ValueError, match="routed experts"):
         RoutedClassAdditiveModel.parse(one_ref, two_strata, receipt.evidence)
+    # Inactive expert diversity alone cannot satisfy needs_independent on the single active expert.
+    idle_independent = model | dict(
+        routing_histogram=[2, 0],
+        covered_w2_rungs=[512, 768, 1024],
+        class_count_bounds=[1, 2],
+        class_overhead_ticks=controls(lane, [(1, 0), (2, 0)]),
+        w13_deltas=controls(lane, [(768, 0), (1024, 3)]),
+        w2_deltas=controls(lane, [(512, -45), (768, 0), (1024, -2)]),
+        held_out=[trial(lane, [1024, 768, 768, 768], 103)],
+    )
+    with pytest.raises(ValueError, match="class held-out"):
+        RoutedClassAdditiveModel.parse(idle_independent, replace(receipt.scope, routing_histogram={"0/0": 2, "0/1": 0}), receipt.evidence)
 
 
 def test_same_window_operator_binds_uniform_and_class_lane(tmp_path):
@@ -744,7 +769,13 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
         build_physical_schedule(topo, dup_receipt, tied, frames, times | {(D, key): 1, (D, "canon/" + use.module): 12},
             candidate_formats=kwargs["candidate_formats"], byte_scope="frames", mixed_specs={0: measured_spec},
             role_blob_bytes=blobs)
-    # Qualified role names on an exact capture must still match short reference role_order before pruning.
+    # Single-token measured mixed decode must reject zero elapsed time just like uniform decode.
+    with pytest.raises(ValueError, match="decode timing must be positive"):
+        build_physical_schedule(topo, reordered_receipt, tied, frames, times | {(D, key): 0},
+            candidate_formats=kwargs["candidate_formats"], byte_scope="frames", mixed_specs={0: measured_spec},
+            role_blob_bytes=blobs)
+    # Qualified role names on an exact capture must still match short reference role_order before pruning,
+    # while a foreign layer's qualified uniform anchor must be rejected even when the reference uses short names.
     mlp = "model.layers.0.mlp"
     short_roles = ("gate_proj", "up_proj")
     full_roles = tuple(f"{mlp}.{r}" for r in short_roles)
@@ -764,6 +795,14 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
         build_physical_schedule(single_topology(q_uses[0]), q_receipt, q_tied, dense_catalog(q_uses, q_blobs, short_roles),
             dense_times(q_uses) | {(D, q_key): 1}, candidate_formats=kwargs["candidate_formats"],
             byte_scope="frames", mixed_specs={0: DenseMixedSpec(short_roles)}, role_blob_bytes=q_blobs)
+    f_raw, f_uses, f_losses, f_blobs = dense_case(tmp_path, full_roles, mlp + ".gate_up_proj")
+    f_raw["scope"]["operators"][f_uses[0].operator]["role_order"] = list(short_roles)
+    f_raw["scope"]["operators"]["1088/" + f_uses[0].module]["role_order"] = [f"model.layers.1.mlp.{r}" for r in short_roles]
+    f_receipt, _ = seal(tmp_path, f_raw)
+    with pytest.raises(ValueError, match="missing uniform census"):
+        build_physical_schedule(single_topology(f_uses[0]), f_receipt, f_losses, dense_catalog(f_uses, f_blobs, short_roles),
+            dense_times(f_uses), candidate_formats=kwargs["candidate_formats"],
+            byte_scope="frames", mixed_specs={0: DenseMixedSpec(short_roles)}, role_blob_bytes=f_blobs)
     for reference in (times | {(D,use.operator):20}, {k:v for k,v in times.items() if k != (D,use.operator)}):
         with pytest.raises(ValueError, match="reference timing"):
             build_physical_schedule(topo, receipt, tied, frames, reference, **kwargs)

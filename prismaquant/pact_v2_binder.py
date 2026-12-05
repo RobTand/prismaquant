@@ -318,6 +318,11 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
         if receipt.inventory_basis == "resident_tensors" and (other_rungs or modeled or mixed):
             coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
                              and len(binding.members) == len(option.assignment), f"{key}: full census does not cover {rungs}")
+            if source == "measured_whole_tuple":
+                for p in labels:
+                    coverage.require(not receipt.scope.phases[p].single_token_decode
+                                     or (p in option.phase_ms and Fraction(option.phase_ms[p]) > 0),
+                                     f"{p}: isolated decode timing must be positive")
             if tuple(binding.members) != op.role_order:
                 coverage.require(all(role_names_match(m, r, op.structure) for m, r in zip(binding.members, op.role_order)),
                                  f"{key}: mixed operator member order differs")
