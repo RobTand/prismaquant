@@ -25828,6 +25828,14 @@ The frontier's `latency_selection` records the rational budget, both point IDs, 
 Replay uses the original budget and verifies the complete frontier bytes. A stopped search supplies no selection.
 GB10 served A/B qualification remains pending for #5792. No measured speed improvement is claimed.
 
+For a balanced selection, set `--pact-balanced-loss-weight` or `--pact-balanced-latency-weight`.
+The other weight defaults to one. For `workload_ms`, the pinned workload sets the decode and prefill weights.
+The selector scales loss and workload ticks to their ranges on the complete frontier.
+It minimizes their weighted sum with exact fractions. A constant axis contributes zero.
+The optional `--pact-max-loss-rel` and `--pact-max-latency-rel` limit each increase relative to its own optimum.
+Campaigns preserve decimal weights and tolerances in `balanced_selection` through job publication and replay.
+Replay verifies the selected point, both optimum points, and the score.
+
 The results distinguish a complete solution, infeasibility, missing coverage and a search limit. A limit returns no points.
 The default limits allow 100,000 retained states and 8,000,000 transitions across menu construction, family-set coverage and search.
 With uniform peaks and two varying resources, a Fenwick sweep checks dominance in three dimensions, including loss.
@@ -26005,6 +26013,14 @@ and a zero tolerance are different policies.
 in each other edition that fits its resident byte budget on every rank.
 Ties favor lower workload latency, then point ID. The exact deltas are target
 minus source, as rational strings.
+Each matched row reports isolated, site, boundary, and checkpoint latency changes.
+The last three components give the commingling change. Their sum with isolated latency must reproduce the workload ticks exactly.
+The family count includes variable block formats and fixed Tessera wire frames. Stock norms and embeddings contribute no wire family.
+For fixed Tessera frames, the receipt must pin at least one producer manifest. Each manifest must match the byte count and format of every fixed frame.
+When the plan binds fixed frames to a topology digest, the price inputs must pin that topology.
+If supplied, `allowed_formats` must match those formats and agree across the price inputs, prices, and report.
+The `a16`, `fp8`, and `blackwell` tiers admit one, two, and three precision families.
+The registry maps hardware names to these menus. Serving still requires the pinned runtime evidence.
 
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
@@ -26032,11 +26048,21 @@ and cache paths (`TMPDIR`, `PRISMAQUANT_TMPDIR` when `TMPDIR` is unset,
 `XDG_CACHE_HOME`, `HF_HOME`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`,
 `VLLM_CACHE_ROOT`, `FLASHINFER_WORKSPACE_BASE`, and any non-writable/non-searchable
 `HOME`) into a sibling scratch directory inside its owned temporary staging
-directory — and for `stage2`/`stage4` binds unset `VLLM_RPC_BASE_PATH` to a
+directory — for `stage2`/`stage4` binds unset `VLLM_RPC_BASE_PATH` to a
 short private `/tmp` directory so `AF_UNIX` sockets stay within Linux path
-limits — resetting and
+limits, and cleans up its staging directory loudly on success while logging
+cleanup failures without masking the stage exception on failure — resetting and
 restoring `tempfile.tempdir` on exit so containerized stages never write to a
-read-only checkout or leak scratch into published outputs. On CUDA Spark hosts,
+read-only checkout or leak scratch into published outputs. For PACT containers,
+`tools/tessera_campaign_container.py` mounts a job-owned host-local cache
+directory at `/run/prismaquant/kernel-cache` (exporting `TRITON_CACHE_DIR`,
+`TORCHINDUCTOR_CACHE_DIR`, and `FLASHINFER_WORKSPACE_BASE` onto that bind mount
+instead of NFS or the container overlay) and removes it after container exit.
+PACT capture stages (`capture-routes`, `capture-hessians`, `stage1`) export
+`FLA_CACHE_MODE=strict` and resolve `FLA_CONFIG_DIR` per installed Triton minor
+(`prismaquant/fla_configs/gb10` for Triton 3.6, `gb10-triton-3.8` for Triton 3.8)
+so GB10 FLA Triton kernels run bitwise-identically across fresh container processes
+without applying Triton 3.8 pins onto Triton 3.6 runtimes. On CUDA Spark hosts,
 `campaign_capture_guard` splits the CPU cgroup cap from the device envelope
 (`total_memory - max(host_floor + margin, total_memory // 8)`), enforces that
 CUDA allocator fraction via `enforce_device_envelope` while preserving any
@@ -26085,9 +26111,8 @@ shard in the qualified serving image. It checks the construction census for
 each dense owner. The serving image must have qualified Tessera cells that name its full reference.
 When the census names a different image, each cell must match the census vLLM version.
 The cells must agree on one kernel build and match the census build when the census records one.
-The same image runs each cached arm export. After these jobs finish, it emits a
-Stage 1 job per shard in the native capture image,
-and one single-host Stage 2 or Stage 4 job per arm.
+The same image runs each cached arm export. The `jobs` command emits Stage 1
+jobs in the native capture image and one single-host Stage 2 or Stage 4 job per arm.
 For Qwen4 the environment record binds a capture image for the native HF
 forward and a serving image for the qualified vLLM cells. Job generation
 requires the capture image digest for Stage 0. Later measurement stages require both image digests and the qualified serving image. Each job checks its launch digest.
@@ -26129,6 +26154,19 @@ reads the exact producer wire, checks its digest and native source weight,
 and requires census-attested partitions for every dense owner. Stage 1 uses the
 Wave 2C BF16 weight-delta cast before FP32 accumulation. It requests the cotangent of each tapped
 projection output. This includes frozen projections of integer-indexed rows.
+A Stage 1 job spec can set `layers_per_shard` to a positive integer.
+Each job groups producer shards by consecutive decoder layer ranges, including fixed-only layers.
+The bundle mounts the work directory and each safe shared external wire directory read-only.
+Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
+It writes results under `work_dir/b2-bundles`.
+It loads the teacher once and shares one forward pass per fit sequence and one backward pass per probe.
+Before the worker reads the wires, the capture guard reserves the larger of the decode and scoring peaks.
+For CUDA, it also reserves CPU space for the largest weight copy used for a digest.
+Each decode retains one sub-shard and the earlier renders needed for B2.
+The scoring peak includes the Fisher workspace and saved activations from the first scored layer to the output head.
+The worker releases each window's cotangents before the next forward pass.
+Read the relative shard pins in `bundle.json` and resolve their paths from the bundle directory.
+Pass the resulting flat list to `join-stage1`.
 A missing gradient refuses the shard. `join-stage1` checks the published shard
 and wire digests before it emits the shared catalog. Stage 2 measures the
 configured prompt shapes with matched CUDA event draws on each rank. Each

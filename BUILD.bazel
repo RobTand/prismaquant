@@ -6752,6 +6752,10 @@ pq_py_library(
     srcs = [
         "prismaquant/fla_config_pin.py",
     ],
+    data = [
+        ":files/prismaquant/fla_configs",
+        "prismaquant/fla_config_pin.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
@@ -8939,7 +8943,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/campaign_container_spec",
         ":prismaquant/digests",
+        ":prismaquant/fla_config_pin",
         ":prismaquant/pact_campaign_hessian",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_jobs",
@@ -12337,6 +12343,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/commingling_receipt",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
@@ -15539,6 +15546,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_platform_tiers",
+    srcs = [
+        "prismaquant/pact_platform_tiers.py",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/prismaquant/cb_ldlq",
     srcs = [
         "archive/gridbook_lane_2026-09-02/prismaquant/cb_ldlq.py",
@@ -17745,6 +17759,8 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_platform_tiers",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/pact_v2_cli",
         ":prismaquant/pact_v2_promotion",

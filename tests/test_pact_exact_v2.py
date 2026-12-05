@@ -787,3 +787,45 @@ def test_qwen4_256_expert_scale_projection_and_exact_solve():
     assert result.status == "complete" and len(result.points) == 1
     assert result.points[0].totals.resident_by_rank == (fixed_resident + 44_000,)
     assert all(fmt == formats[0] for _, fmt in result.points[0].assignment)
+
+
+def test_balanced_selection_on_a_two_phase_frontier():
+    from prismaquant.pact_exact_v2 import select_balanced_workload_point as pick
+
+    # The two equally weighted phases give latencies 12, 5, and 2.
+    menu = [option("unit", fmt, loss=loss, ticks=ticks) for fmt, loss, ticks in (
+        ("accurate", -10, (4, 20)), ("middle", -8, (2, 8)), ("fast", 0, (2, 2)))]
+    result = solve(plan(menu, weights=(Fraction(1, 2),) * 2), goal="frontier")
+    assert [p.totals.workload_ticks for p in result.points] == [12, 5, 2]
+    chosen = pick(result, loss_weight="0.4", latency_weight="2/5")
+    assert (chosen.selected_index, chosen.pure_loss_index, chosen.pure_latency_index, chosen.eligible_count) == (1, 0, 2, 3)
+    assert (chosen.norm_loss, chosen.norm_latency, chosen.score) == (Fraction(1, 5), Fraction(3, 10), Fraction(1, 4))
+    assert chosen.loss_weight == chosen.latency_weight == Fraction(1, 2)
+    assert pick(result, loss_weight=4).selected_index == 0
+    assert pick(result, latency_weight=4).selected_index == 2
+    assert pick(result, max_loss_rel="1/5", max_latency_rel="3/2") == replace(chosen, eligible_count=1)
+    for inputs in (dict(max_loss_rel=0, max_latency_rel=0), dict(loss_weight=False), dict(latency_weight=0),
+                   dict(max_latency_rel="-0.1"), dict(max_loss_rel=-1), dict(loss_weight="nan")):
+        with pytest.raises(ValueError):
+            pick(result, **inputs)
+    for empty in (replace(result, complete=False), replace(result, points=())):
+        with pytest.raises(ValueError, match="complete"):
+            pick(empty)
+
+
+@pytest.mark.parametrize("loss,ticks,winner", [((2,), (2,), "a"), ((1, 1), (4, 2), "b"),
+                                                ((1, 2), (4, 4), "a"), ((1, 2), (4, 2), "a")])
+def test_balanced_zero_ranges_and_canonical_ties(loss, ticks, winner):
+    from prismaquant.pact_exact_v2 import select_balanced_workload_point
+
+    # Wire costs keep the equal-loss or equal-latency alternatives on the skyline.
+    menu = [option("unit", fmt, loss=l, ticks=(t,), wire=i if len(set(ticks)) != 1 else 2-i)
+            for i, (fmt, l, t) in enumerate(zip("ab", loss, ticks))]
+    result = solve(plan(menu), goal="frontier")
+    result = replace(result, points=result.points[::-1])
+    chosen = select_balanced_workload_point(result)
+    assert result.points[chosen.selected_index].assignment == (("unit", winner),)
+    if len(set(loss)) == 1:
+        assert chosen.norm_loss == 0
+    if len(set(ticks)) == 1:
+        assert chosen.norm_latency == 0

@@ -7,6 +7,8 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
+from weakref import ref as weakref
 
 import pytest
 import torch
@@ -440,6 +442,27 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
     refused["container"]["mounts"].append(dict(source=str(model), target=target+"/extra", readonly=True))
     with pytest.raises(RuntimeError, match="overlaps"):
         command(refused)
+    refused_cache = deepcopy(launch)
+    refused_cache["container"]["mounts"].append(dict(source=str(model), target="/run/prismaquant/kernel-cache/x", readonly=True))
+    with pytest.raises(RuntimeError, match="overlaps"):
+        command(refused_cache)
+    cache_host = tmp_path / "host-kcache"
+    cache_host.mkdir()
+    argv_with_cache = podman_command(
+        launch, row["argv"][6:], cwd=str(cwd), image_id="sha256:"+"a"*64,
+        admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
+        cidfile=tmp_path/"cid", pact_kernel_cache_dir=cache_host,
+    )
+    assert f"type=bind,src={cache_host},dst=/run/prismaquant/kernel-cache" in argv_with_cache
+    assert "TRITON_CACHE_DIR=/run/prismaquant/kernel-cache/triton" in argv_with_cache
+    assert "TORCHINDUCTOR_CACHE_DIR=/run/prismaquant/kernel-cache/inductor" in argv_with_cache
+    assert "FLASHINFER_WORKSPACE_BASE=/run/prismaquant/kernel-cache/flashinfer" in argv_with_cache
+    from tools.tessera_campaign_container import _cleanup_pact_kernel_cache, _container_never_created
+    for rc in (0, -15, None):
+        rec = {"removed": False, "cleanup_errors": [], "creation_returncode": rc, "cid": None}
+        assert not _container_never_created(True, rec, tmp_path / "missing.cid")
+    _cleanup_pact_kernel_cache(cache_host, rec)
+    assert cache_host.exists() and any("removal was not confirmed" in e for e in rec["cleanup_errors"])
     if producer:
         exporter = root / "tessera/export.py"
         original = exporter.read_bytes()
@@ -2052,6 +2075,8 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
             launch = campaign_json(argv[4].encode())
             assert launch["checkout_mount"] == dict(source=str(checkout), target="/workspace", readonly=True, commit=commit)
             assert launch["env"]["PYTHONPATH"] == "/workspace" and argv[5] == "--"
+            assert launch["env"]["FLA_CACHE_MODE"] == "strict"
+            assert "FLA_CONFIG_DIR" not in launch["env"]
             argv = argv[6:]
         else:
             assert row["gpus"] == 0
@@ -2776,13 +2801,14 @@ def test_routed_scale_refuses_another_campaign_reply(monkeypatch):
         read(5)
 
 
-@pytest.mark.parametrize("change", ["none", "buffer", "plan_count", "truncated", "failed"])
+@pytest.mark.parametrize("change", ["none", "buffer", "plan_count", "truncated", "failed", "mixing", "fixed_menu", "fixed_roster",
+                                    "missing_manifest", "missing_topology", "wrong_manifest_format"])
 def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_path, monkeypatch, change, put):
     from dataclasses import asdict
 
     from prismaquant import pact_campaign
     from prismaquant.pact_campaign_prices import subset_priced_schedule
-    from prismaquant.pact_campaign_report import compare_variant_frontiers, report_campaign
+    from prismaquant.pact_campaign_report import compare_variant_frontiers, format_mixing_tier_breakdown, report_campaign
     from prismaquant.pact_v2_binder import BlockOption, OperatorUse, WorkloadCaps
     from prismaquant.pact_v2_cli import replay_proposal_bytes
     from tests.pact_v2_fixtures import D, FP4, P, census_row, one_block, price
@@ -2839,6 +2865,9 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     scope["phases"] = scope["phases"] | {P: scope["phases"][P] | {"batch_size": scope["phases"][P]["M"]}}
     scope["tessera_e4m3_decode_once"] = "0"
     menu, records, catalog, b2, frames = [], [], {}, {}, {}
+    mixing = change == "mixing"
+    if mixing:
+        scope["fixed_launches"] = {p: [["stock", "head"]] for p in (D, P)}
     for family, rung, wire, resident, loss, times in (
         (FP4, 896, 100, 60, 3, (1, 4)), (FP8, 1088, 200, 110, 4, ("1/2", 2)), (BF, 1024, 400, 150, 1, (2, 5)),
     ):
@@ -2847,23 +2876,71 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         op = op_row(family, "x", ("x",), (rung,))
         scope["operators"][key] = op
         records.append(census_row(0, fmt, resident, [(key, "x", "weight")]))
+        if mixing and family == BF:
+            loss = 6
         for phase in scope["phases"]:
-            receipt["checkpoint_rows"].append(dict(phase=phase, active_set=[family], price=price(0)))
+            checkpoint = 0
+            if mixing:
+                boundary, checkpoint = {BF: (300000, 60000), FP8: (90000, 120000), FP4: (30000, -30000)}[family]
+                receipt["boundary_rows"].append(dict(phase=phase, edge="exit", left=op["launches"][phase],
+                                                     right=["stock", "head"], price=price(boundary)))
+            receipt["checkpoint_rows"].append(dict(phase=phase, active_set=[family], price=price(checkpoint)))
         menu.append(BlockOption({"x": fmt}, loss, wire, dict(zip((D, P), times)), (OperatorUse(key, "x", ("x",)),),
                                 None, (0,), (0,)))
         catalog[fmt] = {"x": {"blob_sha256": "a" * 64}}
         b2[fmt] = {"wire_sha256": "b" * 64, "b2": loss}
         frames[key] = dict(container_bytes=wire, projections={})
 
+    two_fixed_frames = change in ("fixed_roster", "missing_manifest", "missing_topology", "wrong_manifest_format")
+    fixed_owners, fixed_frames, fixed_formats = [], {}, {}
+    fixed_modules = {"y": (BF, 3072, 30)} if change == "fixed_menu" else {}
+    if two_fixed_frames:
+        fixed_modules = {"y": (BF, 3072, 20), "z": (FP4, 896, 30)}
+    for module, (family, rung, size) in fixed_modules.items():
+        fixed_formats[module] = f"{family}_R{rung}"
+        key = f"{fixed_formats[module]}/{module}"
+        scope["operators"][key] = op_row(family, module, (module,), (rung,))
+        fixed_owners.append((key, module))
+        fixed_frames[module] = size
+        records.append(census_row(0, module, 70, [(key, module, "weight")]))
+    if fixed_modules:
+        fixed_families = sorted({family for family, _, _ in fixed_modules.values()})
+        for phase in (D, P):
+            receipt["checkpoint_rows"].append(dict(phase=phase, active_set=sorted([*fixed_families, FP8]), price=price(0)))
+        menu = [opt for opt in menu if opt.assignment["x"].startswith(FP8)]
+    if change == "fixed_menu":
+        # A topology-free receipt uses the producer's module names directly.
+        plan_pin = put("legacy-wire-plan.json", {k: v for k, v in plan.items() if k != "topology_sha256"})
+        scope["profile_sha256"] = plan_pin["sha256"]
+        receipt["evidence"]["manifest/arm"] = put("arm.json", {"modules": {
+            "y": dict(family="TESSERA_BF16", roles=[dict(q256=3072)], container_bytes=30)}})
+    if two_fixed_frames:
+        topo = dict(blocks=[dict(module="x", members=["x"])], fixed_wire_manifest=fixed_formats | {"norm": "PASSTHROUGH"})
+        topo_pin = put("wire-topology.json", topo)
+        plan_pin = put("wire-plan.json", plan | dict(topology_sha256=topo_pin["sha256"],
+                       fixed_members={m: [m] for m in fixed_frames}, source_keys={m: m+".weight" for m in "xyz"}))
+        scope["profile_sha256"] = plan_pin["sha256"]
+        modules = {f"producer.{m}": dict(family=route, container_bytes=size,
+                   roles=[dict(tensor=m+".weight", q256=rung, rows=20)]) for m, route, size, rung in (
+                       ("x", "TESSERA_FP8", 200, 1088), ("y", "TESSERA_BF16", 20, 3072), ("z", "TESSERA_NVFP4", 30, 896))}
+        receipt["evidence"]["manifest/arm"] = put("arm.json", dict(modules=modules))
     scope_digest = ComminglingScope.parse(scope).digest()
     receipt["inventory_basis"] = "resident_tensors"
     receipt["evidence"]["resident_tensors"] = put("census.json", dict(
-        scope_sha256=scope_digest, modules={k: ["x"] for k in scope["operators"]},
+        scope_sha256=scope_digest, modules={k: op["modules"] for k, op in scope["operators"].items()},
         backings=[{k: v for k, v in row.items() if k != "evidence"} for row in records]))
     receipt["resident_inventory"] = [dict(row, evidence="resident_tensors") for row in records]
     schedule = asdict(one_block(tmp_path, receipt, menu[0], blocks=(tuple(menu),)).schedule)
+    if fixed_frames:
+        schedule.update(fixed_wire=sum(fixed_frames.values()), fixed_resident=[70 * len(fixed_frames)],
+                        fixed_families=fixed_families, fixed_owners=fixed_owners if change == "fixed_menu" else None)
+    if mixing:
+        schedule["edges"] = {p: [dict(edge_id="exit", left=0, right="head")] for p in (D, P)}
+        schedule["fixed_launches"] = {p: {"head": ["stock", "head"]} for p in (D, P)}
     shared = {k: put(f"{k}.json", data) for k, data in dict(receipt=receipt, scope=scope, catalog={"catalog": catalog}).items()}
     shared["sensitivity"] = [put("b2.json", {"per_unit": {"x": b2}})]
+    if two_fixed_frames:
+        shared["topology"] = topo_pin
     full = list(catalog)
     universal = full[1:]
     case = dict(workload=dict(unit="step", denominator=3, phases=[[1, 1], [2048, 2]], decode_only=True),
@@ -2872,12 +2949,14 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
 
     def edition(name, allowed, settings):
         output = tmp_path / name
-        priced_schedule = subset_priced_schedule(schedule, allowed)
+        priced_schedule = schedule if allowed is None else subset_priced_schedule(
+            schedule, allowed, fixed_formats=fixed_formats.values())
         schedule_pin = write(output, "schedule.json", codec.encoded(priced_schedule))
-        inputs = shared | {"plan_inputs": plan_pin, "allowed_formats": allowed}
+        menu_input = {} if allowed is None else {"allowed_formats": allowed}
+        inputs = shared | {"plan_inputs": plan_pin} | menu_input
         prices = dict(scope_digest=scope_digest, inputs=inputs, input_directory=str(tmp_path), schedule=schedule_pin,
-                      stock=[], fixed_frames={}, shared_bf16_bytes=0, quantizable_params=400, uniform_endpoints={},
-                      members={"x": ["x"]}, frames=frames, cell_launch_agreement={}, decode_once="0", allowed_formats=allowed)
+                      stock=fixed_owners, fixed_frames=fixed_frames, shared_bf16_bytes=0, quantizable_params=400, uniform_endpoints={},
+                      members={"x": ["x"]}, frames=frames, cell_launch_agreement={}, decode_once="0", **menu_input)
         price_pin = write(output, "prices.json", codec.encoded(prices))
         pact_campaign.solve_campaign(shared | dict(schedule=schedule_pin, cases={"decode": settings}, goal="frontier", limits={}),
                                      tmp_path, output, schedule_base=output)
@@ -2889,6 +2968,99 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         assert (output / "report/solved.json").read_bytes() == solved.read_bytes()
         files = {"prices": output / "prices.json", "summary": output / "report/stage3_frontier_summary.json"}
         return {k: file_pin(p) for k, p in files.items()}, frontier, report_spec
+
+    if fixed_frames:
+        explicit, _, explicit_spec = edition("explicit", [full[1], *fixed_formats.values()], case)
+        implicit, _, implicit_spec = edition("implicit", None, case)
+        comparison = compare_variant_frontiers(dict(explicit=explicit, implicit=implicit), tmp_path)
+        def rejects(spec, other, prices, report, filename, error):
+            output = tmp_path / spec["track"]
+            report_dir = output / "report"
+            inputs = prices["inputs"]
+            if inputs["receipt"] != shared["receipt"]:
+                solve = read_pin(output, spec["solved"])["inputs"] | {"receipt": inputs["receipt"]}
+                solve_dir = output / (filename + "-solve")
+                pact_campaign.solve_campaign(solve, tmp_path, solve_dir, schedule_base=output)
+                solved = file_pin(solve_dir / "stage3_frontier_summary.json")
+                spec, report = spec | {"solved": solved}, report | {"solved": solved}
+            price_pin = write(output, filename, codec.encoded(prices))
+            with pytest.raises(ValueError, match=error):
+                report_campaign(spec | {"prices": price_pin}, output, output/"rejected")
+            assert not (output/"rejected").exists()
+            write(report_dir, filename, codec.encoded(report | {"prices_sha256": price_pin["sha256"]}))
+            forged = dict(prices=file_pin(output/filename), summary=file_pin(report_dir/filename))
+            with pytest.raises(ValueError, match=error):
+                compare_variant_frontiers({"other": other, "forged": forged}, tmp_path)
+
+        if two_fixed_frames:
+            assert [v["family_count"] for v in comparison["variants"].values()] == [3, 3]
+            prices = read_pin(tmp_path, implicit["prices"])
+            report = read_pin(tmp_path, implicit["summary"])
+            if change == "fixed_roster":
+                for filename, sizes, error in (("missing.json", {"y": 50}, "fixed frame roster"),
+                                               ("swapped.json", {"y": 30, "z": 20}, "manifest.*bytes")):
+                    rejects(implicit_spec, explicit, prices | {"fixed_frames": sizes}, report, filename, error)
+                wrong = put("wrong-topology.json", topo | {"fixed_wire_manifest": {"y": fixed_formats["y"]}})
+                inputs = prices["inputs"] | {"topology": wrong}
+                rejects(implicit_spec, explicit, prices | {"inputs": inputs}, report | {"inputs": inputs},
+                        "wrong-roster.json", "fixed frame formats differ from topology")
+                return
+            evidence = receipt["evidence"].copy()
+            del evidence["manifest/arm"]
+            if change == "missing_manifest":
+                missing = put("missing-manifest.json", receipt | {"evidence": evidence})
+                inputs = prices["inputs"] | {"receipt": missing}
+                rejects(implicit_spec, explicit, prices | {"inputs": inputs, "fixed_frames": {"y": 30, "z": 20}},
+                        report | {"inputs": inputs}, "unverified-sizes.json", "fixed frames require pinned producer manifest evidence")
+                return
+
+            native = {key.removeprefix("producer."): info for key, info in modules.items()}
+            labeled = {m: {"format": fmt, "container_bytes": fixed_frames[m]} for m, fmt in fixed_formats.items()}
+            evidence["manifest/arm"] = put("native.json", {"modules": native | labeled})
+            bad = native | {"z": native["z"] | {"family": "TESSERA_FP8"}}
+            evidence["manifest/other"] = put("wrong-family.json", {"modules": bad})
+            conflict = put("conflicting-manifests.json", receipt | {"evidence": evidence})
+            inputs = {k: v for k, v in prices["inputs"].items() if k != "topology"} | {"receipt": conflict}
+            if change == "missing_topology":
+                rejects(implicit_spec, explicit, prices | {"inputs": inputs}, report | {"inputs": inputs},
+                        "omitted-topology.json", "fixed frames require pinned topology")
+                return
+            legacy = {k: v for k, v in inputs.items() if k != "plan_inputs"}
+            rejects(implicit_spec, explicit, prices | {"inputs": legacy}, report | {"inputs": legacy},
+                    "raw-manifest.json", "manifest/other: manifest format differs for z")
+            return
+        assert [v["family_count"] for v in comparison["variants"].values()] == [2, 2]
+        row, = comparison["matched_resident_budgets"]["implicit"]["explicit"]["decode"]
+        assert (row["tier_transition"], row["delta_workload_latency_ms"]) == ("2-family->2-family", "0")
+        prices = read_pin(tmp_path, explicit["prices"])
+        report = read_pin(tmp_path, explicit["summary"])
+        phantom = [*prices["allowed_formats"], full[0]]
+        report["tracks"]["explicit"]["allowed_formats"] = prices["allowed_formats"] = phantom
+        rejects(explicit_spec, implicit, prices, report, "phantom-report.json", "allowed_formats differ")
+        prices["inputs"]["allowed_formats"] = report["inputs"]["allowed_formats"] = phantom
+        rejects(explicit_spec, implicit, prices, report, "phantom-inputs.json", "realized wire formats")
+        return
+
+    if mixing:
+        settings = case | {"max_loss_rel": None, "balanced_selection": {"loss_weight": "1/3"}}
+        reports = {name: edition(name, allowed, settings)[0] for name, allowed in (
+            ("a16", full[-1:]), ("fp8", universal), ("blackwell", full))}
+        pairs = format_mixing_tier_breakdown(reports, tmp_path)
+        for source, target, width, loss, isolated, boundary, checkpoint, commingling, total in (
+            ("a16", "fp8", "1-family->2-family", "-2", "-5/2", "-21/100", "3/50", "-3/20", "-53/20"),
+            ("fp8", "blackwell", "2-family->3-family", "-1", "3/2", "-3/50", "-3/20", "-21/100", "129/100"),
+            ("a16", "blackwell", "1-family->3-family", "-3", "-1", "-27/100", "-9/100", "-9/25", "-34/25"),
+        ):
+            row = pairs[source][target]["decode"][0]
+            assert (row["tier_transition"], row["delta_surrogate_loss"], row["delta_isolated_latency_ms"],
+                    row["delta_boundary_latency_ms"], row["delta_checkpoint_latency_ms"], row["delta_commingling_latency_ms"],
+                    row["delta_workload_latency_ms"]) == (width, loss, isolated, boundary, checkpoint, commingling, total)
+        assert pairs["a16"]["blackwell"]["decode"][0]["source_commingling_latency_ms"] == "9/25"
+        assert pairs["a16"]["blackwell"]["decode"][0]["target_commingling_latency_ms"] == "0"
+        with pytest.raises(ValueError, match="outside a16 tier"):
+            format_mixing_tier_breakdown({"other": reports["fp8"], "blackwell": reports["blackwell"]},
+                                        tmp_path, tier_by_variant={"other": "a16"})
+        return
 
     variants = {}
     for name, allowed in (("blackwell", full), ("universal", universal)):
@@ -3045,7 +3217,7 @@ def test_stage3_budget_matches_each_rank():
         _matched_resident_budgets(source, frontier(("single", [80], 1)))
 
 
-def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monkeypatch):
+def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monkeypatch, capsys):
     import os
     import socket
     import tempfile
@@ -3137,6 +3309,62 @@ def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monk
         assert not rpc_observed["rpc_dir"].exists()
         assert "VLLM_RPC_BASE_PATH" not in os.environ
 
+        # Capture stages resolve runtime-scoped FLA_CONFIG_DIR under FLA_CACHE_MODE=strict without
+        # masking stage errors on staging cleanup failures, while surfacing cleanup failures on success.
+        import shutil as _shutil
+        from prismaquant import fla_config_pin, pact_campaign_hessian
+        fla_seen = {}
+        leftovers = []
+
+        def fake_capture_hessians(_spec, _base, _staged, *, final_output):
+            fla_seen["dir"] = os.environ.get("FLA_CONFIG_DIR")
+            raise ValueError("sentinel capture failure")
+
+        monkeypatch.setenv("FLA_CACHE_MODE", "strict")
+        monkeypatch.delenv("FLA_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(fla_config_pin, "installed_triton_version", lambda: "3.8.0")
+        monkeypatch.setattr(pact_campaign_hessian, "capture_hessians", fake_capture_hessians)
+        real_rmtree = _shutil.rmtree
+
+        def failing_rmtree(path, *a, **kw):
+            leftovers.append(Path(path))
+            raise OSError(16, "Device or resource busy", str(path))
+
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", failing_rmtree)
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-fail")])
+        stderr = capsys.readouterr().err
+        assert err.value.code == 2 and "sentinel capture failure" in stderr
+        assert str(leftovers[-1]) in stderr
+        assert Path(fla_seen["dir"]).name == "gb10-triton-3.8"
+        assert "FLA_CONFIG_DIR" not in os.environ
+        # Empty inherited FLA_CONFIG_DIR is restored verbatim; mismatched dir or unknown Triton minor fails closed.
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", real_rmtree)
+        monkeypatch.setenv("FLA_CONFIG_DIR", "")
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-empty-env")])
+        assert err.value.code == 2 and os.environ.get("FLA_CONFIG_DIR") == ""
+        monkeypatch.setenv("FLA_CONFIG_DIR", str(Path(fla_seen["dir"]).parent / "gb10"))
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-mismatch")])
+        assert err.value.code == 2 and "does not match installed Triton" in capsys.readouterr().err
+        monkeypatch.delenv("FLA_CONFIG_DIR")
+        monkeypatch.setattr(fla_config_pin, "installed_triton_version", lambda: "3.9.0")
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-unknown")])
+        assert err.value.code == 2 and "no pinned GB10 FLA config set" in capsys.readouterr().err
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", failing_rmtree)
+
+        # On a successful CPU plan, staging cleanup EBUSY surfaces loudly instead of returning 0 silently.
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["plan", str(spec_path), str(deep_parent / "plan-ebusy")])
+        stderr = capsys.readouterr().err
+        assert err.value.code == 2 and "Device or resource busy" in stderr and str(leftovers[-1]) in stderr
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", real_rmtree)
+        monkeypatch.delenv("FLA_CACHE_MODE", raising=False)
+        for p in leftovers:
+            real_rmtree(p, ignore_errors=True)
+
         # Caller-supplied TMPDIR alone is preserved for model staging without PRISMAQUANT_TMPDIR override.
         caller_tmp = tmp_path / "caller-tmp"
         caller_tmp.mkdir()
@@ -3161,7 +3389,7 @@ def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monk
 def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, monkeypatch):
     import math
     from prismaquant import memory_management
-    from prismaquant.pact_campaign_probe import campaign_capture_guard
+    from prismaquant.pact_campaign_probe import _reserve_stage1, campaign_capture_guard
 
     cgroup = tmp_path / "cgroup"
     (cgroup / "job").mkdir(parents=True)
@@ -3220,18 +3448,11 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     memory_management.reserve_allocation(
         cuda_guard.check, "resident_source:before_layer:0", cpu_bytes=7_000_000_000, device_bytes=80_200_000_000
     )
-    # Still fails closed when CPU cgroup cap is exceeded.
-    with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
-        memory_management.reserve_allocation(
-            cuda_guard.check, "too-much-cpu", cpu_bytes=95_000_000_000, device_bytes=1_000_000
-        )
-    # Still fails closed when device envelope is exceeded.
     cuda_guard_dev = campaign_capture_guard("cuda")
     with pytest.raises(RuntimeError, match="capture device memory refusal"):
         memory_management.reserve_allocation(
             cuda_guard_dev.check, "too-much-gpu", cpu_bytes=1_000_000, device_bytes=expected_device
         )
-    # Still fails closed when unified physical host memory is insufficient.
     avail[0] = 60_000_000_000
     cuda_guard_low = campaign_capture_guard("cuda")
     with pytest.raises(RuntimeError, match="capture physical memory refusal"):
@@ -3251,3 +3472,360 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     looser_guard = campaign_capture_guard("cuda")
     assert looser_guard.device_bytes == expected_device
     assert allocator_state["set_calls"] == [(0, pytest.approx(expected_device / gb10_total))]
+    weight = torch.empty((248320, 2048), device="meta", dtype=torch.bfloat16)
+    roster = [(None, {"module": "lm_head"}, ["lm_head"], ["bf16"])]
+    workspace = (roster, [{"lm_head": weight}], {"lm_head"}, None, SimpleNamespace(device=torch.device("cuda")), {}, {}, {})
+    _reserve_stage1(looser_guard, *workspace)
+    assert looser_guard.last["future_allocation_bytes"] >= 1_017_118_720
+    (cgroup / "job/memory.max").write_text(str(2_342_641_664 + real_guard.MARGIN_BYTES + (2 << 20)))
+    with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
+        _reserve_stage1(looser_guard, *workspace)
+
+
+@pytest.mark.parametrize("width, wires", [(2, mode) for mode in ("local", "symlink", "absolute")]
+                         + [(width, "local") for width in ("omitted", None, 0, -1, True, "2")])
+def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
+    model, outside = tmp_path / "model", tmp_path / "external"
+    external, work = outside / "producer", (outside if wires == "symlink" else tmp_path) / "work"
+    model.mkdir()
+    work.mkdir(parents=True)
+    dense, moe, fixed, head = "model.layers.0.dense", "model.layers.2.experts", "model.layers.1.fixed", "lm_head"
+    expert_units = {f"{moe}.{i}.{role}": dict(expert=i) for i in range(2) for role in ("gate", "up")}
+    blocks = [dict(module=dense, layer_index=0, members=[dense]), dict(module=moe, layer_index=2, members=list(expert_units))]
+    topo = put("topo", dict(blocks=blocks, fixed_wire_manifest=dict.fromkeys((fixed, head), BF + "_R1024")))
+    plan = put("plan", dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1, shared_files={},
+                            stacks={moe: {}}, expert_units=expert_units, source_keys={head: "lm_head.weight"},
+                            fixed_members={name: [name] for name in (fixed, head)}))
+    bounds = [(dense, 0, 1), (moe, 0, 2), (moe, 2, 4), (head, 0, 1), (fixed, 0, 1)]
+    parts = []
+    for block, start, end in bounds:
+        entry = work / f"wire-{block}-{start}-{end}"
+        root = entry if wires == "local" else external / entry.name / "output"
+        identity = dict(block=block, start=start, end=end)
+        ref = write(root, "wire-shard.json", codec.encoded(dict(inputs=identity)))
+        absolute = ref | dict(path=str(root / ref["path"]))
+        write(entry if wires == "absolute" else root, "wire-shard.pin.json",
+              codec.encoded(absolute if wires == "absolute" else ref))
+        if wires == "symlink":
+            entry.symlink_to(root, target_is_directory=True)
+        parts.append(identity | dict(wire_shard=absolute))
+    out = (tmp_path if wires == "local" else external) / "jobs"
+    cache = {"source_digest_cache": str(outside / "cache")} if wires == "absolute" else {}
+    spec = dict(stage="stage1", image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement=cache,
+                work_dir=str(work), experts_per_shard=1)
+    if width != "omitted":
+        spec["layers_per_shard"] = width
+    if width not in ("omitted", 2):
+        with pytest.raises(ValueError, match="invalid layers_per_shard"):
+            jobs(spec, tmp_path, out, out)
+        assert not out.exists()
+        return
+    jobs(spec, tmp_path, out, out)
+    rows = campaign_json((out / "jobs.json").read_bytes())
+    payloads = [read_pin(out, row["spec"]) for row in rows]
+    if width == "omitted":
+        assert [row["name"] for row in rows] == [f"b2-{b}-{s}-{e}" for b, s, e in bounds]
+        assert [{k: payload[k] for k in part} for payload, part in zip(payloads, parts, strict=True)] == parts
+        return
+    assert [p["shards"] for p in payloads] == [[parts[0], parts[4]], parts[1:4]]
+    assert [row["name"] for row in rows] == ["b2-chunk-0-l0-1", "b2-chunk-1-l2-3"]
+    expected = {work: True, work / "b2-bundles": False} | ({external: True} if wires != "local" else {})
+    expected.update((Path(path), False) for path in cache.values())
+    for row, payload in zip(rows, payloads, strict=True):
+        assert not parts[0].keys() & payload.keys()
+        mounts = campaign_json(row["argv"][4].encode())["container"]["mounts"]
+        assert row["argv"][-1] == str(work / "b2-bundles" / row["name"])
+        assert {Path(m["target"]): (m["source"], m["readonly"]) for m in mounts
+                if Path(m["target"]).is_relative_to(work) or Path(m["target"]).is_relative_to(outside)} == {
+                    path: (str(path), ro) for path, ro in expected.items()}
+
+
+@pytest.fixture
+def stage1_bundle(tmp_path, monkeypatch, put):
+    from tessera.export import encode_linear_planes, served_recipe
+    from tessera.fixture_build import fixture_build
+    from tessera.tensor_digest import tensor_identity
+    from prismaquant import memory_management as memory, pact_campaign_probe as probe
+    from prismaquant.pact_campaign_wire import shard_roster
+    from prismaquant.tensor_digests import token_ids_int32_sha256
+    from prismaquant.tessera_formats import get_tessera_family
+
+    class Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up = torch.nn.Parameter(torch.randn(2, 64, 32, dtype=torch.bfloat16) / 8)
+
+        def forward(self, x, ids, weights):
+            out = torch.zeros_like(x)
+            for expert in range(2):
+                mask = ids[:, 0] == expert
+                if mask.any():
+                    gate, up = torch.nn.functional.linear(x[mask], self.gate_up[expert]).chunk(2, -1)
+                    out[mask] = gate + up
+            return x + out * weights
+
+    ids, forwards = torch.tensor([[0, 1, 0], [2, 4, 6]]), []
+    class Teacher(torch.nn.Module):
+        config = SimpleNamespace(vocab_size=4096, hidden_size=32, num_hidden_layers=2)
+        def __init__(self):
+            super().__init__()
+            self.emb = torch.nn.Embedding(8, 32, dtype=torch.bfloat16)
+            self.layers = torch.nn.ModuleList([torch.nn.ModuleDict(dict(
+                dense=torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16), experts=Experts())),
+                torch.nn.ModuleDict(dict(experts=Experts(), fixed=torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)))])
+
+        def forward(self, input_ids, use_cache):
+            forwards.append(tuple(input_ids.flatten().tolist()))
+            x = self.layers[0]["dense"](self.emb(input_ids[0]))
+            for i, layer in enumerate(self.layers):
+                route = (input_ids[0, :, None] + i) % 2
+                x = layer["experts"](x, route, torch.full_like(route, 0.5, dtype=x.dtype))
+            logits = self.layers[1]["fixed"](x).unsqueeze(0)
+            return SimpleNamespace(logits=logits.repeat(1, 1, self.config.vocab_size // logits.shape[-1]))
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5774)
+        model = Teacher().requires_grad_(False)
+    profile = SimpleNamespace(live_to_recipe_name=lambda name: name,
+                              packed_expert_parent_for_projection=lambda role: "gate_up",
+                              packed_expert_projection_names=lambda parent: ("gate", "up"))
+    menus = [BF + "_R1024", FP8 + "_R1024@e4m3_per_row_unfloored_t2",
+             FP4 + "_R896@e2m1_group16_ue4m3_dynamic_t2", FP8 + "_R1088@e4m3_per_row_unfloored_t2"]
+    dense, fixed = "layers.0.dense", "layers.1.fixed"
+    blocks = [dict(module=dense, layer_index=0, members=[dense], candidate_formats=[[f, f] for f in menus])]
+    stacks, units, bounds = {}, {}, [(dense, 0, 1)]
+    for i, name in enumerate(("layers.0.experts", "layers.1.experts")):
+        members = [f"{name}.{e}.{r}" for e in range(2) for r in ("gate", "up")]
+        units.update({member: dict(expert=j // 2) for j, member in enumerate(members)})
+        stacks[name] = dict(layer=i)
+        blocks.append(dict(module=name, layer_index=i, members=members, candidate_formats=[[f, f] for f in menus[:3]]))
+        bounds.extend([(name, 0, 2), (name, 2, 4)])
+    topo = dict(blocks=blocks, fixed_wire_manifest={fixed: menus[0]})
+    topo_ref = put("topology.json", topo)
+    plan = dict(topology_sha256=topo_ref["sha256"], fixed_members={fixed: [fixed]}, stacks=stacks,
+                expert_units=units, source_keys={n: n + ".weight" for n in (dense, fixed)})
+    save_file(dict(input_ids=ids), tmp_path / "ids")
+    save_file(probe.capture_routes(model, dict(enumerate(layer["experts"] for layer in model.layers)),
+                                   {"fit": ids}), tmp_path / "routes")
+    spec = dict(plan_inputs=put("plan.json", plan), topology=topo_ref, fit_ids=file_pin(tmp_path / "ids"),
+                source_files=put("source.json", {"teacher": "a" * 64}), image=QWEN4_IMAGE, capture_image=QWEN4_IMAGE,
+                hessian_reference=put("hessian.json", {}), k_probes=2, seed_base=5774,
+                routing_traces=file_pin(tmp_path / "routes"), calibration=put("calibration.json",
+                    dict(fit_ids_sha256=token_ids_int32_sha256(ids), fit_tokens=ids.numel())))
+    spec["gate_ids"] = spec["fit_ids"]
+    spec["route_capture"] = put("route_capture.json", dict(inputs=spec, routing_traces=spec["routing_traces"]))
+    parts = []
+    with fixture_build():
+        for j, (name, start, end) in enumerate([*bounds, (fixed, 0, 1)]):
+            item = dict(block=name, start=start, end=end)
+            block, members, formats = shard_roster(plan, topo, spec | item)
+            weights, _, packed = probe.block_projections(plan, block, members, dict(model.named_modules()), profile)
+            catalog = {}
+            for fmt in formats:
+                family, rung = fmt.split("@")[0].split("_R")
+                grid, q256 = get_tessera_family(family).payload_grid(), int(rung)
+                recipe = served_recipe(grid, q256, "routed_moe" if packed else "dense")
+                catalog[fmt] = {}
+                for k, (unit, w) in enumerate(weights.items()):
+                    filename = f"wire-{j}/{k}-{fmt}"
+                    blob = encode_linear_planes(w.float(), grid=grid, q256=q256, name=unit, body=recipe.body,
+                        span=recipe.span, scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
+                        window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
+                        channel_sigma=recipe.channel_sigma)[0].blob
+                    ref = write(tmp_path, filename, blob)
+                    catalog[fmt][unit] = dict(file=Path(filename).name, blob_sha256=ref["sha256"],
+                        source_wire_sha256=ref["sha256"], blob_bytes=ref["byte_count"], identity=dict(source=tensor_identity(w)))
+            parts.append(item | dict(wire_shard=put(f"wire-{j}/manifest.json", dict(inputs=spec | item, catalog=catalog))))
+    for name, value in {"memory.max": str(16 << 30), "memory.current": "0",
+                        "memory.stat": "anon 0\nfile 0\nshmem 0\nfile_dirty 0\nfile_writeback 0\n",
+                        "membership": "0::/\n"}.items():
+        (tmp_path / name).write_text(value)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+    monkeypatch.setattr(memory, "_host_memory_info", lambda: (32 << 30, 32 << 30))
+    def guard(budget):
+        return memory.CaptureMemoryGuard("cpu", cgroup_root=tmp_path, membership=tmp_path / "membership", device_bytes=budget)
+    teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"])))
+    snapshot = Mock(wraps=probe.pinned_snapshot)
+    monkeypatch.setattr(probe, "require_spark_host", lambda: None)
+    monkeypatch.setattr(probe, "native_teacher", teacher)
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
+    monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
+    return SimpleNamespace(spec=spec, parts=parts, guard=guard, teacher=teacher, snapshot=snapshot,
+                           forwards=forwards, stage=probe.stage1, model=model)
+
+
+def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundle):
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    run = stage1_bundle
+    single, bundled = [], tmp_path / "bundled"
+    for i, part in enumerate(run.parts):
+        out = tmp_path / f"single-{i}"
+        out.mkdir()
+        run.stage(run.spec | part, tmp_path, out, device="cpu")
+        single.append(file_pin(out / "shard.json"))
+    for call in (run.teacher, run.snapshot):
+        call.reset_mock()
+    run.forwards.clear()
+    prior, released = [], []
+    grad = torch.autograd.grad
+    def track_grads(*args, **kwargs):
+        grads = grad(*args, **kwargs)
+        prior.extend(weakref(g) for g in grads)
+        return grads
+    def check_prior(*_):
+        if prior:
+            released.append(all(g() is None for g in prior))
+    monkeypatch.setattr(torch.autograd, "grad", track_grads)
+    bundled.mkdir()
+    with run.model.register_forward_pre_hook(check_prior):
+        run.stage(run.spec | {"shards": run.parts}, tmp_path, bundled, device="cpu")
+    assert released == [True]
+    assert run.teacher.call_count == run.snapshot.call_count == 1
+    assert run.forwards == [(0, 1, 0), (2, 4, 6)]
+    refs = read_pin(bundled, read_pin(bundled, file_pin(bundled / "bundle.pin.json")))["shards"]
+    assert [ref["sha256"] for ref in refs] == [ref["sha256"] for ref in single]
+    expected_counts = [[2], [2, 2], [1, 1], [1, 1], [2, 2]]
+    for i, ref in enumerate(refs):
+        directory = (bundled / ref["path"]).parent
+        manifest = read_pin(bundled, ref)
+        assert read_pin(directory, file_pin(directory / "shard.pin.json"))["sha256"] == ref["sha256"]
+        if i < len(expected_counts):
+            cost = read_pin(directory, manifest["sensitivity"])
+            assert list(cost["sequences_with_gradient"].values()) == expected_counts[i]
+            assert any(cell["b2"] > 0 for menu in cost["per_unit"].values() for cell in menu.values())
+        else:
+            assert "sensitivity" not in manifest
+    flat = [ref | {"path": str(bundled / ref["path"])} for ref in refs]
+    for shards, name in ((single, "joined-single"), (flat, "joined-bundle")):
+        join_stage1(run.spec | {"shards": shards}, tmp_path, tmp_path / name)
+    assert (tmp_path / "joined-single/catalog.json").read_bytes() == (tmp_path / "joined-bundle/catalog.json").read_bytes()
+    fixed = tmp_path / "fixed-only"
+    run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
+    assert run.teacher.call_count == len(run.forwards) == 2
+    assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
+
+
+def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):
+    from prismaquant import pact_campaign_probe, pact_campaign_wire
+
+    run = stage1_bundle
+    spec = run.spec | {"shards": run.parts}
+    out = tmp_path / "refused"
+    out.mkdir()
+    for change, message in ((dict(shards=[]), "empty or invalid Stage 1 shards"),
+                            (dict(shards=[run.parts[0], run.parts[0]]), "overlapping Stage 1 shard members"),
+                            (dict(block=run.parts[0]["block"]), "single shard fields")):
+        with pytest.raises(ValueError, match=message):
+            run.stage(spec | change, tmp_path, out, device="cpu")
+    run.teacher.assert_not_called()
+    monkeypatch.setattr(run.model.config, "vocab_size", 32768)
+    monkeypatch.setattr(pact_campaign_probe, "campaign_capture_guard", lambda device: run.guard(1280 << 10))
+    monkeypatch.setattr(pact_campaign_wire, "scored_wires", lambda *args: pytest.fail("decoded before admission"))
+    with pytest.raises(RuntimeError, match="capture device memory refusal"):
+        run.stage(spec, tmp_path, out, device="cpu")
+    assert not list(out.iterdir())
+
+
+def test_signed_latency_decomposition_conserves_each_tick():
+    from fractions import Fraction
+    from prismaquant.pact_campaign_report import _point_latency_decomposition
+
+    frontier = dict(workload=dict(unit="request", denominator=3, phases=[[4, 0], [512, 2], [1, 1]]), ticks_per_ms=7)
+    point = dict(workload_ticks=12, breakdown=dict(
+        blocks=[dict(isolated_ticks=[8, 5], site_ticks=[{"x": 1, "y": 3}, {"x": -2}])],
+        edges=[dict(phase=1, ticks=7), dict(phase=0, ticks=-2)], checkpoint_ticks=[4, -2]))
+    parts = _point_latency_decomposition(point, frontier)
+    assert [parts[k + "_workload_ticks"] for k in ("isolated", "site", "boundary", "checkpoint", "commingling")] == [
+        7, 2, 1, 2, 5]
+    assert parts["commingling_latency_ms"] == Fraction(5, 7)
+    with pytest.raises(ValueError, match="workload ticks"):
+        _point_latency_decomposition(point | {"workload_ticks": 13}, frontier)
+
+
+def test_balanced_decimal_cap_at_thirteen_ticks(tmp_path, put, monkeypatch):
+    from prismaquant import pact_campaign, pact_v2_cli
+    from tests.pact_v2_fixtures import D, historical_frontier_inputs
+
+    monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+    original = historical_frontier_inputs(tmp_path)
+    receipt = original["receipt"].read_json() | {"ticks_per_ms": 1}
+    schedule = original["schedule"].read_json()
+    for option in schedule["blocks"][0]:
+        option["phase_ms"][D] = 13 if option["loss"] == 0 else 10
+    pins = dict(receipt=put("receipt.json", receipt), scope=put("scope.json", receipt["scope"]),
+                schedule=put("schedule.json", schedule))
+    workload = dict(unit="step", phases=[[1, 1]], denominator=1)
+    case = dict(objective="decode_ms", workload=workload, caps=dict(wire=1, latency_ms=20, placement=None, resident=None),
+                balanced_selection=dict(loss_weight=2, max_latency_rel="CAP"))
+    spec = pins | dict(limits={}, goal="frontier", cases={"case": case})
+
+    def selected(path):
+        frontier = campaign_json(path.read_bytes())
+        assert sorted(p["workload_ticks"] for p in frontier["points"]) == [10, 13]
+        return next(p for p in frontier["points"] if p["point_id"] == frontier["selected_point_id"])
+
+    argv = ["--pact-goal", "frontier", "--pact-objective", "decode_ms", "--pact-wire-cap-bytes", "1",
+            "--pact-latency-cap-ms", "20", "--pact-balanced-loss-weight", "2", "--pact-max-latency-rel", "0.3"]
+    for flag, ref in (("commingling-receipt", pins["receipt"]), ("physical-schedule", pins["schedule"]),
+                      ("expected-scope", pins["scope"]), ("workload", put("workload.json", workload))):
+        argv.extend([f"--pact-{flag}", str(tmp_path/ref["path"]), f"--pact-{flag}-sha256", ref["sha256"]])
+    assert pact_v2_cli.main([*argv, "--output", str(tmp_path/"cli.json")]) == 0
+    expected = selected(tmp_path/"cli.json")
+    assert (expected["workload_ticks"], expected["assignment"]) == (13, {"x": BF + "_R1024"})
+    for name, token in (("number", b'0.3'), ("string", b'"0.3"'), ("below", b'0.29999999999999999999')):
+        path = tmp_path / "solve.json"
+        path.write_bytes(codec.encoded(spec).replace(b'"CAP"', token))
+        campaign_main(["solve", str(path), str(tmp_path/name)])
+        point = selected(tmp_path/name/"case/frontier.json")
+        if name == "below":
+            assert point["workload_ticks"] == 10
+        else:
+            assert point == expected
+    case["balanced_selection"] = None
+    put("null.json", spec)
+    campaign_main(["solve", str(tmp_path/"null.json"), str(tmp_path/"null")])
+    assert "latency_selection" not in campaign_json((tmp_path/"null/case/frontier.json").read_bytes())
+    from prismaquant.pact_campaign_io import campaign_case_inputs
+
+    with pytest.raises(ValueError, match="balanced_selection must be a mapping"):
+        campaign_case_inputs(spec, case | {"balanced_selection": 2}, receipt=None, schedule=None, scope=receipt["scope"])
+
+
+def test_variant_comparison_requires_tier_mapping(tmp_path):
+    from prismaquant.pact_campaign_report import compare_variant_frontiers
+
+    for invalid in ([], "fp8", {1: "fp8"}, {"a": 2}):
+        with pytest.raises(ValueError, match="tier_by_variant must be a mapping"):
+            compare_variant_frontiers({"a": {}, "b": {}}, tmp_path, tier_by_variant=invalid)
+
+
+def test_legacy_case_named_balanced_selection(tmp_path, put, monkeypatch):
+    from prismaquant import pact_campaign
+    from tests.pact_v2_fixtures import historical_frontier_inputs
+
+    monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+    inputs = historical_frontier_inputs(tmp_path)
+    pins = {key: file_pin(inputs[key].path) for key in ("schedule", "receipt")}
+    case = dict(objective="decode_ms", caps=dict(wire=1, latency_ms=0.3, placement=None, resident=None),
+                workload=dict(unit="step", denominator=1, phases=[[1, 1]]))
+    put("solve.json", pins | dict(scope=put("scope.json", inputs["expected_scope"]), limits={}, goal="frontier",
+                                  cases={"ordinary": case, "balanced_selection": case}))
+    output = tmp_path / "solve"
+    campaign_main(["solve", str(tmp_path/"solve.json"), str(output)])
+    ordinary = (output/"ordinary/frontier.json").read_bytes()
+    assert campaign_json(ordinary)["caps"]["latency_ms"] == "5404319552844595/18014398509481984"
+    assert ordinary == (output/"balanced_selection/frontier.json").read_bytes()
+
+
+@pytest.mark.parametrize("stage,section", [("solve", None), ("jobs", "measurement"), ("replay", "solve"), ("solved", "inputs")])
+def test_campaign_decimal_policy_slot(stage, section):
+    from prismaquant.pact_campaign_io import campaign_solve_json
+
+    cases = {"balanced_selection": {"caps": {"latency_ms": 0.3}, "balanced_selection": {"max_latency_rel": "TOKEN"}}}
+    doc = {"cases": cases} if section is None else {section: {"cases": cases}}
+    doc.update(stage="solve", metadata={"balanced_selection": {"max_latency_rel": 0.3}})
+    parsed = campaign_solve_json(codec.encoded(doc).replace(b'"TOKEN"', b'0.30000000000000000001'), stage=stage)
+    case = (parsed[section] if section else parsed)["cases"]["balanced_selection"]
+    assert case["balanced_selection"] == {"max_latency_rel": "0.30000000000000000001"}
+    assert case["caps"]["latency_ms"] == parsed["metadata"]["balanced_selection"]["max_latency_rel"] == 0.3

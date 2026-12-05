@@ -8338,6 +8338,7 @@ pq_py_library(
         "//:prismaquant/commingling_receipt",
         "//:prismaquant/container_runtime_identity",
         "//:prismaquant/digests",
+        "//:prismaquant/fla_config_pin",
         "//:prismaquant/footprint",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/lane_eligibility",
@@ -8350,6 +8351,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_campaign_control",
         "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/pact_campaign_hessian",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_jobs",
         "//:prismaquant/pact_campaign_offload",
@@ -8368,6 +8370,7 @@ pq_py_library(
         "//:prismaquant/sensitivity_probe",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/streaming_model",
+        "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_contract_resource",
         "//:prismaquant/tessera_export_lane",
         "//:prismaquant/tessera_formats",
@@ -12328,6 +12331,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/fla_config_pin",
+        "@pq_pip//pytest",
     ],
 )
 
@@ -13362,6 +13366,21 @@ pq_py_library(
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_platform_tiers",
+    path = "tests/test_pact_platform_tiers.py",
+    library = ":test_pact_platform_tiers_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -25631,6 +25650,21 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pact_platform_tiers_lib",
+    srcs = [
+        "test_pact_platform_tiers.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
+        "//:prismaquant/pact_platform_tiers",
+        "//:prismaquant/tessera_contract_resource",
+        "//:prismaquant/tessera_formats",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_test(

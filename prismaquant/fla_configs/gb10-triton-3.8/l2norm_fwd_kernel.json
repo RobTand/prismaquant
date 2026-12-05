@@ -1,0 +1,24 @@
+{
+ "autotune_entries": {
+  "8bf5f377dc035e427b576856bf1f7a78": {
+   "autotune_key": [
+    128,
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.float32"
+   ],
+   "config": {
+    "ir_override": null,
+    "kwargs": {
+     "BT": 8
+    },
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  }
+ },
+ "kernel_name": "l2norm_fwd_kernel",
+ "triton_version": "3.8.0"
+}
