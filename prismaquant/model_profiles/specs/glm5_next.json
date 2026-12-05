@@ -23,8 +23,8 @@
   "naming": {
     "live_to_recipe": [
       {
-        "regex": "[.]self_attn[.]forget_gate[.]",
-        "replace": ".self_attn."
+        "regex": "(^|[.])self_attn[.]forget_gate[.]",
+        "replace": "\\1self_attn."
       },
       {
         "regex": "[.]attn_hc[.](fn|base|scale)$",
@@ -133,8 +133,6 @@
     "self_attn.b_proj",
     "self_attn.f_a_proj",
     "self_attn.f_b_proj",
-    "self_attn.forget_gate.f_a_proj",
-    "self_attn.forget_gate.f_b_proj",
     "self_attn.g_a_proj",
     "self_attn.g_b_proj",
     "self_attn.o_proj",
@@ -142,7 +140,6 @@
     "self_attn.q_b_proj",
     "self_attn.kv_a_proj_with_mqa",
     "self_attn.kv_b_proj",
-    "self_attn.indexer",
     "self_attn.indexer.wq_b",
     "self_attn.indexer.wk",
     "self_attn.indexer.weights_proj",

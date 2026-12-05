@@ -19155,9 +19155,9 @@ checkpoint loader under BF16 execution.
 Gate: `tests/test_streaming_buffer_precision.py` and native GLM source parity.
 
 Re-stamped (2026-09-07, `fix/glm-streaming-campaign`) for **GLM live KDA
-pin aliases**. The profile's existing immutable attention scope also names
-`self_attn.forget_gate.f_a_proj` and `f_b_proj`, the live spellings produced by
-checkpoint conversion. Both source and live names remain pinned.
+pin aliases**. Checkpoint conversion puts `f_a_proj` and `f_b_proj` under
+`self_attn.forget_gate`. The profile accepts both spellings. The current
+profile stores the recipe spelling and maps the live spelling before matching.
 Gate: `tests/test_glm5_next_pinned_names.py`.
 
 Re-stamped (2026-09-07, `perf/joint-prepare-single-read`) for **verified
@@ -32776,7 +32776,7 @@ spellings, and the rule that a group is pinned whole or not at all.
 no `supported_lanes` **on purpose** — each is a statement about what a serving runtime does, and
 principle 14 refuses an unattested one; they are owed once a class exists to attest them, and
 until then `require_lane_supported` refuses the arch rather than guessing. `glm5_next` declares
-both, and its large `pinned_names` list is a principle-9 gate input recorded against vLLM PR
+both, and its `pinned_names` list is a principle-9 gate input recorded against vLLM PR
 #53906 (`ZJY0516/vllm@933876c`), which builds only routed experts, shared experts and dense
 MLPs with a `quant_config`; that citation must be re-attested against a pinned release before
 export. Its `default_serving_profile` is its own
@@ -32957,6 +32957,18 @@ non-floating or ≤1-D tensors → exclude with reasons, remaining `nn.Linear`
 weights → decide. **A matmul-fed node no rule matches fails the walk** with
 the node named and the op cited (einsum equations included). Reasons are
 first-class output for the shipcard, not log prose.
+
+The pin audit in #5827 leaves three specs with explicit names.
+
+| Profile | Pins | Reason |
+| --- | --- | --- |
+| `lfm2_moe` | 3 | The MoE router and the two `ShortConv` Linears. Stock vLLM v0.26 constructs `ShortConv` without a quantization config. The Tessera census offers both Linears, and `--cached-units` refuses the three row slices of `in_proj`. |
+| `glm5_next` | 18 | KDA, MLA, and indexer Linears lack stock compressed-tensors routes. Tessera's selective constructor has a separate census. The stock router and the draft `eh_proj` also lack stock quantization routes. |
+| `qwen4_exp` | 10 | The shared expert gate and eight hyper-connection Linears take no quantization config in the reference vLLM source. QSA can fold the indexer Linear into QKV when their quantization methods match. The pinned Tessera contract has no Qwen4 construction census. |
+
+`ModelProfile.is_pinned_name` checks the raw module name and the recipe name.
+Both names can include a trailing `.weight`. GLM's KDA forget projections
+use this lookup to share one pin per projection across both spellings.
 
 Two implementation facts are load-bearing and measured (torch 2.11):
 `data_ptr()` is 0 for every meta storage, so identity keys on the

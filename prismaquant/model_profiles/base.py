@@ -471,15 +471,15 @@ class ModelProfile(ABC):
         return ""
 
     def is_pinned_name(self, qname: str) -> bool:
-        """Return True when ``qname`` is covered by this profile's pins."""
-        name = str(qname)
-        module_name = name[:-7] if name.endswith(".weight") else name
-        for pinned in self.pinned_names():
-            pin = str(pinned)
-            pin_module = pin[:-7] if pin.endswith(".weight") else pin
-            if module_name == pin_module or module_name.endswith("." + pin_module):
-                return True
-            if name == pin or name.endswith("." + pin):
+        """Match pins against the given module name and its recipe name."""
+        pins = self.pinned_names()
+        if not pins:
+            return False
+        name = str(qname).removesuffix(".weight")
+        names = (name, self.live_to_recipe_name(name))
+        for pin in pins:
+            target = str(pin).removesuffix(".weight")
+            if any(candidate == target or candidate.endswith("." + target) for candidate in names):
                 return True
         return False
 

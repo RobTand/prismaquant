@@ -55,23 +55,12 @@ Fused-sibling groups, the dense-FFN ``w13`` (= w1 + w3) fusion, and the
 (``{qkv_proj: [q,k,v], w13: [w1,w3], in_proj: [in_proj]}``) — no
 hand-coded patterns to drift.
 
-Pins: the tied embedding (``embed_tokens`` / ``lm_head``), every RMSNorm
-(``operator_norm``, ``ffn_norm``, ``q_layernorm``, ``k_layernorm``,
-``embedding_norm``), the depthwise ``conv.conv`` Conv1d (stateful, not a
-Linear), the tiny MoE router ``feed_forward.gate``, and the F32
-``feed_forward.expert_bias`` routing-correction buffer
-(``use_expert_bias=True``; vLLM loads it as
-``gate.e_score_correction_bias``).
-
-The short-conv mixer Linears ``conv.in_proj`` / ``conv.out_proj`` are also
-pinned (BF16 passthrough). vLLM builds the mixer via
-``ShortConv(... prefix=".conv")`` WITHOUT a ``quant_config``
-(vllm/model_executor/models/lfm2_moe.py), so those Linears are always
-unquantized at serving time — emitting compressed-tensors scales for them
-makes the artifact fail to load (``KeyError: …short_conv.out_proj.
-input_global_scale``). Pinning keeps the export aligned with what vLLM can
-actually consume. They are a small share of params (the MoE experts hold
-~93%), so the bpp cost is negligible.
+The profile pins the MoE router ``feed_forward.gate`` and the two mixer
+Linears ``conv.in_proj`` and ``conv.out_proj``. Stock vLLM v0.26.0 creates
+``ShortConv`` without a quantization config in ``lfm2_moe.py:348``.
+Compressed-tensors serving failed at ``short_conv.out_proj.input_global_scale``
+in the original LFM validation. The newer Tessera census offers both Linears,
+but cached export refuses the three row partitions of ``short_conv.in_proj``.
 
 Text-only family: no multimodal umbrella and no MTP head, so
 ``live_to_recipe_name`` / ``source_tensor_name`` are identity and
@@ -145,7 +134,6 @@ class Lfm2MoeProfile(ModelProfile):
     #   - packed_experts.projection_splits: gate_up_proj -> [w1, w3],
     #                                        down_proj    -> [w2]
     #   - per_expert_regex matching ...experts.E.(w1|w2|w3)
-    #   - pins for embed/lm_head/all norms/conv.conv/gate/expert_bias
     # No further overrides are required.
 
     # ------------------------------------------------------------
