@@ -658,7 +658,8 @@ def test_register_direct_bracket_rungs(bad, document):
     from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
     runtime = load_tessera_serving_runtime_pin()
     scope.update(tessera_commit=runtime.commit, contract_sha256=runtime.contract_sha256)
-    scope.update(structure="routed_moe", routing_histogram={"0": 1}, routing_trace_sha256="1"*64)
+    scope.update(structure="routed_moe", routing_histogram={"0": 1}, routing_trace_sha256="1"*64,
+                 required_fused_strata=["center"])
     op = scope["operators"]["qk"]
     op.update(structure="routed_moe", role_order=["0.gate_proj", "0.up_proj", "0.down_proj"],
               role_rows=[128]*3, columns=128, activation_contract=FP8_T2, reference_rungs=[512]*3,
@@ -676,3 +677,5 @@ def test_register_direct_bracket_rungs(bad, document):
     else:
         model = RateBracketModel.parse(row, parsed, document["evidence"])
         assert [model.ticks_for(q, lane=model.lane) for q in qs] == qs
+        with pytest.raises(ValueError, match="held-out stratum"):
+            RateBracketModel.parse(row | {"held_out": [trial | {"stratum": "undeclared"}]}, parsed, document["evidence"])

@@ -517,6 +517,14 @@ def _residual(trial, predicted):
                   f"held-out {trial.stratum} residual exceeds its A/A band")
 
 
+def _check_held_out_strata(held_out, scope):
+    check.require(held_out and {t.stratum for t in held_out} == set(scope.required_fused_strata),
+                  "missing or unknown held-out stratum")
+    check.require(len({(t.stratum, t.aa_evidence, t.aa_band_ticks) for t in held_out}) == len(scope.required_fused_strata),
+                  "held-out A/A band differs within a stratum")
+    _distinct(((t.stratum, t.q) for t in held_out), "held-out tuple in stratum")
+
+
 @dataclass(frozen=True)
 class FusedAdditiveModel:
     """Add one measured role delta to the reference time for each role in the bound operator."""
@@ -568,11 +576,7 @@ class FusedAdditiveModel:
         d["role_deltas"] = tuple(role_deltas)
         held_out = d["held_out"] = _trials(d["held_out"], evidence)
         model = cls(**d)
-        check.require(held_out and {t.stratum for t in held_out} == set(scope.required_fused_strata),
-                      "missing or unknown held-out stratum")
-        check.require(len({(t.stratum, t.aa_evidence, t.aa_band_ticks) for t in held_out}) == len(scope.required_fused_strata),
-                      "held-out A/A band differs within a stratum")
-        _distinct(((t.stratum, t.q) for t in held_out), "held-out tuple in stratum")
+        _check_held_out_strata(held_out, scope)
         mixed_control = any(len(set(q)) > 1 and sum(a != b for a, b in zip(q, op.reference_rungs)) >= 2
                             for q in product(*domains))
         for trial in held_out:
@@ -771,6 +775,7 @@ class RoutedClassAdditiveModel:
         check.require(d["reference_ticks"] + sum(min(t.delta_ticks for t in d[field].values())
                       for field in ("w13_deltas", "w2_deltas", "class_overhead_ticks")) >= 0, "negative routed time")
         model = cls(**d)
+        _check_held_out_strata(model.held_out, scope)
         needs_independent = any(g != d and ref not in (g, d) for g, d in product(*domains))
         mixed = independent = multiclass = False
         for t in model.held_out:
@@ -826,6 +831,8 @@ class RateBracketModel:
             d[key] = _positive_coordinate(_tick_integer(d[key]), key)
         model = cls(**d, expected_width=len(op.role_order))
         check.require(len(domain) == 2 or model.held_out, "missing interior bracket trial")
+        if model.held_out:
+            _check_held_out_strata(model.held_out, scope)
         for trial in model.held_out:
             predicted = model.ticks_for(trial.q, lane=trial.lane)
             check.require(lo < trial.q[0] < hi, "held-out bracket trial must be interior")

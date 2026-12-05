@@ -131,16 +131,26 @@ class UniformCensuses:
         self.receipt, self.use = receipt, use
         self.op = op = receipt.scope.operators[use.operator]
         coverage.require(use.module in op.modules and len(use.members) == len(op.role_order), "wrong mixed operator binding")
-        self.exact = {}
+        self.exact = defaultdict(list)
+        self.exact_same_order = {}
         self.anchors = {}
         self.anchor_prices = {}
         for key, other in receipt.scope.operators.items():
             if (use.module not in other.modules or
-                (other.rank, other.family, other.structure, other.activation_contract, other.role_order) !=
-                (op.rank, op.family, op.structure, op.activation_contract, op.role_order)):
+                (other.rank, other.family, other.structure, other.activation_contract) !=
+                (op.rank, op.family, op.structure, op.activation_contract)):
                 continue
-            self.exact[other.reference_rungs] = key
-            if (len(set(other.reference_rungs)) == 1 and
+            if other.role_order == op.role_order:
+                rungs, rows = other.reference_rungs, other.role_rows
+                self.exact_same_order[rungs] = key
+            elif len(other.role_order) == len(op.role_order) and set(other.role_order) == set(op.role_order):
+                by_role = dict(zip(other.role_order, zip(other.reference_rungs, other.role_rows, strict=True), strict=True))
+                rungs = tuple(by_role[r][0] for r in op.role_order)
+                rows = tuple(by_role[r][1] for r in op.role_order)
+            else:
+                continue
+            self.exact[rungs].append((key, rows))
+            if (other.role_order == op.role_order and len(set(other.reference_rungs)) == 1 and
                 (other.quantizer, other.alias, other.launches, other.role_rows, other.columns)
                 == (op.quantizer, op.alias, op.launches, op.role_rows, op.columns)):
                 self.anchors[other.reference_rungs[0]] = key
@@ -166,21 +176,22 @@ class UniformCensuses:
         return sum(n for _, n, _ in self.rows[self.anchors[q]])
 
     def reconcile(self, rungs, total):
-        key = self.exact.get(tuple(rungs))
-        if key is not None:
+        for key, rows in self.exact.get(tuple(rungs), ()):
             op = self.receipt.scope.operators[key]
-            coverage.require((op.columns, op.role_rows) == (self.op.columns, self.op.role_rows), "exact capture shape differs")
+            coverage.require((op.columns, rows) == (self.op.columns, self.op.role_rows), "exact capture shape differs")
             coverage.require(self.shared(key) == self.shared(self.use.operator), "shared backing differs on exact capture")
             coverage.require(total == sum(n for _, n, _ in self.rows[key]), f"{key}: price differs from exact census")
         return total
 
     def verify_time(self, times, phase, key, expected, label):
+        coverage.require(times is not None, f"missing {label} timing table")
         cell = phase, key
         coverage.require(cell in times, f"missing {label} timing for {cell}")
         (ticks,), scale = exact_column((times[cell],))
         coverage.require(ticks * self.receipt.ticks_per_ms == expected * scale, f"{cell}: {label} timing differs")
 
     def verify_captures(self, source, times):
+        coverage.require(times is not None, "missing isolated_phase_ms timing table")
         for phase in self.receipt.scope.phases:
             models = self.receipt.timing_models.get((phase, self.use.operator, source), ())
             if not models:
@@ -189,12 +200,12 @@ class UniformCensuses:
                 if isinstance(model, RateBracketModel):
                     for q, ticks in ((model.anchor_lo_q256, model.anchor_lo_ticks), (model.anchor_hi_q256, model.anchor_hi_ticks)):
                         self.verify_time(times, phase, self.anchors.get(q), ticks, "bracket anchor")
-                elif times is not None:
+                else:
                     self.verify_time(times, phase, model.operator, model.reference_ticks, "reference")
-            for rungs, key in self.exact.items():
+            for rungs, entries in self.exact.items():
                 if any(_covers_capture(m, self.op, rungs) for m in models):
                     _, phases = modeled_use(self, rungs, source, (phase,), self.use)
-                    if times is not None:
+                    for key, _ in entries:
                         self.verify_time(times, phase, key, phases[phase][0], "exact capture")
 
     def dense_parts(self, qs, member_wire_roles=None):
@@ -395,9 +406,8 @@ def modeled_use(census: UniformCensuses, rungs, source, labels, use):
             matches = [m for m in matches if m.admits_classes(len(set(coordinates)))]
         coverage.require(len(matches) == 1, "missing or ambiguous whole-tuple lane model")
         models.append(matches[0])
-    exact = census.exact.get(tuple(rungs))
-    if exact is not None:
-        launches = census.receipt.scope.operators[exact].launches
+    for key, _ in census.exact.get(tuple(rungs), ()):
+        launches = census.receipt.scope.operators[key].launches
         coverage.require(all(launches[m.phase] == m.lane for m in models), "model differs from exact capture dispatch")
     if source == "rate_bracket_v1":
         totals = {verify_rate_bracket_resident_bytes(census, rungs, m) for m in models}
@@ -441,8 +451,7 @@ class _Menu:
         self.loss = dict(zip(entries, ticks))
 
     def verify_wire(self, rungs, header_bytes, blobs, catalog):
-        if catalog is None:
-            return
+        coverage.require(catalog is not None, "missing uniform wire catalog")
         module = self.uses[0].module
         for q in rungs:
             fmt = self.op.candidate(q)
@@ -452,7 +461,7 @@ class _Menu:
             wire = header_bytes + sum(_blob_size(blobs, (m, fmt)) for m in self.members)
             coverage.require(wire == measured, f"{cell}: role blobs and framing differ from wire catalog")
 
-    def option(self, qs, wire, *, measured=None):
+    def option(self, qs, wire, *, measured=None, isolated_phase_ms=None):
         receipt, source = self.receipt, self.source
         ticks = measured
         resident = list(self.zero)
@@ -460,8 +469,10 @@ class _Menu:
         for census in self.censuses:
             use = census.use
             if measured is not None:
-                key = census.exact.get(tuple(qs))
+                key = census.exact_same_order.get(tuple(qs))
                 coverage.require(key is not None, "missing measured tuple census")
+                for p, t in zip(self.phases, measured, strict=True):
+                    census.verify_time(isolated_phase_ms, p, key, t, "measured whole-tuple")
                 use = replace(use, operator=key)
                 census = UniformCensuses(receipt, use)
             size, phases = modeled_use(census, qs, source, self.phases, use)
@@ -491,8 +502,9 @@ class _Binding:
 
 def compose_dense_mixed_options(
     receipt: ComminglingReceipt, operators: Sequence[OperatorUse], b2_losses: LossTable, blob_bytes: BlobTable,
-    *, role_names: Sequence[str] | None = None, member_wire_roles: Sequence[Sequence[str]] | None = None,
-    wire_bytes: BlobTable | None = None, isolated_phase_ms: PhasePrices | None = None, measured_ticks: Mapping[tuple[int, ...], Mapping[str, int]] | None = None,
+    *, wire_bytes: BlobTable, isolated_phase_ms: PhasePrices, role_names: Sequence[str] | None = None,
+    member_wire_roles: Sequence[Sequence[str]] | None = None,
+    measured_ticks: Mapping[tuple[int, ...], Mapping[str, int]] | None = None,
     max_extensions: int = 8_000_000, max_dominance_checks: int = 8_000_000,
 ) -> ComposedBlockMenu:
     """Use the producer's wire role names in operator order. Blob sizes exclude the fused frame."""
@@ -536,7 +548,7 @@ def compose_dense_mixed_options(
                 continue
             wire = header + sum(blob_bytes[m,op.candidate(q)] for m,q in zip(menu.members, rates, strict=True))
             ticks = tuple(times[p] for p in menu.phases)
-            option = menu.option(rates, wire, measured=ticks)
+            option = menu.option(rates, wire, measured=ticks, isolated_phase_ms=isolated_phase_ms)
             key = tuple(sorted(option.assignment.items()))
             measured_options[key] = option
             bindings.append(MeasuredTuplePrice(_Binding(option.assignment, source), wire, option.resident_bytes, ticks))
@@ -591,7 +603,8 @@ def _strata(spreads, granularity, limit):
 
 def compose_routed_moe_mixed_options(
     receipt: ComminglingReceipt, operators: Sequence[OperatorUse], b2_losses: LossTable, blob_bytes: BlobTable,
-    *, granularity: str, wire_bytes: BlobTable | None = None, isolated_phase_ms: PhasePrices | None = None, max_strata: int = 4, max_extensions: int = 8_000_000, max_dominance_checks: int = 8_000_000,
+    *, granularity: str, wire_bytes: BlobTable, isolated_phase_ms: PhasePrices, max_strata: int = 4,
+    max_extensions: int = 8_000_000, max_dominance_checks: int = 8_000_000,
 ) -> ComposedBlockMenu:
     """Fold coupled projection profiles. Keep class identities until all class-dependent costs are known."""
     menu = _Menu(receipt, operators, b2_losses, "routed_class_additive_v1", isolated_phase_ms)
@@ -698,7 +711,7 @@ def _measured_ticks(censuses, tuples, times):
     result = {}
     for qs in tuples:
         for c in censuses:
-            key = c.exact.get(qs)
+            key = c.exact_same_order.get(qs)
             coverage.require(key is not None, f"missing measured tuple census for {qs}")
             ticks = {}
             for p in c.receipt.scope.phases:
