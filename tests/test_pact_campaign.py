@@ -455,6 +455,10 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
     assert "TRITON_CACHE_DIR=/run/prismaquant/kernel-cache/triton" in argv_with_cache
     assert "TORCHINDUCTOR_CACHE_DIR=/run/prismaquant/kernel-cache/inductor" in argv_with_cache
     assert "FLASHINFER_WORKSPACE_BASE=/run/prismaquant/kernel-cache/flashinfer" in argv_with_cache
+    from tools.tessera_campaign_container import _cleanup_pact_kernel_cache
+    rec = {"removed": False, "cleanup_errors": []}
+    _cleanup_pact_kernel_cache(cache_host, rec)
+    assert cache_host.exists() and any("removal was not confirmed" in e for e in rec["cleanup_errors"])
     if producer:
         exporter = root / "tessera/export.py"
         original = exporter.read_bytes()
@@ -3183,6 +3187,22 @@ def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monk
         assert str(leftovers[-1]) in stderr
         assert Path(fla_seen["dir"]).name == "gb10-triton-3.8"
         assert "FLA_CONFIG_DIR" not in os.environ
+        # Empty inherited FLA_CONFIG_DIR is restored verbatim; mismatched dir or unknown Triton minor fails closed.
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", real_rmtree)
+        monkeypatch.setenv("FLA_CONFIG_DIR", "")
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-empty-env")])
+        assert err.value.code == 2 and os.environ.get("FLA_CONFIG_DIR") == ""
+        monkeypatch.setenv("FLA_CONFIG_DIR", str(Path(fla_seen["dir"]).parent / "gb10"))
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-mismatch")])
+        assert err.value.code == 2 and "does not match installed Triton" in capsys.readouterr().err
+        monkeypatch.delenv("FLA_CONFIG_DIR")
+        monkeypatch.setattr(fla_config_pin, "installed_triton_version", lambda: "3.9.0")
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-unknown")])
+        assert err.value.code == 2 and "no pinned GB10 FLA config set" in capsys.readouterr().err
+        monkeypatch.setattr(pact_campaign.shutil, "rmtree", failing_rmtree)
 
         # On a successful CPU plan, staging cleanup EBUSY surfaces loudly instead of returning 0 silently.
         with pytest.raises(SystemExit) as err:

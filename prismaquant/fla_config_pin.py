@@ -67,6 +67,15 @@ def _dir_matches_triton_minor(directory: Path, target_minor: tuple[int, int]) ->
     return True
 
 
+def dir_matches_triton_version(directory: Path, triton_version: str | None = None) -> bool:
+    """Return True iff every JSON pin in ``directory`` matches the installed Triton minor."""
+    version = triton_version if triton_version is not None else installed_triton_version()
+    target_minor = _triton_minor(version)
+    if target_minor is None:
+        return False
+    return _dir_matches_triton_minor(directory, target_minor)
+
+
 def resolve_fla_config_dir(
     root: Path | None = None,
     *,
@@ -130,7 +139,7 @@ def pin_fla_configs() -> None:
             continue
         data = json.loads(path.read_text())
         file_minor = _triton_minor(data.get("triton_version"))
-        if runtime_minor is not None and file_minor is not None and file_minor != runtime_minor:
+        if runtime_minor is not None and file_minor != runtime_minor:
             continue
         tuner = _resolve_plain_tuner(name, modules)
         if tuner is None:
@@ -146,8 +155,8 @@ def pin_fla_configs() -> None:
 
 def _config_matches(observed, expected: dict | None) -> bool:
     if expected is None:
-        return True
-    if observed is None:
+        return observed is None
+    if not isinstance(expected, dict) or observed is None:
         return False
     return (
         getattr(observed, "kwargs", None) == expected.get("kwargs")

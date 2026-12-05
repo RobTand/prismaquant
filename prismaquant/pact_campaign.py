@@ -13,29 +13,71 @@ from .pact_campaign_io import (
     SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, pin, read_pin, require, require_spark_host,
     runtime_command, write,
 )
-from .pact_campaign_select import select
-from .pact_campaign_plan import export_plan, build_campaign_plan
-from .pact_campaign_offload import arm_view, body_source
-from .pact_campaign_report import compare_variant_frontiers, report_campaign
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .pact_v2_binder import replay_pareto_v2, solve_and_publish_v2
-from .pact_v2_cli import replay_proposal_bytes
+
+_LAZY_STAGE_EXPORTS = frozenset((
+    "select", "export_plan", "build_campaign_plan", "arm_view", "body_source",
+    "compare_variant_frontiers", "report_campaign",
+    "replay_pareto_v2", "solve_and_publish_v2", "replay_proposal_bytes",
+))
+
+
+def _stage_attr(name: str):
+    if name in globals():
+        return globals()[name]
+    if name == "select":
+        from .pact_campaign_select import select
+        return select
+    if name == "export_plan":
+        from .pact_campaign_plan import export_plan
+        return export_plan
+    if name == "build_campaign_plan":
+        from .pact_campaign_plan import build_campaign_plan
+        return build_campaign_plan
+    if name == "arm_view":
+        from .pact_campaign_offload import arm_view
+        return arm_view
+    if name == "body_source":
+        from .pact_campaign_offload import body_source
+        return body_source
+    if name == "compare_variant_frontiers":
+        from .pact_campaign_report import compare_variant_frontiers
+        return compare_variant_frontiers
+    if name == "report_campaign":
+        from .pact_campaign_report import report_campaign
+        return report_campaign
+    if name == "replay_pareto_v2":
+        from .pact_v2_binder import replay_pareto_v2
+        return replay_pareto_v2
+    if name == "solve_and_publish_v2":
+        from .pact_v2_binder import solve_and_publish_v2
+        return solve_and_publish_v2
+    if name == "replay_proposal_bytes":
+        from .pact_v2_cli import replay_proposal_bytes
+        return replay_proposal_bytes
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str):
+    if name in _LAZY_STAGE_EXPORTS:
+        return _stage_attr(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def solve_case(name, *, root, inputs):
     require_spark_host()
     name = campaign_label(name)
-    doc = solve_and_publish_v2(**inputs)
+    doc = _stage_attr("solve_and_publish_v2")(**inputs)
     if not doc["complete"]:
         raise ValueError(f"{name}: {doc['status']} {doc['first_refusal']}")
     raw = codec.encoded(doc)
     frontier = write(root, Path(name) / "frontier.json", raw)
-    checks = replay_pareto_v2(doc, raw, frontier["sha256"], point_id=None, **inputs)
+    checks = _stage_attr("replay_pareto_v2")(doc, raw, frontier["sha256"], point_id=None, **inputs)
     points = {}
     for point, check in zip(doc["points"], checks, strict=True):
         subdir = Path(name) / check.point_id
         assignment = point["assignment"]
-        proposal = replay_proposal_bytes(doc, point, check.frontier_sha256)
+        proposal = _stage_attr("replay_proposal_bytes")(doc, point, check.frontier_sha256)
         points[check.point_id] = {
             "assignment": write(root, subdir / "assignment.json", codec.encoded(assignment)),
             "proposal": write(root, subdir / "replay_proposal.json", proposal)}
@@ -74,9 +116,9 @@ def replay_campaign(spec, base, output):
     solve_campaign(shared | spec["solve"] | {"schedule": generated("prices/schedule.json")},
           base, output / "solve", schedule_base=output)
     solved = generated("solve/stage3_frontier_summary.json")
-    report_campaign(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
+    _stage_attr("report_campaign")(spec["report"] | {"prices": generated("prices/prices.json"), "solved": solved},
            output, output / "report", spec_base=base, replay_recipe=spec)
-    select(spec["select"] | {"scope": spec["scope"], "frontier_summary": solved, "prices": generated("prices/prices.json")},
+    _stage_attr("select")(spec["select"] | {"scope": spec["scope"], "frontier_summary": solved, "prices": generated("prices/prices.json")},
            base, output / "select", frontier_base=output, replay_recipe=spec)
     for path, digest in spec.get("expected_outputs", {}).items():
         require(file_sha256hex(output / path) == digest, f"recorded result differs at {path}")
@@ -139,12 +181,24 @@ def _stage_scratch(root: Path, *, vllm_rpc: bool = False, resolve_fla_config: bo
             rpc_dir = Path(tempfile.mkdtemp(dir="/tmp", prefix="pq-rpc-"))
             saved["VLLM_RPC_BASE_PATH"] = os.environ.get("VLLM_RPC_BASE_PATH")
             os.environ["VLLM_RPC_BASE_PATH"] = str(rpc_dir)
-        if resolve_fla_config and os.environ.get("FLA_CACHE_MODE") == "strict" and not os.environ.get("FLA_CONFIG_DIR"):
-            from .fla_config_pin import resolve_fla_config_dir
-            resolved = resolve_fla_config_dir(arch="gb10")
-            if resolved is not None:
-                saved["FLA_CONFIG_DIR"] = None
-                os.environ["FLA_CONFIG_DIR"] = str(resolved)
+        if resolve_fla_config and os.environ.get("FLA_CACHE_MODE") == "strict":
+            from .fla_config_pin import dir_matches_triton_version, installed_triton_version, resolve_fla_config_dir
+            triton_ver = installed_triton_version()
+            if triton_ver is not None:
+                inherited = os.environ.get("FLA_CONFIG_DIR")
+                if inherited:
+                    if not dir_matches_triton_version(Path(inherited), triton_ver):
+                        raise ValueError(
+                            f"inherited FLA_CONFIG_DIR={inherited!r} does not match installed Triton {triton_ver!r}"
+                        )
+                else:
+                    resolved = resolve_fla_config_dir(arch="gb10", triton_version=triton_ver)
+                    if resolved is None:
+                        raise ValueError(
+                            f"no pinned GB10 FLA config set matches installed Triton {triton_ver!r}"
+                        )
+                    saved["FLA_CONFIG_DIR"] = inherited
+                    os.environ["FLA_CONFIG_DIR"] = str(resolved)
         tempfile.tempdir = None
         yield scratch
     except BaseException:
@@ -220,26 +274,26 @@ def main(argv=None):
             elif args.stage == "solve":
                 solve_campaign(spec, base, staged)
             elif args.stage == "report":
-                report_campaign(spec, base, staged)
+                _stage_attr("report_campaign")(spec, base, staged)
             elif args.stage == "compare-variants":
-                comparison = compare_variant_frontiers(spec["variants"], base)
+                comparison = _stage_attr("compare_variant_frontiers")(spec["variants"], base)
                 write(staged, "variant_frontier_comparison.json", codec.encoded(comparison))
             elif args.stage == "price":
                 price(spec, base, staged)
             elif args.stage == "export-arm":
                 from .pact_campaign_offload import export_arm
-                export_plan(spec, base, staged)
+                _stage_attr("export_plan")(spec, base, staged)
                 export_arm(spec, base, staged)
             elif args.stage == "export-plan":
-                export_plan(spec, base, staged)
+                _stage_attr("export_plan")(spec, base, staged)
             elif args.stage == "body-source":
-                body_source(spec, base, staged)
+                _stage_attr("body_source")(spec, base, staged)
             elif args.stage == "arm-view":
-                arm_view(spec, base, staged)
+                _stage_attr("arm_view")(spec, base, staged)
             elif args.stage == "plan":
-                build_campaign_plan(spec, base, staged)
+                _stage_attr("build_campaign_plan")(spec, base, staged)
             else:
-                select(spec, base, staged)
+                _stage_attr("select")(spec, base, staged)
             if output.exists() or output.is_symlink():
                 raise ValueError(f"output exists at {output}")
             staged.rename(output)

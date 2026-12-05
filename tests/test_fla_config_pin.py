@@ -57,11 +57,13 @@ def test_identity_digest_follows_the_file_contents(tmp_path, monkeypatch):
     target.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
     assert fla_config_identity()["sha256"] != before["sha256"]
     monkeypatch.delenv("FLA_CONFIG_DIR")
-    assert fla_config_identity() == {"mode": "strict", "dir": None, "files": 0, "sha256": None,
-                                     "autotuned": []}
+    unset = fla_config_identity()
+    assert {k: unset[k] for k in ("mode", "dir", "files", "sha256")} == {
+        "mode": "strict", "dir": None, "files": 0, "sha256": None,
+    }
 
 
-def test_plain_autotuned_kernels_have_pins_and_need_strict_mode(monkeypatch):
+def test_plain_autotuned_kernels_have_pins_and_need_strict_mode(tmp_path, monkeypatch):
     import sys
     from types import SimpleNamespace
     from prismaquant import fla_config_pin
@@ -101,11 +103,21 @@ def test_plain_autotuned_kernels_have_pins_and_need_strict_mode(monkeypatch):
     with pytest.raises(ModuleNotFoundError, match="missing_dep"):
         fla_config_pin.pin_fla_configs()
 
-    # Cross-minor Triton 3.8 runtime must not load Triton 3.6 plain pins from gb10/.
+    # Cross-minor or unversioned pins must not load on Triton 3.8.
     fwd.cache.clear()
     bwd.cache.clear()
     fake_triton.__version__ = "3.8.0"
     monkeypatch.setattr(fla_config_pin.importlib, "import_module", fake_import)
+    fla_config_pin.pin_fla_configs()
+    assert fwd.cache == {} and bwd.cache == {}
+    no_ver = tmp_path / "no_ver"
+    shutil.copytree(CONFIGS, no_ver)
+    for name in fla_config_pin.PLAIN_AUTOTUNED:
+        p = no_ver / f"{name}.json"
+        doc = json.loads(p.read_text())
+        doc.pop("triton_version", None)
+        p.write_text(json.dumps(doc))
+    monkeypatch.setenv("FLA_CONFIG_DIR", str(no_ver))
     fla_config_pin.pin_fla_configs()
     assert fwd.cache == {} and bwd.cache == {}
 
@@ -132,7 +144,7 @@ def test_identity_reports_sorted_unpinned_autotuner_keys_once(tmp_path, monkeypa
     config.write_bytes(contents)
     wrong_cfg = SimpleNamespace(kwargs={}, num_warps=4, num_stages=2, num_ctas=1, maxnreg=None)
     module = ModuleType("fixture_fla_tuners")
-    module.z = Autotuner("z_kernel", {(2,): None, (1,): None, (3,): wrong_cfg, (10,): None})
+    module.z = Autotuner("z_kernel", {(2,): None, (1,): wrong_cfg, (3,): wrong_cfg, (10,): None})
     module.alias = module.z
     module.a = Heuristics(Autotuner("a_kernel", {(1,): None}))
     monkeypatch.setitem(sys.modules, "triton.runtime.autotuner", SimpleNamespace(Autotuner=Autotuner))
@@ -141,10 +153,11 @@ def test_identity_reports_sorted_unpinned_autotuner_keys_once(tmp_path, monkeypa
 
     assert fla_config_identity()["autotuned"] == [
         {"kernel": "a_kernel", "key": [1]},
+        {"kernel": "z_kernel", "key": [1]},
         {"kernel": "z_kernel", "key": [10]},
         {"kernel": "z_kernel", "key": [2]},
         {"kernel": "z_kernel", "key": [3]},
     ]
-    assert module.z.cache == {(2,): None, (1,): None, (3,): wrong_cfg, (10,): None}
+    assert module.z.cache == {(2,): None, (1,): wrong_cfg, (3,): wrong_cfg, (10,): None}
     assert module.a.fn.cache == {(1,): None}
     assert config.read_bytes() == contents

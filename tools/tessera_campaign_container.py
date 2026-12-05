@@ -644,19 +644,67 @@ def gpu_attachment(admission: dict, environ) -> tuple:
     return True, f"nvidia.com/gpu={index}"
 
 
+_NETWORK_FS_TYPES = frozenset(("nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "ceph", "glusterfs", "lustre"))
+_PACT_LOCAL_CACHE_ROOTS = ("/var/tmp", "/tmp")
+
+
+def _filesystem_type_for_path(path: Path) -> str | None:
+    resolved = path.resolve()
+    try:
+        lines = Path("/proc/mounts").read_text().splitlines()
+    except OSError:
+        return None
+    best_len = -1
+    best_fs = None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount_point = Path(parts[1].replace("\040", " "))
+        try:
+            resolved.relative_to(mount_point)
+        except ValueError:
+            continue
+        depth = len(mount_point.parts)
+        if depth > best_len:
+            best_len = depth
+            best_fs = parts[2]
+    return best_fs
+
+
+def _select_pact_local_cache_parent() -> str:
+    for candidate in _PACT_LOCAL_CACHE_ROOTS:
+        if not (os.path.isdir(candidate) and os.access(candidate, os.W_OK | os.X_OK)):
+            continue
+        fs_type = _filesystem_type_for_path(Path(candidate))
+        if fs_type in _NETWORK_FS_TYPES:
+            continue
+        return candidate
+    raise RuntimeError("no writable local non-network directory available for PACT kernel cache")
+
+
 def _prepare_pact_kernel_cache(spec: dict, command: list[str]) -> Path | None:
     if not _spec_contract["pact_container_stage"](spec, command):
         return None
-    parent = "/var/tmp" if (os.path.isdir("/var/tmp") and os.access("/var/tmp", os.W_OK | os.X_OK)) else None
+    parent = _select_pact_local_cache_parent()
     root = Path(tempfile.mkdtemp(prefix="pq-pact-cache-", dir=parent))
-    os.chmod(root, 0o700)
-    for _key, subdir in PACT_KERNEL_CACHE_ENV:
-        (root / subdir).mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+        for _key, subdir in PACT_KERNEL_CACHE_ENV:
+            (root / subdir).mkdir(parents=True, exist_ok=True)
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
     return root
 
 
 def _cleanup_pact_kernel_cache(cache_dir: Path | None, record: dict) -> None:
     if cache_dir is None:
+        return
+    if not record.get("removed", False):
+        record["cleanup_errors"].append(
+            f"pact-kernel-cache: retained {cache_dir} because container removal was not confirmed"
+        )
         return
     try:
         shutil.rmtree(cache_dir)
@@ -714,7 +762,7 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     scratch = _forwarded_local_scratch_environment(spec, environ)
     cache_defaults, _pinned = container_cache_environment(spec, scratch)
     publication = {key: environ[key] for key in ("FLUX_JOB_ID", "OUT") if key in environ}
-    forwarded = {SAFE_PATH_ENV: "1", **pact_cache_env, **cache_defaults, **spec.get("env", {}),
+    forwarded = {SAFE_PATH_ENV: "1", **cache_defaults, **pact_cache_env, **spec.get("env", {}),
                  **bounded_defaults, **staged_env, **scratch, **publication}
     for key, value in sorted(forwarded.items()):
         argv += ["--env", f"{key}={value}"]
