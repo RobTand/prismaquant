@@ -3047,7 +3047,7 @@ def test_stage3_budget_matches_each_rank():
         _matched_resident_budgets(source, frontier(("single", [80], 1)))
 
 
-def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monkeypatch):
+def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monkeypatch, capsys):
     import os
     import socket
     import tempfile
@@ -3138,6 +3138,37 @@ def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monk
         assert rpc_observed["rpc_len"] < 100
         assert not rpc_observed["rpc_dir"].exists()
         assert "VLLM_RPC_BASE_PATH" not in os.environ
+
+        # Containerized GPU stages place compiled kernel caches under local /tmp (avoiding NFS ENOTEMPTY on open .so)
+        # and never let staging-dir cleanup errors mask a stage exception.
+        cache_observed = {}
+        cleanup_flags = []
+
+        def fake_capture_hessians(_spec, _base, _staged, *, final_output):
+            cache_observed["triton"] = Path(os.environ["TRITON_CACHE_DIR"])
+            cache_observed["inductor"] = Path(os.environ["TORCHINDUCTOR_CACHE_DIR"])
+            cache_observed["flashinfer"] = Path(os.environ["FLASHINFER_WORKSPACE_BASE"])
+            raise ValueError("sentinel capture failure")
+
+        from prismaquant import pact_campaign_hessian
+        real_rmtree = pact_campaign.TemporaryDirectory._rmtree
+
+        def checked_rmtree(cls, name, ignore_errors=False, repeated=False):
+            cleanup_flags.append(bool(ignore_errors))
+            if not ignore_errors:
+                raise OSError(39, "Directory not empty", name)
+            return real_rmtree(name, ignore_errors=True, repeated=repeated)
+
+        monkeypatch.setattr(pact_campaign_hessian, "capture_hessians", fake_capture_hessians)
+        monkeypatch.setattr(pact_campaign.TemporaryDirectory, "_rmtree", classmethod(checked_rmtree))
+        with pytest.raises(SystemExit) as err:
+            pact_campaign.main(["capture-hessians", str(spec_path), str(deep_parent / "ch-local-cache")])
+        assert err.value.code == 2
+        assert "sentinel capture failure" in capsys.readouterr().err
+        assert cleanup_flags and all(cleanup_flags)
+        for key in ("triton", "inductor", "flashinfer"):
+            assert cache_observed[key].is_relative_to(Path("/tmp"))
+            assert not cache_observed[key].exists()
 
         # Caller-supplied TMPDIR alone is preserved for model staging without PRISMAQUANT_TMPDIR override.
         caller_tmp = tmp_path / "caller-tmp"

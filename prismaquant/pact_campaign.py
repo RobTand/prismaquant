@@ -94,27 +94,35 @@ _SCRATCH_DEFAULTS = (
 )
 
 
+_LOCAL_CACHE_KEYS = frozenset(("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "FLASHINFER_WORKSPACE_BASE"))
+
+
 @contextmanager
-def _stage_scratch(root: Path, *, vllm_rpc: bool = False):
+def _stage_scratch(root: Path, *, vllm_rpc: bool = False, local_kernel_cache: bool = False):
     """Bind writable job-owned temp, cache and local socket dirs outside a read-only checkout."""
     scratch = root / "scratch"
     saved = {}
     previous_tempdir = tempfile.tempdir
     rpc_dir = None
+    kernel_cache_dir = None
     try:
         caller_tmpdir = os.environ.get("TMPDIR")
+        need_local_cache = local_kernel_cache and any(not os.environ.get(key) for key in _LOCAL_CACHE_KEYS)
+        if need_local_cache and os.path.isdir("/tmp") and os.access("/tmp", os.W_OK | os.X_OK):
+            kernel_cache_dir = TemporaryDirectory(dir="/tmp", prefix="pq-cache-", ignore_cleanup_errors=True)
         for key, subdir in _SCRATCH_DEFAULTS:
             current = os.environ.get(key)
             if key == "PRISMAQUANT_TMPDIR" and not current and caller_tmpdir:
                 continue
             if current and (key != "HOME" or (os.path.isdir(current) and os.access(current, os.W_OK | os.X_OK))):
                 continue
-            path = scratch / subdir
+            base_dir = Path(kernel_cache_dir.name) if (kernel_cache_dir is not None and key in _LOCAL_CACHE_KEYS) else scratch
+            path = base_dir / subdir
             path.mkdir(parents=True, exist_ok=True)
             saved[key] = current
             os.environ[key] = str(path)
         if vllm_rpc and not os.environ.get("VLLM_RPC_BASE_PATH"):
-            rpc_dir = TemporaryDirectory(dir="/tmp", prefix="pq-rpc-")
+            rpc_dir = TemporaryDirectory(dir="/tmp", prefix="pq-rpc-", ignore_cleanup_errors=True)
             saved["VLLM_RPC_BASE_PATH"] = os.environ.get("VLLM_RPC_BASE_PATH")
             os.environ["VLLM_RPC_BASE_PATH"] = rpc_dir.name
         tempfile.tempdir = None
@@ -128,6 +136,8 @@ def _stage_scratch(root: Path, *, vllm_rpc: bool = False):
         tempfile.tempdir = previous_tempdir
         if rpc_dir is not None:
             rpc_dir.cleanup()
+        if kernel_cache_dir is not None:
+            kernel_cache_dir.cleanup()
 
 
 def main(argv=None):
@@ -146,8 +156,13 @@ def main(argv=None):
         base = args.spec.resolve().parent
         output = args.output.absolute()
         output.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp, _stage_scratch(
-            Path(tmp), vllm_rpc=args.stage in ("stage2", "stage4")
+        from .campaign_container_spec import PACT_CONTAINER_STAGES
+        with TemporaryDirectory(
+            dir=output.parent, prefix=f".{output.name}-", ignore_cleanup_errors=True
+        ) as tmp, _stage_scratch(
+            Path(tmp),
+            vllm_rpc=args.stage in ("stage2", "stage4"),
+            local_kernel_cache=args.stage in PACT_CONTAINER_STAGES,
         ):
             staged = Path(tmp) / "result"
             staged.mkdir()

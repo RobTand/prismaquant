@@ -8347,6 +8347,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_campaign_control",
         "//:prismaquant/pact_campaign_gold",
+        "//:prismaquant/pact_campaign_hessian",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_jobs",
         "//:prismaquant/pact_campaign_offload",

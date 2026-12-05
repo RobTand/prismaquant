@@ -8918,6 +8918,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/campaign_container_spec",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_hessian",
         ":prismaquant/pact_campaign_io",
