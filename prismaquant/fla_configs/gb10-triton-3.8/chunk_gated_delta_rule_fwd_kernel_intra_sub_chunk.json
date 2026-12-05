@@ -1,0 +1,30 @@
+{
+ "autotune_entries": {
+  "96c63b63b92e3b5375bf2d177190f30a": {
+   "autotune_key": [
+    16,
+    32,
+    128,
+    64,
+    true,
+    "torch.bfloat16",
+    "torch.float32",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.float32"
+   ],
+   "config": {
+    "ir_override": null,
+    "kwargs": {
+     "BK": 64
+    },
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 2,
+    "num_warps": 1
+   }
+  }
+ },
+ "kernel_name": "chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk",
+ "triton_version": "3.8.0"
+}

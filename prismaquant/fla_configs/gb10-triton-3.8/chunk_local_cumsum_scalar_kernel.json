@@ -1,0 +1,44 @@
+{
+ "autotune_entries": {
+  "1eea569a03db34c9e36ad5f7a241bf85": {
+   "autotune_key": [
+    1,
+    32,
+    64,
+    false,
+    false,
+    "torch.float32",
+    "torch.float32"
+   ],
+   "config": {
+    "ir_override": null,
+    "kwargs": {},
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 3,
+    "num_warps": 2
+   }
+  },
+  "7954f4eb0e2631e97a8905ddc79020f7": {
+   "autotune_key": [
+    1,
+    32,
+    64,
+    false,
+    true,
+    "torch.float32",
+    "torch.float32"
+   ],
+   "config": {
+    "ir_override": null,
+    "kwargs": {},
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 3,
+    "num_warps": 2
+   }
+  }
+ },
+ "kernel_name": "chunk_local_cumsum_scalar_kernel",
+ "triton_version": "3.8.0"
+}
