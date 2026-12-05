@@ -118,17 +118,27 @@ reference counts to match the complete census and all its unit names.
 A Hessian reference can commit a subset of the matrices. The complete
 count check still rejects a zero count with `GrammarError`.
 
-The proposed Tessera v83 reader checks that each reference and census count
-has type `int` and is at least zero before it compares the two maps. A zero
-count requires `max_abs == 0.0` in the census and disk payload, and an input
-tensor with shape `[0, cols]`. Disk and resident Grams must contain only
-positive zero, with every bit zero. The first resident read also checks the
-disk payload.
+The proposed Tessera v83 reader from commit
+`c1114b25f7af4f3d0d1bbaf6fc990dbe1c0bee34` checks the reference and census
+count maps independently. Each count must be an integer of at least zero.
+The disk payload must carry the same integer count. At zero count, the census
+and disk maxima must be numeric zero. The disk input tensor must have shape
+`[0, cols]`. Every bit in a disk or resident Gram must be zero. The first
+resident read also checks the disk payload.
 
-PrismaQuant permits these entries only for experts with zero routes in the
-authenticated fit trace. The manifest binds their names in `unrouted_experts`.
-The test applies the v83 checks to the pinned reader in memory. The
-regularizer maps a valid zero Gram to `(1 + sigma_reg) * I`.
+`ReferenceHessians.commitment` and `committed_units` check each zero-count
+digest against the digest for an all-positive-zero Gram. The reader also
+checks that the Gram byte length fits in its canonical file. A 16-byte Gram
+commitment fails against a one-byte file.
+
+PrismaQuant records the experts with zero routes in the authenticated fit
+trace in `unrouted_experts`. Publication and prefetch of a shared cache
+check the expert count and the router and expert tensor headers against
+the checkpoint config and tensor index. Both paths require positive zero
+for census and payload maxima. The test applies the proposed reference checks to the pinned reader
+in memory. For a valid 2 × 2 zero Gram, the `h^1.0` refit returns
+`[1.0, 1.0]` from disk and from a resident Gram. The regularizer returns
+`(1 + sigma_reg) * I`.
 
 The `shared-inputs-bounded-v1` autoscaler requires positive counts for its
 shared capture groups. The PACT fit reference uses the resident capture

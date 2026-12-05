@@ -14512,6 +14512,7 @@ pq_py_library(
         "//:prismaquant/autoscale",
         "//:prismaquant/cost_streaming",
         "//:prismaquant/file_identity",
+        "//:prismaquant/model_runtime",
         "//:prismaquant/perturbed_x_cache",
         "//:prismaquant/production_weight_cache",
         "//:prismaquant/streamed_model_identity",
@@ -14528,7 +14529,9 @@ pq_py_library(
         ":test_tessera_campaign_packed_lib",
         ":test_tessera_campaign_resume_lib",
         "@pq_pip//pytest",
+        "@pq_pip//safetensors",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -27360,8 +27363,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
         "//:prismaquant/memory_management",
-        "//:prismaquant/model_profiles/__init__",
-        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/model_runtime",
         "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_campaign_hessian",
         "//:prismaquant/pact_campaign_io",

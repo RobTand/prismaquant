@@ -68,20 +68,61 @@ def _verified_policy():
                 max_buffer_bytes=1024**2, max_scratch_bytes=1024**2)
 
 
-@pytest.mark.parametrize('case', ['dense', 'dense_index', 'routed', 'max', 'gram', 'inputs'])
+@pytest.mark.parametrize('case', ['dense', 'dense_index', 'dense_alias', 'out_of_range',
+    'routed', 'qwen4', 'max', 'gram', 'signed_gram', 'inputs',
+    'census_bool_max', 'payload_bool_max', 'census_signed_max', 'payload_signed_max'])
 def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path, case):
     from prismaquant.activation_cache_io import write_activation_cache_entry
+    from prismaquant.model_runtime import genuine_weight_initialization
+    from safetensors.torch import save_file
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
     source = tmp_path/'source'
     source.mkdir()
-    (source/'config.json').write_text('{}')
-    (source/'model.safetensors').write_bytes(b'fixture')
-    name = {'dense': 'lm_head', 'dense_index': 'model.decoder.layers.0.fc1'}.get(
-        case, 'model.layers.0.mlp.experts.6.gate_proj')
-    maximum = 7.0 if case == 'max' else 0.0
+    config = Qwen3MoeConfig(num_hidden_layers=1, hidden_size=2, head_dim=2, num_attention_heads=1,
+        num_key_value_heads=1, num_experts=8, num_experts_per_tok=1, moe_intermediate_size=4,
+        vocab_size=16, experts_implementation='eager')
+    with torch.random.fork_rng(), torch.no_grad(), genuine_weight_initialization():
+        torch.manual_seed(33)
+        model = Qwen3MoeForCausalLM(config).eval()
+        moe = model.model.layers[0].mlp
+        rows, routes = [], []
+        ids = torch.full((1, 3), 3)
+        with moe.gate.register_forward_pre_hook(lambda _, args: rows.append(args[0])):
+            model(input_ids=ids, use_cache=False)
+        moe.gate.weight.zero_()
+        moe.gate.weight[0].copy_(rows[0].reshape(3, 2)[0])
+        with moe.experts.register_forward_pre_hook(lambda _, args: routes.append(args[1].clone())):
+            model(input_ids=ids, use_cache=False)
+        assert torch.equal(routes[0], torch.zeros(3, 1, dtype=torch.long))
+    tensors = model.state_dict()
+    config = config.to_dict()
+    name = {
+        'dense': 'lm_head', 'dense_index': 'model.decoder.layers.0.fc1',
+        'dense_alias': 'model.layers.0.experts.0.fc1',
+        'out_of_range': 'model.layers.0.mlp.experts.600.gate_proj',
+        'qwen4': 'model.language_model.layers.0.mlp.experts.6.gate_proj',
+    }.get(case, 'model.layers.0.mlp.experts.6.gate_proj')
+    if case == 'dense_alias':
+        dense = torch.nn.Linear(2, 4, bias=False, device='meta')
+        dense.weight = torch.nn.Parameter(torch.ones(4, 2))
+        assert torch.equal(dense(torch.ones(3, 2)), torch.full((3, 4), 2.))
+        tensors = {name + '.weight': dense.weight}
+        config = {'model_type': 'opt'}
+    if case == 'qwen4':
+        config = dict(model_type='qwen4_exp', architectures=['Qwen4ExpForConditionalGeneration'], text_config=config)
+        tensors = {key.replace('model.', 'model.language_model.', 1): value for key, value in tensors.items()}
+    (source/'config.json').write_text(json.dumps(config))
+    save_file(tensors, source/'model.safetensors')
+    census_maximum = {'max': 7.0, 'census_bool_max': False, 'census_signed_max': -0.0}.get(case, 0.0)
+    maximum = {'payload_bool_max': False, 'payload_signed_max': -0.0}.get(case, census_maximum)
+    if case.startswith('census_'):
+        maximum = 0.0
     x = torch.empty((0, 1 if case == 'inputs' else 2))
     h = torch.eye(2) if case == 'gram' else torch.zeros(2, 2)
-    census = dict(model=str(source), counts={name:0}, max_abs={name:maximum}, unit_shapes={name:[4,2]},
+    if case == 'signed_gram':
+        h[0, 0] = -0.0
+    census = dict(model=str(source), counts={name:0}, max_abs={name:census_maximum}, unit_shapes={name:[4,2]},
                   layer_stride=1, anchor_groups={'u:'+name:[name]}, **canonical_fields())
     path = tmp_path/'census.json'
     path.write_text(json.dumps(census))
@@ -90,12 +131,14 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
         capture_id['unrouted_experts'] = [name]
     root = tmp_path/'capture'
     publish = lambda: cc.publish_capture(root, census_path=path, identity=capture_id,
-        acts={name:x}, hessians={name:h}, counts=census['counts'], maxima=census['max_abs'])
+        acts={name:x}, hessians={name:h}, counts=census['counts'], maxima={name:maximum})
     manifest = root/'capture_manifest.json'
-    if case == 'routed':
+    valid = case in ('routed', 'qwen4')
+    if valid:
         assert publish()['path'] == str(manifest)
     else:
         reason = {'dense':'declared unrouted expert', 'dense_index':'invalid unrouted expert scope',
+                  'dense_alias':'unrouted expert scope', 'out_of_range':'invalid unrouted expert scope',
                   'inputs':'tensor geometry'}.get(case, 'nonzero statistics')
         with pytest.raises(RuntimeError, match=reason):
             publish()
@@ -112,10 +155,10 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
     for policy in (None, _verified_policy()):
         load = lambda: cc.prefetch_capture(manifest, expected_identity=capture_id, census=census,
             names=[name], device='cpu', expected_sha256=cc.sha256(manifest), verified_load_policy=policy)
-        if case == 'routed':
+        if valid:
             (acts, hessians, counts, maxima), _ = load()
             assert counts == {name:0} and maxima == {name:0.}
-            assert torch.equal(acts[name], x) and torch.equal(hessians[name], h)
+            assert torch.equal(acts[name], x) and torch.equal(hessians[name].view(torch.int32), h.view(torch.int32))
         else:
             with pytest.raises(RuntimeError, match=reason):
                 load()

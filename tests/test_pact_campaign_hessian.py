@@ -300,8 +300,12 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
     import inspect
     import textwrap
     def patch_reader(*patches):
+        from contextlib import closing
+        from itertools import chain, repeat
         import struct
         import torch
+        from tessera.export import ActivationSource
+        from prismaquant.digests import DIRECT_ASCII_SPACED_STRICT, chunks_sha256hex
 
         def zero_max_abs(value):
             if type(value) is int:
@@ -322,16 +326,37 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
             if bool(torch.any(gram.resolve_neg().view(torch.int32))):
                 raise hessian_capture.GrammarError(message)
 
-        globals_ = vars(hessian_capture) | dict(zero_max_abs=zero_max_abs, census_float=census_float,
-                                               require_zero_gram=require_zero_gram)
+        def checked_commitment(reader, name):
+            item = reader._document['hessians'][name]
+            if reader._document['counts'][name] == 0:
+                columns = reader._canonical['identity']['units'][name][1]
+                header = DIRECT_ASCII_SPACED_STRICT.encoded(dict(dtype='torch.float32', shape=[columns]*2))
+                blocks, rest = divmod(4*columns**2, 65536)
+                digest = chunks_sha256hex(chain((header, b'\0'), repeat(bytes(65536), blocks), (bytes(rest),)))
+                if item['sha256'] != digest:
+                    raise hessian_capture.GrammarError(f'{name}: zero-count Hessian commitment requires +0.0')
+            return item
+
+        def refit_diagonal(H, captured):
+            h = H.diagonal()
+            dtype = {torch.float32: torch.int32, torch.float64: torch.int64,
+                     torch.float16: torch.int16, torch.bfloat16: torch.int16}.get(captured.dtype)
+            bits = (H if dtype is None else captured).contiguous().view(dtype or torch.int32)
+            return h / h.mean() if (bits & torch.iinfo(bits.dtype).max).any() else torch.ones_like(h)
+
+        helpers = dict(zero_max_abs=zero_max_abs, census_float=census_float, closing=closing,
+                       require_zero_gram=require_zero_gram, checked_commitment=checked_commitment,
+                       refit_diagonal=refit_diagonal)
         for method, *changes in patches:
-            source = textwrap.dedent(inspect.getsource(getattr(hessian_capture.ReferenceHessians, method)))
+            owner = ActivationSource if method == "for_unit" else hessian_capture.ReferenceHessians
+            original = getattr(owner, method)
+            source = textwrap.dedent(inspect.getsource(original))
             for old, new in changes:
                 assert source.count(old) == 1
                 source = source.replace(old, new)
             namespace = {}
-            exec(source, globals_, namespace)
-            monkeypatch.setattr(hessian_capture.ReferenceHessians, method, namespace[method])
+            exec(source, original.__globals__ | helpers, namespace)
+            monkeypatch.setattr(owner, method, namespace[method])
 
     patch_reader(
         ("__init__", ("p['census']['sha256'])", "p['census']['sha256'], parse_float=census_float)")),
@@ -346,7 +371,15 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
         ("            not all(_positive(n) for n in p['counts'].values()) or\n", ""),
         ("    provenance = p['provenance']", "    for name, count in p['counts'].items():\n"
          "        if count == 0 and not zero_max_abs(census['max_abs'][name]):\n"
-         "            raise GrammarError('nonzero census maximum at zero count')\n    provenance = p['provenance']")))
+         "            raise GrammarError('nonzero census maximum at zero count')\n    provenance = p['provenance']"),
+        ("        paths.add(path)", "        paths.add(path)\n"
+         "        if p['counts'][name] == 0:\n"
+         "            with closing(_HeldFile(path, cap=self._policy['max_file_bytes'])) as held:\n"
+         "                if 4*shape[1]**2 > held.stat.st_size:\n"
+         "                    raise GrammarError(f'{name}: zero-count Hessian width exceeds its canonical file size')")),
+        ("committed_units", ("{name:item['sha256'] for name,item in self._document['hessians'].items()}",
+         "{name: checked_commitment(self, name)['sha256'] for name in self._document['hessians']}")),
+        ("commitment", ("item = self._document['hessians'][name]", "item = checked_commitment(self, name)")))
     patch_reader(
         ("_read_and_verify", ("        if self._resident is not None:",
          "        resident = self._resident is not None\n"
@@ -368,7 +401,13 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
         ("_resident_unit", ("    if name not in self._resident_finite:",
          "    if self._document['counts'][name] == 0:\n"
          "        require_zero_gram(H, 'resident Hessian must contain only +0.0 at zero count')\n"
-         "    elif name not in self._resident_finite:")))
+         "    elif name not in self._resident_finite:")),
+        ("for_unit", ("    H = H.to(device=device, dtype=torch.float32)",
+         "    captured = H\n    H = H.to(device=device, dtype=torch.float32)"),
+         ('        h = H.diagonal()\n        kwargs["refit_metric"] = (h / h.mean()).pow(alpha)',
+          '        kwargs["refit_metric"] = refit_diagonal(H, captured).pow(alpha)'),
+         ('        h = H.diagonal()\n        kwargs["refit_metric_trailing"] = (h / h.mean()).pow(alpha)',
+          '        kwargs["refit_metric_trailing"] = refit_diagonal(H, captured).pow(alpha)')))
     pact_campaign.main(argv)
     census = campaign_json((out / "census.json").read_bytes())
     manifest = campaign_json((out / "capture_manifest.json").read_bytes())
@@ -410,6 +449,11 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
             else:
                 with pytest.raises(GrammarError, match="resident Hessian must contain only"):
                     activation.for_unit(zero + ".weight", 2, "cpu")
+    for mapping in (None, resident):
+        activation = ActivationSource.from_capture(ref, canonical_capture=CANONICAL_CAPTURE,
+            refit_objective="h^1.0", ldlq_sigma=None, ldlq_block=2, resident_hessians=mapping)
+        with activation.hessians:
+            assert torch.equal(activation.for_unit(zero + ".weight", 2, "cpu")["refit_metric"], torch.ones(2))
 
     native = stage._FitGram.host_tensors
     maximum = 7.0
@@ -430,40 +474,98 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
     maximum = 0.0
     pact_campaign.main(argv)
     with stage.cache.open_hessian_reference(bad / "hessian_capture.references.json") as owner:
+        with pytest.raises(GrammarError, match="commitment"):
+            owner.commitment(zero)
+        with pytest.raises(GrammarError, match="commitment"):
+            owner.committed_units()
         with pytest.raises(GrammarError, match="nonzero capture statistics"):
             owner[zero]
 
 
 @pytest.mark.parametrize("model_type, case", [
     ("llama", "stock"), ("qwen3", "stock"), ("lfm2", "stock"),
+    ("qwen4_exp", "stock"), ("qwen4_exp", "row_embedding"),
     ("llama", "first_pre"), ("llama", "last_post"), ("llama", "between_layers"),
+    ("llama", "class_override"), ("llama", "descendant_hook"),
 ])
-def test_native_layer_replay_matches_full_forward(model_type, case):
+def test_native_layer_replay_matches_full_forward(model_type, case, tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from functools import wraps
+    from inspect import unwrap
+    import sys
+    from unittest.mock import patch
     from transformers import AutoConfig, AutoModelForCausalLM
-    from prismaquant.model_profiles import profile_from_model
+    from prismaquant.model_runtime import genuine_weight_initialization
 
     options = (dict(layer_types=["conv", "full_attention"], block_ff_dim=32)
                if model_type == "lfm2" else dict(intermediate_size=32, head_dim=8))
     options.update(vocab_size=32, hidden_size=16, num_attention_heads=2,
                    num_key_value_heads=1, num_hidden_layers=2)
-    with torch.random.fork_rng():
-        torch.manual_seed(164)
+    fit = torch.tensor([[0, 2, 1], [3, 0, 1]])
+    with torch.random.fork_rng(), genuine_weight_initialization():
+        torch.manual_seed(123 if model_type == "qwen4_exp" else 164)
         if model_type == "qwen3":
             from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
             from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
 
             model = Qwen3ForCausalLM(Qwen3Config(**options)).eval()
+        elif model_type == "qwen4_exp":
+            from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+            from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+
+            del options["intermediate_size"]
+            options["vocab_size"] = 64
+            config = Qwen4ExpTextConfig(**options, hc_count=4, hc_lowrank=4,
+                moe_intermediate_size=12, shared_expert_intermediate_size=20, num_experts=8,
+                num_experts_per_tok=2, layer_types=["linear_attention", "full_attention"],
+                linear_conv_kernel_dim=4, linear_key_head_dim=8, linear_value_head_dim=8,
+                linear_num_key_heads=2, linear_num_value_heads=2, indexer_n_heads=2,
+                indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4, indexer_compress_ratio=2,
+                ple_layer_ids=[1], ngram_size=2, heads_per_ngram=2, ngram_vocab_size_base=29,
+                make_ngram_vocab_size_divisible_by=2, eos_token_id=2, rope_parameters=dict(
+                    rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2]),
+                attn_implementation="eager", experts_implementation="eager")
+            model = Qwen4ExpForCausalLM(config).eval().to(torch.bfloat16)
+            model.requires_grad_(False)
+            fit = torch.randint(0, 64, (4, 11))
+            if case == "row_embedding":
+                from prismaquant.row_embedding import RowEmbedding
+
+                ple = model.model.layers[0].ple.ple_embedding
+                weight = ple.ngram_embedding.weight.detach()
+                path = tmp_path / "table.safetensors"
+                path.write_bytes(save({"embedding": weight}))
+                ple.ngram_embedding = RowEmbedding(weight.shape, [(path, "embedding")],
+                                                     device="cpu", dtype=weight.dtype)
         else:
             model = AutoModelForCausalLM.from_config(AutoConfig.for_model(model_type, **options)).eval()
     config = model.config
-    fit = torch.tensor([[0, 2, 1], [3, 0, 1]])
-    roster = {i: [({f"projection{i}": layer.self_attn.q_proj if hasattr(layer, "self_attn")
+    roster = {i: [({f"projection{i}": layer.mlp.shared_expert.gate_proj if model_type == "qwen4_exp"
+                    else layer.self_attn.q_proj if hasattr(layer, "self_attn")
                     else layer.conv.in_proj}, None)] for i, layer in enumerate(model.model.layers)}
     shift = torch.linspace(-0.1, 0.1, config.hidden_size)
+    state = []
     if case == "first_pre":
         model.model.layers[0].register_forward_pre_hook(lambda _, args: (args[0] + shift, *args[1:]))
     if case == "last_post":
         model.model.layers[-1].register_forward_hook(lambda _, args, output: output + shift)
+    if case == "class_override":
+        body = type(model.model)
+        native = body.forward
+
+        @wraps(native)
+        def shifted_forward(self, *args, **kwargs):
+            with self.layers[1].register_forward_pre_hook(lambda _, inputs: (inputs[0] + shift, *inputs[1:])):
+                return native(self, *args, **kwargs)
+
+        monkeypatch.setattr(body, "forward", shifted_forward)
+    if case == "descendant_hook":
+        def scale_rows(_, args):
+            state.append(len(state) + 1)
+            return (args[0] * (1 + state[-1] / 4),)
+
+        for layer in model.model.layers:
+            layer.mlp.down_proj.register_forward_pre_hook(scale_rows)
     if case == "between_layers":
         class Wrapper(torch.nn.Module):
             def forward(self, input_ids, use_cache):
@@ -481,21 +583,45 @@ def test_native_layer_replay_matches_full_forward(model_type, case):
             wrapper.model.layers = torch.nn.ModuleList([torch.nn.Linear(16, 16) for _ in range(2)])
         model, roster = wrapper.eval(), {}
     roster["lm_head"] = [({"lm_head": model.lm_head}, None)]
-    model.lm_head.register_forward_pre_hook(lambda _, args: (args[0] * 2,))
     guard = SimpleNamespace(check=lambda *_, **__: None)
-    baseline = stage._fit_chunk(model, fit, list(roster.values()), {}, 2, guard)
-    layers = stage._fit_layers(model, profile_from_model(model), fit, roster, {}, 2, guard, len(roster))
-    from unittest.mock import patch
-    with patch.object(model.lm_head, "forward", side_effect=AssertionError("vocabulary logits")):
-        capture = {key: gram for layer in layers for key, gram in layer.items()}
-    assert capture.keys() == baseline.keys()
-    for key, gram in capture.items():
-        assert gram.count == baseline[key].count == fit.numel()
+    projections = {key: module for blocks in roster.values() for group, _ in blocks for key, module in group.items()}
+    rows = {key: [] for key in projections}
+    with torch.no_grad(), ExitStack() as stack:
+        for key, module in projections.items():
+            stack.enter_context(module.register_forward_pre_hook(
+                lambda _, args, key=key: rows[key].append(args[0].reshape(-1, args[0].shape[-1]).float().clone())))
+        for ids in fit:
+            model(input_ids=ids[None], use_cache=False)
+    state.clear()
+    stock = case in ("stock", "row_embedding")
+    codes = {id(layer): unwrap(type(layer).forward).__code__ for layer in model.model.layers}
+    calls = dict.fromkeys(codes, 0)
+
+    def count_layer(frame, event, _):
+        if event == "call" and frame.f_code is codes.get(layer := id(frame.f_locals.get("self"))):
+            calls[layer] += 1
+
+    with patch.object(stage, "_fit_chunk", wraps=stage._fit_chunk) as chunks:
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(count_layer if stock else previous)
+            layers = stage._fit_layers(model, None, fit, roster, {}, 2, guard, len(roster))
+            capture = {key: gram for layer in layers for key, gram in layer.items()}
+        finally:
+            sys.setprofile(previous)
+    assert bool(chunks.call_args_list) and all(
+        (call.kwargs.get("forwards") is not None) == stock for call in chunks.call_args_list)
+    if stock:
+        assert list(calls.values()) == [len(fit)] * len(codes)
+    if case == "descendant_hook":
+        assert state == [1, 2, 3, 4]
+    assert capture.keys() == {(key,) for key in projections}
+    for (key,), gram in capture.items():
+        assert gram.count == fit.numel()
         h, x, maximum = gram.host_tensors()
-        old_h, old_x, old_maximum = baseline[key].host_tensors()
-        assert torch.equal(x, old_x) and maximum == old_maximum
-        assert torch.equal(h, old_h)
-    assert (stage._replay_layers(model) is not None) == (case == "stock")
+        expected = torch.cat(rows[key])
+        assert torch.equal(x, expected[:2]) and maximum == float(expected.abs().max())
+        assert torch.equal(h.view(torch.int32), sum(row.T @ row for row in rows[key]).view(torch.int32))
 
 
 def test_qwen4_packed_gram_matches_projection_tap():
@@ -582,9 +708,11 @@ def test_fit_head_handoff_and_admission(monkeypatch, case):
                 raise ValueError("head admission denied")
             admitted.append((reserve_bytes, reserve_device_bytes))
     check.separates_cpu_and_device_reservations = case == "split"
-    def observe(_, args):
+    capture_head = stage._FitGram.capture_head
+    def observe_head(gram, *args, **kwargs):
         assert admitted
-    model.lm_head.register_forward_pre_hook(observe)
+        return capture_head(gram, *args, **kwargs)
+    monkeypatch.setattr(stage._FitGram, "capture_head", observe_head)
     result = stage._fit_layers(wrapper, None, ids, roster, {}, 2, SimpleNamespace(check=check), 1)
     if case in {"bypass", "repeat", "width", "denied"}:
         reason = {"bypass": "visit lm_head once", "repeat": "visit lm_head once",

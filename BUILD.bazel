@@ -6108,6 +6108,10 @@ pq_py_library(
     srcs = [
         "prismaquant/pact_campaign_hessian.py",
     ],
+    data = [
+        "prismaquant/pact_campaign_hessian.py",
+        "prismaquant/row_embedding.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_cache_io",
@@ -6129,6 +6133,7 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 

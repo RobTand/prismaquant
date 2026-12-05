@@ -1719,8 +1719,16 @@ class _CaptureSourceSlice:
         return self.reader._read_tensor(self.value.__getitem__, index, sliced=index is not Ellipsis)
 
 
+def _positive_zero_maximum(value):
+    return type(value) in (int, float) and value == 0 and math.copysign(1.0, value) > 0
+
+
 def require_zero_capture_statistics(name, count, maximum, inputs, hessian):
-    if count == 0 and (maximum != 0.0 or inputs.shape != (0, hessian.shape[1]) or hessian.any().item()):
+    if count != 0:
+        return
+    import torch
+    if (not _positive_zero_maximum(maximum) or inputs.shape != (0, hessian.shape[1])
+            or hessian.dtype != torch.float32 or hessian.resolve_neg().view(torch.int32).any()):
         raise RuntimeError(f'{name}: unrouted calibration capture has nonzero statistics')
 
 
@@ -1729,11 +1737,15 @@ def _validate_tensors(name, payload, census, max_rows, *, check_finite=True, met
     columns = int(census['unit_shapes'][name][1])
     count = census['counts'][name]
     x, h = payload.get('inputs'), payload.get('hessian')
+    maximum, census_maximum = payload.get('max_abs'), census['max_abs'][name]
     if (payload.get('name') != name or payload.get('source') != SOURCE or
             type(count) is not int or count < 0 or type(payload.get('count')) is not int or
-            payload['count'] != count or
-            payload.get('max_abs') != census['max_abs'][name] or
-            not math.isfinite(float(payload['max_abs']))):
+            payload['count'] != count):
+        raise RuntimeError(f'{name}: calibration capture metadata disagrees with census')
+    if count == 0:
+        if not (_positive_zero_maximum(maximum) and _positive_zero_maximum(census_maximum)):
+            raise RuntimeError(f'{name}: unrouted calibration capture has nonzero statistics')
+    elif maximum != census_maximum or not math.isfinite(float(maximum)):
         raise RuntimeError(f'{name}: calibration capture metadata disagrees with census')
     if (not isinstance(x, torch.Tensor) or x.dtype != torch.float32 or
             list(x.shape) != [min(count, max_rows), columns] or
@@ -1741,8 +1753,8 @@ def _validate_tensors(name, payload, census, max_rows, *, check_finite=True, met
             list(h.shape) != [columns, columns]):
         raise RuntimeError(f'{name}: calibration capture tensor geometry or precision changed')
     if not metadata_only:
-        require_zero_capture_statistics(name, count, payload['max_abs'], x, h)
-        if check_finite and (not torch.isfinite(x).all() or not torch.isfinite(h).all()):
+        require_zero_capture_statistics(name, count, maximum, x, h)
+        if count and check_finite and (not torch.isfinite(x).all() or not torch.isfinite(h).all()):
             raise RuntimeError(f'{name}: calibration capture contains nonfinite tensors')
     return x, h
 
@@ -1953,6 +1965,65 @@ def _require_capture_counts(counts, identity, names):
             raise RuntimeError(f'{name}: zero-count calibration capture requires a declared unrouted expert')
 
 
+def _require_checkpoint_experts(census, identity, names):
+    requested = set(identity.get('unrouted_experts', ())).intersection(names)
+    if not requested:
+        return
+    from safetensors import safe_open
+    from tessera.export_serving import BODY_LAYER, ROUTED_EXPERT_2D, SHARD_PROJECTION
+
+    root = Path(census['model'])
+    source_files = identity['source_files']
+
+    def source_json(filename):
+        raw = (root / filename).read_bytes()
+        if bytes_sha256hex(raw) != source_files.get(filename):
+            raise RuntimeError(f'{filename}: unrouted expert source metadata differs from capture')
+        return json.loads(raw)
+
+    config = source_json('config.json')
+    text = config.get('text_config', config)
+    experts = next((text[key] for key in ('n_routed_experts', 'num_experts', 'num_local_experts')
+                    if text.get(key) is not None), None)
+    layers, hidden = text.get('num_hidden_layers'), text.get('hidden_size')
+    inter = text.get('moe_intermediate_size', text.get('intermediate_size'))
+    if not all(type(n) is int and n > 0 for n in (experts, layers, hidden, inter)):
+        raise RuntimeError('unrouted expert scope requires routed checkpoint geometry')
+    index = 'model.safetensors.index.json'
+    weight_map = source_json(index)['weight_map'] if index in source_files else None
+    headers = {}
+
+    def tensor_shape(key):
+        shard = 'model.safetensors' if weight_map is None else weight_map.get(key)
+        if shard not in source_files or not shard.endswith('.safetensors') or Path(shard).name != shard:
+            return ()
+        if shard not in headers:
+            with safe_open(root / shard, framework='pt', device='cpu') as handle:
+                headers[shard] = {key: tuple(handle.get_slice(key).get_shape()) for key in handle.keys()}
+        return headers[shard].get(key, ())
+
+    for name in sorted(requested):
+        match = ROUTED_EXPERT_2D.fullmatch(name + '.weight')
+        layer = BODY_LAYER.match(name)
+        if (match is None or layer is None or int(layer[1]) >= layers
+                or match['moe'].rpartition('.')[0] + '.' != layer[0] or int(match['expert']) >= experts):
+            raise RuntimeError(f'{name}: invalid unrouted expert scope for checkpoint')
+        moe = match['moe']
+        role = SHARD_PROJECTION.get(match['proj'], match['proj'])
+        shape = (hidden, inter) if role == 'down_proj' else (inter, hidden)
+        packed = moe + '.experts.' + ('down_proj' if role == 'down_proj' else 'gate_up_proj')
+        rows, cols = shape
+        if role != 'down_proj':
+            rows *= 2
+        layouts = {(experts, rows, cols), (experts, cols, rows)}
+        if (tuple(identity['units'][name]) != shape or tuple(census['unit_shapes'][name]) != shape
+                or not any(tensor_shape(f'{moe}.{router}.weight') == (experts, hidden)
+                           for router in ('gate', 'router'))
+                or not (tensor_shape(name + '.weight') == shape
+                        or any(tensor_shape(packed + ext) in layouts for ext in ('', '.weight')))):
+            raise RuntimeError(f'{name}: unrouted expert has no matching routed checkpoint tensor')
+
+
 def _capture_scope_names(census, identity):
     """Validate complete coverage of the explicitly requested census units."""
     names = sorted(identity['units'])
@@ -2003,6 +2074,7 @@ def publish_capture(root, *, census_path, identity, acts=None, hessians=None,
         sealed_identity = bind_capture_source(identity, source_files)
     execution = _load_execution(verified_load_policy, sealed_identity, load_execution)
     names = _capture_scope_names(census, identity)
+    _require_checkpoint_experts(census, sealed_identity, names)
     if len({activation_cache_filename(n) for n in names}) != len(names):
         raise RuntimeError('calibration unit filenames collide')
     if existing_entries is None and any(set(values or {}) != set(names)
@@ -2709,6 +2781,7 @@ def prefetch_capture(path, *, expected_identity=None, census, names, device,
         refusal=lambda: RuntimeError('calibration capture identity, completeness or scope mismatch'))
     expected_identity = stored_identity
     _require_capture_counts(census['counts'], stored_identity, names)
+    _require_checkpoint_experts(census, stored_identity, names)
     if metadata_owner is None:
         execution = _load_execution(verified_load_policy, stored_identity, load_execution)
     if execution is not None:

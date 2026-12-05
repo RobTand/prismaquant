@@ -8,6 +8,8 @@ from math import isfinite
 import os
 from pathlib import Path
 from shutil import disk_usage
+import sys
+from types import CodeType
 from unittest.mock import patch
 
 import torch
@@ -277,6 +279,82 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
     return grams
 
 
+def _stock_replay_forwards(model):
+    """Check loaded forwards against installed code without importing another model."""
+    from transformers import __path__ as transformers_paths
+    from .row_embedding import RowEmbedding
+
+    roots = tuple(Path(path).resolve() for path in (*transformers_paths, *torch.__path__))
+    row_source = Path(__file__).resolve().with_name("row_embedding.py")
+    sources = {}
+
+    def stock_code(function):
+        code = getattr(function, "__code__", None)
+        if code is None:
+            return False
+        path = Path(code.co_filename).resolve()
+        if path == no_grad_path and code == no_grad_code:
+            # PyTorch gives its context wrapper a new code name at decoration time.
+            factory = function.__closure__[code.co_freevars.index("ctx_factory")].cell_contents
+            return (getattr(factory, "__func__", None) is torch.no_grad.clone
+                    and type(factory.__self__) is torch.no_grad)
+        if path not in sources:
+            if path != row_source and not any(path.is_relative_to(root) for root in roots):
+                return False
+            try:
+                pending = [compile(path.read_bytes(), code.co_filename, "exec", dont_inherit=True)]
+            except (OSError, SyntaxError):
+                return False
+            entries = sources[path] = {}
+            while pending:
+                item = pending.pop()
+                entries[item.co_qualname, item.co_firstlineno] = item
+                pending.extend(child for child in item.co_consts if isinstance(child, CodeType))
+        return code == sources[path].get((code.co_qualname, code.co_firstlineno))
+
+    no_grad_code = torch.no_grad()(stock_code).__code__
+    no_grad_path = Path(no_grad_code.co_filename).resolve()
+    checked = set()
+    for module in model.modules():
+        if (module._forward_pre_hooks or module._forward_hooks
+                or module._backward_pre_hooks or module._backward_hooks):
+            return False
+        cls = type(module)
+        forward = module.forward
+        if cls is RowEmbedding:
+            # Capture may bind the native table lookup to the shared I/O pool.
+            if (type(forward) is partial and not forward.args
+                    and forward.keywords.keys() == {"submit_read"}):
+                forward = forward.func
+        elif "forward" in vars(module):
+            return False
+        if (getattr(forward, "__self__", None) is not module
+                or getattr(forward, "__func__", None) is not cls.forward):
+            return False
+        if cls in checked:
+            continue
+        stock_module = sys.modules.get(cls.__module__)
+        if (getattr(stock_module, cls.__name__, None) is not cls
+                or (cls is not RowEmbedding and not cls.__module__.startswith(("torch.nn.", "transformers.")))):
+            return False
+        owner = next(base for base in cls.__mro__ if "forward" in vars(base))
+        function = cls.forward
+        while stock_code(function):
+            wrapped = getattr(function, "__wrapped__", None)
+            if wrapped is None:
+                name = "_forward_unimplemented" if owner is torch.nn.Module else f"{owner.__qualname__}.forward"
+                if function.__code__.co_qualname == name and function.__globals__["__name__"] == owner.__module__:
+                    break
+            elif any(cell.cell_contents is wrapped for cell in function.__closure__ or ()):
+                function = wrapped
+                continue
+            return False
+        else:
+            return False
+        checked.add(cls)
+    return True
+
+
 def _replay_layers(model):
     config = getattr(model, "config", None)
     config = getattr(config, "text_config", config)
@@ -290,13 +368,12 @@ def _replay_layers(model):
         return None
     if (not isinstance(layers, torch.nn.ModuleList) or not layers
             or not callable(getattr(body, "embed_tokens", None))
-            or nn_module._global_forward_pre_hooks or nn_module._global_forward_hooks):
+            or nn_module._global_forward_pre_hooks or nn_module._global_forward_hooks
+            or nn_module._global_backward_pre_hooks or nn_module._global_backward_hooks
+            or not all(type(module).__module__.startswith("transformers.models.")
+                       for module in (model, body, *layers))
+            or not _stock_replay_forwards(model)):
         return None
-    for module in (model, body, *layers):
-        if (not type(module).__module__.startswith("transformers.models.")
-                or getattr(module.forward, "__func__", None) is not type(module).forward
-                or module._forward_pre_hooks or module._forward_hooks):
-            return None
     return config, head, layers
 
 
