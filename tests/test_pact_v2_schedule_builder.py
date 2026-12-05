@@ -209,6 +209,15 @@ def test_physical_trace_solves_and_replays(tmp_path, hybrid, ranks):
         rng.shuffle(observations[key])
     assert assemble_commingling_receipt(**observations).raw_bytes == receipt_pin.path.read_bytes()
     built = build_physical_schedule(receipt=receipt, **tables)
+    # Captured from 5217abeb62 with the dense TP1 and hybrid TP2 inputs.
+    uniform_digests = {
+        (False, 1): ("558d60769932dd5d9ece483c8a65f337d2df95b704030e9719eb2ab938584194",
+                     "d2c1a3aba1339ced1fafd7c3a9cef30020d6e2c55ae48d41530447636c70e3fd"),
+        (True, 2): ("2ce77644e4a89636f768a65a29685b800928e794322b2b3e4237c27822574922",
+                    "ac2b00a78ed53c64b53350b2e0c5e9b431c51023e2ab70246ec2f8bf935e4039"),
+    }
+    if (hybrid, ranks) in uniform_digests:
+        assert (receipt_pin.sha256, built.sha256) == uniform_digests[hybrid, ranks]
     entries = list(tables["wire_bytes"].items())
     rng.shuffle(entries)
     assert build_physical_schedule(receipt=receipt, **(tables | {"wire_bytes": dict(entries)})).raw_bytes == built.raw_bytes
@@ -860,3 +869,10 @@ def test_rank_lookup_uses_the_activation_operator(tmp_path):
     ]
     with pytest.raises(ValueError, match="format or role order width"):
         list(measured.bindings(reader, "0/t1", t2, "input"))
+
+
+def test_negative_tuple_extension_count_refuses_uniform_schedule(tmp_path):
+    receipt_args, schedule_args = case(tmp_path)
+    _, receipt = open_receipt(tmp_path, receipt_args)
+    with pytest.raises(ValueError, match="tuple_extensions"):
+        build_physical_schedule(receipt=receipt,tuple_extensions=-1,**schedule_args)

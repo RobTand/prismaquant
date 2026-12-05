@@ -627,3 +627,52 @@ def test_gb10_rejects_contradictory_or_missing_run_fields(gb10_inputs, monkeypat
     with pytest.raises(ValueError, match=reason):
         gb10.build_commingling_receipt(results, power, output)
     assert not output.exists()
+
+
+def test_two_role_binary_holdout_and_three_role_uniform_refusal(document, tmp_path):
+    op = document["scope"]["operators"]["qk"]
+    model = fused_model()
+    load_model = lambda: load(tmp_path, document).fused_models[0]
+    model.update(covered_rungs=[[100, 110]] * 2, role_deltas=[model["role_deltas"][0][:2]] * 2)
+    document["fused_models"] = [model]
+    for t in model["held_out"]:
+        t.update(q=[110, 110], observed_interval_ticks=[114, 114])
+    assert load_model().ticks_for([110, 110], lane=tuple(LANE)) == 114
+    # Change the third role without changing the total decoded shape.
+    op.update(role_order=["q", "k", "v"], role_rows=[1, 1, 1], reference_rungs=[100]*3)
+    model.update(covered_rungs=[[100, 110, 130]]*3, reference_tuple=[100]*3,
+                 role_deltas=[fused_model()["role_deltas"][0]]*3)
+    for t in model["held_out"]:
+        t.update(q=[110]*3, observed_interval_ticks=[121, 121])
+    with pytest.raises(ValueError, match="independent"):
+        load_model()
+
+
+@pytest.mark.parametrize("bad", [640, 896, 1536, 2048, None])
+def test_register_direct_bracket_rungs(bad, document):
+    from tessera.metadata import FP8_T2
+    from tessera.regdirect_launch import REGDIRECT_T2_PAIR
+    from prismaquant.commingling_receipt import ComminglingScope, RateBracketModel
+
+    scope = document["scope"]
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+    runtime = load_tessera_serving_runtime_pin()
+    scope.update(tessera_commit=runtime.commit, contract_sha256=runtime.contract_sha256)
+    scope.update(structure="routed_moe", routing_histogram={"0": 1}, routing_trace_sha256="1"*64)
+    op = scope["operators"]["qk"]
+    op.update(structure="routed_moe", role_order=["0.gate_proj", "0.up_proj", "0.down_proj"],
+              role_rows=[128]*3, columns=128, activation_contract=FP8_T2, reference_rungs=[512]*3,
+              launches=dict.fromkeys(scope["phases"], REGDIRECT_T2_PAIR))
+    qs = sorted({512, 768, 1024, 1280} | ({bad} if bad else set()))
+    trial = dict(stratum="center", q=[768], lane=REGDIRECT_T2_PAIR, observed_interval_ticks=[768]*2,
+                 aa_band_ticks=0, aa_evidence="trials")
+    row = dict(kind="rate_bracket_v1", predicate="executed_lane_and_rate_bracket_v1", operator="qk", phase="decode",
+               lane=REGDIRECT_T2_PAIR, covered_rungs=qs, anchor_lo_q256=512, anchor_hi_q256=qs[-1],
+               anchor_lo_ticks=512, anchor_hi_ticks=qs[-1], held_out=[trial], evidence="trials")
+    parsed = ComminglingScope.parse(scope)
+    if bad:
+        with pytest.raises(ValueError, match="rung"):
+            RateBracketModel.parse(row, parsed, document["evidence"])
+    else:
+        model = RateBracketModel.parse(row, parsed, document["evidence"])
+        assert [model.ticks_for(q, lane=model.lane) for q in qs] == qs

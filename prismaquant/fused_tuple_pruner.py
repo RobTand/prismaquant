@@ -32,6 +32,7 @@ class RoleAlternative:
     latency_deltas: tuple[int, ...]
     continuation_key: tuple[Any, ...]
     lane_predicate_state: Any
+    expanded_assignment: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +215,7 @@ def compose_factorized_domain(
     phases: tuple[str, ...] | None, lane: str, base_ticks: tuple[int, ...] | None,
     initial_state: Any, combine_state: Callable[[Any, Any], Any], admits_state: Callable[[Any], bool],
     remaining_key: Callable[[tuple, tuple, tuple[str, ...]], tuple | None] | None = None,
+    complete_vector: Callable[[_Assignment, _Vector], _Vector] | None = None,
     max_extensions: int = _DEFAULT_WORK_LIMIT, max_dominance_checks: int = _DEFAULT_WORK_LIMIT,
 ) -> FusedPruneResult:
     """Fold one admitted lane receipt in its declared role order.
@@ -225,6 +227,7 @@ def compose_factorized_domain(
     remaining_key receives the prefix key, this role's key and the unassigned roles.
     It may discard resolved constraints or return None for an illegal join. By
     default every chosen role's continuation key remains relevant downstream.
+    complete_vector prices a final expanded assignment before the final dominance comparison.
     max_extensions bounds the sum of prefix products. max_dominance_checks
     bounds pairwise scans across all role and prefix frontiers in this group.
     Set phases to None to compare only quality and bytes without a timing claim.
@@ -250,7 +253,7 @@ def compose_factorized_domain(
                 _require_axes(alt.resident_bytes, ranks, f"{where} resident bytes")
                 _require_axes((alt.wire_bytes,), 1, f"{where} wire bytes")
                 vector = (alt.loss, alt.wire_bytes, *alt.resident_bytes, *alt.latency_deltas)
-                choices.append(_Choice(vector, ((role, alt.fmt),), alt.continuation_key,
+                choices.append(_Choice(vector, alt.expanded_assignment or ((role, alt.fmt),), alt.continuation_key,
                                        alt.lane_predicate_state))
             frontiers[role] = _tuple_skyline(sorted(choices, key=_Choice.order), budget)
         survivors = tuple(map(len, frontiers.values()))
@@ -268,9 +271,13 @@ def compose_factorized_domain(
                     skipped["lane_state_rejected"] += 1
                     continue
                 vector = tuple(map(add, prefix.vector, option.vector))
+                assignment = tuple(sorted(prefix.assignment + option.assignment))
+                if not remaining and complete_vector is not None:
+                    vector = complete_vector(assignment, vector)
+                    key = ()
                 if not remaining and phases and min(vector[-len(phases):]) < 0:
                     raise ValueError(f"{lane}: negative complete phase time")
-                yield _Choice(vector, tuple(sorted(prefix.assignment + option.assignment)),
+                yield _Choice(vector, assignment,
                               key, state if remaining else lane)
 
         roles = tuple(frontiers)
@@ -280,6 +287,8 @@ def compose_factorized_domain(
                 raise _SearchLimit({"max_extensions": max_extensions})
             remaining = roles[depth:]
             streams = (extensions(prefix, options, remaining) for prefix in partials)
+            if not remaining and complete_vector is not None:
+                streams = (sorted(stream, key=_Choice.order) for stream in streams)
             partials = _tuple_skyline(merge(*streams, key=_Choice.order), budget)
             if not partials:
                 break

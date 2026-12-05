@@ -19242,9 +19242,11 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/commingling_receipt",
         "//:prismaquant/digests",
+        "//:prismaquant/tessera_serving_runtime_pin",
         "//:tools/__init__",
         "//:tools/build_commingling_receipt",
         "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -37552,6 +37554,26 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_pact_v2_mixed_domain_lib",
+    srcs = [
+        "test_pact_v2_mixed_domain.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/pact_v2_block",
+        "//:prismaquant/pact_v2_mixed_domain",
+        "//:prismaquant/pact_v2_schedule_builder",
+        "//:prismaquant/tessera_serving_runtime_pin",
+        ":pact_v2_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "test_held_producer_sdk5_smoke_2152_lib",
     srcs = [
         "test_held_producer_sdk5_smoke_2152.py",
@@ -42878,6 +42900,21 @@ pq_py_library(
         ":test_joint_quanta_join_lib",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_pact_v2_mixed_domain",
+    path = "tests/test_pact_v2_mixed_domain.py",
+    library = ":test_pact_v2_mixed_domain_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
