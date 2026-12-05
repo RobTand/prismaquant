@@ -1,13 +1,15 @@
 """Write measurement job inputs without opening a CUDA device or starting vLLM."""
 from collections import Counter, defaultdict
 from itertools import groupby
+from os.path import commonpath
 from pathlib import Path
 import re
 
-from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_SERVING_STAGES
-from .campaign_container_spec import pact_container_environment, pact_tessera_mount
+from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_PROTECTED_TARGETS, PACT_SERVING_STAGES
+from .campaign_container_spec import mount_paths_overlap, pact_container_environment, pact_tessera_mount
+from .campaign_container_spec import validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_plan import candidate_format, producer_blocks
+from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, serving_cell_code, write
 
@@ -138,6 +140,35 @@ def job_pins(value, base, *, directories=None):
     return value
 
 
+def _bundle_stage1(shards, width, plan):
+    layers, head = defaultdict(list), []
+    for block, shard in shards:
+        name = block["module"]
+        if "layer_index" in block:
+            layers[block["layer_index"]].append(shard)
+        elif match := re.search(r"(?:^|\.)layers\.(\d+)\.", name):
+            layers[int(match[1])].append(shard)
+        else:
+            require((tensor := output_head_tensor(plan)) and plan["source_keys"].get(name) == tensor,
+                    f"missing Stage 1 layer index for {name}")
+            head.append(shard)
+    if head:
+        layers[max(layers, default=-1) + 1] = head
+    for chunk, (_, indices) in enumerate(groupby(sorted(layers), key=lambda layer: layer // width)):
+        span = list(indices)
+        yield f"b2-chunk-{chunk}-l{span[0]}-{span[-1]}", [shard for layer in span for shard in layers[layer]]
+
+
+def _wire_mount_roots(wires, blocked):
+    """Find the deepest common directory in each branch below a blocked parent."""
+    ceilings = {p for path in blocked for p in (path, *path.parents)}
+    branches = defaultdict(list)
+    for path in wires:
+        ceiling = next(parent for parent in path.parents if parent in ceilings)
+        branches[ceiling / path.relative_to(ceiling).parts[0]].append(path)
+    return {Path(commonpath(paths)) for paths in branches.values()}
+
+
 def jobs(spec, base, output, published):
     stage = spec["stage"]
     capture_only = stage in ("capture-routes", "capture-hessians")
@@ -145,9 +176,18 @@ def jobs(spec, base, output, published):
     serving = stage in PACT_SERVING_STAGES
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
+    bundled = stage == "stage1" and "layers_per_shard" in spec
+    if bundled:
+        layer_width = spec["layers_per_shard"]
+        require(type(layer_width) is int and layer_width >= 1, "invalid layers_per_shard")
+        require(not spec["measurement"].keys() & {"block", "start", "end", "wire_shard"},
+                "bundled Stage 1 has single shard fields")
+        root = root.resolve()
+    results = root / "b2-bundles" if bundled else root
+    require(not bundled or not results.is_symlink(), "bundle output directory must not be a symlink")
     def job_row(name, job, **resources):
         return dict(name=name, spec=job, hosts=1, **SPARK_PLACEMENT, **resources,
-                    argv=["python3", "-m", PACT_MODULE, stage, str(published/job["path"]), str(root/name)])
+                    argv=["python3", "-m", PACT_MODULE, stage, str(published/job["path"]), str(results/name)])
     if stage in ("solve", "select"):
         job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
         write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
@@ -193,8 +233,12 @@ def jobs(spec, base, output, published):
     def add(name, inputs, ranks):
         require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
         directories = {published.resolve()}
-        payload = job_pins(common | inputs, base, directories=directories)
-        job = write(output, f"{name}.json", codec.encoded(payload))
+        fields = common | inputs
+        wires = set()
+        shards = fields.pop("shards") if bundled else None
+        payload = job_pins(fields, base, directories=directories)
+        if bundled:
+            payload["shards"] = job_pins(shards, base, directories=wires)
         mounts = {}
         def mount(source, target, readonly=True):
             mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
@@ -219,12 +263,27 @@ def jobs(spec, base, output, published):
             target = Path(plan["model"] if stage == "export-arm" else payload["checkpoint"]).resolve(strict=True)
             mount(target, target)
         mount("/etc/hostname", SPARK_HOST_FILE)
-        for path in sorted(directories):
-            if str(path) not in mounts and path != root:
-                mount(path, path)
-        writable = {root}
+        writable = {results}
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
+        if bundled:
+            mount(root, root)
+            external = {path for path in wires if not path.is_relative_to(root)}
+            writable_paths = writable | {path.resolve() for path in writable}
+            require(not any(mount_paths_overlap(path, target) for path in wires for target in writable_paths)
+                    and not any(root.is_relative_to(path) for path in external),
+                    "wire shard overlaps a writable directory or the work directory")
+            protected = (*PACT_PROTECTED_TARGETS, SPARK_HOST_FILE.parent, Path(checkout["source"]))
+            require(not any(mount_paths_overlap(path, target) for path in wires for target in protected),
+                    "wire shard overlaps a protected directory")
+            roots = _wire_mount_roots(external, {*protected, *writable_paths, root})
+            directories = roots | {path for path in directories
+                                   if not any(path.is_relative_to(parent) for parent in roots)
+                                   and (not path.is_relative_to(root)
+                                        or any(path.is_relative_to(directory) for directory in writable))}
+        for path in sorted(directories - {root}):
+            if str(path) not in mounts:
+                mount(path, path)
         for path in sorted(writable):
             require(path.is_absolute() and str(path) not in mounts
                     and not Path(checkout["source"]).is_relative_to(path.resolve())
@@ -237,14 +296,24 @@ def jobs(spec, base, output, published):
             mounts[tessera_mount["target"]] = tessera_mount
         launch = dict(pact_stage=stage, container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
                       env=pact_container_environment(stage, image))
+        launch_arg = codec.text(launch)
+        if bundled:
+            validate_container(launch)
+            validate_pact_mounts(launch, stage, launch["container"]["mounts"], Path(checkout["source"]))
+            # Linux allows 32 pages per argument, including the terminator. Use 4 KiB pages.
+            require(len(launch_arg) < 128 * 1024,
+                    f"Stage 1 mounts exceed the Linux argument limit ({len(launch_arg) + 1} bytes). "
+                    "Use fewer layers per shard or move the wires to a safe shared directory.")
+        job = write(output, f"{name}.json", codec.encoded(payload))
         row = job_row(name, job, image=image, tensor_parallel=ranks)
-        row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", codec.text(launch), "--", *row["argv"]]
+        row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
         rows.append(row)
     if stage in ("capture-routes", "capture-hessians"):
         add(stage, {}, 1)
     elif stage in ("stage1", "wire-shard"):
         width = spec["experts_per_shard"]
         require(type(width) is int and width >= 1, "invalid experts_per_shard")
+        shards = []
         for b in producer_blocks(plan, topology):
             members = b["members"]
             sizes = [len(list(items)) for _, items in groupby(members, lambda n: plan["expert_units"][n]["expert"])
@@ -262,8 +331,14 @@ def jobs(spec, base, output, published):
                             and recording["inputs"]["end"] == end, "wire shard has different bounds")
                     shard["wire_shard"] = dict(binding, path=str(directory / binding["path"]))
                 prefix = "wire" if stage == "wire-shard" else "b2"
-                add(f"{prefix}-{suffix}", shard, 1)
+                if not bundled:
+                    add(f"{prefix}-{suffix}", shard, 1)
+                else:
+                    shards.append((b, shard))
                 start = end
+        if bundled:
+            for name, bundle in _bundle_stage1(shards, layer_width, plan):
+                add(name, dict(shards=bundle), 1)
     elif stage in ("export-arm", "stage2", "stage4"):
         if stage == "stage2":
             placements, orders = [], []
