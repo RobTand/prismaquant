@@ -1,4 +1,4 @@
-"""Price one block of the resident teacher against the exact Tessera wire it exports."""
+"""Price native teacher projections against the exact Tessera wires they export."""
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_io import read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
+from .pact_campaign_io import campaign_label, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
 
 
 def block_projections(plan, block, members, modules, profile):
@@ -83,8 +83,10 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
     from .kl_fisher import fisher_probe_scalar
     from .perturbed_x_cache import _activation_qdq
 
-    specs = {fmt: get_format(fmt) for fmt in formats}
-    candidates = [(fmt, spec, maxima if spec.static_activation_contract else {}) for fmt, spec in specs.items()]
+    menus = formats if isinstance(formats, dict) else dict.fromkeys((name for name, _ in renders), formats)
+    menus = {name: tuple(dict.fromkeys(menu)) for name, menu in menus.items()}
+    specs = {fmt: get_format(fmt) for fmt in dict.fromkeys(fmt for menu in menus.values() for fmt in menu)}
+    candidates = {fmt: (spec, maxima if spec.static_activation_contract else {}) for fmt, spec in specs.items()}
     totals, seen = {}, {}
     captured = []
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
@@ -93,7 +95,10 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
         # A frozen projection of rows fetched with integer IDs has no upstream grad_fn.
         captured.append((out.requires_grad_(True), names, x.detach(), weights))
 
-    stacks = [(*packed, lambda: routes(sequence))] if packed else []
+    if packed and not isinstance(packed[0], tuple):
+        packed = [(*packed, routes)]
+    stacks = [(module, groups, lambda lookup=lookup: lookup(sequence))
+              for module, groups, lookup in packed or ()]
     with projection_taps(dense, stacks, observe):
         for sequence, ids in enumerate(fit_ids):
             captured.clear()
@@ -116,7 +121,8 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
                         g = g.detach().reshape(-1, w.shape[0]).float()
                         active[name] = g.any() | active.get(name, False)
                         gw = g.T @ rows
-                        for fmt, format_spec, activation_maxima in candidates:
+                        for fmt in menus[name]:
+                            format_spec, activation_maxima = candidates[fmt]
                             rendered = renders[name, fmt]
                             dw = (rendered.float() - w.detach().float()).to(w.dtype).float()
                             qx = _activation_qdq(x, format_spec, activation_maxima, name, fp32=True)
@@ -274,66 +280,147 @@ def source_activation_scales(plan, block, scales, device, *, campaign):
     return {member: receipt[group] for group, members in groups.items() for member in members}
 
 
-def stage1(spec, base, output):
-    require_spark_host()
-    import torch
+def _stage1_rosters(plan, topology, spec):
+    from .pact_campaign_wire import shard_roster
+
+    fields = {"block", "start", "end", "wire_shard"}
+    if "shards" not in spec:
+        return [(spec, *shard_roster(plan, topology, spec))]
+    require(not fields & spec.keys(), "bundled Stage 1 has single shard fields")
+    items = spec["shards"]
+    require(isinstance(items, list) and items, "empty or invalid Stage 1 shards")
+    common = {k: v for k, v in spec.items() if k != "shards"}
+    rosters, seen = [], set()
+    for item in items:
+        require(isinstance(item, dict) and item.keys() == fields, "invalid Stage 1 sub-shard")
+        sub_spec = common | item
+        block, members, formats = shard_roster(plan, topology, sub_spec)
+        require(len(set(members)) == len(members) and seen.isdisjoint(members), "overlapping Stage 1 shard members")
+        seen.update(members)
+        rosters.append((sub_spec, block, members, formats))
+    return rosters
+
+
+def _stage1_routes(plan, spec, base, output, fit, layers):
     from safetensors import safe_open
-    from .pact_campaign_wire import scored_wires, shard_roster
+
+    ref = captured_trace(plan, spec, base)
+    traces = {}
+    with pinned_snapshot(pin(base, ref).path, ref["sha256"], "routing trace", output) as path:
+        with safe_open(path, framework="pt", device="cpu") as handle:
+            keys = set(handle.keys())
+            for layer in layers:
+                prefix = f"fit.layers.{layer}."
+                trace = {k: handle.get_tensor(prefix + k).to(fit.device)
+                         for k in ("topk_ids", "topk_weights") if prefix + k in keys}
+                require(trace["topk_ids"].shape[:2] == fit.shape, "routing trace shape differs")
+                traces[layer] = trace
+    return traces
+
+
+def _stage1_route_at(trace, sequence):
+    return trace["topk_ids"][sequence], trace["topk_weights"][sequence] if "topk_weights" in trace else None
+
+
+def stage1(spec, base, output, *, device="cuda"):
+    require_spark_host()
+    from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
+    from .memory_management import reserve_allocation
+    from .pact_campaign_wire import scored_wires
+    from .tensor_digests import token_ids_int32_sha256
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
-    block, members, formats = shard_roster(plan, read_pin(base, spec["topology"]), spec)
-    from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
-    fixed = block["module"] in plan["fixed_members"]
-    static = {fmt for fmt in formats if not fixed and static_activation_contract_for(fmt)}
-    quantizer = bind_joint_served_quantizer({block["module"]: static}, context="PACT Stage 1 B2")
-    fit = read_tensors(base, spec["fit_ids"])["input_ids"].long().cuda()
+    rosters = _stage1_rosters(plan, read_pin(base, spec["topology"]), spec)
+    fixed = plan["fixed_members"]
+    static = {b["module"]: {fmt for fmt in formats if static_activation_contract_for(fmt)}
+              for _, b, _, formats in rosters if b["module"] not in fixed}
+    quantizers = {name: bind_joint_served_quantizer({name: fmts}, context="PACT Stage 1 B2")
+                  for name, fmts in static.items()}
+    fit = read_tensors(base, spec["fit_ids"])["input_ids"].long().to(device)
     input_globals = {}
-    maxima = {}
-    if static:
+    if any(static.values()):
         from .nvfp4_activation_contract import NVFP4_SERVED_ACTIVATION_CONTRACT as contract
-        input_globals = source_activation_scales(plan, block, read_tensors(base, spec["input_scales"]), "cuda", campaign=spec)
+
+        scales = read_tensors(base, spec["input_scales"])
+        for sub_spec, block, members, _ in rosters:
+            if static.get(block["module"]):
+                values = source_activation_scales(plan, block, scales, device, campaign=sub_spec)
+                input_globals.update({name: values[name] for name in members})
         maxima = {n: contract.input_global_scale_from_max_abs(1.0) / scale for n, scale in input_globals.items()}
+    else:
+        maxima = {}
     calibration = read_pin(base, spec["calibration"])
-    from .tensor_digests import token_ids_int32_sha256
     require(calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit) and calibration["fit_tokens"] == fit.numel(),
             "Hessian and B2 draws differ")
-    model, profile, source_files = native_teacher(plan, spec, base, output)
+    guard = campaign_capture_guard(device)
+    model, profile, source_files = native_teacher(plan, spec, base, output, device=device, resource_check=guard.check)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
-    weights, dense, packed = block_projections(plan, block, members, modules, profile)
-    trace = {}
-    trace_ref = spec.get("routing_traces")
-    if packed and not fixed:
-        from .pact_campaign_io import captured_trace
-        route_path = pin(base, captured_trace(plan, spec, base)).path
-        prefix = f"fit.layers.{block['layer_index']}."
-        with pinned_snapshot(route_path, trace_ref["sha256"], "routing trace", output) as path, safe_open(path, framework="pt", device="cpu") as f:
-            trace = {k: f.get_tensor(prefix + k).cuda() for k in ("topk_ids", "topk_weights") if prefix + k in f.keys()}
-        require(trace["topk_ids"].shape[:2] == fit.shape, "routing trace shape differs")
-    def routes(i):
-        return trace["topk_ids"][i], trace["topk_weights"][i] if "topk_weights" in trace else None
+    weights_by_shard, dense, stacks = [], {}, {}
+    for _, block, members, _ in rosters:
+        weights, block_dense, packed = block_projections(plan, block, members, modules, profile)
+        weights_by_shard.append(weights)
+        name = block["module"]
+        if name in fixed:
+            continue
+        dense.update(block_dense)
+        if packed:
+            module, groups = packed
+            _, merged, _ = stacks.setdefault(name, (module, defaultdict(dict), block["layer_index"]))
+            for parent, experts in groups.items():
+                merged[parent].update(experts)
 
-    renders, cells, cache = scored_wires(weights, formats, spec, base)
-    cost_ref = {}
-    if not fixed:
-        result, seen = measure_b2(model, fit, dense, packed, routes,
-            renders,
-            formats, maxima, spec["k_probes"], spec["seed_base"])
-        for (name, fmt), value in result.items():
-            cells[name][fmt]["b2"] = value
-            if fmt in static:
-                cells[name][fmt].update(input_scales_sha256=spec["input_scales"]["sha256"],
-                                        input_global_scale=input_globals[name])
-        cost = dict(served_quantizer=quantizer, plan_inputs_sha256=spec["plan_inputs"]["sha256"], per_unit=cells, sequences_with_gradient=seen, total_seqs=len(fit), seq_len=fit.shape[1],
-            k_probes=spec["k_probes"], seed_base=spec["seed_base"], fit_ids_sha256=spec["fit_ids"]["sha256"],
-            weights_sha256=next(iter(source_files.values())) if len(source_files)==1 else codec.sha256(source_files),
-            routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope="all", temperature=1.0,
-            probe_distribution="rademacher", components=["W","A","WA"],
-            weight_delta_contract="source_dtype_render_and_delta_with_fp32_accumulation")
-        cost_ref["sensitivity"] = write(output,"sensitivity.json",codec.encoded(cost))
-    manifest = dict(block=block["module"], start=spec["start"], end=spec["end"], inputs=spec,
-        hessian_sha256=spec["hessian_reference"]["sha256"],
-        **cost_ref,
-        cache=write(output,"cache.json",codec.encoded(dict(catalog=cache))))
-    ref = write(output, "shard.json", codec.encoded(manifest))
-    write(output, "shard.pin.json", codec.encoded(ref))
+    traces = _stage1_routes(plan, spec, base, output, fit, dict.fromkeys(layer for _, _, layer in stacks.values())) if stacks else {}
+    packed = [(module, groups, partial(_stage1_route_at, traces[layer])) for module, groups, layer in stacks.values()]
+    bundled = "shards" in spec
+    if bundled:
+        resident_bytes = sum(w.numel() * w.element_size() * len(formats)
+                             for (_, _, _, formats), weights in zip(rosters, weights_by_shard, strict=True)
+                             for w in weights.values())
+        # One wire decodes at a time. Allow for index planes, FP32 intermediates and dense slice assembly.
+        scratch_bytes = 32 * max(w.numel() for weights in weights_by_shard for w in weights.values())
+        reserve_allocation(guard.check, "Stage 1 decoded renders", device_bytes=resident_bytes + scratch_bytes)
+
+    scored, renders, menus = [], {}, {}
+    for (sub_spec, block, members, formats), weights in zip(rosters, weights_by_shard, strict=True):
+        shard_renders, cells, cache = scored_wires(weights, formats, sub_spec, base)
+        scored.append((cells, cache))
+        if block["module"] not in fixed:
+            renders.update(shard_renders)
+            menus.update(dict.fromkeys(members, formats))
+        del shard_renders
+
+    if menus:
+        result, seen = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
+                                  spec["k_probes"], spec["seed_base"])
+    refs = []
+    trace_ref = spec.get("routing_traces")
+    for (sub_spec, block, members, _), (cells, cache) in zip(rosters, scored, strict=True):
+        name, start, end = block["module"], sub_spec["start"], sub_spec["end"]
+        directory = output / f"{campaign_label(name)}-{start}-{end}" if bundled else output
+        cost_ref = {}
+        if name not in fixed:
+            for member, candidates in cells.items():
+                for fmt, row in candidates.items():
+                    row["b2"] = result[member, fmt]
+                    if fmt in static[name]:
+                        row.update(input_scales_sha256=spec["input_scales"]["sha256"],
+                                   input_global_scale=input_globals[member])
+            cost = dict(served_quantizer=quantizers[name], plan_inputs_sha256=spec["plan_inputs"]["sha256"],
+                per_unit=cells, sequences_with_gradient={member: seen[member] for member in members},
+                total_seqs=len(fit), seq_len=fit.shape[1], k_probes=spec["k_probes"], seed_base=spec["seed_base"],
+                fit_ids_sha256=spec["fit_ids"]["sha256"],
+                weights_sha256=next(iter(source_files.values())) if len(source_files) == 1 else codec.sha256(source_files),
+                routing_traces_sha256=trace_ref["sha256"] if trace_ref else None, token_scope="all", temperature=1.0,
+                probe_distribution="rademacher", components=["W", "A", "WA"],
+                weight_delta_contract="source_dtype_render_and_delta_with_fp32_accumulation")
+            cost_ref["sensitivity"] = write(directory, "sensitivity.json", codec.encoded(cost))
+        manifest = dict(block=name, start=start, end=end, inputs=sub_spec,
+            hessian_sha256=spec["hessian_reference"]["sha256"], **cost_ref,
+            cache=write(directory, "cache.json", codec.encoded(dict(catalog=cache))))
+        ref = write(directory, "shard.json", codec.encoded(manifest))
+        write(directory, "shard.pin.json", codec.encoded(ref))
+        refs.append(dict(ref, path=str(directory.relative_to(output) / ref["path"])))
+    if bundled:
+        ref = write(output, "bundle.json", codec.encoded(dict(shards=refs)))
+        write(output, "bundle.pin.json", codec.encoded(ref))

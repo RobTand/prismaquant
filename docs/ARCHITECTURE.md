@@ -26129,6 +26129,12 @@ reads the exact producer wire, checks its digest and native source weight,
 and requires census-attested partitions for every dense owner. Stage 1 uses the
 Wave 2C BF16 weight-delta cast before FP32 accumulation. It requests the cotangent of each tapped
 projection output. This includes frozen projections of integer-indexed rows.
+A Stage 1 job spec can set `layers_per_shard` to a positive integer.
+Each job groups all producer shards for up to that many layers in producer order.
+It loads the teacher once and shares one forward pass per fit sequence and one backward pass per probe.
+The capture guard checks the combined decoded render size and decode scratch before it reads the wires.
+Read the relative shard pins in `bundle.json` and resolve their paths from the bundle directory.
+Pass the resulting flat list to `join-stage1`.
 A missing gradient refuses the shard. `join-stage1` checks the published shard
 and wire digests before it emits the shared catalog. Stage 2 measures the
 configured prompt shapes with matched CUDA event draws on each rank. Each

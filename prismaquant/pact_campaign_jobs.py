@@ -138,6 +138,30 @@ def job_pins(value, base, *, directories=None):
     return value
 
 
+def _bundle_stage1(shards, width, plan):
+    layers = {}
+    for block, _ in shards:
+        name = block["module"]
+        if "layer_index" in block:
+            layers[name] = block["layer_index"]
+        elif match := re.search(r"(?:^|\.)layers\.(\d+)\.", name):
+            layers[name] = int(match[1])
+        else:
+            require(plan.get("output_head_tensor") and plan["source_keys"].get(name) == plan["output_head_tensor"],
+                    f"missing Stage 1 layer index for {name}")
+            layers[name] = None
+    head_layer = max((layer for layer in layers.values() if layer is not None), default=-1) + 1
+    layers = {name: head_layer if layer is None else layer for name, layer in layers.items()}
+    order = list(dict.fromkeys(layers.values()))
+    chunk_for = {layer: i // width for i, layer in enumerate(order)}
+    bundles = defaultdict(list)
+    for block, shard in shards:
+        bundles[chunk_for[layers[block["module"]]]].append(shard)
+    for chunk, members in bundles.items():
+        span = order[chunk * width:(chunk + 1) * width]
+        yield f"b2-chunk-{chunk}-l{span[0]}-{span[-1]}", members
+
+
 def jobs(spec, base, output, published):
     stage = spec["stage"]
     capture_only = stage in ("capture-routes", "capture-hessians")
@@ -245,6 +269,11 @@ def jobs(spec, base, output, published):
     elif stage in ("stage1", "wire-shard"):
         width = spec["experts_per_shard"]
         require(type(width) is int and width >= 1, "invalid experts_per_shard")
+        layers_per_shard = spec.get("layers_per_shard") if stage == "stage1" else None
+        if layers_per_shard is not None:
+            require(type(layers_per_shard) is int and layers_per_shard >= 1, "invalid layers_per_shard")
+            require(not common.keys() & {"block", "start", "end", "wire_shard"}, "bundled Stage 1 has single shard fields")
+        shards = []
         for b in producer_blocks(plan, topology):
             members = b["members"]
             sizes = [len(list(items)) for _, items in groupby(members, lambda n: plan["expert_units"][n]["expert"])
@@ -262,8 +291,14 @@ def jobs(spec, base, output, published):
                             and recording["inputs"]["end"] == end, "wire shard has different bounds")
                     shard["wire_shard"] = dict(binding, path=str(directory / binding["path"]))
                 prefix = "wire" if stage == "wire-shard" else "b2"
-                add(f"{prefix}-{suffix}", shard, 1)
+                if layers_per_shard is None:
+                    add(f"{prefix}-{suffix}", shard, 1)
+                else:
+                    shards.append((b, shard))
                 start = end
+        if layers_per_shard is not None:
+            for name, bundle in _bundle_stage1(shards, layers_per_shard, plan):
+                add(name, dict(shards=bundle), 1)
     elif stage in ("export-arm", "stage2", "stage4"):
         if stage == "stage2":
             placements, orders = [], []
