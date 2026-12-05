@@ -117,6 +117,47 @@ def test_forked_shard_cannot_use_payload_but_keeps_known_header_metadata(tmp_pat
         assert resolver._windows == 0
 
 
+def test_staged_header_stays_unpublished_until_verification_finishes(tmp_path, monkeypatch):
+    import os
+    import threading
+    source, tensors = _shard(tmp_path)
+    bind(monkeypatch, publish_inputs(tmp_path, [source]))
+    entered, release = threading.Event(), threading.Event()
+    waiter_started, waiter_done = threading.Event(), threading.Event()
+    waiter_result, owner_result = {}, {}
+    with staged_tier_policy_test_context('ssd'):
+        with layer_streaming._source_safe_open(str(source), framework='pt') as reader:
+            verify = reader._verify_staged_span
+            def gated_verify(row, bounds, raw):
+                entered.set()
+                assert release.wait(timeout=10.0)
+                return verify(row, bounds, raw)
+            monkeypatch.setattr(reader, '_verify_staged_span', gated_verify)
+            def read_owner():
+                owner_result['keys'] = set(reader.keys())
+            def read_waiter():
+                waiter_started.set()
+                waiter_result['keys'] = set(reader.keys())
+                waiter_done.set()
+            t1 = threading.Thread(target=read_owner)
+            t1.start()
+            assert entered.wait(timeout=10.0)
+            with monkeypatch.context() as child:
+                pid = os.getpid()
+                child.setattr(os, 'getpid', lambda: pid + 100000)
+                with pytest.raises(RuntimeError, match='forked child'):
+                    reader.keys()
+            t2 = threading.Thread(target=read_waiter)
+            t2.start()
+            assert waiter_started.wait(timeout=10.0)
+            assert not waiter_done.is_set()
+            release.set()
+            t1.join(timeout=10.0)
+            t2.join(timeout=10.0)
+            assert not t1.is_alive() and not t2.is_alive()
+            assert owner_result == {'keys': set(tensors)} and waiter_result == {'keys': set(tensors)}
+
+
 def test_explicit_offline_unstaged_read_preserves_known_bytes(tmp_path):
     payload = b'explicit-offline-known-input'
     source = tmp_path / 'offline'

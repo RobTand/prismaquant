@@ -337,52 +337,69 @@ class StagedShardReader:
     def _parse_header(self) -> None:
         if self._parsed:
             return
-        self._parsed = True
         if _SAFETENSORS_DTYPES is None:
             if self._resolver is not None:
                 self._resolver.record_fallback(
                     self._declared,
                     "safetensors publishes no dtype table this reader can read")
+            self._parsed = True
             return
         try:
             if self._resolver is None:
                 raise refuse_pool_bulk_read(self._declared, 'header-not-staged')
-            self._declared_size = self._resolver.source_size(self._declared)
-            if self._expected_source_size is not None and self._declared_size != self._expected_source_size:
+            declared_size = self._resolver.source_size(self._declared)
+            if self._expected_source_size is not None and declared_size != self._expected_source_size:
                 raise LeaseRefused("staged source size differs from held source descriptor", kind="integrity")
+            self._declared_size = declared_size
             first = self._range_for(0, 8)
             prefix = self._read_staged_span(first, 0, 8)
             header_bytes = safetensors_prefix_length(
-                prefix, self._declared_size, max_bytes=MAX_HEADER_BYTES,
+                prefix, declared_size, max_bytes=MAX_HEADER_BYTES,
                 short_error='source shard has no staged header length',
                 range_error='staged shard header length is out of range')
-            self._base = 8 + header_bytes
-            body = self._range_for(8, self._base)
-            blob = self._read_staged_span(body, 8, self._base)
-            self._header = json.loads(blob)
-            if type(self._header) is not dict:
+            base = 8 + header_bytes
+            body = self._range_for(8, base)
+            blob = self._read_staged_span(body, 8, base)
+            header = json.loads(blob)
+            if type(header) is not dict:
                 raise ValueError('staged header is not an object')
             if first is body:
-                parts = [(first, (0, self._base), prefix + blob)]
+                parts = [(first, (0, base), prefix + blob)]
             else:
-                parts = [(first, (0, 8), prefix), (body, (8, self._base), blob)]
+                parts = [(first, (0, 8), prefix), (body, (8, base), blob)]
+            extent_headers = {}
             for row, bounds, raw in parts:
                 if row[:2] == bounds:
                     self._verify_staged_span(row, bounds, raw)
                 else:
-                    self._extent_headers[row[0]] = (bounds, raw)
+                    extent_headers[row[0]] = (bounds, raw)
+            header_digest = None
             if self._verified_header is not None:
                 digest = chunks_sha256hex((prefix, blob))
-                self._header_digest = digest, self._base
-                if not self._extent_headers:
+                header_digest = digest, base
+                if not extent_headers:
                     self._verified_header(digest)
+            self._base = base
+            self._extent_headers.update(extent_headers)
+            self._header_digest = header_digest
+            self._header = header
+            self._parsed = True
         except (OSError, ValueError, UnicodeError, json.JSONDecodeError) as error:
             self._header = None
+            self._base = 0
+            self._declared_size = 0
+            self._header_digest = None
+            self._extent_headers.clear()
             if self._resolver is not None:
                 self._resolver.record_fallback(
                     self._declared, f"source shard header is unreadable: {error}")
+            self._parsed = True
         except BaseException:
             self._header = None
+            self._base = 0
+            self._declared_size = 0
+            self._header_digest = None
+            self._extent_headers.clear()
             raise
 
     def _span(self, name):
