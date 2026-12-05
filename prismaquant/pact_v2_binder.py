@@ -306,7 +306,7 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
         uses.append(((key, module), op))
         coverage.require(len(binding.members) == len(op.role_order) and set(binding.members) <= option.assignment.keys(),
                          f"{key}: assignment does not bind its role order")
-        if option.time_source != "isolated":
+        if option.time_source != "isolated" or len(set(option.assignment.values())) > 1:
             coverage.require(
                 all(role_names_match(m, r, op.structure, module=module)
                     for m, r in zip(binding.members, op.role_order)),

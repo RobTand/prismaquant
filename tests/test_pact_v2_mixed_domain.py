@@ -859,6 +859,16 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
     )
     refused_swap = one_block(tmp_path, split_ref.read_json(), swapped_split).run(caps=WorkloadCaps(None, (21,), None, 1))
     assert refused_swap["status"] == "coverage_error" and "member order differs" in refused_swap["first_refusal"]
+    # Mixed split readers with time_source="isolated" must also validate member ownership.
+    iso_raw = dict(split_raw, site_rows=[dict(
+        phase=D, site="physical_input", readers=["r0", "r1"], aliases=["shared", "shared"],
+        observation=split_raw["checkpoint_rows"][0]["observation"],
+    )])
+    _, iso_ref = seal(tmp_path, iso_raw)
+    swapped_iso = replace(swapped_split, time_source="isolated",
+                          sites={D: (("physical_input", ("r0", "r1"), ("shared", "shared")),)})
+    refused_iso_swap = one_block(tmp_path, iso_ref.read_json(), swapped_iso).run(caps=WorkloadCaps(None, (21,), None, 1))
+    assert refused_iso_swap["status"] == "coverage_error" and "member order differs" in refused_iso_swap["first_refusal"]
     foreign_split_raw = dict(split_raw)
     foreign_split_raw["scope"] = dict(split_raw["scope"], operators={
         "r0": dict(split_raw["scope"]["operators"]["r0"], modules=["model.layers.0.mlp.gate_proj"], role_order=["model.layers.1.mlp.gate_proj"]),

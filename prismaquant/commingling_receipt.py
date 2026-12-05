@@ -783,7 +783,7 @@ class RoutedClassAdditiveModel:
         min_routed = min(
             d["reference_ticks"]
             + round(Fraction(
-                sum(sorted_weights[k - 1:]) * pair_deltas[0]
+                (total_weight - sum(sorted_weights[:k - 1])) * pair_deltas[0]
                 + sum(sorted_weights[j] * pair_deltas[k - 1 - j] for j in range(k - 1)),
                 total_weight,
             ))
