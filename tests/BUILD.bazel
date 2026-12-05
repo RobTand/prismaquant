@@ -19591,6 +19591,7 @@ pq_py_test(
     data = [
         "//:files/prismaquant/serving_profile_specs",
     ],
+    shard_count = 8,
     timeout = "moderate",
 )
 
