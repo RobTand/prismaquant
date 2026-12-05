@@ -44512,6 +44512,7 @@ pq_py_library(
         "@pq_pip//numpy",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
         "@pq_pip//tokenizers",
         "@pq_pip//torch",
     ],

@@ -1,29 +1,28 @@
 """Package replayed PACT campaigns into a catalog and native Hugging Face revisions."""
 
-from base64 import b64decode
 from collections import defaultdict
-from ctypes import c_float
 from fractions import Fraction
-from math import isfinite, lcm
+from math import lcm
 from pathlib import Path
-from struct import unpack
 from tempfile import TemporaryDirectory
 
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
-from .pact_campaign_io import campaign_json, campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, read_pin, role_digest, wire_roles, write
+from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, read_pin, role_digest, wire_roles, write
 from .pact_campaign_offload import passthrough_identity
 from .pact_campaign_plan import checkpoint_parameter_counts, deployed, optional_component, output_head_tensor
-from .pact_campaign_prices import frame_identity
 from .pact_campaign_receipt import canonical_owners
 from .pact_campaign_report import catalog_frontier
 from .pact_checkpoint_catalog import (
-    CONFIG, EDITIONS, FILE, HEADS, INDEX, LOADER_FILES, MANIFEST, QWEN_VL, REVISION_README, SCHEMA, SENSITIVITY, SERVING,
+    CONFIG, EDITIONS, FILE, HEADS, INDEX, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA, SENSITIVITY, SERVING,
     UPLOAD_PLAN, WEIGHT_INDEX,
     CheckpointCatalog, available_heads, encode_block_menus, encode_choices, freeze_file, mtp_head_error,
     require, required_engine_args,
     tier_grid, verify_revision_trees,
 )
-from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
+from .pact_checkpoint_files import (
+    frame_identity, frame_price_identity, operative_frame_scales, tensor_parts, verified_module_tensors,
+)
+from .source_read_plan import read_tensor_header
 from .tessera_formats import parse_tessera_format_name
 
 def _head_filename(fmt):
@@ -98,17 +97,6 @@ def _campaign_prices(spec, base):
     return black, variants, menus, provenance, topology
 
 
-def _tensor_parts(checkpoint, mapping, keys, headers):
-    parts = {}
-    for name in sorted(keys):
-        path = str(checkpoint / mapping[name])
-        if path not in headers:
-            headers[path] = read_safetensors_header(path)
-        header, start, size = headers[path]
-        parts[name] = (header[name], tensor_span(header, start, size, path, name))
-    return parts
-
-
 def _stable_shard(destination, parts):
     """Write a canonical safetensors header and stream the original tensor bytes."""
     header = {"__metadata__": {"format": "pt"}}
@@ -149,58 +137,6 @@ def _put_shard(root, recipe, name, parts, *, modules=None, groups=None, frozen=N
     recipe[name] = dict(tensors=sorted(parts), payload_bytes=payload, passthrough_bytes=passthrough,
                         modules=modules, groups=groups or {})
     return frozen
-
-
-def _module_tensors(name, module, scheme, checkpoint, mapped, remainder, headers):
-    from tessera.metadata import module_activation_contract, requires_input_global_scale
-
-    operator = module_activation_contract(module["family"], module, name)
-    require(scheme["family"] == module["family"]
-            and module_activation_contract(scheme["family"], scheme, name) == operator,
-            f"activation contract differs between config and manifest at {name}")
-    static = requires_input_global_scale(operator)
-    routed = module.get("structure") == "routed_moe"
-    roles = {row["wire"]: row for row in module["roles"]} if routed else {name + ".wire_bytes": module}
-    require(not routed or len(roles) == len(module["roles"]), f"duplicate wire in routed module {name}")
-    scales = {}
-    for wire, row in roles.items():
-        scale = (wire.removesuffix(".wire") + ".input_global_scale" if routed else name + ".trellis_input_global_scale")
-        require(static == ("input_global_scale" in row) == (scale in remainder),
-                f"input_global_scale differs from activation contract at {wire}")
-        if static:
-            scales[scale] = row
-    tensors = roles.keys() | scales.keys()
-    require(tensors <= remainder, f"missing wire or scale tensors at {name}")
-    parts = _tensor_parts(checkpoint, mapped, tensors, headers)
-    for key, owner in scales.items():
-        record, (path, start, end) = parts[key]
-        require(record["dtype"] == "F32" and record["shape"] == [1] and end - start == 4,
-                f"{key} needs one F32 input_global_scale")
-        with open(path, "rb") as source:
-            source.seek(start)
-            stored, = unpack("<f", source.read(4))
-        declared = owner["input_global_scale"]
-        require(type(declared) in (float, int) and isfinite(stored) and 0 < stored == declared,
-                f"{key} differs from the manifest input_global_scale")
-    return roles.keys(), tensors, parts
-
-
-def _frame_scales(info):
-    from tessera.metadata import requires_input_global_scale
-
-    if not requires_input_global_scale(info["contract"]):
-        return None
-    if info.get("structure") != "routed_moe":
-        return {"dense": info["input_global_scale"]}
-    groups = defaultdict(list)
-    for role in info["roles"]:
-        scale = role["input_global_scale"]
-        require(type(scale) in (float, int) and isfinite(scale) and scale > 0, "invalid routed activation scale")
-        groups[role["group"]].append(scale)
-    require(groups.keys() == {"w13", "w2"}, "incomplete routed activation scales")
-    # The pinned routed loader rounds both reciprocals to FP32.
-    return {group: c_float(1 / max(c_float(1 / value).value for value in values)).value
-            for group, values in groups.items()}
 
 
 def _producer_evidence(doc):
@@ -256,9 +192,9 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
             price = priced["frames"][f"{fmt}/{block}"]
             expected_frame = priced["fixed_frames"][block] if block in priced["fixed_frames"] else price["container_bytes"]
             require(info["container_bytes"] == expected_frame, f"export uses a different frame at {block}/{fmt}")
-            require(codec.encoded(frame_identity(info, _frame_scales(info))) == codec.encoded({
-                key: price[key] for key in ("roles_sha256", "operative_scales")
-            }), f"export frame identity differs from prices at {block}/{fmt}")
+            require(codec.encoded(frame_identity(info, operative_frame_scales(block, info))) ==
+                    codec.encoded(frame_price_identity(price)),
+                    f"export frame identity differs from prices at {block}/{fmt}")
             for unit, role in zip(info["member_order"], info["source_roles"], strict=True):
                 wires = wire_roles(catalog_record(catalog["catalog"], fmt, unit))
                 require(role["cached_blob_sha256"] == role_digest([row["blob_sha256"] for row in wires]),
@@ -280,14 +216,11 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                 native = info["source_module"]
                 original = doc["modules"][native]
                 fmt = info["format"]
-                frame = info["container_bytes"]
                 (group, scheme), = ((key, row) for key, row in groups.items() if row["targets"] == [native])
-                wires, tensors, parts = _module_tensors(native, original, scheme["scheme"], frozen, mapped,
-                                                        remainder, headers)
-                remainder.difference_update(tensors)
+                parts = verified_module_tensors(native, original, scheme["scheme"], frozen, mapped,
+                                                remainder, headers)
+                remainder.difference_update(parts)
                 name = expected[block, fmt]
-                require(sum(parts[key][1][2] - parts[key][1][1] for key in wires) == frame,
-                        f"export tensor spans differ from frame size at {block}/{fmt}")
                 if name not in shards:
                     pending[name] = (parts, {native: original}, {group: scheme})
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
@@ -295,7 +228,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
             identity = passthrough_identity(frozen, mapped, remainder)
             if shared is None:
                 shared = identity
-                parts = _tensor_parts(frozen, mapped, remainder, headers)
+                parts = tensor_parts(frozen, mapped, remainder, headers)
                 payloads, components, mtp_duplicate = _components(
                     fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()), config, residency)
             require(shared == identity, "passthrough bytes differ across exports")
@@ -324,11 +257,12 @@ def _optional_residency(spec, base, priced, variants):
                 f"{component} resident receipt scope differs")
         assignment = row["baseline_assignment_sha256"]
         binding["body_assignment_sha256"] = assignment
-        baseline = _census_resident(base, row["baseline_census"], binding, None)
-        enabled = _census_resident(base, row["enabled_census"], binding, component)
-        require(baselines.get(assignment) == baseline and enabled > baseline,
+        baseline, _ = _census_resident(base, row["baseline_census"], binding, None)
+        body, head = _census_resident(base, row["enabled_census"], binding, component)
+        require(body == baseline, f"{component} changed the body backings")
+        require(baselines.get(assignment) == sum(baseline.values()) and head > 0,
                 f"{component} resident receipt does not reconcile to the text-only frontier")
-        result[component] = dict(bytes=enabled - baseline, sha256=ref["sha256"])
+        result[component] = dict(bytes=head, sha256=ref["sha256"])
     return result
 
 
@@ -336,7 +270,7 @@ def _census_resident(base, ref, binding, component):
     doc = read_pin(base, ref)
     require(all(doc[key] == value for key, value in binding.items()) and doc["component"] == component
             and type(doc["rank"]) is int and doc["rank"] == 0, "optional census scope or body assignment differs")
-    backings, owners, total = set(), set(), 0
+    backings, owners, body, head = set(), set(), {}, 0
     for row in doc["backings"]:
         name, size = row["backing"], row["byte_count"]
         logical = canonical_owners(row)
@@ -347,10 +281,17 @@ def _census_resident(base, ref, binding, component):
                 "invalid optional census backing")
         backings.add(name)
         owners.update(logical)
-        total += size
+        prefixes = {"visual", "vision"} if component == "vision" else {"mtp"}
+        if component and all(
+                any(key.removeprefix("model.").partition(".")[0] in prefixes for key in (module, tensor))
+                for _, module, tensor in logical):
+            head += size
+        else:
+            body[logical] = size
+    total = sum(body.values()) + head
     require(type(doc["resident_cuda_bytes"]) is int and 0 < total == doc["resident_cuda_bytes"],
             "optional census total differs from unique backings")
-    return total
+    return body, head
 
 
 def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, config, residency):
@@ -384,7 +325,7 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, config, 
             headers = read_tensor_header(frozen)
             require(headers.keys() == names and all(row["dtype"] == "BF16" for row in headers.values()),
                     f"host PLE shard roster or dtype differs at {name}")
-            parts = _tensor_parts(root, dict.fromkeys(names, name), names, {})
+            parts = tensor_parts(root, dict.fromkeys(names, name), names, {})
             shards[name] = _put_shard(root, recipe, name, parts, frozen=record)
             ple_params += sum(checkpoint_parameter_counts(headers).values())
             ple_names.append(name)
@@ -431,46 +372,6 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, config, 
                  for rows, cols in [record["shape"]]]
         duplicate = sum(vocab_parallel_rows(rows, 1) * cols * element_bytes for rows, cols, element_bytes in vocab)
     return shards, components, duplicate
-
-
-def _validate_loader_assets(root, assets, config):
-    def config_field(filename, field):
-        require(filename in assets, f"missing required loader asset {filename}")
-        doc = campaign_json((root / filename).read_bytes())
-        require(isinstance(doc, dict) and isinstance(doc.get(field), str) and doc[field].strip(),
-                f"invalid {field} in {filename}")
-        return doc[field]
-
-    tokenizer_class = config_field("tokenizer_config.json", "tokenizer_class")
-    if "tokenizer.json" in assets:
-        from tokenizers import Tokenizer
-
-        try:
-            tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
-        except Exception as exc:
-            raise ValueError(f"invalid tokenizer.json: {exc}") from exc
-        require(tokenizer.get_vocab_size() > 0, "empty tokenizer.json vocabulary")
-    if tokenizer_class == "Qwen4Tokenizer":
-        require({"tiktoken.model", "tokenization_qwen4.py", "encoding_qwen4.py"} <= assets.keys(),
-                "missing required Qwen4 tokenizer assets")
-        seen = set()
-        with (root / "tiktoken.model").open("rb") as file:
-            for rank, line in enumerate(file):
-                token, ordinal = line.split()
-                token = b64decode(token, validate=True)
-                require(token and token not in seen and int(ordinal) == rank, "invalid tiktoken.model vocabulary")
-                seen.add(token)
-        require(all(bytes([i]) in seen for i in range(256)), "incomplete tiktoken.model byte vocabulary")
-    else:
-        require("tokenizer.json" in assets, "missing required loader asset tokenizer.json")
-    if available_heads(config)[0]:
-        config_field("preprocessor_config.json", "image_processor_type")
-        if set(config["architectures"]) & QWEN_VL:
-            processor_class = config_field("processor_config.json", "processor_class")
-            config_field("video_preprocessor_config.json", "video_processor_type")
-            if processor_class == "Qwen4VLProcessor":
-                require({"processing_qwen4.py", "encoding_qwen4.py"} <= assets.keys(),
-                        "missing required Qwen4 processor assets")
 
 
 def _publish_revisions(output, catalog_root, catalog, recipe, choices, readme):
@@ -563,7 +464,6 @@ def package_campaign(spec, base, output):
                 and not name.endswith(".safetensors"), "invalid loader asset name")
         source = pin(base, ref)
         assets[name] = freeze_file(source.path, catalog_root / name, source.sha256, ref.get("byte_count"))
-    _validate_loader_assets(catalog_root, assets, config)
     sensitivity = codec.encoded(dict(schema=f"{SCHEMA}.sensitivity.v1", loss_scale=scale, choice_width=width,
                                      **encode_block_menus(blocks, shards), shards=shards,
                                      frontiers=frontiers, components=components, assets=assets,
@@ -572,7 +472,10 @@ def package_campaign(spec, base, output):
     serving = dict(schema=f"{SCHEMA}.serving.v1", config=config, quantization=quant, manifest=manifest, shards=recipe,
                    mtp_duplicate_bytes=mtp_duplicate)
     mref = write(catalog_root, SERVING, codec.encoded(serving))
+    priced_frames = {shard: frame_price_identity(priced["frames"][f"{fmt}/{block}"])
+                     for (block, fmt), shard in (expected | fixed).items()}
     index = dict(schema=f"{SCHEMA}.index.v1", catalog_revision="catalog", sensitivity_sha256=sref["sha256"],
+                 priced_frames_sha256=codec.sha256(priced_frames),
                  serving_sha256=mref["sha256"], stage0_2=provenance, text_only_engine_args=text_args, tiers={})
     catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
     choices = {}

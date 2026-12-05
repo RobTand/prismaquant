@@ -11,18 +11,15 @@ from .pact_campaign_io import (
     require, require_campaign_runtime, require_plan_serving_image, role_digest, source_model_accounting, wire_roles, write,
 )
 from .pact_campaign_plan import deployed, is_output_head, local_geometry, require_launch_geometry
+from .pact_checkpoint_files import frame_identity, frame_price_identity
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
-
-
-def frame_identity(info, scales):
-    return dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=scales)
 
 
 def priced_frame_identities(priced, modules):
     identities = {}
     for name, info in modules.items():
         frame = priced["frames"][f"{info['format']}/{name}"]
-        identities[name] = {key: frame[key] for key in ("roles_sha256", "operative_scales")}
+        identities[name] = frame_price_identity(frame)
     return identities
 
 

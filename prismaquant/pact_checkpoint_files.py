@@ -1,0 +1,199 @@
+"""Check frozen PACT checkpoint tensors and native loader assets."""
+
+from collections import defaultdict
+from ctypes import c_float
+from math import isfinite
+from struct import unpack
+
+from .contract_checks import Contract, strict_json_loads
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .source_read_plan import read_safetensors_header, tensor_span
+
+
+require = Contract().require
+
+
+def loader_json(raw):
+    return strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate field {key}"),
+                             constant=lambda value: ValueError(f"invalid number {value}"))
+
+
+def tensor_parts(checkpoint, mapping, keys, headers):
+    parts = {}
+    for name in sorted(keys):
+        path = str(checkpoint / mapping[name])
+        if path not in headers:
+            headers[path] = read_safetensors_header(path)
+        header, start, size = headers[path]
+        parts[name] = (header[name], tensor_span(header, start, size, path, name))
+    return parts
+
+
+def frame_identity(info, scales):
+    return dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=scales)
+
+
+def frame_price_identity(price):
+    return {key: price[key] for key in ("roles_sha256", "operative_scales")}
+
+
+def operative_frame_scales(name, info):
+    from tessera.metadata import module_activation_contract, requires_input_global_scale
+
+    if not requires_input_global_scale(module_activation_contract(info["family"], info, name)):
+        return None
+    if info.get("structure") != "routed_moe":
+        return {"dense": info["input_global_scale"]}
+    groups = defaultdict(list)
+    for role in info["roles"]:
+        scale = role["input_global_scale"]
+        require(type(scale) in (float, int) and isfinite(scale) and scale > 0, "invalid routed activation scale")
+        groups[role["group"]].append(scale)
+    require(groups.keys() == {"w13", "w2"}, "incomplete routed activation scales")
+    # The pinned routed loader rounds both reciprocals to FP32.
+    return {group: c_float(1 / max(c_float(1 / value).value for value in values)).value
+            for group, values in groups.items()}
+
+
+def verified_module_tensors(name, module, scheme, checkpoint, mapped, remainder, headers):
+    from tessera.errors import GrammarError
+    from tessera.fused_frame import parse_fused
+    from tessera.metadata import module_activation_contract, requires_input_global_scale
+
+    operator = module_activation_contract(module["family"], module, name)
+    require(scheme["family"] == module["family"]
+            and module_activation_contract(scheme["family"], scheme, name) == operator,
+            f"activation contract differs between config and manifest at {name}")
+    static = requires_input_global_scale(operator)
+    routed = module.get("structure") == "routed_moe"
+    roles = {row["wire"]: [row] for row in module["roles"]} if routed else {name + ".wire_bytes": module["roles"]}
+    require(not routed or len(roles) == len(module["roles"]), f"duplicate wire in routed module {name}")
+    scales = {}
+    for wire, ordered in roles.items():
+        row = ordered[0] if routed else module
+        scale = (wire.removesuffix(".wire") + ".input_global_scale" if routed else name + ".trellis_input_global_scale")
+        require(static == ("input_global_scale" in row) == (scale in remainder),
+                f"input_global_scale differs from activation contract at {wire}")
+        if static:
+            scales[scale] = row
+    tensors = roles.keys() | scales.keys()
+    require(tensors <= remainder, f"missing wire or scale tensors at {name}")
+    parts = tensor_parts(checkpoint, mapped, tensors, headers)
+    count = 0
+    for wire, ordered in roles.items():
+        record, (path, start, end) = parts[wire]
+        require(record["dtype"] == "U8" and record["shape"] == [end - start],
+                f"invalid wire frame tensor {wire}")
+        with open(path, "rb") as source:
+            source.seek(start)
+            data = source.read(end - start)
+        try:
+            members = parse_fused(data)
+        except GrammarError as exc:
+            raise ValueError(f"invalid wire frame {wire}: {exc}") from exc
+        observed = [(member.name, member.rows, bytes_sha256hex(member.blob)) for member in members]
+        expected = [(role["role"], role["rows"], role["cached_blob_sha256"]) for role in ordered]
+        require(len(data) == end - start and observed == expected, f"wire frame differs from priced roles at {wire}")
+        count += len(data)
+    require(count == module["container_bytes"], f"wire frame size differs at {name}")
+    for key, owner in scales.items():
+        record, (path, start, end) = parts[key]
+        require(record["dtype"] == "F32" and record["shape"] == [1] and end - start == 4,
+                f"{key} needs one F32 input_global_scale")
+        with open(path, "rb") as source:
+            source.seek(start)
+            stored, = unpack("<f", source.read(4))
+        declared = owner["input_global_scale"]
+        require(type(declared) in (float, int) and isfinite(stored) and 0 < stored == declared,
+                f"{key} differs from the manifest input_global_scale")
+    return parts
+
+
+def verify_catalog_shards(root, shards):
+    frames = {}
+    for filename, row in shards.items():
+        path = str(root / filename)
+        header, start, size = read_safetensors_header(path, loads=loader_json)
+        tensors = header.keys() - {"__metadata__"}
+        require(tensors == set(row["tensors"]) and size - start == row["payload_bytes"],
+                f"tensor roster or payload differs in catalog shard {filename}")
+        mapping = dict.fromkeys(tensors, filename)
+        headers = {path: (header, start, size)}
+        remaining = set(tensors)
+        schemes = {name: group["scheme"] for group in row["groups"].values() for name in group["targets"]}
+        require(schemes.keys() == row["modules"].keys(), f"config groups differ in catalog shard {filename}")
+        for name, module in row["modules"].items():
+            remaining.difference_update(verified_module_tensors(
+                name, module, schemes[name], root, mapping, remaining, headers))
+        if row["modules"]:
+            (name, module), = row["modules"].items()
+            frames[filename] = frame_identity(module, operative_frame_scales(name, module))
+        require(not any(name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
+                        for name in remaining), f"unowned wire or scale in catalog shard {filename}")
+    return codec.sha256(frames)
+
+
+def validate_loader_assets(root, assets, config):
+    """Load local assets with the same trust setting as the default serving command."""
+    from copy import deepcopy
+
+    import transformers
+    from tokenizers import Tokenizer
+    from transformers import AutoConfig, AutoProcessor, AutoTokenizer
+
+    def native_class(filename, field):
+        require(filename in assets, f"missing required loader asset {filename}")
+        doc = loader_json((root / filename).read_bytes())
+        require(isinstance(doc, dict) and isinstance(doc.get(field), str) and doc[field].strip(),
+                f"invalid {field} in {filename}")
+        require(not doc.get("auto_map"), f"{filename} declares remote code")
+        cls = getattr(transformers, doc[field], None)
+        require(isinstance(cls, type) and cls.__module__.startswith("transformers."),
+                f"unknown native {field} in {filename}: {doc[field]}")
+        return cls
+
+    require(not config.get("auto_map"), "model config declares remote code")
+    require("tokenizer.json" in assets, "missing required loader asset tokenizer.json")
+    tokenizer_class = native_class("tokenizer_config.json", "tokenizer_class")
+    try:
+        raw_tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
+    except Exception as exc:
+        raise ValueError(f"invalid tokenizer.json: {exc}") from exc
+    require(raw_tokenizer.get_vocab_size() > 0, "empty tokenizer.json vocabulary")
+
+    options = dict(local_files_only=True, trust_remote_code=False)
+    try:
+        fields = deepcopy(config)
+        model_type = fields.pop("model_type", None)
+        native_config = AutoConfig.for_model(model_type, **fields)
+        tokenizer = AutoTokenizer.from_pretrained(root, config=native_config, **options)
+    except Exception as exc:
+        raise ValueError(f"native config or tokenizer failed to load: {exc}") from exc
+    require(isinstance(tokenizer, tokenizer_class), "tokenizer did not load its declared native class")
+    _render_chat(tokenizer, [{"role": "user", "content": "Hello"}])
+    if "vision_config" in config:
+        native_class("preprocessor_config.json", "image_processor_type")
+        processor_class = native_class("processor_config.json", "processor_class")
+        if model_type in {"qwen4_exp", "qwen4_moe"} or "video_preprocessor_config.json" in assets:
+            native_class("video_preprocessor_config.json", "video_processor_type")
+        try:
+            processor = AutoProcessor.from_pretrained(root, config=native_config, **options)
+        except Exception as exc:
+            raise ValueError(f"native processor failed to load: {exc}") from exc
+        require(isinstance(processor, processor_class), "processor did not load its declared native class")
+        _render_chat(processor, [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}])
+
+
+def _render_chat(loader, messages):
+    from transformers.utils.chat_template_utils import _compile_jinja_template
+
+    templates = loader.chat_template
+    variants = templates.values() if isinstance(templates, dict) else (templates,)
+    require(templates, "missing chat template")
+    try:
+        for template in variants:
+            _compile_jinja_template(template)
+        prompt = loader.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    except Exception as exc:
+        raise ValueError(f"invalid chat template: {exc}") from exc
+    require(isinstance(prompt, str) and prompt.strip(), "chat template generated an empty prompt")

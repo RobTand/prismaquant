@@ -5086,6 +5086,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/pact_checkpoint_files",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -5164,6 +5165,22 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/prismaquant/nvfp4_cb_formats",
         ":prismaquant/__init__",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_checkpoint_files",
+    srcs = [
+        "prismaquant/pact_checkpoint_files.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/source_read_plan",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//tokenizers",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -8078,6 +8095,7 @@ pq_py_library(
         ":prismaquant/nvfp4_activation_contract",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_v2_schedule_builder",
     ],
 )
@@ -18963,14 +18981,13 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_offload",
         ":prismaquant/pact_campaign_plan",
-        ":prismaquant/pact_campaign_prices",
         ":prismaquant/pact_campaign_receipt",
         ":prismaquant/pact_campaign_report",
         ":prismaquant/pact_checkpoint_catalog",
+        ":prismaquant/pact_checkpoint_files",
         ":prismaquant/source_read_plan",
         ":prismaquant/tessera_formats",
         "@pq_pip//tessera_quant",
-        "@pq_pip//tokenizers",
     ],
 )
 

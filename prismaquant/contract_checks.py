@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import json
-from pathlib import PurePosixPath
 import re
 from typing import Any, NoReturn
 
@@ -22,11 +21,13 @@ def unique_json_object(
     """
 
     def object_from_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise duplicate(key)
-            result[key] = value
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            seen = set()
+            for key, _ in pairs:
+                if key in seen:
+                    raise duplicate(key)
+                seen.add(key)
         return result
 
     return object_from_pairs
@@ -136,16 +137,8 @@ class Contract:
         if not raw.startswith("/") or raw == "/":
             self.fail(f"{where} must be a non-root absolute POSIX path")
         components = raw.split("/")[1:]
-        if (
-            not components
-            or any(
-                not component
-                or component in {".", ".."}
-                or _PATH_COMPONENT.fullmatch(component) is None
-                for component in components
-            )
-            or str(PurePosixPath(raw)) != raw
-        ):
+        if any(component in {".", ".."} or _PATH_COMPONENT.fullmatch(component) is None
+               for component in components):
             self.fail(f"{where} must be normalized and traversal-free")
         return raw
 

@@ -26020,16 +26020,19 @@ serving admission.
 
 Give `exports` a list of `checkpoint` directories and pinned `binding` files
 from `export-arm`. The packager accepts direct and partition-merged Tessera exports.
-Together they must cover all measured block choices. Each deployed frame must
-match the priced role hash and the operative physical activation scales. The
-routed check uses the pinned loader's FP32 reciprocal reduction for `w13` and `w2`.
+Together they must cover all measured block choices. Each fixed or variable
+frame must match the priced role hash and operative activation scales.
+The packager reads each fused frame and checks its role names, row counts,
+and cached blob digests. It also reads the physical scale tensors.
+The routed check uses the pinned loader's FP32 reciprocal reduction for `w13` and `w2`.
 Each pin contains `path` and `sha256`. Paths are relative to `SPEC`.
-Give `assets` pins for the tokenizer config and vocabulary. The packager
-parses the frozen tokenizer offline. It accepts `tokenizer.json` or the
-Qwen4 tokenizer's `tiktoken.model` with its Python files.
-Vision requires `preprocessor_config.json`. Qwen4 vision also requires
-`processor_config.json` and `video_preprocessor_config.json`.
-Provide the processor's Python files when the config names the Qwen4 VL processor.
+Give `assets` pins for `tokenizer_config.json`, `tokenizer.json`, and a chat template.
+Use the Transformers revision from the target serving image to package and verify.
+The packager loads the native config and tokenizer with local files and
+`trust_remote_code=False`. It compiles the chat templates and renders a prompt.
+Vision also requires native image and processor configs. Qwen4 vision requires
+`video_preprocessor_config.json`. The packager loads the processor and renders a prompt.
+Assets that declare remote code fail the loader check.
 List any additional required filenames in `required_loader_assets`.
 Give `optional_resident_bytes` a receipt pin for each supported optional head.
 Use null for an absent head or an MTP head that the draft loader cannot load.
@@ -26048,8 +26051,10 @@ in both records. Set `rank` to zero. Set the baseline census `component`
 to null and the enabled census `component` to the component's name.
 Each census gives unique `backings` with byte counts and logical owners.
 The packager checks their sum against `resident_cuda_bytes` in each census.
-The baseline sum must match the replayed point. The difference must cover
-the component's source passthrough payload.
+The baseline sum must match the replayed point. The enabled census must
+retain each body backing with the same owners and byte count.
+The packager charges only added backings that belong to the selected head.
+Their sum must cover the component's source passthrough payload.
 
 The packager writes one deterministic safetensors file for each block and
 format. The output head uses an independent `lm-head-<format>.safetensors`
@@ -26075,6 +26080,11 @@ Hard links share the frozen bytes within the package. Aliases for the same
 checkpoint also share the three generated loader files. The upload plan records
 the exact files, sizes, and SHA-256 digests for each revision.
 Run `python -m prismaquant.pact_checkpoint_catalog OUT verify` before upload.
+The verifier checks the published revision roster against the catalog.
+It checks every weight index and serving manifest against the selected shards,
+and reads the catalog shards to verify their frame and scale tensors.
+The index pins the priced role hashes and operative scales in shard order.
+It checks that all required files are present in the upload plan and revision trees.
 Upload each revision as a complete tree.
 
 Serve a tier with `vllm serve REPO --revision NATIVE_REVISION` on its admitted runtime.
@@ -26083,7 +26093,8 @@ catalog-only tier. Native tiers and `main` require zero additional engine
 arguments. Qwen4's multimodal loader needs `--language-model-only` for a
 text-only checkpoint. The model config cannot enforce this argument.
 An MTP checkpoint needs `--speculative-config` with the specified MTP config.
-The pinned Qwen4 MTP draft loader requires a passthrough `lm_head.weight` or tied embeddings.
+The catalog requires a passthrough `lm_head.weight` or tied embeddings for MTP.
+Selection, materialization and publication refuse MTP with a Tessera wire output head.
 The catalog retains the isolated MTP shard when the draft loader refuses it.
 
 Run `python -m prismaquant.pact_checkpoint_catalog OUT select --vram-budget 20
@@ -26100,7 +26111,7 @@ SHA-256 fields are lowercase hex digests of the exact file bytes.
 
 | Catalog path | Schema | Fields |
 |---|---|---|
-| `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v1` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `stage0_2` input digests, `text_only_engine_args`, `flagship` tier name, and `tiers`. Each tier records its edition, options, native revision or null, required engine arguments, budget, resident and disk bytes, KV headroom, loss, and three bpp values. |
+| `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v1` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `priced_frames_sha256`, `stage0_2` input digests, `text_only_engine_args`, `flagship` tier name, and `tiers`. Each tier records its edition, options, native revision or null, required engine arguments, budget, resident and disk bytes, KV headroom, loss, and three bpp values. |
 | `sensitivity.json` | `prismaquant.pact_checkpoint_catalog.sensitivity.v1` | `blocks` maps each block ID to rows of `[format_index, shard_index, wire_bytes, resident_bytes, loss_ticks]`. The indexes refer to `formats` and the sorted `shards` keys. `shards` and `assets` map filenames to `{bytes, sha256}`. `components` gives each component's shards, resident bytes, parameter count, and optional residency receipt or MTP refusal. The file gives `loss_scale`, `choice_width`, `quantizable_params`, `total_unique_params`, and `frontiers`. |
 | `manifests/serving.json` | `prismaquant.pact_checkpoint_catalog.serving.v1` | Common `config`, `quantization` and `manifest` templates. `shards` maps filenames to `{tensors, payload_bytes, passthrough_bytes, modules, groups}`. This larger file is necessary only to build a custom loader view. |
 
@@ -26112,6 +26123,13 @@ serving manifest. The native Universal minimum vision tier has a
 2,864,873-byte weight index and a 16,483,845-byte serving manifest.
 These sizes use the Qwen4 tensor names and shapes with synthetic prices
 and role records. The selector does not read the native loader files.
+
+The x86 CPU check ran `python3 -m prismaquant.pact_checkpoint_catalog OUT select
+--vram-budget 80 --edition EDITION` in 31 new processes per edition.
+The longest Blackwell run took 82.12 ms. The longest Universal run took 85.55 ms.
+Flux job `f6aM46K3K1h` records the timings and import profile in
+`/mnt/shared/flux-jobs/pq5869-r4-head-i9wtyfyp/`.
+The baseline import profile is in `/mnt/shared/flux-jobs/pq5869-r4-before-qwzvGwMQ/`.
 
 Each edition's frontier is an array of
 `[resident_bytes, loss_ticks, packed_format_indices]`, ordered by increasing
