@@ -19,12 +19,15 @@ def unit_kind(qname):
     return 'routed' if '.experts.' in str(qname) else 'dense'
 
 
-def format_family(format_name):
+def reseal_rate_family(format_name):
     """``TESSERA_E2M1_K2_R896`` -> ``TESSERA_E2M1_K2``; any other spelling is refused."""
     family, sep, rate = str(format_name).rpartition('_R')
     if not (sep and family and rate.isdigit()):
         raise Refused(f'format {format_name!r} is not spelled FAMILY_R<rate>')
     return family
+
+
+format_family = reseal_rate_family
 
 
 def strata_names(strata):
@@ -43,7 +46,7 @@ def bundle_coverage(bundle, path):
         declared.update((kind, family) for family, rates in families.items() if rates)
     from_cells = set()
     for cell in bundle.get('cells') or ():
-        kind, family = unit_kind(cell.get('qname')), format_family(cell.get('format_name'))
+        kind, family = unit_kind(cell.get('qname')), reseal_rate_family(cell.get('format_name'))
         if (cell.get('kind'), cell.get('family')) != (kind, family):
             raise Refused(f'{path}: cell {cell.get("qname")}@{cell.get("format_name")} is recorded as '
                           f'{cell.get("kind")}:{cell.get("family")}, not {kind}:{family}')
