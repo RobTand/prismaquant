@@ -1721,10 +1721,11 @@ class _CaptureSourceSlice:
 def _validate_tensors(name, payload, census, max_rows, *, check_finite=True):
     import torch
     columns = int(census['unit_shapes'][name][1])
-    count = int(census['counts'][name])
+    count = census['counts'][name]
     x, h = payload.get('inputs'), payload.get('hessian')
     if (payload.get('name') != name or payload.get('source') != SOURCE or
-            payload.get('count') != count or count <= 0 or
+            type(count) is not int or count < 0 or type(payload.get('count')) is not int or
+            payload['count'] != count or
             payload.get('max_abs') != census['max_abs'][name] or
             not math.isfinite(float(payload['max_abs']))):
         raise RuntimeError(f'{name}: calibration capture metadata disagrees with census')
@@ -1733,6 +1734,8 @@ def _validate_tensors(name, payload, census, max_rows, *, check_finite=True):
             not isinstance(h, torch.Tensor) or h.dtype != torch.float32 or
             list(h.shape) != [columns, columns]):
         raise RuntimeError(f'{name}: calibration capture tensor geometry or precision changed')
+    if count == 0 and (payload['max_abs'] != 0.0 or h.count_nonzero().item()):
+        raise RuntimeError(f'{name}: unrouted calibration capture has nonzero statistics')
     if check_finite and (not torch.isfinite(x).all() or not torch.isfinite(h).all()):
         raise RuntimeError(f'{name}: calibration capture contains nonfinite tensors')
     return x, h
@@ -1740,8 +1743,8 @@ def _validate_tensors(name, payload, census, max_rows, *, check_finite=True):
 
 def _capture_storage_bytes(name, census, max_rows):
     columns, count = census['unit_shapes'][name][1], census['counts'][name]
-    if any(type(value) is not int or value <= 0 for value in (columns, count, max_rows)):
-        raise ValueError('verified capture needs positive exact census geometry')
+    if type(count) is not int or count < 0 or any(type(v) is not int or v <= 0 for v in (columns, max_rows)):
+        raise ValueError('verified capture needs exact census geometry')
     return 4 * (columns**2 + min(count, max_rows)*columns)
 
 

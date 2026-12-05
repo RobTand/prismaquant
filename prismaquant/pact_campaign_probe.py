@@ -32,6 +32,14 @@ def block_projections(plan, block, members, modules, profile):
     return weights, dense, packed
 
 
+def require_fit_routes(top_k_index, top_k_weights, routes):
+    import torch
+    expected_ids, expected_weights = routes()
+    require(torch.equal(top_k_index, expected_ids), "native expert routes differ from calibration")
+    if expected_weights is not None:
+        require(torch.equal(top_k_weights, expected_weights), "native routing weights differ from calibration")
+
+
 def _packed_forward_tap(module, groups, observe, routes):
     import torch
     from torch.nn import functional as F
@@ -50,10 +58,7 @@ def _packed_forward_tap(module, groups, observe, routes):
         return out
 
     def forward(hidden_states, top_k_index, top_k_weights):
-        expected_ids, expected_weights = routes()
-        require(torch.equal(top_k_index, expected_ids), "native expert routes differ from calibration")
-        if expected_weights is not None:
-            require(torch.equal(top_k_weights, expected_weights), "native routing weights differ from calibration")
+        require_fit_routes(top_k_index, top_k_weights, routes)
         if groups:
             with patch.object(F, "linear", tapped):
                 return original(hidden_states, top_k_index, top_k_weights)
@@ -63,7 +68,7 @@ def _packed_forward_tap(module, groups, observe, routes):
 
 
 @contextmanager
-def projection_taps(dense, packed, observe):
+def projection_taps(dense, packed, observe, *, capture_packed=None):
     """Observe Linear outputs and check routing on each native packed stack."""
     def hook(name, module, args, out):
         observe((name,), args[0], (module.weight,), out)
@@ -72,7 +77,9 @@ def projection_taps(dense, packed, observe):
         for name, module in dense.items():
             taps.enter_context(module.register_forward_hook(partial(hook, name)))
         for module, groups, routes in packed:
-            taps.enter_context(_packed_forward_tap(module, groups, observe, routes))
+            override = None if capture_packed is None else capture_packed.get(module)
+            taps.enter_context(_packed_forward_tap(module, groups, observe, routes) if override is None
+                               else patch.object(module, "forward", partial(override, routes)))
         yield
 
 
