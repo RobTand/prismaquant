@@ -19,6 +19,25 @@
     "num_warps": 2
    }
   },
+  "1eea569a03db34c9e36ad5f7a241bf85": {
+   "autotune_key": [
+    1,
+    32,
+    64,
+    false,
+    false,
+    "torch.float32",
+    "torch.float32"
+   ],
+   "config": {
+    "ir_override": null,
+    "kwargs": {},
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 3,
+    "num_warps": 2
+   }
+  },
   "6f9191d6628b3828065d08d464d4c6bd": {
    "autotune_key": [
     32,
@@ -36,6 +55,25 @@
     "num_ctas": 1,
     "num_stages": 3,
     "num_warps": 4
+   }
+  },
+  "7954f4eb0e2631e97a8905ddc79020f7": {
+   "autotune_key": [
+    1,
+    32,
+    64,
+    false,
+    true,
+    "torch.float32",
+    "torch.float32"
+   ],
+   "config": {
+    "ir_override": null,
+    "kwargs": {},
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 3,
+    "num_warps": 2
    }
   },
   "8b36301c11d42430af06ae7de1e81be8": {

@@ -32,9 +32,18 @@ def pin_fla_configs() -> None:
     root = os.environ.get("FLA_CONFIG_DIR")
     if os.environ.get("FLA_CACHE_MODE") != "strict" or not root:
         return
-    import triton
+    try:
+        import triton
+    except ModuleNotFoundError:
+        return
     for name, module in PLAIN_AUTOTUNED.items():
-        tuner = getattr(importlib.import_module(module), name)
+        try:
+            loaded = importlib.import_module(module)
+        except ModuleNotFoundError:
+            continue
+        tuner = getattr(loaded, name, None)
+        if tuner is None:
+            continue
         while not hasattr(tuner, "cache"):  # @triton.heuristics wraps the Autotuner
             tuner = tuner.fn
         for entry in _pinned_entries(Path(root), name):

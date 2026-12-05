@@ -20,6 +20,25 @@
     "num_warps": 8
    }
   },
+  "e03346f86f7a4edd4c6a255c29dc6875": {
+   "autotune_key": [
+    128,
+    "torch.bfloat16",
+    "torch.float32",
+    "torch.bfloat16",
+    "torch.bfloat16"
+   ],
+   "config": {
+    "ir_override": null,
+    "kwargs": {
+     "BT": 16
+    },
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 3,
+    "num_warps": 4
+   }
+  },
   "f8d7ac90cd68a4a9576f8be504493d38": {
    "autotune_key": [
     128,

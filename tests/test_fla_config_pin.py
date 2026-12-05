@@ -14,7 +14,7 @@ CONFIGS = ROOT / "prismaquant" / "fla_configs" / "gb10"
 
 def test_every_entry_is_keyed_as_fla_strict_mode_looks_it_up():
     files = sorted(CONFIGS.glob("*.json"))
-    assert len(files) == 13
+    assert len(files) == 17
     for path in files:
         data = json.loads(path.read_text())
         assert data["kernel_name"] == path.stem
@@ -36,7 +36,7 @@ def test_identity_digest_follows_the_file_contents(tmp_path, monkeypatch):
     monkeypatch.setenv("FLA_CACHE_MODE", "strict")
     monkeypatch.setenv("FLA_CONFIG_DIR", str(copy))
     before = fla_config_identity()
-    assert before["mode"] == "strict" and before["files"] == 13 and len(before["sha256"]) == 64
+    assert before["mode"] == "strict" and before["files"] == 17 and len(before["sha256"]) == 64
     (copy / "l2norm_fwd_kernel.json").write_text("{}\n")
     assert fla_config_identity()["sha256"] != before["sha256"]
     monkeypatch.delenv("FLA_CONFIG_DIR")
@@ -45,6 +45,8 @@ def test_identity_digest_follows_the_file_contents(tmp_path, monkeypatch):
 
 
 def test_plain_autotuned_kernels_have_pins_and_need_strict_mode(monkeypatch):
+    import sys
+    from types import SimpleNamespace
     from prismaquant import fla_config_pin
     for name in fla_config_pin.PLAIN_AUTOTUNED:
         keys = [e["autotune_key"][:2] for e in fla_config_pin._pinned_entries(CONFIGS, name)]
@@ -52,6 +54,12 @@ def test_plain_autotuned_kernels_have_pins_and_need_strict_mode(monkeypatch):
     monkeypatch.delenv("FLA_CACHE_MODE", raising=False)
     monkeypatch.setenv("FLA_CONFIG_DIR", str(CONFIGS))
     fla_config_pin.pin_fla_configs()  # no strict mode: imports nothing, changes nothing
+    # Strict mode tolerates newer fla-core versions where legacy fused_norm_gate is absent.
+    monkeypatch.setenv("FLA_CACHE_MODE", "strict")
+    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(Config=lambda *a, **kw: (a, kw)))
+    monkeypatch.setattr(fla_config_pin.importlib, "import_module",
+                        lambda m: (_ for _ in ()).throw(ModuleNotFoundError(m)))
+    fla_config_pin.pin_fla_configs()
 
 
 def test_identity_reports_sorted_unpinned_autotuner_keys_once(tmp_path, monkeypatch):

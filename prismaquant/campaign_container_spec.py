@@ -43,11 +43,17 @@ def pact_tessera_mount(stage, producer_commit, contract_sha256):
     return dict(source=str(source), target=str(target), readonly=True)
 
 
+PACT_FLA_CONFIG_DIR = "/workspace/prismaquant/fla_configs/gb10"
+
+
 def pact_container_environment(stage, image):
     path = "/workspace"
     if stage in PACT_PRODUCER_STAGES:
         path += f":{TESSERA_PRODUCER_TARGET}"
     env = dict(PYTHONPATH=path, PACT_IMAGE_DIGEST=image.rpartition("@")[2])
+    if stage in PACT_CAPTURE_STAGES:
+        env["FLA_CACHE_MODE"] = "strict"
+        env["FLA_CONFIG_DIR"] = PACT_FLA_CONFIG_DIR
     if stage in PACT_SERVING_STAGES:
         env["TESSERA_SERVE_MODE"] = "resident"
     return env

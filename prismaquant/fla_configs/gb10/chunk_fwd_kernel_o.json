@@ -26,6 +26,33 @@
     "num_stages": 3,
     "num_warps": 8
    }
+  },
+  "7e55e56865a9172e9796e17ae94b294f": {
+   "autotune_key": [
+    16,
+    32,
+    128,
+    128,
+    64,
+    false,
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.float32",
+    "torch.bfloat16"
+   ],
+   "config": {
+    "ir_override": null,
+    "kwargs": {
+     "BK": 128,
+     "BV": 128
+    },
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 3,
+    "num_warps": 8
+   }
   }
  },
  "kernel_name": "chunk_fwd_kernel_o",

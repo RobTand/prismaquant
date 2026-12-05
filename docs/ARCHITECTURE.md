@@ -26036,7 +26036,10 @@ directory — and for `stage2`/`stage4` binds unset `VLLM_RPC_BASE_PATH` to a
 short private `/tmp` directory so `AF_UNIX` sockets stay within Linux path
 limits — resetting and
 restoring `tempfile.tempdir` on exit so containerized stages never write to a
-read-only checkout or leak scratch into published outputs. On CUDA Spark hosts,
+read-only checkout or leak scratch into published outputs. PACT capture stages
+(`capture-routes`, `capture-hessians`, `stage1`) also export
+`FLA_CACHE_MODE=strict` and `FLA_CONFIG_DIR=/workspace/prismaquant/fla_configs/gb10`
+so GB10 FLA Triton kernels run bitwise-identically across fresh container processes. On CUDA Spark hosts,
 `campaign_capture_guard` splits the CPU cgroup cap from the device envelope
 (`total_memory - max(host_floor + margin, total_memory // 8)`), enforces that
 CUDA allocator fraction via `enforce_device_envelope` while preserving any

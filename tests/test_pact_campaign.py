@@ -2052,6 +2052,8 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
             launch = campaign_json(argv[4].encode())
             assert launch["checkout_mount"] == dict(source=str(checkout), target="/workspace", readonly=True, commit=commit)
             assert launch["env"]["PYTHONPATH"] == "/workspace" and argv[5] == "--"
+            assert launch["env"]["FLA_CACHE_MODE"] == "strict"
+            assert launch["env"]["FLA_CONFIG_DIR"] == "/workspace/prismaquant/fla_configs/gb10"
             argv = argv[6:]
         else:
             assert row["gpus"] == 0

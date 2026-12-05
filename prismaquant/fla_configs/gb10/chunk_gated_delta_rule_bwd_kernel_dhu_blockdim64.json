@@ -28,6 +28,36 @@
     "num_stages": 1,
     "num_warps": 4
    }
+  },
+  "cb97dba1837274801b16052c53a8c337": {
+   "autotune_key": [
+    16,
+    32,
+    128,
+    128,
+    64,
+    true,
+    false,
+    false,
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.float32",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16"
+   ],
+   "config": {
+    "ir_override": null,
+    "kwargs": {
+     "BV": 32
+    },
+    "maxnreg": null,
+    "num_ctas": 1,
+    "num_stages": 1,
+    "num_warps": 4
+   }
   }
  },
  "kernel_name": "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64",
