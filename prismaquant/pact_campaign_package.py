@@ -8,10 +8,6 @@ from tempfile import TemporaryDirectory
 
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, read_pin, role_digest, wire_roles, write
-from .pact_campaign_offload import passthrough_identity
-from .pact_campaign_plan import checkpoint_parameter_counts, deployed, optional_component, output_head_tensor
-from .pact_campaign_receipt import canonical_owners
-from .pact_campaign_report import catalog_frontier
 from .pact_campaign_roles import block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_catalog import (
     CONFIG, EDITIONS, HEADS, INDEX, INDEX_SCHEMA, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
@@ -25,7 +21,6 @@ from .pact_checkpoint_files import (
     checked_tensor_header, frame_identity, frame_price_identity, freeze_file, operative_frame_scales, tensor_parts,
     verified_module_tensors,
 )
-from .tessera_formats import parse_tessera_format_name
 
 def _head_filename(fmt):
     name = f"lm-head-{fmt.lower()}.safetensors"
@@ -82,6 +77,9 @@ def _project_frontier(frontier, members, blocks, allowed, loss_scale, fixed_wire
 
 
 def _campaign_prices(spec, base):
+    from .pact_campaign_report import catalog_frontier
+    from .tessera_formats import parse_tessera_format_name
+
     require(spec["variants"].keys() == set(EDITIONS), "supply a16, fp8 and Blackwell reports")
     variants = {edition: catalog_frontier(base, spec["variants"][edition]) for edition in EDITIONS}
     black, _, _, provenance = variants["blackwell"]
@@ -191,6 +189,9 @@ def _producer_evidence(doc):
 
 
 def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fixed, fixed_floor, residency):
+    from .pact_campaign_offload import passthrough_identity
+    from .pact_campaign_plan import deployed
+
     inputs = priced["inputs"]
     inputs_root = Path(priced["input_directory"])
     catalog = read_pin(inputs_root, inputs["catalog"])
@@ -299,6 +300,8 @@ def _optional_residency(spec, base, priced, variants):
 
 
 def _census_resident(base, ref, binding, component):
+    from .pact_campaign_receipt import canonical_owners
+
     doc = read_pin(base, ref)
     require(all(doc[key] == value for key, value in binding.items()) and doc["component"] == component
             and type(doc["rank"]) is int and doc["rank"] == 0, "optional census scope or body assignment differs")
@@ -328,6 +331,8 @@ def _census_resident(base, ref, binding, component):
 
 def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, config, residency):
     from tessera.grammar import vocab_parallel_rows
+
+    from .pact_campaign_plan import checkpoint_parameter_counts, optional_component, output_head_tensor
 
     groups, shards = defaultdict(dict), {}
     head_tensor = output_head_tensor(plan) or "lm_head.weight"
@@ -447,6 +452,8 @@ def _publish_revisions(output, catalog_root, catalog, recipe, choices, readme):
 
 def package_campaign(spec, base, output):
     """Stage the full catalog and exact loader files for each published revision."""
+    from .pact_campaign_plan import output_head_tensor
+
     required_assets = {"tokenizer_config.json", *spec.get("required_loader_assets", [])}
     require(required_assets <= spec["assets"].keys(), "missing required loader assets")
     priced, variants, menus, provenance, topology = _campaign_prices(spec, base)

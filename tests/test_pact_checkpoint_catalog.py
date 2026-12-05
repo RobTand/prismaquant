@@ -370,6 +370,9 @@ def _open(root):
 
 
 def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_path, monkeypatch, capsys):
+    from PIL import Image
+    from transformers import AutoProcessor
+
     spec = _make_campaign(tmp_path, monkeypatch)
     imports = {name for name in sys.modules if name.startswith("tessera.serving")}
     root = _package(tmp_path, spec)
@@ -387,6 +390,9 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
     upload = verify_revision_trees(root)
     assert upload == _json(root / UPLOAD_PLAN)["revisions"]
     assert {INDEX, SENSITIVITY, REVISION_README} <= upload["main"].keys()
+    loader = AutoProcessor.from_pretrained(root / "main", local_files_only=True, trust_remote_code=False)
+    image = loader.image_processor(images=Image.new("RGB", (4, 4)))["pixel_values"][0]
+    assert image.shape == (3, 224, 224)
     assert SERVING in upload["catalog"] and SERVING not in upload["main"]
     assert opened.index["tiers"]["blackwell-min-vl"]["required_engine_args"] == []
     assert opened.index["tiers"]["blackwell-min-vl"]["native_revision"] == "blackwell-min-vl"

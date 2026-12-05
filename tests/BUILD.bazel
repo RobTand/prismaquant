@@ -44521,11 +44521,13 @@ pq_py_library(
         "//:prismaquant/pact_v2_binder",
         ":pact_v2_fixtures",
         "@pq_pip//numpy",
+        "@pq_pip//pillow",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//tokenizers",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
