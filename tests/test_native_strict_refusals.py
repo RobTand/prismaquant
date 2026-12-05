@@ -122,36 +122,52 @@ def test_staged_header_stays_unpublished_until_verification_finishes(tmp_path, m
     import threading
     source, tensors = _shard(tmp_path)
     bind(monkeypatch, publish_inputs(tmp_path, [source]))
-    entered, release = threading.Event(), threading.Event()
-    waiter_started, waiter_done = threading.Event(), threading.Event()
-    waiter_result, owner_result = {}, {}
     with staged_tier_policy_test_context('ssd'):
+        # Real fork mid-verification (single-threaded): child must not observe unverified keys.
         with layer_streaming._source_safe_open(str(source), framework='pt') as reader:
             verify = reader._verify_staged_span
+            child_status = []
+            def fork_during_verify(row, bounds, raw):
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        reader.keys()
+                    except RuntimeError as exc:
+                        os._exit(0 if 'forked child' in str(exc) else 2)
+                    os._exit(3)
+                _, status = os.waitpid(pid, 0)
+                child_status.append(status)
+                return verify(row, bounds, raw)
+            monkeypatch.setattr(reader, '_verify_staged_span', fork_during_verify)
+            assert set(reader.keys()) == set(tensors)
+            assert child_status == [0]
+        # Concurrent owner thread must take the lock path and wait for verification to finish.
+        entered, release = threading.Event(), threading.Event()
+        waiter_checked_owner, waiter_done = threading.Event(), threading.Event()
+        owner_result, waiter_result = {}, {}
+        with layer_streaming._source_safe_open(str(source), framework='pt') as reader:
+            verify = reader._verify_staged_span
+            require_owner = reader._require_owner
             def gated_verify(row, bounds, raw):
                 entered.set()
                 assert release.wait(timeout=10.0)
                 return verify(row, bounds, raw)
+            def observed_owner(op):
+                require_owner(op)
+                if entered.is_set() and op == 'header':
+                    waiter_checked_owner.set()
             monkeypatch.setattr(reader, '_verify_staged_span', gated_verify)
-            def read_owner():
-                owner_result['keys'] = set(reader.keys())
-            def read_waiter():
-                waiter_started.set()
-                waiter_result['keys'] = set(reader.keys())
-                waiter_done.set()
-            t1 = threading.Thread(target=read_owner)
-            t1.start()
-            assert entered.wait(timeout=10.0)
-            with monkeypatch.context() as child:
-                pid = os.getpid()
-                child.setattr(os, 'getpid', lambda: pid + 100000)
-                with pytest.raises(RuntimeError, match='forked child'):
-                    reader.keys()
-            t2 = threading.Thread(target=read_waiter)
-            t2.start()
-            assert waiter_started.wait(timeout=10.0)
-            assert not waiter_done.is_set()
-            release.set()
+            monkeypatch.setattr(reader, '_require_owner', observed_owner)
+            t1 = threading.Thread(target=lambda: owner_result.setdefault('keys', set(reader.keys())))
+            t2 = threading.Thread(target=lambda: (waiter_result.setdefault('keys', set(reader.keys())), waiter_done.set()))
+            try:
+                t1.start()
+                assert entered.wait(timeout=10.0)
+                t2.start()
+                assert waiter_checked_owner.wait(timeout=10.0)
+                assert not waiter_done.is_set()
+            finally:
+                release.set()
             t1.join(timeout=10.0)
             t2.join(timeout=10.0)
             assert not t1.is_alive() and not t2.is_alive()
