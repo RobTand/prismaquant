@@ -26095,9 +26095,8 @@ shard in the qualified serving image. It checks the construction census for
 each dense owner. The serving image must have qualified Tessera cells that name its full reference.
 When the census names a different image, each cell must match the census vLLM version.
 The cells must agree on one kernel build and match the census build when the census records one.
-The same image runs each cached arm export. After these jobs finish, it emits a
-Stage 1 job per shard in the native capture image,
-and one single-host Stage 2 or Stage 4 job per arm.
+The same image runs each cached arm export. The `jobs` command emits Stage 1
+jobs in the native capture image and one single-host Stage 2 or Stage 4 job per arm.
 For Qwen4 the environment record binds a capture image for the native HF
 forward and a serving image for the qualified vLLM cells. Job generation
 requires the capture image digest for Stage 0. Later measurement stages require both image digests and the qualified serving image. Each job checks its launch digest.
@@ -26139,6 +26138,19 @@ reads the exact producer wire, checks its digest and native source weight,
 and requires census-attested partitions for every dense owner. Stage 1 uses the
 Wave 2C BF16 weight-delta cast before FP32 accumulation. It requests the cotangent of each tapped
 projection output. This includes frozen projections of integer-indexed rows.
+A Stage 1 job spec can set `layers_per_shard` to a positive integer.
+Each job groups producer shards by consecutive decoder layer ranges, including fixed-only layers.
+The bundle mounts the work directory and each safe shared external wire directory read-only.
+Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
+It writes results under `work_dir/b2-bundles`.
+It loads the teacher once and shares one forward pass per fit sequence and one backward pass per probe.
+Before the worker reads the wires, the capture guard reserves the larger of the decode and scoring peaks.
+For CUDA, it also reserves CPU space for the largest weight copy used for a digest.
+Each decode retains one sub-shard and the earlier renders needed for B2.
+The scoring peak includes the Fisher workspace and saved activations from the first scored layer to the output head.
+The worker releases each window's cotangents before the next forward pass.
+Read the relative shard pins in `bundle.json` and resolve their paths from the bundle directory.
+Pass the resulting flat list to `join-stage1`.
 A missing gradient refuses the shard. `join-stage1` checks the published shard
 and wire digests before it emits the shared catalog. Stage 2 measures the
 configured prompt shapes with matched CUDA event draws on each rank. Each
