@@ -835,7 +835,8 @@ def test_current_pin_head_producer_and_cell_admission(tmp_path, rows, tp, tied, 
     profile = Glm5NextProfile()
     target = ServingTarget(
         platform="sm_121", execution_mode="eager", residency="resident",
-        runtime_image=PINNED_IMAGE,
+        runtime_image="localhost/prismaquant/spark-vllm-nccl230@sha256:"
+                      "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
     )
     context = target.context("dense")
     fmt = "TESSERA_E4M3_K1_R1024"
@@ -850,7 +851,9 @@ def test_current_pin_head_producer_and_cell_admission(tmp_path, rows, tp, tied, 
     admitted = tessera_output_head_formats(tmp_path, profile, context, tensor_parallel=tp)
     if expected:
         assert {"BF16", fmt} <= admitted
-        assert all(fmt == "BF16" or fmt.startswith("TESSERA_E4M3_") for fmt in admitted)
+        bf16 = {f"TESSERA_BF16_K1_R{rung}" for rung in (832, 880, 960, 1024, 1088)} if tp == 1 else set()
+        assert {name for name in admitted if name.startswith("TESSERA_BF16_")} == bf16
+        assert all(name == "BF16" or name.startswith("TESSERA_E4M3_") for name in admitted - bf16)
         foreign = replace(context, runtime_image="vllm/vllm-openai@sha256:" + "a" * 64)
         assert tessera_output_head_formats(tmp_path, profile, foreign) == frozenset()
     else:

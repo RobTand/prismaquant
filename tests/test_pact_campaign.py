@@ -1,4 +1,5 @@
 import os
+import struct
 import subprocess
 from collections import Counter
 from contextlib import nullcontext
@@ -276,6 +277,18 @@ def test_current_plan_requires_architecture_names(architectures):
 
     with pytest.raises(ValueError, match="requires a non-empty architectures list"):
         require_plan_serving_image({"architectures": architectures}, QWEN3_IMAGE)
+
+
+def test_legacy_construction_requires_one_recorded_build():
+    contract = campaign_json(installed_runtime_snapshot().raw)
+    lfm = {"architectures": ["Lfm2MoeForCausalLM"]}
+    cell, *_ = qualified_image(lfm, LFM_IMAGE, contract=contract)
+    cell["runtime"].pop("kernel_build")
+    with pytest.raises(ValueError, match="differs from the construction census"):
+        qualified_image(lfm, LFM_IMAGE, contract=contract)
+    cell["runtime"]["kernel_build"] = "different-toolchain"
+    with pytest.raises(ValueError, match="differs from the construction census"):
+        qualified_image(lfm, LFM_IMAGE, contract=contract)
 
 
 @pytest.mark.parametrize(("change", "refusal"), [
@@ -576,6 +589,64 @@ def test_qwen4_public_head_menu_checks_producer_shape(tmp_path, put, rows, cols,
     assert "TESSERA_E4M3_K1_R1024" not in menu
 
 
+@pytest.mark.parametrize(("model_type", "architectures", "image", "admitted"), [
+    pytest.param("qwen4_moe", [QWEN4_ARCH], GLM_IMAGE, (), id="qwen4-on-glm"),
+    pytest.param("qwen4_moe", [QWEN4_ARCH], QWEN4_IMAGE, (
+        "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2",
+        "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2",
+        "TESSERA_BF16_K1_R1024", "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2",
+    ), id="qwen4-on-qwen4"),
+    pytest.param("glm5_next", ["Glm5NextForConditionalGeneration"], GLM_IMAGE,
+                 ("TESSERA_E4M3_K1_R1024",), id="glm-on-glm"),
+    pytest.param("qwen4_moe", [QWEN4_ARCH], "none@sha256:" + "0" * 64, (), id="unknown-image"),
+    pytest.param("qwen4_moe", [QWEN4_ARCH, "Glm5NextForConditionalGeneration"], QWEN4_IMAGE, (),
+                 id="conflicting-architectures"),
+])
+@pytest.mark.parametrize("endpoint", ["menu", "export"])
+def test_standalone_head_binds_construction_image(tmp_path, put, model_type, architectures, image, admitted, endpoint):
+    from prismaquant.activation_operators import candidate_activation
+    from prismaquant.model_profiles import detect_profile
+    from prismaquant.tessera_export_lane import TesseraExportLaneError, require_assignment_scope
+    from prismaquant.tessera_lane import allocation_head_formats
+    from prismaquant.tessera_serving_scope import ServingTarget, scope_provenance
+
+    rows, cols = (248320, 2048) if model_type == "qwen4_moe" else (154880, 4096)
+    config = dict(architectures=architectures, model_type=model_type, vocab_size=rows, hidden_size=cols,
+                  num_hidden_layers=1, num_nextn_predict_layers=0, tie_word_embeddings=False)
+    put("config.json", config)
+    # The admission paths read only the header. Give the real shape a sparse payload.
+    size = rows * cols * 2
+    header = codec.encoded({"lm_head.weight": dict(dtype="BF16", shape=[rows, cols], data_offsets=[0, size])})
+    with (tmp_path / "model.safetensors").open("wb") as shard:
+        shard.write(struct.pack("<Q", len(header)) + header)
+        shard.truncate(shard.tell() + size)
+    target = ServingTarget(platform="sm_121", execution_mode="eager", residency="resident", runtime_image=image)
+    context = target.context("dense")
+    fp8 = "TESSERA_E4M3_K1_R1024"
+    if endpoint == "menu":
+        menu = allocation_head_formats(tmp_path, detect_profile(str(tmp_path), config=config), context)
+        assert set(admitted) <= menu
+        assert (fp8 in menu) == (fp8 in admitted)
+        if not admitted:
+            assert not menu
+        return
+
+    for fmt in sorted(set(admitted) | {fp8, "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"}):
+        scope = scope_provenance(target, {"lm_head": replace(context, activation_contract=candidate_activation(fmt))})
+        assignment = put(f"{fmt}.json", {"lm_head": fmt, "__prismaquant__": {
+            "export_container": "tessera", "tessera_serving_scope": scope,
+        }})
+        path = tmp_path / assignment["path"]
+        if fmt not in admitted:
+            with pytest.raises(TesseraExportLaneError, match="output head refused"):
+                require_assignment_scope(tmp_path, path, target=target)
+        else:
+            route = require_assignment_scope(tmp_path, path, target=target)["by_unit"]["lm_head"]
+            assert route["in_scope"] and route["qualifications"] == ["device_qualified"]
+            assert (route["out_features"], route["in_features"]) == (rows, cols)
+            assert {cell["runtime_image"] for cell in route["regime_routes"]} == {image}
+
+
 @pytest.mark.parametrize(("stage", "change", "refusal"), [
     ("stage2", "", None), ("stage4", "", None), ("stage4", "commit fallback", "serving commit"),
     ("stage2", "source", "serving source digest"), ("stage4", "commit", "serving commit"),
@@ -748,10 +819,15 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     mounts = {m["target"]: (m["source"], m["readonly"]) for m in launch["mounts"]}
     for path in (src, shared, digest_cache, work):
         assert mounts[str(path)] == (str(path), path in (src, shared))
-    env["serving"]["image"] = "foreign@sha256:" + "c"*64
+    env["serving"]["image"] = GLM_IMAGE
     pins = write(tmp_path, "pins.json", codec.encoded(env))
+    serving = dict(stage="stage2", plan_inputs=hplan, topology=topo, work_dir=str(work), environment=pins)
+    with pytest.raises(ValueError, match="requires a non-empty architectures list"):
+        jobs(serving, tmp_path, work, work)
+    serving_plan = dict(read_pin(tmp_path, hplan), architectures=[QWEN4_ARCH])
+    serving["plan_inputs"] = write(tmp_path, "serving-plan.json", codec.encoded(serving_plan))
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
-        jobs(dict(stage="stage2", plan_inputs=hplan, topology=topo, work_dir=str(work), environment=pins), tmp_path, work, work)
+        jobs(serving, tmp_path, work, work)
     # The serving head has the same shape and byte count after substitution.
     save_file(dict(weight=x.flip(0)), body/"mixed.safetensors")
     with pytest.raises(ValueError, match="body|passthrough"):

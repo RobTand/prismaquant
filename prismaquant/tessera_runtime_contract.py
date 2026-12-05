@@ -97,6 +97,7 @@ from .lane_eligibility import (
     LaneContractSnapshot,
     _copy_lane_view,
     _DIGEST_IMAGE,
+    QUALIFICATION_DEVICE_QUALIFIED,
     SCOPED_LANE_SCHEMAS,
     cell_evidence_admits,
     cell_lane_admits,
@@ -115,7 +116,7 @@ from .activation_operators import ACTIVATION_OPERATORS, FP8_T2, NVFP4_T2, TESSER
 from .tessera_activation_attestation import ROW_TERM_OPS, RowTermVector, parse_row_terms, verify_row_terms
 from . import tessera_contract_resource
 from .tessera_serving_runtime_pin import native_extension_contract_row
-from .digests import bytes_sha256hex, canonical_json_bytes
+from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json_bytes
 
 __all__ = [
     "FUSED_MODULE_FIELD_LICENCES",
@@ -3117,6 +3118,57 @@ def installed_runtime_snapshot() -> RuntimeContractSnapshot:
 
     with as_file(contract_path()) as path:
         return read_runtime_snapshot(path)
+
+
+def evidence_admitted_cells(contract, *, table=None):
+    if table is None:
+        table = RuntimeContractSnapshot.from_bytes(DIRECT_ASCII_STRICT.encoded(dict(contract)),
+                                                   "Tessera runtime contract")._eligibility
+    admitted = {cell.id for cell in table.cells if cell.qualification == QUALIFICATION_DEVICE_QUALIFIED
+                and cell.requires_plugin == "tessera" and cell_evidence_admits(cell)[0]}
+    return [cell for cell in contract.get("lane_eligibility", {}).get("cells", []) if cell["id"] in admitted]
+
+
+def qualified_image(plan, image, *, contract=None):
+    """Bind an unambiguous model architecture to qualified cells on the requested image."""
+    from tessera.export_serving import construction_entry
+
+    architectures = plan.get("architectures")
+    if not (isinstance(architectures, list) and architectures
+            and all(isinstance(name, str) and name.strip() for name in architectures)):
+        raise ValueError("campaign plan requires a non-empty architectures list")
+    if contract is None:
+        contract = installed_runtime_snapshot()
+    table = None
+    if isinstance(contract, RuntimeContractSnapshot):
+        contract.require_exact_pin()
+        table = contract._eligibility
+        contract = json.loads(contract.raw)
+
+    entries = [construction_entry([arch], contract) for arch in plan["architectures"]]
+    mismatch = "serving image differs from the construction census"
+    if not entries or not all(entries):
+        raise ValueError(mismatch)
+    census, *aliases = entries
+    if not all(entry == census | {"architecture": entry["architecture"]} for entry in aliases):
+        raise ValueError(mismatch)
+    admitted = evidence_admitted_cells(contract, table=table)
+    cells = [cell for cell in admitted if cell["runtime"]["image"] == image]
+    if not cells:
+        raise ValueError("serving image has no qualified Tessera cell")
+    source = census["runtime"]
+    image_id = source.get("image_id")
+    if source["image"] == image or (image_id and image.endswith("@" + image_id)):
+        return cells
+    vllm, build = source.get("vllm"), source.get("kernel_build")
+    matching = [cell for cell in admitted if vllm and cell["runtime"].get("vllm") == vllm
+                and (build is None or cell["runtime"].get("kernel_build") == build)]
+    declared = cells[0]["runtime"].get("kernel_build")
+    if not (len(matching) == len(cells) and all(c["runtime"]["image"] == image for c in matching)
+            and isinstance(declared, str) and declared.strip()
+            and all(c["runtime"].get("kernel_build") == declared for c in matching)):
+        raise ValueError(mismatch)
+    return cells
 
 
 @lru_cache(maxsize=8)

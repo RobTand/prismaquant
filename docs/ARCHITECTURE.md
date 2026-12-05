@@ -2802,7 +2802,9 @@ The plan writer uses the v68 projection API, `tessera.serving_plan.v1`, and the 
 The default pipeline uses compressed-tensors and cannot reach a Tessera cell.
 The optional Qwen3 Tessera lane uses the vanilla image, which has no routed R768 cell.
 Contract v80 publishes the Qwen4 text-body construction census with `selected_targets`.
-PrismaQuant reads serving cells independently of the construction block.
+Body cell lookup uses the serving cell table.
+If the census image differs, output-head admission matches the census vLLM version and any kernel build the census records.
+The matched cells must cover one image and share one recorded kernel build.
 Contract v81 adds 20 image-bound Qwen4 cells. The evidence gate refuses four legacy FP8 cells whose smoke status is `repetitive`.
 See PQ #5774 and Tessera #2531.
 
@@ -30092,7 +30094,7 @@ silently corrupts.
 | Incomplete fused groups → BF16 + `ignore` | `allocator.py:1461`; ignore back-fill `:7643-7700` | the fused loader expects all siblings; a missing `v_proj` breaks the merged Linear |
 | Packed `config_groups` use vLLM **canonical** scheme names | `:7980-7994` | no scheme binds to FusedMoE; `w2_input_global_scale` never registers; `load_weights` KeyError |
 | Multi-format menu must not resolve to `DefaultProfile` | `validate_default_profile_format_menu` `allocator.py:940-967`, called `:1550-1554` | silently produces the fused-coherence bug class above |
-| The target lane admits the quantized output head | `output_head.py` checks the checkpoint tie and the stock head route. The Tessera menu checks the producer, head geometry, and pinned cells. | A refused head retains its source weights. |
+| The target lane admits the quantized output head | `output_head.py` checks the checkpoint tie and the stock head route. The Tessera menu checks the producer, head geometry, and pinned cells. PACT and the Tessera menu use `qualified_image` to bind the target image to the architecture in the pinned construction census. | Allocation omits a refused head format. Standalone export refuses an assignment that selects it. |
 | Final serving promotion is a no-op | `validate_final_serving_promotion_noop` `allocator.py:1025-1042`, called `:2669` | a late promotion means the DP priced an assignment that is not the one shipped |
 | Passthrough integrity (BF16/FP8_SOURCE only if the source already is) | `allocator_candidates.py:24-27`, `:112-120`; export judges it against the *same* `_scan_source_dtype_manifest` vocabulary (§6.3) | synthesising BF16 from a dequantised FP8 source burns 8 bpp for nothing |
 | A candidate's exact per-unit payload never exceeds its known source-format payload | `_source_bpp_applicability` compares integer byte counts. Scaled owners come from `SOURCE_PASSTHROUGH_CONTRACTS` and use producer payload calculations (`footprint.py:92-96`). Plain tensors use their safetensors dtype width (`source_dtype_payload.py:7`). The allocator records every elimination under `format_applicability.json:source_bpp_legality`. | without the gate, a quality-favoured rung can spend more bytes than the representation it replaces while still appearing in a compression frontier; an unknown source owner could hide the same error behind a guessed bpp |

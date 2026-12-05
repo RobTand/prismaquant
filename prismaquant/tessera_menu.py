@@ -626,25 +626,25 @@ def require_head_candidate(grid_name, rate, activation, owner, shape, *, tp_degr
 
 def tessera_output_head_formats(model_path, profile, context, *,
                                 tensor_parallel=1) -> frozenset[str]:
-    """Intersect the pinned producer's head surface with native dense cells."""
+    """Intersect the pinned producer's head formats with cells on a qualified image."""
     from pathlib import Path
     from .activation_operators import FAMILY_ACTIVATIONS, candidate_format
     from .output_head import independent_output_head
-    from .tessera_runtime_contract import installed_runtime_snapshot
+    from .tessera_runtime_contract import installed_runtime_snapshot, qualified_image
     from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
 
     if context is None or context.structure != "dense":
         return frozenset()
     try:
         snapshot = installed_runtime_snapshot()
-        snapshot.require_exact_pin()
-        from tessera import export_serving as producer
-        from tessera.serving_parts import source_inventory
-
         selection = independent_output_head(model_path, profile)
         if selection is None:
             return frozenset()
         config, shards = selection
+        qualified_image(config, context.runtime_image, contract=snapshot)
+        from tessera import export_serving as producer
+        from tessera.serving_parts import source_inventory
+
         head, = (name for names in shards.values() for name in names)
         source = Path(model_path)
         source_inventory(source)
