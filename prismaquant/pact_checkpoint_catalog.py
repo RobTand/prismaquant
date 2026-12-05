@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from base64 import b64decode, b64encode
+from binascii import a2b_base64, b2a_base64
 from bisect import bisect_right
-from dataclasses import dataclass, replace
-from decimal import Decimal, InvalidOperation
-from functools import partial
+from dataclasses import dataclass
+from functools import cached_property
 from os import fstat
-import re
 from stat import S_ISREG
 
 from .contract_checks import Contract, strict_json_loads
@@ -32,7 +30,7 @@ MTP_COUNTS = ("mtp_num_hidden_layers", "num_mtp_layers", "num_nextn_predict_laye
 MTP_ENGINE_ARGS = ("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}')
 CHECK = Contract()
 require = CHECK.require
-FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@+-]*")
+_FILE_PUNCTUATION = str.maketrans("", "", "_.@+-")
 SCHEMA = "prismaquant.pact_checkpoint_catalog"
 INDEX_SCHEMA = f"{SCHEMA}.index.v2"
 SENSITIVITY_SCHEMA = f"{SCHEMA}.sensitivity.v2"
@@ -45,7 +43,18 @@ CARD_WINDOWS = (
 )
 
 
+def flat_filename(name):
+    return name.isascii() and name[:1].isalnum() and name.translate(_FILE_PUNCTUATION).isalnum()
+
+
 def gb_bytes(value):
+    digits = value.replace(".", "", 1) if isinstance(value, str) else ""
+    if digits.isascii() and digits.isdecimal():
+        whole, _, fraction = value.partition(".")
+        require(not fraction[9:].rstrip("0"), "GB must represent a nonnegative whole byte count")
+        return int(whole or "0") * GB + int(fraction[:9].ljust(9, "0"))
+    from decimal import Decimal, InvalidOperation
+
     try:
         numerator, denominator = Decimal(value).as_integer_ratio()
     except (InvalidOperation, OverflowError, TypeError, ValueError) as exc:
@@ -58,7 +67,7 @@ def gb_bytes(value):
 def encode_choices(indices, width):
     size = (len(indices) * width + 7) // 8
     packed = sum(index << (i * width) for i, index in enumerate(indices))
-    return b64encode(packed.to_bytes(size, "little")).decode("ascii")
+    return b2a_base64(packed.to_bytes(size, "little"), newline=False).decode("ascii")
 
 
 def encode_block_menus(blocks, shards):
@@ -111,7 +120,7 @@ def verify_revision_trees(output):
     require({p.name for p in output.iterdir()} == revisions.keys() | {UPLOAD_PLAN}, "revision roster differs")
     digests = {}
     for name, files in revisions.items():
-        require(FILE.fullmatch(name), "invalid revision name")
+        require(flat_filename(name), "invalid revision name")
         root = output / name
         require(root.is_dir() and not root.is_symlink(), f"invalid revision tree at {name}")
         paths = {}
@@ -229,17 +238,8 @@ class CheckpointCatalog:
             fmt for fmt in formats if tier_admits(edition, self.mixed_formats.get(fmt, fmt))
         } for edition in EDITIONS}
         require(self.allowed["blackwell"] == set(formats), "unknown catalog format")
-        menus = []
-        for _, entries in sorted(blocks.items()):
-            menu = []
-            previous = -1
-            for fmt, shard, wire, resident, loss in entries:
-                require(type(fmt) is int and previous < fmt < len(formats)
-                        and type(shard) is int and 0 <= shard < len(names), "invalid block menu indexes")
-                menu.append((formats[fmt], (names[shard], wire, resident, loss)))
-                previous = fmt
-            menus.append(tuple(menu))
-        self.menus = tuple(menus)
+        self.formats, self.names = formats, names
+        self.menus = tuple(blocks[block] for block in sorted(blocks))
         self.choice_width = self.table["choice_width"]
         self.components = self.table["components"]
         self.fixed_formats = CHECK.mapping(self.table.get("fixed_formats"), where="fixed frame formats")
@@ -250,12 +250,11 @@ class CheckpointCatalog:
                 "a16 excludes a fixed frame format")
         require(blocks and self.table["frontiers"].keys() == set(EDITIONS), "invalid edition or block roster")
         require(type(self.choice_width) is int
-                and self.choice_width == max(1, (max(map(len, self.menus)) - 1).bit_length()) <= 8,
+                and self.choice_width == max(1, (max(map(len, self.menus)) - 1).bit_length()) <= 16,
                 "invalid frontier choice width")
         require(type(self.table["loss_scale"]) is int and self.table["loss_scale"] > 0, "invalid loss scale")
         require(0 < self.table["quantizable_params"] <= self.table["total_unique_params"], "invalid model counts")
         refs = []
-        self.frame_formats = {name: fmt for name, fmt in self.fixed_formats.items() if fmt not in ("BF16", "PASSTHROUGH")}
         for record in self.components.values():
             refs.extend(record["shards"])
             CHECK.integer(record["resident_bytes"], where="component resident bytes", minimum=0)
@@ -263,18 +262,23 @@ class CheckpointCatalog:
         require(sum(row["params"] for row in self.components.values()) == self.table["total_unique_params"]
                 and self.components["base"]["params"] >= self.table["quantizable_params"], "model populations differ")
         require(self.components["ple"]["resident_bytes"] == 0, "host PLE has GPU resident bytes")
+        format_count, shard_count = len(formats), len(names)
         for menu in self.menus:
-            require(0 < len(menu) <= 256, "invalid block menu")
-            for fmt, (shard, wire, resident, loss) in menu:
-                refs.append(shard)
-                self.frame_formats[shard] = fmt
-                require(type(wire) is type(resident) is type(loss) is int and min(wire, resident, loss) >= 0,
-                        "invalid block price")
+            require(0 < len(menu) <= 65536, "invalid block menu")
+            previous = -1
+            for fmt, shard, wire, resident, loss in menu:
+                if not (type(fmt) is int and previous < fmt < format_count
+                        and type(shard) is int and 0 <= shard < shard_count):
+                    raise ValueError("invalid block menu indexes")
+                if not (type(wire) is type(resident) is type(loss) is int and wire >= 0 and resident >= 0 and loss >= 0):
+                    raise ValueError("invalid block price")
+                refs.append(names[shard])
+                previous = fmt
         require(len(refs) == len(self.shards) and set(refs) == self.shards.keys(), "invalid shard ownership")
         for name, record in (self.shards | self.table["assets"]).items():
-            if not FILE.fullmatch(name) or not is_sha256hex(record["sha256"]):
+            size = record["bytes"]
+            if not (flat_filename(name) and type(size) is int and size > 0 and is_sha256hex(record["sha256"])):
                 raise ValueError(f"invalid file identity for {name}")
-            CHECK.integer(record["bytes"], where=name, minimum=1)
         require(not (self.shards.keys() & self.table["assets"].keys()), "loader asset collides with a shard")
         assets = self.table["assets"]
         require({"tokenizer_config.json", "tokenizer.json"} <= assets.keys(),
@@ -291,6 +295,11 @@ class CheckpointCatalog:
                 previous_resident, previous_loss = resident, loss
             require(rows, f"empty {edition} frontier")
             self.resident[edition] = tuple(row[0] for row in rows)
+
+    @cached_property
+    def frame_formats(self):
+        return ({name: fmt for name, fmt in self.fixed_formats.items() if fmt not in ("BF16", "PASSTHROUGH")}
+                | {self.names[shard]: self.formats[fmt] for menu in self.menus for fmt, shard, *_ in menu})
 
     def _heads(self, vision, mtp):
         require(type(vision) is bool and type(mtp) is bool, "vision and MTP must be boolean")
@@ -311,7 +320,7 @@ class CheckpointCatalog:
         row = bisect_right(self.resident[edition], cap - extra) - 1
         require(row >= 0, f"{edition} requires at least {self.resident[edition][0] + extra} resident bytes")
         resident, loss, indices = self.table["frontiers"][edition][row]
-        packed = int.from_bytes(b64decode(indices, validate=True), "little")
+        packed = int.from_bytes(a2b_base64(indices, strict_mode=True), "little")
         mask = (1 << self.choice_width) - 1
         require(packed >> (self.choice_width * len(self.menus)) == 0, "unused frontier choice bits are set")
         formats, shards, wire, assigned_loss = [], [], 0, 0
@@ -320,11 +329,12 @@ class CheckpointCatalog:
             choice = packed & mask
             packed >>= self.choice_width
             require(choice < len(menu), "frontier references a missing format")
-            fmt, (shard, nbytes, _, ticks) = menu[choice]
+            fmt_index, shard, nbytes, _, ticks = menu[choice]
+            fmt = self.formats[fmt_index]
             if fmt not in allowed:
                 raise ValueError(f"{edition} frontier contains an excluded format")
             formats.append(fmt)
-            shards.append(shard)
+            shards.append(self.names[shard])
             wire += nbytes
             assigned_loss += ticks
         require(assigned_loss == loss, "frontier loss differs from the selected prices")
@@ -477,7 +487,7 @@ def _verify_catalog_revisions(output, revisions):
     require(flagship in published and revisions.keys() == published.keys() | {"main", "catalog"}
             and all(row["native_revision"] == name for name, row in published.items()),
             "published revision roster differs from catalog")
-    require(verify_catalog_shards(root, recipe["shards"], catalog.frame_formats, catalog.fixed_formats, catalog.mixed_formats) ==
+    require(verify_catalog_shards(root, recipe["shards"], catalog.frame_formats, catalog.mixed_formats) ==
             catalog.index["priced_frames_sha256"],
             "verified frame identities differ from priced frames")
     for edition, budgets in catalog.resident.items():
@@ -532,6 +542,7 @@ def _budget_label(size):
 
 def tier_grid(catalog, edition, *, vision=False, mtp=False, epsilon=None):
     """Clip card windows and alias the retained checkpoints."""
+    from dataclasses import replace
     from fractions import Fraction
 
     if epsilon is None:
@@ -572,52 +583,67 @@ def tier_grid(catalog, edition, *, vision=False, mtp=False, epsilon=None):
 
 
 def main(argv=None):
-    import argparse
+    from getopt import GetoptError, gnu_getopt
     from os.path import join
+    import sys
 
-    parser_type = partial(argparse.ArgumentParser, formatter_class=partial(argparse.HelpFormatter, width=78))
-    parser = parser_type(description=__doc__)
-    parser.add_argument("repository", help="local staged repository")
-    command = parser.add_subparsers(dest="command", required=True, parser_class=parser_type)
-    select = command.add_parser("select")
-    select.add_argument("--budget", "--vram-budget", required=True)
-    target = select.add_mutually_exclusive_group(required=True)
-    target.add_argument("--edition", choices=EDITIONS)
-    target.add_argument("--platform", type=resolve_platform_tier)
-    select.add_argument("--vision", action=argparse.BooleanOptionalAction, default=False)
-    select.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=False)
-    select.add_argument("--kv-reserve", default="0")
-    select.add_argument("--output")
-    select.add_argument("--acknowledge-engine-args", action="store_true")
-    diff = command.add_parser("diff")
-    diff.add_argument("before")
-    diff.add_argument("after")
-    command.add_parser("verify")
-    args = parser.parse_args(argv)
-    root = join(args.repository, "catalog")
+    argv = sys.argv[1:] if argv is None else argv
+    if "-h" in argv or "--help" in argv:
+        print("""Usage: REPOSITORY select --budget GB (--edition a16|fp8|blackwell | --platform TARGET)
+       [--vision | --no-vision] [--mtp | --no-mtp] [--kv-reserve GB]
+       [--output CHECKPOINT] [--acknowledge-engine-args]
+       REPOSITORY diff BEFORE AFTER
+       REPOSITORY verify""")
+        return
     try:
-        if args.command == "verify":
+        require(len(argv) >= 2, "expected REPOSITORY and select, diff, or verify")
+        repository, command, *args = argv
+        root = join(repository, "catalog")
+        value_flags = ("budget", "vram-budget", "edition", "platform", "kv-reserve", "output")
+        select_options = (*[name + "=" for name in value_flags],
+                          "vision", "no-vision", "mtp", "no-mtp", "acknowledge-engine-args")
+        options, operands = gnu_getopt(args, "", select_options if command == "select" else ())
+        require(command in ("select", "diff", "verify") and len(operands) == (2 if command == "diff" else 0),
+                "expected select, diff BEFORE AFTER, or verify")
+        if command == "verify":
             from pathlib import Path
 
-            print(f"Verified {len(verify_revision_trees(Path(args.repository)))} revision trees")
+            print(f"Verified {len(verify_revision_trees(Path(repository)))} revision trees")
             return
+        flags = {}
+        for key, value in options:
+            flag = key.removeprefix("--")
+            flags[flag.removeprefix("no-").removeprefix("vram-")] = (
+                value if flag in value_flags else not flag.startswith("no-"))
+        if command == "select":
+            require("budget" in flags, "select requires --budget")
+            require(("edition" in flags) != ("platform" in flags), "select requires one of --edition and --platform")
+            if "edition" in flags:
+                tier = flags["edition"]
+                require(tier in EDITIONS, f"invalid --edition {tier!r}")
+            else:
+                try:
+                    tier = resolve_platform_tier(flags["platform"])
+                except ValueError as exc:
+                    raise ValueError(f"--platform: {exc}") from exc
         with open(join(root, INDEX), "rb") as index, open(join(root, SENSITIVITY), "rb") as sensitivity:
             catalog = CheckpointCatalog(index.read(), sensitivity.read())
-        if args.command == "diff":
-            result = catalog.tier_diff(args.before, args.after)
+        if command == "diff":
+            result = catalog.tier_diff(*operands)
         else:
-            choice = catalog.select(gb_bytes(args.budget), args.platform or args.edition, vision=args.vision, mtp=args.mtp,
-                                    kv_reserve_bytes=gb_bytes(args.kv_reserve))
+            choice = catalog.select(gb_bytes(flags["budget"]), tier, vision=flags.get("vision", False),
+                                    mtp=flags.get("mtp", False), kv_reserve_bytes=gb_bytes(flags.get("kv-reserve", "0")))
             result = catalog.describe(choice)
             result["shards"] = {name: catalog.shards[name] for name in choice.shards}
-            if args.output is not None:
+            if "output" in flags:
                 from pathlib import Path
 
-                catalog.materialize(choice, Path(root).joinpath, Path(args.output),
-                                    acknowledge_engine_args=args.acknowledge_engine_args)
+                catalog.materialize(choice, Path(root).joinpath, Path(flags["output"]),
+                                    acknowledge_engine_args=flags.get("acknowledge-engine-args", False))
         print(codec.encoded(result).decode("ascii"))
-    except (KeyError, TypeError, ValueError, OSError) as exc:
-        parser.exit(2, f"{parser.prog}: {exc}\n")
+    except (GetoptError, KeyError, TypeError, ValueError, OSError) as exc:
+        print(f"{sys.argv[0]}: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
 
 
 if __name__ == "__main__":

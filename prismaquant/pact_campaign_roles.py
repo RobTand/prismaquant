@@ -9,7 +9,7 @@ from .digests import DIRECT_ASCII_STRICT as codec
 
 EDITIONS = ("a16", "fp8", "blackwell")
 _TARGETS = {
-    "a16": "sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 m1 m2 m3 m4",
+    "a16": "sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 apple-silicon m1 m2 m3 m4",
     "fp8": "sm_89 ada sm_90 hopper gfx1201 rdna4 gfx942 cdna3 m5",
     "blackwell": "sm_100 sm_120 sm_121 gb10",
 }

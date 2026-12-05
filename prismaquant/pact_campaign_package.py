@@ -14,10 +14,10 @@ from .pact_campaign_receipt import canonical_owners
 from .pact_campaign_report import catalog_frontier
 from .pact_campaign_roles import block_format_key, tier_admits, validate_role_formats
 from .pact_checkpoint_catalog import (
-    CONFIG, EDITIONS, FILE, HEADS, INDEX, INDEX_SCHEMA, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
+    CONFIG, EDITIONS, HEADS, INDEX, INDEX_SCHEMA, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
     SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
     UPLOAD_PLAN, WEIGHT_INDEX,
-    CheckpointCatalog, available_heads, encode_block_menus, encode_choices, freeze_file, mtp_head_error,
+    CheckpointCatalog, available_heads, encode_block_menus, encode_choices, flat_filename, freeze_file, mtp_head_error,
     require, required_engine_args,
     tier_grid, verify_revision_trees,
 )
@@ -29,7 +29,7 @@ from .tessera_formats import parse_tessera_format_name
 
 def _head_filename(fmt):
     name = f"lm-head-{fmt.lower()}.safetensors"
-    require(FILE.fullmatch(name) and len(name) <= 255, f"invalid output head format {fmt}")
+    require(flat_filename(name) and len(name) <= 255, f"invalid output head format {fmt}")
     return name
 
 
@@ -59,7 +59,7 @@ def _project_frontier(frontier, members, blocks, allowed, loss_scale, fixed_wire
     for point in frontier["points"]:
         assignment = point["assignment"]
         require(assignment.keys() == expected_units, "frontier point has an incomplete block assignment")
-        indices = bytearray()
+        indices = []
         wire = loss = 0
         for block, menu in blocks.items():
             fmt = block_format_key({unit: assignment[unit] for unit in members[block]})
@@ -72,7 +72,7 @@ def _project_frontier(frontier, members, blocks, allowed, loss_scale, fixed_wire
                 Fraction(loss, loss_scale) == Fraction(point["loss"], frontier["loss_scale"]),
                 "catalog prices differ from replayed frontier point")
         resident, = point["resident_by_rank"]
-        candidates.append((resident, loss, bytes(indices)))
+        candidates.append((resident, loss, tuple(indices)))
     result = []
     for row in sorted(candidates):
         if not result or row[1] < result[-1][1]:
@@ -214,9 +214,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
         for block, info in deployed_modules.items():
             fmt = info["format"]
             price = priced["frames"][f"{fmt}/{block}"]
-            if block in priced["fixed_frames"]:
-                require(info["source_module"] == plan["runtime_modules"][block],
-                        f"fixed runtime module differs from the plan at {block}")
+            require(info["source_module"] == plan["runtime_modules"][block],
+                    f"runtime module differs from the plan at {block}")
             expected_frame = priced["fixed_frames"].get(block, price["container_bytes"])
             require(info["container_bytes"] == expected_frame, f"export uses a different frame at {block}/{fmt}")
             require(codec.encoded(frame_identity(info, operative_frame_scales(block, info))) ==
@@ -232,7 +231,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
         with TemporaryDirectory(prefix=".arm-", dir=root) as scratch:
             frozen = Path(scratch)
             for name, digest in binding["files"].items():
-                require(FILE.fullmatch(name) and name.endswith(".safetensors"), "invalid export shard name")
+                require(flat_filename(name) and name.endswith(".safetensors"), "invalid export shard name")
                 freeze_file(checkpoint / name, frozen / name, digest)
             if digest := binding["body_index_sha256"]:
                 (frozen / WEIGHT_INDEX).write_bytes(pinned_bytes(checkpoint, dict(path=WEIGHT_INDEX, sha256=digest)))
@@ -245,7 +244,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                 original = doc["modules"][native]
                 fmt = info["format"]
                 (group, scheme), = ((key, row) for key, row in groups.items() if row["targets"] == [native])
-                parts = verified_module_tensors(native, original, scheme["scheme"], frozen, mapped,
+                parts = verified_module_tensors(native, original, scheme, frozen, mapped,
                                                 remainder, headers)
                 remainder.difference_update(parts)
                 name = expected[block, fmt]
@@ -349,7 +348,7 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, config, 
             by_file[shard].add(name)
         require(by_file.keys() == ple["files"].keys(), "host PLE shard inventory differs")
         for name, ref in sorted(ple["files"].items()):
-            require(FILE.fullmatch(name) and name.endswith(".safetensors") and name not in shards,
+            require(flat_filename(name) and name.endswith(".safetensors") and name not in shards,
                     "invalid or conflicting PLE shard name")
             frozen = root / name
             record = freeze_file(Path(ref["source"]), frozen, ref["sha256"], ref.get("bytes"))
@@ -500,7 +499,7 @@ def package_campaign(spec, base, output):
     text_args = required_engine_args(config, False)
     assets = {}
     for name, ref in spec["assets"].items():
-        require(FILE.fullmatch(name) and name not in {CONFIG, WEIGHT_INDEX, MANIFEST, SENSITIVITY, REVISION_README, *shards}
+        require(flat_filename(name) and name not in {CONFIG, WEIGHT_INDEX, MANIFEST, SENSITIVITY, REVISION_README, *shards}
                 and not name.endswith(".safetensors"), "invalid loader asset name")
         source = pin(base, ref)
         assets[name] = freeze_file(source.path, catalog_root / name, source.sha256, ref.get("byte_count"))
@@ -515,12 +514,11 @@ def package_campaign(spec, base, output):
                    mtp_duplicate_bytes=mtp_duplicate)
     mref = write(catalog_root, SERVING, codec.encoded(serving))
     priced_frames = {shard: frame_price_identity(priced["frames"][f"{fmt}/{block}"])
+                     | {"runtime_module": plan["runtime_modules"][block]}
                      for (block, fmt), shard in (expected | fixed).items()}
     for (_, fmt), shard in expected.items():
         if fmt in mixed_formats:
             priced_frames[shard].update(role_formats_sha256=fmt, role_units=recipe[shard]["role_units"])
-    for (block, _), shard in fixed.items():
-        priced_frames[shard]["runtime_module"] = plan["runtime_modules"][block]
     index = dict(schema=INDEX_SCHEMA, catalog_revision="catalog", sensitivity_sha256=sref["sha256"],
                  priced_frames_sha256=codec.sha256(priced_frames),
                  serving_sha256=mref["sha256"], stage0_2=provenance, text_only_engine_args=text_args, tiers={})

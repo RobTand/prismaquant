@@ -155,7 +155,7 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
     return editions, baseline, scope_digest
 
 
-def _mixed_expert_scheme(roles, rates, scheme, tensors, module):
+def _expert_scheme(roles, rates, scheme, tensors, module):
     profiles = [rates[i:i + 3] for i in range(0, len(rates), 3)]
     ids = sorted(range(len(profiles)), key=profiles.__getitem__)
     classes = []
@@ -169,7 +169,11 @@ def _mixed_expert_scheme(roles, rates, scheme, tensors, module):
     groups = {}
     for group in ("w13", "w2"):
         matrix = [row["q256"][group] for row in classes for _ in range(row["start"], row["end"])]
-        groups[group] = {"q256": matrix[0][0] if len({q for row in matrix for q in row}) == 1 else matrix}
+        group_roles = [r for r in roles[:3] if r["group"] == group]
+        groups[group] = dict(q256=matrix[0][0] if len({q for row in matrix for q in row}) == 1 else matrix,
+                             rows=sum(r["rows"] for r in group_roles), columns=256,
+                             roles=[[r["role"], r["rows"]] for r in group_roles],
+                             wire_stride=max(tensors[r["wire"]].size for r in roles if r["group"] == group))
     scheme.update(expert_ids=ids, expert_classes=classes, groups=groups, experts=len(ids),
                   source_layout="out_first_chunked")
     payloads = {}
@@ -241,15 +245,15 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                     blob += bytes([q256 % 251])
                 digest = bytes_sha256hex(blob)
                 wires.setdefault(fmt, {})[unit] = dict(blob_sha256=digest)
-                role = dict(tensor="lm_head.weight" if unit == HEAD else unit + ".weight", rows=2, cols=2,
+                role = dict(tensor="lm_head.weight" if unit == HEAD else unit + ".weight", rows=256, cols=256,
                             role=label, q256=q256, cached_blob_sha256=digest)
                 wire = unit + ".wire" if is_routed else module + ".wire_bytes"
                 if is_routed:
                     role.update(wire=wire, source_tensor=BODY + (".gate_up_proj" if j % 3 < 2 else ".down_proj"),
                                 group="w13" if j % 3 < 2 else "w2", expert=j // 3)
-                    tensors[wire] = np.frombuffer(pack_fused([(label, 2, blob)]), dtype=np.uint8)
+                    tensors[wire] = np.frombuffer(pack_fused([(label, role["rows"], blob)]), dtype=np.uint8)
                 else:
-                    dense_frame.append((label, 2, blob))
+                    dense_frame.append((label, role["rows"], blob))
                 if format_index == 0 and "@" not in fmt:
                     scale = (0.5, 0.75, 0.25)[j % 3] if is_routed else 0.5
                     scale_name = (unit + ".input_global_scale" if is_routed else module + ".trellis_input_global_scale")
@@ -262,27 +266,27 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                 tensors[wire] = np.frombuffer(pack_fused(dense_frame), dtype=np.uint8)
             frame = sum(tensors[r["wire"]].size for r in roles) if is_routed else tensors[wire].size
             route = ("TESSERA_NVFP4", "TESSERA_FP8", "TESSERA_BF16")[format_index]
+            grid = ("E2M1x2", "E4M3", "BF16")[format_index]
             structure = "routed_moe" if is_routed else "dense"
             modules[module] = dict(family=route, structure=structure, roles=roles, wire_bytes=frame,
                                    container_bytes=frame, resident_bytes_resident_mode=frame)
-            if is_routed:
-                modules[module]["source_layout"] = "out_first"
             static = format_index == 0 and "@" not in fmt
             if static and not is_routed:
                 modules[module]["input_global_scale"] = 0.5
-            groups[module] = dict(format="TESSERA", targets=[module], scheme=dict(family=route, structure=structure))
+            scheme = dict(family=route, structure=structure, grid=grid, body="WINDOW",
+                          plane="LUT16" if format_index == 0 else "CHANNEL")
+            groups[module] = dict(format="TESSERA", targets=[module], scheme=scheme)
             if "@" in fmt:
                 operator = fmt.split("@")[1]
                 modules[module]["activation_contract"] = groups[module]["scheme"]["activation_contract"] = operator
-            if assignment is mixed:
-                rates = [role["q256"] for role in roles]
-                scheme = groups[module]["scheme"]
-                if is_routed:
-                    _mixed_expert_scheme(roles, rates, scheme, tensors, module)
-                    modules[module]["source_layout"] = scheme["source_layout"]
-                else:
-                    modules[module]["q256"] = scheme["q256"] = rates
-                    scheme["roles"] = [[role["role"], role["rows"]] for role in roles]
+            rates = [role["q256"] for role in roles]
+            if is_routed:
+                _expert_scheme(roles, rates, scheme, tensors, module)
+                modules[module].update({key: scheme[key] for key in ("source_layout", "expert_ids", "expert_classes", "experts")})
+            else:
+                scheme.update(q256=rates[0] if len(set(rates)) == 1 else rates, wire_bytes=frame, columns=256,
+                              rows=sum(role["rows"] for role in roles), roles=[[r["role"], r["rows"]] for r in roles])
+                modules[module]["q256"] = scheme["q256"]
             scales = (dict(w13=0.5, w2=0.25) if is_routed else dict(dense=0.5)) if static else None
             frames[f"{block_format_key(assignment)}/{module}"] = dict(container_bytes=frame, projections={}, roles_sha256=codec.sha256(roles),
                                            operative_scales=scales)
@@ -660,7 +664,7 @@ def test_package_refuses_renamed_fixed_head(tmp_path, monkeypatch, capsys):
         arm["binding"] = _replace(tmp_path, ref, binding)
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec)
-    assert "fixed runtime module" in capsys.readouterr().err
+    assert "runtime module differs from the plan" in capsys.readouterr().err
     assert not (tmp_path / "hf").exists()
 
 

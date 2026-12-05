@@ -225,7 +225,17 @@ def test_package_keeps_the_serving_runtime_outside_the_dependency_boundary():
 
     violations = []
     for path in sorted((_ROOT / 'prismaquant').rglob('*.py')):
-        for node in ast.walk(ast.parse(path.read_text())):
+        tree = ast.parse(path.read_text())
+        # Physical checkpoint verification must run the pinned loader's scheme validator.
+        allowed = {
+            node for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.name == 'verified_module_tensors'
+            for node in fn.body if isinstance(node, ast.ImportFrom)
+            and node.module == 'tessera.serving.scheme' and len(node.names) == 1
+            and node.names[0].name == 'validate_tessera_scheme'
+        } if path == _ROOT / 'prismaquant/pact_checkpoint_files.py' else set()
+        for node in ast.walk(tree):
+            if node in allowed:
+                continue
             if isinstance(node, ast.Import):
                 forbidden = any(is_serving(alias.name) for alias in node.names)
             elif isinstance(node, ast.ImportFrom):

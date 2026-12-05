@@ -483,16 +483,38 @@ def build_campaign_plan(spec, base, output):
                          for name in ("vision", "mtp")})))
 
 
+def _checked_export_entry(entry, fmt, location):
+    family, contract, q256 = format_lane(fmt)
+    grid = entry["grid"]
+    require(grid_weight_family(grid) == family and type(entry["q256"]) is int and entry["q256"] == q256
+            and grid_activation_contract(grid, entry.get("activation_contract")) == contract,
+            f"plan entry differs from the assigned format at {location}")
+    return entry
+
+
 def export_plan(spec, base, output):
     """Expand one solver assignment to the complete producer plan in checkpoint names."""
     inputs = read_pin(base, spec["plan_inputs"])
     topology = read_pin(base, spec["topology"])
     require(inputs["topology_sha256"] == spec["topology"]["sha256"], "different export topology")
     assignment = read_pin(base, spec["assignment"])
-    entries = dict(inputs["passthrough"], **inputs["fixed_entries"])
+    entries = dict(inputs["passthrough"])
+    require(all(entry in ("BF16", "PASSTHROUGH") for entry in entries.values()),
+            "invalid passthrough plan entry")
     edition = resolve_platform_tier(spec.get("platform", "blackwell"))
-    for fmt in topology.get("fixed_wire_manifest", {}).values():
+    fixed = {}
+    for block, fmt in topology.get("fixed_wire_manifest", {}).items():
         require(tier_admits(edition, fmt, fixed=True), f"{edition} excludes fixed format {fmt}")
+        if fmt in ("BF16", "PASSTHROUGH"):
+            continue
+        stack = inputs["stacks"].get(block)
+        tensors = ([stack["source"]] if stack is not None else
+                   [inputs["source_keys"][unit] for unit in inputs["fixed_members"][block]])
+        fixed.update(dict.fromkeys(tensors, fmt))
+    require(inputs["fixed_entries"].keys() == fixed.keys() and entries.keys().isdisjoint(fixed),
+            "fixed plan entry roster differs from topology")
+    entries.update({tensor: _checked_export_entry(inputs["fixed_entries"][tensor], fmt, tensor)
+                    for tensor, fmt in fixed.items()})
     expected = {unit for block in topology["blocks"] for unit in block["members"]}
     require(assignment.keys() == expected, "export assignment differs from planned members")
     for block in topology["blocks"]:
@@ -505,14 +527,11 @@ def export_plan(spec, base, output):
         matrix = (routed_rungs((experts[unit]["expert"], experts[unit]["projection"], format_lane(fmt)[2])
                                for unit, fmt in formats.items()) if stack is not None else None)
         validate_role_formats(formats, matrix=matrix)
-        selected = {unit: inputs["format_entries"][fmt] for unit, fmt in formats.items()}
+        selected = {unit: _checked_export_entry(inputs["format_entries"][fmt], fmt, unit)
+                    for unit, fmt in formats.items()}
         if len(set(formats.values())) > 1:
-            for unit, entry in selected.items():
-                family, contract, q256 = format_lane(formats[unit])
-                require(grid_weight_family(entry["grid"]) == family and entry["q256"] == q256
-                        and grid_activation_contract(entry["grid"], entry.get("activation_contract")) == contract,
-                        f"plan entry differs from the assigned format at {unit}")
-                selected[unit] = dict(entry, activation_contract=contract)
+            selected = {unit: dict(entry, activation_contract=format_lane(formats[unit])[1])
+                        for unit, entry in selected.items()}
         if stack is not None:
             entry = next(iter(selected.values()))
             overrides = {experts[unit]["tensor"].removesuffix(".weight"): row["q256"]
