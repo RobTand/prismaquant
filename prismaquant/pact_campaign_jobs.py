@@ -1,11 +1,13 @@
 """Write measurement job inputs without opening a CUDA device or starting vLLM."""
 from collections import Counter, defaultdict
 from itertools import groupby
+from os.path import commonpath
 from pathlib import Path
 import re
 
 from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_PROTECTED_TARGETS, PACT_SERVING_STAGES
 from .campaign_container_spec import mount_paths_overlap, pact_container_environment, pact_tessera_mount
+from .campaign_container_spec import validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
@@ -157,6 +159,16 @@ def _bundle_stage1(shards, width, plan):
         yield f"b2-chunk-{chunk}-l{span[0]}-{span[-1]}", [shard for layer in span for shard in layers[layer]]
 
 
+def _wire_mount_roots(wires, blocked):
+    """Find the deepest common directory in each branch below a blocked parent."""
+    ceilings = {p for path in blocked for p in (path, *path.parents)}
+    branches = defaultdict(list)
+    for path in wires:
+        ceiling = next(parent for parent in path.parents if parent in ceilings)
+        branches[ceiling / path.relative_to(ceiling).parts[0]].append(path)
+    return {Path(commonpath(paths)) for paths in branches.values()}
+
+
 def jobs(spec, base, output, published):
     stage = spec["stage"]
     capture_only = stage in ("capture-routes", "capture-hessians")
@@ -227,7 +239,6 @@ def jobs(spec, base, output, published):
         payload = job_pins(fields, base, directories=directories)
         if bundled:
             payload["shards"] = job_pins(shards, base, directories=wires)
-        job = write(output, f"{name}.json", codec.encoded(payload))
         mounts = {}
         def mount(source, target, readonly=True):
             mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
@@ -258,16 +269,15 @@ def jobs(spec, base, output, published):
         if bundled:
             mount(root, root)
             external = {path for path in wires if not path.is_relative_to(root)}
-            resolved_writable = {path.resolve() for path in writable}
-            require(not any(mount_paths_overlap(path, target) for path in wires for target in resolved_writable)
+            writable_paths = writable | {path.resolve() for path in writable}
+            require(not any(mount_paths_overlap(path, target) for path in wires for target in writable_paths)
                     and not any(root.is_relative_to(path) for path in external),
                     "wire shard overlaps a writable directory or the work directory")
-            blocked = (*PACT_PROTECTED_TARGETS, *resolved_writable, root, Path(checkout["source"]))
-            parents = Counter(path.parent for path in external)
-            # Promote siblings within one producer tree only when its root can be bound safely.
-            roots = {parent for parent, count in parents.items() if count > 1
-                     and not any(mount_paths_overlap(parent, path) for path in blocked)}
-            directories = roots | {path for path in directories | external
+            protected = (*PACT_PROTECTED_TARGETS, SPARK_HOST_FILE.parent, Path(checkout["source"]))
+            require(not any(mount_paths_overlap(path, target) for path in wires for target in protected),
+                    "wire shard overlaps a protected directory")
+            roots = _wire_mount_roots(external, {*protected, *writable_paths, root})
+            directories = roots | {path for path in directories
                                    if not any(path.is_relative_to(parent) for parent in roots)
                                    and (not path.is_relative_to(root)
                                         or any(path.is_relative_to(directory) for directory in writable))}
@@ -286,8 +296,17 @@ def jobs(spec, base, output, published):
             mounts[tessera_mount["target"]] = tessera_mount
         launch = dict(pact_stage=stage, container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
                       env=pact_container_environment(stage, image))
+        launch_arg = codec.text(launch)
+        if bundled:
+            validate_container(launch)
+            validate_pact_mounts(launch, stage, launch["container"]["mounts"], Path(checkout["source"]))
+            # Linux allows 32 pages per argument, including the terminator. Use 4 KiB pages.
+            require(len(launch_arg) < 128 * 1024,
+                    f"Stage 1 mounts exceed the Linux argument limit ({len(launch_arg) + 1} bytes). "
+                    "Use fewer layers per shard or move the wires to a safe shared directory.")
+        job = write(output, f"{name}.json", codec.encoded(payload))
         row = job_row(name, job, image=image, tensor_parallel=ranks)
-        row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", codec.text(launch), "--", *row["argv"]]
+        row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
         rows.append(row)
     if stage in ("capture-routes", "capture-hessians"):
         add(stage, {}, 1)

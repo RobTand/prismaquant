@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from weakref import ref as weakref
 
 import pytest
@@ -3162,7 +3163,7 @@ def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monk
 def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, monkeypatch):
     import math
     from prismaquant import memory_management
-    from prismaquant.pact_campaign_probe import campaign_capture_guard
+    from prismaquant.pact_campaign_probe import _reserve_stage1, campaign_capture_guard
 
     cgroup = tmp_path / "cgroup"
     (cgroup / "job").mkdir(parents=True)
@@ -3221,18 +3222,11 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     memory_management.reserve_allocation(
         cuda_guard.check, "resident_source:before_layer:0", cpu_bytes=7_000_000_000, device_bytes=80_200_000_000
     )
-    # Still fails closed when CPU cgroup cap is exceeded.
-    with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
-        memory_management.reserve_allocation(
-            cuda_guard.check, "too-much-cpu", cpu_bytes=95_000_000_000, device_bytes=1_000_000
-        )
-    # Still fails closed when device envelope is exceeded.
     cuda_guard_dev = campaign_capture_guard("cuda")
     with pytest.raises(RuntimeError, match="capture device memory refusal"):
         memory_management.reserve_allocation(
             cuda_guard_dev.check, "too-much-gpu", cpu_bytes=1_000_000, device_bytes=expected_device
         )
-    # Still fails closed when unified physical host memory is insufficient.
     avail[0] = 60_000_000_000
     cuda_guard_low = campaign_capture_guard("cuda")
     with pytest.raises(RuntimeError, match="capture physical memory refusal"):
@@ -3253,13 +3247,23 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     assert looser_guard.device_bytes == expected_device
     assert allocator_state["set_calls"] == [(0, pytest.approx(expected_device / gb10_total))]
 
+    weight = torch.empty((248320, 2048), device="meta", dtype=torch.bfloat16)
+    roster = [(None, {"module": "lm_head"}, ["lm_head"], ["bf16"])]
+    workspace = (roster, [{"lm_head": weight}], {"lm_head"}, None, SimpleNamespace(device=torch.device("cuda")), {}, {}, {})
+    _reserve_stage1(looser_guard, *workspace)
+    assert looser_guard.last["future_allocation_bytes"] >= 1_017_118_720
+    (cgroup / "job/memory.max").write_text(str(2_342_641_664 + real_guard.MARGIN_BYTES + (2 << 20)))
+    with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
+        _reserve_stage1(looser_guard, *workspace)
+
 
 @pytest.mark.parametrize("width, wires", [(2, mode) for mode in ("local", "symlink", "absolute")]
                          + [(width, "local") for width in ("omitted", None, 0, -1, True, "2")])
 def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
-    model, work, external = (tmp_path / name for name in ("model", "work", "external"))
+    model, outside = tmp_path / "model", tmp_path / "external"
+    external, work = outside / "producer", (outside if wires == "symlink" else tmp_path) / "work"
     model.mkdir()
-    work.mkdir()
+    work.mkdir(parents=True)
     dense, moe, fixed, head = "model.layers.0.dense", "model.layers.2.experts", "model.layers.1.fixed", "lm_head"
     expert_units = {f"{moe}.{i}.{role}": dict(expert=i) for i in range(2) for role in ("gate", "up")}
     blocks = [dict(module=dense, layer_index=0, members=[dense]), dict(module=moe, layer_index=2, members=list(expert_units))]
@@ -3271,7 +3275,7 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
     parts = []
     for block, start, end in bounds:
         entry = work / f"wire-{block}-{start}-{end}"
-        root = entry if wires == "local" else external / entry.name
+        root = entry if wires == "local" else external / entry.name / "output"
         identity = dict(block=block, start=start, end=end)
         ref = write(root, "wire-shard.json", codec.encoded(dict(inputs=identity)))
         absolute = ref | dict(path=str(root / ref["path"]))
@@ -3281,7 +3285,8 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
             entry.symlink_to(root, target_is_directory=True)
         parts.append(identity | dict(wire_shard=absolute))
     out = (tmp_path if wires == "local" else external) / "jobs"
-    spec = dict(stage="stage1", image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement={},
+    cache = {"source_digest_cache": str(outside / "cache")} if wires == "absolute" else {}
+    spec = dict(stage="stage1", image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement=cache,
                 work_dir=str(work), experts_per_shard=1)
     if width != "omitted":
         spec["layers_per_shard"] = width
@@ -3299,15 +3304,15 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
         return
     assert [p["shards"] for p in payloads] == [[parts[0], parts[4]], parts[1:4]]
     assert [row["name"] for row in rows] == ["b2-chunk-0-l0-1", "b2-chunk-1-l2-3"]
-    result = work / "b2-bundles"
-    expected = {work: True, result: False} | ({external: True} if wires != "local" else {})
+    expected = {work: True, work / "b2-bundles": False} | ({external: True} if wires != "local" else {})
+    expected.update((Path(path), False) for path in cache.values())
     for row, payload in zip(rows, payloads, strict=True):
-        assert not payload.keys() & {"block", "start", "end", "wire_shard"}
+        assert not parts[0].keys() & payload.keys()
         mounts = campaign_json(row["argv"][4].encode())["container"]["mounts"]
-        assert row["argv"][-1] == str(result / row["name"])
-        assert {Path(m["target"]): m for m in mounts if Path(m["target"]).is_relative_to(work)
-                or Path(m["target"]).is_relative_to(external)} == {
-                    path: dict(source=str(path), target=str(path), readonly=ro) for path, ro in expected.items()}
+        assert row["argv"][-1] == str(work / "b2-bundles" / row["name"])
+        assert {Path(m["target"]): (m["source"], m["readonly"]) for m in mounts
+                if Path(m["target"]).is_relative_to(work) or Path(m["target"]).is_relative_to(outside)} == {
+                    path: (str(path), ro) for path, ro in expected.items()}
 
 
 @pytest.fixture
@@ -3377,13 +3382,13 @@ def stage1_bundle(tmp_path, monkeypatch, put):
     save_file(dict(input_ids=ids), tmp_path / "ids")
     save_file(probe.capture_routes(model, dict(enumerate(layer["experts"] for layer in model.layers)),
                                    {"fit": ids}), tmp_path / "routes")
-    source, ids_pin = {"teacher": "a" * 64}, file_pin(tmp_path / "ids")
-    spec = dict(plan_inputs=put("plan.json", plan), topology=topo_ref, fit_ids=ids_pin, gate_ids=ids_pin,
-                source_files=put("source.json", source), image=QWEN4_IMAGE, capture_image=QWEN4_IMAGE,
+    spec = dict(plan_inputs=put("plan.json", plan), topology=topo_ref, fit_ids=file_pin(tmp_path / "ids"),
+                source_files=put("source.json", {"teacher": "a" * 64}), image=QWEN4_IMAGE, capture_image=QWEN4_IMAGE,
                 hessian_reference=put("hessian.json", {}), k_probes=2, seed_base=5774,
                 routing_traces=file_pin(tmp_path / "routes"), calibration=put("calibration.json",
                     dict(fit_ids_sha256=token_ids_int32_sha256(ids), fit_tokens=ids.numel())))
-    spec["route_capture"] = put("route_capture.json", dict(inputs=spec.copy(), routing_traces=spec["routing_traces"]))
+    spec["gate_ids"] = spec["fit_ids"]
+    spec["route_capture"] = put("route_capture.json", dict(inputs=spec, routing_traces=spec["routing_traces"]))
     parts = []
     with fixture_build():
         for j, (name, start, end) in enumerate([*bounds, (fixed, 0, 1)]):
@@ -3406,7 +3411,6 @@ def stage1_bundle(tmp_path, monkeypatch, put):
                     catalog[fmt][unit] = dict(file=Path(filename).name, blob_sha256=ref["sha256"],
                         source_wire_sha256=ref["sha256"], blob_bytes=ref["byte_count"], identity=dict(source=tensor_identity(w)))
             parts.append(item | dict(wire_shard=put(f"wire-{j}/manifest.json", dict(inputs=spec | item, catalog=catalog))))
-
     for name, value in {"memory.max": str(16 << 30), "memory.current": "0",
                         "memory.stat": "anon 0\nfile 0\nshmem 0\nfile_dirty 0\nfile_writeback 0\n",
                         "membership": "0::/\n"}.items():
@@ -3415,19 +3419,13 @@ def stage1_bundle(tmp_path, monkeypatch, put):
     monkeypatch.setattr(memory, "_host_memory_info", lambda: (32 << 30, 32 << 30))
     def guard(budget):
         return memory.CaptureMemoryGuard("cpu", cgroup_root=tmp_path, membership=tmp_path / "membership", device_bytes=budget)
-    loads, snapshots = [], []
-    def teacher(*args, device, resource_check):
-        loads.append(resource_check("fixture teacher"))
-        return model, profile, source
-    original_snapshot = probe.pinned_snapshot
-    def snapshot(*args):
-        snapshots.append(args[0])
-        return original_snapshot(*args)
+    teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"])))
+    snapshot = Mock(wraps=probe.pinned_snapshot)
     monkeypatch.setattr(probe, "require_spark_host", lambda: None)
     monkeypatch.setattr(probe, "native_teacher", teacher)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
     monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
-    return SimpleNamespace(spec=spec, parts=parts, guard=guard, loads=loads, snapshots=snapshots,
+    return SimpleNamespace(spec=spec, parts=parts, guard=guard, teacher=teacher, snapshot=snapshot,
                            forwards=forwards, stage=probe.stage1, model=model)
 
 
@@ -3441,8 +3439,9 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
         out.mkdir()
         run.stage(run.spec | part, tmp_path, out, device="cpu")
         single.append(file_pin(out / "shard.json"))
-    for calls in (run.loads, run.forwards, run.snapshots):
-        calls.clear()
+    for call in (run.teacher, run.snapshot):
+        call.reset_mock()
+    run.forwards.clear()
     prior, released = [], []
     grad = torch.autograd.grad
     def track_grads(*args, **kwargs):
@@ -3457,7 +3456,7 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     with run.model.register_forward_pre_hook(check_prior):
         run.stage(run.spec | {"shards": run.parts}, tmp_path, bundled, device="cpu")
     assert released == [True]
-    assert len(run.loads) == len(run.snapshots) == 1
+    assert run.teacher.call_count == run.snapshot.call_count == 1
     assert run.forwards == [(0, 1, 0), (2, 4, 6)]
     refs = read_pin(bundled, read_pin(bundled, file_pin(bundled / "bundle.pin.json")))["shards"]
     assert [ref["sha256"] for ref in refs] == [ref["sha256"] for ref in single]
@@ -3478,7 +3477,7 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     assert (tmp_path / "joined-single/catalog.json").read_bytes() == (tmp_path / "joined-bundle/catalog.json").read_bytes()
     fixed = tmp_path / "fixed-only"
     run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
-    assert len(run.loads) == 2 and len(run.forwards) == 2
+    assert run.teacher.call_count == len(run.forwards) == 2
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
 
 
@@ -3494,7 +3493,7 @@ def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monke
                             (dict(block=run.parts[0]["block"]), "single shard fields")):
         with pytest.raises(ValueError, match=message):
             run.stage(spec | change, tmp_path, out, device="cpu")
-    assert not run.loads
+    run.teacher.assert_not_called()
     monkeypatch.setattr(run.model.config, "vocab_size", 32768)
     monkeypatch.setattr(pact_campaign_probe, "campaign_capture_guard", lambda device: run.guard(1280 << 10))
     monkeypatch.setattr(pact_campaign_wire, "scored_wires", lambda *args: pytest.fail("decoded before admission"))

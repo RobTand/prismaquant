@@ -26130,10 +26130,12 @@ Wave 2C BF16 weight-delta cast before FP32 accumulation. It requests the cotange
 projection output. This includes frozen projections of integer-indexed rows.
 A Stage 1 job spec can set `layers_per_shard` to a positive integer.
 Each job groups producer shards by consecutive decoder layer ranges, including fixed-only layers.
-The bundle mounts the work directory and each external wire tree read-only.
+The bundle mounts the work directory and each safe shared external wire directory read-only.
+Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
 It writes results under `work_dir/b2-bundles`.
 It loads the teacher once and shares one forward pass per fit sequence and one backward pass per probe.
 Before the worker reads the wires, the capture guard reserves the larger of the decode and scoring peaks.
+For CUDA, it also reserves CPU space for the largest weight copy used for a digest.
 Each decode retains one sub-shard and the earlier renders needed for B2.
 The scoring peak includes the Fisher workspace and saved activations from the first scored layer to the output head.
 The worker releases each window's cotangents before the next forward pass.

@@ -367,11 +367,15 @@ def _reserve_stage1(guard, rosters, weights_by_shard, fixed, model, fit, dense, 
 
     # Reach validation may construct two FP64 copies of the finite BF16 alphabet.
     sigma_bytes = 16 * len(set(BF16_GRID.values)) + 8
-    resident = decode_peak = score_scratch = width = 0
+    separate_host = fit.device.type != "cpu"
+    resident = decode_peak = host_staging = score_scratch = width = 0
     for (_, block, _, formats), weights in zip(rosters, weights_by_shard, strict=True):
-        render_bytes = sum(w.numel() * w.element_size() for w in weights.values()) * len(formats)
+        render_bytes = sum(w.nbytes for w in weights.values()) * len(formats)
         weight_scratch = 32 * max(w.numel() for w in weights.values())
-        decode_scratch = max(weight_scratch, sigma_bytes) if fit.device.type == "cpu" else weight_scratch
+        if separate_host:
+            # Tessera hashes one CPU copy at a time. A strided copy can need a contiguous copy.
+            host_staging = max(host_staging, max(w.nbytes * (1 if w.is_contiguous() else 2) for w in weights.values()))
+        decode_scratch = weight_scratch if separate_host else max(weight_scratch, sigma_bytes)
         decode_peak = max(decode_peak, resident + render_bytes + decode_scratch)
         if block["module"] not in fixed:
             resident += render_bytes
@@ -390,7 +394,7 @@ def _reserve_stage1(guard, rosters, weights_by_shard, fixed, model, fit, dense, 
         scoring_peak = resident + score_scratch + 4 * tokens * (9 * config.vocab_size + 8 * width + tapped + 4)
         scoring_peak += _stage1_saved_activations(config, first, tokens)
     reserve_allocation(guard.check, "Stage 1 renders and scoring workspace",
-                       cpu_bytes=sigma_bytes if fit.device.type != "cpu" else 0,
+                       cpu_bytes=sigma_bytes + host_staging if separate_host else 0,
                        device_bytes=max(decode_peak, scoring_peak))
 
 
@@ -443,9 +447,8 @@ def stage1(spec, base, output, *, device="cuda"):
 
     traces = _stage1_routes(plan, spec, base, output, fit, dict.fromkeys(layer for _, _, layer in stacks.values())) if stacks else {}
     packed = [(module, groups, partial(_stage1_route_at, traces[layer])) for module, groups, layer in stacks.values()]
+    _reserve_stage1(guard, rosters, weights_by_shard, fixed, model, fit, dense, stacks, traces)
     bundled = "shards" in spec
-    if bundled:
-        _reserve_stage1(guard, rosters, weights_by_shard, fixed, model, fit, dense, stacks, traces)
 
     scored, renders, menus = [], {}, {}
     for (sub_spec, block, members, formats), weights in zip(rosters, weights_by_shard, strict=True):
