@@ -13362,6 +13362,21 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_pact_platform_tiers",
+    path = "tests/test_pact_platform_tiers.py",
+    library = ":test_pact_platform_tiers_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_stageb_prepared_render_inputs_lib",
     srcs = [
@@ -25611,6 +25626,21 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pact_platform_tiers_lib",
+    srcs = [
+        "test_pact_platform_tiers.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/activation_operators",
+        "//:prismaquant/pact_platform_tiers",
+        "//:prismaquant/tessera_contract_resource",
+        "//:prismaquant/tessera_formats",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_test(

@@ -316,7 +316,7 @@ class EncoderAdoptionValidation:
 
     def verify(self, adoption, *, fmt):
         _require(self._active, "adoption validation is outside its operation")
-        from .tessera_campaign_reseal import unit_kind, format_family
+        from .tessera_campaign_reseal import unit_kind, reseal_rate_family
         _same(adoption.get("schema"), ADOPTION_SCHEMA, "encoder adoption schema")
         reference, candidate = adoption["reference_encoding_identity"], adoption["candidate_encoding_identity"]
         bound = adoption.get("encoder_source_proof")
@@ -325,7 +325,7 @@ class EncoderAdoptionValidation:
         key = (None if bound is None else bound["path"], None if bound is None else bound["sha256"],
                reference.get("encoder_source_sha256"),
                candidate.get("encoder_source_sha256"), reference.get("encoder_fixture_id"),
-               candidate.get("encoder_fixture_id"), unit_kind(candidate.get("unit", '')), format_family(fmt))
+               candidate.get("encoder_fixture_id"), unit_kind(candidate.get("unit", '')), reseal_rate_family(fmt))
         if key not in self._proofs:
             result = validated_encoder_adoption(adoption, fmt=fmt)
             self._proofs[key] = result
@@ -377,7 +377,7 @@ def validated_encoder_adoption(adoption, *, fmt):
     cell, and a named proof's bytes and internal consistency stay walls in
     both modes.
     """
-    from .tessera_campaign_reseal import load_bundle, unit_kind, format_family, Refused
+    from .tessera_campaign_reseal import load_bundle, unit_kind, reseal_rate_family, Refused
 
     _same(adoption.get("schema"), ADOPTION_SCHEMA, "encoder adoption schema")
     reference, candidate = adoption["reference_encoding_identity"], adoption["candidate_encoding_identity"]
@@ -390,7 +390,7 @@ def validated_encoder_adoption(adoption, *, fmt):
              and all(c in '0123456789abcdef' for c in fixture), "encoder adoption needs an exact fixture identity")
     _same(fixture, candidate.get("encoder_fixture_id"), "adopted encoder fixture")
     proof = adoption.get("encoder_source_proof")
-    stratum = (unit_kind(candidate["unit"]), format_family(fmt))
+    stratum = (unit_kind(candidate["unit"]), reseal_rate_family(fmt))
     migration = f"{stratum[0]}:{stratum[1]} encoder source {old} -> {new}"
     if proof is None:
         _seal("a reseal proof covering " + migration, None,
