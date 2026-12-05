@@ -342,7 +342,7 @@ def test_probe_menu_uses_the_prepriced_tp_degree(tmp_path, tp_degree, expected):
     script = _script_path().read_text()
     block = script[script.index("if ! FORMAT_POLICY_TEXT="):script.index("EXPORT_PIN_ARGS=(--ignore")]
     block += f'\n[[ "${{PROBE_HEAD_ARGS[0]}}" == "{expected}" ]]'
-    image = "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14"
+    image = "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"
     assert run_block(block, {
         "MODEL_PATH": str(tmp_path), "ALLOW_PINNED": "", "EXPORT_CONTAINER": "tessera",
         "FORMATS": "TESSERA", "PREPRICED_COST_REPORT": str(report),
