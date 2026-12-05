@@ -23,22 +23,23 @@ SCRIPT = Path(__file__).parents[1] / "prismaquant" / "run-pipeline.sh"
 
 def _sections():
     text = SCRIPT.read_text()
-    paths = text[text.index('PROBE_PATH="${WORK_DIR}/artifacts/probe.pkl"'):
-                 text.index('case "${HADAMARD_DUQUANT:-}"')]
+    preflight = text[text.index("# An explicit prepriced input"):text.index("if ! FORMAT_POLICY_TEXT=")]
+    paths = preflight + text[text.index('PROBE_PATH="${WORK_DIR}/artifacts/probe.pkl"'):
+                            text.index('case "${HADAMARD_DUQUANT:-}"')]
     cost_start = text.index("# 2. Cost measurement")
     allocation_start = text.index("# 3. Allocator")
     allocation_end = text.index("# 4. Production cache", allocation_start)
     return paths, text[cost_start:allocation_start], text[allocation_start:allocation_end]
 
 
-def _input(tmp_path, mode="aura"):
+def _input(tmp_path, mode="aura", *, tp_degree=1):
     path = tmp_path / "external cost with spaces.pkl"
     model = tmp_path / "model"
     model.mkdir(exist_ok=True)
     (model / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
     payload = {
         "costs": {"model.layers.0.self_attn.o_proj": {"BF16": {"predicted_dloss": 0.0}}},
-        "formats": ["BF16"], "provenance": {"cost_mode": mode},
+        "formats": ["BF16"], "provenance": {"cost_mode": mode, "tp_degree": tp_degree},
         "meta": {"model": str(model)},
     }
     path.write_bytes(pickle.dumps(payload))
@@ -93,7 +94,7 @@ python3() {{
         "SELECTION_MODE": "surrogate",
         "FORMATS": "BF16", "COST_FORMATS": "BF16",
         "TARGET_BITS": "16", "TARGET_PROFILE_DEFAULT": "research",
-        "LM_HEAD_FORMAT_CANONICAL": "BF16", "MTP_FORMAT": "BF16",
+        "EXPORT_CONTAINER": "compressed-tensors", "MTP_FORMAT": "BF16",
         "VISUAL_FORMAT": "BF16", "TEST_TRACE": str(trace),
         "CUDA_VISIBLE_DEVICES": "",
     })
@@ -108,7 +109,7 @@ python3() {{
 
 @pytest.mark.parametrize("mode", ["aura"])
 def test_actual_driver_passes_exact_override_to_allocator_without_builders(tmp_path, mode):
-    supplied, _ = _input(tmp_path, mode)
+    supplied, _ = _input(tmp_path, mode, tp_degree=2)
     before = hashlib.sha256(supplied.read_bytes()).hexdigest()
     result, calls, work = _run(tmp_path, mode=mode, override=supplied)
 
@@ -117,7 +118,7 @@ def test_actual_driver_passes_exact_override_to_allocator_without_builders(tmp_p
     assert calls[0][calls[0].index("--costs") + 1] == str(supplied)
     assert hashlib.sha256(supplied.read_bytes()).hexdigest() == before
     receipt = json.loads((work / "artifacts" / "prepriced_cost_input.json").read_text())
-    assert receipt["sha256"] == before
+    assert receipt["sha256"] == before and receipt["tp_degree"] == 2
 
 
 @pytest.mark.parametrize("condition", ["missing", "mode-mismatch", "malformed"])

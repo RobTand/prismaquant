@@ -362,21 +362,23 @@ class _BoundaryFrontier:
                     yield self.storage.get(window, reference)
 
 
-def quantum_range_requires_units(identity: Mapping, start: int, stop: int) -> bool:
+def quantum_range_requires_units(identity: Mapping, start: int, stop: int, *,
+                                 terminal_names=(), last=False) -> bool:
     """Whether layers ``[start, stop)`` hold units this capture must record.
 
     A **full-scope** capture (no declared unit scope) tiles every source
     layer, so every range must verify units. A selected capture's quanta
     still tile every source layer, but a range none of its declared units
     live in verifies an empty unit map and that is its complete record --
-    only when every declared unit names exactly one decoder layer: a unit
-    with no ``.layers.N.`` component, or more than one, names no single
-    layer a quantum could own, so the chain refuses rather than assume one;
-    any declared unit inside the range demands its record.
+    only when every declared unit has one owner. The final quantum owns
+    declared terminal units. Other units must name exactly one decoder layer.
     """
     selected = identity.get("unit_scope") == "selected"
     requires = bool(not selected and identity.get("units"))
     for name in identity.get("units", {}):
+        if name in terminal_names:
+            requires |= last
+            continue
         first = DOTTED_LAYER_QNAME.search(name)
         # Components can share a separator: .layers.0.layers.1. has two.
         second = None if first is None else DOTTED_LAYER_QNAME.search(name, first.start() + 1)
@@ -516,7 +518,7 @@ class ChainQuantum:
                                                    boundary_index=self.stop))
         return consume
 
-    def complete(self, *, witness, verified, capture_binding=None) -> Path:
+    def complete(self, *, witness, verified, capture_binding=None, terminal_names=()) -> Path:
         """Record this range's fragment; call inside :meth:`owner`."""
         from .joint_adjoint_checkpoints import exact_entry_record
         if self.storage is None:
@@ -528,7 +530,7 @@ class ChainQuantum:
         if witness.get("observed_layers") != list(range(self.start, self.stop)):
             raise CaptureChainRefused("a quantum's witness names other layers than its range")
         if not verified and quantum_range_requires_units(
-                self.prep["identity"], self.start, self.stop):
+                self.prep["identity"], self.start, self.stop, terminal_names=terminal_names, last=self.last):
             raise CaptureChainRefused(f"capture layers {self.start}:{self.stop} verified no unit")
         payload = {"schema": FRAGMENT_SCHEMA, "prep_sha256": self.prep["prep_sha256"],
                           "session": self.prep["session"], "layers": [self.start, self.stop],

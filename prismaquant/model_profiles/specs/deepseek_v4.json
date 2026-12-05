@@ -142,10 +142,7 @@
     "q_norm",
     "norm."
   ],
-  "pinned_names": [
-    "lm_head",
-    "head"
-  ],
+  "pinned_names": [],
   "_verified_source_layout": {
     "verified": "2026-07-30, against deepseek-ai/DeepSeek-V4-Flash safetensors headers (4 shards) + the authors' inference/convert.py",
     "config": {

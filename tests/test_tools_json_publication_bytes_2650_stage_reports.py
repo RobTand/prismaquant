@@ -101,7 +101,7 @@ def _reselect(tmp_path, monkeypatch, rung="caf\u00e9 \u2603"):
             "selection_tensor_payload_bytes": 100},
         "recursive_regular_file_bytes": lambda path: 150,
         "mtp_selection_rebased_bytes": lambda *a, **k: {"mtp_source_bytes": 1, "total_bytes": 2},
-        "scope_provenance": lambda target, contexts: {"target": "T", "by_unit": {}},
+        "scope_provenance": lambda target, contexts, *, tp_degree: {"target": "T", "by_unit": {}},
         "selection_serving_lane_provenance": lambda *a, **k: {"by_unit": {}},
         "whole_artifact_budget_stamp": lambda **k: {},
         "backfill_mtp_selection_wires": lambda result, cost: {

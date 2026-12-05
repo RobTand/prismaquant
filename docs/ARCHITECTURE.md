@@ -45,7 +45,9 @@ to the base slots), pre-hashing `config.json` and the serving manifest into
 scope hashes (auxiliary files such as `tokenizer.json`, `quant_config.json`,
 `.pqcb` codebooks, and `README.md`/card figures for the legacy scopes), and
 re-checking directory, config, manifest, weight, and auxiliary-file
-stability at close. Passing gold fills (`make_gold_record`, `shipcard_cli fill`,
+stability at close. Each directory scan opens a new file description relative
+to the held directory. This lets Btrfs report files added after the first scan.
+Passing gold fills (`make_gold_record`, `shipcard_cli fill`,
 `ship_gates._replay_slot`) refuse path-only receipts lacking producer-bound
 cryptographic identity (`model_sha`, `weight_content_sha256`, and
 `tessera_serving_manifest_sha256` when present); `make_gold_record` requires
@@ -4420,7 +4422,7 @@ honors an explicit head lift through `--allow-pinned` and
 the allocator/cache. The census records the actual lifted head and the existing
 scope check refuses its reuse as a body census. A missing requested head still
 refuses; embeddings stay excluded and unset head/attention rosters retain their
-previous behavior. The GLM profile continues to pin `lm_head`. This is a
+previous behavior. This scope used the GLM head pin in effect at the time. This is a
 research census/capture prerequisite, with no head price, joint projection,
 MTP acceptance or runtime/export admission claim. The current pinned producer
 head route, exact same-probe head costs and serving/export/accounting acceptance
@@ -22569,12 +22571,9 @@ correctness, graph, memory, or performance gate has run, no v11 Gridbook release
 pinned, and strict release remains fail-closed. The final
 integration commit is deliberately not predicted in this provenance stamp. Previously
 re-stamped (2026-08-23,
-`audit/math-reunderwrite-2026-08-21`) for the **fixed output-head policy,
-profile-synthesized MTP production renders, and exact striped cache union**. `LM_HEAD_FORMAT`
-now defaults to historical BF16; an explicit non-BF16 head is a measured fixed auxiliary
-assignment outside the body DP/bpp and inside exact artifact bytes, while
-`ALLOW_PINNED=lm_head` remains the mutually exclusive research/DP path. Every persisted
-cost/cache stage binds the resolved head policy. `build_production_cache` now appends
+`audit/math-reunderwrite-2026-08-21`) for the **profile-synthesized MTP production renders and exact striped cache union**.
+Since #5827, the allocator selects an output-head format when the serving
+lane admits the checkpoint's untied head. `build_production_cache` now appends
 profile-built `mtp.*` Linears from the probe activation rows into the one
 `ProductionWeightCache`, with exact source/module/activation coverage and qname-allowlist
 filtering. `production_cache_stripes.py` emits deterministic layer-local qname stripes, and
@@ -23016,9 +23015,8 @@ validation that can structurally exist. Every validation cell is now tagged
 `held_out_axes` (`["unit","rung"]` vs `["unit"]`) and the factorisation report
 breaks its counts out per axis, so a single-axis hold-out can no longer read
 as a two-axis one; §4.3. Previously re-stamped at `a56c6f8`:
-(`run-pipeline.sh` now forwards **`ALLOW_PINNED`** to the allocator, so a
-profile-pinned `lm_head` can enter the DP budget instead of shipping at source
-dtype — 2.543 GB, 20% of a 13.0 GB card budget, on Qwen3.8-27B; §4.5. Recorded
+(`run-pipeline.sh` forwards **`ALLOW_PINNED`** to the allocator for scoped
+profile pins; §4.5. Recorded
 with it: a **CB rung on `lm_head` exports cleanly and does not load**, because
 no gridbook method claims `ParallelLMHead` — shape legality is not servability,
 and the head rides the delegated stock-CT path instead; §9.2. Previously
@@ -23311,11 +23309,11 @@ Lane detail, defaults and proven results: §9. Export codecs: §6. Pipeline defa
 
 ### 1.2 Shipped artifact family
 
-bpp is over **quantizable body** parameters only (excludes `lm_head`, MTP/visual sidecars,
-and profile-pinned Linears) and labels are **not** comparable across accounting eras (§12).
-A fixed quantized `lm_head` stays outside that body denominator and the body's predicted
-Δloss, but its measured auxiliary Δloss and exact serialized payload are carried separately and
-its bytes count toward every whole-artifact budget (`allocator.py` `aux_fixed_*` fields).
+bpp counts quantizable parameters. This includes an independent `lm_head` when
+the target lane admits it and the probe and cost tables cover it. A fixed head,
+MTP, visual sidecars, and profile-pinned Linears contribute to the whole-artifact
+budget as applicable. Compare bpp between artifacts that use the same accounting
+scope (§12).
 conf-KL =
 confident-position KL-vs-BF16; ALL-KL = all positions. Comparative lane deltas belong to §9;
 the numbers below are each artifact's own readout.
@@ -23629,7 +23627,7 @@ which is what the rows touched since are keyed on.
 | **P0–P3** | Platform-agnostic anchored-AURA mechanism: format-blind streamed adjoint; plugin-mapped production anchors per legal `(unit,family,equivalence_class)`; within-segment shape fit; recomputed hull; one byte-budget DP (§4.3) | frozen DSv4 shim `tools/run_aura_cb_reprice.sh` → `prismaquant.dsv4_aura_cb_reprice`; generic mechanism `prismaquant.anchored_cost`; CB mapping plugin on `format_registry` + `model_profiles` | identity-bound scalar checkpoints; the driver atomically emits an exportable artifacts directory containing the AURA-stamped `layer_config.json`, matching `selection.json`, allocator `pareto.knees.json`, and the exact platform render inputs (`cb_col_weights.pkl` on CB) | qname-keyed atomic resume bound to model/menu/arm/plugin/calibration/format-plan/render-input identity | generic evaluate/price/allocate mechanism with a machine-specific map plugin; DSv4 remains the acceptance vehicle; never a full-menu render campaign |
 | **RTX4090 sparse P1–P3 ×2 (manual)** | Strict 18 GB specialization of anchored AURA: derive the exact bundle-captured probe imatrix, attest one snapshot/image execution, split whole layers across two hosts, render only lattice K4/K16/K48 plus native FP8 per body Linear, reconstruct one exact global payload, fit the lattice rung law, byte-preserve direct rows, impute nine CB rungs, add the BF16 source terminal, and solve once (§4.3) | `prismaquant.rtx4090_fp8_burn` + `prismaquant.cb_anchored_cost` | durable no-clobber FP32 column weights; immutable execution attestation and two-stripe plan; 496×4 measured AURA cells; one mixed measured/imputed/source-terminal allocator table | complete disjoint qname/format/purpose/renderer/source/imatrix/snapshot/image/arm identity; worker chunk counters remain explicitly unverified planning metadata | Qwen3.8 strict FP8-only validation-artifact campaign; no NVFP4 and no twelve-rung physical render sweep |
 | **GLM stock anchored (manual)** | Stock-vLLM single-rung specialization of anchored AURA for a non-CB menu: one batched streamed KL-adjoint over the dense plan (135 units × NVFP4, production render gptq+static_act_order+JSO), priced/merged CPU-side with measured packed-expert unit-KL and exact source terminals. Unblocked 2026-08-27: the streamed checkpoint guard accepts the production-anchor renderer identity as the value-bearing render identity on a CB-free menu (`tests/test_streamed_cost_checkpoints.py`), and the anchored renderer's transient per-layer render makes the retained format-menu dW cache moot | `tools/run_glm53_stock_harvest.sh` → `prismaquant.glm53_stock_harvest` (GPU) → `prismaquant.glm53_stock_reprice campaign` (CPU) with the `prismaquant.stock_anchored_cost` map plugin | harvest wrapper pkl (arm identity + exact plan + AURA payload) → `cost_stock_anchored.pkl` (135 anchored + 84 empirical + 69 pinned = 288 units; packed-expert FP8_SOURCE terminals refused `profile_mismatch` and recorded as serving-gap findings) | per-unit identity-bound AURA shards; arm identity binds render levers + costed format + probe calibration (a CB-free renderer identity binds no levers by itself); campaign refuses filtered harvests, plan drift, RTN-fallback rows, foreign calibration | GLM-5.3-Flash teacher-artifact campaign; single costed rung per unit so no shape transfer is expressible; routed experts stay on the empirical unit-KL currency |
-| **3/4** | Allocator — multi-choice knapsack over per-Linear body formats plus explicit fixed auxiliary head/MTP/visual assignments (§4) | `prismaquant.allocator --lm-head-format "$LM_HEAD_FORMAT_CANONICAL"` | `artifacts/layer_config.json`, `artifacts/pareto.csv`, `artifacts/pareto_assignments/` (validated-surrogate only); `logs/allocator.log` | **none — always runs** | fixed non-BF16 head and `ALLOW_PINNED=lm_head` are mutually exclusive |
+| **3/4** | Allocator — multi-choice knapsack over body Linears and an admitted output head, plus fixed MTP and visual assignments (§4) | `prismaquant.allocator` | `artifacts/layer_config.json`, `artifacts/pareto.csv`, `artifacts/pareto_assignments/` (validated-surrogate only); `logs/allocator.log` | **none — always runs** | Output-head admission follows the target lane |
 | **4/4 A** | Frontier format-menu cache, including profile-synthesized MTP when the menu requests it | `build_production_cache … --render-scope format-menu --render-packed-experts --activation-cache-dir act/` | `artifacts/production_weight_cache_frontier_raw.pkl` + `…_frontier/` | settings-hash `frontier-cache`, including the resolved head policy | validated-surrogate; `exit 2` if `PRODUCTION_CACHE=0` |
 | **4/4 B** | Measured held-out KL per Pareto point | `prismaquant.validate_assignments_kl` (`1243-1248` per-point, `1272-1277` batched) | `artifacts/validated_frontier_kl.json` + `…_parts/*.json` (merged `1250-1269`) | settings-hash `frontier-kl-point` per point (`1294`) | validated-surrogate |
 | **4/4 C** | Frontier point selection | `prismaquant.select_validated_frontier` (`1281-1288`) | overwrites `artifacts/layer_config.json`; `layer_config_validated_assignment.json`; `validated_frontier_selection.json` | none | validated-surrogate |
@@ -23746,10 +23744,7 @@ COST_MODE=aura (R2 flip 2026-07-30; = COST_RENDER=cached-menu x
 TARGET_DISK_GB=<unset>  EXPORT_CONTAINER=compressed-tensors
 TARGET_PROFILE=<unset, spec-resolved>  TARGET_PROFILE_DEFAULT=vllm_packed_moe
 ALLOW_PINNED=<none>  (forwards allocator --allow-pinned; see §4.5)
-LM_HEAD_FORMAT=BF16  (fixed auxiliary policy; FP8_E4M3 is the approved native
-                     compressed-tensors quantized-head rung, §4.5)
-COST_FORMATS=<canonical FORMATS plus LM_HEAD_FORMAT when that fixed value is
-                     non-BF16; no duplicate when the rung is already present>
+COST_FORMATS=<canonical FORMATS>
 SELECTION_MODE=surrogate, or validated-surrogate under a TARGET_DISK_GB card
 EXPORT_PRODUCTION_CACHE_PREFETCH=require (native lane, D8)
 MTP_FORMAT=BF16  PRODUCTION_CACHE=1  PRODUCTION_RECACHE=1
@@ -23781,31 +23776,10 @@ FLA_CACHE_MODE=strict  FLA_CONFIG_DIR=prismaquant/fla_configs/gb10 (pinned fla k
 PRISMAQUANT_GGUF_IMATRIX=1  DEVICE=cuda  EXPORT_DEVICE=cuda
 ```
 
-**The output-head policy has three resolved stage-identity axes.**
-`LM_HEAD_FORMAT` is canonicalized once; `LM_HEAD_RENDER_ACTIVE=1` when either a fixed
-non-BF16 head or the research DP-unpin needs head rows; and `LM_HEAD_DP_UNPINNED=1` only when
-`ALLOW_PINNED` structurally names the profile's output head. `run-pipeline.sh` adds those
-three values to `STAGE_SETTINGS_ENV`; `pipeline.py:_HEAD_SETTINGS` includes them in
-`base-cost`, `render-cost-cache`, `render-cost`, `aura-cost`,
-`aura-hybrid-cost`, `frontier-cache`, `frontier-recache`, `production-cache-recached`, and
-`production-cache-raw`. Cost-bearing stages use derived `COST_FORMATS`, so changing a fixed
-head rung cannot reuse a body-only cost/cache artifact merely because `FORMATS` stayed the
-same. `CACHE_FORMATS` comes from that expanded menu when the frontier cache needs it. These are identity inputs, not new independent operator knobs.
-
-BF16 preserves the old pin exactly. A non-BF16 `LM_HEAD_FORMAT` and an
-`ALLOW_PINNED` token that lifts the head are a hard conflict: the first fixes a measured
-auxiliary rung outside the body DP/bpp, while the second asks the research DP to choose one.
-The pipeline includes the head in the baseline cost and render census whenever either mode is
-active, but AURA includes it only for the DP-unpinned mode; fixed-head predicted loss is
-reported as `aux_fixed_predicted_dloss` / `total_predicted_dloss_with_aux`, not folded into
-the body objective. The fixed path requires an untied head plus exact probe and cost rows and
-a candidate legal for the selected serving profile. The exporter lifts every alias of that
-one structural head from profile pins while retaining unrelated pins; explicit `--ignore`
-still wins. This policy quantizes no embedding by implication. The native production rung is
-`FP8_E4M3`; CB head formats remain unservable (§9.2). A materialized format-menu cache may
-render additional legal menu rungs for the active head even though the fixed assignment uses
-only one; that is bounded cache/render overhead, not assignment or accounting drift
-(`fixed_head.py`, `allocator.py`, `run-pipeline.sh`, `export_native_compressed.py`).
+The pipeline derives `OUTPUT_HEAD_FORMATS` from the checkpoint and the target
+lane. This value controls the head probe and baseline cost coverage. Streamed
+AURA uses the baseline cost for an admitted head. The probe, cost, and
+production cache stage identities include the derived menu (§4.5).
 
 > **Archived 2026-09-25 (#1304).** The codebook modules this passage (through the scale-search paragraph) names are in `archive/gridbook_lane_2026-09-02/`, and `NVFP4_CB_K*` / `FP8_CB_K*` names refuse with `RetiredFormatError`. The text records the design as it shipped; nothing here is live.
 
@@ -24229,11 +24203,9 @@ cannot be proven (`run-pipeline.sh --check-frontier-materialization`) — and `M
 the gate type `artifact_registry.py` uses for metric comparisons. Both are code paths, not
 prose.
 
-`_HEAD_SETTINGS = (LM_HEAD_FORMAT, LM_HEAD_RENDER_ACTIVE, LM_HEAD_DP_UNPINNED)` is part of that
-load-bearing table, not descriptive spec metadata. Those axes cover every persisted cost,
-AURA, frontier, and production-cache artifact that can contain or depend on `lm_head`; the
-cost-stage `FORMATS` key is sourced from derived `COST_FORMATS`. A head-policy change therefore
-invalidates reuse before any pickle is opened (`pipeline.py:STAGE_SETTINGS_KEYS`, §3.3).
+The stage settings bind the derived `OUTPUT_HEAD_FORMATS`. A change in the
+resolved head menu invalidates reuse before the pipeline opens a pickle.
+The cost stage keys its format menu on `COST_FORMATS`.
 
 Everything else in the file remains **descriptive**: it also writes and `--validate`s a spec
 JSON declaring 14 artifacts, 3 gates and 9 base stages plus render-mechanism stages generated
@@ -25249,51 +25221,74 @@ compared at the ship gate on the exported point, and the reservation slack is
 published beside both as a witness (§12 D37, design §0). The knapsack is
 unchanged: one constant added once.
 
-**Profile pins, fixed `lm_head`, and `ALLOW_PINNED` (2026-08-23).**
-`ModelProfile.is_pinned_name` historically force-excludes names like `lm_head` from the DP
-budget and ships them at source dtype. That BF16 behavior remains the default. There are now
-two explicit ways to lift only the structural output-head aliases while leaving every other
-profile pin intact (`fixed_head.py`):
+**Output-head admission (#5827).**
+Profiles resolve the exact output-head name in the checkpoint, recipe, and
+runtime. A nested MTP head is a separate tensor. Untied heads have no default
+profile pin. Tied heads stay at source precision until tessera#2434.
 
-- `allocator --lm-head-format FP8_E4M3` is the production fixed-auxiliary policy. The
-  allocator requires an untied head, a probe row, the corresponding measured cost row, and a
-  candidate legal for the target serving profile. It fixes that candidate before the body
-  solve; the head is excluded from body bpp, activation-fair pricing, body
-  `predicted_dloss`, and the DP decision, but its exact payload and measured loss remain in
-  `aux_fixed_assignment_payload_bits_total`, `aux_fixed_params`,
-  `aux_fixed_predicted_dloss`, and `total_predicted_dloss_with_aux`. Whole-artifact byte
-  selection therefore cannot hide it.
-- `allocator --allow-pinned lm_head` remains the independent research mode: the head enters
-  the ordinary multi-choice DP and is priced by budget-value. It too requires real probe/cost
-  rows. A non-BF16 fixed head and this DP-unpin are a hard conflict; an output head that is a
-  tied embedding cannot be fixed quantized because there is no independent source tensor and
-  the embedding-side perturbation is not measured by the head cost (§7.5).
+On compressed-tensors, the native FP8 head candidate requires an explicit
+untied declaration and one checkpoint architecture that the profile has
+verified to supply the head's quantization config in stock vLLM. A single
+recipe alias selects the checkpoint weight and scale and the same serving target.
+Gemma4 maps both checkpoint head names to one live parameter. The loader
+refuses checkpoints with both keys before it materializes weights.
+Both recipe names resolve to a single source-bound cache entry with or without
+`.weight`. Cache lookup refuses multiple names for the selected head format.
+Export requires the quantized head weight and scale before it writes the serving config.
+The exporter refuses duplicate aliases and uses `ignore` for a head kept at source precision.
+LFM2-MoE always ties its head. DeepSeek V4 and V4.1
+omit the head's quantization config. On Tessera, the pinned producer checks
+the complete tensor inventory. The menu checks the global vocabulary for
+padding and checks the row shard at the assignment's TP degree against the
+pinned runtime contract. Candidate and final allowability use the producer's
+vocabulary-parallel row count for the checkpoint head, including when the
+recipe names a serving alias. The format must match a qualified cell.
+One recipe reader reconciles the container, TP degree, and Tessera scope in
+top-level and reserved metadata. An assignment map in a Pareto v2 envelope
+contains format choices. The reader refuses a nested `__prismaquant__` block.
+Allocator, cache, KL, frontier, and export use these checks.
+Prepriced cost intake applies the same conflict rules to cost provenance.
+Direct allocation uses one TP degree for body and MTP. Frontier publication
+validates the final recipe before it writes files. The v2 resolved assignment
+digest covers serving metadata from both the base and candidate recipes.
+Before ranking or choosing a KL baseline, the frontier requires remeasurement
+for v1 resolved rows without bound serving scope and rows with conflicting scope.
+Comparisons with Tessera scope require scope-bound rows.
+It derives the exact body or head-inclusive
+parameter count from the bound population and bpp scope when the count is
+absent. Only verified PACT receipts and verified campaign controls can use
+the PACT bpp scope. Export and shipcard route census check each selected
+unit against the pinned family TP limit. Route census fill and replay bind either
+GLM manifest head spelling to the `language_model.lm_head` serving owner.
+The head price and serving context must use the same recipe alias.
+Multi-rank receipts must cover each rank in both phases.
 
-The allocator stamps `lm_head_format` and `lm_head_mode = profile_pinned_bf16|fixed|dp` in
-its metadata. In DP mode, `lm_head_format` records the configured policy, not the
-selected rung. The expanded assignment supplies the rung, which can be BF16.
-Exact artifact pricing replaces the head's source span with its selected payload.
-The MTP rebase replaces the separate MTP source storage once.
-
-`quantizable_population` separates the body and admitted head. It records their
-parameter counts and tensor payload bytes. It excludes immutable embeddings,
-unrelated pins, and auxiliary MTP and visual tensors. Body bpp keeps its legacy
-scope. Selectable bpp includes the DP head in both the payload and parameter
-counts. Neither rate uses whole-artifact bytes. The allocator binds the record
-to the assignment. Validation checks that identity before reporting the record.
-The card reads it from the recipe. Tessera plan provenance carries the record
-separately from wire coverage. This disclosure does not admit a head for Tessera export.
-
-`run-pipeline.sh` uses the same resolved policy to expand `COST_FORMATS`, choose
-the head probe/cost census, filter production-cache profile pins, and pass the exporter's
-remaining `--ignore` names. `export_native_compressed` trusts that allocator metadata for
-only the head aliases; an explicit operator `--ignore` remains highest precedence. It matters
-at card scale: on Qwen3.8-27B a BF16 `lm_head` spans 2.543 GB, **20% of a 13.0 GB
-whole-artifact budget**. The approved quantized head is `FP8_E4M3` on the native
-compressed-tensors lane; no token embedding is quantized by this policy. A CB rung on
-`lm_head` still exports cleanly and then **fails at load** — no Gridbook method claims
-`ParallelLMHead` — so a CB artifact must delegate a quantized head to the stock CT path
-(§6.2, §9.2; `allocator.py`, `run-pipeline.sh`, `export_native_compressed.py`).
+Streamed calibration collects a terminal head after the decoder layers.
+Selected pricing copies the terminal head from the resident source or reads
+its single authenticated tensor in a sparse snapshot.
+The allocator requires probe and cost rows for every admitted head. An admitted head enters
+the selectable bpp numerator and denominator once, even when it selects BF16.
+A tied head or a head the lane refuses stays in the fixed source footprint.
+KL validation, frontier selection, and shipcards record
+`body_and_head_assignment_tensor_payload` when the denominator includes the head.
+They record `body_assignment_tensor_payload` for body-only measurements.
+Frontier selection uses the KL result or verified PACT receipt for the
+denominator. It checks counted KL claims against the measured population when
+present. It requires remeasurement when the count cannot identify the scope.
+Comparison rows must have the same scope and parameter count. The selector
+also accepts legacy comparisons in which all counts are absent.
+PACT promotion receipts and uniform controls carry their verified container payload denominator.
+The digest-pinned Wave 2C replay verifies each arm's count against Stage 2 pricing
+and preserves the historical selection bytes.
+Shipcards require positive integer denominators and population counts.
+A fixed head has no count. The card checks each measured count against its
+body or body-plus-head population when that population is available.
+The cache builder checks each requested Tessera head candidate against its
+recorded per-unit context in both render modes. KL validation and export check
+the assigned head context. Tessera export resolves head aliases to the
+checkpoint tensor for planning. It verifies an explicit BF16 head against the
+source header and leaves it out of the quantized plan.
+The non-head profile pin lift remains available for scoped campaigns.
 
 `allocator_solver.py`. Multi-choice knapsack DP over average-bits-per-parameter bins,
 numpy-vectorized (`solve_allocation :427-520`); the baseline per Linear is its cheapest
@@ -29976,7 +29971,7 @@ silently corrupts.
 | Incomplete fused groups → BF16 + `ignore` | `allocator.py:1461`; ignore back-fill `:7643-7700` | the fused loader expects all siblings; a missing `v_proj` breaks the merged Linear |
 | Packed `config_groups` use vLLM **canonical** scheme names | `:7980-7994` | no scheme binds to FusedMoE; `w2_input_global_scale` never registers; `load_weights` KeyError |
 | Multi-format menu must not resolve to `DefaultProfile` | `validate_default_profile_format_menu` `allocator.py:940-967`, called `:1550-1554` | silently produces the fused-coherence bug class above |
-| A fixed quantized output head is independent, measured, and served by the selected native scheme | `allocator --lm-head-format` refuses tied heads, missing probe/cost rows, and unavailable candidates; `fixed_head.remaining_profile_pins` lifts only head aliases; allocator metadata controls export pinning; production rung `FP8_E4M3` | treating the fixed head as a body-DP item corrupts bpp/Δloss accounting; retaining its profile pin silently ships BF16 bytes; treating it as an embedding routes the wrong operation; a CB head has no `ParallelLMHead` method and fails load |
+| The target lane admits the quantized output head | `output_head.py` checks the checkpoint tie and the stock head route. The Tessera menu checks the producer, head geometry, and pinned cells. | A refused head retains its source weights. |
 | Final serving promotion is a no-op | `validate_final_serving_promotion_noop` `allocator.py:1025-1042`, called `:2669` | a late promotion means the DP priced an assignment that is not the one shipped |
 | Passthrough integrity (BF16/FP8_SOURCE only if the source already is) | `allocator_candidates.py:24-27`, `:112-120`; export judges it against the *same* `_scan_source_dtype_manifest` vocabulary (§6.3) | synthesising BF16 from a dequantised FP8 source burns 8 bpp for nothing |
 | A candidate's exact per-unit payload never exceeds its known source-format payload | `_source_bpp_applicability` compares integer byte counts. Scaled owners come from `SOURCE_PASSTHROUGH_CONTRACTS` and use producer payload calculations (`footprint.py:92-96`). Plain tensors use their safetensors dtype width (`source_dtype_payload.py:7`). The allocator records every elimination under `format_applicability.json:source_bpp_legality`. | without the gate, a quality-favoured rung can spend more bytes than the representation it replaces while still appearing in a compression frontier; an unknown source owner could hide the same error behind a guessed bpp |
@@ -30917,7 +30912,7 @@ Routed-expert stacks get `num_experts_per_tok / n_routed_experts` (exact as an
 expectation under the per-layer-uniform expert invariant §6.4 — routing skew changes
 *which* experts are read, not how many bytes); allocator-assigned always-active units
 (`dense`) and always-active tensors the allocator never decided (`held_fixed` — norms,
-biases, routers, a pinned `lm_head`; DSv4's grouped `attn.wo_a`, which the probe prices
+biases, routers, and a lane-refused `lm_head`; DSv4's grouped `attn.wo_a`, which the probe prices
 since the grouped Fisher accumulator landed and which sits here only while no
 assignment covers it) get `1.0`. Both `topk` and `E` are read from the architecture's own config
 declarations and **cross-checked against the tensors' measured stack depth**; an MoE
@@ -32192,7 +32187,7 @@ evidence either way and should be quoted as a range.
 | Activation CPU-residency | tensors from `_LazyActivationCache.get()` are CPU-resident; the matmul silently runs on CPU — no error, no speedup | `.to(device, float32)` explicitly in every batched/sweep path; recurs across export work |
 | In-sample "validation" | selection KL measured on text the surrogates saw | `--calib-skip-first $NSAMPLES` (`run-pipeline.sh:1194-1219`); an audit found this had regressed once already |
 | Metric-era mixing | old harness records measured on wikitext **train** | check `eval_split`/`metric_era` (`validation_harness.py:147-152`) before comparing |
-| Tied embeddings (`tie_word_embeddings`) | the cost stage died on the `lm_head` shard with `NotImplementedError: Cannot copy out of meta tensor` — the checkpoint ships no `lm_head` tensor at all, so the head is a meta alias of `embed_tokens` | `prismaquant/tied_embeddings.py` (landed `d058267`). The head is **materialized** — phase-2's CE backward runs through it, so meta is never acceptable — via transformers' own `get_output_embeddings()`/`get_input_embeddings()`, and **excluded from probe/cost/DP**: a tie means one Parameter, so quantizing the head quantizes the embedding, and probe/cost measure only the head's *output* MSE while the identical perturbation enters every token embedding and thus layer 0 for the whole forward — a cost no surrogate, not even L2 perturbed-X, can observe. There is also nothing to re-encode (no `lm_head.weight` bytes), so `footprint` would either fail to resolve the name or subtract the embedding from the floor while it still ships verbatim. Detection = config declaration AND a source index with no head tensor, never a name guess; a meta head with no declared tie raises immediately. The allocator exclusion (`allocator.py:989-1022`, called `:1465`) also covers probes built before the fix. It ignores `--allow-pinned lm_head` by design — the tie is a property of the checkpoint, not of the serving profile. Gemma4-31B completed probe → cost → allocate → export for the first time on this fix (**enablement, not a quality claim** — unserved, no KL/PPL) |
+| Tied embeddings (`tie_word_embeddings`) | the cost stage died on the `lm_head` shard with `NotImplementedError: Cannot copy out of meta tensor` — the checkpoint ships no `lm_head` tensor at all, so the head is a meta alias of `embed_tokens` | `prismaquant/tied_embeddings.py` (landed `d058267`). The head is **materialized** — phase-2's CE backward runs through it, so meta is never acceptable — via transformers' own `get_output_embeddings()`/`get_input_embeddings()`, and **excluded from probe/cost/DP**: a tie means one Parameter, so quantizing the head quantizes the embedding, and probe/cost measure only the head's *output* MSE while the identical perturbation enters every token embedding and thus layer 0 for the whole forward — a cost no surrogate, not even L2 perturbed-X, can observe. There is also nothing to re-encode (no `lm_head.weight` bytes), so `footprint` would either fail to resolve the name or subtract the embedding from the floor while it still ships verbatim. Detection = config declaration AND a source index with no head tensor, never a name guess; a meta head with no declared tie raises immediately. The allocator exclusion (`allocator.py:989-1022`, called `:1465`) also covers probes built before the fix. The tie is a property of the checkpoint. Gemma4-31B completed probe → cost → allocate → export for the first time on this fix (**enablement, not a quality claim** — unserved, no KL/PPL) |
 | KV-sharing layers (`num_kv_shared_layers > 0`) | phase-3 forwards each layer in isolation and handed the consumer a **detached** K/V, so the storing layer's `k_proj`/`v_proj` Fisher never saw any consumer's contribution — and phase-3 chains each layer's input gradient downward, so the truncation was inherited by every layer *below* the producer too | The KV-cotangent path (`b6ec9cb`): consumers get grad-enabled leaf clones whose `.grad` is the cotangent they contribute, accumulated per storing layer and used to seed that layer's backward alongside its own output cotangent, in one reverse pass (`sensitivity_probe.py:1284-1314`, `:3185-3222`; `incremental_probe.py:1903-2369`). Verified by **exact equivalence** on an fp64 synthetic model — h_trace bit-identical to one end-to-end autograd backward (rel err 0.00e+00) — where the pre-fix protocol under-counts `k_proj` 85.1% and `v_proj` 38.5%. Guard semantics were **inverted, not deleted**: `PRISMAQUANT_ALLOW_KV_SHARED_FISHER` no longer gates KV-sharing models generally; the probe hard-errors only when the path is turned *off* (`PRISMAQUANT_KV_COTANGENT=0`) on a model that needs it, and `PRISMAQUANT_ALLOW_KV_SHARED_FISHER=1` still reproduces a pre-fix probe (`incremental_probe.py:995-1020`). Models without KV sharing are bit-for-bit unaffected either way. **Honest limit:** no real `num_kv_shared_layers > 0` checkpoint has been probed; those percentages are a toy correctness demonstration, not a quality claim |
 | No pytest in the GLM campaign image | The image `localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a0…` (torch 2.13.0+cu130) carries no test tooling: `/usr/bin/python3: No module named pytest`. An in-image GPU tests arm exited 0 because its harness guarded the command with `\|\| echo`, so nothing in the action status showed that no test ran (Tessera #668 A/B, PB `ec986f8c09eeda27`, sparklina; PQ #1526) | An in-image GPU check must fail closed: probe `python -c "import pytest"` first and exit non-zero when it is missing, and never guard the test command with `\|\| echo` or `\|\| true`. Read the pass and skip counts from the log, not the exit status alone. Tests that need the campaign runtime's torch build stay in-image only when the harness fails closed; otherwise run them on a pinned host venv through `pbtest --gpu`, which carries the older torch 2.11. Adding a test layer to a derived image is the alternative; this note does not decide it |
 

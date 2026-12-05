@@ -42,6 +42,9 @@ from .base import ModelProfile
 class Qwen3_5Profile(ModelProfile):
 
     # Detection priority (lower = consulted first): the 3.5/3.6 MoE catch-all.
+    compressed_tensors_head_architectures = frozenset((
+        "Qwen3_5MoeForCausalLM", "Qwen3_5MoeForConditionalGeneration",
+    ))
     priority = 110
 
     #: Exact entrypoints whose checkpoint and vLLM module trees are rooted at

@@ -155,6 +155,7 @@ class CampaignScopeRequest:
     capture_calibration_out: str | None
     calibration_cache: str | None
     family_restriction: Mapping | None
+    tp_degree: int = 1
 
 
 def campaign_scope_request(args) -> CampaignScopeRequest:
@@ -179,6 +180,7 @@ def campaign_scope_request(args) -> CampaignScopeRequest:
         capture_calibration_out=args.capture_calibration_out,
         calibration_cache=args.calibration_cache,
         family_restriction=args.family_restriction,
+        tp_degree=args.tp_degree,
     )
 
 

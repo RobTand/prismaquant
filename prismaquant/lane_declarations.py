@@ -520,6 +520,12 @@ def declared_lane_specs() -> tuple[LaneSpec, ...]:
     return lane_specs_in(_SPEC_DIR)
 
 
+def layer_config_meta_prefixes() -> tuple[str, ...]:
+    """Return the declared prefixes for lane metadata in a layer config."""
+    return tuple(prefix for spec in declared_lane_specs()
+                 for prefix in spec.layer_config_meta_prefixes)
+
+
 def sole_lane_provider(name, found):
     if len(found) > 1:
         raise LookupError(

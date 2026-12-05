@@ -103,13 +103,11 @@ Do not create a bookkeeping issue just to deliver a slice.
    apples KL, bpp, and runtime measurements. Compare against the relevant
    shipped or current baseline using the same calibration set, sequence
    length, layer assignment semantics, and production cache behavior.
-7. **Report bpp over quantizable parameters only.** Bits-per-parameter
-   accounting must exclude immutable BF16 regions that the allocator is not
-   allowed to quantize, including `lm_head` and any profile-pinned model
-   components. Published uniform-NVFP4 and GGUF k-quant comparisons do not
-   average in unquantizable parameters; PrismaQuant reports should follow the
-   same convention. (MXFP8 is de-menued — exact-scale FP8 dominates it — so it
-   is not the comparison to reach for.)
+7. **Report bpp over quantizable parameters only.** Count an untied output
+   head if the target lane admits it, including when the allocator selects
+   BF16. Exclude tied heads, heads the lane refuses, and other immutable
+   model components. Compare published uniform NVFP4 and GGUF k-quants on
+   the same population. Use exact-scale FP8 for the FP8 comparison.
 8. **Reuse local abstractions.** Prefer the existing format registry,
    allocator, production cache, recache, validation harness, and pipeline
    flags. If an abstraction is missing, add it at the shared layer rather

@@ -29,7 +29,7 @@ from prismaquant.layer_config import canonicalize_format
 from prismaquant.serving_profiles import load_serving_profile
 from prismaquant.tessera_lane import allocation_allowability_arguments, allocation_rung_allowability
 from prismaquant.tessera_serving_scope import (
-    add_serving_scope_arguments, scope_provenance, serving_target_from_args,
+    add_serving_scope_arguments, scope_provenance, serving_scope_tp_degree, serving_target_from_args,
     unit_structure_from_profile,
 )
 
@@ -74,8 +74,19 @@ def main() -> int:
             "mtp_selection" in body["__prismaquant__"] or
             any(".layers.45." in name for name in body if name != "__prismaquant__")):
         parser.error("base must be a body-only layer config without MTP selection")
-    if body["__prismaquant__"].get("target_profile") != args.target_profile:
+    body_meta = body["__prismaquant__"]
+    if body_meta.get("target_profile") != args.target_profile:
         parser.error("body target profile differs from MTP serving target")
+    body_scope = body_meta.get("tessera_serving_scope")
+    body_lane = body_meta.get("serving_lane_provenance")
+    if (not isinstance(body_scope, dict) or
+            not isinstance(body_scope.get("by_unit"), dict) or
+            not isinstance(body_lane, dict) or
+            not isinstance(body_lane.get("by_unit"), dict)):
+        parser.error("body has no complete serving scope and route provenance")
+    body_tp = serving_scope_tp_degree(body_scope)
+    if args.mtp_tensor_parallel not in (None, body_tp):
+        parser.error("--mtp-tensor-parallel differs from the body TP degree")
     fixed = json.loads(Path(args.fixed_formats).read_bytes())
     constants = json.loads(Path(args.mtp_serve_constants).read_bytes())
     payload = cost.payload
@@ -92,14 +103,13 @@ def main() -> int:
         fixed_formats=fixed, eligible=_mtp_rung_attestation(target, profile),
         stats=stats, context_by_unit=contexts, target_profile=args.target_profile,
         rung_allowability=allocation_rung_allowability(args), allowability_m=args.mtp_regime,
-        allowability_tensor_parallel=args.mtp_tensor_parallel)
+        allowability_tensor_parallel=body_tp)
     assignment = record.pop("assignment")
     if set(assignment) & set(body):
         parser.error("MTP selection overlaps the body assignment")
     result = dict(body)
     for name, fmt in sorted(assignment.items()):
         result[name] = fr.get_format(fmt).autoround_config()
-    body_meta = body["__prismaquant__"]
     body_assignment = {name: canonicalize_format(value) for name, value
                        in body.items() if name != "__prismaquant__"}
     original_budget = whole_artifact_budget_from_assignment_payload(
@@ -120,17 +130,10 @@ def main() -> int:
     payload_bytes = rebase["total_bytes"]
     complete_assignment = {name: canonicalize_format(value) for name, value
                            in result.items() if name != "__prismaquant__"}
-    body_scope = body_meta.get("tessera_serving_scope")
-    body_lane = body_meta.get("serving_lane_provenance")
-    if (not isinstance(body_scope, dict) or
-            not isinstance(body_scope.get("by_unit"), dict) or
-            not isinstance(body_lane, dict) or
-            not isinstance(body_lane.get("by_unit"), dict)):
-        parser.error("body has no complete serving scope and route provenance")
     body_scope_names = set(body_scope["by_unit"])
     contexts = {name: target.context(unit_structure_from_profile(name, profile))
                 for name in body_scope_names | set(assignment)}
-    combined_scope = scope_provenance(target, contexts)
+    combined_scope = scope_provenance(target, contexts, tp_degree=body_tp)
     if (combined_scope["target"] != body_scope["target"] or
             any(combined_scope["by_unit"][name] != body_scope["by_unit"][name]
                 for name in body_scope_names)):

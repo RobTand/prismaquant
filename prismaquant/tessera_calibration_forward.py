@@ -23,7 +23,8 @@ def capture_activation_statistics(model, targets, tokens, max_rows: int, device,
                          *, want_hessian: bool = False, profile=None,
                          boundary_consumer=None, forward_batch=None, resource_check=None,
                          shared_packed_inputs: bool = False, on_forwards_complete=None,
-                         expected_shared_input_groups=None, row_consumer=None) -> CalibrationStatistics:
+                         expected_shared_input_groups=None, row_consumer=None,
+                         direct_input=False) -> CalibrationStatistics:
     """One model forward per batch, for dense and declared packed projections.
 
     Returns ``(rows, hessians, token_counts, max_abs)``. Counts describe every
@@ -33,6 +34,7 @@ def capture_activation_statistics(model, targets, tokens, max_rows: int, device,
     before/after each output concat and Hessian CPU transfer. A refusal clears
     owned output tensors before propagating; integer row observations remain
     available for diagnostics. The default performs no additional checks.
+    With ``direct_input``, the forward returns the input of the single target.
     ``on_forwards_complete()`` is an optional source-lifecycle boundary after
     every original forward, hook removal and release of local packed weight
     views. It runs before CPU output materialization, within failure cleanup.
@@ -87,6 +89,9 @@ def capture_activation_statistics(model, targets, tokens, max_rows: int, device,
     """
     import torch
 
+    if direct_input and (len(targets) != 1 or forward_batch is None or boundary_consumer is not None):
+        raise ValueError("direct calibration input requires one target and its input forward")
+    forward = model if forward_batch is None else forward_batch
     store: dict[str, list] = {name: [] for name in targets}
     kept: dict[str, int] = {name: 0 for name in targets}
     hess: dict[str, object] = {name: None for name in targets}
@@ -244,7 +249,7 @@ def capture_activation_statistics(model, targets, tokens, max_rows: int, device,
             if not shared_packed_inputs or actual != expected:
                 raise RuntimeError('actual capture input groups differ from memory admission')
         for name in targets:
-            if name not in missing_modules:
+            if not direct_input and name not in missing_modules:
                 handles.append(modules[name].register_forward_pre_hook(make_hook(name)))
         if packed_collector is not None:
             packed_collector.install()
@@ -258,7 +263,10 @@ def capture_activation_statistics(model, targets, tokens, max_rows: int, device,
                     positions = torch.arange(batch.shape[1], dtype=torch.int64)
                     calibration_coordinates = torch.cartesian_prod(sample_ids, positions)
                     sample_offset += batch.shape[0]
-                (model if forward_batch is None else forward_batch)(batch.to(device))
+                if direct_input:
+                    accumulate(targets[0], forward(batch.to(device)))
+                else:
+                    forward(batch.to(device))
     except BaseException as error:
         if shared_packed_inputs or on_forwards_complete is not None:
             store.clear()

@@ -13,11 +13,11 @@ from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_LAX, Json
 from prismaquant.serve_dispatch_table import SCHEMA
 
 _DIGESTS = (
-    "cfb38aa4faf58cc3efff862c4121ce238f4380cfd5aa42a83f2829f1915833e8",
+    "525b77a5275c77b07efa9fd960c7a4524d277ef866c057106bfeb3a8d0bea5dd",
     "a6bcc9e9dc912d661b8e0225ea93bdde484bf5b019ab009713c7987ac02d2cb8",
     "3735ae8eb6ecf8837e168542460da5eb085119614eac16568f57df72acc3edff",
-    "9c50c5c199e50e8e2174bc6138c1a4aca7c1162263a30397f95a00af8d4f7c56",
-    "7d2254ce93999f81d71004d038a5d505ed8b5f04934cfc54525b90fdb8438fca",
+    "1e18a99a4843c7704276321225a1f069875ce71228dc1eada6a42da10333d8b7",
+    "70b1264f58f72724b229e15e181ca2ce61f05ca2b1af34a5783f1028e264da1f",
     "a36a4ef19a7589d288ee296bac98ad144b25e77f93d98d4c585c109708461620",
     "b05cd9a9ba0e839468f6192b365d58c7420c2e04b927b6dbccf3710ef625d72e",
     "ddb79ce1523b959aadfbffd7ede90bdeff56f16774d331ec6a1f18e8bb982cd6",
@@ -25,12 +25,12 @@ _DIGESTS = (
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "d4128392f3d8af8ed571f66a8c9b3ab4b03f7f863902a1dde888bd382c621153",
     "35f273c3c2f9a569b64179acdacb8d1ab7fc2ce8b4a1b62b64fd882d6fc9e081",
-    "7ded9604b88b1986fb0023a0661423f2734dc7c85a98d75fa6e34e37f6624771",
+    "cb593f992de319ddbbeff357f614dfb4daffd50e08508b1a08eb6741bb11d1d8",
     "4a2f0b7ab5ec41ed5054152875ce4ae1c93a7e3910b23cac25cd8741abbb7b5b",
     "fe307a822814b5eb8afe959d1854e4068db8b0b9a0678051e343cc93e41a647e",
     "1680d971f3d3edf5a68da9ec2ba368580d9b0cb9b0731e729052454ef5523f9a",
     "0fd36846a0c21062dbe99bd0368834b7acb4bda0abf51561dfadbd5ca8019bdb",
-    "cf0efcb316c2d0a5722504fea1d4b9cd21daf3890886729fef318b29261f4190",
+    "de731bb552a39cc7593a5bffd9759be9b4d01fc054b65ab93076561d6048799a",
     "45649035a0d679cc447d99bb715ed943f54c70aabb6b8ab3503ac7a79afb31ef",
     "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
     "6b0b49150ffdd527b0508fb768a055f35c083f26d69695763b11043ee791f408",
@@ -54,9 +54,8 @@ _KNEE_VARIANTS = {"knee-empty": {}, "knee-rich": _RICH,
 _TERMINALS = {
     "below-floor": (SystemExit,
                     "[alloc] --target-disk-gb=0.000 is below the floor: the cheapest allocation is "
-                    "0.000GB. Raise the budget, fix lm_head to a smaller measured format "
-                    "(--lm-head-format FP8_E4M3), unpin it for a research DP (--allow-pinned "
-                    "lm_head), or widen the format menu. Selection written to selection.json."),
+                    "0.000GB. Raise the budget or widen the format menu. "
+                    "Selection written to selection.json."),
     "serve-refusal": (SystemExit,
                       "[alloc] every allocation that fits the 1.000GB card misses a hard serving "
                       "constraint (p95_ttft_ms). Policy §1 makes these constraints, not penalties: "

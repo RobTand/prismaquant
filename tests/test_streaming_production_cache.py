@@ -570,3 +570,52 @@ def test_streamed_fill_keeps_one_weight_shard_and_two_scores(tmp_path, monkeypat
     for fmt in (base, t2):
         torch.testing.assert_close(cache.get("proj", fmt), expected, rtol=0, atol=0)
         assert cache.metadata["render_scores"]["records"][f"proj|{fmt}"]["format"] == fmt
+
+
+@pytest.mark.parametrize("render_scope", ["assignment", "format-menu"])
+def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_scope):
+    import json
+
+    from safetensors.torch import save_file
+    from prismaquant.build_production_cache import _cache_head_formats, _cache_recipe_intake, main
+    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next",
+        "vocab_size": 128, "hidden_size": 256, "tie_word_embeddings": False,
+    }))
+    save_file({"lm_head.weight": torch.zeros(128, 256)}, tmp_path / "model.safetensors")
+    scope = {"tp_degree": 2, "target": {
+        "platform": "sm_121", "execution_mode": "eager", "residency": "resident",
+        "runtime_image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
+    }, "by_unit": {}}
+    fmt = "TESSERA_E4M3_K1_R1024"
+    metadata = {"export_container": "tessera", "tessera_serving_scope": scope}
+    path = tmp_path / "allocation.json"
+
+    def head_menu(pareto=False):
+        recipe = ({"schema": "prismaquant.allocator.pareto_assignment.v2", "assignment": {"lm_head": fmt}, **metadata}
+                  if pareto else {"lm_head": fmt, "__prismaquant__": metadata})
+        path.write_text(json.dumps(recipe))
+        assignment, serving = _cache_recipe_intake(path, render_scope)
+        return _cache_head_formats(tmp_path, Glm5NextProfile(), serving, assignment, formats=[fmt])
+
+    with pytest.raises(ValueError, match="missing per-unit serving context"):
+        head_menu()
+    recorded = scope["target"] | {"structure": "dense", "activation_contract": "fp8_per_token_dynamic"}
+    for mismatch in ({"platform": "sm_120"}, {"structure": "routed_moe"},
+                     {"activation_contract": "e4m3_per_row_unfloored_t2"}):
+        scope["by_unit"]["lm_head"] = recorded | mismatch
+        with pytest.raises(ValueError, match="context disagrees"):
+            head_menu()
+    scope["by_unit"]["lm_head"] = recorded
+    assert fmt in head_menu()
+    assert fmt in head_menu(pareto=True)
+    output = tmp_path / "cache.pkl"
+    path.write_text(json.dumps({"lm_head": fmt, "__prismaquant__": metadata | {"tp_degree": 4}}))
+    with pytest.raises(ValueError, match="conflicting Tessera TP degrees"):
+        main(["--model", str(tmp_path), "--output", str(output),
+              "--render-layer-config", str(path), "--render-scope", render_scope])
+    assert not output.exists()
+    scope["tp_degree"] = 4
+    assert head_menu() == frozenset()

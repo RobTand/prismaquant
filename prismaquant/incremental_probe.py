@@ -142,7 +142,7 @@ def build_extended_shard_regexes(
     mtp_prefix = profile.mtp_layer_prefix()
     visual_key = profile.visual_config_key()
     visual_prefix = profile.visual_layer_prefix()
-    lm_head_name = profile.lm_head_name()
+    lm_head_name = profile.live_output_head_name()
 
     regexes: list[str] = []
 
@@ -373,7 +373,7 @@ def build_shard_schedule(
     profile = _detect_profile_for_shards(model_path)
     body_prefix = profile.body_layer_prefix()
     mtp_prefix = profile.mtp_layer_prefix()
-    lm_head_name = profile.lm_head_name()
+    lm_head_name = profile.live_output_head_name()
     sidx = 0
 
     # Body shards (mirror old slice semantics).
@@ -446,20 +446,10 @@ def build_shard_schedule(
         sidx += len(vis_entries)
 
     if include_lm_head:
-        # A tied head (`tie_word_embeddings` declared AND no head tensor
-        # in the index) is an alias of the input embedding: same storage,
-        # no source bytes of its own. It is structurally passthrough-only
-        # — re-encoding it would re-encode the non-quantizable embedding
-        # — so it gets no Fisher row and no cost row. Same shape as the
-        # MTP skip above: config declares it, the index does not have it.
-        from .tied_embeddings import lm_head_is_tied_alias
-        if lm_head_is_tied_alias(model_path, profile=profile):
-            print(f"[shard-schedule] `{lm_head_name}` is a tied alias of the "
-                  "input embedding (config declares tie_word_embeddings and "
-                  "the safetensors index has no head tensor); skipping the "
-                  "lm_head shard — a tied head shares storage with the "
-                  "non-quantizable embedding and is never quantized",
-                  flush=True)
+        from .tied_embeddings import checkpoint_config, config_declares_tied_embeddings
+
+        if config_declares_tied_embeddings(checkpoint_config(model_path)):
+            print(f"[shard-schedule] skipping tied output head {lm_head_name!r}", flush=True)
         else:
             extras.append(ShardEntry(
                 shard_idx=sidx,

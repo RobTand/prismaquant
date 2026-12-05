@@ -187,8 +187,8 @@ def live_weight_map(raw_weight_map: Mapping[str, str], model_dir: str,
     ``raw_weight_map`` is the checkpoint index's ``weight_map``. ``to_live``
     is the profile's ``checkpoint_to_live_name`` at the loader's
     ``multimodal`` setting; a checkpoint name it maps to None is dropped.
-    Shard paths are ``os.path.join(model_dir, shard)``, as the loader opens
-    them.
+    Each live name must have one checkpoint key. Shard paths are
+    ``os.path.join(model_dir, shard)``.
     """
     model_to_shard: dict[str, str] = {}
     model_to_ckpt: dict[str, str] = {}
@@ -196,8 +196,11 @@ def live_weight_map(raw_weight_map: Mapping[str, str], model_dir: str,
         live = to_live(ckpt)
         if live is None:
             continue
+        previous = model_to_ckpt.setdefault(live, ckpt)
+        if previous != ckpt:
+            first, second = sorted((previous, ckpt))
+            raise ValueError(f"checkpoint keys {first!r} and {second!r} map to the same live parameter {live!r}")
         model_to_shard[live] = os.path.join(model_dir, shard)
-        model_to_ckpt[live] = ckpt
     return model_to_shard, model_to_ckpt
 
 

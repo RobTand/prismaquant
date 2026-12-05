@@ -95,6 +95,7 @@ from safetensors.torch import save_file
 from . import io_spans
 from . import name_projection
 from . import nvfp4_activation_contract as _nvfp4_activation_contract
+from .output_head import is_lm_head_name, native_output_head_formats, output_head_aliases
 from prismaquant.source_format_contracts import PASSTHROUGH_SOURCE_REQUIREMENTS
 from prismaquant.allocator_candidates import (
     _scan_source_dtype_manifest,
@@ -236,12 +237,7 @@ def _production_cache_lookup_key(name: str, fmt: str):
         if key is not None:
             return key
     weights = getattr(cache, "weights", {}) or {}
-    for cand_name in name_projection.production_cache_name_candidates(name):
-        for cand_fmt in _production_cache_format_candidates(fmt):
-            key = (cand_name, cand_fmt)
-            if key in weights:
-                return key
-    return None
+    return name_projection.resolve_production_cache_key(name, _production_cache_format_candidates(fmt), weights)
 
 def _production_cache_expected_keys(
     assignment: dict[str, str],
@@ -352,6 +348,14 @@ def _production_cache_scales(cache, *, profile=None) -> dict[str, float]:
 
 
 
+def _native_head_key(assignment: Mapping, profile) -> str | None:
+    keys = [key for alias in sorted(output_head_aliases(profile))
+            for key in (alias, f"{alias}.weight") if key in assignment]
+    if len(keys) > 1:
+        raise ValueError(f"ambiguous output head aliases in recipe: {keys}")
+    return next(iter(keys), None)
+
+
 def _source_weight_shape_for_recipe(
     src_model: str,
     recipe_key: str,
@@ -367,6 +371,8 @@ def _source_weight_shape_for_recipe(
         source_name = profile.source_tensor_name(recipe_key)
         candidates.append(source_name + ".weight")
         candidates.append(profile.source_tensor_name(recipe_key + ".weight"))
+        if is_lm_head_name(recipe_key, profile):
+            candidates.extend(f"{alias}.weight" for alias in sorted(output_head_aliases(profile)))
     if recipe_key.startswith("model."):
         candidates.append(
             "model.language_model." + recipe_key[len("model."):] + ".weight"
@@ -996,15 +1002,7 @@ def _bf16_passthrough_for_assignment(
     profile,
     allocator_meta: Mapping[str, object] | None,
 ) -> set[str]:
-    """Resolve profile pins without undoing an explicit head assignment.
-
-    Old layer configs carry no head metadata and retain the historical profile
-    pin. New allocator configs stamp ``lm_head_mode``: ``fixed`` means the
-    measured ``lm_head_format`` is auxiliary to body bpp, while ``dp`` means
-    ``--allow-pinned lm_head`` selected it. In either case the assignment — not
-    the exporter's default pin — is authoritative for that one head. An
-    explicit ``--ignore`` remains the highest-precedence operator override.
-    """
+    """Read remaining profile pins and historical assignment metadata."""
     if explicit_ignore is not None:
         return {str(name) for name in explicit_ignore}
 
@@ -1016,10 +1014,8 @@ def _bf16_passthrough_for_assignment(
     lift_head = mode == "dp" or (
         mode == "fixed" and _native_render_codec.canonical_export_format(fmt) != "BF16"
     )
-    return set(remaining_profile_pins(
-        profile,
-        fixed_lm_head_quantized=lift_head,
-    ))
+    return {name for name in remaining_profile_pins(profile)
+            if not (lift_head and is_lm_head_name(name, profile))}
 
 
 def _bf16_upgrade_audit(
@@ -2269,6 +2265,7 @@ def _fp8_source_config_overlay(
 
     config_assignment = dict(assignment)
     overrides: set[str] = set()
+    head_key = _native_head_key(assignment, profile)
     # Packed-expert parents in the assignment (e.g.
     # `model.layers.10.mlp.experts.gate_up_proj`) own their per-expert
     # leaves: the packed emit writes those bytes in the allocated format,
@@ -2284,6 +2281,8 @@ def _fp8_source_config_overlay(
         if (_per_expert_leaf.search(recipe_key)
                 and recipe_key.startswith(packed_expert_prefixes)):
             continue
+        if head_key is not None and is_lm_head_name(recipe_key, profile):
+            recipe_key = head_key
         recipe_fmt = config_assignment.get(recipe_key)
         fmt = (
             _native_render_codec.canonical_export_format(recipe_fmt)
@@ -2508,23 +2507,17 @@ def materialize_tensors_streaming(
     # passthrough UNLESS `lm_head` (or similar) is explicitly in the
     # assignment.
     t_head = time.time()
+    head_key = _native_head_key(assignment, profile)
+    head_ignored = any(is_lm_head_name(name, profile) for name in bf16_passthrough)
 
     def _emit_head_param(full_qname: str, param: nn.Parameter):
-        recipe_key = profile.live_to_recipe_name(full_qname)
-        # Recipe keys are module qnames (e.g. "lm_head"), not parameter
-        # qnames ("lm_head.weight"). Strip the trailing `.weight` so the
-        # assignment lookup hits — otherwise head params always fall
-        # through to source-dtype passthrough regardless of what the
-        # allocator chose for them.
-        if recipe_key.endswith(".weight"):
-            recipe_key = recipe_key[:-len(".weight")]
+        recipe_key = profile.live_to_recipe_name(full_qname).removesuffix(".weight")
+        is_output_head = full_qname.endswith(".weight") and is_lm_head_name(recipe_key, profile)
+        if is_output_head and head_key is not None:
+            recipe_key = head_key
         recipe_fmt = assignment.get(recipe_key)
         fmt = recipe_fmt
-        # Respect the passthrough set (e.g. `--ignore lm_head`) even if
-        # the allocator assigned NVFP4/MXFP8_E4M3/MXFP8_E5M2 to this head module. See
-        # the --ignore docstring for why lm_head is passthrough by
-        # default despite vLLM rejecting quantized ParallelLMHead.
-        if recipe_key in bf16_passthrough:
+        if recipe_key in bf16_passthrough or (is_output_head and head_ignored):
             fmt = "BF16"
         if fmt is not None:
             fmt = _native_render_codec.canonical_export_format(fmt)
@@ -2537,24 +2530,17 @@ def materialize_tensors_streaming(
                 f"FP8_SOURCE for these. If a future model ships FP8 "
                 f"head weights, add the passthrough path here.")
         if fmt is not None and fmt != "BF16":
-            joint = None
             compressed = _pack_production_cached_2d(
-                recipe_key,
-                recipe_fmt if recipe_fmt is not None else fmt,
-                nvfp4_global_real_override=joint,
-                device=device,
+                recipe_key, recipe_fmt, nvfp4_global_real_override=None, device=device,
             )
             if compressed is None:
                 compressed = _native_render_codec.quantize_2d(
                     param.detach().float(), fmt,
-                    nvfp4_global_real_override=joint,
+                    nvfp4_global_real_override=None,
                     linear_name=recipe_key,
                  cached_activations=(_CACHED_ACTIVATIONS.get(recipe_key) if _CACHED_ACTIVATIONS is not None else None), input_global_scale_override=_native_render_codec.resolve_nvfp4_input_global_scale(target=recipe_key, calibrated_scales=_INPUT_GLOBAL_SCALES), levers=_export_render_options())
             for suffix, t in compressed.items():
-                base_name = (full_qname[:-len(".weight")]
-                             if full_qname.endswith(".weight")
-                             else full_qname)
-                out_key = _compressed_tensor_key(base_name, suffix)
+                out_key = _compressed_tensor_key(full_qname.removesuffix(".weight"), suffix)
                 out[out_key] = t.cpu()
             hist[("head", fmt)] += 1
         else:
@@ -2563,11 +2549,13 @@ def materialize_tensors_streaming(
             hist[("head_passthrough", label)] += 1
 
     for name, p in model.named_parameters():
-        if p.is_meta:
-            continue  # only head/embed/norm/lm_head resident here
-        if name.startswith(layers_prefix):
-            continue
-        _emit_head_param(name, p)
+        if not p.is_meta and not name.startswith(layers_prefix):
+            _emit_head_param(name, p)
+
+    if layer_range is None and head_key is not None and not head_ignored and assignment[head_key] != "BF16":
+        head_name = profile.live_output_head_name()
+        if not {f"{head_name}.weight", f"{head_name}.weight_scale"} <= out.keys():
+            raise ValueError(f"quantized output head {head_key} did not emit its weight and scale")
 
     for mod_name, mod in model.named_modules():
         non_persistent = getattr(mod, "_non_persistent_buffers_set", set())
@@ -3799,15 +3787,22 @@ def build_quantization_config(
     from .model_profiles import DefaultProfile
     profile = profile or DefaultProfile()
 
+    head_key = _native_head_key(assignment, profile)
+    head_aliases = output_head_aliases(profile)
+    head_checkpoint_name = getattr(profile, "lm_head_name", lambda: "lm_head")()
+    head_name = profile.to_vllm_internal_name(head_checkpoint_name)
+
+    def config_name(name: str) -> str:
+        return head_name if name.removesuffix(".weight") in head_aliases else profile.to_vllm_internal_name(name)
+
     by_fmt: dict[str, list[str]] = {}
-    ignore: list[str] = []
-    for n in bf16_passthrough:
-        ignore.append(profile.to_vllm_internal_name(n))
-    for n in extra_ignore:
-        ignore.append(profile.to_vllm_internal_name(n))
+    ignore = [config_name(name) for name in bf16_passthrough]
+    head_ignored = head_name in ignore
     for name, fmt in sorted(assignment.items()):
         fmt = _native_render_codec.canonical_export_format(fmt)
-        vllm_name = profile.to_vllm_internal_name(name)
+        vllm_name = config_name(name)
+        if name in bf16_passthrough or (name == head_key and head_ignored):
+            fmt = "BF16"
         if fmt == "FP8_SOURCE" and profile.runtime_loads_source_fp8(name):
             # The pinned runtime dequantizes these modules itself at load
             # (source-style keys, module built without a quant config), so
@@ -3831,6 +3826,7 @@ def build_quantization_config(
             continue
         by_fmt.setdefault(fmt, []).append(vllm_name)
 
+    ignore.extend(map(config_name, extra_ignore))
     # Fill in fused-sibling members that exist in the serving model
     # but weren't in the probe assignment — e.g. Gemma 4's
     # full_attention layers have no v_proj on disk, so the probe
@@ -4162,6 +4158,7 @@ def build_quantization_config(
     if not by_fmt:
         return {}
 
+    targeted = {name for names in by_fmt.values() for name in names}
     sizes = {k: len(v) for k, v in by_fmt.items()}
     catchall = max(sizes, key=sizes.get) if sizes else None
     config_groups = {}
@@ -4224,7 +4221,7 @@ def build_quantization_config(
         "quant_method": "compressed-tensors",
         "format": "mixed-precision",
         "config_groups": config_groups,
-        "ignore": sorted(set(ignore)),
+        "ignore": sorted(set(ignore) - targeted),
         "quantization_status": "compressed",
     }
 
@@ -4303,6 +4300,8 @@ def compute_extra_ignore(
     """
     extra_ignore: list[str] = []
     seen_recipe = set(assignment)
+    if _native_head_key(assignment, profile) is not None:
+        seen_recipe.update(output_head_aliases(profile))
     for ckpt_key, shape in source_shape_iter:
         if not ckpt_key.endswith(".weight"):
             continue
@@ -4730,14 +4729,7 @@ def _main_impl(argv: Sequence[str] | None = None):
                     help="Accelerate disk-offload folder (defaults to "
                          "sibling of output).")
     ap.add_argument("--ignore", nargs="*", default=None,
-                    help="Module qnames to keep at bf16 even if the "
-                         "allocator assigned another format. Default: the "
-                         "active model profile's pinned_names (typically "
-                         "lm_head/head for current vLLM serving targets), "
-                         "except when allocator metadata explicitly stamps "
-                         "a fixed or DP-unpinned lm_head assignment. "
-                         "Pass --ignore with no values to disable profile "
-                         "pinning for a runtime that supports quantized heads.")
+                    help="Module qnames to keep at source precision. Defaults to profile pins.")
     ap.add_argument("--activation-cache-dir", default=None,
                     help="Probe's activation cache directory. When "
                          "supplied, per-Linear input_global_scale is "
@@ -4859,6 +4851,7 @@ def _main_impl(argv: Sequence[str] | None = None):
     with open(args.layer_config) as _lc_for_cache:
         _layer_config_payload_for_cache = json.load(_lc_for_cache)
     validate_layer_config_payload(_layer_config_payload_for_cache, args.layer_config)
+    _native_head_key(_layer_config_payload_for_cache, profile)
     from .research_cost_acceptance import enforce_research_export_acknowledgement
     enforce_research_export_acknowledgement(
         _layer_config_payload_for_cache,
@@ -5061,9 +5054,7 @@ def _main_impl(argv: Sequence[str] | None = None):
                   f"{len(scales)}/{len(_recipe_names)} Linears from "
                   f"{cache_dir}", flush=True)
 
-    with open(args.layer_config) as f:
-        raw_recipe = json.load(f)
-    validate_layer_config_payload(raw_recipe, args.layer_config)
+    raw_recipe = _layer_config_payload_for_cache
     _allocator_meta = _layer_config_metadata(raw_recipe)
     if _allocator_meta.get("target_profile"):
         _ALLOCATOR_TARGET_PROFILE = str(_allocator_meta["target_profile"])
@@ -5092,6 +5083,12 @@ def _main_impl(argv: Sequence[str] | None = None):
         profile,
         _allocator_meta,
     )
+    head_key = _native_head_key(assignment, profile)
+    if head_key is not None and assignment[head_key] != "BF16":
+        if any(is_lm_head_name(name, profile) for name in bf16_passthrough):
+            bf16_passthrough.add(head_key)
+        elif assignment[head_key] not in native_output_head_formats(args.model, profile):
+            raise ValueError(f"output head has no compressed-tensors serving route: {head_key}={assignment[head_key]}")
     config_assignment, config_bf16_passthrough, fp8_source_overrides = (
         _fp8_source_config_overlay(
             args.model,

@@ -484,23 +484,10 @@ def tessera_tp_world_attested(
     return _tp_world(spec, tp, _tensor_parallel_facts())
 
 
-def _tp_world(spec: TesseraFamily, tp: int,
-              facts: _TensorParallelFacts) -> tuple[bool, str]:
-    if facts.limits is None:
-        return False, f"tp_unattested: {facts.refusal}"
-    declared = facts.limits.get(spec.name)
-    if declared is None:
-        return False, (
-            f"tp_unattested: the pinned contract's closed-world tensor_parallel "
-            f"block does not list {spec.name}"
-        )
-    if tp > int(declared):
-        return False, (
-            f"tp{tp}_unattested: the pinned contract attests {spec.name} up to "
-            f"world size {int(declared)}; no world_size_receipt covers "
-            f"{spec.name} at world size {tp}"
-        )
-    return True, ""
+def _tp_world(spec: TesseraFamily, tp: int, facts: _TensorParallelFacts) -> tuple[bool, str]:
+    from .tessera_runtime_contract import tp_world_admission
+
+    return tp_world_admission(spec.name, tp, facts.limits, refusal=facts.refusal)
 
 
 def check_tessera_activation_agreement(name, route, cell_contracts) -> None:
@@ -620,6 +607,52 @@ def snapshot_rung_admission(name: str, snapshot, *, serving_context=None):
             "the pinned commit/contract digest, so no rung is producer-eligible",
             cells=verdict.cells, rate_q256=verdict.rate_q256)
     return verdict
+
+
+def tessera_output_head_formats(model_path, profile, context, *,
+                                tensor_parallel=1) -> frozenset[str]:
+    """Intersect the pinned producer's head surface with native dense cells."""
+    from pathlib import Path
+    from .tessera_runtime_contract import installed_runtime_snapshot
+    from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
+
+    if model_path is None or context is None or profile.name != "glm5_next" or context.structure != "dense":
+        return frozenset()
+    try:
+        snapshot = installed_runtime_snapshot()
+        snapshot.require_exact_pin()
+        from tessera import export_serving as producer
+        from tessera.serving_parts import source_inventory
+        from tessera.vocab_geometry import vocab_parallel_rows
+
+        source = Path(model_path)
+        source_inventory(source)
+        head = profile.lm_head_name() + ".weight"
+        _, shapes, _, _ = producer.quantizable(source, selected=(head,))
+        rows, cols = shapes[head]
+        per_rank = vocab_parallel_rows(rows, tensor_parallel)
+    except (AttributeError, ImportError, KeyError, OSError, SystemExit,
+            TesseraServingRuntimePinError, ValueError):
+        return frozenset()
+
+    if per_rank * tensor_parallel != rows:
+        return frozenset()
+    tp_facts = _tensor_parallel_facts(snapshot) if tensor_parallel > 1 else None
+    admitted = set()
+    for name in contract_attested_rung_names(snapshot):
+        parsed = parse_tessera_format_name(name)
+        if parsed is None:
+            continue
+        family, rung = parsed
+        grid = producer.grid_for(f"{family.base}x{family.arity}" if family.arity > 1 else family.base)
+        # The pinned producer's head plan accepts the FP8 wire family.
+        if (producer.family_for(grid) == producer.FP8
+                and snapshot_rung_admission(name, snapshot, serving_context=context).admitted
+                and _tp_legal(family, rung, (rows, cols), tp_degree=tensor_parallel,
+                              parallel_kind=PARALLEL_COLUMN, require_attested_world=True,
+                              unit=head, structure=context.structure, tp_facts=tp_facts)[0]):
+            admitted.add(name)
+    return frozenset(admitted | {"BF16"}) if admitted else frozenset()
 
 
 def _admission_runtime():
@@ -1369,7 +1402,7 @@ def expand_tessera_menu(
     return out
 
 
-def contract_attested_rung_names() -> tuple[str, ...]:
+def contract_attested_rung_names(snapshot=None) -> tuple[str, ...]:
     """Every rung name the pinned contract attests, in its own spelling.
 
     DERIVED, never typed (principle 14): each published format row carries the
@@ -1390,7 +1423,7 @@ def contract_attested_rung_names() -> tuple[str, ...]:
     """
     from .tessera_runtime_contract import installed_runtime_snapshot
 
-    formats = installed_runtime_snapshot().published_formats
+    formats = (snapshot or installed_runtime_snapshot()).published_formats
     names: list[str] = []
     for entry in (formats or {}).values():
         pattern = str(entry.get("name_pattern", ""))

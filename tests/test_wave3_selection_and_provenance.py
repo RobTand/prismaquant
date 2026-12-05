@@ -20,6 +20,7 @@ import pytest
 from prismaquant import select_validated_frontier as svf
 from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import (
+    BODY_ASSIGNMENT_BPP_SCOPE,
     LAYER_CONFIG_META_KEY,
     canonicalize_assignment,
     layer_config_metadata,
@@ -47,6 +48,7 @@ def _rows(tmp_path, spec):
             "assignment": assignment,
         }))
         out.append({"label": label, "path": str(path), "bpp": bpp, "kl": kl,
+                    "bpp_scope": BODY_ASSIGNMENT_BPP_SCOPE,
                     "assignment_sha256": assignment_serialization_sha256(assignment)})
     return out
 

@@ -19,7 +19,7 @@ from prismaquant.validate_assignments_kl import (
 
 class _Profile:
     def is_pinned_name(self, name):
-        return name == "lm_head"
+        return name == "model.layers.0.mlp.router"
 
     def source_passthrough_prefixes(self):
         return ("mtp.", "model.visual.")
@@ -82,7 +82,7 @@ def test_complete_body_reports_every_mutable_parameter():
 
 def test_explicit_fixed_and_auxiliary_entries_need_no_body_stats():
     model = _TwoLinears()
-    assignment = {"small.weight": "NVFP4", "lm_head": "BF16",
+    assignment = {"small.weight": "NVFP4", "model.layers.0.mlp.router": "BF16",
                   "mtp.fc": "BF16", "model.visual.proj": "NVFP4"}
     details = _assignment_bpp_details(
         {"small.weight": _stats(model)["small.weight"]}, assignment, _specs(), profile=_Profile())
@@ -92,26 +92,26 @@ def test_explicit_fixed_and_auxiliary_entries_need_no_body_stats():
 
 @pytest.mark.parametrize("known_fixed_stats", [False, True], ids=["absent-stats", "present-stats"])
 def test_all_explicitly_exempt_scopes_keep_zero_body_bpp(known_fixed_stats):
-    assignment = {"lm_head": "BF16", "mtp.fc": "BF16",
+    assignment = {"model.layers.0.mlp.router": "BF16", "mtp.fc": "BF16",
                   "model.visual.proj": "NVFP4"}
     stats = ({name: {"n_params": 32 * 32, "in_features": 32, "out_features": 32}
               for name in assignment} if known_fixed_stats else {})
 
     details = _assignment_bpp_details(stats, assignment, _specs(), profile=_Profile())
 
-    assert details == {"bpp": 0.0, "quantizable_entries": 0,
+    assert details == {"bpp": 0.0, "quantizable_entries": 0, "scope": "body_assignment_tensor_payload",
                        "excluded_entries": len(stats), "quantizable_params": 0}
 
 
 def test_empty_assignment_has_no_required_body_population():
     assert _assignment_bpp_details({}, {}, _specs(), profile=_Profile()) == {
-        "bpp": 0.0, "quantizable_entries": 0,
+        "bpp": 0.0, "quantizable_entries": 0, "scope": "body_assignment_tensor_payload",
         "excluded_entries": 0, "quantizable_params": 0,
     }
 
 
 def test_missing_body_diagnostic_uses_scope_before_stats_filtering():
-    assignment = {"lm_head": "BF16", "mtp.fc": "BF16",
+    assignment = {"model.layers.0.mlp.router": "BF16", "mtp.fc": "BF16",
                   "model.visual.proj": "NVFP4", "large.weight": "BF16"}
 
     with pytest.raises(ValueError, match="frontier candidate") as error:
@@ -120,7 +120,7 @@ def test_missing_body_diagnostic_uses_scope_before_stats_filtering():
 
     message = str(error.value)
     assert "1 mutable assigned" in message and "large.weight" in message
-    assert "lm_head" not in message and "mtp.fc" not in message
+    assert "model.layers.0.mlp.router" not in message and "mtp.fc" not in message
     assert "model.visual.proj" not in message
     assert "Rebuild the probe stats" in message
 

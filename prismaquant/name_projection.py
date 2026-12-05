@@ -75,7 +75,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Container, Iterable, Sequence
 
 __all__ = [
     "CHECKPOINT",
@@ -169,18 +169,46 @@ def strip_weight_leaf(tensor_name: str) -> str:
     return name[: -len(".weight")] if name.endswith(".weight") else name
 
 
+_OUTPUT_HEAD_CACHE_UNITS = ("lm_head", "language_model.lm_head")
+
+
 def production_cache_name_candidates(name: str) -> tuple[str, ...]:
     """Ordered compatibility spellings for rendered-weight cache lookup.
 
     Leaf removal and the historical multimodal prefix projection each apply
     to the original name; combining them would admit an additional cache key.
+    The output head aliases represent one unit in either spelling.
     """
     names = [name]
-    if name.endswith(".weight"):
-        names.append(strip_weight_leaf(name))
-    if name.startswith("model.language_model."):
+    unit = strip_weight_leaf(name)
+    if unit != name:
+        names.append(unit)
+    if unit in _OUTPUT_HEAD_CACHE_UNITS:
+        for spelling in _OUTPUT_HEAD_CACHE_UNITS:
+            names.extend((spelling, spelling + ".weight"))
+    elif name.startswith("model.language_model."):
         names.append("model." + name[len("model.language_model."):])
     return tuple(dict.fromkeys(names))
+
+
+def resolve_production_cache_key(
+    name: str, formats: Sequence[str], keys: Container[tuple[str, str]],
+) -> tuple[str, str] | None:
+    """Find a cache entry and refuse multiple names for one output head."""
+    candidates = production_cache_name_candidates(name)
+    is_head = strip_weight_leaf(name) in _OUTPUT_HEAD_CACHE_UNITS
+    match = None
+    for spelling in candidates:
+        for fmt in formats:
+            key = (spelling, fmt)
+            if key in keys:
+                if not is_head:
+                    return key
+                if match is not None:
+                    raise ValueError(f"ambiguous output head cache entries: {match!r} and {key!r}")
+                match = key
+                break
+    return match
 
 
 def _default_expert_parent_for_projection(projection_name: str) -> str | None:

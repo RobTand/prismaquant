@@ -14,6 +14,7 @@ from prismaquant.layer_streaming import (
     _compute_attention_mask,
     _compute_position_embeddings,
     _get_final_norm,
+    _read_layer_to_device,
 )
 
 
@@ -167,9 +168,12 @@ class StreamedCausalLM:
         projected = {member.qname: member for member in
                      profile_declared_packed_expert_projections(self.model, self.profile)}
         shapes = self.selected_weight_specs(names)
-        layers = {}
+        layers, terminal = {}, []
         for name in sorted(names):
-            layers.setdefault(self.layer_index_for_qname(name), []).append(name)
+            if not name.startswith(self.layers_prefix) and name == self.profile.live_output_head_name():
+                terminal.append(name)
+            else:
+                layers.setdefault(self.layer_index_for_qname(name), []).append(name)
         required = sum(shape[2] for shape in shapes.values())
         if required > max_resident_bytes:
             raise RuntimeError("selected source weights exceed their resident byte budget")
@@ -197,6 +201,32 @@ class StreamedCausalLM:
         window = max(1, self.prefetch_lookahead if slots is None
                      else min(self.prefetch_lookahead, slots - 1))
         weights, records = {}, []
+
+        def copy_weight(name, value):
+            shape, dtype, nbytes = shapes[name]
+            if value.is_meta or tuple(value.shape) != shape or value.dtype != dtype:
+                raise RuntimeError(f"selected source has wrong resident tensor: {name}")
+            if resource_check is not None:
+                # Where this copy lands decides whose budget it is:
+                # the ``host`` arm materializes on the CPU, and the
+                # other arm clones the resident tensor on whatever
+                # device it already lives on. Charging a device
+                # clone to the cgroup cap is the same conflation as
+                # the capture path's, one call site over.
+                reserve_allocation(
+                    resource_check,
+                    f"before_selected_source_copy:{name}",
+                    cpu_bytes=nbytes if host else 0,
+                    device_bytes=0 if host else nbytes)
+            if host:
+                copy = torch.empty(shape, dtype=dtype, device="cpu")
+                copy.copy_(value.detach())
+                weights[name] = copy
+                del copy
+            else:
+                weights[name] = value.detach().clone(
+                    memory_format=torch.contiguous_format)
+
         for layer in ordered[:window]:
             self.context.schedule_prefetch(layer)
         for index, layer in enumerate(ordered):
@@ -212,29 +242,7 @@ class StreamedCausalLM:
                 with torch.no_grad():
                     for name in layers[layer]:
                         value = live[name].weight if name in live else modules[name].weight
-                        shape, dtype, nbytes = shapes[name]
-                        if value.is_meta or tuple(value.shape) != shape or value.dtype != dtype:
-                            raise RuntimeError(f"selected source has wrong resident tensor: {name}")
-                        if resource_check is not None:
-                            # Where this copy lands decides whose budget it is:
-                            # the ``host`` arm materializes on the CPU, and the
-                            # other arm clones the resident tensor on whatever
-                            # device it already lives on. Charging a device
-                            # clone to the cgroup cap is the same conflation as
-                            # the capture path's, one call site over.
-                            reserve_allocation(
-                                resource_check,
-                                f"before_selected_source_copy:{name}",
-                                cpu_bytes=nbytes if host else 0,
-                                device_bytes=0 if host else nbytes)
-                        if host:
-                            copy = torch.empty(shape, dtype=dtype, device="cpu")
-                            copy.copy_(value.detach())
-                            weights[name] = copy
-                            del copy
-                        else:
-                            weights[name] = value.detach().clone(
-                                memory_format=torch.contiguous_format)
+                        copy_weight(name, value)
                         del value
                 if self.device.type == "cuda":
                     torch.cuda.synchronize(self.device)
@@ -244,12 +252,31 @@ class StreamedCausalLM:
             records.append(dict(layer=layer, units=layers[layer], source=source))
             if resource_check is not None:
                 resource_check(f"after_selected_source_release:{layer}")
+        # The whole-layer context already owns the terminal head. The sparse
+        # context reads its single authenticated tensor after releasing the layers.
+        for name in terminal:
+            value = modules[name].weight
+            if snapshot_only:
+                key = name + ".weight"
+                if resource_check is not None:
+                    nbytes = shapes[name][2]
+                    reserve_allocation(resource_check, f"before_selected_terminal_read:{name}",
+                                       cpu_bytes=nbytes if self.device.type == "cpu" else 0,
+                                       device_bytes=nbytes if self.device.type == "cuda" else 0)
+                value = _read_layer_to_device(key, {key: self.context.weight_shard[key]},
+                    {key: self.context.weight_ckpt[key]}, self.dtype, self.device,
+                    buffer_dtypes=self.context.buffer_dtypes,
+                    source_authentication=self.context.source_authentication)[key]
+            with torch.no_grad():
+                copy_weight(name, value)
+            del value
         return weights, dict(schema="prismaquant.selected_source_weights.v1",
             units=sorted(weights), layers=records, resident_bytes=required,
+            **({"terminal_units": terminal} if terminal else {}),
             source_forward_count=0, packed_parent_storage_retained=False,
             **({'source_snapshot_policy': 'selected-tensors-v1',
                 'source_tensor_keys': list(self.context._snapshot_source_keys),
-                'nonbody_materialized': False} if snapshot_only else {}))
+                'nonbody_materialized': bool(terminal)} if snapshot_only else {}))
 
     def observe_source_waits(self, sink):
         """Scope source-delivery observation through the existing residency owner."""
@@ -462,7 +489,7 @@ class StreamedCausalLM:
     def visit_layer_batches(self, input_batches, visitor, *, output_consumer=None,
                             boundary_storage=None, source_phase=None, forward_recovery=None,
                             batch_offset=0, start=None, stop_layer=None,
-                            boundary_consumer=None):
+                            boundary_consumer=None, tail_visitor=None):
         """Visit one resident source layer over the original ordered batches.
 
         The original visitor retains one current hidden tensor per batch. With
@@ -477,7 +504,8 @@ class StreamedCausalLM:
         on the in-memory path: ``start`` supplies each batch's hidden at its
         boundary, in the dtype it was stored in, and ``boundary_consumer(index,
         hidden)`` receives each batch's hidden after the last visited layer.
-        Nothing at or past ``stop_layer`` is read.
+        The optional tail visitor captures the resident output head after
+        the last decoder layer on the in-memory path.
         """
         if self._pinned_layer is not None:
             raise RuntimeError("layer-batch traversal cannot start with a pinned layer")
@@ -495,6 +523,9 @@ class StreamedCausalLM:
                              "and a frontier starts past layer 0")
         if output_consumer is not None and stop != self.num_layers:
             raise ValueError("tail logits need the last layer; a stopped traversal has none")
+        if tail_visitor is not None and (exact or stop != self.num_layers
+                                        or output_consumer is not None or boundary_consumer is not None):
+            raise ValueError("tail visitor needs exclusive use of the final in-memory boundary")
         bounded = stop != self.num_layers or start is not None
         if start is not None:
             from .joint_forward_resume import require_stateless_profile
@@ -716,6 +747,20 @@ class StreamedCausalLM:
                                 output_consumer(index, checked(self.tail_logits, batch, hidden))
                                 del hidden, cpu_hidden
                     return batches
+                if tail_visitor is not None:
+                    remaining = iter(states)
+
+                    def forward_tail(input_ids):
+                        state = next(remaining, None)
+                        if state is None or not torch.equal(input_ids.to(state[0].device), state[0]):
+                            raise RuntimeError("tail visitor changed calibration batch order or tokens")
+                        hidden = state[1]
+                        state[1] = None
+                        return self.tail_head_input(hidden)
+
+                    tail_visitor(None, forward_tail)
+                    if next(remaining, None) is not None:
+                        raise RuntimeError("tail visitor omitted calibration batches")
                 if output_consumer is not None:
                     for index, (ids, hidden, _pass_state) in enumerate(states):
                         _ids, positions, initial, embeddings, mask = self._prepare(ids)

@@ -22,20 +22,14 @@ is (shape, format) legal on this profile,    ``allocator_candidates.check_format
 including passthrough-source integrity
 what dtype is each source tensor             ``allocator_candidates._scan_source_dtype_manifest``
 which fused groups are incomplete            ``decision_units.incomplete_fused_group_members``
-is the LM head a tied alias of the embedding ``tied_embeddings.lm_head_is_tied_alias``
+does the stock lane admit the output head   ``output_head.native_output_head_formats``
 which serving profile applies                ``serving_profiles.resolve_target_profile``
 ===========================================  ==========================================
 
-**Exceptions land exactly where the allocator lands them.** Profile-pinned
-names (``lm_head`` / ``embed_tokens``), a tied LM head, and the present members
-of an INCOMPLETE fused-sibling group are *omitted* from the assignment — which
-is precisely what makes export keep them as BF16 passthrough and put them on
-the ignore list (``allocator.py`` ``incomplete_fused_group_dp_exclusions`` /
-``tied_lm_head_dp_exclusions``: excluded names are dropped from the DP and
-therefore absent from ``layer_config``). A unit the requested format cannot
-legally take is DEMOTED whole to ``--fallback-format`` (default ``BF16``, itself
-legality-checked, so a non-bf16 source can never be handed a synthesized BF16);
-if the fallback is illegal too, the unit is omitted.
+Omit profile pins, tied or lane-refused heads, and incomplete fused groups.
+Apply ``--fallback-format`` to a whole unit if its requested format is illegal.
+The default fallback is BF16. An admitted head remains part of the uniform
+control's parameter count when the fallback is BF16.
 
 Usage::
 
@@ -68,7 +62,7 @@ from prismaquant.layer_config import (
     strip_weight,
 )
 from prismaquant.schemas import validate_layer_config_payload
-from prismaquant.serving_profiles import resolve_target_profile
+from prismaquant.serving_profiles import load_serving_profile, resolve_target_profile
 
 META_SCHEMA = "prismaquant.layer_config_meta.v1"
 
@@ -124,6 +118,7 @@ def build_uniform_assignment(
     source_kinds: Mapping[str, str] | None = None,
     fallback_format: str | None = "BF16",
     tied_head_names: Iterable[str] = (),
+    head_formats: frozenset[str] | None = None,
 ) -> UniformAssignment:
     """Assign ``fmt`` to every quantizable unit of ``graph`` that can take it.
 
@@ -144,6 +139,8 @@ def build_uniform_assignment(
         resolved_formats[1].name if fallback_format else None
     )
     kinds = dict(source_kinds or {})
+    from prismaquant.output_head import is_lm_head_name
+
     tied = {strip_weight(str(n)) for n in tied_head_names}
 
     quantizable = {t.recipe_name: strip_weight(t.recipe_name)
@@ -178,10 +175,14 @@ def build_uniform_assignment(
                 excluded[qnames[m]] = structural.get(m, f"unit_{reason}")
             continue
 
+        head = any(is_lm_head_name(qname, profile) for qname in qnames.values())
+        if head and head_formats == frozenset():
+            excluded.update(dict.fromkeys(qnames.values(), "output_head_route"))
+            continue
         chosen: str | None = None
         detail = ""
         for candidate in (fmt_name, fallback_name):
-            if candidate is None:
+            if candidate is None or (head and head_formats is not None and candidate not in head_formats):
                 continue
             verdicts = {
                 m: check_format_applicability(
@@ -389,7 +390,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     from prismaquant.model_profiles.registry import detect_profile
-    from prismaquant.tied_embeddings import lm_head_is_tied_alias
+    from prismaquant.output_head import (
+        checkpoint_config, config_declares_tied_embeddings, is_lm_head_name,
+        native_output_head_formats, output_head_shares_storage,
+    )
 
     profile = detect_profile(args.model)
     target_profile = resolve_target_profile(
@@ -401,14 +405,13 @@ def main(argv: list[str] | None = None) -> int:
     graph = profile.build_model_graph(model)
     source_kinds = _scan_source_dtype_manifest(args.model, profile)
 
-    tied_head: list[str] = []
-    if lm_head_is_tied_alias(args.model, profile=profile):
-        head = profile.lm_head_name()
-        tied_head = [strip_weight(t.recipe_name) for t in graph.tensors
-                     if strip_weight(t.recipe_name) == head
-                     or strip_weight(t.recipe_name).endswith("." + head)]
-        print(f"[uniform] tied LM head excluded (shares storage with the "
-              f"input embedding): {tied_head}")
+    tied_head = [
+        strip_weight(t.recipe_name) for t in graph.tensors if is_lm_head_name(t.recipe_name, profile)
+    ] if (config_declares_tied_embeddings(checkpoint_config(args.model))
+          or output_head_shares_storage(model)) else []
+    head_formats = native_output_head_formats(args.model, profile)
+    if getattr(load_serving_profile(target_profile).export_lane, "id", None) != "compressed_tensors":
+        head_formats = frozenset()
 
     result = build_uniform_assignment(
         graph,
@@ -418,6 +421,7 @@ def main(argv: list[str] | None = None) -> int:
         source_kinds=source_kinds,
         fallback_format=args.fallback_format or None,
         tied_head_names=tied_head,
+        head_formats=head_formats,
     )
     assert_assignment_legal(
         result.assignment, graph,
