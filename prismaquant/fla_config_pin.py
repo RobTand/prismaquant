@@ -10,6 +10,7 @@ fla_config_identity() records it as data.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
@@ -41,8 +42,21 @@ def _triton_minor(version: str | None) -> tuple[int, int] | None:
     return int(parts[0]), int(parts[1])
 
 
+_REQUIRED_CONFIG_KEYS = frozenset(("kwargs", "num_warps", "num_stages", "num_ctas"))
+
+
+def triton_importable() -> bool:
+    """Return True if Triton is loaded or discoverable on sys.path."""
+    if "triton" in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec("triton") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def installed_triton_version() -> str | None:
-    """Return the installed Triton version string without importing triton if unloaded."""
+    """Return the installed Triton version string, falling back to import if dist-info is absent."""
     triton = sys.modules.get("triton")
     if triton is not None:
         version = getattr(triton, "__version__", None)
@@ -51,7 +65,40 @@ def installed_triton_version() -> str | None:
     try:
         return importlib.metadata.version("triton")
     except importlib.metadata.PackageNotFoundError:
-        return None
+        pass
+    if triton is None and triton_importable():
+        try:
+            loaded = importlib.import_module("triton")
+        except ModuleNotFoundError:
+            return None
+        version = getattr(loaded, "__version__", None)
+        if isinstance(version, str) and version:
+            return version
+    return None
+
+
+def _valid_pin_file(path: Path, target_minor: tuple[int, int]) -> int:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict) or data.get("kernel_name") != path.stem:
+        return 0
+    if _triton_minor(data.get("triton_version")) != target_minor:
+        return 0
+    entries = data.get("autotune_entries")
+    if not isinstance(entries, dict) or not entries:
+        return 0
+    for key_hash, entry in entries.items():
+        if not isinstance(entry, dict) or "autotune_key" not in entry:
+            return 0
+        cfg = entry.get("config")
+        if not isinstance(cfg, dict) or not (_REQUIRED_CONFIG_KEYS <= cfg.keys()):
+            return 0
+        key_json = json.dumps(entry["autotune_key"], separators=(",", ":"), sort_keys=True)
+        if key_hash != hashlib.md5(key_json.encode()).hexdigest():
+            return 0
+    return len(entries)
 
 
 def _dir_matches_triton_minor(directory: Path, target_minor: tuple[int, int]) -> bool:
@@ -60,11 +107,13 @@ def _dir_matches_triton_minor(directory: Path, target_minor: tuple[int, int]) ->
     files = sorted(directory.glob("*.json"))
     if not files:
         return False
+    total = 0
     for path in files:
-        data = json.loads(path.read_text())
-        if _triton_minor(data.get("triton_version")) != target_minor:
+        count = _valid_pin_file(path, target_minor)
+        if count <= 0:
             return False
-    return True
+        total += count
+    return total > 0
 
 
 def dir_matches_triton_version(directory: Path, triton_version: str | None = None) -> bool:
@@ -148,9 +197,11 @@ def pin_fla_configs() -> None:
             tuner = tuner.fn
         for entry in data["autotune_entries"].values():
             c = entry["config"]
-            tuner.cache[tuple(entry["autotune_key"])] = triton.Config(
-                c["kwargs"], num_warps=c["num_warps"], num_stages=c["num_stages"],
-                num_ctas=c["num_ctas"], maxnreg=c.get("maxnreg"))
+            cfg_kw = dict(num_warps=c["num_warps"], num_stages=c["num_stages"],
+                          num_ctas=c["num_ctas"], maxnreg=c.get("maxnreg"))
+            if c.get("ir_override") is not None:
+                cfg_kw["ir_override"] = c["ir_override"]
+            tuner.cache[tuple(entry["autotune_key"])] = triton.Config(c["kwargs"], **cfg_kw)
 
 
 def _config_matches(observed, expected: dict | None) -> bool:
@@ -164,6 +215,7 @@ def _config_matches(observed, expected: dict | None) -> bool:
         and getattr(observed, "num_stages", None) == expected.get("num_stages")
         and getattr(observed, "num_ctas", None) == expected.get("num_ctas")
         and getattr(observed, "maxnreg", None) == expected.get("maxnreg")
+        and getattr(observed, "ir_override", None) == expected.get("ir_override")
     )
 
 

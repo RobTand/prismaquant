@@ -31,10 +31,20 @@ def test_every_entry_is_keyed_as_fla_strict_mode_looks_it_up(directory, expected
             assert {"kwargs", "num_warps", "num_stages", "num_ctas"} <= entry["config"].keys()
 
 
-def test_resolve_fla_config_dir_scopes_by_triton_minor():
+def test_resolve_fla_config_dir_scopes_by_triton_minor(tmp_path):
+    from prismaquant.fla_config_pin import dir_matches_triton_version, _config_matches
+    from types import SimpleNamespace
     assert resolve_fla_config_dir(triton_version="3.6.0") == CONFIGS
     assert resolve_fla_config_dir(triton_version="3.8.0") == CONFIGS_TRITON38
     assert resolve_fla_config_dir(triton_version="3.9.0") is None
+    empty_dir = tmp_path / "empty_pins"
+    empty_dir.mkdir()
+    (empty_dir / "l2norm_fwd_kernel.json").write_text(
+        json.dumps({"kernel_name": "l2norm_fwd_kernel", "triton_version": "3.8.0", "autotune_entries": {}})
+    )
+    assert not dir_matches_triton_version(empty_dir, "3.8.0")
+    cfg = SimpleNamespace(kwargs={}, num_warps=4, num_stages=2, num_ctas=1, maxnreg=None, ir_override="alt.ttir")
+    assert not _config_matches(cfg, {"kwargs": {}, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "maxnreg": None, "ir_override": None})
 
 
 def test_run_pipeline_exports_strict_mode_and_the_repo_config_dir():
@@ -153,8 +163,8 @@ def test_identity_reports_sorted_unpinned_autotuner_keys_once(tmp_path, monkeypa
 
     assert fla_config_identity()["autotuned"] == [
         {"kernel": "a_kernel", "key": [1]},
-        {"kernel": "z_kernel", "key": [1]},
         {"kernel": "z_kernel", "key": [10]},
+        {"kernel": "z_kernel", "key": [1]},
         {"kernel": "z_kernel", "key": [2]},
         {"kernel": "z_kernel", "key": [3]},
     ]

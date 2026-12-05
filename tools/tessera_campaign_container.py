@@ -666,7 +666,7 @@ def _filesystem_type_for_path(path: Path) -> str | None:
         except ValueError:
             continue
         depth = len(mount_point.parts)
-        if depth > best_len:
+        if depth >= best_len:
             best_len = depth
             best_fs = parts[2]
     return best_fs
@@ -677,10 +677,10 @@ def _select_pact_local_cache_parent() -> str:
         if not (os.path.isdir(candidate) and os.access(candidate, os.W_OK | os.X_OK)):
             continue
         fs_type = _filesystem_type_for_path(Path(candidate))
-        if fs_type in _NETWORK_FS_TYPES:
+        if fs_type is None or fs_type in _NETWORK_FS_TYPES:
             continue
         return candidate
-    raise RuntimeError("no writable local non-network directory available for PACT kernel cache")
+    raise RuntimeError("no verified writable local non-network directory available for PACT kernel cache")
 
 
 def _prepare_pact_kernel_cache(spec: dict, command: list[str]) -> Path | None:
@@ -696,6 +696,13 @@ def _prepare_pact_kernel_cache(spec: dict, command: list[str]) -> Path | None:
         shutil.rmtree(root, ignore_errors=True)
         raise
     return root
+
+
+def _container_never_created(create_started: bool, record: dict, cidfile: Path) -> bool:
+    if not create_started:
+        return True
+    rc = record.get("creation_returncode")
+    return isinstance(rc, int) and rc != 0 and record.get("cid") is None and not cidfile.exists()
 
 
 def _cleanup_pact_kernel_cache(cache_dir: Path | None, record: dict) -> None:
@@ -844,6 +851,7 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
     handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGINT)}
     attached = None
     pact_cache_dir = None
+    create_started = False
     code = EXIT_CREATE_FAILED
     try:
         pact_cache_dir = _prepare_pact_kernel_cache(spec, command)
@@ -853,6 +861,7 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
                               cidfile=cidfile, content_sha256=content_sha256, environ=environ,
                               bounded=bounded, checkout_commit=checkout_commit,
                               pact_kernel_cache_dir=pact_cache_dir)
+        create_started = True
         made = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         record["creation_returncode"] = made.returncode
         (record_dir / "container.create.stdout").write_text(made.stdout)
@@ -896,8 +905,10 @@ def run_owned_container(spec: dict, command: list[str], *, cwd: str, image_id: s
                 attached.wait(timeout=2)
             if record["cid"] is not None or cidfile.exists():
                 _cleanup_container(record, 1 if record["interrupted_signal"] else 2)
-            else:
+            elif _container_never_created(create_started, record, cidfile):
                 record["removed"] = True  # nothing was ever created
+            else:
+                record["cleanup_errors"].append("container creation scope unknown: missing CID after create")
         except (OSError, subprocess.SubprocessError) as exc:
             record["cleanup_errors"].append(str(exc))
         finally:

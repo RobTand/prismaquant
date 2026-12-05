@@ -182,8 +182,12 @@ def _stage_scratch(root: Path, *, vllm_rpc: bool = False, resolve_fla_config: bo
             saved["VLLM_RPC_BASE_PATH"] = os.environ.get("VLLM_RPC_BASE_PATH")
             os.environ["VLLM_RPC_BASE_PATH"] = str(rpc_dir)
         if resolve_fla_config and os.environ.get("FLA_CACHE_MODE") == "strict":
-            from .fla_config_pin import dir_matches_triton_version, installed_triton_version, resolve_fla_config_dir
+            from .fla_config_pin import (
+                dir_matches_triton_version, installed_triton_version, resolve_fla_config_dir, triton_importable,
+            )
             triton_ver = installed_triton_version()
+            if triton_ver is None and triton_importable():
+                raise ValueError("strict FLA capture requires a parseable installed Triton version")
             if triton_ver is not None:
                 inherited = os.environ.get("FLA_CONFIG_DIR")
                 if inherited:

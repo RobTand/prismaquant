@@ -455,8 +455,9 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
     assert "TRITON_CACHE_DIR=/run/prismaquant/kernel-cache/triton" in argv_with_cache
     assert "TORCHINDUCTOR_CACHE_DIR=/run/prismaquant/kernel-cache/inductor" in argv_with_cache
     assert "FLASHINFER_WORKSPACE_BASE=/run/prismaquant/kernel-cache/flashinfer" in argv_with_cache
-    from tools.tessera_campaign_container import _cleanup_pact_kernel_cache
-    rec = {"removed": False, "cleanup_errors": []}
+    from tools.tessera_campaign_container import _cleanup_pact_kernel_cache, _container_never_created
+    rec = {"removed": False, "cleanup_errors": [], "creation_returncode": 0, "cid": None}
+    assert not _container_never_created(True, rec, tmp_path / "missing.cid")
     _cleanup_pact_kernel_cache(cache_host, rec)
     assert cache_host.exists() and any("removal was not confirmed" in e for e in rec["cleanup_errors"])
     if producer:
