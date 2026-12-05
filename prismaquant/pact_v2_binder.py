@@ -286,6 +286,11 @@ class _Inventory:
 
 def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, loss, isolated):
     coverage.require(type(option.wire_bytes) is int and option.wire_bytes >= 0, "invalid whole-block wire bytes")
+    if option.time_source != "isolated":
+        for p in labels:
+            coverage.require(not receipt.scope.phases[p].single_token_decode
+                             or (p in option.phase_ms and Fraction(option.phase_ms[p]) > 0),
+                             f"{p}: isolated decode timing must be positive")
     assignment = tuple(sorted(option.assignment.items()))
     input_groups = defaultdict(list)
     launches, verified = {}, {}
@@ -318,13 +323,9 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
         if receipt.inventory_basis == "resident_tensors" and (other_rungs or modeled or mixed):
             coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
                              and len(binding.members) == len(option.assignment), f"{key}: full census does not cover {rungs}")
-            if source == "measured_whole_tuple":
-                for p in labels:
-                    coverage.require(not receipt.scope.phases[p].single_token_decode
-                                     or (p in option.phase_ms and Fraction(option.phase_ms[p]) > 0),
-                                     f"{p}: isolated decode timing must be positive")
             if tuple(binding.members) != op.role_order:
-                coverage.require(all(role_names_match(m, r, op.structure) for m, r in zip(binding.members, op.role_order)),
+                coverage.require(all(role_names_match(m, r, op.structure, module=module)
+                                     for m, r in zip(binding.members, op.role_order)),
                                  f"{key}: mixed operator member order differs")
             try:
                 if (key, module) not in inventory.censuses:
@@ -336,6 +337,8 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
             for i,p in enumerate(labels):
                 if p in phases:
                     ticks, launches[key][p] = phases[p]
+                    coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
+                                     f"{p}: isolated decode timing must be positive")
                     model_ticks[assignment].append((i, key, ticks))
         elif other_rungs or modeled:
             coverage.require(source not in ("routed_class_additive_v1", "rate_bracket_v1"), "model requires full census")
@@ -348,6 +351,8 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
                     ticks = model.ticks_for(rungs, lane=op.launches[p])
                 except ValueError as exc:
                     raise CoverageError(f"{p}/{key}: {exc}") from exc
+                coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
+                                 f"{p}: isolated decode timing must be positive")
                 model_ticks[assignment].append((i, key, ticks))
 
     coverage.require(uses and all(rank_owners[module] <= selected for _, module in selected),

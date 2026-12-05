@@ -129,15 +129,34 @@ def _role_key(role: str, structure: str) -> str:
     return role.rsplit(".", 1)[-1]
 
 
-def role_names_match(first: str, second: str, structure: str) -> bool:
+def _role_belongs_to_module(role: str, module: str, structure: str) -> bool:
+    key = _role_key(role, structure)
+    if role == key:
+        return True
+    if not role.endswith("." + key):
+        return False
+    prefix = role[:-(len(key) + 1)]
+    parent = module.rpartition(".")[0]
+    return prefix == module or (bool(parent) and prefix == parent)
+
+
+def role_names_match(first: str, second: str, structure: str, *, module: str | None = None) -> bool:
+    if module is not None and not (_role_belongs_to_module(first, module, structure)
+                                   and _role_belongs_to_module(second, module, structure)):
+        return False
     if first == second:
         return True
     key = _role_key(first, structure)
     return key == _role_key(second, structure) and (first == key or second == key)
 
 
-def _role_permutation(target_roles: Sequence[str], source_roles: Sequence[str], structure: str) -> tuple[int, ...] | None:
+def _role_permutation(
+    target_roles: Sequence[str], source_roles: Sequence[str], structure: str, *, module: str | None = None,
+) -> tuple[int, ...] | None:
     if len(target_roles) != len(source_roles):
+        return None
+    if module is not None and not all(_role_belongs_to_module(r, module, structure)
+                                      for r in (*target_roles, *source_roles)):
         return None
     if tuple(target_roles) == tuple(source_roles):
         return tuple(range(len(target_roles)))
@@ -152,7 +171,7 @@ def _role_permutation(target_roles: Sequence[str], source_roles: Sequence[str], 
     perm = []
     for role, key in zip(target_roles, target_keys, strict=True):
         j = index.get(key)
-        if j is None or not role_names_match(role, source_roles[j], structure):
+        if j is None or not role_names_match(role, source_roles[j], structure, module=module):
             return None
         perm.append(j)
     return tuple(perm)
@@ -168,7 +187,7 @@ class UniformCensuses:
         self.op = op = receipt.scope.operators[use.operator]
         identity = tuple(range(len(op.role_order)))
         coverage.require(
-            use.module in op.modules and _role_permutation(use.members, op.role_order, op.structure) == identity,
+            use.module in op.modules and _role_permutation(use.members, op.role_order, op.structure, module=use.module) == identity,
             "wrong mixed operator binding",
         )
         self.exact = defaultdict(list)
@@ -180,8 +199,8 @@ class UniformCensuses:
                 (other.rank, other.family, other.structure, other.activation_contract) !=
                 (op.rank, op.family, op.structure, op.activation_contract)):
                 continue
-            perm = _role_permutation(op.role_order, other.role_order, op.structure)
-            if perm is None or _role_permutation(use.members, other.role_order, op.structure) != perm:
+            perm = _role_permutation(op.role_order, other.role_order, op.structure, module=use.module)
+            if perm is None or _role_permutation(use.members, other.role_order, op.structure, module=use.module) != perm:
                 continue
             rungs = tuple(other.reference_rungs[j] for j in perm)
             rows = tuple(other.role_rows[j] for j in perm)
@@ -849,7 +868,8 @@ def compose_spec_menus(spec: MixedSpec, receipt: ComminglingReceipt, module: str
         if measured is None:
             if key in refs:
                 groups[op.format_scope].append(OperatorUse(key, module, tuple(members)))
-        elif (op.structure == "dense" and _role_permutation(members, op.role_order, op.structure) == identity
+        elif (op.structure == "dense"
+              and _role_permutation(members, op.role_order, op.structure, module=module) == identity
               and op.reference_rungs == anchor_rungs):
             measured_refs[(op.family, op.activation_contract)].setdefault(op.rank, OperatorUse(key, module, tuple(members)))
     if measured is not None:

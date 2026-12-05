@@ -571,8 +571,10 @@ class FusedAdditiveModel:
         role_deltas = []
         for domain, ref, measured in zip(domains, op.reference_rungs, controls):
             role_deltas.append(_controls(measured, domain, d["lane"], ref))
-        check.require(d["reference_ticks"] + sum(min(t.delta_ticks for t in terms.values()) for terms in role_deltas) >= 0,
-                      "negative runtime in the fused domain")
+        min_fused = d["reference_ticks"] + sum(min(t.delta_ticks for t in terms.values()) for terms in role_deltas)
+        check.require(min_fused >= 0, "negative runtime in the fused domain")
+        check.require(not scope.phases[d["phase"]].single_token_decode or min_fused > 0,
+                      f"{d['phase']}: isolated decode timing must be positive")
         d["role_deltas"] = tuple(role_deltas)
         held_out = d["held_out"] = _trials(d["held_out"], evidence)
         model = cls(**d)
@@ -772,8 +774,11 @@ class RoutedClassAdditiveModel:
         check.require(bounds[1] <= len(domains[0]) * len(domains[1]), "unreachable class count")
         d["class_overhead_ticks"] = _controls(d["class_overhead_ticks"], range(bounds[0], bounds[1]+1),
                                               d["lane"], 1 if bounds[0] == 1 and uniform is not False else None)
-        check.require(d["reference_ticks"] + sum(min(t.delta_ticks for t in d[field].values())
-                      for field in ("w13_deltas", "w2_deltas", "class_overhead_ticks")) >= 0, "negative routed time")
+        min_routed = d["reference_ticks"] + sum(min(t.delta_ticks for t in d[field].values())
+                                                for field in ("w13_deltas", "w2_deltas", "class_overhead_ticks"))
+        check.require(min_routed >= 0, "negative routed time")
+        check.require(not scope.phases[d["phase"]].single_token_decode or min_routed > 0,
+                      f"{d['phase']}: isolated decode timing must be positive")
         model = cls(**d)
         _check_held_out_strata(model.held_out, scope)
         needs_independent = any(g != d and ref not in (g, d) for g, d in product(*domains))

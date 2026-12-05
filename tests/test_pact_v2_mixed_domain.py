@@ -803,6 +803,37 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
         build_physical_schedule(single_topology(f_uses[0]), f_receipt, f_losses, dense_catalog(f_uses, f_blobs, short_roles),
             dense_times(f_uses), candidate_formats=kwargs["candidate_formats"],
             byte_scope="frames", mixed_specs={0: DenseMixedSpec(short_roles)}, role_blob_bytes=f_blobs)
+    # Even when both topology members and reference role_order are short, a foreign layer's qualified anchor is rejected.
+    s_raw, s_uses, s_losses, s_blobs = dense_case(tmp_path, short_roles, mlp + ".gate_up_proj")
+    s_raw["scope"]["operators"]["1088/" + s_uses[0].module]["role_order"] = [f"model.layers.1.mlp.{r}" for r in short_roles]
+    s_receipt, _ = seal(tmp_path, s_raw)
+    with pytest.raises(ValueError, match="missing uniform census"):
+        build_physical_schedule(single_topology(s_uses[0]), s_receipt, s_losses, dense_catalog(s_uses, s_blobs, short_roles),
+            dense_times(s_uses), candidate_formats=kwargs["candidate_formats"],
+            byte_scope="frames", mixed_specs={0: DenseMixedSpec(short_roles)}, role_blob_bytes=s_blobs)
+    # Direct solver binding must reject zero-tick single-token decode for modeled and split-reader measured blocks.
+    from prismaquant.pact_v2_block import BlockOption
+    zero_modeled = BlockOption.from_json(choice | {"phase_ms": {D: "0"}})
+    refused_mod = one_block(tmp_path, reordered_ref.read_json(), zero_modeled).run(caps=WorkloadCaps(None, None, None, 0))
+    assert refused_mod["status"] == "coverage_error" and "decode timing must be positive" in refused_mod["first_refusal"]
+    split_raw, split_uses, _, _ = dense_case(tmp_path, ("gate", "up"), "layer.0.mlp")
+    base_op = split_raw["scope"]["operators"][split_uses[0].operator]
+    split_raw["scope"]["operators"] = {
+        "r0": dict(base_op, modules=["m0"], role_order=["gate"], role_rows=[256], reference_rungs=[1024]),
+        "r1": dict(base_op, modules=["m1"], role_order=["up"], role_rows=[256], reference_rungs=[1088]),
+    }
+    split_raw["resident_inventory"] = [backing("r0", "m0", "w", 10), backing("r1", "m1", "w", 11)]
+    split_raw["fused_models"] = []
+    _, split_ref = seal(tmp_path, split_raw)
+    split_opt = BlockOption(
+        {"gate": BF + "_R1024", "up": BF + "_R1088"}, 0, 20, {D: "0"},
+        (OperatorUse("r0", "m0", ("gate",)), OperatorUse("r1", "m1", ("up",))),
+        (21,), (0,), (0,), time_source="measured_whole_tuple",
+    )
+    refused_split = one_block(tmp_path, split_ref.read_json(), split_opt).run(caps=WorkloadCaps(None, None, None, 0))
+    assert refused_split["status"] == "coverage_error" and "decode timing must be positive" in refused_split["first_refusal"]
+    infeasible_split = one_block(tmp_path, split_ref.read_json(), replace(split_opt, phase_ms={D: "1"})).run(caps=WorkloadCaps(None, None, None, 0))
+    assert infeasible_split["status"] == "infeasible"
     for reference in (times | {(D,use.operator):20}, {k:v for k,v in times.items() if k != (D,use.operator)}):
         with pytest.raises(ValueError, match="reference timing"):
             build_physical_schedule(topo, receipt, tied, frames, reference, **kwargs)
