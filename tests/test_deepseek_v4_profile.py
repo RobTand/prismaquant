@@ -95,6 +95,11 @@ def test_top_level_name_bridge(profile):
     assert profile.source_tensor_name("lm_head.weight") == "head.weight"
     assert profile.source_tensor_name("model.embed_tokens.weight") == "embed.weight"
     assert profile.source_tensor_name("model.norm.weight") == "norm.weight"
+    for leaf in ("base", "fn", "scale"):
+        live = f"model.hc_head.hc_{leaf}"
+        source = f"hc_head_{leaf}"
+        assert profile.checkpoint_to_live_name(source) == live
+        assert profile.export_tensor_name(live) == source
 
 
 def test_decoder_layer_attn_bridge(profile):
