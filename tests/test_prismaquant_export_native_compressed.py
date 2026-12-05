@@ -69,6 +69,46 @@ from prismaquant.layer_streaming import _dequant_fp8_block_weight
 
 
 @pytest.fixture
+def lfm_source(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+    from transformers import Lfm2MoeConfig, Lfm2MoeForCausalLM
+
+    from prismaquant import gpu_guard
+
+    src = tmp_path / "source"
+    src.mkdir()
+    cfg = Lfm2MoeConfig(
+        vocab_size=128, hidden_size=128, intermediate_size=256, num_hidden_layers=1,
+        num_dense_layers=1, num_attention_heads=4, num_key_value_heads=2,
+        layer_types=["full_attention"], tie_word_embeddings=True,
+    )
+    cfg.architectures = ["Lfm2MoeForCausalLM"]
+    cfg.save_pretrained(src)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5827)
+        model = Lfm2MoeForCausalLM(cfg)
+        source = {key: torch.randn(value.shape).bfloat16()
+                  for key, value in model.state_dict().items() if key != "lm_head.weight"}
+    save_file(source, src / "model.safetensors")
+    monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
+    return src, source
+
+
+def test_lfm_streaming_export_preserves_final_norm(tmp_path, lfm_source):
+    from safetensors.torch import load_file
+
+    src, source = lfm_source
+    recipe, out = tmp_path / "recipe.json", tmp_path / "export"
+    recipe.write_text('{"model.layers.0.self_attn.out_proj": "FP8_E4M3"}')
+    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+    written = {key: value for shard in out.glob("*.safetensors")
+               for key, value in load_file(shard).items()}
+    name = "model.embedding_norm.weight"
+    assert written[name].dtype == source[name].dtype
+    assert torch.equal(written[name].view(torch.uint8), source[name].view(torch.uint8))
+
+
+@pytest.fixture
 def untied_gemma4_source(tmp_path, monkeypatch):
     from safetensors.torch import save_file
     from transformers import Gemma4ForCausalLM, Gemma4TextConfig

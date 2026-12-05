@@ -2485,7 +2485,7 @@ def materialize_tensors_streaming(
     print(f"[export-stream] base_prefix={base_prefix!r}  layers={num_layers}",
           flush=True)
     t0 = time.time()
-    head_pfxs = _head_prefixes(None, base_prefix)
+    head_pfxs = _head_prefixes(model, base_prefix)
     loaded_n = 0
     if layer_range is None:
         loaded_n = _materialize(model, head_pfxs, weight_shard, weight_ckpt,
