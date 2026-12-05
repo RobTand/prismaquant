@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_plan import producer_blocks
+from .pact_campaign_plan import candidate_format, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
 
@@ -64,7 +64,13 @@ def plan_placements(spec, base, output):
                 require(0 <= choice < len(menu), f"placement menu index outside {block['module']}")
                 fmt = menu[choice][1]
             else:
-                fmt = dict(menu).get(choice)
+                table = dict(menu)
+                fmt = table.get(choice)
+                if fmt is None and isinstance(choice, str):
+                    try:
+                        fmt = table.get(candidate_format(choice))
+                    except ValueError:
+                        fmt = None
                 require(fmt is not None, f"placement choice outside {block['module']}")
             assignment.update(dict.fromkeys(block["members"], fmt))
         placements.append(require_placement(blocks, topology, layout, assignment, name))
@@ -244,7 +250,7 @@ def jobs(spec, base, output, published):
                 start = end
     elif stage in ("export-arm", "stage2", "stage4"):
         if stage == "stage2":
-            placements = []
+            placements, orders = [], []
             for name, arm in spec["arms"].items():
                 request = common | arm
                 placement = request.get("placement", {})
@@ -252,8 +258,10 @@ def jobs(spec, base, output, published):
                     continue
                 require("execution_order" in placement, "mixed measurement needs the bootstrap execution order")
                 blocks = placement_blocks(spec | placement, base, topology)
+                orders.append(tuple(block["module"] for block in blocks))
                 placements.append(require_placement(blocks, topology, placement["layout"],
                                                     read_pin(base, request["assignment"]), name))
+            require(len(set(orders)) <= 1, "submitted mixed arms use different execution orders")
             require_submitted_pairs(placements)
         for name, arm in spec["arms"].items():
             add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"])

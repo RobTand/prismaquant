@@ -293,7 +293,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         assert [row["price"]["admitted_ticks"] for row in receipt["checkpoint_rows"]] == [250_000]
     assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == [
         (0,8),(0,100),(0,121),(1,8),(1,101),(1,122)]
-    if launch_test or fixed:
+    if launch_test or fixed or change == "pricing":
         monkeypatch.setattr("prismaquant.tessera_runtime_contract.contract_path", lambda: tmp_path/"contract")
         catalog = put("catalog", {"catalog":{fmt:{n:dict(blob_sha256="a"*64, source_wire_sha256="b"*64) for n in order}}})
         b2 = put("b2", dict(plan_inputs_sha256=plan["sha256"], weights_sha256="1"*64, routing_traces_sha256=None,
@@ -1251,19 +1251,19 @@ def test_cost_table_refuses_unbound_or_different_teacher_plan(tmp_path, other_pl
     ("wrong-pin", "different execution order census"), ("no-pin", "needs the measured execution order"),
     ("wrong-layout", "layout differs"), ("pair-mismatch", "held-out family counts differ"),
     ("pair-match", None), ("pair-fit", None), ("pair-held", None),
+    ("pair-order", "different execution orders"), ("default-fp8", None),
 ])
 def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path, head_campaign, put, campaign_checkout, case, refusal):
     from prismaquant.pact_campaign_jobs import plan_placements
     config, body, tensors, spec, save_source = head_campaign
     menus = spec["candidate_formats"]
-    fp8, = menus["dense"]
-    bf16 = "TESSERA_BF16_K1_R1024"
+    fp8, bf16 = menus["dense"][0], "TESSERA_BF16_K1_R1024"
+    fp8_default = fp8 + "@fp8_per_token_dynamic"
     paired = case.startswith("pair")
     layers, roles = (5, ("down",)) if paired else (2, ("gate_up", "down"))
     config["num_hidden_layers"] = layers
     order = [f"model.layers.{i}.mlp.{role}_proj" for i in range(layers) for role in roles]
-    tensors.update({unit.replace("model.layers", "model.language_model.layers")+".weight": tensors[body].clone()
-                    for unit in order})
+    tensors.update({u.replace("model.layers", "model.language_model.layers")+".weight": tensors[body].clone() for u in order})
     if paired:
         spec["fixed_wire_manifest"] = {"lm_head": menus.pop("language_model.lm_head.weight")[0]}
     else:
@@ -1271,49 +1271,50 @@ def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path, head_campaign,
         menus[down0 if case == "impossible" else up0] = [fp8]
         order.append("lm_head")
     save_source()
-    menus["dense"] = [fp8, bf16]
+    menus["dense"] = [fp8_default if case == "default-fp8" else fp8, bf16]
+    if case == "default-fp8":
+        menus["language_model.lm_head.weight"] = [fp8_default]
     build_campaign_plan(spec, tmp_path, tmp_path/"planned")
     topo, plan = (file_pin(tmp_path/f"planned/{n}.json") for n in ("topology", "plan_inputs"))
     measurement = dict(plan_inputs_sha256=plan["sha256"], split="fit", phases={"p":{"windows":[1],"context_length":4}}, reps=1)
     census = put("census", dict(measurement=measurement, rank=0, placement=dict(layout="uniform"), checkpoint_manifest_sha256="f"*64))
-    trials = put("trials", dict(census_sha256=census["sha256"], measurement=measurement,
-                                 rows=[dict(order=order, phase="p", rep=0)]))
-    execution = put("order", dict(ranks=[dict(census=census, trials=trials)], manifest_sha256="f"*64))
-    alternating = [fp8, bf16, fp8, bf16, fp8]
-    pattern = {"impossible": [fp8, fp8, bf16, bf16, fp8], "counts": [fp8, fp8, fp8, bf16, fp8]}.get(case, alternating)
-    layout = "blocked" if case in ("impossible", "counts", "wrong-layout") else "alternating"
+    def pin_order(name, seq):
+        tr = put("trials-"+name, dict(census_sha256=census["sha256"], measurement=measurement, rows=[dict(order=seq, phase="p", rep=0)]))
+        return put("order-"+name, dict(ranks=[dict(census=census, trials=tr)], manifest_sha256="f"*64))
+    execution, alternating = pin_order("a", order), [fp8, bf16, fp8, bf16, fp8]
+    pattern = {"impossible": [fp8, fp8, bf16, bf16, fp8], "counts": [fp8, fp8, fp8, bf16, fp8], "default-fp8": [fp8_default]}.get(case, alternating)
+    layout = "uniform" if case == "default-fp8" else ("blocked" if case in ("impossible", "counts", "wrong-layout") else "alternating")
     arms = {"arm": (layout, pattern)}
     if paired:
-        arms = {"fit": ("blocked", [fp8, fp8, fp8, bf16, bf16]),
-                "held": ("alternating", alternating if case == "pair-match" else [bf16, fp8, bf16, fp8, bf16])}
+        held = alternating if case == "pair-match" else ([fp8, fp8, fp8, bf16, bf16] if case == "pair-order" else [bf16, fp8, bf16, fp8, bf16])
+        arms = {"fit": ("blocked", [fp8, fp8, fp8, bf16, bf16]), "held": ("alternating", held)}
         if case in ("pair-fit", "pair-held"):
             arms.pop("held" if case == "pair-fit" else "fit")
     request = dict(plan_inputs=plan, topology=topo, execution_order=execution,
-                   arms={name: dict(layout=layout, run_length=1, pattern=pattern) for name, (layout, pattern) in arms.items()})
+                   arms={n: dict(layout=ly, run_length=1, pattern=pat) for n, (ly, pat) in arms.items()})
     if case == "wrong-pin":
         request["plan_inputs"] = put("other", dict(tensor_parallel=1, topology_sha256=topo["sha256"]))
     elif case == "no-pin":
         del request["execution_order"]
     out = tmp_path/"out"
-    with pytest.raises(ValueError, match=refusal) if refusal else nullcontext():
-        plan_placements(request, tmp_path, out)
-    assert (out/"placements.json").exists() == (refusal is None)
-    if not refusal:
-        for name, arm in campaign_json((out/"placements.json").read_bytes()).items():
-            assert arm["placement"]["execution_order"]["sha256"] == execution["sha256"]
-            result = read_pin(out, arm["assignment"])
-            assert [result[m] for m in order] == arms[name][1]
-    if case not in ("wrong-pin", "no-pin"):
-        submitted = {name: dict(checkpoint=str(tmp_path/"model"), placement=dict(layout=layout, execution_order=execution),
-                                assignment=put(name+".json", dict(zip(order, pattern, strict=True))))
-                     for name, (layout, pattern) in arms.items()}
+    if case != "pair-order":
+        with pytest.raises(ValueError, match=refusal) if refusal else nullcontext():
+            plan_placements(request, tmp_path, out)
+        assert (out/"placements.json").exists() == (refusal is None)
+        if not refusal:
+            for name, arm in campaign_json((out/"placements.json").read_bytes()).items():
+                assert arm["placement"]["execution_order"]["sha256"] == execution["sha256"]
+                assert [read_pin(out, arm["assignment"])[m] for m in order] == ([fp8]*len(order) if case == "default-fp8" else arms[name][1])
+    if case not in ("wrong-pin", "no-pin", "default-fp8"):
+        alt = pin_order("b", [order[i] for i in (0, 3, 1, 4, 2)]) if case == "pair-order" else execution
+        submitted = {n: dict(checkpoint=str(tmp_path/"model"), placement=dict(layout=ly, execution_order=alt if n == "held" else execution),
+                             assignment=put(n+".json", dict(zip(order, pat, strict=True)))) for n, (ly, pat) in arms.items()}
         with pytest.raises(ValueError, match=refusal) if refusal else nullcontext():
             jobs(dict(stage="stage2", topology=topo, plan_inputs=plan, work_dir=str(tmp_path/"work"), measurement={},
                       image="fixture@sha256:"+"0"*64, arms=submitted), tmp_path, out/"jobs", out/"jobs")
-        manifest = out/"jobs/jobs.json"
-        assert manifest.exists() == (refusal is None)
+        assert (out/"jobs/jobs.json").exists() == (refusal is None)
         if not refusal:
-            assert {job["name"] for job in campaign_json(manifest.read_bytes())} == {f"stage2-{arm}" for arm in arms}
+            assert {j["name"] for j in campaign_json((out/"jobs/jobs.json").read_bytes())} == {f"stage2-{a}" for a in arms}
 
 
 def test_source_scales_use_qwen_donor_names_and_both_routed_groups():
