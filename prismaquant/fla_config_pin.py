@@ -18,7 +18,9 @@ import os
 import sys
 from pathlib import Path
 
-from .digests import DIRECT_ASCII_STRICT, bytes_md5hex, canonical_json_sha256, file_sha256hex
+import re
+
+from .digests import canonical_json_sha256, file_sha256hex
 
 #: fla kernels with a plain @triton.autotune, which strict mode does not read.
 #: fla-core 0.6.1 moved fused_norm_gate under fla.modules.norm.fused_norm_gate.
@@ -90,7 +92,21 @@ def _valid_config_dict(cfg: object) -> bool:
     return ir_override is None or isinstance(ir_override, str)
 
 
-def _valid_pin_file(path: Path, target_minor: tuple[int, int]) -> int:
+_HEX32_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def _fla_cache_validators():
+    """Return upstream FLA (AutotuneKey, KernelConfigFile) when fla is importable, else (None, None)."""
+    try:
+        cache_mod = importlib.import_module("fla.ops.utils.cache")
+    except ModuleNotFoundError as exc:
+        if _is_missing_candidate_module(exc, "fla.ops.utils.cache"):
+            return None, None
+        raise
+    return getattr(cache_mod, "AutotuneKey", None), getattr(cache_mod, "KernelConfigFile", None)
+
+
+def _valid_pin_file(path: Path, target_minor: tuple[int, int], *, verify_fla: bool = False) -> int:
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -105,7 +121,12 @@ def _valid_pin_file(path: Path, target_minor: tuple[int, int]) -> int:
     entries = data.get("autotune_entries")
     if not isinstance(entries, dict) or not entries:
         return 0
+    autotune_key_cls, config_file_cls = _fla_cache_validators() if verify_fla else (None, None)
+    if config_file_cls is not None and config_file_cls.from_dict(path, data) is None:
+        return 0
     for key_hash, entry in entries.items():
+        if not isinstance(key_hash, str) or _HEX32_RE.fullmatch(key_hash) is None:
+            return 0
         if not isinstance(entry, dict):
             return 0
         key = entry.get("autotune_key")
@@ -113,16 +134,17 @@ def _valid_pin_file(path: Path, target_minor: tuple[int, int]) -> int:
             return 0
         if not _valid_config_dict(entry.get("config")):
             return 0
-        try:
-            key_bytes = DIRECT_ASCII_STRICT.encoded(key)
-        except (TypeError, ValueError):
-            return 0
-        if key_hash != bytes_md5hex(key_bytes):
-            return 0
+        if autotune_key_cls is not None:
+            try:
+                expected_hash = autotune_key_cls.key_hash(key)
+            except (TypeError, ValueError):
+                return 0
+            if key_hash != expected_hash:
+                return 0
     return len(entries)
 
 
-def _dir_matches_triton_minor(directory: Path, target_minor: tuple[int, int]) -> bool:
+def _dir_matches_triton_minor(directory: Path, target_minor: tuple[int, int], *, verify_fla: bool = False) -> bool:
     if not directory.is_dir():
         return False
     files = sorted(directory.glob("*.json"))
@@ -130,7 +152,7 @@ def _dir_matches_triton_minor(directory: Path, target_minor: tuple[int, int]) ->
         return False
     total = 0
     for path in files:
-        count = _valid_pin_file(path, target_minor)
+        count = _valid_pin_file(path, target_minor, verify_fla=verify_fla)
         if count <= 0:
             return False
         total += count
@@ -143,7 +165,7 @@ def dir_matches_triton_version(directory: Path, triton_version: str | None = Non
     target_minor = _triton_minor(version)
     if target_minor is None:
         return False
-    return _dir_matches_triton_minor(directory, target_minor)
+    return _dir_matches_triton_minor(directory, target_minor, verify_fla=True)
 
 
 def resolve_fla_config_dir(
