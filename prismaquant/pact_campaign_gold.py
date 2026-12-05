@@ -219,8 +219,14 @@ def workload_evidence(phases, gate_coords, scope, modules, labels, launches, *, 
         require(owners.keys() == structures.keys(), "incomplete workload modules")
         for name, operator in owners.items():
             op = scope.operators[operator]
+            info = modules[name]
+            rungs = set(op.reference_rungs)
             require(op.rank == rank and op.modules == (name,), f"unqualified workload operator {operator}")
             require(op.structure == structures[name], f"workload structure differs for {operator}")
+            require(len(rungs) == 1 and op.candidate(next(iter(rungs))) == info["format"]
+                    and op.activation_contract == info["contract"]
+                    and bool(info["roles"]) and all(role["q256"] in rungs for role in info["roles"]),
+                    f"workload candidate differs for {operator}")
     evidence = {}
     for phase in phases:
         shape = scope.phases[phase]

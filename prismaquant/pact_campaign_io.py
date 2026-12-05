@@ -288,9 +288,9 @@ def qualified_image(plan, image, *, contract=None):
 
     if contract is None:
         contract = pinned_campaign_contract(contract_path().read_bytes())
-    entries = [entry for arch in plan["architectures"] if (entry := construction_entry([arch], contract))]
+    entries = [construction_entry([arch], contract) for arch in plan["architectures"]]
     mismatch = "serving image differs from the construction census"
-    require(entries, mismatch)
+    require(entries and all(entries), mismatch)
     census, *aliases = entries
     require(all(entry == census | {"architecture": entry["architecture"]} for entry in aliases), mismatch)
     admitted = evidence_admitted_cells(contract)

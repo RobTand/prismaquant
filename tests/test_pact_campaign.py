@@ -1414,7 +1414,8 @@ def test_full_vocab_observes_head_dispatches_on_each_rank(tmp_path, change):
             return
         ops[labels[rank][name]] = OperatorScope(rank, (name,), family, "dense", activation, (name,), (3,), 3,
                                                (1024,), name, {"prefill": launch if rank else other}, activation)
-    head = (name, dict(local_shape=(3, 3), family="TESSERA_FP8", contract=activation, format=fmt))
+    head = (name, dict(local_shape=(3, 3), family="TESSERA_FP8", contract=activation, format=fmt,
+                       roles=[dict(q256=1024)]))
     checks = {op: {"prefill": dict(agreement=dict(agrees=True), problems=[], platform=platform)} for op in ops}
     pin = load_tessera_serving_runtime_pin()
     digest = "sha256:" + ("0"*64 if change == "unqualified_image" else
@@ -1751,10 +1752,11 @@ def test_stage4_tp2_export_metadata_passes_promotion_gate():
 def test_workload_checks_batch_context_and_all_ranks():
     phase = "M4"
     labels = [{"module":"op0"}, {"module":"op1"}]
-    modules = {"module": {}}
+    modules = {"module": {"format": "TESSERA_BF16_K1_R1024", "contract": "BF16", "roles": [{"q256": 1024}]}}
     scope = SimpleNamespace(tensor_parallel=2, phases={phase:SimpleNamespace(M=4,batch_size=2,context_length=2)},
         operators={f"op{i}":SimpleNamespace(rank=i,modules=("module",), launches={phase:("kernel","native")},
-                                           activation_contract="BF16", structure="dense") for i in range(2)})
+                                           activation_contract="BF16", structure="dense", reference_rungs=(1024,),
+                                           candidate=lambda r: f"TESSERA_BF16_K1_R{r}") for i in range(2)})
     windows = [[10,11,12,13],[20,21,22,23]]
     coords = {phase:dict(windows=[1,0],context_length=2)}
     record = dict(symbol="kernel",decoder="native",platform="chip",contract="BF16")
@@ -1770,6 +1772,10 @@ def test_workload_checks_batch_context_and_all_ranks():
     with pytest.raises(ValueError, match="incomplete workload dispatch"):
         run_workload([phase],coords,windows,scope,modules,labels,launches,
             lambda *a,**k: ([dict(rank=0,records={"module":record}),dict(rank=1,records={})],None))
+    scope.operators["op1"].reference_rungs = (1088,)
+    with pytest.raises(ValueError, match="workload candidate differs for op1"):
+        run_workload([phase], coords, windows, scope, modules, labels, launches, forward)
+    scope.operators["op1"].reference_rungs = (1024,)
     scope.operators["op1"].structure = "routed_moe"
     with pytest.raises(ValueError, match="workload structure differs for op1"):
         run_workload([phase], coords, windows, scope, modules, labels, launches, forward)
@@ -2242,8 +2248,10 @@ def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, m
     (False, False, "body"), (True, False, "body"), (False, True, "body"), (False, False, "head"),
     (False, True, "dense"), (False, True, "routed_moe"),
     (False, False, "pinned_plan"), (False, False, "unpinned_plan"), (False, False, "absent_architecture"),
-    (False, False, "mixed_architecture"), (False, True, "streamed_scope"), (False, True, "different_tp"),
+    (False, False, "mixed_architecture"), (False, False, "partial_architecture"),
+    (False, True, "streamed_scope"), (False, True, "different_tp"),
     (False, True, "dense_structure"), (False, True, "routed_structure"), (False, True, "rung_structure"),
+    (False, True, "mislabeled_rung"),
     (False, True, "target_decode"), (False, True, "target_prefill"), (False, True, "hessian"),
 ])
 def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkeypatch, historical, stamped, scenario, put):
@@ -2257,7 +2265,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     head = scenario == "head"
     stale = scenario in ("dense", "routed_moe")
     wrong_structure = scenario.endswith("_structure")
-    routed = scenario in ("target_prefill", "routed_structure")
+    routed = scenario in ("target_prefill", "routed_structure", "mislabeled_rung")
     foreign_target = scenario.startswith("target_")
     family, route, activation, pair = (FP8, "TESSERA_FP8", "fp8_per_token_dynamic", REFUSED_DENSE_FP8) if head else (
         BF, "TESSERA_BF16", "bf16_unquantized", BF16_LAUNCH)
@@ -2268,17 +2276,18 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     if scenario == "rung_structure":
         family, route, activation = FP8, "TESSERA_FP8", "e4m3_per_row_unfloored_t2"
         pair = ("tessera::fused_window_dense_t2", "native_fused_window_dense_e4m3mma_t2")
-    rung = 1088 if scenario == "rung_structure" else 1024
+    rung = 1088 if scenario in ("rung_structure", "mislabeled_rung") else 1024
+    op_rung = 1024 if scenario == "mislabeled_rung" else rung
     assignment = {"q": f"{family}_R{rung}" + ("@" + activation if activation.endswith("_t2") else "")}
     operator = assignment["q"] + "/q"
     scope["phases"] = {"generation": dict(M=1, batch_size=1, context_length=1),
                       "prompt": dict(M=18, batch_size=1, context_length=18)}
-    if foreign_target or wrong_structure:
+    if foreign_target or wrong_structure or scenario == "mislabeled_rung":
         scope["phases"].pop("generation" if routed or rung == 1088 else "prompt")
         scope["fixed_launches"] = dict.fromkeys(scope["phases"], [])
     if scenario == "streamed_scope":
         scope["tessera_serve_mode"] = "streamed"
-    scope["operators"] = {operator: op_row(family, "q", ["q"], [rung]) | dict(
+    scope["operators"] = {operator: op_row(family, "q", ["q"], [op_rung]) | dict(
         structure=scope["structure"], activation_contract=activation, role_rows=[8], columns=8,
         launches=dict.fromkeys(scope["phases"], pair))}
     stale_key = FP8 + "_R1024/q"
@@ -2299,6 +2308,8 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         plan_doc["architectures"] = [QWEN4_ARCH if foreign_plan or stamped else GLM_ARCH]
     if scenario == "mixed_architecture":
         plan_doc["architectures"].insert(0, QWEN4_ARCH)
+    if scenario == "partial_architecture":
+        plan_doc["architectures"].insert(0, "Qwen3_5ForConditionalGeneration")
     if scenario == "pinned_plan":
         plan_doc["environment"] = {"serving": {"image": QWEN4_IMAGE}}
     plan = put("plan", plan_doc)
@@ -2373,8 +2384,10 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                "absent_architecture": "requires a non-empty architectures list",
                "unpinned_plan": "serving image differs from the construction census",
                "mixed_architecture": "serving image differs from the construction census",
+               "partial_architecture": "serving image differs from the construction census",
                "streamed_scope": "requires a resident Stage 2 scope",
-               "different_tp": "plan differs from tensor parallel degree"}.get(scenario)
+               "different_tp": "plan differs from tensor parallel degree",
+               "mislabeled_rung": "workload candidate differs"}.get(scenario)
     if refusal or stale or wrong_structure:
         refusal = refusal or ("workload structure differs" if wrong_structure else "unqualified workload launch")
         gold_spec = dict(kind="uniform", image=image, prices=prices, gate_ids=gate, receipt=receipt_ref,
@@ -2383,7 +2396,8 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                              model_sha256=scope["checkpoint_sha256"], windows=[{}, {}])))
         gold_output = tmp_path / "gold-output"
         with pytest.raises(ValueError, match=refusal):
-            served_arm(gold_spec, tmp_path, gold_output, plan_doc, {"q": info | {"source_roles": info["roles"]}},
+            served_arm(gold_spec, tmp_path, gold_output, plan_doc,
+                       {"q": info | {"source_roles": info["roles"], "format": assignment["q"], "contract": activation}},
                        assignment, runtime, None, None, [{"q": operator}], manifest, ComminglingScope.parse(scope),
                        {}, contract_raw=snapshot.raw)
         bound = put("stale-control", control | {"workload_dispatch_sha256": codec.sha256(dispatch)})
