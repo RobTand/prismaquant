@@ -26013,7 +26013,8 @@ the pinned `prices` and `summary` files and the name of a complete,
 unconstrained `case`. Both reports must use the same text-only TP1 census
 and Stage 0–2 inputs. Universal retains the Tessera-8 and Tessera-16 choices.
 Blackwell must match every block's candidate formats in the pinned topology.
-Universal must contain the same prices for the formats outside the E2M1 family.
+Universal must contain the same prices for Tessera-8 and Tessera-16.
+Every fixed Tessera frame must also use a format that Universal admits.
 The packager replays the solve and reconstructs each point's resident bytes
 from the tensor census. Publication still requires served validation and
 serving admission.
@@ -26022,6 +26023,7 @@ Give `exports` a list of `checkpoint` directories and pinned `binding` files
 from `export-arm`. The packager accepts direct and partition-merged Tessera exports.
 Together they must cover all measured block choices. Each fixed or variable
 frame must match the priced role hash and operative activation scales.
+A fixed frame must use the native module name in the plan's `runtime_modules`.
 The packager reads each fused frame and checks its role names, row counts,
 and cached blob digests. It also reads the physical scale tensors.
 The routed check uses the pinned loader's FP32 reciprocal reduction for `w13` and `w2`.
@@ -26029,9 +26031,11 @@ Each pin contains `path` and `sha256`. Paths are relative to `SPEC`.
 Give `assets` pins for `tokenizer_config.json`, `tokenizer.json`, and a chat template.
 Use the Transformers revision from the target serving image to package and verify.
 The packager loads the native config and tokenizer with local files and
-`trust_remote_code=False`. It compiles the chat templates and renders a prompt.
+`trust_remote_code=False`. It encodes `Hello` and requires at least one token.
+It compiles the chat templates and renders a prompt.
 Vision also requires native image and processor configs. Qwen4 vision requires
-`video_preprocessor_config.json`. The packager loads the processor and renders a prompt.
+`video_preprocessor_config.json`. The native multimodal processor must load an
+image processor and render a prompt.
 Assets that declare remote code fail the loader check.
 List any additional required filenames in `required_loader_assets`.
 Give `optional_resident_bytes` a receipt pin for each supported optional head.
@@ -26081,9 +26085,12 @@ checkpoint also share the three generated loader files. The upload plan records
 the exact files, sizes, and SHA-256 digests for each revision.
 Run `python -m prismaquant.pact_checkpoint_catalog OUT verify` before upload.
 The verifier checks the published revision roster against the catalog.
-It checks every weight index and serving manifest against the selected shards,
-and reads the catalog shards to verify their frame and scale tensors.
-The index pins the priced role hashes and operative scales in shard order.
+It regenerates the complete config, weight index and serving manifest for each
+published revision and compares their SHA-256 digests with the published bytes.
+The packager and verifier use the native safetensors parser to check tensor
+types, shapes and byte spans. The index pins the priced role hashes and
+operative scales in shard order. For fixed frames, it also pins the native
+module names.
 It checks that all required files are present in the upload plan and revision trees.
 Upload each revision as a complete tree.
 
@@ -26112,7 +26119,7 @@ SHA-256 fields are lowercase hex digests of the exact file bytes.
 | Catalog path | Schema | Fields |
 |---|---|---|
 | `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v1` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `priced_frames_sha256`, `stage0_2` input digests, `text_only_engine_args`, `flagship` tier name, and `tiers`. Each tier records its edition, options, native revision or null, required engine arguments, budget, resident and disk bytes, KV headroom, loss, and three bpp values. |
-| `sensitivity.json` | `prismaquant.pact_checkpoint_catalog.sensitivity.v1` | `blocks` maps each block ID to rows of `[format_index, shard_index, wire_bytes, resident_bytes, loss_ticks]`. The indexes refer to `formats` and the sorted `shards` keys. `shards` and `assets` map filenames to `{bytes, sha256}`. `components` gives each component's shards, resident bytes, parameter count, and optional residency receipt or MTP refusal. The file gives `loss_scale`, `choice_width`, `quantizable_params`, `total_unique_params`, and `frontiers`. |
+| `sensitivity.json` | `prismaquant.pact_checkpoint_catalog.sensitivity.v1` | `blocks` maps each block ID to rows of `[format_index, shard_index, wire_bytes, resident_bytes, loss_ticks]`. The indexes refer to `formats` and the sorted `shards` keys. `shards` and `assets` map filenames to `{bytes, sha256}`. `fixed_formats` maps each fixed Tessera shard to its format. `components` gives each component's shards, resident bytes, parameter count, and optional residency receipt or MTP refusal. The file gives `loss_scale`, `choice_width`, `quantizable_params`, `total_unique_params`, and `frontiers`. |
 | `manifests/serving.json` | `prismaquant.pact_checkpoint_catalog.serving.v1` | Common `config`, `quantization` and `manifest` templates. `shards` maps filenames to `{tensors, payload_bytes, passthrough_bytes, modules, groups}`. This larger file is necessary only to build a custom loader view. |
 
 The 232-block Qwen4 CPU fixture serializes 224 tier records.

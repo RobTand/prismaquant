@@ -18,12 +18,25 @@ def loader_json(raw):
                              constant=lambda value: ValueError(f"invalid number {value}"))
 
 
+def checked_tensor_header(path):
+    from safetensors import SafetensorError, safe_open
+
+    header, start, size = read_safetensors_header(path, loads=loader_json)
+    # The native parser validates dtype, shape, and byte offsets without loading tensor data.
+    try:
+        with safe_open(path, framework="np") as source:
+            require(set(source.keys()) == header.keys() - {"__metadata__"}, f"safetensors roster differs at {path}")
+    except SafetensorError as exc:
+        raise ValueError(f"invalid safetensors at {path}: {exc}") from exc
+    return header, start, size
+
+
 def tensor_parts(checkpoint, mapping, keys, headers):
     parts = {}
     for name in sorted(keys):
         path = str(checkpoint / mapping[name])
         if path not in headers:
-            headers[path] = read_safetensors_header(path)
+            headers[path] = checked_tensor_header(path)
         header, start, size = headers[path]
         parts[name] = (header[name], tensor_span(header, start, size, path, name))
     return parts
@@ -109,11 +122,13 @@ def verified_module_tensors(name, module, scheme, checkpoint, mapped, remainder,
     return parts
 
 
-def verify_catalog_shards(root, shards):
+def verify_catalog_shards(root, shards, frame_formats, fixed_formats):
+    from .pact_campaign_plan import manifest_format
+
     frames = {}
     for filename, row in shards.items():
         path = str(root / filename)
-        header, start, size = read_safetensors_header(path, loads=loader_json)
+        header, start, size = checked_tensor_header(path)
         tensors = header.keys() - {"__metadata__"}
         require(tensors == set(row["tensors"]) and size - start == row["payload_bytes"],
                 f"tensor roster or payload differs in catalog shard {filename}")
@@ -122,12 +137,16 @@ def verify_catalog_shards(root, shards):
         remaining = set(tensors)
         schemes = {name: group["scheme"] for group in row["groups"].values() for name in group["targets"]}
         require(schemes.keys() == row["modules"].keys(), f"config groups differ in catalog shard {filename}")
+        require(bool(row["modules"]) == (filename in frame_formats), f"frame roster differs in shard {filename}")
         for name, module in row["modules"].items():
             remaining.difference_update(verified_module_tensors(
                 name, module, schemes[name], root, mapping, remaining, headers))
         if row["modules"]:
             (name, module), = row["modules"].items()
+            require(manifest_format(module)[0] == frame_formats[filename], f"frame format differs in shard {filename}")
             frames[filename] = frame_identity(module, operative_frame_scales(name, module))
+            if filename in fixed_formats:
+                frames[filename]["runtime_module"] = name
         require(not any(name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remaining), f"unowned wire or scale in catalog shard {filename}")
     return codec.sha256(frames)
@@ -170,8 +189,16 @@ def validate_loader_assets(root, assets, config):
     except Exception as exc:
         raise ValueError(f"native config or tokenizer failed to load: {exc}") from exc
     require(isinstance(tokenizer, tokenizer_class), "tokenizer did not load its declared native class")
+    try:
+        tokens = tokenizer.encode("Hello")
+    except Exception as exc:
+        raise ValueError(f"tokenizer failed to encode Hello: {exc}") from exc
+    require(isinstance(tokens, list) and tokens, "tokenizer failed to encode Hello into tokens")
     _render_chat(tokenizer, [{"role": "user", "content": "Hello"}])
     if "vision_config" in config:
+        from transformers.image_processing_base import ImageProcessingMixin
+        from transformers.processing_utils import ProcessorMixin
+
         native_class("preprocessor_config.json", "image_processor_type")
         processor_class = native_class("processor_config.json", "processor_class")
         if model_type in {"qwen4_exp", "qwen4_moe"} or "video_preprocessor_config.json" in assets:
@@ -181,6 +208,9 @@ def validate_loader_assets(root, assets, config):
         except Exception as exc:
             raise ValueError(f"native processor failed to load: {exc}") from exc
         require(isinstance(processor, processor_class), "processor did not load its declared native class")
+        require(isinstance(processor, ProcessorMixin)
+                and isinstance(getattr(processor, "image_processor", None), ImageProcessingMixin),
+                "vision processor needs an image_processor")
         _render_chat(processor, [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}])
 
 

@@ -17,12 +17,12 @@ from .pact_checkpoint_catalog import (
     UPLOAD_PLAN, WEIGHT_INDEX,
     CheckpointCatalog, available_heads, encode_block_menus, encode_choices, freeze_file, mtp_head_error,
     require, required_engine_args,
-    tier_grid, verify_revision_trees,
+    tier_grid, universal_format, verify_revision_trees,
 )
 from .pact_checkpoint_files import (
-    frame_identity, frame_price_identity, operative_frame_scales, tensor_parts, verified_module_tensors,
+    checked_tensor_header, frame_identity, frame_price_identity, operative_frame_scales, tensor_parts,
+    verified_module_tensors,
 )
-from .source_read_plan import read_tensor_header
 from .tessera_formats import parse_tessera_format_name
 
 def _head_filename(fmt):
@@ -84,13 +84,20 @@ def _campaign_prices(spec, base):
     topology = read_pin(Path(black["input_directory"]), black["inputs"]["topology"])
     roster = {block["module"]: {fmt for _, fmt in block["candidate_formats"]} for block in topology["blocks"]}
     require(roster.keys() == menus["blackwell"].keys(), "Blackwell block roster differs from topology")
+    allowed = universal.get("allowed_formats")
+    if allowed is not None:
+        allowed = set(allowed)
     for module, full in menus["blackwell"].items():
         require(full.keys() == roster[module], f"Blackwell format menu differs from topology at {module}")
-        expected = {fmt: row for fmt, row in full.items() if not fmt.startswith("TESSERA_E2M1_")}
-        require(menus["universal"][module] == expected, "Universal must keep the measured Tessera-8 and Tessera-16 menu")
+        expected = {fmt: row for fmt, row in full.items() if universal_format(fmt)}
+        require(menus["universal"][module] == expected and (allowed is None or expected.keys() <= allowed),
+                "Universal must keep the measured Tessera-8 and Tessera-16 menu")
         require(all(parse_tessera_format_name(fmt)[0].base in {"E2M1", "E4M3", "BF16"} for fmt in full),
                 f"unsupported edition format at {module}")
     common = ((module, fmt) for module, menu in menus["universal"].items() for fmt in menu)
+    for module, fmt in topology["fixed_wire_manifest"].items():
+        require(universal_format(fmt) and (allowed is None or fmt in allowed),
+                f"Universal excludes fixed format {fmt} at {module}")
     for module, fmt in (*common, *topology["fixed_wire_manifest"].items()):
         key = f"{fmt}/{module}"
         require(black["frames"][key] == universal["frames"][key], f"edition frame evidence differs at {key}")
@@ -190,7 +197,10 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
         for block, info in deployed_modules.items():
             fmt = info["format"]
             price = priced["frames"][f"{fmt}/{block}"]
-            expected_frame = priced["fixed_frames"][block] if block in priced["fixed_frames"] else price["container_bytes"]
+            if block in priced["fixed_frames"]:
+                require(info["source_module"] == plan["runtime_modules"][block],
+                        f"fixed runtime module differs from the plan at {block}")
+            expected_frame = priced["fixed_frames"].get(block, price["container_bytes"])
             require(info["container_bytes"] == expected_frame, f"export uses a different frame at {block}/{fmt}")
             require(codec.encoded(frame_identity(info, operative_frame_scales(block, info))) ==
                     codec.encoded(frame_price_identity(price)),
@@ -225,10 +235,10 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                     pending[name] = (parts, {native: original}, {group: scheme})
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remainder), "unowned wire or scale in export")
+            parts = tensor_parts(frozen, mapped, remainder, headers)
             identity = passthrough_identity(frozen, mapped, remainder)
             if shared is None:
                 shared = identity
-                parts = tensor_parts(frozen, mapped, remainder, headers)
                 payloads, components, mtp_duplicate = _components(
                     fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()), config, residency)
             require(shared == identity, "passthrough bytes differ across exports")
@@ -322,10 +332,11 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, config, 
             frozen = root / name
             record = freeze_file(Path(ref["source"]), frozen, ref["sha256"], ref.get("bytes"))
             names = by_file[name]
-            headers = read_tensor_header(frozen)
+            checked = checked_tensor_header(str(frozen))
+            headers = {key: row for key, row in checked[0].items() if key != "__metadata__"}
             require(headers.keys() == names and all(row["dtype"] == "BF16" for row in headers.values()),
                     f"host PLE shard roster or dtype differs at {name}")
-            parts = tensor_parts(root, dict.fromkeys(names, name), names, {})
+            parts = tensor_parts(root, dict.fromkeys(names, name), names, {str(frozen): checked})
             shards[name] = _put_shard(root, recipe, name, parts, frozen=record)
             ple_params += sum(checkpoint_parameter_counts(headers).values())
             ple_names.append(name)
@@ -466,6 +477,7 @@ def package_campaign(spec, base, output):
         assets[name] = freeze_file(source.path, catalog_root / name, source.sha256, ref.get("byte_count"))
     sensitivity = codec.encoded(dict(schema=f"{SCHEMA}.sensitivity.v1", loss_scale=scale, choice_width=width,
                                      **encode_block_menus(blocks, shards), shards=shards,
+                                     fixed_formats={shard: fmt for (_, fmt), shard in fixed.items()},
                                      frontiers=frontiers, components=components, assets=assets,
                                      quantizable_params=priced["quantizable_params"], total_unique_params=plan["total_unique_params"]))
     sref = write(catalog_root, SENSITIVITY, sensitivity)
@@ -474,6 +486,8 @@ def package_campaign(spec, base, output):
     mref = write(catalog_root, SERVING, codec.encoded(serving))
     priced_frames = {shard: frame_price_identity(priced["frames"][f"{fmt}/{block}"])
                      for (block, fmt), shard in (expected | fixed).items()}
+    for (block, _), shard in fixed.items():
+        priced_frames[shard]["runtime_module"] = plan["runtime_modules"][block]
     index = dict(schema=f"{SCHEMA}.index.v1", catalog_revision="catalog", sensitivity_sha256=sref["sha256"],
                  priced_frames_sha256=codec.sha256(priced_frames),
                  serving_sha256=mref["sha256"], stage0_2=provenance, text_only_engine_args=text_args, tiers={})

@@ -52,6 +52,10 @@ def gb_bytes(value):
     return size
 
 
+def universal_format(fmt):
+    return isinstance(fmt, str) and fmt.startswith(("TESSERA_E4M3_K1_R", "TESSERA_BF16_K1_R"))
+
+
 def encode_choices(indices, width):
     size = (len(indices) * width + 7) // 8
     packed = sum(index << (i * width) for i, index in enumerate(indices))
@@ -231,8 +235,12 @@ class CheckpointCatalog:
         self.menus = tuple(menus)
         self.choice_width = self.table["choice_width"]
         self.components = self.table["components"]
+        self.fixed_formats = CHECK.mapping(self.table.get("fixed_formats"), where="fixed frame formats")
         self.text_engine_args = tuple(self.index["text_only_engine_args"])
         require(self.components.keys() == {"base", "ple", *HEADS}, "invalid component roster")
+        require(self.fixed_formats.keys() <= set(self.components["base"]["shards"])
+                and all(universal_format(fmt) for fmt in self.fixed_formats.values()),
+                "Universal excludes a fixed frame format")
         require(blocks and self.table["frontiers"].keys() == set(EDITIONS), "invalid edition or block roster")
         require(type(self.choice_width) is int
                 and self.choice_width == max(1, (max(map(len, self.menus)) - 1).bit_length()) <= 8,
@@ -240,6 +248,7 @@ class CheckpointCatalog:
         require(type(self.table["loss_scale"]) is int and self.table["loss_scale"] > 0, "invalid loss scale")
         require(0 < self.table["quantizable_params"] <= self.table["total_unique_params"], "invalid model counts")
         refs = []
+        self.frame_formats = dict(self.fixed_formats)
         for record in self.components.values():
             refs.extend(record["shards"])
             CHECK.integer(record["resident_bytes"], where="component resident bytes", minimum=0)
@@ -249,8 +258,9 @@ class CheckpointCatalog:
         require(self.components["ple"]["resident_bytes"] == 0, "host PLE has GPU resident bytes")
         for menu in self.menus:
             require(0 < len(menu) <= 256, "invalid block menu")
-            for _, (shard, wire, resident, loss) in menu:
+            for fmt, (shard, wire, resident, loss) in menu:
                 refs.append(shard)
+                self.frame_formats[shard] = fmt
                 for value in (wire, resident, loss):
                     require(type(value) is int and value >= 0, "invalid block price")
         require(len(refs) == len(self.shards) and set(refs) == self.shards.keys(), "invalid shard ownership")
@@ -303,7 +313,7 @@ class CheckpointCatalog:
             packed >>= self.choice_width
             require(choice < len(menu), "frontier references a missing format")
             fmt, (shard, nbytes, _, ticks) = menu[choice]
-            require(edition != "universal" or not fmt.startswith("TESSERA_E2M1_"), "Universal frontier contains Tessera-4")
+            require(edition != "universal" or universal_format(fmt), "Universal frontier contains an excluded format")
             formats.append(fmt)
             shards.append(shard)
             wire += nbytes
@@ -362,6 +372,11 @@ class CheckpointCatalog:
         return dict(self.table["assets"], **{name: self.shards[name] for name in choice.shards})
 
     def write_checkpoint(self, choice, recipe, output):
+        for name, doc in self._checkpoint_documents(choice, recipe).items():
+            with (output / name).open("xb") as handle:
+                handle.write(codec.encoded(doc))
+
+    def _checkpoint_documents(self, choice, recipe):
         from tessera.metadata import fp4_predicate_record, module_activation_contract, requires_input_global_scale
 
         from .activation_operators import checkpoint_method
@@ -378,6 +393,11 @@ class CheckpointCatalog:
             require((bool(names) and names <= selected) if enabled else names.isdisjoint(selected),
                     f"selected {key} shard roster differs")
         require(set(mapping.values()) == selected, "checkpoint shard roster differs")
+        if choice.edition == "universal":
+            from .pact_campaign_plan import manifest_format
+
+            require(all(universal_format(manifest_format(row)[0]) for row in modules.values()),
+                    "Universal checkpoint contains an excluded format")
         method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
                                    for name, g in groups.items())
         config["quantization_config"] = recipe["quantization"] | dict(quant_method=method, config_groups=groups)
@@ -410,10 +430,8 @@ class CheckpointCatalog:
                             disposition=("mixed" if moe["modules"] else "quantized") if routed else "passed_through_bf16",
                             quantized_stacks=sorted(routed), quantized_logical_units=len(roles),
                             quantized_source_tensors=len({role.get("source_tensor", role["tensor"]) for role in roles})))
-        for name, doc in ((CONFIG, config), (WEIGHT_INDEX, dict(metadata=dict(total_size=payload), weight_map=mapping)),
-                          (MANIFEST, manifest)):
-            with (output / name).open("xb") as handle:
-                handle.write(codec.encoded(doc))
+        return {CONFIG: config, WEIGHT_INDEX: dict(metadata=dict(total_size=payload), weight_map=mapping),
+                MANIFEST: manifest}
 
 
 def _checkpoint_parts(recipe, shards):
@@ -431,7 +449,7 @@ def _checkpoint_parts(recipe, shards):
 
 
 def _verify_catalog_revisions(output, revisions):
-    from .pact_checkpoint_files import loader_json, validate_loader_assets, verify_catalog_shards
+    from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
 
     root = output / "catalog"
     catalog = CheckpointCatalog((root / INDEX).read_bytes(), (root / SENSITIVITY).read_bytes())
@@ -447,11 +465,11 @@ def _verify_catalog_revisions(output, revisions):
     require(flagship in published and revisions.keys() == published.keys() | {"main", "catalog"}
             and all(row["native_revision"] == name for name, row in published.items()),
             "published revision roster differs from catalog")
-    require(verify_catalog_shards(root, recipe["shards"]) == catalog.index["priced_frames_sha256"],
+    require(verify_catalog_shards(root, recipe["shards"], catalog.frame_formats, catalog.fixed_formats) ==
+            catalog.index["priced_frames_sha256"],
             "verified frame identities differ from priced frames")
     validate_loader_assets(root, assets, recipe["config"])
-    checked = set()
-    index_bytes = codec.sha256(catalog.index)
+    loader_digests = {}
     for name, tier in (published | {"main": tiers[flagship]}).items():
         choice = catalog.select(tier["resident_bytes"], tier["edition"], vision=tier["vision"], mtp=tier["mtp"])
         require(not choice.required_engine_args, f"revision {name} requires engine arguments")
@@ -462,21 +480,12 @@ def _verify_catalog_revisions(output, revisions):
             expected[REVISION_README] = actual[REVISION_README]
         require(expected == {key: value for key, value in actual.items() if key not in LOADER_FILES},
                 f"shard or asset roster differs in revision {name}")
-        identity = (choice.shards, choice.vision, choice.mtp, *(actual[key]["sha256"] for key in LOADER_FILES))
-        if identity in checked:
-            continue
-        checked.add(identity)
-        config, index, manifest = (loader_json((output / name / file).read_bytes()) for file in LOADER_FILES)
-        modules, groups, mapping = _checkpoint_parts(recipe, choice.shards)
-        require(index["weight_map"] == mapping and index["metadata"]["total_size"] ==
-                sum(recipe["shards"][shard]["payload_bytes"] for shard in choice.shards),
-                f"weight index shard references or payload differ in revision {name}")
-        quant = config.pop("quantization_config")
-        require(config == component_config(recipe["config"], vision=choice.vision, mtp=choice.mtp)
-                and quant["config_groups"] == groups, f"loader config differs in revision {name}")
-        require(manifest["modules"] == modules and manifest["catalog_sha256"] == index_bytes
-                and manifest["optional_heads"] == dict(vision=choice.vision, mtp=choice.mtp)
-                and manifest["required_engine_args"] == [], f"serving manifest differs in revision {name}")
+        identity = (choice.edition, choice.shards, choice.vision, choice.mtp)
+        if identity not in loader_digests:
+            loader_digests[identity] = {file: codec.sha256(doc)
+                                        for file, doc in catalog._checkpoint_documents(choice, recipe).items()}
+        for file, digest in loader_digests[identity].items():
+            require(actual[file]["sha256"] == digest, f"loader document {file} differs in revision {name}")
 
 
 def _manifest_totals(modules, passthrough, checkpoint_size):
