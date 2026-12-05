@@ -39,14 +39,18 @@ def format_lane(fmt):
     return family, resolve_activation_contract(family, operator), int(q256)
 
 
+def format_rank(fmt):
+    try:
+        return _FAMILIES.index(format_lane(fmt)[0])
+    except (TypeError, ValueError):
+        return None
+
+
 def tier_admits(edition, fmt, *, fixed=False):
     if fixed and fmt in ("BF16", "PASSTHROUGH"):
         return True
-    try:
-        family, _, _ = format_lane(fmt)
-    except (TypeError, ValueError):
-        return False
-    return _FAMILIES.index(family) <= EDITIONS.index(edition)
+    rank = format_rank(fmt)
+    return rank is not None and rank <= EDITIONS.index(edition)
 
 
 def block_format_key(role_formats):

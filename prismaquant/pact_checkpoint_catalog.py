@@ -4,13 +4,11 @@ from __future__ import annotations
 
 from binascii import a2b_base64, b2a_base64
 from bisect import bisect_right
-from dataclasses import dataclass
-from functools import cached_property
-from stat import S_ISREG
+from collections import namedtuple
 
 from .contract_checks import Contract, strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, is_sha256hex
-from .pact_campaign_roles import EDITIONS, resolve_platform_tier, tier_admits
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from .pact_campaign_roles import EDITIONS, format_rank, resolve_platform_tier, tier_admits
 
 GB = 10**9
 INDEX = "manifests/index.json"
@@ -30,6 +28,7 @@ MTP_ENGINE_ARGS = ("--speculative-config", '{"method":"mtp","num_speculative_tok
 CHECK = Contract()
 require = CHECK.require
 _FILE_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.@+-"
+_HEX_CHARACTERS = "0123456789abcdef"
 SCHEMA = "prismaquant.pact_checkpoint_catalog"
 INDEX_SCHEMA = f"{SCHEMA}.index.v2"
 SENSITIVITY_SCHEMA = f"{SCHEMA}.sensitivity.v2"
@@ -81,7 +80,7 @@ def encode_block_menus(blocks, shards):
 
 
 def _checked_json(raw, digest, schema):
-    if digest is not None:
+    if digest is not None or schema in ("sensitivity", "serving"):
         require(bytes_sha256hex(raw) == CHECK.sha256(digest, where=schema), f"{schema}: SHA-256 differs")
     doc = strict_json_loads(raw, duplicate=lambda key: ValueError(f"duplicate field {key}"),
                             constant=lambda value: ValueError(f"invalid number {value}"))
@@ -92,6 +91,8 @@ def _checked_json(raw, digest, schema):
 
 def verify_revision_trees(output):
     """Verify all local revision rosters and file bytes against the upload plan."""
+    from stat import S_ISREG
+
     plan = output / UPLOAD_PLAN
     require(not plan.is_symlink() and plan.is_file(), "upload-plan.json must be a regular file")
     revisions = _checked_json(plan.read_bytes(), None, "upload")["revisions"]
@@ -190,19 +191,10 @@ def component_config(config, *, vision, mtp):
     return result
 
 
-@dataclass(frozen=True)
-class CheckpointChoice:
-    edition: str
-    formats: tuple[str, ...]
-    shards: tuple[str, ...]
-    resident_bytes: int
-    loss_ticks: int
-    wire_bytes: int
-    budget_bytes: int
-    kv_reserve_bytes: int
-    vision: bool
-    mtp: bool
-    required_engine_args: tuple[str, ...]
+CheckpointChoice = namedtuple("CheckpointChoice", (
+    "edition", "formats", "shards", "resident_bytes", "loss_ticks", "wire_bytes",
+    "budget_bytes", "kv_reserve_bytes", "vision", "mtp", "required_engine_args",
+))
 
 
 class CheckpointCatalog:
@@ -214,14 +206,15 @@ class CheckpointCatalog:
         self.shards = self.table["shards"]
         blocks = self.table["blocks"]
         formats, names = self.table["formats"], sorted(self.shards)
-        require(formats == sorted(set(formats)), "invalid catalog format roster")
         self.mixed_formats = CHECK.mapping(self.table["mixed_formats"], where="mixed block formats")
-        require(self.mixed_formats.keys() <= set(formats), "unowned mixed block formats")
-        require(all(map(is_sha256hex, self.mixed_formats)), "invalid mixed block choice digest")
-        self.allowed = {edition: {
-            fmt for fmt in formats if tier_admits(edition, self.mixed_formats.get(fmt, fmt))
-        } for edition in EDITIONS}
-        require(self.allowed["blackwell"] == set(formats), "unknown catalog format")
+        ranks = {fmt: format_rank(self.mixed_formats.get(fmt, fmt)) for fmt in formats}
+        require(formats == sorted(ranks), "invalid catalog format roster")
+        require(self.mixed_formats.keys() <= ranks.keys(), "unowned mixed block formats")
+        require(all(len(fmt) == 64 for fmt in self.mixed_formats)
+                and not "".join(self.mixed_formats).strip(_HEX_CHARACTERS), "invalid mixed block choice digest")
+        require(None not in ranks.values(), "unknown catalog format")
+        self.allowed = {edition: {fmt for fmt, rank in ranks.items() if rank <= ceiling}
+                        for ceiling, edition in enumerate(EDITIONS)}
         self.formats, self.names = formats, names
         self.menus = tuple(blocks[block] for block in sorted(blocks))
         self.choice_width = self.table["choice_width"]
@@ -259,12 +252,16 @@ class CheckpointCatalog:
                 refs.append(names[shard])
                 previous = fmt
         require(len(refs) == len(self.shards) and set(refs) == self.shards.keys(), "invalid shard ownership")
-        for name, record in (self.shards | self.table["assets"]).items():
-            size = record["bytes"]
-            if not (flat_filename(name) and type(size) is int and size > 0 and is_sha256hex(record["sha256"])):
-                raise ValueError(f"invalid file identity for {name}")
-        require(not (self.shards.keys() & self.table["assets"].keys()), "loader asset collides with a shard")
         assets = self.table["assets"]
+        files, digests = self.shards | assets, []
+        for name, record in files.items():
+            size, digest = record["bytes"], record["sha256"]
+            if not (name[:1].isalnum() and type(size) is int and size > 0 and type(digest) is str and len(digest) == 64):
+                raise ValueError(f"invalid file identity for {name}")
+            digests.append(digest)
+        require(not "".join(files).strip(_FILE_CHARACTERS) and not "".join(digests).strip(_HEX_CHARACTERS),
+                "invalid file identity")
+        require(self.shards.keys().isdisjoint(assets), "loader asset collides with a shard")
         require({"tokenizer_config.json", "tokenizer.json"} <= assets.keys(),
                 "loader assets need a tokenizer config and vocabulary")
         self.resident = {}
@@ -273,17 +270,20 @@ class CheckpointCatalog:
         for edition, rows in self.table["frontiers"].items():
             previous_resident, previous_loss = -1, None
             for resident, loss, indices in rows:
-                require(type(resident) is int and resident > previous_resident and type(loss) is int and loss >= 0
-                        and (previous_loss is None or loss < previous_loss) and len(indices) == encoded_choice_length,
-                        f"invalid {edition} frontier")
+                if not (type(resident) is int and resident > previous_resident and type(loss) is int and loss >= 0
+                        and (previous_loss is None or loss < previous_loss) and len(indices) == encoded_choice_length):
+                    raise ValueError(f"invalid {edition} frontier")
                 previous_resident, previous_loss = resident, loss
             require(rows, f"empty {edition} frontier")
             self.resident[edition] = tuple(row[0] for row in rows)
 
-    @cached_property
+    @property
     def frame_formats(self):
-        return ({name: fmt for name, fmt in self.fixed_formats.items() if fmt not in ("BF16", "PASSTHROUGH")}
-                | {self.names[shard]: self.formats[fmt] for menu in self.menus for fmt, shard, *_ in menu})
+        if not hasattr(self, "_frame_formats"):
+            self._frame_formats = ({name: fmt for name, fmt in self.fixed_formats.items()
+                                    if fmt not in ("BF16", "PASSTHROUGH")}
+                                   | {self.names[shard]: self.formats[fmt] for menu in self.menus for fmt, shard, *_ in menu})
+        return self._frame_formats
 
     def _heads(self, vision, mtp):
         require(type(vision) is bool and type(mtp) is bool, "vision and MTP must be boolean")
@@ -445,7 +445,6 @@ def _budget_label(size):
 
 def tier_grid(catalog, edition, *, vision=False, mtp=False, epsilon=None):
     """Clip card windows and alias the retained checkpoints."""
-    from dataclasses import replace
     from fractions import Fraction
 
     if epsilon is None:
@@ -465,23 +464,20 @@ def tier_grid(catalog, edition, *, vision=False, mtp=False, epsilon=None):
         for mode, cap in (("kv", clipped_start), ("balanced", (clipped_start + clipped_stop) // 2),
                           ("max", clipped_stop)):
             aliases[f"{card}gb-{mode}"] = card * GB, cap
-    previous = None
     kept = []
     for cap in sorted(budgets):
         choice = catalog.select(cap, edition, vision=vision, mtp=mtp)
-        if previous is not None and (choice.loss_ticks == previous.loss_ticks or cap != high
-                                    and previous.loss_ticks - choice.loss_ticks < epsilon * catalog.table["loss_scale"]):
+        if kept and (choice.loss_ticks == kept[-1].loss_ticks or cap != high
+                     and kept[-1].loss_ticks - choice.loss_ticks < epsilon * catalog.table["loss_scale"]):
             continue
         kept.append(choice)
-        previous = choice
-    final = replace(kept[-1], budget_bytes=high)
     sizes = [choice.resident_bytes for choice in kept]
     labels = {_budget_label(choice.budget_bytes): (choice, None) for choice in kept[1:-1]}
     labels["min"] = kept[0], None
     if high != low:
-        labels["max"] = final, None
+        labels["max"] = kept[-1]._replace(budget_bytes=high), None
     return (labels
-            | {name: (replace(kept[bisect_right(sizes, cap) - 1], budget_bytes=cap), card)
+            | {name: (kept[bisect_right(sizes, cap) - 1]._replace(budget_bytes=cap), card)
                for name, (card, cap) in aliases.items()})
 
 
@@ -543,7 +539,7 @@ def main(argv=None):
 
                 catalog.materialize(choice, Path(root).joinpath, Path(flags["output"]),
                                     acknowledge_engine_args=flags.get("acknowledge-engine-args", False))
-        print(codec.encoded(result).decode("ascii"))
+        print(codec.text(result))
     except (GetoptError, KeyError, TypeError, ValueError, OSError) as exc:
         print(f"{sys.argv[0]}: {exc}", file=sys.stderr)
         raise SystemExit(2) from None

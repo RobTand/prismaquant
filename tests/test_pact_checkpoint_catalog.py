@@ -1,7 +1,7 @@
 """Check PACT package publication with pinned CPU fixtures."""
 
 from base64 import b64decode
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from itertools import combinations, product
 import subprocess
 import sys
@@ -411,7 +411,7 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
     with pytest.raises(ValueError, match="passthrough lm_head"):
         opened.select(gb_bytes("23"), "blackwell", mtp=True)
     recipe = _json(catalog / SERVING)
-    forged = replace(choice, mtp=True, shards=(*choice.shards, "mtp-00001.safetensors"))
+    forged = choice._replace(mtp=True, shards=(*choice.shards, "mtp-00001.safetensors"))
     with pytest.raises(ValueError, match="passthrough lm_head"):
         opened.write_checkpoint(forged, recipe, tmp_path)
 
@@ -753,7 +753,7 @@ def test_qwen3_next_wire_head_refuses_mtp(tmp_path, monkeypatch, capsys):
     catalog.components["mtp"].update(refusal=None, resident_bytes=22)
     with pytest.raises(ValueError, match="passthrough lm_head"):
         catalog.select(gb_bytes("23"), "blackwell", mtp=True)
-    forged = replace(choice, mtp=True, shards=(*choice.shards, "mtp-00001.safetensors"))
+    forged = choice._replace(mtp=True, shards=(*choice.shards, "mtp-00001.safetensors"))
     with pytest.raises(ValueError, match="passthrough lm_head"):
         catalog.materialize(forged, (root / "catalog").joinpath, tmp_path / "mtp")
     assert not (tmp_path / "mtp").exists()
@@ -955,9 +955,16 @@ def test_selector_rejects_invalid_pins_and_json(tmp_path, monkeypatch, capsys):
         CheckpointCatalog(index, data, index_sha256="0" * 64)
     with pytest.raises(ValueError, match="sensitivity: SHA-256 differs"):
         CheckpointCatalog(index, data + b" ")
+    with pytest.raises(ValueError, match="sensitivity must be a non-empty string"):
+        CheckpointCatalog(codec.encoded(catalog.index | {"sensitivity_sha256": None}), data)
     for field, error in ((b'"schema":false,', "duplicate field schema"), (b'"extra":NaN,', "invalid number NaN")):
         broken = b"{" + field + data[1:]
         with pytest.raises(ValueError, match=error):
+            CheckpointCatalog(codec.encoded(catalog.index | {"sensitivity_sha256": bytes_sha256hex(broken)}), broken)
+    for name, digest in (("asset/extra.json", "0" * 64), ("extra.json", "A" * 64)):
+        assets = catalog.table["assets"] | {name: {"bytes": 1, "sha256": digest}}
+        broken = codec.encoded(catalog.table | {"assets": assets})
+        with pytest.raises(ValueError, match="invalid file identity"):
             CheckpointCatalog(codec.encoded(catalog.index | {"sensitivity_sha256": bytes_sha256hex(broken)}), broken)
     with pytest.raises(SystemExit, match="2"):
         main([str(root), "select", "--budget", "24", "--edition", "a16", "--platform", "SM_80"])
