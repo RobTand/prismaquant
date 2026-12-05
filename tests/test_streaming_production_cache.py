@@ -587,7 +587,7 @@ def test_tessera_cache_menu_uses_recorded_head_context_and_tp(tmp_path, render_s
     save_file({"lm_head.weight": torch.zeros(128, 256)}, tmp_path / "model.safetensors")
     scope = {"tp_degree": 2, "target": {
         "platform": "sm_121", "execution_mode": "eager", "residency": "resident",
-        "runtime_image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
+        "runtime_image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
     }, "by_unit": {}}
     fmt = "TESSERA_E4M3_K1_R1024"
     metadata = {"export_container": "tessera", "tessera_serving_scope": scope}

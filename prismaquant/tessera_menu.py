@@ -609,34 +609,51 @@ def snapshot_rung_admission(name: str, snapshot, *, serving_context=None):
     return verdict
 
 
+def require_head_candidate(grid_name, rate, activation, owner, shape, *, tp_degree, context):
+    from tessera.export_serving import family_for, grid_for, require_head_admission, served_recipe
+    from .activation_operators import grid_activation_contract
+
+    rows, columns = shape
+    grid = grid_for(grid_name)
+    recipe = served_recipe(grid, rate)
+    scheme = dict(family=family_for(grid), q256=rate, rows=rows, columns=columns, source_rows=rows,
+                  activation_contract=grid_activation_contract(grid.name, activation))
+    require_head_admission(scheme, owner, grid, shape, body=recipe.body, plane=recipe.scale_plane,
+                           span=recipe.span, window_bits=recipe.window_bits, fit_tp_size=tp_degree,
+                           target_platform=context.platform, runtime_image=context.runtime_image,
+                           required_lanes=(), wire_facts=None)
+
+
 def tessera_output_head_formats(model_path, profile, context, *,
                                 tensor_parallel=1) -> frozenset[str]:
-    """Intersect the pinned producer's head surface with native dense cells."""
+    """Intersect the pinned producer's head formats with cells on a qualified image."""
     from pathlib import Path
-    from .tessera_runtime_contract import installed_runtime_snapshot
+    from .activation_operators import FAMILY_ACTIVATIONS, candidate_format
+    from .output_head import independent_output_head
+    from .tessera_runtime_contract import installed_runtime_snapshot, qualified_image
     from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
 
-    if model_path is None or context is None or profile.name != "glm5_next" or context.structure != "dense":
+    if context is None or context.structure != "dense":
         return frozenset()
     try:
         snapshot = installed_runtime_snapshot()
-        snapshot.require_exact_pin()
+        selection = independent_output_head(model_path, profile)
+        if selection is None:
+            return frozenset()
+        config, shards = selection
+        qualified_image(config, context.runtime_image, contract=snapshot)
         from tessera import export_serving as producer
         from tessera.serving_parts import source_inventory
-        from tessera.vocab_geometry import vocab_parallel_rows
 
+        head, = (name for names in shards.values() for name in names)
         source = Path(model_path)
         source_inventory(source)
-        head = profile.lm_head_name() + ".weight"
-        _, shapes, _, _ = producer.quantizable(source, selected=(head,))
-        rows, cols = shapes[head]
-        per_rank = vocab_parallel_rows(rows, tensor_parallel)
+        _, shapes, _, _ = producer.quantizable(source, selected=(head,), config=config)
+        shape = shapes[head]
     except (AttributeError, ImportError, KeyError, OSError, SystemExit,
             TesseraServingRuntimePinError, ValueError):
         return frozenset()
 
-    if per_rank * tensor_parallel != rows:
-        return frozenset()
     tp_facts = _tensor_parallel_facts(snapshot) if tensor_parallel > 1 else None
     admitted = set()
     for name in contract_attested_rung_names(snapshot):
@@ -644,14 +661,20 @@ def tessera_output_head_formats(model_path, profile, context, *,
         if parsed is None:
             continue
         family, rung = parsed
-        grid = producer.grid_for(f"{family.base}x{family.arity}" if family.arity > 1 else family.base)
-        # The pinned producer's head plan accepts the FP8 wire family.
-        if (producer.family_for(grid) == producer.FP8
-                and snapshot_rung_admission(name, snapshot, serving_context=context).admitted
-                and _tp_legal(family, rung, (rows, cols), tp_degree=tensor_parallel,
-                              parallel_kind=PARALLEL_COLUMN, require_attested_world=True,
-                              unit=head, structure=context.structure, tp_facts=tp_facts)[0]):
-            admitted.add(name)
+        if not _tp_legal(family, rung, shape, tp_degree=tensor_parallel,
+                         parallel_kind=PARALLEL_COLUMN, require_attested_world=True,
+                         unit=head, structure=context.structure, tp_facts=tp_facts)[0]:
+            continue
+        grid = f"{family.base}x{family.arity}" if family.arity > 1 else family.base
+        for operator in FAMILY_ACTIVATIONS[family.name]:
+            candidate = candidate_format(name, operator)
+            if not snapshot_rung_admission(candidate, snapshot, serving_context=context).admitted:
+                continue
+            try:
+                require_head_candidate(grid, rung, operator, head, shape, tp_degree=tensor_parallel, context=context)
+            except ValueError:
+                continue
+            admitted.add(candidate)
     return frozenset(admitted | {"BF16"}) if admitted else frozenset()
 
 

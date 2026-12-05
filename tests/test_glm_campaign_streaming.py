@@ -602,7 +602,7 @@ def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
     if admit_head:
         common += ["--tessera-platform", "sm_121", "--tessera-residency", "resident",
                    "--tessera-execution-mode", "eager", "--tessera-runtime-image",
-                   "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14"]
+                   "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"]
     census, root = tmp_path / "census.json", tmp_path / "capture"
     assert campaign.main([*common, "--cache-dir", str(tmp_path / "census-cache"),
                           "--census-out", str(census)]) == 0
@@ -639,7 +639,7 @@ def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
         argv = [*common, "--out", str(out), "--cache-dir", str(tmp_path / policy),
                 "--units", str(selection), "--calibration-census", str(census),
                 "--calibration-cache", str(manifest), "--calibration-cache-sha256", capture.sha256(manifest),
-                "--source-snapshot-policy", policy, "--max-rounds", "1"]
+                "--source-snapshot-policy", policy, "--rate-band", "1024,1024", "--max-rounds", "1"]
         if not admit_head:
             with pytest.raises(RuntimeError, match=r"lm_head"):
                 campaign.main(argv)
