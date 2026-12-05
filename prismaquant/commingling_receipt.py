@@ -130,8 +130,8 @@ def _scope_mapping(value):
     if isinstance(value, OperatorScope) and (value.activation_contract is None
             or value.activation_contract == resolve_activation_contract(value.family)):
         omitted = ("activation_contract",)
-    elif isinstance(value, ComminglingScope) and value.serving_source_sha256 is None:
-        omitted = ("serving_source_sha256",)
+    elif isinstance(value, ComminglingScope):
+        omitted = tuple(k for k in ("serving_source_sha256", "runtime_image") if getattr(value, k) is None)
     if is_dataclass(value):
         value = vars(value)
     if isinstance(value, Mapping):
@@ -156,7 +156,7 @@ def _normalize_raw_scope(value):
                                     and contract == resolve_activation_contract(family)):
                 op = {k: v for k, v in op.items() if k != "activation_contract"}
         normalized[label] = op
-    return {**{k: v for k, v in value.items() if k != "serving_source_sha256" or v is not None},
+    return {**{k: v for k, v in value.items() if k not in ("serving_source_sha256", "runtime_image") or v is not None},
             "operators": normalized}
 
 
@@ -286,6 +286,7 @@ class ComminglingScope:
     workload_denominator: str
     required_fused_strata: tuple[str, ...]
     serving_source_sha256: str | None = None
+    runtime_image: str | None = None
 
     def digest(self) -> str:
         """Hash the serving scope with the receipt's canonical JSON encoding."""
@@ -293,11 +294,14 @@ class ComminglingScope:
 
     @classmethod
     def parse(cls, raw):
-        d = _record_fields(cls, {"serving_source_sha256": None, **check.mapping(raw, where=cls.__name__)})
+        d = _record_fields(cls, {"serving_source_sha256": None, "runtime_image": None, **check.mapping(raw, where=cls.__name__)})
         check.require(d["checkpoint_kind"] in ("checkpoint", "operator_fixture"), "unknown checkpoint_kind")
         for key in ("checkpoint_sha256", "profile_sha256", "contract_sha256", "kernel_build_sha256", "protocol_sha256"):
             check.sha256(d[key], where=key)
         check.string(d["runtime_image_digest"], where="runtime_image_digest", pattern=re.compile("sha256:[0-9a-f]{64}"))
+        if d["runtime_image"] is not None:
+            check.require(check.string(d["runtime_image"], where="runtime_image").endswith("@" + d["runtime_image_digest"]),
+                          "serving image differs from its digest")
         check.string(d["tessera_commit"], where="tessera_commit", pattern=re.compile("[0-9a-f]{40}"))
         if d["serving_source_sha256"] is not None:
             check.sha256(d["serving_source_sha256"], where="serving_source_sha256")
@@ -593,9 +597,15 @@ def require_pricing_pin(scope):
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
     pin = load_tessera_serving_runtime_pin()
-    check.require((scope.tessera_commit, scope.contract_sha256) == (pin.commit, pin.contract_sha256),
-                  "pricing scope differs from the Tessera runtime pin")
     require_pinned_tessera_runtime(pin)
+    check.require(scope.contract_sha256 == pin.contract_sha256, "pricing scope differs from the Tessera runtime pin")
+    if scope.tessera_commit != pin.commit:
+        from .tessera_runtime_contract import installed_runtime_snapshot
+        cells = [c for c in installed_runtime_snapshot().eligibility.cells if c.runtime_image == scope.runtime_image]
+        check.require(cells and scope.serving_source_sha256 and all(c.runtime_exact_image_only
+                      and (c.runtime_tessera_commit, c.runtime_serving_source_sha256) ==
+                          (scope.tessera_commit, scope.serving_source_sha256) for c in cells),
+                      "pricing scope differs from the Tessera runtime pin")
 
 
 def _model_fields(cls, raw, scope, evidence, kind, predicate):
@@ -626,19 +636,23 @@ def _pricing_metadata():
 
 
 def _admit_rungs(op, domain):
+    admit_family_rungs(op.family, op.structure, getattr(op, "activation_contract", None), domain)
+
+
+def admit_family_rungs(family, structure, activation_contract, domain):
     from tessera.window_layout import WINDOW_GEMM_RATE_MAX
     from tessera.fragment_rates import FRAGMENT_RATES
     from tessera.metadata import FP8_T2
     from .tessera_formats import tessera_served_wire_recipe, validate_body_rate_q256
 
-    tables = _pricing_metadata()[0].get(op.family, {})
+    tables = _pricing_metadata()[0].get(family, {})
     for q in set(domain):
         check.require(q in tables, f"rung {q} outside family allowable_rungs")
-        if op.structure == "routed_moe":
+        if structure == "routed_moe":
             check.require(max(tables[q]) <= WINDOW_GEMM_RATE_MAX, f"unsupported routed rung {q}")
-        recipe = tessera_served_wire_recipe(op.family, q, structure=op.structure, refuse_unattested=False)
-        validate_body_rate_q256(op.family, q, recipe=recipe)
-        if op.structure == "routed_moe" and op.activation_contract == FP8_T2:
+        recipe = tessera_served_wire_recipe(family, q, structure=structure, refuse_unattested=False)
+        validate_body_rate_q256(family, q, recipe=recipe)
+        if structure == "routed_moe" and activation_contract == FP8_T2:
             check.require(q % 256 == 0 and q // 256 in FRAGMENT_RATES, f"unsupported fragment rung {q}")
 
 

@@ -10,7 +10,8 @@ import re
 from .activation_operators import candidate_format
 from .source_read_plan import read_artifact_header
 from .lane_declarations import load_lane_spec
-from .model_profiles import detect_profile
+from .model_runtime import registered_model_buffers as _registered_model_buffers
+from .pact_platform_tiers import allowed_formats_for_tier
 from .output_head import independent_output_head, output_head_aliases
 from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
@@ -21,7 +22,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 
 
 def format_entry(fmt):
-    kind, choice = parse_entry("campaign menu", fmt)
+    kind, choice = parse_entry("campaign menu", fmt, structure="dense")
     if kind != "tessera":
         raise ValueError(f"unsupported Tessera choice {fmt}")
     grid, rung, _, activation = choice
@@ -115,32 +116,6 @@ _QUANTIZATION_AUX_LEAVES = frozenset({
 _QUANTIZATION_AUX_SUFFIXES = tuple(f"_{name}" for name in _QUANTIZATION_AUX_LEAVES)
 
 
-def _registered_model_buffers(model, config):
-    """Discover persistent buffer names, parameter names, and embedding tie state on meta device."""
-    from .model_runtime import initialize_model_runtime
-
-    initialize_model_runtime()
-    params: set[str] = set()
-    buffers: set[str] = set()
-    tied = bool(config.get("tie_word_embeddings"))
-    try:
-        import torch
-        from transformers import AutoConfig, AutoModelForCausalLM
-
-        hf_config = AutoConfig.from_pretrained(model, local_files_only=True, trust_remote_code=False)
-        with torch.device("meta"):
-            meta_model = AutoModelForCausalLM.from_config(hf_config)
-        params = {name for name, _ in meta_model.named_parameters()}
-        buffers = {name for name, _ in meta_model.named_buffers()}
-        in_emb = meta_model.get_input_embeddings()
-        out_emb = meta_model.get_output_embeddings()
-        if in_emb is not None and out_emb is not None:
-            tied = in_emb.weight is out_emb.weight
-    except Exception:
-        pass
-    return params, buffers, tied
-
-
 def _unique_checkpoint_parameter_count(model, config, header, *, quantized_sources, head_aliases):
     """Count unique registered model parameters, excluding serialized buffers and tied duplicates."""
     registered_params, registered_buffers, tied = _registered_model_buffers(model, config)
@@ -210,6 +185,8 @@ def _head_formats(formats, entries, shape, degree, owner, context):
 
 
 def build_campaign_plan(spec, base, output):
+    from .model_profiles import detect_profile
+
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
     model = base / spec["model"]
@@ -234,6 +211,11 @@ def build_campaign_plan(spec, base, output):
     layer_prefix = profile.live_to_recipe_name(profile.body_layer_prefix() + ".")
     menus = spec["candidate_formats"]
     manifest = spec.get("fixed_wire_manifest", {})
+    if "platform_tier" in spec:
+        tier = spec["platform_tier"]
+        menus = {k: allowed_formats_for_tier(tier, formats) for k, formats in menus.items()}
+        require(set(manifest.values()) == set(allowed_formats_for_tier(tier, manifest.values())),
+                f"platform tier {tier} excludes a required format")
     fixed_patterns = spec.get("fixed_bf16", ())
     head_aliases = output_head_aliases(profile)
     pinned_head = any(map(profile.is_pinned_name, head_aliases))
@@ -462,6 +444,7 @@ def build_campaign_plan(spec, base, output):
         producer_modules=producer_modules, output_head_tensor=head_tensor,
         runtime_modules={module: head_runtime if module == head_recipe else profile.to_vllm_internal_name(module) for module in groups},
         lane=lane.id, architectures=config["architectures"], engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
+        **{k: spec[k] for k in ("platform_tier", "mixed_specs") if k in spec},
         **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,
@@ -478,15 +461,43 @@ def export_plan(spec, base, output):
     expected = {unit for block in topology["blocks"] for unit in block["members"]}
     require(assignment.keys() == expected, "export assignment differs from planned members")
     for block in topology["blocks"]:
-        fmts = {assignment[unit] for unit in block["members"]}
-        require(len(fmts) == 1 and fmts <= {fmt for _, fmt in block["candidate_formats"]},
+        members = block["members"]
+        choices = {unit: assignment[unit] for unit in members}
+        formats = set(choices.values())
+        require(formats <= {fmt for _, fmt in block["candidate_formats"]},
                 f"export assignment outside menu for {block['module']}")
-        entry = inputs["format_entries"][fmts.pop()]
-        if stack := inputs["stacks"].get(block["module"]):
-            entries[stack["source"]] = dict(entry, source_layout=stack["source_layout"])
+        stack = inputs["stacks"].get(block["module"])
+        selected = {unit: inputs["format_entries"][fmt] for unit, fmt in choices.items()}
+        first = selected[members[0]]
+        if len(formats) > 1 or stack:
+            from .commingling_receipt import admit_family_rungs
+            from .activation_operators import grid_activation_contract
+            from .tessera_formats import FUSED_MODULE_RUNG_FIELDS, fused_shared_signature
+            require(all(inputs["format_entries"][fmt] == format_entry(fmt) for fmt in formats),
+                    "export format metadata differs from selected candidate")
+            structure = "routed_moe" if stack else "dense"
+            schemes = {fused_shared_signature(fmt, FUSED_MODULE_RUNG_FIELDS, structure=structure) for fmt in formats}
+            require(None not in schemes and len(schemes) == 1, "mixed family or activation contract")
+            family = choices[members[0]].split("_R")[0]
+            contract = grid_activation_contract(first["grid"], first.get("activation_contract"))
+            rates = [entry["q256"] for entry in selected.values()]
+            admit_family_rungs(family, structure, contract, rates)
+        if stack:
+            entry = dict(first, source_layout=stack["source_layout"])
+            if len(formats) > 1:
+                from .pact_v2_mixed_domain import routed_profiles
+                from .tessera_runtime_contract import packaged_routed_unit_capability
+                units = inputs["expert_units"]
+                routed_profiles(family, members, units[members[0]]["cols"], rates)
+                _, capability = packaged_routed_unit_capability()
+                entry[capability["plan_field"]] = {
+                    units[m]["tensor"].removesuffix(".weight"): rate for m, rate in zip(members, rates, strict=True)
+                    if rate != first["q256"]}
+            entries[stack["source"]] = entry
         else:
-            entries.update({inputs["source_keys"][unit]: entry for unit in block["members"]})
-    tessera_surface().validate_serving_plan(entries)
+            entries.update({inputs["source_keys"][unit]: entry for unit, entry in selected.items()})
+    from tessera.serving_plan import validate_serving_plan
+    validate_serving_plan(entries)
     write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
         write(output, "body-plan.json", indent2_json_file_bytes({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
@@ -536,13 +547,30 @@ def launch_shape(info, roles, shapes):
     return sum(rows for rows,_ in shapes), columns
 
 
-def manifest_format(info):
+def manifest_role_formats(info):
     from tessera.metadata import ROUTES
-    from tessera.export_serving import PAYLOAD_FAMILY_BY_ROUTE
+    from .activation_operators import grid_family
 
-    contract = info.get("activation_contract") or ROUTES[info["family"]]["activation_contract"]
-    family = PAYLOAD_FAMILY_BY_ROUTE[info["family"]]
-    fmt, = {candidate_format(f"{family}_R{r['q256']}", contract) for r in info["roles"]}
+    route = ROUTES[info["family"]]
+    contract = info.get("activation_contract") or route["activation_contract"]
+    grid, = route["grids"]
+    family = grid_family(grid)
+    formats = []
+    for role in info["roles"]:
+        require(role.get("family", info["family"]) == info["family"] and role.get("grid", grid) == grid
+                and role.get("activation_contract", contract) == contract, "role differs from module family or contract")
+        formats.append(candidate_format(f"{family}_R{role['q256']}", contract))
+    return formats, contract
+
+
+def assignment_tag(formats):
+    distinct = set(formats)
+    return next(iter(distinct)) if len(distinct) == 1 else "mixed-" + codec.sha256(formats)
+
+
+def manifest_format(info):
+    formats, contract = manifest_role_formats(info)
+    fmt, = set(formats)
     return fmt, contract
 
 
@@ -571,7 +599,9 @@ def deployed(plan, topo, manifest):
         else:
             module = by_roster[tuple(grouped)]
         require(module not in modules, "ambiguous producer module")
-        fmt, contract = manifest_format(info)
+        formats, contract = manifest_role_formats(info)
+        selected = dict(zip(roles, formats, strict=True))
+        fmt = assignment_tag(list(selected.values()))
         source_roles = []
         for tensor, parts in groupby(info["roles"], key=lambda r: r["tensor"]):
             parts = list(parts)
@@ -595,7 +625,7 @@ def deployed(plan, topo, manifest):
         modules[module] = info | dict(source_module=native, member_order=grouped, source_roles=source_roles,
                                       format=fmt, contract=contract)
         if topo is None or module in expected:
-            assignment.update(dict.fromkeys(grouped, fmt))
+            assignment.update(selected)
         else:
             require(fmt == fixed[module], f"wrong fixed format for {module}")
     if topo is not None:

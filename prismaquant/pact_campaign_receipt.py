@@ -310,8 +310,8 @@ def assemble_stage2(spec, base, output):
         backings.extend(rows)
     histogram = {}
     if plan["stacks"]:
-        from safetensors.torch import load_file
-        histogram = fit_histogram(plan, load_file(output/evidence["routing_traces"]["path"]), populations["fit"])
+        from .pact_campaign_io import read_tensors
+        histogram = fit_histogram(plan, read_tensors(output, evidence["routing_traces"]), populations["fit"])
     files = read_pin(base, spec["source_files"])
     measured = dict(checkpoint_sha256=next(iter(files.values())) if len(files)==1 else codec.sha256(files),
         kernel_build_sha256=codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)),
@@ -322,7 +322,9 @@ def assemble_stage2(spec, base, output):
         runtime_image_digest=runtime["image_digest"],tessera_commit=runtime["tessera_commit"],contract_sha256=runtime["contract_sha256"],
         execution_mode=runtime["execution_mode"],tessera_serve_mode="resident",tessera_e4m3_decode_once=runtime["decode_once"],
         forward_compiled=False,profile_sha256=spec["plan_inputs"]["sha256"],protocol_sha256=evidence["protocol"]["sha256"],
-        routing_trace_sha256=evidence.get("routing_traces",{}).get("sha256"),required_fused_strata=[])
+        routing_trace_sha256=evidence.get("routing_traces",{}).get("sha256"),required_fused_strata=spec.get("required_fused_strata", spec["scope"].get("required_fused_strata", [])))
+    if spec.get("fused_models") and "image" in spec:
+        measured["runtime_image"] = spec["image"]
     expected = spec["scope"]
     if "serving_source_sha256" in runtime:
         measured["serving_source_sha256"] = runtime["serving_source_sha256"]
@@ -343,7 +345,12 @@ def assemble_stage2(spec, base, output):
         return [tuple(map(mean,zip(*values,strict=True))) for values in zip(*cases,strict=True)]
     boundary_rows = [dict(phase=ph,edge=edge,left=left,right=right,observation=dict(**paired_observation(pooled(v)),
                      evidence="protocol",aa_evidence="protocol")) for (ph,edge,left,right),v in boundaries.items()]
-    args=dict(scope=scope,ticks_per_ms=1_000_000,evidence=evidence,inventory_basis="resident_tensors",
+    models = spec.get("fused_models", [])
+    require(isinstance(models, list) and (models or not parsed.required_fused_strata), "missing fused timing models")
+    for key, ref in spec.get("fused_evidence", {}).items():
+        require(key not in evidence and key == campaign_label(key), "duplicate fused model evidence")
+        copy(key, ref)
+    args=dict(fused_models=models, scope=scope,ticks_per_ms=1_000_000,evidence=evidence,inventory_basis="resident_tensors",
               resident_inventory=[dict(b,evidence="resident_tensors") for b in backings],boundary_rows=boundary_rows)
     frozen=assemble_commingling_receipt(**args).receipt["boundary_rows"]
     costs={(v["phase"],v["edge"],tuple(v["left"]),tuple(v["right"])):v["price"]["admitted_ticks"] for v in frozen}

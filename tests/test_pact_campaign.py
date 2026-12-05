@@ -28,28 +28,21 @@ from prismaquant.pact_campaign_prices import assemble_prices, cost_table
 from prismaquant.pact_campaign_probe import measure_b2, source_activation_scales
 from prismaquant.pact_campaign_select import select, verify_workload_dispatch
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
 from tests.pact_v2_fixtures import BF, FP4, FP8, op_row, receipt_fixture
 from tools.pact_runtime_live import LiveProbe
 from tools.pact_runtime_prices import launch_agreement
 
-QWEN4_IMAGE = ("192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:"
-               "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799")
-QWEN4_CODE = dict(tessera_commit="5d683aa93ccb31cc09e1e7908bdee747da97a115",
-                 serving_source_sha256="b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41")
 GLM_IMAGE = ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
              "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a")
 LFM_IMAGE = ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
              "f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5")
 QWEN3_IMAGE = ("vllm/vllm-openai@sha256:"
                "61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14")
-QWEN4_ARCH = "Qwen4MoeForConditionalGeneration"
 GLM_ARCH = "Glm5NextForConditionalGeneration"
 STATIC_NVFP4 = "TESSERA_E2M1_K2_R896"
-BF16_LAUNCH = ("tessera::fused_window_dense", "native_fused_window_dense_bf16")
 REFUSED_DENSE_FP8 = ("tessera::fused_window_dense", "native_fused_window_dense_e4m3mma")
 REFUSED_ROUTED_FP8 = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma")
-QKVZ_UNITS = tuple("model.layers.1.linear_attn.in_proj_" + suffix for suffix in ("qkv", "z"))
-QKVZ = QKVZ_UNITS[0] + "z"
 
 
 def qkvz_roles():

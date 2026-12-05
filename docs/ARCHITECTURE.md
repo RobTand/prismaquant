@@ -25904,6 +25904,35 @@ A decoded-copy census adds its measured backings to the option's declared non-de
 A whole-option resident price from the tuple pruner already includes those backings.
 The binder counts them once across all phases and blocks.
 
+#### Mixed-rate campaign pricing (#5877)
+
+A campaign can set `platform_tier` to `a16`, `fp8`, or `blackwell`.
+These tiers admit BF16, BF16 plus FP8, and all three families including E2M1, respectively.
+The registry has no INT8 tier. Fixed frames must fit the selected tier.
+
+Stage 2 seals `fused_models`, their pinned `fused_evidence`, and `required_fused_strata` with the measured scope.
+A `rate_bracket_v1` model binds two isolated anchor times on one lane and phase.
+It interpolates integer ticks only at listed rates, with independent interior trials.
+This takes O(families) isolated captures for a fixed block, phase, and bracket count per family.
+Each interior rung still needs a B2 cell and actual wire catalog entries for every member.
+Dense BF16 and the output head span R256 through R3584. Routed BF16 ends at R2048.
+Routed FP8_T2 admits R512, R768, R1024, and R1280. E2M1 spans R128 through R1024.
+The pinned runtime cells independently limit serving.
+
+The plan or price request maps `mixed_specs` to module names or zero-based plan indices.
+A `dense_mixed` spec names producer roles in order.
+For Qwen4 `in_proj_qkvz`, `member_wire_roles` groups q, k, and v under `in_proj_qkv` and z under `in_proj_z`.
+A `routed_mixed` spec selects `per_projection`, `per_expert`, or `expert_strata`.
+Gate and up share one rung. Down can use a different rung. E2M1 requires one projection profile across all experts.
+A `rate_bracket` spec adds the modeled uniform interior rates to the block menu.
+
+Stage 3 can select a balanced `workload_ms` point and replay its per-member assignment.
+Export writes each dense tensor's grid and rung. A routed stack carries its baseline rung and the producer's `unit_q256` overrides.
+Gold checks the deployed roles, physical frame lengths, operative scales, and qualified launches for each selected rung.
+The report reconstructs each mixed frame from its producer roles. For tensor parallelism, it reads pinned per-member rank cuts from pricing.
+It counts shared backings once and requires a 0 B resident difference on every rank.
+Tier comparisons use the formats present in the replayed menus and the verified fixed frames.
+
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.

@@ -343,11 +343,15 @@ def _projection_layout(family, structure, rows, cols, q):
 
 
 def expert_profiles(op: OperatorScope, rungs: Sequence[int]) -> tuple[tuple[int, int], ...]:
-    matrix = [(rungs[g], rungs[u], rungs[d]) for g,u,d in expert_role_indices(op.role_order)]
-    if op.family == "TESSERA_E2M1_K2":
+    return routed_profiles(op.family, op.role_order, op.columns, rungs)
+
+
+def routed_profiles(family, role_order, columns, rungs):
+    matrix = [(rungs[g], rungs[u], rungs[d]) for g,u,d in expert_role_indices(tuple(role_order))]
+    if family == "TESSERA_E2M1_K2":
         coverage.require(len(set(matrix)) == 1, "experts disagree on their run tables")
     for g,u in {(g,u) for g,u,_ in matrix}:
-        validate_gate_up_schedule(g, u, op.columns)
+        validate_gate_up_schedule(g, u, columns)
         coverage.require(g == u, "gate and up must share one rung")
     return tuple((g,d) for g,_,d in matrix)
 

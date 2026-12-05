@@ -25,13 +25,14 @@ def kl_chunk_rows(token_count):
     return [*(min(16, token_count - 1 - i) for i in range(0, token_count - 1, 16)), 1]
 
 
-def cell_attests_launch(table, scope, op, pair, platform, m, image):
+def cell_attests_launch(table, scope, op, pair, platform, m, image, *, rung=None):
     from .lane_eligibility import (
         ServingContext, cell_evidence_admits, cell_matches_serving_context, cell_rung_launches,
     )
 
     regime = "decode" if m == 1 else "batch"
-    rung, = set(op.reference_rungs)
+    if rung is None:
+        rung, = set(op.reference_rungs)
     context = ServingContext(platform=platform, structure=op.structure, residency=scope.tessera_serve_mode,
                              runtime_image=image, execution_mode=scope.execution_mode,
                              activation_contract=op.activation_contract)
@@ -206,13 +207,45 @@ def workload_launches(scope, checks, table, image, *, head):
             pair = op.launches[phase]
             m = shape.batch_size if op.modules == (head,) else shape.M
             require(check.get("agreement", {}).get("agrees") is True and check.get("problems") == []
-                    and platform and cell_attests_launch(table, scope, op, pair, platform, m, image),
+                    and platform and all(cell_attests_launch(table, scope, op, pair, platform, m, image, rung=q)
+                                         for q in set(op.reference_rungs)),
                     f"unqualified workload launch for {key}/{phase}")
             launches[key, phase] = [*pair, op.activation_contract, platform]
     return launches
 
 
+def priced_workload(scope, priced, modules, labels, table, image, head):
+    """Check the scheduled lane at each deployed rate against the pinned cells."""
+    from dataclasses import replace
+
+    launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head)
+    operators = dict(scope.operators)
+    for name, info in modules.items():
+        frame = priced["frames"][f"{info['format']}/{name}"]
+        if "reference_operators" not in frame:
+            continue
+        rungs = tuple(r["q256"] for r in info["source_roles"])
+        require(len(frame["reference_operators"]) == scope.tensor_parallel, "incomplete modeled dispatch ranks")
+        for rank, key in enumerate(frame["reference_operators"]):
+            op = scope.operators[key]
+            require(op.modules == (name,) and op.rank == rank and tuple(info["member_order"]) == op.role_order,
+                    "modeled dispatch owner differs")
+            label = labels[rank][name]
+            selected = replace(op, reference_rungs=rungs, launches=frame["launches"][key])
+            operators[label] = selected
+            for phase, shape in scope.phases.items():
+                platform = launches[key, phase][-1]
+                pair = tuple(selected.launches[phase])
+                m = shape.batch_size if name == head else shape.M
+                require(all(cell_attests_launch(table, scope, selected, pair, platform, m, image, rung=q)
+                            for q in set(rungs)), f"unqualified modeled workload launch for {label}/{phase}")
+                launches[label, phase] = [*pair, selected.activation_contract, platform]
+    return replace(scope, operators=operators), launches
+
+
 def workload_evidence(phases, gate_coords, scope, modules, labels, launches, *, head=None):
+    from .pact_campaign_plan import assignment_tag
+
     require(len(labels) == scope.tensor_parallel and all(labels), "incomplete workload ranks")
     structures = {name: manifest_structure(info) for name, info in modules.items()}
     for rank, owners in enumerate(labels):
@@ -223,8 +256,9 @@ def workload_evidence(phases, gate_coords, scope, modules, labels, launches, *, 
             rungs = set(op.reference_rungs)
             require(op.rank == rank and op.modules == (name,), f"unqualified workload operator {operator}")
             require(op.structure == structures[name], f"workload structure differs for {operator}")
-            require(len(rungs) == 1 and op.candidate(next(iter(rungs))) == info["format"]
+            require(assignment_tag([op.candidate(q) for q in op.reference_rungs]) == info["format"]
                     and op.activation_contract == info["contract"]
+                    and ("source_roles" not in info or tuple(r["q256"] for r in info["source_roles"]) == op.reference_rungs)
                     and bool(info["roles"]) and all(role["q256"] in rungs for role in info["roles"]),
                     f"workload candidate differs for {operator}")
     evidence = {}
@@ -336,12 +370,13 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             scope.tessera_commit, scope.contract_sha256, scope.serving_source_sha256,
             scope.runtime_image_digest, image=image, contract_raw=contract_raw)
         require_plan_serving_image(plan, image, contract=contract)
-        launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head_name)
+        dispatch_scope, launches = priced_workload(scope, priced, modules, labels, table, image, head_name)
         frames = priced_frame_identities(priced, modules)
         for name, info in modules.items():
-            require(frames[name] == frame_identity(info, scales.get(name)),
+            require(frames[name] == frame_identity(info, scales.get(name),
+                    modeled="reference_operators" in priced["frames"][f"{info['format']}/{name}"]),
                     f"served roles or activation scales differ from priced wires at {name}")
-        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, modules, labels,
+        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope, modules, labels,
                                            launches, forward, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
         head_dispatches = []
@@ -363,7 +398,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         scores = call("logits",tokens=tokens,destination=str(path),teacher=ref)
         if not teacher:
             ranks = [{k: v[k] for k in ("rank", "dispatch")} for v in scores]
-            observed, substituted = kl_dispatch_counts(ranks, head, len(tokens), scope, launches, image=image, table=table)
+            observed, substituted = kl_dispatch_counts(ranks, head, len(tokens), dispatch_scope, launches, image=image, table=table)
             native += observed
             fallback += substituted
             if head:

@@ -360,7 +360,8 @@ def build_physical_schedule(
         check.integer(i, where="mixed spec block", minimum=0, maximum=len(menus)-1)
         block = topology.blocks[i]
         check.require(not block.additional_readers, "mixed spec requires one whole operator")
-        seen = {tuple(sorted(dict.fromkeys(block.members, fmt).items())) for fmt in menus[i]}
+        captured = {tuple(sorted(dict.fromkeys(block.members, fmt).items())) for fmt in menus[i]}
+        seen = {}
         specs = requested if isinstance(requested, (list, tuple)) else (requested,)
         check.require(specs, "empty mixed specs")
         for spec in specs:
@@ -373,9 +374,15 @@ def build_physical_schedule(
                     model_wire_cells.update((block.module, fmt) for fmt in formats)
                 for option in menu.options:
                     assignment = tuple(sorted(option.assignment.items()))
-                    check.require(assignment not in seen, "duplicate mixed assignment")
-                    seen.add(assignment)
-                    extras[i].append(option)
+                    if assignment in captured and option.time_source == "rate_bracket_v1":
+                        # Bracket composition reconciled this exact capture with the model.
+                        continue
+                    check.require(assignment not in captured, "duplicate mixed assignment")
+                    if assignment in seen:
+                        check.require(seen[assignment] == option, "conflicting mixed assignment")
+                    else:
+                        seen[assignment] = option
+                        extras[i].append(option)
     readers = [(r, menu.keys()) for block, menu in zip(topology.blocks, menus) for r in block.readers]
     modules = {r.module for r, _ in readers}
     members = [m for r, _ in readers for m in r.members]

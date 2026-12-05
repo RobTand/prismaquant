@@ -1,4 +1,5 @@
 """Write the campaign frontier with per-point wire and resident proofs."""
+from collections import Counter
 from collections.abc import Mapping
 from fractions import Fraction
 from itertools import groupby
@@ -10,6 +11,7 @@ from .pact_campaign_io import (
     campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c,
     require, require_spark_host, role_digest, source_model_accounting, wire_roles, write,
 )
+from .pact_campaign_mixed import frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import deployed, manifest_format
 from .pact_platform_tiers import PLATFORM_TIERS, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, WorkloadSpec, replay_pareto_v2
@@ -135,7 +137,13 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
 
 def _verified_variant_formats(prices, realized):
     allowed = prices.get("allowed_formats")
-    require(allowed == prices["inputs"].get("allowed_formats"), "allowed_formats differ from price inputs")
+    requested = prices["inputs"].get("allowed_formats")
+    if "platform_tier" in prices:
+        from .pact_platform_tiers import allowed_formats_for_tier
+        tier = prices["platform_tier"]
+        require(prices["inputs"].get("platform_tier", tier) == tier, "price platform tier differs")
+        requested = list(allowed_formats_for_tier(tier, sorted(realized) if requested is None else requested))
+    require(allowed == requested, "allowed_formats differ from price inputs")
     if allowed is not None:
         require(isinstance(allowed, list) and all(isinstance(fmt, str) for fmt in allowed)
                 and len(allowed) == len(realized) and set(allowed) == realized,
@@ -153,13 +161,46 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve):
     bound = ComminglingReceipt.parse(receipt, directory=sources["receipt"].path.parent, expected_scope=sources["scope"])
     schedule = PhysicalSchedule.read(sources["schedule"])
     require(bound.scope_digest == schedule.scope_digest == priced["scope_digest"], "price schedule scope differs")
+    plan = read_pin(root, inputs["plan_inputs"]) if "plan_inputs" in inputs else {}
+    if "plan_inputs" in inputs:
+        require(bound.scope.profile_sha256 == inputs["plan_inputs"]["sha256"], "price plan differs from Stage 2")
+    modeled_blocks = {}
     for menu in schedule.blocks:
         for option in menu:
             loss = sum(Fraction(combined[unit][fmt]["b2"]) for unit, fmt in option.assignment.items())
             require(loss == Fraction(option.loss), "schedule loss differs from pinned B2 prices")
-    plan = read_pin(root, inputs["plan_inputs"]) if "plan_inputs" in inputs else {}
-    if "plan_inputs" in inputs:
-        require(bound.scope.profile_sha256 == inputs["plan_inputs"]["sha256"], "price plan differs from Stage 2")
+            if option.time_source != "isolated":
+                module = option.operators[0].module
+                modeled_blocks.setdefault(module, []).append(option)
+    if modeled_blocks:
+        from .pact_v2_schedule_builder import ModelTopology
+        topo = read_pin(root, inputs["topology"])
+        blocks = {b.module: b for b in ModelTopology.from_json(topo).blocks}
+        manifest = next(ref for key, ref in bound.evidence.items() if key.startswith("manifest/"))
+        modules, _ = deployed(plan, topo, read_pin(sources["receipt"].path.parent,
+                                                  {"path": manifest.path, "sha256": manifest.sha256}))
+        catalog = read_pin(root, inputs["catalog"])["catalog"]
+        degree = bound.scope.tensor_parallel
+        if degree > 1:
+            cuts = read_pin(price_dir, priced["producer_rank_cuts"])
+            require(cuts["scope_digest"] == bound.scope_digest and cuts["catalog_sha256"] == inputs["catalog"]["sha256"],
+                    "producer rank cuts differ from the priced scope or catalog")
+        for module, options in modeled_blocks.items():
+            block, info = blocks[module], modules[module]
+            require(list(block.members) == priced["members"][module], "priced member order differs from topology")
+            _, cells, headers = wire_cells(module, info, block, (), catalog, combined, {}, {})
+            if degree > 1:
+                module_cuts = cuts["modules"][module]
+                cells = {(m, fmt): (rows, module_cuts[m][fmt]) for (m, fmt), (rows, _) in cells.items()}
+            for option in options:
+                key = frame_key(module, block.members, option.assignment)
+                frame = priced["frames"][key]
+                physical, local = modeled_frame(option, block.members, cells, headers, info["source_module"], degree)
+                require(all(frame.get(k) == v for k, v in physical.items())
+                        and priced["rank_wire_bytes"][key] == {str(i): n for i, n in enumerate(local)}
+                        and frame.get("resident_by_rank") == list(option.resident_bytes)
+                        and frame.get("reference_operators") == [u.operator for u in option.operators],
+                        f"modeled price differs from scheduled evidence for {key}")
     accounting = source_model_accounting(plan) | dict(quantizable_params=priced["quantizable_params"],
                                                       plan_quantizable_params=plan.get("quantizable_params"))
     formats = _realized_wire_formats(priced, schedule, bound, plan, sources["receipt"].path.parent)
@@ -184,28 +225,49 @@ def _replay_owner_index(receipt):
     for key, op in receipt["scope"]["operators"].items():
         for module in op["modules"]:
             owner_index.setdefault((key.removeprefix(f"rank{op['rank']}/"), module), []).append((key, module))
-    return owner_index
+    sizes = Counter()
+    for row in receipt["resident_inventory"]:
+        for owner in {(o["operator"], o["module"]) for o in row["owners"]}:
+            sizes[owner] += row["byte_count"]
+    return owner_index, sizes
 
 
 def _replay_accounting(priced, receipt, owner_index, point, digest):
+    owners_by_label, captured = owner_index
     owners = set(map(tuple, priced["stock"]))
     containers, projections = dict(priced["fixed_frames"]), {}
+    degree = receipt["scope"]["tensor_parallel"]
+    live = [0] * degree
+    keys = []
+    inventory = receipt["resident_inventory"]
     for module, members in priced["members"].items():
-        fmt, = {point["assignment"][u] for u in members}
-        key = f"{fmt}/{module}"
-        owners.update(owner_index[key, module])
+        key = frame_key(module, members, point["assignment"])
+        keys.append(key)
         frame = priced["frames"][key]
+        if "reference_operators" in frame:
+            for rank, (anchor, size) in enumerate(zip(frame["reference_operators"], frame["resident_by_rank"], strict=True)):
+                owner = anchor, module
+                owners.add(owner)
+                live[rank] += size - captured[owner]
+        else:
+            owners.update(owners_by_label[key, module])
         containers[module] = frame["container_bytes"]
         if frame["projections"]:
             projections[module] = frame["projections"]
-    live = [0] * receipt["scope"]["tensor_parallel"]
-    for row in receipt["resident_inventory"]:
+    for row in inventory:
         if any((o["operator"], o["module"]) in owners for o in row["owners"]):
             live[row["rank"]] += row["byte_count"]
     wire = sum(containers.values())
     require(wire == point["wire_bytes"] and live == point["resident_by_rank"],
             f"wire or resident proof differs for {point['point_id']}")
-    return dict(verdict="pass", point_id=point["point_id"], frontier_sha256=digest,
+    rank_wire = {}
+    if degree > 1:
+        for module in priced["fixed_frames"]:
+            key, = {k.removeprefix(f"rank{receipt['scope']['operators'][k]['rank']}/") for k, m in owners if m == module}
+            keys.append(key)
+        rank_wire["wire_bytes_by_rank"] = [sum(priced["rank_wire_bytes"][k][str(rank)] for k in keys)
+                                           for rank in range(degree)]
+    return dict(**rank_wire, verdict="pass", point_id=point["point_id"], frontier_sha256=digest,
                 solve_assignment_sha256=point["assignment_sha256"], replay_assignment_sha256=point["assignment_sha256"],
                 wire_bytes=wire, resident_by_rank=live, manifest_wire_delta_bytes=0, census_resident_delta_bytes=[0] * len(live),
                 container_bytes=containers, routed_container_bytes_by_projection=projections)
@@ -283,12 +345,6 @@ def report_campaign(spec, base, output, *, spec_base=None, replay_recipe=None):
                 cached_blob_sha256={u: role_digest([r["blob_sha256"] for r in wire_roles(catalog_record(catalogue, fmt, u))]) for u, fmt in mapping.items()},
                 source_wire_sha256={u: combined[u][fmt]["wire_sha256"] for u, fmt in mapping.items()})
             live = proof["resident_by_rank"]
-            if len(live) > 1:
-                frame_tags = {m: mapping[members[0]] for m,members in priced["members"].items()}
-                frame_tags.update({m: k.removeprefix(f"rank{receipt['scope']['operators'][k]['rank']}/").removesuffix("/" + m)
-                                   for k, m in priced["stock"] if m in priced["fixed_frames"]})
-                proof["wire_bytes_by_rank"] = [sum(priced["rank_wire_bytes"][f"{fmt}/{m}"][str(rank)] for m,fmt in frame_tags.items())
-                                               for rank in range(len(live))]
             if priced["shared_bf16_bytes"]:
                 proof["shared_bf16_bytes"] = priced["shared_bf16_bytes"]
                 proof["wire_bytes_including_shared_bf16"] = point["wire_bytes"] + priced["shared_bf16_bytes"]
@@ -447,6 +503,10 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
         pinned_bytes(summary_dir, track["schedule"])
         families = {format_family(fmt) for fmt in realized}
         tier = platform_tier(overrides[name]) if name in overrides else PLATFORM_TIERS.get(name.lower())
+        if prices.get("platform_tier"):
+            target = platform_tier(prices["platform_tier"])
+            require(tier is None or target == tier, f"{name}: conflicting tier")
+            tier = target
         if tier:
             require(name.lower() not in PLATFORM_TIERS or tier.name == name.lower(), f"{name}: conflicting tier")
             require(families.union(map(format_family, fixed_families)) <= tier.allowed_families,

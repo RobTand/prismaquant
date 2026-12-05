@@ -15,6 +15,48 @@ from prismaquant.pact_campaign_io import measured_environment, campaign_label, p
 from tools.pact_runtime_live import live_probe_worker
 
 
+def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False, m=None, cells=None):
+    from prismaquant.pact_campaign_io import evidence_admitted_cells
+    from tessera.serving import scheme
+    from tessera.export_serving import PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung
+    from tessera.serving.contract import cell_executes, cell_matches_runtime, cell_residency_modes
+
+    route = next(r for r, family in PAYLOAD_FAMILY_BY_ROUTE.items() if family == op.family)
+    regime = scheme.regime_of_m(scope.phases[phase].M if m is None else m)
+    pair = record["symbol"], record["decoder"]
+    require(op.launches[phase] == pair and record["state"] == "served" and record["reason"] is None,
+            f"unserved or different launch for {phase}/{fmt}")
+    allowed = scheme.launch_pairs(route, structure=op.structure, mode="resident", regime=regime, include_experimental=True)
+    require(pair in allowed or (op.structure == "routed_moe" and (scheme.moe_census_symbol_base(pair[0]), pair[1]) in allowed),
+            f"dispatcher differs at {phase}/{fmt}")
+    definition = next(f for f in contract["formats"] if f["family"] == op.family)
+    rung, = set(op.reference_rungs)
+    if cells is None:
+        cells = evidence_admitted_cells(contract)
+    matched = [c["id"] for c in cells
+               if c["platform"] == record["platform"] and (c["structure"], c["family"], c["regime"]) == (op.structure, op.family, regime)
+               and cell_matches_runtime(c, image=image, execution_mode=scope.execution_mode,
+                                        activation_contract=op.activation_contract)
+               and "resident" in cell_residency_modes(c) and not c.get("predicates")
+               and cell_covers_rung(c, rung, definition)
+               and ("@" not in fmt or c.get("activation_contract") == op.activation_contract)
+               and pair in cell_executes(c, q256=rung, entry=definition)]
+    result = dict(current_dispatcher_supported=True, strict_qualified_cell_match=bool(matched), cell_ids=matched)
+    if measured:
+        from tessera.serving.census import cell_launch_agreement
+
+        name, = op.modules
+        agreement, problems = cell_launch_agreement(
+            {phase: {name: record}}, cells=cells, formats=contract["formats"], phase_regimes={phase: regime},
+            platform=record["platform"], rungs_by_module={name: rung}, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+            structure=op.structure, runtime_image=image, execution_mode=scope.execution_mode,
+            activation_contract=op.activation_contract,
+            symbol_alias=scheme.moe_census_symbol_base if op.structure == "routed_moe" else None)
+        result.update(agreement=agreement, problems=problems, platform=record["platform"], raw_launch=pair,
+                      match_mode="literal_image_and_routed_alias" if op.structure == "routed_moe" else "literal_image_and_launch")
+    return result
+
+
 def serving_options(plan, spec):
     pinned = plan.get("engine_options", {})
     options = pinned | spec.get("engine_options", {})
@@ -137,8 +179,15 @@ def measure_arm(stage, spec, base, output):
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
         modules, assignment = deployed(plan, topo, manifest)
         if stage == "stage4" and kind == "uniform":
-            require(len({info["format"] for info in modules.values()}) == 1, "uniform control requires one exact format")
+            require(len(set(assignment.values()) | {info["format"] for info in modules.values()}) == 1, "uniform control requires one exact format")
         rank_frames = bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)
+        if stage == "stage4" and rank_frames:
+            prices = read_pin(base, spec["prices"])
+            for rank, modules_on_rank in enumerate(rank_frames):
+                for module, frames in modules_on_rank.items():
+                    label = f"{modules[module]['format']}/{module}"
+                    require(sum(row["bytes"] for row in frames.values()) == prices["rank_wire_bytes"][label][str(rank)],
+                            f"served rank frame size differs for rank {rank}/{module}")
         from tools.pact_runtime_scales import checkpoint_scales
         scales = checkpoint_scales(checkpoint, loader_files, modules)
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
@@ -267,10 +316,11 @@ def measure_arm(stage, spec, base, output):
         rank_files = []
         for r in ranks:
             operators = {}
+            from prismaquant.pact_campaign_plan import manifest_role_formats
             for m,info in modules.items():
                 roles = info["source_roles"]
                 operators[labels[r][m]] = dict(rank=r, modules=[m], structure="routed_moe" if "source_layout" in info else "dense",
-                    family=info["format"].split("_R")[0], activation_contract=info["contract"], quantizer=info["contract"],
+                    family=manifest_role_formats(info)[0][0].split("_R")[0], activation_contract=info["contract"], quantizer=info["contract"],
                     role_order=info["member_order"], role_rows=info["local_role_rows"], columns=info["local_shape"][1],
                     reference_rungs=[p["q256"] for p in roles], alias=m,
                     launches={ph:[rr[m]["symbol"],rr[m]["decoder"]] for ph,rr in records[r].items()})

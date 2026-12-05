@@ -257,3 +257,27 @@ def load_bound_causal_lm(config, config_root, **kwargs):
             text_config.quantization_config = config.quantization_config
         config = text_config
     return model_class.from_pretrained(None, config=config, **kwargs)
+
+
+def registered_model_buffers(model, config):
+    """Discover persistent buffer names, parameter names, and embedding tie state on meta device."""
+    initialize_model_runtime()
+    params: set[str] = set()
+    buffers: set[str] = set()
+    tied = bool(config.get("tie_word_embeddings"))
+    try:
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM
+
+        hf_config = AutoConfig.from_pretrained(model, local_files_only=True, trust_remote_code=False)
+        with torch.device("meta"):
+            meta_model = AutoModelForCausalLM.from_config(hf_config)
+        params = {name for name, _ in meta_model.named_parameters()}
+        buffers = {name for name, _ in meta_model.named_buffers()}
+        in_emb = meta_model.get_input_embeddings()
+        out_emb = meta_model.get_output_embeddings()
+        if in_emb is not None and out_emb is not None:
+            tied = in_emb.weight is out_emb.weight
+    except Exception:
+        pass
+    return params, buffers, tied
