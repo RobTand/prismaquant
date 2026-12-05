@@ -123,7 +123,7 @@ def measure_arm(stage, spec, base, output):
     snapshot.require_unchanged()
     degree = plan["tensor_parallel"]
     require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
-    from prismaquant.pact_campaign_gold import dispatch_labels
+    from prismaquant.pact_campaign_gold import dispatch_labels, require_launch_geometry
     labels = dispatch_labels({m:v["format"] for m,v in modules.items()}, degree)
     sequence = 0
     campaign = codec.sha256(dict(stage=stage, spec=spec, base=str(base), output=str(output)))
@@ -146,14 +146,10 @@ def measure_arm(stage, spec, base, output):
         call("begin", mode=mode, prompts=prompts, routes=routes, stop_after=stop_after)
         generations = llm.generate([dict(prompt_token_ids=p) for p in prompts],
             SamplingParams(temperature=0, max_tokens=1, logprobs=1, detokenize=False, ignore_eos=True), use_tqdm=False)
-        from tessera.serving.scheme import parse_eager_shape
         rows = call("finish")
         for row in rows:
             for name, record in row["records"].items():
-                info = modules[name]
-                require(parse_eager_shape(record["shape"]) == (sum(map(len, prompts)), *info["local_shape"])
-                        and record["contract"] == info["contract"] and record["policy"] == info["family"] + ":resident",
-                        f"wrong native launch geometry or contract for {name}")
+                require_launch_geometry(name, modules[name], record, sum(map(len, prompts)))
         return rows, generations
     try:
         if stage == "stage4":

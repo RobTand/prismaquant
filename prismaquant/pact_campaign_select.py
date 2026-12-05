@@ -12,12 +12,24 @@ from .pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE, admit_served_pact_v2_p
 from .select_validated_frontier import main as select_frontier, parse_tail_eta
 
 
-def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, window_count):
+def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, window_count, *, head=None, token_count=None):
+    from .pact_campaign_gold import kl_dispatch_counts
     from .pact_campaign_io import require
+
     coverage = artifact.get("workload_dispatch")
-    require(coverage == dict(gate_ids_sha256=gate, manifest_sha256=artifact["manifest"]["sha256"], phases=expected)
+    wanted = dict(gate_ids_sha256=gate, manifest_sha256=artifact["manifest"]["sha256"], phases=expected)
+    native = (len(expected) + window_count) * sum(map(len, rank_operators))
+    if head:
+        windows = (coverage or {}).get("kl_head", [])
+        require(len(windows) == window_count, "incomplete KL head windows")
+        platforms = {launch[-1] for phase in expected.values() for rank in phase["ranks"] for launch in rank.values()}
+        for ranks in windows:
+            observed, _ = kl_dispatch_counts(ranks, head, token_count, len(rank_operators), platforms)
+            native += observed
+        wanted["kl_head"] = windows
+    require(coverage == wanted
             and served.get("workload_dispatch_sha256") == codec.sha256(coverage)
-            and served["native_dispatches"] == (len(expected) + window_count) * sum(map(len, rank_operators)),
+            and served["native_dispatches"] == native,
             "incomplete or different served workload coverage")
 
 
@@ -30,7 +42,7 @@ def uniform_control_standing(served_formats, allowed_formats, *, historical, nam
 
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
-    from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
+    from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, read_tensors, require, write
 
     from .pact_campaign_io import recorded_wave2c, require_spark_host
     if spec.get("fill_control") is not None:
@@ -145,7 +157,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                     and served["scope_digest"] == scope.digest() and served["assignment_sha256"] == artifact["assignment_sha256"],
                     f"{name}: receipt differs from the served arm")
         if not historical:
-            from .pact_campaign_gold import dispatch_labels, workload_evidence, workload_phases
+            from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, workload_phases
             from .pact_campaign_plan import deployed
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
             inputs = priced["inputs"]
@@ -167,7 +179,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 require(frontier["receipt_sha256"] == receipt_ref["sha256"], f"{name}: different workload receipt")
                 phases = workload_phases(frontier, scope)
             expected = workload_evidence(phases, protocol["gate_phases"], scope, labels, priced["cell_launch_agreement"])
-            verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples))
+            head = kl_head_module(modules, plan)
+            token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
+            verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head, token_count=token_count)
         if arm["kind"] == "uniform":
             assignment = read_pin(arm_dir, arm["assignment"])
             require(assignment.keys() == roles.keys(), f"{name}: control population differs")

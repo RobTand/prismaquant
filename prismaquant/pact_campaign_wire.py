@@ -5,7 +5,7 @@ from pathlib import Path
 from .activation_operators import grid_activation_contract, requires_input_global_scale
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
-from .pact_campaign_plan import producer_blocks
+from .pact_campaign_plan import _head_source, producer_blocks
 from .pact_campaign_io import qualified_image, role_digest, wire_roles
 
 
@@ -56,14 +56,23 @@ def wire_shard(spec, base, output, *, device="cuda"):
         _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation)
 
 
-def _dense_partitions(config, owner, runtime, rows):
-    from tessera.export_serving import construction_entry, output_partitions, partition_members, source_padding_rows
+def _dense_partitions(config, owner, runtime, rows, *, source):
+    from tessera.export_serving import (
+        GLM_HEAD, construction_entry, output_partitions, partition_members, source_padding_rows, vllm_module_name,
+    )
 
     census = construction_entry(config["architectures"])
     sizes = output_partitions(census, owner) if census else None
     # The census lists ParallelLMHead separately from the Linear output sizes.
-    head = len(rows) == 1 and any(row["class"] == "ParallelLMHead" and row["prefix_pattern"] == runtime
-                                  for row in (census or {}).get("offered_non_linear", ()))
+    head = False
+    if not sizes and census and len(rows) == 1 and next(iter(rows)) == GLM_HEAD == owner + ".weight":
+        from .model_profiles import detect_profile
+        # The pinned mapper matches the dot before the weight suffix.
+        profile = detect_profile(str(source), config=config)
+        head = (vllm_module_name(census, GLM_HEAD).removesuffix(".weight") == runtime
+                and _head_source(source, profile) == GLM_HEAD
+                and any(row["class"] == "ParallelLMHead" and row["prefix_pattern"] == runtime
+                        for row in census["offered_non_linear"]))
     require(sizes or head, f"construction census lacks output partitions for {owner}")
     members = list(rows)
     return partition_members(owner, members, rows, sizes, padding_rows=source_padding_rows(owner, members, config))
@@ -90,7 +99,7 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
             with safe_open(source/source_map[key], framework="pt", device="cpu") as handle:
                 rows[key] = handle.get_slice(key).get_shape()[0]
         owner = plan["producer_modules"][block["module"]]
-        parts = _dense_partitions(model, owner, plan["runtime_modules"][block["module"]], rows)
+        parts = _dense_partitions(model, owner, plan["runtime_modules"][block["module"]], rows, source=source)
         for part in parts:
             require(not part.padding_rows, f"{owner} needs padded source wires")
             partitions[part.tensor].append(part)

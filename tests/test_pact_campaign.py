@@ -141,7 +141,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
 
 @pytest.mark.parametrize("change", ["none", "rank", "arm", "overlap", "coordinates", "crossed", "wire",
                                     "span_overlap", "span_touch", "span_missing", "valid_capture", "foreign_capture",
-                                    "pricing"])
+                                    "pricing", "singleton"])
 def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, change, monkeypatch):
     from safetensors.torch import save
     from copy import deepcopy
@@ -154,12 +154,16 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     order = ["qkv", "out"]
     scope = receipt_fixture(tmp_path, ranks=2)["scope"] | {"fixed_launches": {"decode": []}}
     fmt = BF + "_R1024"
+    fixed = {"qkv": fmt} if change == "singleton" else {}
+    variable = [n for n in order if n not in fixed]
     topo = put("topology.json", dict(blocks=[dict(layer_index=0, input_alias="input", module=n, members=[n],
-        operator_suffix=n, group_name=n, candidate_formats=[[fmt, fmt]]) for n in order], edges=[], fixed_wire_manifest={}))
+        operator_suffix=n, group_name=n, candidate_formats=[[fmt, fmt]]) for n in variable], edges=[],
+        fixed_wire_manifest=fixed, fixed_wire=81 if fixed else 0))
     routed = change.endswith("_capture")
     stacks = {"experts": {"layer": 0, "experts": 2}} if routed else {}
     plan = put("plan.json",dict(tensor_parallel=2,topology_sha256=topo["sha256"],stacks=stacks,
-                               source_keys={n:n+".weight" for n in order}, expert_units={}, fixed_members={}, rank_shapes={}))
+                               source_keys={n:n+".weight" for n in order}, expert_units={},
+                               fixed_members={n:[n] for n in fixed}, rank_shapes={}))
     def tokens(name, rows):
         metadata = {}
         if change.startswith("span_"):
@@ -218,11 +222,13 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         samples = []
         for i in range(8):
             # The two joined draws have a mean residual of 0.625 ms on rank 0 and 0.750 ms on rank 1.
-            sample = dict(phase="decode",rep=i,order=order)
+            sample = dict(phase="decode",rep=i,order=variable)
             for side,delta in (("A",-0.01),("B",0.01)):
                 x = 1.0+i/100
                 sample[side] = dict(left=dict(qkv=x),right=dict(out=.875),isolated=dict(qkv=x,out=1.),
                                     joined=dict(out=x+1.5+rank/8+delta),whole=x+1.75+rank/4+delta)
+                if fixed:
+                    sample[side].update(left={}, right={}, joined={}, isolated={"out": 1.})
             samples.append(sample)
         if change == "crossed":
             for i, sample in enumerate(samples):
@@ -264,11 +270,12 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         times = campaign_json((out/binding["path"]).read_bytes())
         assert times["uniform"]["decode"]["qkv"] == 9
         return
-    assert [row["price"]["admitted_ticks"] for row in receipt["boundary_rows"]] == [750_000]
-    assert [row["price"]["admitted_ticks"] for row in receipt["checkpoint_rows"]] == [250_000]
+    assert [row["price"]["admitted_ticks"] for row in receipt["boundary_rows"]] == ([] if fixed else [750_000])
+    if not fixed:
+        assert [row["price"]["admitted_ticks"] for row in receipt["checkpoint_rows"]] == [250_000]
     assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == [
         (0,8),(0,100),(0,121),(1,8),(1,101),(1,122)]
-    if change == "pricing":
+    if change in ("pricing", "singleton"):
         from prismaquant.pact_campaign_prices import assemble_prices
 
         monkeypatch.setattr("prismaquant.tessera_runtime_contract.contract_path", lambda: tmp_path/"contract")
@@ -276,7 +283,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         b2 = put("b2", dict(plan_inputs_sha256=plan["sha256"], weights_sha256="1"*64, routing_traces_sha256=None,
             fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=1,
             token_scope="fixture", probe_distribution="fixture", temperature=1, components=[],
-            per_unit={n:{fmt:dict(b2=i, shape=[1024,1024], wire_sha256="b"*64)} for i,n in enumerate(order)}))
+            per_unit={n:{fmt:dict(b2=i, shape=[1024,1024], wire_sha256="b"*64)} for i,n in enumerate(variable)}))
         price_spec = dict(plan_inputs=plan, topology=topo,
             receipt=dict(path=str(out/"commingling_penalties.json"), sha256=file_sha256hex(out/"commingling_penalties.json")),
             scope=put("scope", receipt["scope"]), catalog=catalog, sensitivity=[b2], runtime_contract=contract,
@@ -285,6 +292,10 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         priced = campaign_json((tmp_path/"prices/prices.json").read_bytes())
         assert priced["uniform_endpoints"]["uniform"]["wire_bytes"] == 164
         assert priced["uniform_endpoints"]["uniform"]["resident_by_rank"] == [229, 231]
+        if fixed:
+            trace = campaign_json((out / receipt["evidence"]["trace"]["path"]).read_bytes())
+            assert trace == {"edges": [], "order": ["out"]} and priced["fixed_frames"] == {"qkv": 81}
+            assert priced["uniform_endpoints"]["uniform"]["format_by_block"] == {"out": fmt}
     with pytest.raises(ValueError, match="runtime_image_digest differs"):
         assemble_stage2(spec | {"scope": spec["scope"] | {"runtime_image_digest": "sha256:"+"f"*64}},
                         tmp_path, tmp_path/"wrong-image")
@@ -318,10 +329,9 @@ def head_campaign(tmp_path):
     body = "model.language_model.layers.0.mlp.down_proj.weight"
     tensors = {name: torch.zeros(rows, 2048, dtype=torch.bfloat16) for name, rows in (
         (body, 256), ("lm_head.weight", 512), ("model.language_model.embed_tokens.weight", 512))}
-    body_fmt = "TESSERA_E4M3_K1_R1024"
-    head_fmt = "TESSERA_E4M3_K1_R1088"
     spec = dict(model="model", lane="tessera", tensor_parallel=1,
-                candidate_formats={"dense": [body_fmt], "language_model.lm_head.weight": [head_fmt]})
+                candidate_formats={"dense": ["TESSERA_E4M3_K1_R1024"],
+                                   "language_model.lm_head.weight": ["TESSERA_E4M3_K1_R1088"]})
 
     def save_source():
         write(tmp_path / "model", "config.json", codec.encoded(config))
@@ -344,13 +354,10 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
     head_fmt, = spec["candidate_formats"]["language_model.lm_head.weight"]
     if mode == "fixed":
         del spec["candidate_formats"]["language_model.lm_head.weight"]
-        head_fmt = body_fmt
         spec["fixed_wire_manifest"] = {"language_model.lm_head": head_fmt}
     if mode in ("auto", "auto_tied"):
         del spec["candidate_formats"]["language_model.lm_head.weight"]
         head_fmt = body_fmt
-        head = "model.language_model.lm_head.weight"
-        tensors[head] = tensors.pop("lm_head.weight")
         config["tie_word_embeddings"] = mode == "auto_tied"
         surface = planner.tessera_surface()
         quantizable = surface.quantizable
@@ -377,7 +384,7 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
             tensors[head] = tensors[head][:510]
     save_source()
     refusals = {"auto_tied": "must be untied", "unplaced": "needs TP column placement",
-                "unsupported_tp": "no contract-supported TP2 candidate for lm_head",
+                "unsupported_tp": "supports head families",
                 "padded_tp": "needs vocabulary padding at TP2"}
     if mode in refusals:
         with pytest.raises(ValueError, match=refusals[mode]):
@@ -396,7 +403,7 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
     selected_params = 524_288 if mode == "fixed" else 1_572_864
     assert plan["quantizable_params"] == selected_params
     assert plan["unquantizable_unique_params"] == 2_621_440 - selected_params
-    head_entry = {"grid": "E4M3", "q256": 1088 if mode in ("selected", "tp") else 1024}
+    head_entry = {"grid": "E4M3", "q256": 1024 if mode == "auto" else 1088}
     if mode == "fixed":
         assert [b.module for b in parsed.blocks] == [body_recipe]
         assert topology["fixed_wire_manifest"] == {recipe: head_fmt}
@@ -411,11 +418,15 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
         assert parsed.trace_edges() == [dict(edge_id="mlp.down_proj->lm_head", left=0, right=1, multiplicity=1)]
     if mode == "tp":
         assert plan["rank_shapes"] == {body_recipe: [256, 1024], recipe: [256, 2048]}
-    part, = _dense_partitions(config, plan["producer_modules"][recipe], plan["runtime_modules"][recipe], {head: 512})
+    source = tmp_path / "model"
+    runtime = plan["runtime_modules"][recipe]
+    part, = _dense_partitions(config, plan["producer_modules"][recipe], runtime, {head: 512}, source=source)
     assert (part.tensor, part.row_offset, part.source_rows, part.padding_rows) == (head, 0, 512, 0)
+    with pytest.raises(ValueError, match="lacks output partitions"):
+        owner = "model.language_model.layers.0.mlp.unsurveyed"
+        _dense_partitions(config, owner, runtime, {owner + ".weight": 63}, source=source)
 
-    refs = {key: dict(path=f"{key}.json", sha256=file_sha256hex(tmp_path / f"{key}.json"))
-            for key in ("plan_inputs", "topology")}
+    refs = {key: dict(path=f"{key}.json", sha256=file_sha256hex(tmp_path / f"{key}.json")) for key in ("plan_inputs", "topology")}
     assignment = {body_recipe: body_fmt} if mode == "fixed" else {body_recipe: body_fmt, recipe: head_fmt}
     refs["assignment"] = write(tmp_path, "assignment.json", codec.encoded(assignment))
     planner.export_plan(refs, tmp_path, tmp_path)
@@ -428,6 +439,10 @@ def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign,
     ("fixed_bf16", "is in fixed_bf16"), ("qwen4", "Tessera refused output head.*unsupported output head architecture"),
     ("not_admitted", "did not admit the exact output head"),
     ("body_gap", "block roster differs"), ("body_at_head", "block roster differs"),
+    ("family", "supports head families"), ("fixed_family", "supports head families"),
+    ("padding", "needs vocabulary padding at TP1"), ("fixed_padding", "needs vocabulary padding at TP1"),
+    ("mixed", "alternating held-out placement"), ("conflict", "conflicting output head declarations"),
+    ("unknown_alias", "unknown output head alias"),
 ])
 def test_campaign_refuses_invalid_head_or_body_scope(tmp_path, monkeypatch, head_campaign, case, message):
     from prismaquant.model_profiles.glm5_next import Glm5NextProfile
@@ -441,7 +456,7 @@ def test_campaign_refuses_invalid_head_or_body_scope(tmp_path, monkeypatch, head
     elif case == "missing":
         del tensors["lm_head.weight"]
     elif case == "ambiguous":
-        tensors["model.language_model.lm_head.weight"] = tensors["lm_head.weight"].clone()
+        tensors["language_model.lm_head.weight"] = tensors["lm_head.weight"].clone()
     elif case == "pinned":
         monkeypatch.setattr(Glm5NextProfile, "pinned_names", lambda _: ("lm_head",))
     elif case == "fixed_bf16":
@@ -450,15 +465,44 @@ def test_campaign_refuses_invalid_head_or_body_scope(tmp_path, monkeypatch, head
         config.update(model_type="qwen4_exp", architectures=["Qwen4ExpForConditionalGeneration"])
         spec["candidate_formats"]["lm_head"] = spec["candidate_formats"].pop("language_model.lm_head.weight")
     elif case == "not_admitted":
-        tensors["model.language_model.lm_head.weight"] = tensors.pop("lm_head.weight")
+        tensors["language_model.lm_head.weight"] = tensors.pop("lm_head.weight")
     elif case == "body_gap":
         config["num_hidden_layers"] = 2
     elif case == "body_at_head":
         tensors[body.replace(".0.", ".1.")] = tensors[body].clone()
+    if case.endswith("family"):
+        spec["candidate_formats"]["language_model.lm_head.weight"] = ["TESSERA_BF16_K1_R1024"]
+    if case.endswith("padding"):
+        config["vocab_size"] = 480
+        tensors["lm_head.weight"] = tensors["lm_head.weight"][:480]
+    if case in ("fixed_family", "fixed_padding", "mixed"):
+        fmt, = spec["candidate_formats"].pop("language_model.lm_head.weight")
+        spec["fixed_wire_manifest"] = {"lm_head": fmt}
+    if case == "mixed":
+        spec["candidate_formats"]["dense"] = ["TESSERA_BF16_K1_R1024"]
+    if case == "conflict":
+        spec["fixed_wire_manifest"] = {"lm_head": "TESSERA_E4M3_K1_R1024"}
+    if case == "unknown_alias":
+        config.update(model_type="qwen3", architectures=["Qwen3ForCausalLM"])
     save_source()
     with pytest.raises(ValueError, match=message):
         build_campaign_plan(spec, tmp_path, tmp_path)
-    assert not (tmp_path / "topology.json").exists()
+    assert not any((tmp_path / name).exists() for name in ("topology.json", "plan_inputs.json"))
+
+
+def test_tied_main_head_leaves_independent_decoder_linear(tmp_path, head_campaign):
+    from prismaquant.pact_campaign_plan import build_campaign_plan
+
+    config, body, tensors, spec, save_source = head_campaign
+    config.update(model_type="qwen3", architectures=["Qwen3ForCausalLM"], tie_word_embeddings=True)
+    aux = "model.layers.0.aux.lm_head.weight"
+    tensors[aux] = tensors.pop(body)
+    del spec["candidate_formats"]["language_model.lm_head.weight"]
+    save_source()
+    build_campaign_plan(spec, tmp_path, tmp_path)
+    plan = campaign_json((tmp_path / "plan_inputs.json").read_bytes())
+    assert plan["source_keys"] == {aux.removesuffix(".weight"): aux}
+    assert plan["quantizable_params"] == 524_288
 
 
 @pytest.mark.parametrize("field", ["topology", "plan_inputs", "source_files", "fit_ids", "gate_ids", "image", "routing_traces"])
@@ -689,7 +733,7 @@ def test_heldout_window_reads_full_teacher_vocabulary(tmp_path):
 
     def probe(probabilities):
         logits = torch.tensor(probabilities, dtype=torch.float64).log().expand(3, -1)
-        return SimpleNamespace(rank=0, hidden=logits, model=SimpleNamespace(compute_logits=lambda x: x))
+        return SimpleNamespace(rank=0, hidden=logits, score_logits=lambda x: (x, {}))
 
     tokens = [0, 1, 0]
     path = tmp_path / "teacher.npy"
@@ -701,6 +745,40 @@ def test_heldout_window_reads_full_teacher_vocabulary(tmp_path):
     assert arm["kl"] == pytest.approx(0.5 * log(2) + 0.5 * log(2 / 3))
     with pytest.raises(ValueError, match="teacher window digest"):
         score_window(probe([0.125, 0.125, 0.75]), tokens, tmp_path/"arm.npy", dict(ref, sha256="0"*64))
+
+
+@pytest.mark.parametrize("change", ["served", "fallback", "other_kernel"])
+def test_full_vocab_observes_head_dispatches_on_each_rank(tmp_path, change):
+    from collections import Counter
+    from tools.pact_runtime_live import LiveProbe
+    from prismaquant.pact_campaign_gold import kl_dispatch_counts, score_window
+
+    rows = []
+    for rank in range(2):
+        probe = LiveProbe.__new__(LiveProbe)
+        probe.rank, probe.head, probe.torch = rank, {"head"}, torch
+        owner = object()
+        probe.prefixes, probe.counts, probe.hidden = {id(owner): "head"}, Counter(), torch.zeros(18, 3)
+        def apply(layer, x):
+            bad = rank == 1 and len(x) == 16
+            probe.record_dispatch(layer, dict(shape=f"M{len(x)}:N3:K3", platform="sm_121", contract="BF16",
+                state="substituted" if bad and change == "fallback" else "served", reason=None,
+                policy="TESSERA_FP8:resident", decoder="native_window_gemm",
+                symbol="other" if bad and change == "other_kernel" else "tessera::window_gemm_dense"))
+            return x
+        run = probe.wrap("head", owner, apply)
+        probe.model = SimpleNamespace(compute_logits=lambda x: run(owner, x))
+        if rank == 1 and change == "fallback":
+            with pytest.raises(ValueError, match="native dispatch census"):
+                score_window(probe, [0]*18, tmp_path/"teacher.npy", None)
+            return
+        rows.append(score_window(probe, [0]*18, tmp_path/"teacher.npy", None))
+    head = ("head", dict(local_shape=(3, 3), family="TESSERA_FP8", contract="BF16"))
+    if change == "other_kernel":
+        with pytest.raises(ValueError, match="unexpected KL head launch"):
+            kl_dispatch_counts(rows, head, 18, 2, {"sm_121"})
+    else:
+        assert kl_dispatch_counts(rows, head, 18, 2, {"sm_121"}) == (6, 0)
 
 
 def test_deployed_qkvz_keeps_physical_wires_and_prices_the_two_checkpoint_projections():
@@ -775,8 +853,8 @@ def test_teacher_logits_consume_authenticated_snapshot(tmp_path, monkeypatch):
             return reader(*args, **kwargs)
         return read
     monkeypatch.setattr(np, "load", switch(np.load))
-    model = SimpleNamespace(compute_logits=lambda x:x)
-    result = score_window(SimpleNamespace(rank=0, hidden=hidden, model=model), [0,1,0], tmp_path/"arm.npy", pin)
+    probe = SimpleNamespace(rank=0, hidden=hidden, score_logits=lambda x: (x, {}))
+    result = score_window(probe, [0,1,0], tmp_path/"arm.npy", pin)
     assert result["kl"] == pytest.approx(0., abs=1e-14)
 
 
@@ -1070,39 +1148,58 @@ def test_campaign_refuses_dl380_measurement_before_opening_inputs(tmp_path, monk
     assert not (tmp_path/"out").exists()
 
 
-def test_whole_forward_records_only_boundary_events():
+@pytest.mark.parametrize("with_head", [False, True])
+def test_whole_forward_and_prefix_close_at_the_last_measured_owner(with_head):
     from collections import Counter
-    from tools.pact_runtime_live import LiveProbe
+    from tools.pact_runtime_live import LiveProbe, PrefixComplete
 
     probe = LiveProbe.__new__(LiveProbe)
-    events = []
+    terminal = "lm_head" if with_head else "second"
+    names = ["body", terminal]
+    clock, events = [0], []
     def event():
-        events.append(len(events))
-        return SimpleNamespace(elapsed_time=lambda end: 1.)
+        t = clock[0]
+        events.append(t)
+        return SimpleNamespace(t=t, elapsed_time=lambda end: end.t - t)
     probe.event = event
-    probe.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None))
+    probe.torch = SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None), is_tensor=torch.is_tensor)
     probe.rank, probe.position_channels = 0, 1
-    probe.live = probe.variable = {"first", "second"}
+    probe.live = dict.fromkeys(names)
+    probe.variable = set(names)
+    probe.inputs, probe.outputs = {}, {}
     probe.counts = Counter()
-    ids, positions = torch.tensor([7, 8]), torch.arange(2)
-    for mode, expected in (("whole", 2), ("joined", 6)):
+    ids, positions = torch.tensor([7]), torch.arange(1)
+    def apply(layer, x):
+        clock[0] += 2 if layer == "body" else 3
+        probe.counts[layer] += int(bool(probe.mode) and not probe.cut)
+        return x
+    def run(mode, cut=None):
         events.clear()
-        probe.begin(mode, [[7, 8]], {})
+        probe.begin(mode, [[7]], {}, cut)
         probe.before(None, ())
-        for owner in ("first", "second"):
-            def apply(layer, x):
-                probe.counts[layer] += 1
-                return x
-            probe.wrap(owner, owner, apply)(owner, ids)
+        body = probe.wrap("body", "body", apply)
+        try:
+            body("body", ids)
+            if not with_head:
+                probe.wrap(terminal, terminal, apply)(terminal, ids)
+        except PrefixComplete:
+            assert cut == "body"
         probe.after(None, (), dict(input_ids=ids, positions=positions), ids)
-        assert probe.finish()["order"] == ["first", "second"]
-        assert len(events) == expected
+        if with_head:
+            probe.wrap(terminal, terminal, apply)(terminal, ids)
+        return probe.finish()
+    run("capture")
+    assert run("whole")["whole"] == 5 and len(events) == 2
+    assert run("joined")["joined"] == {terminal: 5} and len(events) == (5 if with_head else 6)
+    prefix = run("left", "body")
+    assert prefix["order"] == ["body"] and prefix["whole"] == prefix["elapsed"]["body"] == 2
 
 
 def test_qwen_text_positions_check_each_channel_and_request():
     from tools.pact_runtime_live import LiveProbe
     probe = LiveProbe.__new__(LiveProbe)
     probe.mode, probe.prompts, probe.position_channels = "whole", [[7, 8], [9]], 3
+    probe.cut, probe.live, probe.handles = False, {}, {}
     probe.event = lambda: None
     pos = torch.tensor([[0, 1, 0]] * 3)
     def observe(positions):
@@ -1387,6 +1484,7 @@ def test_moe_capture_and_isolation_preserve_bound_arguments(keyword):
     x, shared_input = torch.tensor([1.]), torch.tensor([2.])
     probe = LiveProbe.__new__(LiveProbe)
     probe.torch, probe.mode, probe.stop_after = torch, "capture", None
+    probe.cut, probe.hidden = False, None
     probe.inputs, probe.outputs, probe.handles = {}, {}, {}
     probe.routes = {"moe": (ids, weights)}
 

@@ -104,9 +104,13 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     protocol = evidence("protocol")
     cycles = protocol["trial_isolated_stream_prime_cycles"]
     require(cycles == protocol["census_isolated_stream_prime_cycles"] and int(cycles) > 0, "invalid stream priming")
-    edges = evidence(spec["trial_evidence"])["edges"]
-    require(edges and all(a[2] == b[1] for a, b in zip(edges, edges[1:])), "disconnected measured trace")
-    order = [edges[0][1], *(e[2] for e in edges)]
+    trace = evidence(spec["trial_evidence"])
+    edges = trace["edges"]
+    legacy_order = [edges[0][1], *(e[2] for e in edges)] if edges else []
+    order = trace.get("order", legacy_order)
+    require(order and [(e[1], e[2]) for e in edges] == list(zip(order, order[1:]))
+            and (edges or planned and len(planned.blocks) == len(order) == 1),
+            "disconnected measured trace")
     require(len(set(order)) == len(order), "repeated block in measured trace")
     fixed_frames = {}
     inputs = read_pin(base, spec["plan_inputs"]) if "plan_inputs" in spec else {}

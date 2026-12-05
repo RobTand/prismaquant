@@ -8,6 +8,54 @@ from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256h
 from .pact_campaign_io import campaign_label, pin, pinned_snapshot, read_pin, require, write
 
 
+def kl_head_module(modules, plan):
+    from tessera.export_serving import GLM_HEAD
+    from .pact_campaign_plan import local_geometry
+
+    heads = [(name, info) for name, info in modules.items()
+             if [role["tensor"] for role in info["source_roles"]] == [GLM_HEAD]]
+    if heads:
+        (name, info), = heads
+        return name, dict(info, local_shape=local_geometry(info, plan["rank_shapes"])[1])
+    return None
+
+
+def require_launch_geometry(name, info, record, m):
+    from tessera.serving.scheme import parse_eager_shape
+
+    require(parse_eager_shape(record["shape"]) == (m, *info["local_shape"])
+            and record["contract"] == info["contract"] and record["policy"] == info["family"] + ":resident",
+            f"wrong native launch geometry or contract for {name}")
+
+
+def kl_chunk_rows(token_count):
+    return [*(min(16, token_count - 1 - i) for i in range(0, token_count - 1, 16)), 1]
+
+
+def kl_dispatch_counts(ranks, head, token_count, degree, platforms):
+    from tessera.serving.scheme import launch_pairs, regime_of_m
+
+    expected = {head[0]} if head else set()
+    sizes = kl_chunk_rows(token_count)
+    require([row["rank"] for row in ranks] == list(range(degree)), "incomplete KL head ranks")
+    native = fallback = 0
+    for rank in ranks:
+        for chunk, m in zip(rank["dispatch"], sizes, strict=True):
+            records = chunk["records"]
+            fallback += chunk["fallback_dispatches"]
+            require(chunk["fallback_dispatches"] == 0 and records.keys() == expected,
+                    "incomplete or substituted KL head dispatch")
+            native += len(records)
+            for name, record in records.items():
+                info = head[1]
+                require_launch_geometry(name, info, record, m)
+                allowed = launch_pairs(info["family"], structure="dense", mode="resident", regime=regime_of_m(m),
+                                       platform=record["platform"])
+                require(record["state"] == "served" and record["reason"] is None and record["platform"] in platforms
+                        and (record["symbol"], record["decoder"]) in allowed, "unexpected KL head launch")
+    return native, fallback
+
+
 def score_window(probe, tokens, destination, teacher):
     import numpy as np
     import torch
@@ -15,14 +63,18 @@ def score_window(probe, tokens, destination, teacher):
 
     hidden = probe.hidden
     require(hidden.ndim == 2 and len(hidden) == len(tokens) > 1, "invalid served hidden states")
-    mapped, losses, divergence = None, [], []
+    mapped, losses, divergence, dispatch = None, [], [], []
     if teacher and probe.rank == 0:
         with pinned_snapshot(teacher["path"], teacher["sha256"], "teacher window", Path(destination).parent) as path:
             mapped = np.load(path, mmap_mode="r", allow_pickle=False)
     with torch.inference_mode():
-        for first in range(0, len(tokens)-1, 16):
-            end = min(len(tokens)-1, first+16)
-            logits = probe.model.compute_logits(hidden[first:end])
+        first = 0
+        for size in kl_chunk_rows(len(tokens)):
+            start, first = first, first + size
+            logits, record = probe.score_logits(hidden[start:first])
+            dispatch.append(record)
+            if first == len(tokens):
+                break
             if probe.rank:
                 continue
             logp = logits.double().log_softmax(-1)
@@ -31,20 +83,20 @@ def score_window(probe, tokens, destination, teacher):
                                                    shape=(len(tokens)-1, logits.shape[-1]))
             require(mapped.shape == (len(tokens)-1, logits.shape[-1]) and mapped.dtype == np.float64,
                     "teacher and served vocabulary differ")
-            targets = torch.tensor(tokens[first+1:end+1],device=logp.device)[:,None]
+            targets = torch.tensor(tokens[start+1:first+1],device=logp.device)[:,None]
             losses.extend((-logp.gather(-1,targets)).flatten().tolist())
             if teacher:
-                ref = torch.from_numpy(mapped[first:end].copy()).to(logp.device)
+                ref = torch.from_numpy(mapped[start:first].copy()).to(logp.device)
                 divergence.extend(forward_kl_per_token(logp,ref).tolist())
             else:
-                mapped[first:end] = logp.cpu().numpy()
-        last = probe.model.compute_logits(hidden[-1:])
+                mapped[start:first] = logp.cpu().numpy()
     probe.hidden = None
+    evidence = dict(rank=probe.rank, dispatch=dispatch)
     if probe.rank:
-        return None
+        return evidence
     require(all(isfinite(x) for x in losses) and all(isfinite(x) and x >= -1e-12 for x in divergence), "invalid logits")
-    head = last[0].float().log_softmax(-1)
-    return dict(nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None,
+    head = logits[0].float().log_softmax(-1)
+    return dict(**evidence, nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None,
                 token=int(head.argmax()), logp=float(head.max()))
 
 
@@ -184,7 +236,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         require(gold["scope_digest"] == scope.digest() and gold["gate_ids_sha256"] == gate and gold["model_sha256"] == scope.checkpoint_sha256
                 and len(gold["windows"]) == len(ids), "wrong held-out teacher")
     windows, losses, kl = [], [], []
-    native = 0
+    native = fallback = 0
     if not teacher:
         receipt_dir = pin(base, receipt_pin).path.parent
         protocol_ref = stage2["evidence"]["protocol"]
@@ -197,6 +249,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, labels,
                                             priced["cell_launch_agreement"], forward)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
+        head = kl_head_module(modules, plan)
+        head_dispatches = []
     for i,tokens in enumerate(ids):
         rows,generations = forward([tokens], mode="logits", routes={})
         if not teacher:
@@ -213,7 +267,15 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             native += sum(len(row["records"]) for row in rows)
         path = output / f"window-{i}.npy"
         ref = None if teacher else dict(gold["windows"][i],path=str(pin(gold_dir,gold["windows"][i]).path))
-        value = call("logits",tokens=tokens,destination=str(path),teacher=ref)[0]
+        scores = call("logits",tokens=tokens,destination=str(path),teacher=ref)
+        if not teacher:
+            ranks = [{k: v[k] for k in ("rank", "dispatch")} for v in scores]
+            observed, substituted = kl_dispatch_counts(ranks, head, len(tokens), scope.tensor_parallel, platforms)
+            native += observed
+            fallback += substituted
+            if head:
+                head_dispatches.append(ranks)
+        value = scores[0]
         generated, = generations[0].outputs
         token, = generated.token_ids
         require(value["token"] == token and isclose(generated.logprobs[0][token].logprob,value["logp"],abs_tol=2e-4),
@@ -256,6 +318,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         wire_digests=digests, exported_wire_sha256=codec.sha256(digests), assignment_sha256=codec.sha256(assignment),
         manifest=manifest_ref)
     dispatch = dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"], phases=coverage)
+    if head_dispatches:
+        dispatch["kl_head"] = head_dispatches
     artifact["workload_dispatch"] = dispatch
     if arm["kind"] == "pact":
         point, = [p for p in frontier["points"] if p["point_id"] == spec["point_id"]]
@@ -270,7 +334,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             full_vocab_kl_mean=metrics["kl_mean"],full_vocab_kl_stderr=metrics["kl_stderr"],ppl=metrics["ppl"],
             kl_tail={k:metrics[k] for k in ("kl_p95","kl_p99","kl_max")},live_resident_bytes=resident,
             solver_resident_by_rank=point["resident_by_rank"],resident_cap_bytes=frontier["caps"]["resident"],
-            workload_dispatch_sha256=codec.sha256(dispatch),native_dispatches=native,fallback_dispatches=0,verdict="pass")
+            workload_dispatch_sha256=codec.sha256(dispatch),native_dispatches=native,fallback_dispatches=fallback,verdict="pass")
         proposal = read_pin(base,spec["proposal"])
         require(proposal["__prismaquant__"]["prefill_frontier_replay"]["point_id"] == point["point_id"], "different replay")
         platform, = platforms
@@ -290,6 +354,6 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     backings = [b for row in rows for b in row["backings"]]
     require(native > 0 and all(resident), "empty live measurement")
     arm.update(artifact=artifact,assignment=write(output,"assignment.json",codec.encoded(assignment)),native_dispatches=native,
-        fallback_dispatches=0,unmatched_or_missing_native_dispatches=0,resident_bytes=sum(resident),resident_delta_bytes=0,
+        fallback_dispatches=fallback,unmatched_or_missing_native_dispatches=0,resident_bytes=sum(resident),resident_delta_bytes=0,
         resident=write(output,"resident.json",codec.encoded(dict(backings=backings,resident_bytes=sum(resident),resident_delta_bytes=0))))
     write(output,"arm.json",codec.encoded(arm))

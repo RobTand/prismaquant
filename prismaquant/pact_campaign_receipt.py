@@ -296,7 +296,9 @@ def assemble_stage2(spec, base, output):
     require(order and set(blocks) <= set(order), "missing block trace")
     solver_order = [n for n in order if n in blocks]
     evidence["synchronous_isolated"] = write(output,"isolated.json",codec.encoded(synchronous))
-    evidence["trace"] = write(output,"trace.json",codec.encoded(dict(edges=[[f"{l}->{r}",l,r] for l,r in zip(solver_order,solver_order[1:])])))
+    edges = [[f"{l}->{r}",l,r] for l,r in zip(solver_order,solver_order[1:])]
+    trace = dict(edges=edges) if edges else dict(edges=edges, order=solver_order)
+    evidence["trace"] = write(output,"trace.json",codec.encoded(trace))
     evidence["protocol"] = write(output,"protocol.json",codec.encoded(dict(census_isolated_stream_prime_cycles=prime,
                         trial_isolated_stream_prime_cycles=prime,gate_phases=coordinates.get("gate", coordinates["fit"]),arms=spec["arms"],native_extensions=binaries)))
     operators,backings = {},[]

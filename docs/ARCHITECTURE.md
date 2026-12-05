@@ -25826,11 +25826,15 @@ and digests of its original producers. New campaigns can omit `recorded_producer
 `prismaquant/pact_campaign_plan.py` places an untied output head at the stage
 after the decoder layers when the Tessera producer admits that tensor. A head
 alias in `candidate_formats` or `fixed_wire_manifest` selects the exact
-checkpoint tensor. The planner rejects explicit selection if the head is tied,
-missing, ambiguous, pinned, fixed at BF16, or refused by the producer.
-The terminal block uses its own menu when present and the dense menu otherwise.
-A fixed Tessera head goes into the fixed frame roster. The planner checks decoder
-layer coverage separately. Export uses the checkpoint tensor name.
+checkpoint tensor. If both declare the head, they must use the same alias and
+format. The planner uses the profile's aliases and Tessera's
+producer checks for FP8 and unpadded vocabulary geometry at every TP degree.
+A fixed Tessera head goes into the fixed frame roster. If it adds a family
+and the variable blocks use a single family, planning rejects the campaign.
+Stage 2 records the identity of a lone variable block so Stage 3 can price it
+with zero edges. A whole trial includes the selected head. A prefix trial
+ends at its cut. Stage 4 checks and counts the head dispatch on each rank for
+each full-vocabulary logits chunk and includes those records in the served evidence.
 
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins

@@ -163,7 +163,7 @@ def _unique_checkpoint_parameter_count(model, config, header, *, quantized_sourc
                         or leaf.endswith(_QUANTIZATION_AUX_SUFFIXES)
                     ))):
                 continue
-        if tied and k.endswith(".weight") and (k.removesuffix(".weight") in head_aliases or k.endswith(".lm_head.weight")):
+        if tied and k.endswith(".weight") and k.removesuffix(".weight") in head_aliases:
             require(k not in quantized_set, f"output head {k} shares the input embeddings")
             if tuple(row["shape"]) in embed_shapes:
                 continue
@@ -184,6 +184,31 @@ def _bind_head_alias(mapping, aliases, recipe):
              for name, value in mapping.items()}
     require(len(bound) == len(mapping), "ambiguous output head aliases in the campaign spec")
     return bound
+
+
+def _head_formats(formats, entries, shape, degree, owner):
+    from types import SimpleNamespace
+    from tessera.export_serving import FP8, check_recipe, family_for, grid_for, require_head_geometry
+    from tessera.vocab_geometry import vocab_parallel_rows
+
+    rows = shape[0]
+    padded = vocab_parallel_rows(rows, degree) * degree
+    require(padded == rows, f"output head {owner} needs vocabulary padding at TP{degree}")
+    vocab = SimpleNamespace(org_vocab_size=rows, num_embeddings=rows, num_embeddings_padded=padded)
+    allowed, refusals = [], []
+    for fmt in formats:
+        entry = entries[fmt]
+        grid = grid_for(entry["grid"])
+        try:
+            # The pinned exporter's explicit head plan enables only its FP8 family.
+            require_head_geometry(dict(family=family_for(grid), rows=rows), owner, vocab, families=(FP8,))
+            check_recipe(grid, entry["q256"], where=owner)
+        except (ValueError, SystemExit) as exc:
+            refusals.append(str(exc))
+        else:
+            allowed.append(fmt)
+    require(allowed, f"no producer-supported head candidate for {owner}: {'; '.join(refusals)}")
+    return allowed
 
 
 def build_campaign_plan(spec, base, output):
@@ -214,7 +239,11 @@ def build_campaign_plan(spec, base, output):
     fixed_patterns = spec.get("fixed_bf16", ())
     head_aliases = output_head_aliases(profile)
     pinned_head = any(map(profile.is_pinned_name, head_aliases))
-    explicit_head = any(name.removesuffix(".weight") in head_aliases for name in menus.keys() | manifest.keys())
+    declared = {name: name.removesuffix(".weight") for name in menus.keys() | manifest.keys()}
+    for name, stem in declared.items():
+        if stem in ("head", "lm_head") or stem.endswith(".lm_head"):
+            require(stem in head_aliases, f"unknown output head alias {name} for {profile.name}")
+    explicit_head = any(stem in head_aliases for stem in declared.values())
     surface = tessera_surface()
     head_tensor = head_recipe = None
     if explicit_head:
@@ -236,6 +265,11 @@ def build_campaign_plan(spec, base, output):
         if explicit_head:
             menus = _bind_head_alias(menus, head_aliases, head_recipe)
             manifest = _bind_head_alias(manifest, head_aliases, head_recipe)
+            if head_recipe in menus and head_recipe in manifest:
+                common = spec["candidate_formats"].keys() & spec["fixed_wire_manifest"].keys()
+                require(tuple(menus[head_recipe]) == (manifest[head_recipe],)
+                        and any(declared[name] in head_aliases for name in common),
+                        "conflicting output head declarations in candidate_formats and fixed_wire_manifest")
     header = read_artifact_header(model)
     sizes = {k: row["data_offsets"][1] - row["data_offsets"][0] for k, row in header.items()}
     fixed = {}
@@ -254,6 +288,9 @@ def build_campaign_plan(spec, base, output):
         if "row_binding" in offload:
             shared["row_binding"] = read_pin(base, offload["row_binding"])
     entries = {fmt: format_entry(fmt) for formats in menus.values() for fmt in formats}
+    if head_recipe in manifest:
+        fmt = manifest[head_recipe]
+        entries.setdefault(fmt, format_entry(fmt))
     groups = defaultdict(dict)
     producer_modules = {}
     passthrough = {}
@@ -330,13 +367,9 @@ def build_campaign_plan(spec, base, output):
         if group in manifest:
             require(manifest[group] in entries, f"unknown fixed format for {group}")
             formats = [manifest[group]]
+        if is_head:
+            formats = _head_formats(formats, entries, source_shapes[group], degree, group)
         if placement:
-            if is_head:
-                from tessera.vocab_geometry import vocab_parallel_rows
-
-                rows = source_shapes[head_recipe][0]
-                require(vocab_parallel_rows(rows, degree) * degree == rows,
-                        f"output head {group} needs vocabulary padding at TP{degree}")
             local = {}
             for unit in members:
                 axis = placement.kind_for(unit)
@@ -372,6 +405,12 @@ def build_campaign_plan(spec, base, output):
     ordered = [sorted(layers[i], key=lambda b: b.module) for i in range(count)]
     if count in layers:
         ordered.append(layers[count])
+    if head_recipe in manifest:
+        body = [block for layer in ordered for block in layer]
+        choices = {fmt.split("_R")[0] for block in body for _, fmt in block.candidate_formats}
+        families = choices | {fmt.split("_R")[0] for fmt in manifest.values()}
+        require(len(families) == 1 or len(body) > 1 and len(choices) > 1,
+                "fixed output head requires an alternating held-out placement for mixed families")
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
     # Count unique registered model parameters; serialized buffers remain in fixed_source_bytes.

@@ -50,12 +50,10 @@ def checkpoint_config(model_path) -> dict:
 
 def output_head_aliases(profile) -> frozenset[str]:
     names = getattr(profile, "output_head_names", None)
-    if names is None:
-        source = getattr(profile, "lm_head_name", lambda: "lm_head")()
-        aliases = frozenset((source, "lm_head"))
-    else:
-        aliases = names()
-    return aliases | {"model.language_model.lm_head"} if "lm_head" in aliases else aliases
+    if names is not None:
+        return names()
+    source_name = getattr(profile, "lm_head_name", lambda: "lm_head")()
+    return frozenset((source_name, "lm_head"))
 
 
 def is_lm_head_name(name: object, profile) -> bool:
