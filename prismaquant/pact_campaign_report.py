@@ -116,6 +116,20 @@ def _replay_campaign_frontier(root, case, solve, name, sources):
     return frontier
 
 
+def _verify_report_case(root, case, solve, name, sources, priced, receipt, owner_index):
+    frontier = _replay_campaign_frontier(root, case, solve, name, sources)
+    for point in frontier["points"]:
+        proof = read_pin(root, case["points"][point["point_id"]])
+        digest = case["frontier"]["sha256"]
+        expected = _replay_accounting(priced, receipt, owner_index, point, digest)
+        require(codec.encoded({k: proof.get(k) for k in expected}) == codec.encoded(expected),
+                f"{name}: replay proof differs for {point['point_id']}")
+        _check_replay(root, proof, point, frontier, digest)
+    policy = _case_policy(frontier)
+    require(all(case.get(k) == v for k, v in policy.items()), f"{name}: report solve policy differs")
+    return frontier, policy
+
+
 def _replay_owner_index(receipt):
     owner_index = {}
     for key, op in receipt["scope"]["operators"].items():
@@ -339,18 +353,10 @@ def compare_variant_frontiers(variant_reports, base):
         fixed_wire = sum(prices["fixed_frames"].values())
         for case_name, case in track["cases"].items():
             label = f"{name}/{case_name}"
-            frontier = _replay_campaign_frontier(summary_dir, case, solve, case_name, sources)
+            frontier, policy = _verify_report_case(summary_dir, case, solve, case_name, sources, prices, receipt,
+                                                   owner_index)
             require(frontier["goal"] == "frontier" and frontier["complete"] and frontier["status"] == "complete"
                     and frontier["points"], f"{label}: requires a complete, nonempty frontier")
-            for point in frontier["points"]:
-                proof = read_pin(summary_dir, case["points"][point["point_id"]])
-                digest = case["frontier"]["sha256"]
-                expected = _replay_accounting(prices, receipt, owner_index, point, digest)
-                require(codec.encoded({k: proof.get(k) for k in expected}) == codec.encoded(expected),
-                        f"{label}: replay proof differs for {point['point_id']}")
-                _check_replay(summary_dir, proof, point, frontier, digest)
-            policy = _case_policy(frontier)
-            require(all(case.get(k) == v for k, v in policy.items()), f"{label}: report solve policy differs")
             contracts[case_name] = policy
             curve = [_stage3_curve_point(point, frontier, accounting, fixed_wire) for point in frontier["points"]]
             cases[case_name] = dict(**policy, loss_scale=frontier["loss_scale"], ticks_per_ms=frontier["ticks_per_ms"],
@@ -368,31 +374,29 @@ def compare_variant_frontiers(variant_reports, base):
 
 
 def catalog_frontier(base, refs):
-    """Open a complete, already replayed single-card frontier and its physical menu."""
+    """Replay a complete single-card frontier and verify its resident census."""
     priced = read_pin(base, refs["prices"])
     report = read_pin(base, refs["summary"])
     root = pin(base, refs["summary"]).path.parent
     track, = report["tracks"].values()
-    case = track["cases"][refs["case"]]
-    frontier = read_pin(root, case["frontier"])
+    name = refs["case"]
+    case = track["cases"][name]
     schedule = read_pin(root, track["schedule"])
     require(report.get("prices_sha256") == refs["prices"]["sha256"] and report["inputs"] == priced["inputs"]
-            and frontier["receipt_sha256"] == priced["inputs"]["receipt"]["sha256"]
-            and report["scope_digest"] == priced["scope_digest"] == frontier["scope_digest"] == schedule["scope_digest"]
-            and priced["schedule"]["sha256"] == track["schedule"]["sha256"] == frontier["schedule_sha256"],
+            and report["scope_digest"] == priced["scope_digest"] == schedule["scope_digest"]
+            and priced["schedule"]["sha256"] == track["schedule"]["sha256"],
             "catalog frontier and prices have different provenance")
+    require(track["allowed_formats"] == priced.get("allowed_formats"), "catalog edition formats differ")
+    inputs = priced["inputs"]
+    inputs_root = Path(priced["input_directory"])
+    receipt = exact_receipt_json(pinned_bytes(inputs_root, inputs["receipt"]))
+    require(receipt["scope"]["tensor_parallel"] == 1 and receipt["inventory_basis"] == "resident_tensors",
+            "catalog requires a single-card resident tensor census")
+    solve = read_pin(root, report["solved"])["inputs"]
+    sources, _ = _stage3_inputs(priced, pin(base, refs["prices"]).path.parent, receipt,
+                                _read_b2(inputs_root, inputs), solve)
+    frontier, _ = _verify_report_case(root, case, solve, name, sources, priced, receipt, _replay_owner_index(receipt))
     require(frontier["goal"] == "frontier" and frontier["complete"] is True and frontier["status"] == "complete"
             and frontier["points"] and all(value is None for value in frontier["caps"].values()),
             "catalog requires a complete, unconstrained Stage 3 frontier")
-    require(len(frontier["points"]) == len(case["points"]), "catalog frontier replay roster differs")
-    for point in frontier["points"]:
-        proof = read_pin(root, case["points"][point["point_id"]])
-        require(proof["verdict"] == "pass" and proof["point_id"] == point["point_id"]
-                and proof["frontier_sha256"] == case["frontier"]["sha256"]
-                and proof["replay_assignment_sha256"] == point["assignment_sha256"] == codec.sha256(point["assignment"])
-                and proof["manifest_wire_delta_bytes"] == 0 and proof["wire_bytes"] == point["wire_bytes"]
-                and proof["census_resident_delta_bytes"] == [0]
-                and proof["resident_by_rank"] == point["resident_by_rank"],
-                "catalog frontier point lacks a matching single-card replay")
-    require(track["allowed_formats"] == priced["allowed_formats"], "catalog edition formats differ")
     return priced, schedule, frontier, _shared_catalog_pins(priced)

@@ -5084,6 +5084,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/io_buffers",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -18954,10 +18955,6 @@ pq_py_library(
     name = "prismaquant/pact_campaign_package",
     srcs = [
         "prismaquant/pact_campaign_package.py",
-    ],
-    data = [
-        "README.md",
-        "prismaquant/README.md",
     ],
     deps = [
         ":prismaquant/__init__",

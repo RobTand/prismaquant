@@ -141,16 +141,16 @@ def _registered_model_buffers(model, config):
     return params, buffers, tied
 
 
-def _unique_checkpoint_parameter_count(model, config, header, *, quantized_sources, head_aliases):
-    """Count unique registered model parameters, excluding serialized buffers and tied duplicates."""
-    registered_params, registered_buffers, tied = _registered_model_buffers(model, config)
+def checkpoint_parameter_counts(header, *, registered_params=(), registered_buffers=(),
+                                tied=False, quantized_sources=(), head_aliases=()):
+    """Count parameters by tensor name, excluding serialized buffers and tied duplicates."""
     quantized_set = set(quantized_sources)
     embed_shapes = {
         tuple(row["shape"])
         for k, row in header.items()
         if k.endswith("embed_tokens.weight")
     }
-    total = 0
+    counts = {}
     for k, row in header.items():
         if k in registered_buffers:
             continue
@@ -169,8 +169,15 @@ def _unique_checkpoint_parameter_count(model, config, header, *, quantized_sourc
             require(k not in quantized_set, f"output head {k} shares the input embeddings")
             if tuple(row["shape"]) in embed_shapes:
                 continue
-        total += prod(row["shape"])
-    return total
+        counts[k] = prod(row["shape"])
+    return counts
+
+
+def optional_component(tensor):
+    if tensor.startswith("model.visual."):
+        return "vision"
+    if tensor.startswith(("mtp.", "model.mtp.")):
+        return "mtp"
 
 
 def _head_source(model, profile):
@@ -443,9 +450,11 @@ def build_campaign_plan(spec, base, output):
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
     # Count unique registered model parameters; serialized buffers remain in fixed_source_bytes.
-    unique_params = _unique_checkpoint_parameter_count(
-        model, config, header, quantized_sources=quantized_sources, head_aliases=head_aliases,
-    )
+    registered_params, registered_buffers, tied = _registered_model_buffers(model, config)
+    parameters = checkpoint_parameter_counts(
+        header, registered_params=registered_params, registered_buffers=registered_buffers,
+        tied=tied, quantized_sources=quantized_sources, head_aliases=head_aliases)
+    unique_params = sum(parameters.values())
     quantizable_params = sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest)
     require(unique_params >= quantizable_params, "quantizable parameters exceed the checkpoint inventory")
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
@@ -465,7 +474,9 @@ def build_campaign_plan(spec, base, output):
         **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,
-        total_unique_params=unique_params, unquantizable_unique_params=unique_params - quantizable_params)))
+        total_unique_params=unique_params, unquantizable_unique_params=unique_params - quantizable_params,
+        optional_params={name: sum(n for k, n in parameters.items() if optional_component(k) == name)
+                         for name in ("vision", "mtp")})))
 
 
 def export_plan(spec, base, output):
