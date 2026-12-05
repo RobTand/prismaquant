@@ -95,7 +95,7 @@ _SCRATCH_DEFAULTS = (
 
 
 @contextmanager
-def _stage_scratch(root: Path):
+def _stage_scratch(root: Path, *, vllm_rpc: bool = False):
     """Bind writable job-owned temp, cache and local socket dirs outside a read-only checkout."""
     scratch = root / "scratch"
     saved = {}
@@ -113,7 +113,7 @@ def _stage_scratch(root: Path):
             path.mkdir(parents=True, exist_ok=True)
             saved[key] = current
             os.environ[key] = str(path)
-        if not os.environ.get("VLLM_RPC_BASE_PATH"):
+        if vllm_rpc and not os.environ.get("VLLM_RPC_BASE_PATH"):
             rpc_dir = TemporaryDirectory(dir="/tmp", prefix="pq-rpc-")
             saved["VLLM_RPC_BASE_PATH"] = os.environ.get("VLLM_RPC_BASE_PATH")
             os.environ["VLLM_RPC_BASE_PATH"] = rpc_dir.name
@@ -146,7 +146,9 @@ def main(argv=None):
         base = args.spec.resolve().parent
         output = args.output.absolute()
         output.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp, _stage_scratch(Path(tmp)):
+        with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp, _stage_scratch(
+            Path(tmp), vllm_rpc=args.stage in ("stage2", "stage4")
+        ):
             staged = Path(tmp) / "result"
             staged.mkdir()
             if args.stage == "capture-hessians":

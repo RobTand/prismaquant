@@ -26032,8 +26032,9 @@ and cache paths (`TMPDIR`, `PRISMAQUANT_TMPDIR` when `TMPDIR` is unset,
 `XDG_CACHE_HOME`, `HF_HOME`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`,
 `VLLM_CACHE_ROOT`, `FLASHINFER_WORKSPACE_BASE`, and any non-writable/non-searchable
 `HOME`) into a sibling scratch directory inside its owned temporary staging
-directory — and binds unset `VLLM_RPC_BASE_PATH` to a short private `/tmp`
-directory so `AF_UNIX` sockets stay within Linux path limits — resetting and
+directory — and for `stage2`/`stage4` binds unset `VLLM_RPC_BASE_PATH` to a
+short private `/tmp` directory so `AF_UNIX` sockets stay within Linux path
+limits — resetting and
 restoring `tempfile.tempdir` on exit so containerized stages never write to a
 read-only checkout or leak scratch into published outputs. The terminal block selects the untied
 `lm_head.weight` and has its own dense menu. The plan lists checkpoint-name `PASSTHROUGH`
