@@ -136,6 +136,10 @@ def measure_arm(stage, spec, base, output):
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
         modules, assignment = deployed(plan, topo, manifest)
+        if stage == "stage2":
+            for name, info in modules.items():
+                require(len(set(info["role_formats"].values())) == 1,
+                        f"Stage 2 requires one format per block at {name}")
         if stage == "stage4" and kind == "uniform":
             require(len({info["format"] for info in modules.values()}) == 1, "uniform control requires one exact format")
         rank_frames = bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)

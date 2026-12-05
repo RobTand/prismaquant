@@ -18,6 +18,8 @@ from prismaquant.pact_v2_binder import (
 )
 
 BF, FP8, FP4 = "TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"
+QWEN4_IMAGE = ("192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:"
+               "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799")
 D, P = "generation", "prompt"
 PHASES = {D: dict(M=1, batch_size=1, context_length=2048), P: dict(M=2048, batch_size=1, context_length=2048)}
 RATES = (512, 768, 1024, 1280, 1536)

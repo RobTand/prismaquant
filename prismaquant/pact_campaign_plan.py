@@ -612,10 +612,10 @@ def deployed(plan, topo, manifest):
              if fmt not in ("BF16", "PASSTHROUGH")} if topo is not None else {}
     by_roster = {tuple(members): m for m, members in
                  (expected | {m: plan["fixed_members"][m] for m in fixed}).items()}
+    dense = plan.get("producer_modules", {})
+    stacks = plan.get("stacks", {})
+    sources = dense | {module: info["source"] for module, info in stacks.items()}
     if topo is None:
-        dense = plan.get("producer_modules", {})
-        stacks = plan.get("stacks", {})
-        sources = dense | {module: info["source"] for module, info in stacks.items()}
         by_source = {source: module for module, source in sources.items()}
         require(len(by_source) == len(dense) + len(stacks), "ambiguous producer module mapping")
     source_keys = {v: k for k,v in plan["source_keys"].items()}
@@ -629,6 +629,8 @@ def deployed(plan, topo, manifest):
             module = by_source.get(native, native)
         else:
             module = by_roster[tuple(grouped)]
+            expected_source = sources.get(module, plan.get("runtime_modules", {}).get(module, native))
+            require(native == expected_source, f"producer module differs from the plan at {module}")
         require(module not in modules, "ambiguous producer module")
         formats, contract = manifest_role_formats(info, source_keys)
         fmt = block_format_key(formats)

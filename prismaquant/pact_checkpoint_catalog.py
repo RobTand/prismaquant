@@ -8,7 +8,7 @@ from collections import namedtuple
 
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_roles import EDITIONS, format_rank, resolve_platform_tier, tier_admits
+from .pact_campaign_roles import EDITIONS, resolve_platform_tier, tier_admits
 
 GB = 10**9
 INDEX = "manifests/index.json"
@@ -202,19 +202,24 @@ class CheckpointCatalog:
 
     def __init__(self, index_raw, sensitivity_raw, *, index_sha256=None):
         self.index = _checked_json(index_raw, index_sha256, "index")
+        CHECK.sha256(self.index.get("serving_sha256"), where="serving")
         self.table = _checked_json(sensitivity_raw, self.index["sensitivity_sha256"], "sensitivity")
         self.shards = self.table["shards"]
         blocks = self.table["blocks"]
         formats, names = self.table["formats"], sorted(self.shards)
         self.mixed_formats = CHECK.mapping(self.table["mixed_formats"], where="mixed block formats")
-        ranks = {fmt: format_rank(self.mixed_formats.get(fmt, fmt)) for fmt in formats}
-        require(formats == sorted(ranks), "invalid catalog format roster")
-        require(self.mixed_formats.keys() <= ranks.keys(), "unowned mixed block formats")
+        role_formats = {fmt: self.mixed_formats.get(fmt, fmt) for fmt in formats}
+        require(formats == sorted(role_formats), "invalid catalog format roster")
+        require(self.mixed_formats.keys() <= role_formats.keys(), "unowned mixed block formats")
         require(all(len(fmt) == 64 for fmt in self.mixed_formats)
                 and not "".join(self.mixed_formats).strip(_HEX_CHARACTERS), "invalid mixed block choice digest")
-        require(None not in ranks.values(), "unknown catalog format")
-        self.allowed = {edition: {fmt for fmt, rank in ranks.items() if rank <= ceiling}
-                        for ceiling, edition in enumerate(EDITIONS)}
+        require(all(isinstance(role, str) for role in role_formats.values()), "unknown catalog format")
+        representatives = set(role_formats.values())
+        self.allowed = {}
+        for edition in EDITIONS:
+            admitted = {role for role in representatives if tier_admits(edition, role)}
+            self.allowed[edition] = {fmt for fmt, role in role_formats.items() if role in admitted}
+        require(self.allowed["blackwell"] == role_formats.keys(), "unknown catalog format")
         self.formats, self.names = formats, names
         self.menus = tuple(blocks[block] for block in sorted(blocks))
         self.choice_width = self.table["choice_width"]

@@ -12,7 +12,7 @@ BF, FP8, FP4 = "TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"
 
 
 @pytest.mark.parametrize("name,targets,label,families", [
-    ("a16", "sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 m1 m2 m3 m4", "W16A16", [BF]),
+    ("a16", "sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 apple-silicon m1 m2 m3 m4", "W16A16", [BF]),
     ("fp8", "sm_89 ada sm_90 hopper gfx1201 rdna4 gfx942 cdna3 m5", "W8A8+W16A16", [BF, FP8]),
     ("blackwell", "sm_100 sm_120 sm_121 blackwell gb10", "W4A4+W8A8+W16A16", [BF, FP8, FP4]),
 ])

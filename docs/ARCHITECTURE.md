@@ -26031,7 +26031,8 @@ and Stage 0–2 inputs. Blackwell must cover every block's candidate formats
 in the pinned topology. Each lower tier must keep all choices it admits
 and use the same prices and frame evidence. Shared fixed frames must use
 an `a16` format. Fixed BF16 and passthrough weights also fit all three tiers.
-The catalog refuses INT8 and unknown formats.
+The catalog uses the platform tier registry. The registry permits BF16 rates from R256 to R3584,
+FP8 rates from R256 to R2048, and FP4 rates from R128 to R1024. The catalog refuses INT8 and unknown formats.
 
 | Tier | Weight families | Hardware target aliases |
 |---|---|---|
@@ -26047,13 +26048,15 @@ Give `exports` a list of `checkpoint` directories and pinned `binding` files
 from `export-arm`. The packager accepts direct and partition-merged Tessera exports.
 Together they must cover all measured block choices. Each fixed or variable
 frame must match the priced role hash and operative activation scales.
-Each frame must use the native module name in the plan's `runtime_modules`.
+Each frame uses the producer module name from the plan. The packager also
+binds the frame to its vLLM owner in `runtime_modules`. These names can differ
+for a Qwen4 fused body module or output head.
 The packager reads each fused frame and checks its role names, row counts,
 and cached blob digests. It also reads the physical scale tensors.
 The routed check uses the pinned loader's FP32 reciprocal reduction for `w13` and `w2`.
 Each fused block or routed stack uses one family and activation contract.
-The flat assignment can give its members different `q256` rates.
-Placement counts each block as one family and checks that all members share an activation contract.
+Stage 2 measures one format per block. A Stage 3 assignment can give block
+members different `q256` rates within one family and activation contract.
 The export plan writes one entry per dense source tensor.
 It checks the tier, weight grid, rate and activation contract of each planned wire entry.
 Its fused scheme writes the rate list in physical role order.
@@ -26131,7 +26134,9 @@ It regenerates the complete config, weight index and serving manifest for each
 published revision and compares their SHA-256 digests with the published bytes.
 The packager and verifier use the native safetensors parser to check tensor
 types, shapes and byte spans.
-The index pins each frame's priced role hash, operative scales and native module name.
+The index pins each frame's priced role hash, operative scales, producer module
+name and vLLM owner. The serving recipe records `runtime_module` when it
+differs from the producer module key.
 The packager and verifier run the pinned Tessera scheme validator for every frame.
 They compare the scheme's geometry and rates with the manifest roles.
 Each routed group must declare the size of its largest wire blob as its stride.
@@ -26167,6 +26172,8 @@ to read the added, removed and reused shard names and the disk byte delta.
 
 The Tessera pull integration uses these JSON schemas. All sizes are bytes.
 SHA-256 fields are lowercase hex digests of the exact file bytes.
+The selector checks the syntax of the serving digest on open. Materialization
+and verification read and check the serving recipe bytes.
 
 | Catalog path | Schema | Fields |
 |---|---|---|

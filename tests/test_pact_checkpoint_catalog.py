@@ -13,6 +13,7 @@ from safetensors import safe_open
 from safetensors.numpy import load_file, save_file
 from safetensors.torch import save_file as save_torch_file
 from tessera.fused_frame import frame_bytes, pack_fused
+from tessera.metadata import fused_module
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 
@@ -21,14 +22,16 @@ from prismaquant.commingling_receipt import ComminglingScope
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from prismaquant.pact_campaign_io import campaign_json, write
 from prismaquant.pact_campaign_jobs import require_placement
+from prismaquant.pact_campaign_plan import build_campaign_plan
 from prismaquant.pact_campaign_report import catalog_frontier, report_campaign
-from prismaquant.pact_campaign_roles import block_format_key, resolve_platform_tier
+from prismaquant.pact_campaign_roles import block_format_key
 from prismaquant.pact_checkpoint_catalog import (
     CONFIG, INDEX, MANIFEST, MTP_HEAD_ERROR, REVISION_README, SCHEMA, SENSITIVITY, SERVING, UPLOAD_PLAN, WEIGHT_INDEX,
     CheckpointCatalog, encode_choices, gb_bytes, main, required_engine_args, tier_grid, verify_revision_trees,
 )
+from prismaquant.pact_platform_tiers import resolve_platform_tier
 from prismaquant.pact_v2_binder import BlockOption, OperatorUse, TraceEdge
-from tests.pact_v2_fixtures import BF, D, FP4, FP8, P, census_row, one_block, op_row, price, receipt_fixture
+from tests.pact_v2_fixtures import BF, D, FP4, FP8, P, QWEN4_IMAGE, census_row, one_block, op_row, price, receipt_fixture
 
 
 FORMATS = (FP4 + "_R896", FP8 + "_R1024", BF + "_R1024")
@@ -122,6 +125,8 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
     receipt["evidence"]["resident_tensors"] = put("census.json", dict(
         scope_sha256=scope_digest, modules={k: row["modules"] for k, row in scope["operators"].items()},
         backings=[{k: v for k, v in row.items() if k != "evidence"} for row in records]))
+    if fixed_members:
+        receipt["evidence"]["manifest/measured"] = put("measured-producer.json", _json(root / "arm-0" / MANIFEST))
     receipt["resident_inventory"] = [dict(row, evidence="resident_tensors") for row in records]
     shared = dict(scope=put("scope.json", scope), receipt=put("receipt.json", receipt),
                   sensitivity=[put("b2.json", {"per_unit": b2})], plan_inputs=plan, topology=topology,
@@ -139,8 +144,10 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
                                     fixed_wire=sum(fixed_frames.values()), fixed_families=fixed_families,
                                     edges=dict.fromkeys(scope["phases"], edges)).schedule)
         schedule_ref = write(dest, "schedule.json", codec.encoded(schedule))
-        allowed = {"allowed_formats": sorted({fmt for rows in schedules for option in rows
-                                              for fmt in option.assignment.values()})} if edition != "blackwell" else {}
+        allowed = {}
+        if edition != "blackwell" and (not fixed_members or fixed_format in menu):
+            realized = {fmt for rows in schedules for option in rows for fmt in option.assignment.values()}
+            allowed["allowed_formats"] = sorted(realized | (set() if not fixed_members else {fixed_format}))
         quant_params = sum(len(units) * 4 for units in members.values())
         prices = write(dest, "prices.json", codec.encoded(dict(
             inputs=shared | allowed, input_directory=str(root), scope_digest=scope_digest, schedule=schedule_ref,
@@ -193,18 +200,23 @@ def _expert_scheme(roles, rates, scheme, tensors, module):
 
 def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
                    fixed_body=False, pure_text=False, text_mtp=False, fixed_format=FORMATS[2], mixed=None,
-                   body=BODY):
+                   body=BODY, planned=None):
     def put(name, value):
         return write(root, name, codec.encoded(value))
 
     # This fixture uses the Python solver. Exercise the same receipt and publication code.
     monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
     mixed = [mixed] if isinstance(mixed, dict) else mixed or []
-    members = {body: tuple(mixed[0]) if mixed else EXPERTS, HEAD: (HEAD,)}
+    planned = planned or {}
+    head = next((unit for unit, tensor in planned.get("source_keys", {}).items() if tensor == "lm_head.weight"), HEAD)
+    members = {body: tuple(mixed[0]) if mixed else EXPERTS, head: (head,)}
     if passthrough or tied:
-        del members[HEAD]
-    fixed_members = {module: members.pop(module) for module, enabled in ((HEAD, fixed_head), (BODY, fixed_body))
+        del members[head]
+    fixed_members = {module: members.pop(module) for module, enabled in ((head, fixed_head), (BODY, fixed_body))
                      if enabled}
+    producers = planned.get("producer_modules", {})
+    source_keys = {unit: "lm_head.weight" if unit == head else unit + ".weight"
+                   for units in (members | fixed_members).values() for unit in units} | planned.get("source_keys", {})
     source = put("source.json", {"original.safetensors": "a" * 64})
     ple = root / "ngram-00001.safetensors"
     save_torch_file({PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}, ple)
@@ -225,10 +237,9 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                                  engine_options=dict(language_model_only=True), output_head_tensor=None if tied else "lm_head.weight",
                                  shared_files=dict(files={ple.name: dict(source=str(ple), sha256=file_sha256hex(ple))},
                                                    weight_map={PLE: ple.name}), fixed_members=fixed_members, expert_units={},
-                                 runtime_modules={module: module for module in members | fixed_members},
-                                 fixed_source_bytes=optional, source_keys={
-                                     u: "lm_head.weight" if u == HEAD else u + ".weight"
-                                     for units in (members | fixed_members).values() for u in units}, stacks={}))
+                                 producer_modules=producers, source_keys=source_keys,
+                                 runtime_modules={module: module for module in members | fixed_members}
+                                 | planned.get("runtime_modules", {}), fixed_source_bytes=optional, stacks={}))
     wires = {fmt: {} for fmt in FORMATS}
     arms, frames = [], {}
     for i, arm_format in enumerate((*FORMATS, *([FORMATS[2]] * len(mixed)))):
@@ -236,6 +247,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
         dest.mkdir()
         modules, tensors, groups = {}, {}, {}
         for module, units in (members | fixed_members).items():
+            native = producers.get(module, module)
             fmt = fixed_format if module in fixed_members else arm_format
             assignment = mixed[i - len(FORMATS)] if module == body and i >= len(FORMATS) else dict.fromkeys(units, fmt)
             is_routed = module == BODY
@@ -252,9 +264,9 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                     blob += bytes([q256 % 251])
                 digest = bytes_sha256hex(blob)
                 wires.setdefault(fmt, {})[unit] = dict(blob_sha256=digest)
-                role = dict(tensor="lm_head.weight" if unit == HEAD else unit + ".weight", rows=256, cols=256,
+                role = dict(tensor=source_keys[unit], rows=256, cols=256,
                             role=label, q256=q256, cached_blob_sha256=digest)
-                wire = unit + ".wire" if is_routed else module + ".wire_bytes"
+                wire = unit + ".wire" if is_routed else native + ".wire_bytes"
                 if is_routed:
                     role.update(wire=wire, source_tensor=BODY + (".gate_up_proj" if j % 3 < 2 else ".down_proj"),
                                 group="w13" if j % 3 < 2 else "w2", expert=j // 3)
@@ -263,7 +275,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                     dense_frame.append((label, role["rows"], blob))
                 if format_index == 0 and "@" not in fmt:
                     scale = (0.5, 0.75, 0.25)[j % 3] if is_routed else 0.5
-                    scale_name = (unit + ".input_global_scale" if is_routed else module + ".trellis_input_global_scale")
+                    scale_name = (unit + ".input_global_scale" if is_routed else native + ".trellis_input_global_scale")
                     if not (missing_scale and unit == EXPERTS[1]):
                         tensors[scale_name] = np.array([scale], dtype=np.float32)
                     if is_routed:
@@ -275,25 +287,25 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
             route = ("TESSERA_NVFP4", "TESSERA_FP8", "TESSERA_BF16")[format_index]
             grid = ("E2M1x2", "E4M3", "BF16")[format_index]
             structure = "routed_moe" if is_routed else "dense"
-            modules[module] = dict(family=route, structure=structure, roles=roles, wire_bytes=frame,
+            modules[native] = dict(family=route, structure=structure, roles=roles, wire_bytes=frame,
                                    container_bytes=frame, resident_bytes_resident_mode=frame)
             static = format_index == 0 and "@" not in fmt
             if static and not is_routed:
-                modules[module]["input_global_scale"] = 0.5
+                modules[native]["input_global_scale"] = 0.5
             scheme = dict(family=route, structure=structure, grid=grid, body="WINDOW",
                           plane="LUT" if format_index == 0 else "CHANNEL")
-            groups[module] = dict(format="TESSERA", targets=[module], scheme=scheme)
+            groups[native] = dict(format="TESSERA", targets=[native], scheme=scheme)
             if "@" in fmt:
                 operator = fmt.split("@")[1]
-                modules[module]["activation_contract"] = groups[module]["scheme"]["activation_contract"] = operator
+                modules[native]["activation_contract"] = scheme["activation_contract"] = operator
             rates = [role["q256"] for role in roles]
             if is_routed:
                 _expert_scheme(roles, rates, scheme, tensors, module)
-                modules[module].update({key: scheme[key] for key in ("source_layout", "expert_ids", "expert_classes", "experts")})
+                modules[native].update({key: scheme[key] for key in ("source_layout", "expert_ids", "expert_classes", "experts")})
             else:
                 scheme.update(q256=rates[0] if len(set(rates)) == 1 else rates, wire_bytes=frame, columns=256,
                               rows=sum(role["rows"] for role in roles), roles=[[r["role"], r["rows"]] for r in roles])
-                modules[module]["q256"] = scheme["q256"]
+                modules[native]["q256"] = scheme["q256"]
             scales = (dict(w13=0.5, w2=0.25) if is_routed else dict(dense=0.5)) if static else None
             frames[f"{block_format_key(assignment)}/{module}"] = dict(container_bytes=frame, projections={}, roles_sha256=codec.sha256(roles),
                                            operative_scales=scales)
@@ -680,7 +692,7 @@ def test_package_refuses_renamed_fixed_head(tmp_path, monkeypatch, capsys):
         arm["binding"] = _replace(tmp_path, ref, binding)
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec)
-    assert "runtime module differs from the plan" in capsys.readouterr().err
+    assert "producer module differs from the plan" in capsys.readouterr().err
     assert not (tmp_path / "hf").exists()
 
 
@@ -971,6 +983,42 @@ def test_selector_rejects_invalid_pins_and_json(tmp_path, monkeypatch, capsys):
     assert "requires one of --edition and --platform" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("serving_pin", [None, "g" * 64])
+def test_select_and_diff_require_valid_serving_pin(tmp_path, monkeypatch, capsys, serving_pin):
+    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True))
+    catalog = root / "catalog"
+    index = _json(catalog / INDEX)
+    (catalog / SERVING).unlink()
+    commands = (["select", "--budget", "24", "--platform", "apple-silicon"], ["diff", "a16-min", "fp8-min"])
+    capsys.readouterr()
+    for args in commands:
+        main([str(root), *args])
+        assert campaign_json(capsys.readouterr().out)
+    (catalog / INDEX).unlink()
+    _replace(catalog, INDEX, index | {"serving_sha256": serving_pin})
+    error = "serving must be a non-empty string" if serving_pin is None else "serving has an invalid value"
+    for args in commands:
+        with pytest.raises(SystemExit, match="2"):
+            main([str(root), *args])
+        output = capsys.readouterr()
+        assert not output.out and error in output.err
+
+
+@pytest.mark.parametrize(("family", "rate"), [
+    (BF, 9999), *((family, rate) for family in (FP8, FP4) for rate in (2560, 3072, 3584)),
+    ("TESSERA_INT8_K1", 1024),
+])
+def test_catalog_rejects_formats_outside_platform_bounds(tmp_path, monkeypatch, family, rate):
+    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True))
+    catalog = _open(root)
+    formats = [f"{family}_R{rate}" if fmt.startswith(family + "_R") else fmt for fmt in catalog.formats]
+    if formats == catalog.formats:
+        formats[-1] = f"{family}_R{rate}"
+    raw = codec.encoded(catalog.table | {"formats": sorted(formats)})
+    with pytest.raises(ValueError, match="unknown catalog format"):
+        CheckpointCatalog(codec.encoded(catalog.index | {"sensitivity_sha256": bytes_sha256hex(raw)}), raw)
+
+
 DENSE = "model.layers.0.self_attn.qkv_proj"
 T2 = "@e2m1_group16_ue4m3_dynamic_t2"
 
@@ -981,37 +1029,81 @@ def _dense_rates(q, k, family=BF):
 
 
 @pytest.mark.parametrize(("damage", "error"), [
-    ("dense-target", "runtime module differs from the plan"),
+    *((case, "producer module differs from the plan") for case in (
+        "dense-target", "qwen-dense-head-target", "qwen-fixed-head-target", "uniform-dense-target",
+        "uniform-routed-target", "fixed-target")),
     ("fixed-rate", "dense scheme differs from manifest"),
     ("stride-zero", "wire_stride must be positive"),
     ("stride-short", "wire_stride differs from the maximum wire length"),
     ("stride-long", "wire_stride differs from the maximum wire length"),
 ])
 def test_package_and_verify_refuse_invalid_frames(tmp_path, monkeypatch, capsys, damage, error):
-    routed = damage.startswith("stride-")
-    block = BODY if routed else DENSE if damage == "dense-target" else HEAD
-    mixed = (_dense_rates(1088, 1024, FP8) if block == DENSE else
+    routed = damage.startswith("stride-") or damage == "uniform-routed-target"
+    qwen = damage.startswith("qwen-")
+    block = BODY if routed else DENSE if qwen or "dense-target" in damage else HEAD
+    mixed = (_dense_rates(1088, 1088 if damage == "uniform-dense-target" else 1024, FP8) if block == DENSE else
              {f"{BODY}.{expert}.{role}": f"{FP8}_R{q}"
               for expert, rates in enumerate(((1088, 1088, 1024), (1024, 1024, 1088)))
-              for role, q in zip(("gate_proj", "up_proj", "down_proj"), rates)} if routed else None)
-    spec = _make_campaign(tmp_path, monkeypatch, mixed=mixed, body=block if mixed else BODY, fixed_head=not mixed)
+              for role, q in zip(("gate_proj", "up_proj", "down_proj"), rates)} if damage.startswith("stride-") else None)
+    fixed_head = block == HEAD or damage == "qwen-fixed-head-target"
+    planned = None
+    if qwen:
+        model = tmp_path / "model"
+        arch = "Qwen4MoeForConditionalGeneration"
+        config = dict(architectures=[arch], model_type="qwen4_moe", num_hidden_layers=1,
+                      hidden_size=256, vocab_size=512, tie_word_embeddings=False)
+        write(model, "config.json", codec.encoded(config))
+        attn = "model.language_model.layers.0.self_attn"
+        tensors = {f"{attn}.{role}.weight": torch.zeros((256, 256), dtype=torch.bfloat16)
+                   for role in ("q_proj", "k_proj", "v_proj")}
+        tensors.update({key: torch.zeros((512, 256), dtype=torch.bfloat16)
+                        for key in ("lm_head.weight", "model.language_model.embed_tokens.weight")})
+        save_torch_file(tensors, model / "model.safetensors")
+        planner = dict(model="model", lane="tessera", tensor_parallel=1, candidate_formats={"dense": [FORMATS[-1]]},
+                       environment={"serving": {"image": QWEN4_IMAGE}})
+        if fixed_head:
+            planner["fixed_wire_manifest"] = {"lm_head": FORMATS[-1]}
+        else:
+            planner["candidate_formats"]["lm_head"] = [FORMATS[-1]]
+        build_campaign_plan(planner, tmp_path, tmp_path / "planned")
+        planned = _json(tmp_path / "planned/plan_inputs.json")
+        block, = planned["producer_modules"].keys() - {"lm_head"}
+        producer, leaves = fused_module(f"{attn}.q_proj.weight", arch, config=config, tensor_names=set(tensors))
+        assert planned["producer_modules"][block] == producer == f"{attn}.qkv_proj"
+        assert planned["runtime_modules"][block] == "language_model.model.layers.0.self_attn.qkv_proj"
+        assert (planned["producer_modules"]["lm_head"], planned["runtime_modules"]["lm_head"]) == ("lm_head", HEAD)
+        assert ("lm_head" in planned["fixed_members"]) == fixed_head
+        units = {tensor: unit for unit, tensor in planned["source_keys"].items()}
+        mixed = {units[tensor]: f"{FP8}_R{1088 if tensor.endswith('.q_proj.weight') else 1024}" for tensor in leaves}
+    native = planned["producer_modules"][block] if qwen else block
+    spec = _make_campaign(tmp_path, monkeypatch, mixed=mixed, body=block if mixed else BODY,
+                          fixed_head=fixed_head, planned=planned)
     root = _package(tmp_path, spec, "valid")
     verify_revision_trees(root)
+    if qwen:
+        recipes = _json(root / "catalog" / SERVING)["shards"].values()
+        owners = {next(iter(row["modules"])): row["runtime_module"] for row in recipes if row["modules"]}
+        assert owners == {native: planned["runtime_modules"][block], "lm_head": HEAD}
     capsys.readouterr()
 
     def edit(modules, groups, tensors):
-        scheme = groups[block]["scheme"]
-        if routed:
+        scheme = groups[native]["scheme"]
+        if damage.endswith("-target"):
+            wrong = native.replace(".0.", ".1.") if block != HEAD else "language_model.unused_projection"
+            modules[wrong] = modules.pop(native)
+            groups[wrong] = groups.pop(native) | {"targets": [wrong]}
+            for name in tuple(tensors):
+                if name.startswith(native + "."):
+                    tensors[wrong + name[len(native):]] = tensors.pop(name)
+            if routed:
+                for role in modules[wrong]["roles"]:
+                    role["wire"] = wrong + role["wire"][len(native):]
+        elif routed:
             group = scheme["groups"]["w13"]
             stride = group["wire_stride"]
             group["wire_stride"] = {"stride-zero": 0, "stride-short": stride - 1, "stride-long": stride + 1}[damage]
-        elif damage == "fixed-rate":
-            scheme["q256"] = 3072
         else:
-            wrong = block.replace(".0.", ".1.")
-            modules[wrong] = modules.pop(block)
-            groups[wrong] = groups.pop(block) | {"targets": [wrong]}
-            tensors[wrong + ".wire_bytes"] = tensors.pop(block + ".wire_bytes")
+            scheme["q256"] = 3072
 
     arm = spec["exports"][-1]
     arm_root = tmp_path / arm["checkpoint"]
@@ -1032,8 +1124,10 @@ def test_package_and_verify_refuse_invalid_frames(tmp_path, monkeypatch, capsys,
 
     catalog = root / "catalog"
     recipe = _json(catalog / SERVING)
-    shard = (f"block-{codec.sha256([block, block_format_key(mixed)])}.safetensors" if mixed else
-             _json(root / "main" / WEIGHT_INDEX)["weight_map"][HEAD + ".wire_bytes"])
+    opened = _open(root)
+    fmt = block_format_key(mixed) if mixed else FORMATS[2]
+    shard = (next(iter(opened.fixed_formats)) if block == HEAD else
+             next(opened.names[s] for i, s, *_ in opened.table["blocks"][block] if opened.formats[i] == fmt))
     row = recipe["shards"][shard]
     tensors = load_file(catalog / shard)
     edit(row["modules"], row["groups"], tensors)
@@ -1052,7 +1146,8 @@ def test_package_and_verify_refuse_invalid_frames(tmp_path, monkeypatch, capsys,
         if key is not None:
             index[key] = ref["sha256"]
     _replace(root, UPLOAD_PLAN, upload)
-    verify_error = "verified frame identities differ from priced frames" if damage == "dense-target" else error
+    verify_error = ("routed expert wire differs from the storage map" if damage == "uniform-routed-target" else
+                    "verified frame identities differ from priced frames" if damage.endswith("-target") else error)
     with pytest.raises(ValueError, match=verify_error):
         verify_revision_trees(root)
 
@@ -1136,6 +1231,10 @@ def test_mixed_catalog_shares_frames_and_refuses_repinned_bytes(tmp_path, monkey
         assert scheme["groups"]["w2"]["q256"] == (896 if family == FP4 else [[1088], [1024]])
     else:
         assert scheme["q256"] == [1088, 1024]
+        local = tmp_path / "materialized"
+        opened.materialize(choice, catalog.joinpath, local)
+        assert _json(local / MANIFEST)["modules"][block]["q256"] == [1088, 1024]
+        assert _json(local / WEIGHT_INDEX)["weight_map"][block + ".wire_bytes"] == shard
         alternate = tmp_path / "alternate"
         alternate.mkdir()
         changed = assignment | {units[0]: FP8 + "_R1089"}
@@ -1225,6 +1324,19 @@ def test_routed_export_plan_uses_projected_names(tmp_path, platform, family, rat
             grid=grid, q256=rates[0], activation_contract=operator, source_layout="out_first_chunked", unit_q256=expected)}
 
 
+def test_stage2_requires_one_menu_format_per_block():
+    mixed = _dense_rates(1088, 1024, FP8)
+    units = list(mixed)
+    menu = [*mixed.values(), FORMATS[2], "D_R832"]
+    block = dict(module=DENSE, members=units, candidate_formats=[(fmt, fmt) for fmt in menu])
+    for fmt in menu:
+        assert require_placement([block], {}, "uniform", dict.fromkeys(units, fmt), "arm") == (
+            "uniform", {fmt.split("_R")[0]: 1})
+    for formats in (mixed, mixed | {units[1]: FORMATS[2]}, dict.fromkeys(units, BF + "_R3072")):
+        with pytest.raises(ValueError, match="expected one menu format"):
+            require_placement([block], {}, "uniform", formats, "arm")
+
+
 def test_dense_export_plan_writes_each_tensor_rate(tmp_path):
     from prismaquant.pact_campaign_plan import export_plan
 
@@ -1234,11 +1346,6 @@ def test_dense_export_plan_writes_each_tensor_rate(tmp_path):
     tensors = {unit: unit + ".weight" for unit in units}
     block = dict(module=DENSE, members=units, candidate_formats=[(fmt, fmt) for fmt in (high, low, FORMATS[1])])
     topology_doc = dict(blocks=[block])
-    assert require_placement([block], topology_doc, "uniform", formats, "arm") == ("uniform", {BF: 1})
-    with pytest.raises(ValueError, match="share one family"):
-        require_placement([block], topology_doc, "uniform", formats | {units[1]: FORMATS[1]}, "arm")
-    with pytest.raises(ValueError, match="assignment outside"):
-        require_placement([block], topology_doc, "uniform", formats | {units[1]: BF + "_R3072"}, "arm")
     topology = _replace(tmp_path, "topology.json", topology_doc)
     inputs = _replace(tmp_path, "inputs.json", dict(
         topology_sha256=topology["sha256"], passthrough={}, fixed_entries={}, stacks={}, source_keys=tensors,
@@ -1306,7 +1413,8 @@ def test_catalog_replays_frontier_and_reconstructs_census(tmp_path, monkeypatch,
             proof["resident_by_rank"] = row["resident_by_rank"]
             case["points"][row["point_id"]] = _replace(summary_path.parent, ref["path"], proof)
     refs["summary"] = _replace(tmp_path, refs["summary"]["path"], report)
-    with pytest.raises(ValueError, match="frontier replay differs|wire or resident proof differs"):
+    error = "fixed frame owners differ" if tamper == "census" else "frontier replay differs|wire or resident proof differs"
+    with pytest.raises(ValueError, match=error):
         catalog_frontier(tmp_path, refs)
 
 

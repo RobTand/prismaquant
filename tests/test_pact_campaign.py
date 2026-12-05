@@ -28,12 +28,10 @@ from prismaquant.pact_campaign_prices import assemble_prices, cost_table
 from prismaquant.pact_campaign_probe import measure_b2, source_activation_scales
 from prismaquant.pact_campaign_select import select, verify_workload_dispatch
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
-from tests.pact_v2_fixtures import BF, FP4, FP8, op_row, receipt_fixture
+from tests.pact_v2_fixtures import BF, FP4, FP8, QWEN4_IMAGE, op_row, receipt_fixture
 from tools.pact_runtime_live import LiveProbe
 from tools.pact_runtime_prices import launch_agreement
 
-QWEN4_IMAGE = ("192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:"
-               "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799")
 QWEN4_CODE = dict(tessera_commit="5d683aa93ccb31cc09e1e7908bdee747da97a115",
                  serving_source_sha256="b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41")
 GLM_IMAGE = ("localhost/prismaquant/spark-vllm-nccl230@sha256:"

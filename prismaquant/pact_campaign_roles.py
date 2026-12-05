@@ -5,27 +5,11 @@ import re
 
 from .activation_operators import candidate_format, grid_weight_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_platform_tiers import TIER_ORDER as EDITIONS, resolve_platform_tier, tier_admits_format
 
 
-EDITIONS = ("a16", "fp8", "blackwell")
-_TARGETS = {
-    "a16": "sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 apple-silicon m1 m2 m3 m4",
-    "fp8": "sm_89 ada sm_90 hopper gfx1201 rdna4 gfx942 cdna3 m5",
-    "blackwell": "sm_100 sm_120 sm_121 gb10",
-}
-_PLATFORMS = {target: tier for tier, aliases in _TARGETS.items() for target in (tier, *aliases.split())}
-_FAMILIES = ("TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2")
 _FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:@([a-z0-9_]+))?")
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
-
-
-def resolve_platform_tier(platform_or_tier: str) -> str:
-    """Resolve a tier ID or a hardware target."""
-    if isinstance(platform_or_tier, str):
-        tier = _PLATFORMS.get(platform_or_tier.strip().lower())
-        if tier is not None:
-            return tier
-    raise ValueError(f"unknown platform tier or target {platform_or_tier!r}")
 
 
 @lru_cache(maxsize=4096)
@@ -39,18 +23,13 @@ def format_lane(fmt):
     return family, resolve_activation_contract(family, operator), int(q256)
 
 
-def format_rank(fmt):
-    try:
-        return _FAMILIES.index(format_lane(fmt)[0])
-    except (TypeError, ValueError):
-        return None
-
-
 def tier_admits(edition, fmt, *, fixed=False):
-    if fixed and fmt in ("BF16", "PASSTHROUGH"):
-        return True
-    rank = format_rank(fmt)
-    return rank is not None and rank <= EDITIONS.index(edition)
+    try:
+        if not fixed or fmt not in ("BF16", "PASSTHROUGH"):
+            format_lane(fmt)
+        return tier_admits_format(edition, fmt)
+    except (TypeError, ValueError):
+        return False
 
 
 def block_format_key(role_formats):

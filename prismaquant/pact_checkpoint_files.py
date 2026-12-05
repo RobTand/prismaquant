@@ -192,6 +192,14 @@ def _verify_expert_rates(name, module, declared):
                 f"routed expert wire differs from the storage map at {name}")
 
 
+def frame_module_identity(producer, runtime):
+    require(isinstance(runtime, str) and runtime, "invalid vLLM runtime module")
+    identity = {"runtime_module": runtime}
+    if producer != runtime:
+        identity["producer_module"] = producer
+    return identity
+
+
 def verify_catalog_shards(root, shards, frame_formats, mixed_formats):
 
     frames = {}
@@ -211,7 +219,7 @@ def verify_catalog_shards(root, shards, frame_formats, mixed_formats):
             group, = row["groups"].values()
             remaining.difference_update(verified_module_tensors(name, module, group, root, mapping, remaining, headers))
             frames[filename] = dict(frame_identity(module, operative_frame_scales(name, module)),
-                                    runtime_module=name, **format_binding)
+                                    **frame_module_identity(name, row.get("runtime_module", name)), **format_binding)
         require(not any(name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remaining), f"unowned wire or scale in catalog shard {filename}")
     return codec.sha256(frames)

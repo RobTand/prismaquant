@@ -18,7 +18,8 @@ from .pact_checkpoint_catalog import (
     tier_grid, verify_revision_trees,
 )
 from .pact_checkpoint_files import (
-    checked_tensor_header, frame_identity, frame_price_identity, freeze_file, operative_frame_scales, tensor_parts,
+    checked_tensor_header, frame_identity, frame_module_identity, frame_price_identity, freeze_file,
+    operative_frame_scales, tensor_parts,
     verified_module_tensors,
 )
 
@@ -216,8 +217,6 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
         for block, info in deployed_modules.items():
             fmt = info["format"]
             price = priced["frames"][f"{fmt}/{block}"]
-            require(info["source_module"] == plan["runtime_modules"][block],
-                    f"runtime module differs from the plan at {block}")
             expected_frame = priced["fixed_frames"].get(block, price["container_bytes"])
             require(info["container_bytes"] == expected_frame, f"export uses a different frame at {block}/{fmt}")
             require(codec.encoded(frame_identity(info, operative_frame_scales(block, info))) ==
@@ -255,7 +254,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                     if len(set(info["role_formats"].values())) > 1:
                         role_units = {role["tensor"]: unit for unit, role in
                                       zip(info["member_order"], info["source_roles"], strict=True)}
-                    pending[name] = (parts, {native: original}, {group: scheme}, role_units)
+                    pending[name] = (parts, {native: original}, {group: scheme}, role_units, plan["runtime_modules"][block])
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remainder), "unowned wire or scale in export")
             parts = tensor_parts(frozen, mapped, remainder, headers)
@@ -265,8 +264,10 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                 payloads, components, mtp_duplicate = _components(
                     fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()), config, residency)
             require(shared == identity, "passthrough bytes differ across exports")
-            for name, (parts, modules, schemes, role_units) in pending.items():
+            for name, (parts, modules, schemes, role_units, runtime) in pending.items():
                 shards[name] = _put_shard(root, recipe, name, parts, modules=modules, groups=schemes, role_units=role_units)
+                if runtime not in modules:
+                    recipe[name]["runtime_module"] = runtime
     require(shards.keys() == set(expected.values()), "exports do not cover the complete wire inventory")
     return shards | payloads, components, config, quantization, manifest, mtp_duplicate
 
@@ -522,7 +523,7 @@ def package_campaign(spec, base, output):
                    mtp_duplicate_bytes=mtp_duplicate)
     mref = write(catalog_root, SERVING, codec.encoded(serving))
     priced_frames = {shard: frame_price_identity(priced["frames"][f"{fmt}/{block}"])
-                     | {"runtime_module": plan["runtime_modules"][block]}
+                     | frame_module_identity(next(iter(recipe[shard]["modules"])), plan["runtime_modules"][block])
                      for (block, fmt), shard in (expected | fixed).items()}
     for (_, fmt), shard in expected.items():
         if fmt in mixed_formats:

@@ -18,7 +18,7 @@ class PlatformTier:
 _BF, _FP8, _FP4 = "TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"
 _TIERS = (
     PlatformTier("a16", "W16A16", frozenset({_BF}), 1,
-                 ("sm_80", "sm_86", "ampere", "gfx1100", "gfx1151", "rdna3", "rdna3.5", "m1", "m2", "m3", "m4"),
+                 ("sm_80", "sm_86", "ampere", "gfx1100", "gfx1151", "rdna3", "rdna3.5", "apple-silicon", "m1", "m2", "m3", "m4"),
                  "BF16 weights and activations."),
     PlatformTier("fp8", "W8A8+W16A16", frozenset({_BF, _FP8}), 2,
                  ("sm_89", "ada", "sm_90", "hopper", "gfx1201", "rdna4", "gfx942", "cdna3", "m5"),
