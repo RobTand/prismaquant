@@ -579,6 +579,19 @@ def test_qwen4_sliced_qkvz_schedule_cli_round_trip(tmp_path):
     args = dict(candidate_formats=fmts,byte_scope="frames",role_blob_bytes=blobs)
     with pytest.raises(ValueError, match="wire role ownership"):
         build_physical_schedule(topo,receipt,losses,frames,times,mixed_specs={0:replace(spec,member_wire_roles=(("q",),("k","v","z")))},**args)
+    # Reversed Qwen4 role_order must not assign Q/K/V shards 0..2 to in_proj_z.
+    rev_roles = ("in_proj_z", "in_proj_qkv")
+    rev_raw, rev_uses, rev_losses, rev_blobs = dense_case(tmp_path, rev_roles, "model.layers.0.linear_attn.in_proj_qkvz")
+    for i, q in enumerate((1024, 1088)):
+        key = f"{q}/{rev_uses[0].module}"
+        rev_raw["scope"]["operators"][key]["role_rows"] = [4096, 8192]
+        rev_raw["resident_inventory"].extend(backing(key, rev_uses[0].module, f"tessera_native.roles.{j}.words", n)
+                                             for j, n in ((2, 12 + 4 * i), (3, 13 + 4 * i)))
+    rev_receipt, _ = seal(tmp_path, rev_raw)
+    rev_frames = dense_catalog(rev_uses, rev_blobs, wire_roles=tuple("qkvz"))
+    with pytest.raises(ValueError, match="wire role ownership"):
+        build_physical_schedule(single_topology(rev_uses[0]), rev_receipt, rev_losses, rev_frames, dense_times(rev_uses),
+                                mixed_specs={0: spec}, candidate_formats=fmts, byte_scope="frames", role_blob_bytes=rev_blobs)
     built = build_physical_schedule(topo,receipt,losses,frames,times,mixed_specs={0:spec},**args)
     cfg = pin(tmp_path,"inputs",dict(expected_scope=raw["scope"],topology=asdict(topo),b2_losses=losses,
         wire_bytes=nested(frames),isolated_phase_ms=nested(times),
@@ -627,6 +640,26 @@ def test_routed_holdout_and_histogram_expert_roster(tmp_path):
     with pytest.raises(ValueError, match="held-out stratum"):
         RoutedClassAdditiveModel.parse(model | {"held_out": [trial(lane,[768,768,1024,768],1101) | {"stratum": "undeclared"}]},
                                        receipt.scope, receipt.evidence)
+    # Zero-weight experts cannot satisfy mixed held-out coverage on routed experts.
+    zero_routed = model | dict(
+        routing_histogram=[0, 2],
+        class_count_bounds=[1, 2],
+        class_overhead_ticks=controls(lane, [(1, 0), (2, 0)]),
+        w13_deltas=controls(lane, [(768, 0), (1024, 50)]),
+        w2_deltas=controls(lane, [(768, 0), (1024, -49)]),
+        held_out=[trial(lane, [1024, 768, 768, 768], 100)],
+    )
+    with pytest.raises(ValueError, match="routed experts"):
+        RoutedClassAdditiveModel.parse(zero_routed, replace(receipt.scope, routing_histogram={"0/0": 0, "0/1": 2}), receipt.evidence)
+    # Every required stratum must independently exercise mixed routed rungs (not a uniform reference).
+    two_strata = replace(receipt.scope, required_fused_strata=("corner", "tail"))
+    one_ref = model | dict(
+        class_count_bounds=[1, 1],
+        class_overhead_ticks=controls(lane, [(1, 0)]),
+        held_out=[trial(lane, [1024, 768, 1024, 768], 103), trial(lane, [768, 768, 768, 768], 100) | {"stratum": "tail"}],
+    )
+    with pytest.raises(ValueError, match="routed experts"):
+        RoutedClassAdditiveModel.parse(one_ref, two_strata, receipt.evidence)
 
 
 def test_same_window_operator_binds_uniform_and_class_lane(tmp_path):
@@ -688,9 +721,49 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
     reordered = dict(raw)
     reordered["scope"] = dict(raw["scope"], operators=dict(raw["scope"]["operators"], **{
         key: dict(exact_op, role_order=["up", "gate"], reference_rungs=[1088, 1024])}))
-    reordered_receipt, _ = seal(tmp_path, reordered)
+    reordered_receipt, reordered_ref = seal(tmp_path, reordered)
     with pytest.raises(ValueError, match="exact capture timing"):
         build_physical_schedule(topo, reordered_receipt, tied, frames, times | {(D, key): 1}, **kwargs)
+    # Measured whole-tuple resolves a sole permuted capture and rejects conflicting duplicate captures.
+    measured_spec = DenseMixedSpec(use.members, measured_tuples=((1024, 1024), (1024, 1088)))
+    sole_built = build_physical_schedule(topo, reordered_receipt, tied, frames, times | {(D, key): 1},
+        candidate_formats=kwargs["candidate_formats"], byte_scope="frames", mixed_specs={0: measured_spec},
+        role_blob_bytes=blobs)
+    sole_doc = solve_and_publish_v2(receipt=reordered_ref, expected_scope=reordered["scope"],
+        schedule=write_physical_schedule(sole_built, tmp_path / "sole-measured"), workload=decode_workload(),
+        caps=WorkloadCaps(None, None, None, 1), objective="decode_ms")
+    assert sole_doc["status"] == "complete" and sole_doc["points"][0]["phase_ticks"] == [1]
+    dup = dict(reordered)
+    dup["scope"] = dict(reordered["scope"], operators=dict(reordered["scope"]["operators"], **{"canon/" + use.module: exact_op}))
+    dup["resident_inventory"] = list(reordered["resident_inventory"]) + [
+        backing("canon/" + use.module, use.module, name, n)
+        for name, n in (("fixed.scale", 3), ("tessera_native.roles.0.words", 10), ("tessera_native.roles.1.words", 15))
+    ]
+    dup_receipt, _ = seal(tmp_path, dup)
+    with pytest.raises(ValueError, match="timing differs"):
+        build_physical_schedule(topo, dup_receipt, tied, frames, times | {(D, key): 1, (D, "canon/" + use.module): 12},
+            candidate_formats=kwargs["candidate_formats"], byte_scope="frames", mixed_specs={0: measured_spec},
+            role_blob_bytes=blobs)
+    # Qualified role names on an exact capture must still match short reference role_order before pruning.
+    mlp = "model.layers.0.mlp"
+    short_roles = ("gate_proj", "up_proj")
+    full_roles = tuple(f"{mlp}.{r}" for r in short_roles)
+    q_raw, q_uses, q_losses, q_blobs = dense_case(tmp_path, full_roles, mlp + ".gate_up_proj")
+    for op_row_item in q_raw["scope"]["operators"].values():
+        op_row_item["role_order"] = list(short_roles)
+    q_key = "actual/" + q_uses[0].module
+    q_raw["scope"]["operators"][q_key] = dict(q_raw["scope"]["operators"][q_uses[0].operator],
+                                              role_order=list(full_roles[::-1]), reference_rungs=[1088, 1024])
+    q_raw["resident_inventory"].extend(
+        backing(q_key, q_uses[0].module, name, n)
+        for name, n in (("fixed.scale", 3), ("tessera_native.roles.0.words", 15), ("tessera_native.roles.1.words", 10))
+    )
+    q_receipt, _ = seal(tmp_path, q_raw)
+    q_tied = {m: dict.fromkeys(row, 0) for m, row in q_losses.items()}
+    with pytest.raises(ValueError, match="exact capture timing"):
+        build_physical_schedule(single_topology(q_uses[0]), q_receipt, q_tied, dense_catalog(q_uses, q_blobs, short_roles),
+            dense_times(q_uses) | {(D, q_key): 1}, candidate_formats=kwargs["candidate_formats"],
+            byte_scope="frames", mixed_specs={0: DenseMixedSpec(short_roles)}, role_blob_bytes=q_blobs)
     for reference in (times | {(D,use.operator):20}, {k:v for k,v in times.items() if k != (D,use.operator)}):
         with pytest.raises(ValueError, match="reference timing"):
             build_physical_schedule(topo, receipt, tied, frames, reference, **kwargs)

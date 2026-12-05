@@ -122,6 +122,42 @@ def _scheme(family, q, structure, contract):
     return fused_shared_signature(fmt, FUSED_MODULE_RUNG_FIELDS, structure=structure)
 
 
+def _role_key(role: str, structure: str) -> str:
+    if structure == "routed_moe":
+        match = re.search(r"(?:^|\.)([0-9]+\.[^.]+)$", role)
+        return match[1] if match else role
+    return role.rsplit(".", 1)[-1]
+
+
+def role_names_match(first: str, second: str, structure: str) -> bool:
+    if first == second:
+        return True
+    key = _role_key(first, structure)
+    return key == _role_key(second, structure) and (first == key or second == key)
+
+
+def _role_permutation(target_roles: Sequence[str], source_roles: Sequence[str], structure: str) -> tuple[int, ...] | None:
+    if len(target_roles) != len(source_roles):
+        return None
+    if tuple(target_roles) == tuple(source_roles):
+        return tuple(range(len(target_roles)))
+    if set(target_roles) == set(source_roles):
+        index = {role: i for i, role in enumerate(source_roles)}
+        return tuple(index[role] for role in target_roles)
+    target_keys = [_role_key(role, structure) for role in target_roles]
+    source_keys = [_role_key(role, structure) for role in source_roles]
+    if len(set(target_keys)) != len(target_roles) or len(set(source_keys)) != len(source_roles):
+        return None
+    index = {key: i for i, key in enumerate(source_keys)}
+    perm = []
+    for role, key in zip(target_roles, target_keys, strict=True):
+        j = index.get(key)
+        if j is None or not role_names_match(role, source_roles[j], structure):
+            return None
+        perm.append(j)
+    return tuple(perm)
+
+
 class UniformCensuses:
     """Retain backing identity for shared storage. Private allocation names are local to a capture."""
 
@@ -132,28 +168,27 @@ class UniformCensuses:
         self.op = op = receipt.scope.operators[use.operator]
         coverage.require(use.module in op.modules and len(use.members) == len(op.role_order), "wrong mixed operator binding")
         self.exact = defaultdict(list)
-        self.exact_same_order = {}
         self.anchors = {}
+        self.anchor_perms = {}
         self.anchor_prices = {}
+        identity = tuple(range(len(op.role_order)))
         for key, other in receipt.scope.operators.items():
             if (use.module not in other.modules or
                 (other.rank, other.family, other.structure, other.activation_contract) !=
                 (op.rank, op.family, op.structure, op.activation_contract)):
                 continue
-            if other.role_order == op.role_order:
-                rungs, rows = other.reference_rungs, other.role_rows
-                self.exact_same_order[rungs] = key
-            elif len(other.role_order) == len(op.role_order) and set(other.role_order) == set(op.role_order):
-                by_role = dict(zip(other.role_order, zip(other.reference_rungs, other.role_rows, strict=True), strict=True))
-                rungs = tuple(by_role[r][0] for r in op.role_order)
-                rows = tuple(by_role[r][1] for r in op.role_order)
-            else:
+            perm = _role_permutation(op.role_order, other.role_order, op.structure)
+            if perm is None:
                 continue
-            self.exact[rungs].append((key, rows))
-            if (other.role_order == op.role_order and len(set(other.reference_rungs)) == 1 and
-                (other.quantizer, other.alias, other.launches, other.role_rows, other.columns)
+            rungs = tuple(other.reference_rungs[j] for j in perm)
+            rows = tuple(other.role_rows[j] for j in perm)
+            self.exact[rungs].append((key, rows, perm))
+            if (len(set(rungs)) == 1 and
+                (other.quantizer, other.alias, other.launches, rows, other.columns)
                 == (op.quantizer, op.alias, op.launches, op.role_rows, op.columns)):
-                self.anchors[other.reference_rungs[0]] = key
+                if rungs[0] not in self.anchors or perm == identity:
+                    self.anchors[rungs[0]] = key
+                    self.anchor_perms[rungs[0]] = perm
         self.rows = defaultdict(list)
         for row in receipt.resident_inventory:
             owners = {(o.operator, o.module) for o in row.owners}
@@ -176,7 +211,7 @@ class UniformCensuses:
         return sum(n for _, n, _ in self.rows[self.anchors[q]])
 
     def reconcile(self, rungs, total):
-        for key, rows in self.exact.get(tuple(rungs), ()):
+        for key, rows, _ in self.exact.get(tuple(rungs), ()):
             op = self.receipt.scope.operators[key]
             coverage.require((op.columns, rows) == (self.op.columns, self.op.role_rows), "exact capture shape differs")
             coverage.require(self.shared(key) == self.shared(self.use.operator), "shared backing differs on exact capture")
@@ -205,7 +240,7 @@ class UniformCensuses:
             for rungs, entries in self.exact.items():
                 if any(_covers_capture(m, self.op, rungs) for m in models):
                     _, phases = modeled_use(self, rungs, source, (phase,), self.use)
-                    for key, _ in entries:
+                    for key, _, _ in entries:
                         self.verify_time(times, phase, key, phases[phase][0], "exact capture")
 
     def dense_parts(self, qs, member_wire_roles=None):
@@ -215,10 +250,22 @@ class UniformCensuses:
         groups = dense_role_groups(op.role_order, op.role_order if member_wire_roles is None else member_wire_roles)
         if self.use.module.rsplit(".", 1)[-1] == "in_proj_qkvz" and len(groups) == 2:
             # The Qwen4 loader maps the qkv source to shards 0..2 and z to shard 3.
-            coverage.require(groups == (("q", "k", "v"), ("z",)), "qkvz wire role ownership differs")
+            role_leaves = tuple(r.rsplit(".", 1)[-1] for r in op.role_order)
+            member_leaves = tuple(m.rsplit(".", 1)[-1] for m in self.use.members)
+            coverage.require(
+                groups == (("q", "k", "v"), ("z",))
+                and role_leaves == ("in_proj_qkv", "in_proj_z")
+                and member_leaves == ("in_proj_qkv", "in_proj_z"),
+                "qkvz wire role ownership differs",
+            )
         owners = [i for i, group in enumerate(groups) for _ in group]
+        identity = tuple(range(len(op.role_order)))
+        key_perms = {self.anchors[q]: self.anchor_perms[q] for q in qs}
+        key_perms[self.use.operator] = identity
         fixed, by_q = None, {}
-        for key in {self.anchors[q] for q in qs} | {self.use.operator}:
+        for key, perm in key_perms.items():
+            if len(owners) != len(op.role_order):
+                coverage.require(perm == identity, "sliced dense anchor role order differs")
             slices = [0] * len(owners)
             common = []
             for names, size, backing in self.rows[key]:
@@ -234,9 +281,12 @@ class UniformCensuses:
             common.sort(key=lambda item: (item[0], item[1], item[2] or ""))
             coverage.require(all(slices) and (fixed is None or common == fixed), "missing role or changed invariant backing")
             fixed = common
-            parts = [0] * len(groups)
-            for owner, size in zip(owners, slices):
-                parts[owner] += size
+            if perm == identity:
+                parts = [0] * len(groups)
+                for owner, size in zip(owners, slices):
+                    parts[owner] += size
+            else:
+                parts = [slices[j] for j in perm]
             by_q[key] = parts
         return {q: by_q[self.anchors[q]] for q in qs}, sum(n for _,n,_ in fixed)
 
@@ -406,7 +456,7 @@ def modeled_use(census: UniformCensuses, rungs, source, labels, use):
             matches = [m for m in matches if m.admits_classes(len(set(coordinates)))]
         coverage.require(len(matches) == 1, "missing or ambiguous whole-tuple lane model")
         models.append(matches[0])
-    for key, _ in census.exact.get(tuple(rungs), ()):
+    for key, _, _ in census.exact.get(tuple(rungs), ()):
         launches = census.receipt.scope.operators[key].launches
         coverage.require(all(launches[m.phase] == m.lane for m in models), "model differs from exact capture dispatch")
     if source == "rate_bracket_v1":
@@ -468,14 +518,34 @@ class _Menu:
         uses = []
         for census in self.censuses:
             use = census.use
+            target_qs = tuple(qs)
             if measured is not None:
-                key = census.exact_same_order.get(tuple(qs))
-                coverage.require(key is not None, "missing measured tuple census")
-                for p, t in zip(self.phases, measured, strict=True):
-                    census.verify_time(isolated_phase_ms, p, key, t, "measured whole-tuple")
-                use = replace(use, operator=key)
+                entries = census.exact.get(target_qs)
+                coverage.require(entries, "missing measured tuple census")
+                identity = tuple(range(len(census.op.role_order)))
+                launches = set()
+                for key, rows, _ in entries:
+                    other = receipt.scope.operators[key]
+                    coverage.require((other.columns, rows) == (census.op.columns, census.op.role_rows),
+                                     "exact capture shape differs")
+                    launches.add(tuple(sorted(other.launches.items())))
+                    for p, t in zip(self.phases, measured, strict=True):
+                        census.verify_time(isolated_phase_ms, p, key, t, "measured whole-tuple")
+                coverage.require(len(launches) == 1, "exact capture dispatch differs across captures")
+                chosen_key, _, chosen_perm = next(
+                    (entry for entry in entries if entry[2] == identity), entries[0]
+                )
+                if chosen_perm == identity:
+                    use = replace(use, operator=chosen_key)
+                else:
+                    coverage.require(not isinstance(use, SlicedOperatorUse), "sliced dense capture role order differs")
+                    inv = [0] * len(chosen_perm)
+                    for i, j in enumerate(chosen_perm):
+                        inv[j] = i
+                    use = replace(use, operator=chosen_key, members=tuple(use.members[i] for i in inv))
+                    target_qs = tuple(target_qs[i] for i in inv)
                 census = UniformCensuses(receipt, use)
-            size, phases = modeled_use(census, qs, source, self.phases, use)
+            size, phases = modeled_use(census, target_qs, source, self.phases, use)
             if measured is None:
                 coverage.require(phases.keys() == set(self.phases), "missing mixed phase")
                 times = tuple(phases[p][0] for p in self.phases)
@@ -544,10 +614,14 @@ def compose_dense_mixed_options(
     if measured_ticks is not None:
         bindings = []
         for rates,times in measured_ticks.items():
+            ticks = tuple(times[p] for p in menu.phases)
             if len(set(rates)) == 1:
+                for census in menu.censuses:
+                    for key, _, _ in census.exact.get(tuple(rates), ()):
+                        for p, t in zip(menu.phases, ticks, strict=True):
+                            census.verify_time(isolated_phase_ms, p, key, t, "measured whole-tuple")
                 continue
             wire = header + sum(blob_bytes[m,op.candidate(q)] for m,q in zip(menu.members, rates, strict=True))
-            ticks = tuple(times[p] for p in menu.phases)
             option = menu.option(rates, wire, measured=ticks, isolated_phase_ms=isolated_phase_ms)
             key = tuple(sorted(option.assignment.items()))
             measured_options[key] = option
@@ -711,16 +785,21 @@ def _measured_ticks(censuses, tuples, times):
     result = {}
     for qs in tuples:
         for c in censuses:
-            key = c.exact_same_order.get(qs)
-            coverage.require(key is not None, f"missing measured tuple census for {qs}")
-            ticks = {}
-            for p in c.receipt.scope.phases:
-                coverage.require((p, key) in times, f"missing measured whole-tuple timing for {p}/{key}")
-                (n,), scale = exact_column((times[p, key],))
-                t, remainder = divmod(n * c.receipt.ticks_per_ms, scale)
-                coverage.require(t >= 0 and not remainder, "whole-tuple measurement requires exact nonnegative ticks")
-                ticks[p] = t
-            coverage.require(result.setdefault(qs, ticks) == ticks, "whole-tuple timing differs across ranks")
+            entries = c.exact.get(tuple(qs))
+            coverage.require(entries, f"missing measured tuple census for {qs}")
+            for key, rows, _ in entries:
+                op = c.receipt.scope.operators[key]
+                coverage.require((op.columns, rows) == (c.op.columns, c.op.role_rows),
+                                 "exact capture shape differs")
+                ticks = {}
+                for p in c.receipt.scope.phases:
+                    coverage.require((p, key) in times, f"missing measured whole-tuple timing for {p}/{key}")
+                    (n,), scale = exact_column((times[p, key],))
+                    t, remainder = divmod(n * c.receipt.ticks_per_ms, scale)
+                    coverage.require(t >= 0 and not remainder, "whole-tuple measurement requires exact nonnegative ticks")
+                    ticks[p] = t
+                coverage.require(result.setdefault(qs, ticks) == ticks,
+                                 "whole-tuple timing differs across captures or ranks")
     return result
 
 
@@ -749,12 +828,21 @@ def compose_spec_menus(spec: MixedSpec, receipt: ComminglingReceipt, module: str
         kind = "rate_bracket_v1"
     refs = {m.operator for m in receipt.fused_models if m.kind == kind}
     groups = defaultdict(list)
+    measured_refs = defaultdict(dict)
+    anchor_rungs = (min(q for qs in measured for q in qs),) * len(members) if measured is not None else ()
+    identity = tuple(range(len(members)))
     for key, op in receipt.scope.operators.items():
         if module not in op.modules or op.alias != alias:
             continue
-        reference = key in refs if measured is None else op.structure == "dense" and op.reference_rungs == measured[0]
-        if reference:
-            groups[op.format_scope].append(OperatorUse(key, module, tuple(members)))
+        if measured is None:
+            if key in refs:
+                groups[op.format_scope].append(OperatorUse(key, module, tuple(members)))
+        elif (op.structure == "dense" and _role_permutation(members, op.role_order, op.structure) == identity
+              and op.reference_rungs == anchor_rungs):
+            measured_refs[(op.family, op.activation_contract)].setdefault(op.rank, OperatorUse(key, module, tuple(members)))
+    if measured is not None:
+        for by_rank in measured_refs.values():
+            groups[receipt.scope.operators[next(iter(by_rank.values())).operator].format_scope].extend(by_rank.values())
     coverage.require(groups, f"{module}: no reference operator for mixed spec")
     menus = []
     for uses in groups.values():

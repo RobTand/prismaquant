@@ -16,7 +16,7 @@ from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
 from tessera.errors import GrammarError
 
-from .pact_v2_mixed_domain import UniformCensuses, modeled_use
+from .pact_v2_mixed_domain import UniformCensuses, modeled_use, role_names_match
 from .pact_v2_block import BlockOption, OperatorUse, _check_fused_timing, coverage
 from .pact_exact_v2 import (
     Assignment, BalancedSelectionPolicy, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
@@ -319,7 +319,7 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
             coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
                              and len(binding.members) == len(option.assignment), f"{key}: full census does not cover {rungs}")
             if tuple(binding.members) != op.role_order:
-                coverage.require(all(m.rsplit(".", 1)[-1] == r for m,r in zip(binding.members, op.role_order)),
+                coverage.require(all(role_names_match(m, r, op.structure) for m, r in zip(binding.members, op.role_order)),
                                  f"{key}: mixed operator member order differs")
             try:
                 if (key, module) not in inventory.censuses:
