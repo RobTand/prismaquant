@@ -217,7 +217,7 @@ def test_an_unknown_smoke_status_is_refused_never_read_as_passing(payload):
 # ---------------------------------------------------------------------------
 # The gate
 # ---------------------------------------------------------------------------
-def test_the_installed_table_admits_every_cell_on_its_own_recorded_smoke(table, raw_contract):
+def test_legacy_cells_admit_on_their_quoted_smoke(table, raw_contract):
     """v21: the routed-MoE smoke reads ``recorded`` and nothing is refused."""
     for cell in table.cells:
         assert cell.evidence.smoke_status == lane.EVIDENCE_SMOKE_RECORDED or \
@@ -242,7 +242,7 @@ def test_the_routed_moe_cells_were_refused_on_the_smoke_v17_through_v20_publishe
         assert "generate correctly" in why
 
 
-def test_no_dense_cell_is_refused_so_the_shipping_menu_does_not_move(table):
+def test_legacy_dense_cells_admit_on_their_smoke(table):
     for cell in table.cells:
         if cell.structure == lane.STRUCTURE_DENSE:
             assert lane.cell_evidence_admits(cell)[0], cell.id

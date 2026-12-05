@@ -8,9 +8,89 @@ the same contract without importing ``prismaquant`` before Docker starts
 """
 from __future__ import annotations
 
+import json
 import math
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
+import runpy
+
+
+PACT_PRODUCER_STAGES = frozenset(("wire-shard", "export-arm"))
+PACT_SERVING_STAGES = frozenset(("stage2", "stage4"))
+PACT_CAPTURE_STAGES = frozenset(("capture-routes", "capture-hessians", "stage1"))
+PACT_CONTAINER_STAGES = PACT_CAPTURE_STAGES | PACT_PRODUCER_STAGES | PACT_SERVING_STAGES
+PACT_MODULE = "prismaquant.pact_campaign"
+TESSERA_PINS_ROOT = Path("/mnt/shared/tessera-pins")
+TESSERA_PRODUCER_TARGET = Path("/tessera-producer")
+TESSERA_CONTRACT_TARGET = Path("/run/prismaquant/tessera_runtime_contract.json")
+TESSERA_IMAGE_COMMIT = Path("/opt/tessera/commit")
+
+
+def pact_tessera_mount(stage, producer_commit, contract_sha256):
+    if not isinstance(producer_commit, str) or not re.fullmatch("[0-9a-f]{40}", producer_commit):
+        raise ValueError("the Tessera producer commit must be a full Git SHA")
+    src = TESSERA_PINS_ROOT / producer_commit / "src"
+    contract = src / "tessera/serving/runtime_contract.json"
+    if contract.resolve(strict=True) != contract or not contract.is_file():
+        raise ValueError("the Tessera producer contract must be a regular file at the pinned path")
+    tree = runpy.run_path(str(Path(__file__).with_name("tessera_producer_tree.py")))
+    if tree["file_sha256hex"](contract) != contract_sha256:
+        raise ValueError("the mounted contract is not the pinned Tessera contract")
+    if stage in PACT_PRODUCER_STAGES and not tree["source_manifest_holds"](src.parent, producer_commit, strict=True):
+        raise ValueError("the Tessera producer tree differs from its provisioned manifest")
+    source, target = ((src, TESSERA_PRODUCER_TARGET) if stage in PACT_PRODUCER_STAGES
+                      else (contract, TESSERA_CONTRACT_TARGET))
+    return dict(source=str(source), target=str(target), readonly=True)
+
+
+def pact_container_environment(stage, image):
+    path = "/workspace"
+    if stage in PACT_PRODUCER_STAGES:
+        path += f":{TESSERA_PRODUCER_TARGET}"
+    env = dict(PYTHONPATH=path, PACT_IMAGE_DIGEST=image.rpartition("@")[2])
+    if stage in PACT_SERVING_STAGES:
+        env["TESSERA_SERVE_MODE"] = "resident"
+    return env
+
+
+def pact_container_stage(spec, command):
+    stage = spec.get("pact_stage")
+    if "pact_stage" in spec:
+        if (not isinstance(stage, str) or stage not in PACT_CONTAINER_STAGES
+                or len(command) != 6 or command[:4] != ["python3", "-m", PACT_MODULE, stage]
+                or any(not isinstance(path, str) or not path.strip() or path.startswith("-") or "\x00" in path
+                       for path in command[4:])):
+            raise RuntimeError("command differs from the declared PACT container stage")
+        return stage
+    if any(re.fullmatch(r"(?:prismaquant\.|.*/)?pact_campaign(?:\.py|_\w+)?|"
+                        r"(?:tools\.|.*/)?pact_runtime_\w+(?:\.py)?", arg) for arg in command):
+        raise RuntimeError("PACT command requires a declared PACT container stage")
+    return None
+
+
+def validate_pact_mounts(spec, stage, mounts, checkout):
+    image = spec["container"]["image"]
+    if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
+        raise RuntimeError("PACT container image must have a digest")
+    if spec.get("env") != pact_container_environment(stage, image):
+        raise RuntimeError("PACT container environment or PYTHONPATH differs from the stage")
+    expected = None
+    if stage not in PACT_CAPTURE_STAGES:
+        pin_path = checkout / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"
+        pin = json.loads(pin_path.read_bytes())
+        expected = pact_tessera_mount(stage, pin.get("producer_commit", pin.get("commit")), pin["contract_sha256"])
+        if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
+            raise RuntimeError("missing read-only pinned Tessera mount")
+    protected = (TESSERA_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, Path("/usr"), Path("/opt"), Path("/workspace"))
+    for mount in mounts:
+        if mount == expected:
+            continue
+        target = Path(mount["target"])
+        source = Path(mount["source"]).resolve()
+        if (any(target.is_relative_to(path) or path.is_relative_to(target) for path in protected)
+                or not mount.get("readonly") and
+                (source.is_relative_to(TESSERA_PINS_ROOT) or TESSERA_PINS_ROOT.is_relative_to(source))):
+            raise RuntimeError("PACT mount overlaps the Tessera source, contract, or image runtime")
 
 
 #: The native staged-input names the launcher alone supplies (``staged_launch.launch`` exports

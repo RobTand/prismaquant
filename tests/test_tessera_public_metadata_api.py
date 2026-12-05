@@ -66,13 +66,13 @@ def test_pinned_metadata_parses_in_a_fresh_serving_free_process(tmp_path):
     child = _FORBID_RUNTIME + '''
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 snapshot = installed_runtime_snapshot()
-assert len(snapshot.eligibility.cells) == 18
-assert snapshot.sha256 == 'dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa'
+assert len(snapshot.eligibility.cells) == 38
+assert snapshot.sha256 == 'a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0'
 snapshot.require_exact_pin()
 from prismaquant.tessera_runtime_contract import TESSERA_DEV_PIN_COMMIT
 from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
 pin = load_tessera_serving_runtime_pin()
-assert pin.commit == pin.producer_commit == TESSERA_DEV_PIN_COMMIT == '304bcd597387a3c7f34f31c0901b9bb20d2ffea6'
+assert pin.commit == pin.producer_commit == TESSERA_DEV_PIN_COMMIT == 'd983ef2dc9f42a8c42dfbe2559d4b4ee05674160'
 assert not any(name == 'tessera.serving' or name.startswith('tessera.serving.') for name in sys.modules)
 print('PUBLIC-METADATA-OK')
 '''

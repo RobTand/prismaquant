@@ -67,7 +67,11 @@ def _stamp(raw, fields):
 
 @pytest.fixture(scope="module")
 def plain_contract(tmp_path_factory, packaged_contract):
-    return _write(tmp_path_factory.mktemp("plain"), json.loads(packaged_contract))
+    payload = json.loads(packaged_contract)
+    for cell in payload["lane_eligibility"]["cells"]:
+        for field in lane.RUNTIME_CODE_KEYS:
+            cell["runtime"].pop(field, None)
+    return _write(tmp_path_factory.mktemp("plain"), payload)
 
 
 @pytest.fixture(scope="module")
@@ -91,7 +95,8 @@ def _context(cell, residency=None, mode=None):
         platform=cell.platform, structure=cell.structure,
         residency=residency or cell.residency_modes[0],
         runtime_image=cell.runtime_image,
-        execution_mode=mode or cell.execution_modes[0])
+        execution_mode=mode or cell.execution_modes[0],
+        activation_contract=cell.activation_contract)
 
 
 def _facts(cell):
@@ -106,7 +111,7 @@ def _route(table, cell, **kwargs):
     return lane.resolve_unit_route(
         _facts(cell), table, platform=cell.platform,
         residency=cell.residency_modes[0], runtime_image=cell.runtime_image,
-        execution_mode=cell.execution_modes[0], **kwargs)
+        execution_mode=cell.execution_modes[0], activation_contract=cell.activation_contract, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -126,8 +131,11 @@ def test_a_cell_that_names_its_code_parses_and_keeps_both_fields(stamped_contrac
 def test_a_cell_that_names_no_code_serializes_as_it_always_did(plain_contract):
     for cell in _table(plain_contract).cells:
         assert cell.runtime_serving_source_sha256 == ""
-        assert set(cell.as_dict()["runtime"]) == ({"image", "execution_modes"}
-            | ({"kernel_build"} if cell.runtime_kernel_build else set()))
+        fields = {"image", "execution_modes", "kernel_build"} if cell.runtime_kernel_build else {
+            "image", "execution_modes"}
+        if cell.runtime_exact_image_only:
+            fields |= {"exact_image_only", "must_understand"}
+        assert set(cell.as_dict()["runtime"]) == fields
 
 
 @pytest.mark.parametrize("fields", [
@@ -226,7 +234,7 @@ def test_a_unit_route_whose_cells_name_other_code_is_unattested_and_says_why(sta
 
 
 def test_a_v3_pin_admits_no_cell_that_names_no_code(plain_contract):
-    """The packaged cells (v42) name no code, so a v3 pin attests none of them."""
+    """A v3 pin refuses cells without a serving code stamp."""
     table = _table(plain_contract)
     for cell in table.cells:
         route = _route(table, cell, serving_source_sha256=PINNED)

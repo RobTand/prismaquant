@@ -44,6 +44,11 @@ def recorded_wave2c(recipe):
     return recipe is not None and codec.sha256(recipe) == "49ea32527ed6e5430e93580fee481424d5167f516aecb3c0cc6cd2554427c545"
 
 
+def recorded_wave2c_runtime(recipe):
+    ref = recipe["price"]["runtime_contract"]
+    return Path(ref["path"]).parents[3].name, ref["sha256"]
+
+
 def pin(root, record):
     return PinnedFile(root / record["path"], record["sha256"])
 
@@ -198,24 +203,111 @@ def measured_environment(plan, spec, lane, *, capture_only=False):
                 and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or "")
                 and expected.get("packages", {}) == pins[key].get("packages", {}), f"unbound {key} environment")
     active = pins[lane]
-    require(spec["image"] == active["image"] and spec["image"].endswith("@" + os.environ["PACT_IMAGE_DIGEST"]),
+    require(spec["image"] == active["image"] and spec["image"].endswith("@" + os.environ.get("PACT_IMAGE_DIGEST", "")),
             "launcher image differs from campaign")
     for package, wanted in active.get("packages", {}).items():
         require(version(package) == wanted, f"different {package} in {lane} image")
 
 
-def qualified_image(plan, image):
-    from tessera.export_serving import construction_entry
-    from .tessera_runtime_contract import packaged_contract_payload
+def pinned_campaign_contract(raw):
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
+
+    require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=bytes_sha256hex(raw))
+    return campaign_json(raw)
+
+
+def evidence_admitted_cells(contract, *, table=None):
+    from .tessera_runtime_contract import RuntimeContractSnapshot, cell_evidence_admits
+
+    if table is None:
+        table = RuntimeContractSnapshot.from_bytes(codec.encoded(dict(contract)), "PACT runtime contract").eligibility
+    admitted = {cell.id for cell in table.cells if cell.qualification == "device_qualified"
+                and cell.requires_plugin == "tessera" and cell_evidence_admits(cell)[0]}
+    return [cell for cell in contract.get("lane_eligibility", {}).get("cells", []) if cell["id"] in admitted]
+
+
+def serving_cell_code(cells):
+    from .lane_eligibility import parse_runtime_code
+
+    codes = {parse_runtime_code(cell["runtime"], cell["id"]) for cell in cells}
+    require(len(codes) == 1, "qualified cells disagree on Tessera serving code")
+    for cell in cells:
+        for flag in cell["requires_serve_flags"]:
+            name, _, modes = flag.partition("=")
+            require(name == "TESSERA_SERVE_MODE" and "resident" in modes.split("|"),
+                    "qualified cell requires different serving flags")
+    return codes.pop()
+
+
+def require_campaign_runtime(commit, digest, source, image_digest, *, image=None, contract_raw=None,
+                             recorded_runtime=None, require_installed=False):
+    from .tessera_runtime_contract import RuntimeContractSnapshot, installed_runtime_snapshot
     from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
-    require_pinned_tessera_runtime()
-    contract = packaged_contract_payload()
-    census = construction_entry(plan["architectures"], contract)
-    require(census and census["runtime"]["image"] == image, "serving image differs from the construction census")
-    require(any(c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"
-                and c["runtime"]["image"] == image for c in contract["lane_eligibility"]["cells"]),
-            "serving image has no qualified Tessera cell")
+    snapshot = (installed_runtime_snapshot() if contract_raw is None
+                else RuntimeContractSnapshot.from_bytes(contract_raw, "PACT runtime contract"))
+    if recorded_runtime is None:
+        if require_installed:
+            require_pinned_tessera_runtime()
+        pinned_commit = snapshot.require_exact_pin().commit
+    else:
+        pinned_commit, pinned_digest = recorded_runtime
+        require(snapshot.sha256 == pinned_digest, "different recorded runtime contract")
+        if require_installed:
+            require(installed_runtime_snapshot().sha256 == pinned_digest, "installed runtime contract differs")
+    require(digest == snapshot.sha256, "measured runtime contract differs from the pinned contract")
+    table = snapshot.eligibility
+    contract = campaign_json(snapshot.raw)
+    cells = evidence_admitted_cells(contract, table=table)
+    if image is None:
+        images = {c["runtime"]["image"] for c in cells if c["runtime"]["image"].endswith("@" + image_digest)}
+        require(len(images) == 1, "measured image does not identify one qualified Tessera image")
+        image = images.pop()
+    require(image.endswith("@" + image_digest), "measured runtime image differs from the priced image")
+    matched = [c for c in cells if c["runtime"]["image"] == image]
+    require(matched, "serving image has no qualified Tessera cell")
+    cell_commit, cell_source = serving_cell_code(matched)
+    require((commit, source or "") == (cell_commit or pinned_commit, cell_source),
+            "measured Tessera serving code differs from the qualified cells")
+    return table, cells, contract, image
+
+
+def require_plan_serving_image(plan, image, *, contract=None):
+    architectures = plan.get("architectures")
+    require(isinstance(architectures, list) and architectures
+            and all(isinstance(name, str) and name.strip() for name in architectures),
+            "campaign plan requires a non-empty architectures list")
+    pinned = ((plan.get("environment") or {}).get("serving") or {}).get("image")
+    require(pinned in (None, image), "serving image differs from the campaign plan")
+    qualified_image(plan, image, contract=contract)
+
+
+def qualified_image(plan, image, *, contract=None):
+    from tessera.export_serving import construction_entry
+    from .tessera_runtime_contract import contract_path
+
+    if contract is None:
+        contract = pinned_campaign_contract(contract_path().read_bytes())
+    entries = [construction_entry([arch], contract) for arch in plan["architectures"]]
+    mismatch = "serving image differs from the construction census"
+    require(entries and all(entries), mismatch)
+    census, *aliases = entries
+    require(all(entry == census | {"architecture": entry["architecture"]} for entry in aliases), mismatch)
+    admitted = evidence_admitted_cells(contract)
+    cells = [cell for cell in admitted if cell["runtime"]["image"] == image]
+    require(cells, "serving image has no qualified Tessera cell")
+    source = census["runtime"]
+    image_id = source.get("image_id")
+    if source["image"] == image or (image_id and image.endswith("@" + image_id)):
+        return cells
+    vllm, build = source.get("vllm"), source.get("kernel_build")
+    matching = [cell for cell in admitted if vllm and cell["runtime"].get("vllm") == vllm
+                and (build is None or cell["runtime"].get("kernel_build") == build)]
+    declared = cells[0]["runtime"].get("kernel_build")
+    require(len(matching) == len(cells) and all(c["runtime"]["image"] == image for c in matching)
+            and isinstance(declared, str) and declared.strip()
+            and all(c["runtime"].get("kernel_build") == declared for c in matching), mismatch)
+    return cells
 
 
 def wire_roles(record):

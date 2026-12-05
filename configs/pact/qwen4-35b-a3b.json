@@ -5,7 +5,7 @@
   "tensor_parallel": 1,
   "environment": {
     "capture": {"image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:9ac6aa7cf7b7e49de82b1f36ab5e432cdc084b6f2625fc01c449bbeaab29eab7", "packages": {"transformers": "5.26.0.dev0", "fla-core": "0.6.1", "torch": "2.14.0+cu130"}},
-    "serving": {"image": null}
+    "serving": {"image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799"}
   },
   "engine_options": {"language_model_only": true, "moe_backend": "triton", "load_format": "safetensors", "safetensors_load_strategy": "lazy"},
   "packed_source_layout": "out_first_chunked",
@@ -29,6 +29,7 @@
   "candidate_formats": {
     "dense": [
       "TESSERA_BF16_K1_R1024",
+      "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2",
       "TESSERA_E4M3_K1_R1088@e4m3_per_row_unfloored_t2",
       "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
     ],

@@ -23,12 +23,9 @@ Two rules the type enforces, both of them principle consequences:
     wider rather than letting "READY" quietly become "serves".
 
 Digest grammar: ``derived_image``, when it is not ``null``, must be an exact
-``repository@sha256:<64 lowercase hex>`` reference under the same regex the
-lane-eligibility reader uses. Registry ports are not part of that repository
-charset, so a private LAN registry has to publish on port 80 for its images to
-be pinnable here -- measured 2026-09-13 against Tessera's
-``runtime_image.require_runtime_image``, and the reason this module reuses one
-grammar instead of writing a looser second one.
+``[host[:port]/]repository@sha256:<64 lowercase hex>`` reference under the
+same grammar the lane-eligibility reader uses. Tessera v81 also accepts
+registry ports from 1 through 65535 (Tessera #2428).
 """
 
 from __future__ import annotations
@@ -126,9 +123,8 @@ class ServingRuntimePatchSet:
                 f"It exists as local id {self.derived_image_local_id} "
                 f"(tag {self.derived_image_local_tag!r}) on "
                 f"{self.raw.get('derived_image_built_on')!r}, which is a docker "
-                "config digest and cannot be pulled. Push it to a registry that "
-                "serves on port 80 -- the digest grammar's repository charset "
-                "has no ':' -- and record the manifest digest in derived_image.")
+                "config digest and cannot be pulled. Push it to a registry and "
+                "record the manifest digest in derived_image.")
         return self.derived_image
 
 
@@ -178,8 +174,7 @@ def load_serving_runtime_patch_set(
             or _DIGEST_IMAGE.fullmatch(derived) is None):
         raise ServingRuntimePatchSetError(
             f"{where}.derived_image must be a digest-pinned image or null, got "
-            f"{derived!r}. Registry ports are not in the repository charset, so "
-            "a LAN registry must publish on port 80 to be pinnable")
+            f"{derived!r}")
 
     local_id = manifest.get("derived_image_local_id")
     if local_id is not None and (
