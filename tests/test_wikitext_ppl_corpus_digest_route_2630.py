@@ -158,7 +158,7 @@ def test_corpus_refusal_before_owner_calls(monkeypatch, tmp_path, owner_calls, s
     assert not owner_calls
 
 
-def test_gold_producer_identity_bumps_only_this_tool(monkeypatch):
+def test_gold_producer_identity_tracks_tool_and_tessera_pin(monkeypatch):
     monkeypatch.setattr(serve_fingerprint, "git_provenance", lambda: {
         "commit": "b97871ab1d425616949ebe365b3ec6489be6e1aa", "dirty": False, "tree": None,
     })
@@ -167,7 +167,7 @@ def test_gold_producer_identity_bumps_only_this_tool(monkeypatch):
             for name, entry in files.items()}
     assert live.keys() == base.keys()
     tool = "tools/measure_vllm_wikitext_ppl.py"
-    assert {name: entry for name, entry in live.items() if name != tool} == {
-        name: entry for name, entry in base.items() if name != tool
-    }
-    assert live[tool]["sha256"] != base[tool]["sha256"]
+    assert live.pop(tool)["sha256"] != base.pop(tool)["sha256"]
+    pin = "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"
+    base[pin] = base[pin] | {"sha256": "f2cb851b51d3e0d9eec4f1e10231cc374e27af3a87214eb1e2644c209f4af27a"}
+    assert live == base
