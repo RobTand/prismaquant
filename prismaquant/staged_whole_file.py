@@ -75,8 +75,14 @@ def read_source_metadata_text(path: Path, *, label: str,
 
     path = Path(path)
     if active_policy() is None:
-        return path.read_text(encoding=encoding)
-    raw, _ = _verified_source_metadata_bytes(path, label=label)
+        from .checkpoint_read_scope import bound_checkpoint_for
+
+        owner = bound_checkpoint_for(path)
+        if owner is None or path.name not in owner.metadata:
+            return path.read_text(encoding=encoding)
+        raw = owner.metadata[path.name]
+    else:
+        raw, _ = _verified_source_metadata_bytes(path, label=label)
     # TextIOWrapper preserves Path.read_text's universal-newline behavior.
     import io
 

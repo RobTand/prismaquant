@@ -246,14 +246,15 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/incremental_shards",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/source_scope",
         ":prismaquant/model_profiles/structure/__init__",
         ":prismaquant/model_profiles/vllm_registry",
+        ":prismaquant/recipe_names",
         ":prismaquant/visual_linears",
         ":prismaquant/walk_claims",
-        "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
 )
@@ -499,7 +500,10 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
         ":prismaquant/pact_selection",
+        ":prismaquant/recipe_names",
         ":prismaquant/schemas",
     ],
 )
@@ -578,6 +582,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
@@ -3560,6 +3565,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/digests",
         ":prismaquant/file_identity",
         ":prismaquant/io_buffers",
@@ -7026,6 +7032,22 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/bound_checkpoint",
+    srcs = [
+        "prismaquant/bound_checkpoint.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/file_identity",
+        ":prismaquant/mapped_weights",
+        ":prismaquant/safetensors_header",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/artifact_collection_legacy",
     srcs = [
         "prismaquant/artifact_collection_legacy.py",
@@ -7087,12 +7109,14 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/io_spans",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/mxfp4_widen",
         ":prismaquant/probe_inventory",
+        ":prismaquant/recipe_names",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
         ":prismaquant/source_read_plan",
@@ -7714,6 +7738,7 @@ pq_py_library(
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/probe_inventory",
         ":prismaquant/production_weight_cache",
+        ":prismaquant/source_load_contract",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
         ":prismaquant/streaming_production_cache",
@@ -7755,9 +7780,11 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
+        ":prismaquant/file_identity",
         ":prismaquant/layer_streaming",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -7856,6 +7883,9 @@ pq_py_library(
         "prismaquant/output_head.py",
     ],
     deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
+        ":prismaquant/recipe_names",
         "@pq_pip//safetensors",
     ],
 )
@@ -8371,6 +8401,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/model_walk",
+        ":prismaquant/recipe_names",
     ],
 )
 
@@ -8404,6 +8435,7 @@ pq_py_library(
         ":prismaquant/output_head",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/probe_inventory",
+        ":prismaquant/recipe_names",
         ":prismaquant/render_cache_paths",
         ":prismaquant/render_score",
         ":prismaquant/residency_map",
@@ -8680,6 +8712,7 @@ pq_py_library(
         ":prismaquant/model_runtime",
         ":prismaquant/native_render_levers",
         ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/recipe_names",
         ":prismaquant/residency_map",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/staged_lease",
@@ -10335,12 +10368,13 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_index",
         ":prismaquant/allocator_candidates",
+        ":prismaquant/bound_checkpoint",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/checkpoint_read_traffic",
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/export_batched_gptq",
         ":prismaquant/export_output_safety",
-        ":prismaquant/fixed_head",
         ":prismaquant/footprint",
         ":prismaquant/format_registry",
         ":prismaquant/gguf_formats",
@@ -10355,7 +10389,6 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_profiles/structure/__init__",
         ":prismaquant/model_profiles/vllm_registry",
-        ":prismaquant/model_runtime",
         ":prismaquant/name_projection",
         ":prismaquant/native_render_codec",
         ":prismaquant/native_render_levers",
@@ -10364,6 +10397,7 @@ pq_py_library(
         ":prismaquant/probe_inventory",
         ":prismaquant/production_weight_cache",
         ":prismaquant/qnames",
+        ":prismaquant/recipe_names",
         ":prismaquant/research_cost_acceptance",
         ":prismaquant/routed_experts",
         ":prismaquant/schemas",
@@ -10371,12 +10405,15 @@ pq_py_library(
         ":prismaquant/serving_profiles",
         ":prismaquant/shipcard",
         ":prismaquant/source_format_contracts",
+        ":prismaquant/source_read_plan",
+        ":prismaquant/staged_whole_file",
+        ":prismaquant/streamed_identity_cache",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
-        "@pq_pip//accelerate",
+        ":prismaquant/streaming_skeleton",
+        ":prismaquant/tensor_digests",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
-        "@pq_pip//transformers",
     ],
 )
 
@@ -13335,7 +13372,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/safetensors_header",
+        "@pq_pip//torch",
     ],
 )
 
@@ -14476,6 +14515,7 @@ pq_py_library(
         ":prismaquant/measure_quant_cost",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/model_profiles/structure/__init__",
         ":prismaquant/name_projection",
         ":prismaquant/native_render_codec",
         ":prismaquant/native_render_levers",
@@ -14523,10 +14563,15 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/footprint",
         ":prismaquant/layer_config",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
+        ":prismaquant/output_head",
         ":prismaquant/perturbed_x_cache",
+        ":prismaquant/recipe_names",
         ":prismaquant/render_score",
-        ":prismaquant/schemas",
         ":prismaquant/source_read_plan",
+        ":prismaquant/streamed_identity_cache",
+        ":prismaquant/streamed_model_identity",
         "@pq_pip//transformers",
     ],
 )
@@ -14885,6 +14930,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/recipe_names",
+    srcs = [
+        "prismaquant/recipe_names.py",
+    ],
+)
+
+pq_py_library(
     name = "tools/check_stageb_a4_quantizer",
     srcs = [
         "tools/check_stageb_a4_quantizer.py",
@@ -14934,6 +14986,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/calibration_data",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/digests",
         ":prismaquant/kl_fisher",
         ":prismaquant/memory_management",
@@ -14942,8 +14995,11 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
         ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/output_head",
         ":prismaquant/probe_inventory",
         ":prismaquant/sensitivity_probe",
+        ":prismaquant/source_load_contract",
+        ":prismaquant/staged_whole_file",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
         "@pq_pip//safetensors",
@@ -15998,6 +16054,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/spec_documents",
+        ":prismaquant/recipe_names",
         "@pq_pip//torch",
     ],
 )
@@ -16581,6 +16638,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/bound_checkpoint",
         ":prismaquant/build_rtn_cache",
         ":prismaquant/calibration_data",
         ":prismaquant/digests",
@@ -16589,9 +16647,12 @@ pq_py_library(
         ":prismaquant/gpu_guard",
         ":prismaquant/kl_measurement",
         ":prismaquant/layer_config",
+        ":prismaquant/layer_streaming",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/base",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/model_profiles/structure/__init__",
         ":prismaquant/model_runtime",
         ":prismaquant/output_head",
         ":prismaquant/per_row_pricing",
@@ -16599,12 +16660,15 @@ pq_py_library(
         ":prismaquant/priced_cell",
         ":prismaquant/production_weight_cache",
         ":prismaquant/read_traffic",
+        ":prismaquant/recipe_names",
         ":prismaquant/schemas",
         ":prismaquant/select_validated_frontier",
         ":prismaquant/serving_scope_metadata",
+        ":prismaquant/source_load_contract",
         ":prismaquant/source_prefetch",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
+        ":prismaquant/streaming_skeleton",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -17099,6 +17163,16 @@ pq_py_library(
         ":prismaquant/source_load_contract",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/checkpoint_read_scope",
+    srcs = [
+        "prismaquant/checkpoint_read_scope.py",
+    ],
+    deps = [
+        "@pq_pip//safetensors",
     ],
 )
 
@@ -18168,9 +18242,12 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/model_profiles/structure/__init__",
         ":prismaquant/model_runtime",
+        ":prismaquant/recipe_names",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
         "@pq_pip//accelerate",

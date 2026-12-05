@@ -223,6 +223,27 @@ def select_source_tensors(model_to_shard: Mapping[str, str],
     return by_shard
 
 
+def source_geometry(selected, headers, *, mxfp4=()):
+    """Read indexed tensor shapes for the streaming layout bridges."""
+    import torch
+
+    geometry = {}
+    for shard, pairs in selected.items():
+        if shard not in headers:
+            headers[shard] = read_safetensors_header(shard)
+        header, base, size = headers[shard]
+        for name, key in pairs:
+            tensor_span(header, base, size, shard, key)
+            shape = header[key].get("shape")
+            if (not isinstance(shape, list)
+                    or any(type(dim) is not int or dim < 0 for dim in shape)):
+                raise ValueError(f"{name}: source shape is invalid: {shape!r}")
+            if name in mxfp4:
+                shape = [*shape[:-1], shape[-1] * 2]
+            geometry[name] = torch.empty(shape, device="meta", dtype=torch.float32)
+    return geometry
+
+
 def selection_checkpoint_names(selection: Mapping[str, Sequence[tuple[str, str]]]
                                ) -> list[list[str]]:
     """``[[shard file name, checkpoint name], ...]``, sorted: a selection's identity.
@@ -261,7 +282,7 @@ def safetensors_header_length(handle, path: str, size: int) -> int:
         range_error=f"{path} has an invalid safetensors header length")
 
 
-def read_safetensors_header(path: str, *, source_reads=None) -> tuple[dict, int, int]:
+def read_safetensors_header(path: str, *, source_reads=None, loads=json.loads) -> tuple[dict, int, int]:
     """``(header, payload base, file size)`` of one shard.
 
     ``source_reads`` reads the header from somewhere other than the shard's
@@ -269,18 +290,25 @@ def read_safetensors_header(path: str, *, source_reads=None) -> tuple[dict, int,
     preparation's staged reads (``stage_b_prep_io.StagedPreparationReads``,
     PQ #1092). None opens the file.
     """
+    if source_reads is None:
+        from .checkpoint_read_scope import bound_checkpoint_for
+
+        owner = bound_checkpoint_for(path)
+        if owner is not None:
+            return owner.read_header(path, loads=loads)
     size = os.path.getsize(path)
     if source_reads is None:
         with open(path, "rb") as handle:
             length = safetensors_header_length(handle, path, size)
-            header = json.loads(handle.read(length))
+            raw_header = handle.read(length)
     else:
         raw = source_reads.prefix(path, nbytes=8, where="safetensors header")
         length = safetensors_header_length(io.BytesIO(raw), path, size)
         if len(raw) < 8 + length:
             raise ValueError(f"{path}: the staged header range holds {len(raw)} "
                              f"bytes, not the {8 + length} its length prefix names")
-        header = json.loads(raw[8:8 + length])
+        raw_header = raw[8:8 + length]
+    header = loads(raw_header)
     if type(header) is not dict:
         raise ValueError(f"{path}: the safetensors header is not an object")
     return header, 8 + length, size

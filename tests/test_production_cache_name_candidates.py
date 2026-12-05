@@ -71,6 +71,19 @@ def test_both_lookup_paths_consume_shared_name_rule(monkeypatch):
     assert calls == ["q", "q"]
 
 
+def test_bound_cache_resolves_one_gemma_recipe_owner():
+    from prismaquant.model_profiles.gemma4 import Gemma4Profile
+
+    owner, fmt = "model.per_layer_model_projection", "FP8_E4M3"
+    stored = "model.language_model.per_layer_model_projection.weight", fmt
+    cache = ProductionWeightCache(weights={stored: object()}, levers={})
+    cache.bind_recipe_names(Gemma4Profile())
+    assert cache.assignment_keys({owner: fmt}) == ([stored], [])
+    cache.weights[owner, fmt] = object()
+    with pytest.raises(ValueError, match="ambiguous cache aliases"):
+        cache.assignment_keys({owner: fmt})
+
+
 @pytest.mark.parametrize("resolved", [("resolver_winner", "FP8"), None])
 def test_export_retains_resolver_priority_and_none_fallback(monkeypatch, resolved):
     calls = []

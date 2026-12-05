@@ -14,7 +14,7 @@ import shutil
 import pytest
 
 from test_run_pipeline_prepriced_override import SCRIPT, _input, _sections
-from test_run_pipeline_additivity_identity_audit import measurement_environment, run_shell
+from test_run_pipeline_additivity_identity_audit import measurement_environment, run_shell, write_measurement
 
 
 def _run_tail(tmp_path, *, external, gate="measure"):
@@ -23,21 +23,16 @@ def _run_tail(tmp_path, *, external, gate="measure"):
     work = tmp_path / "work"
     artifacts = work / "artifacts"
     work.mkdir()
-    values, settings = measurement_environment(work)
+    values, settings = measurement_environment(work, model=model)
     cache = artifacts / "production_render_score_cache.pkl"
     shutil.copyfile(values["PRODUCTION_RENDER_COST_CACHE_PATH"], cache)
     values["PRODUCTION_RENDER_COST_CACHE_PATH"] = cache
     assignment = {"model.layers.0.self_attn.o_proj": "BF16"}
     (artifacts / "layer_config.json").write_text(json.dumps(assignment))
-    from prismaquant.footprint import assignment_serialization_sha256
     from prismaquant.pipeline import assignment_kl_measurement, stage_settings_document
 
     record = artifacts / "validated_frontier_kl.json"
-    record.write_text(json.dumps({
-        "calibration": {"calib_hash": values["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
-        "results": [{"label": "selected", "kl_mean": 0.0, "kl_stderr": 0.0,
-                     "assignment_sha256": assignment_serialization_sha256(assignment)}],
-    }))
+    write_measurement(values, artifacts / "layer_config.json", record, kl=0.0, stderr=0.0)
     assert assignment_kl_measurement(
         record, artifacts / "layer_config.json", stage_settings_document(settings),
         draw_digest=values["AUDIT_DRAW_HASH"],

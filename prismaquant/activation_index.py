@@ -1,6 +1,7 @@
 """Read indexed activation files with optional identity checks."""
 from __future__ import annotations
 
+import io
 import os
 import re
 import stat
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from .digests import canonical_json_sha256
+from .digests import bytes_sha256hex, canonical_json_sha256
 from .tensor_digests import tensor_identity
 
 
@@ -27,6 +28,7 @@ class ActivationIndex:
     ):
         self.cache_dir = cache_dir
         self._paths: dict[str, Path] = {}
+        self._file_digests: Mapping[Path, str] | None = None
         self._aliases: dict[str, str] = {}
         self._verified_dir_fd: int | None = None
         self._verification_records: dict[str, Mapping[str, object]] | None = None
@@ -118,7 +120,7 @@ class ActivationIndex:
         alias = self._aliases.get(name)
         if alias is not None and alias in self._paths:
             return self._paths[alias]
-        if self._verification_records is not None:
+        if self._verification_records is not None or self._file_digests is not None:
             return None
         fname = self._FNAME_SUB.sub("__", name) + ".pt"
         fp = self.cache_dir / fname
@@ -137,11 +139,19 @@ class ActivationIndex:
         blob = self.load_blob(name)
         return blob["inputs"]
 
+    def bind_file_digests(self, observed):
+        self._file_digests = {path: observed[path][1] for path in self._paths.values()}
+
     def load_blob(self, name: str) -> dict:
         fp = self._path_for_name(name)
         if fp is None:
             raise KeyError(name)
         if self._verification_records is None:
+            if self._file_digests is not None:
+                raw = fp.read_bytes()
+                if bytes_sha256hex(raw) != self._file_digests[fp]:
+                    raise ValueError(f"Activation SHA-256 differs from the export fingerprint: {fp}")
+                return torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
             return torch.load(fp, map_location="cpu", weights_only=False)
         resolved_name = name
         if resolved_name not in self._verification_records:

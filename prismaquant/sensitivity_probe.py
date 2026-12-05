@@ -76,7 +76,7 @@ def _read_text_stage_config(path: Path) -> dict:
     """Read the input config separately from text-only transformation rules."""
     from .staged_whole_file import read_source_metadata_text
 
-    return json.loads(read_source_metadata_text(path, label="text-only bootstrap config"))
+    return json.loads(read_source_metadata_text(path, label="bootstrap config"))
 
 
 def text_only_stage_config(config: dict, *, profile) -> dict | None:
@@ -231,8 +231,7 @@ def stage_multimodal(model_path: str) -> str:
     cfg_path = src / "config.json"
     if not cfg_path.exists():
         return str(src)
-    with open(cfg_path) as f:
-        cfg = json.load(f)
+    cfg = _read_text_stage_config(cfg_path)
     # If this checkpoint has no multimodal bits, nothing to do — return
     # the source directly so the caller doesn't pay for a symlink tree
     # on pure-text checkpoints.

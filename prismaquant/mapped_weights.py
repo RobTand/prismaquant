@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import copy
 from inspect import signature
 import os
 
@@ -277,6 +278,14 @@ class DescriptorShardReader:
 
     def keys(self):
         return sorted(self._spans)
+
+    def on_device(self, device):
+        """Borrow the same descriptor and layout for delivery to another device."""
+        if device == self._device:
+            return self
+        reader = copy(self)
+        reader._device = device
+        return reader
 
     def metadata(self):
         return None if self._metadata is None else dict(self._metadata)

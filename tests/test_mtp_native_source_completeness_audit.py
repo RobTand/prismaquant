@@ -50,9 +50,13 @@ def complete_source():
     inter = two_inter // 2
     expected = {name: torch.full_like(value, 0.125) for name, value in state.items()}
     raw = {
-        "mtp." + name: value.clone()
+        "mtp." + name: value.to(torch.bfloat16)
         for name, value in expected.items() if name not in {GATE, DOWN}
     }
+    expected["norm.weight"].fill_(0.123456)
+    raw["mtp.norm.weight"] = expected["norm.weight"].clone()
+    expected["fc.weight"].fill_(0.234567)
+    raw["mtp.fc.weight"] = expected["fc.weight"].clone()
     for expert in range(experts):
         for projection, shape, value in (
             ("gate_proj", (inter, hidden), (expert + 1) / 8),
@@ -107,8 +111,9 @@ def test_native_mtp_materialization_requires_complete_source(tmp_path, monkeypat
         output = materialize()
         for name, value in load(expected_bytes).items():
             actual = output["mtp." + name]
-            assert actual.dtype == torch.bfloat16
-            assert torch.equal(actual, value.to(torch.bfloat16)), name
+            dtype = torch.float32 if name in {"norm.weight", "fc.weight", GATE, DOWN} else torch.bfloat16
+            assert actual.dtype == dtype
+            assert torch.equal(actual, value.to(dtype)), name
         return
 
     with pytest.raises(RuntimeError, match="MTP source/module coverage failure"):

@@ -164,3 +164,7 @@ def exact_json_equals(a: object, b: object) -> bool:
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
         return len(a) == len(b) and all(exact_json_equals(x, y) for x, y in zip(a, b))
     return type(a) is type(b) and a == b
+
+
+def checkpoint_index_json(raw):
+    return strict_json_loads(raw, duplicate=lambda key: ValueError(f"Checkpoint index repeats key {key!r}"))

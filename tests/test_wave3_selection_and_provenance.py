@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from frontier_receipt_fixtures import fixture_kl_receipt
+
 from prismaquant import select_validated_frontier as svf
 from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import (
@@ -247,7 +249,7 @@ def test_export_prefers_env_then_the_layer_config_stamp():
 def test_frontier_selection_carries_the_stamp_forward(tmp_path):
     rows = _rows(tmp_path, [("selected", 4.5, 0.04, 18.0)])
     validation = tmp_path / "validation.json"
-    validation.write_text(json.dumps({"results": rows}))
+    validation.write_text(json.dumps(fixture_kl_receipt({"results": rows})))
     layer_config = tmp_path / "layer_config.json"
     layer_config.write_text(json.dumps({
         "model.layers.0.self_attn.q_proj": "NVFP4",

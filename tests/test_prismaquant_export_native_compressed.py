@@ -22,6 +22,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from native_export_fixtures import lfm_source, untied_gemma4_source
+
 from prismaquant.name_projection import fused_sibling_group_key
 import prismaquant.export_native_compressed as _test_exporter
 from prismaquant.native_render_levers import NativeRenderLevers
@@ -68,44 +70,208 @@ from prismaquant import format_registry as fr
 from prismaquant.layer_streaming import _dequant_fp8_block_weight
 
 
-@pytest.fixture
-def untied_gemma4_source(tmp_path, monkeypatch):
-    from safetensors.torch import save_file
-    from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+@pytest.mark.parametrize("ignore,explicit", [
+    ((), False), ((), True), (("--ignore", "conv.in_proj", "conv.out_proj"), True),
+])
+def test_lfm_streaming_export_ignores_immutable_assignments(tmp_path, lfm_source, ignore, explicit):
+    from safetensors.torch import load_file
+
+    src, source = lfm_source
+    recipe, out = tmp_path / "recipe.json", tmp_path / "export"
+    embedding = "model.embed_tokens"
+    norm = "model.embedding_norm"
+    linear = "model.layers.0.self_attn.out_proj"
+    pins = ("model.layers.1.conv.in_proj", "model.layers.1.conv.out_proj")
+    assignment = dict.fromkeys((embedding, norm, linear, *(pins if explicit else ())), "FP8_E4M3")
+    recipe.write_text(json.dumps(assignment))
+    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out), *ignore])
+    written = {key: value for shard in out.glob("*.safetensors")
+               for key, value in load_file(shard).items()}
+    for base, dtype in ((embedding, torch.bfloat16), (norm, torch.float32),
+                        *((pin, torch.float32) for pin in pins)):
+        name = base + ".weight"
+        assert written[name].dtype == dtype
+        assert torch.equal(written[name].view(torch.uint8), source[name].view(torch.uint8))
+        assert {key for key in written if key.startswith(base + ".")} == {name}
+    assert written[linear + ".weight"].dtype == torch.float8_e4m3fn
+    assert linear + ".weight_scale" in written
+    config = json.loads((out / "config.json").read_text())["quantization_config"]
+    targets = {target for group in config["config_groups"].values() for target in group["targets"]}
+    assert targets == {"re:^model[.]layers[.]0[.]self_attn[.]out_proj$"}
+    assert {embedding, norm} <= set(config["ignore"])
+    assert {pin.replace(".conv.", ".short_conv.") for pin in pins} <= set(config["ignore"])
+    manifest = json.loads((out / "mixed_native_manifest.json").read_text())
+    assert manifest["bf16_audit"]["counts"] == {"passthrough_or_immutable": 4 if explicit else 2}
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_native_export_implicit_tie_requires_input_embedding(tmp_path, lfm_source, missing):
+    from safetensors.torch import load_file, save_file
+
+    src, source = lfm_source
+    config_path = src / "config.json"
+    config = json.loads(config_path.read_text())
+    config.pop("tie_word_embeddings", None)
+    config_path.write_text(json.dumps(config))
+    out, recipe = tmp_path / "export", tmp_path / "recipe.json"
+    recipe.write_text('{"model.layers.0.self_attn.out_proj": "FP8_E4M3"}')
+    argv = ["--model", str(src), "--layer-config", str(recipe), "--output", str(out)]
+    embedding = "model.embed_tokens.weight"
+    if missing:
+        del source[embedding]
+        save_file(source, src / "model.safetensors")
+        with pytest.raises(ValueError, match=r"missing source slots.*embed_tokens\.weight"):
+            enc.main(argv)
+        assert not (out / "config.json").exists()
+    else:
+        enc.main(argv)
+        written = load_file(out / "model.safetensors")
+        assert torch.equal(written[embedding], source[embedding])
+        assert "lm_head.weight" not in written
+
+
+@pytest.mark.parametrize("bad", [None, "mtp", "model.visual", "mtp.fc", "model.visual.blocks.0.attn.proj"])
+def test_qwen_vl_export_keeps_visual_embedding_and_mtp_norm(tmp_path, monkeypatch, bad):
+    import pickle
+
+    from safetensors.torch import load_file, save_file
+    from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
     from prismaquant import gpu_guard
+    from prismaquant.model_profiles import detect_profile
+    from prismaquant.production_weight_cache import ProductionWeightCache
+    from prismaquant.streamed_model_identity import build_source_model_binding
 
-    src = tmp_path / "src"
+    src, out, recipe = (tmp_path / name for name in ("source", "export", "recipe.json"))
     src.mkdir()
-    cfg = Gemma4TextConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
-                           num_attention_heads=2, num_key_value_heads=1, head_dim=16, global_head_dim=16,
-                           hidden_size_per_layer_input=0, layer_types=["full_attention"],
-                           tie_word_embeddings=False)
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(1)
-        model = Gemma4ForCausalLM(cfg)
-    tensors = {
-        ("model.language_model." + k.removeprefix("model.") if k.startswith("model.") else k):
-        v.detach().to(torch.bfloat16).contiguous().clone()
-        for k, v in model.state_dict().items()
-    }
-    head_weight = torch.ones_like(tensors.pop("lm_head.weight"))
-    (src / "config.json").write_text(json.dumps({
-        "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
-        "tie_word_embeddings": False, "text_config": cfg.to_dict(),
+    cfg = Qwen3_5Config(
+        text_config=dict(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                         num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+                         layer_types=["full_attention"]),
+        vision_config=dict(depth=1, num_heads=2, hidden_size=32, intermediate_size=64,
+                           out_hidden_size=32, num_position_embeddings=16),
+    )
+    cfg.architectures = ["Qwen3_5ForConditionalGeneration"]
+    cfg.save_pretrained(src)
+    profile = detect_profile(str(src))
+    with torch.device("meta"):
+        state = Qwen3_5ForConditionalGeneration(cfg).state_dict()
+        state.update({f"mtp.{name}": tensor
+                      for name, tensor in profile.build_mtp_module(cfg.text_config).state_dict().items()})
+    source = {name: torch.full(tensor.shape, 0.125, dtype=torch.bfloat16) for name, tensor in state.items()}
+    source["mtp.norm.weight"] = torch.full((32,), 0.123456, dtype=torch.float32)
+    save_file(source, src / "model.safetensors")
+    (src / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": dict.fromkeys(source, "model.safetensors"),
     }))
+    immutable = ("model.visual.pos_embed", "mtp.norm")
+    linears = ("model.visual.blocks.0.attn.proj", "mtp.fc")
+    assignment = dict.fromkeys((*immutable, *linears), "FP8_E4M3")
+    if bad is not None:
+        assignment[bad] = "FP8_E4M3"
+    recipe.write_text(json.dumps(assignment))
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
+    argv = ["--model", str(src), "--layer-config", str(recipe), "--output", str(out)]
+    if bad in linears:
+        path = tmp_path / "cache.pkl"
+        cache = ProductionWeightCache(
+            weights={(name, "FP8_E4M3"): (torch.ones((1, 1)) if name == bad else source[name + ".weight"])
+                     for name in linears},
+            levers=NativeRenderLevers.resolve().record(),
+            metadata={"source_binding": build_source_model_binding(src, dtype=torch.bfloat16)},
+        )
+        path.write_bytes(pickle.dumps(cache))
+        with pytest.raises(ValueError, match="render shape mismatch"):
+            enc.main([*argv, "--production-weight-cache", str(path)])
+        assert not out.exists()
+        return
+    if bad is not None:
+        with pytest.raises(ValueError, match="auxiliary projection absent"):
+            enc.main(argv)
+        assert not out.exists()
+        return
+    enc.main(argv)
+    written = load_file(out / "model.safetensors")
+    quant = json.loads((out / "config.json").read_text())["quantization_config"]
+    targets = {target for group in quant["config_groups"].values() for target in group["targets"]}
+    assert targets == {"re:^visual[.]blocks[.]0[.]attn[.]proj$", "re:^mtp[.]fc$"}
+    for name in immutable:
+        key = name + ".weight"
+        assert written[key].dtype == source[key].dtype
+        assert torch.equal(written[key].view(torch.uint8), source[key].view(torch.uint8))
+        assert name + ".weight_scale" not in written
+    for name in linears:
+        assert written[name + ".weight"].dtype == torch.float8_e4m3fn
+        assert name + ".weight_scale" in written
 
-    def write(*heads):
-        for name in heads:
-            tensors[name + ".weight"] = head_weight * (3 if len(heads) > 1 and name != "lm_head" else 1)
-        save_file(tensors, src / "model.safetensors")
-        if len(heads) > 1:
-            index = {"weight_map": dict.fromkeys(tensors, "model.safetensors")}
-            (src / "model.safetensors.index.json").write_text(json.dumps(index))
-        return src, head_weight
 
-    return write
+@pytest.mark.parametrize("untied_gemma4_source", [128], indirect=True)
+@pytest.mark.parametrize("case", ["recipe", "checkpoint", "text", "fp32", "source_fp8",
+                                  "block64", "bad_grid", "missing", "missing_bf16", "omitted", "disabled"])
+def test_gemma4_exports_per_layer_input_head(tmp_path, untied_gemma4_source, case):
+    from safetensors.torch import load_file, save_file
+
+    src, _ = untied_gemma4_source("lm_head")
+    source = load_file(src / "model.safetensors")
+    recipe, out = tmp_path / "recipe.json", tmp_path / "export"
+    name = "model.per_layer_model_projection"
+    disk = name.replace("model.", "model.language_model.", 1)
+    cfg_path = src / "config.json"
+    cfg = json.loads(cfg_path.read_text())
+    if case == "text":
+        cfg = dict(cfg["text_config"], architectures=["Gemma4ForCausalLM"])
+        source = {n.replace("model.language_model.", "model.", 1): value for n, value in source.items()}
+        disk = name
+    weight = disk + ".weight"
+    if case == "fp32":
+        source[weight] = torch.full_like(source[weight], 0.123456, dtype=torch.float32)
+    if case in {"source_fp8", "block64", "bad_grid"}:
+        block = 64 if case == "block64" else 128
+        cfg["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [block, block]}
+        source[weight] = torch.full_like(source[weight], 2, dtype=torch.float8_e4m3fn)
+        source[disk + ".weight_scale_inv"] = torch.full((2 if case != "source_fp8" else 1, 1), 3.0)
+    if case in {"missing", "missing_bf16", "omitted", "disabled"}:
+        del source[weight]
+    if case == "disabled":
+        cfg["text_config"]["hidden_size_per_layer_input"] = 0
+    cfg_path.write_text(json.dumps(cfg))
+    save_file(source, src / "model.safetensors")
+    immutable = ("model.embed_tokens_per_layer", "model.per_layer_projection_norm")
+    projection_format = "BF16" if case in {"fp32", "source_fp8", "block64", "bad_grid", "missing_bf16"} else "FP8_E4M3"
+    body = "model.layers.0.self_attn.o_proj"
+    assignment = dict.fromkeys((body,) if case == "disabled" else (*immutable, body), "FP8_E4M3")
+    if case != "omitted":
+        assignment[disk if case == "checkpoint" else name] = projection_format
+    recipe.write_text(json.dumps(assignment))
+    args = ["--model", str(src), "--layer-config", str(recipe), "--output", str(out)]
+    failure = {"block64": "FP8_SOURCE.*block size", "bad_grid": "expected .out_blocks, in_blocks.",
+               "missing": "missing source slots", "missing_bf16": "missing source slots",
+               "omitted": "missing source slots", "disabled": "absent from model skeleton"}.get(case)
+    if failure:
+        with pytest.raises(ValueError, match=f"(?=.*{failure})(?=.*per_layer_model_projection)"):
+            enc.main(args)
+        assert not out.exists()
+        return
+    enc.main(args)
+    written = load_file(out / "model.safetensors")
+    quant = json.loads((out / "config.json").read_text())["quantization_config"]
+    prefix = "" if case == "text" else "language_model[.]"
+    targets = {t for group in quant["config_groups"].values() for t in group["targets"]}
+    assert targets == {f"re:^{prefix}{base.replace('.', '[.]')}$" for base in (name, body)
+                       if base != name or case != "fp32"}
+    for name, exported in zip(immutable, ("model.embed_tokens_per_layer", disk.replace("model_projection", "projection_norm"))):
+        original = source[(name if case == "text" else name.replace("model.", "model.language_model.", 1)) + ".weight"]
+        torch.testing.assert_close(written[exported + ".weight"], original, rtol=0, atol=0)
+        assert exported + ".weight_scale" not in written
+    if case in {"fp32", "source_fp8"}:
+        assert written[weight].dtype == source[weight].dtype
+        assert torch.equal(written[weight].view(torch.uint8), source[weight].view(torch.uint8))
+    if case == "source_fp8":
+        torch.testing.assert_close(written[disk + ".weight_scale"], source[disk + ".weight_scale_inv"])
+    else:
+        assert (disk + ".weight_scale" in written) is (case != "fp32")
+        if case != "fp32":
+            assert written[weight].dtype == torch.float8_e4m3fn
 
 
 @pytest.mark.parametrize("head,fmt,ignore,source_head,cache_heads", [
@@ -3863,6 +4029,7 @@ class TestPassthroughSourceIntegrityCoercion(unittest.TestCase):
         save_file(tensors, str(shard))
         with open(td / "model.safetensors.index.json", "w") as f:
             json.dump({"weight_map": {k: shard.name for k in tensors}}, f)
+        (td / "config.json").write_text('{"quantization_config":{"weight_block_size":[128,128]}}')
         return str(td)
 
     def _fp8_qkv(self, td: Path) -> tuple[str, dict[str, str]]:

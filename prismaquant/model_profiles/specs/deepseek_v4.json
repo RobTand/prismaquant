@@ -44,6 +44,10 @@
         "replace": ""
       },
       {
+        "regex": "^hc_head\\.hc_(base|fn|scale)$",
+        "replace": "hc_head_\\1"
+      },
+      {
         "regex": "(^|\\.)layers\\.(\\d+)\\.self_attn\\.",
         "replace": "\\1layers.\\2.attn."
       },

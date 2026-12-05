@@ -518,7 +518,7 @@ class _OneLinear(nn.Module):
         self.proj = nn.Linear(64, 32, bias=False)
 
 
-def _cache_priced_at(g: float, amax: float):
+def _cache_priced_at(g: float, amax: float, name: str = "proj"):
     from prismaquant.production_weight_cache import (
         ProductionWeightCache,
         _render_score_record_key,
@@ -527,13 +527,13 @@ def _cache_priced_at(g: float, amax: float):
     return ProductionWeightCache(
         weights={},
         levers={},
-        activation_max_abs={"proj": amax},
+        activation_max_abs={name: amax},
         metadata={"render_scores": {
             "schema": "prismaquant.production_render_scores.v1",
             "entries": 1,
             "records": {
-                _render_score_record_key("proj", W4A4): {
-                    "qname": "proj",
+                _render_score_record_key(name, W4A4): {
+                    "qname": name,
                     "format": W4A4,
                     "activation_max_abs": amax,
                     "input_global_scale": g,
@@ -561,14 +561,14 @@ def test_the_kl_preflight_names_every_unit_priced_at_another_scale(
     matched = PerturbedActivationCache(
         _OneLinear(), {"proj": W4A4}, tmp_path / "matched",
         input_rows=0, cal_hash="c" * 32,
-        production_weight_cache=_cache_priced_at(1.0, amax))
+        production_weight_cache=_cache_priced_at(1.0, amax, "proj.weight"))
     assert matched.served_activation_scale_gaps() == []
     assert matched.served_activation_policy_conflicts() == []
 
     stale = PerturbedActivationCache(
         _OneLinear(), {"proj": W4A4}, tmp_path / "stale",
         input_rows=0, cal_hash="c" * 32,
-        production_weight_cache=_cache_priced_at(448.0, amax))
+        production_weight_cache=_cache_priced_at(448.0, amax, "proj.weight"))
     # The maximum is present under either policy: the OLD gate stays quiet.
     assert stale.served_activation_scale_gaps() == []
     assert stale.served_activation_policy_conflicts() == ["proj"]

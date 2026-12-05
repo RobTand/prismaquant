@@ -89,6 +89,7 @@ import prismaquant.native_render_codec as _native_render_codec
 from .perturbed_x_cache import _check_resumed_render_score_policies
 from .mapped_weights import load_mapped_weights
 from . import name_projection
+from .recipe_names import recipe_owner_entries, recipe_owner_name
 from .native_render_levers import NativeRenderLevers
 from .render_cache_paths import (
     cache_weight_filename, require_injective_cache_filenames,
@@ -385,6 +386,11 @@ class ProductionWeightCache:
     # (#2219); None until the first residency open. The class attribute backs
     # caches unpickled from older pickles that predate the field.
     _injectivity_checked_keys: int | None = None
+    _recipe_cache_aliases = None
+    _recipe_cache_profile = None
+
+    def __getstate__(self):
+        return {name: value for name, value in vars(self).items() if not name.startswith("_recipe_cache_")}
 
     def __post_init__(self) -> None:
         # Normalize to ``activation_max_abs`` if a caller used the legacy
@@ -1086,9 +1092,33 @@ class ProductionWeightCache:
             candidates.append("FP8_E4M3")
         return list(dict.fromkeys(candidates))
 
+    def bind_recipe_names(self, profile) -> None:
+        """Index alternate names without changing the stored cache keys."""
+        aliases: dict[str, set[str]] = {}
+        for name, _ in self.weights:
+            owner = recipe_owner_name(name, profile)
+            if owner != name:
+                aliases.setdefault(owner, set()).add(name)
+        self._recipe_cache_aliases = aliases
+        self._recipe_cache_profile = profile
+
+    def recipe_activation_max_abs(self, profile=None) -> dict[str, float]:
+        """Return per-owner maxima. Keep the stored keys for provenance and writes."""
+        return recipe_owner_entries(self.activation_max_abs or self.activation_scales or {},
+                                    profile or self._recipe_cache_profile, where="production cache activation maxima")
+
     def resolve_key(self, name: str, fmt: str) -> tuple[str, str] | None:
         """Resolve recipe aliases to the concrete stored cache key."""
-        return name_projection.resolve_production_cache_key(name, self._format_candidates(fmt), self.weights)
+        formats = self._format_candidates(fmt)
+        aliases = (self._recipe_cache_aliases or {}).get(name)
+        if not aliases:
+            return name_projection.resolve_production_cache_key(name, formats, self.weights)
+        keys = [key for spelling in sorted(aliases | {name})
+                if (key := next(((spelling, f) for f in formats if (spelling, f) in self.weights), None))]
+        if len(keys) > 1:
+            kind = "output head cache entries" if name in {"lm_head", "language_model.lm_head"} else "cache aliases"
+            raise ValueError(f"ambiguous {kind} for {name}: {keys}")
+        return next(iter(keys), None)
 
     def estimate_nbytes(
         self,
@@ -1152,6 +1182,8 @@ class ProductionWeightCache:
     def assignment_file_paths(
         self,
         assignment: Mapping[str, str],
+        *,
+        include_packed_experts: bool = False,
     ) -> tuple[list[Path], list[tuple[str, str]], list[tuple[str, str]]]:
         """Return disk files backing an assignment without loading tensors.
 
@@ -1160,10 +1192,15 @@ class ProductionWeightCache:
         same cache key resolution as ``prefetch_assignment`` but intentionally
         does not call ``torch.load`` or create another rendered-weight cache.
         """
-        keys, missing = self.assignment_keys(assignment)
-        paths: list[Path] = []
+        files, missing, in_memory = self._assignment_file_sources(
+            assignment, include_packed_experts=include_packed_experts)
+        return list(dict.fromkeys(path.resolve() for path in files.values())), missing, in_memory
+
+    def _assignment_file_sources(self, assignment, *, include_packed_experts):
+        keys, missing = self.assignment_keys(
+            assignment, include_packed_experts=include_packed_experts)
+        files = {}
         in_memory: list[tuple[str, str]] = []
-        seen_paths: set[Path] = set()
         for key in keys:
             value = self.weights.get(key)
             if value is None:
@@ -1178,11 +1215,20 @@ class ProductionWeightCache:
                     in_memory.append(key)
                     continue
                 value = path_value
-            path = Path(self._path_for_value(value)).resolve()
-            if path not in seen_paths:
-                paths.append(path)
-                seen_paths.add(path)
-        return paths, missing, in_memory
+            files[key] = Path(self._path_for_value(value))
+        return files, missing, in_memory
+
+    def assignment_file_digests(self, assignment, observed):
+        """Bind each disk render key to bytes at its current cache location."""
+        from .streamed_model_identity import render_file_digest
+
+        files, _, _ = self._assignment_file_sources(assignment, include_packed_experts=True)
+        return [[name, fmt, render_file_digest(path, observed)]
+                for (name, fmt), path in sorted(files.items())]
+
+    def bind_render_file_reads(self, observed):
+        """Require the recorded bytes at each disk render load in this process."""
+        self._recipe_cache_file_reads = {path.absolute(): value for path, value in observed.items()}
 
     def prefetch_assignment_file_pages(
         self,
@@ -1431,6 +1477,16 @@ class ProductionWeightCache:
         # same-size pop/add swap is caught there.
         self._require_injective_filenames()
         path = Path(self._path_for_value(value)).absolute()
+        replay = getattr(self, "_recipe_cache_file_reads", {}).get(path)
+        if replay is not None:
+            from .io_engine import _verified_decode, load_file
+
+            (_, signature), digest = replay
+            return load_file(
+                path.resolve(strict=True), signature[2], binding=digest,
+                decode=partial(_verified_decode, digest, partial(self._decode_file_tensor, None)),
+                sealed=True,
+            )
         limit = getattr(self, "_file_load_max_bytes", 0)
         window_files = getattr(self, '_resident_window_files', None)
         window_entry = None
@@ -1748,10 +1804,16 @@ class ProductionWeightCache:
             self.file_load_receipt(key, loaded)
         return loaded
 
-    def get(self, name: str, fmt: str, *, resident_only=False) -> torch.Tensor | None:
+    def get(self, name: str, fmt: str, *, resident_only=False, expected_shape=None) -> torch.Tensor | None:
         key = self.resolve_key(name, fmt)
         if key is not None:
-            return self._resolve_to_tensor(key, resident_only=resident_only)
+            tensor = self._resolve_to_tensor(key, resident_only=resident_only)
+            if tensor is not None and expected_shape is not None and tensor.shape != expected_shape:
+                raise ValueError(
+                    f"Production cache render shape mismatch for {name}@{fmt}: "
+                    f"{tuple(tensor.shape)} != {tuple(expected_shape)}"
+                )
+            return tensor
         if resident_only:
             raise RuntimeError(f'PWC missing cache entry: {name}@{fmt}')
         return None
@@ -1759,6 +1821,12 @@ class ProductionWeightCache:
     def get_resident(self, name: str, fmt: str) -> torch.Tensor:
         """Return a resident tensor with CB/receipt guards; never load a file."""
         return self.get(name, fmt, resident_only=True)
+
+    def require_assignment_shapes(self, assignment, shapes) -> None:
+        for name in sorted(assignment.keys() & shapes.keys()):
+            fmt = assignment[name]
+            if fmt != "BF16":
+                self.get(name, fmt, expected_shape=shapes[name])
 
     def relocate(self, new_cache_dir: str | Path) -> None:
         """Point the cache at a new on-disk directory of .pt shards.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from functools import partial
 import json
 import os
@@ -42,13 +43,17 @@ def _unique_safetensor_shards(model_path: str | Path) -> list[Path]:
     return []
 
 
-def _read_file_to_page_cache(path: Path, *, chunk_bytes: int) -> int:
+def _read_file_to_page_cache(path: Path, *, chunk_bytes: int, source_authentication=None) -> int:
     total = 0
     buf = bytearray(int(chunk_bytes))
     view = memoryview(buf)
-    with path.open("rb", buffering=0) as fh:
+    with ExitStack() as resources:
+        if source_authentication is None:
+            fd = resources.enter_context(path.open("rb", buffering=0)).fileno()
+        else:
+            fd = resources.enter_context(source_authentication.authenticated_fd(path))
         while True:
-            n = fh.readinto(view)
+            n = os.preadv(fd, [view], total)
             if not n:
                 break
             total += int(n)
@@ -66,6 +71,7 @@ def prefetch_files_to_page_cache(
     progress: bool = True,
     log_prefix: str = "[file-prefetch]",
     label: str = "files",
+    source_authentication=None,
 ) -> dict[str, object]:
     """Read local files once so later faults hit the OS page cache.
 
@@ -93,7 +99,7 @@ def prefetch_files_to_page_cache(
         stats["reason"] = "mode=off"
         return stats
 
-    unique_paths = sorted({Path(path).resolve() for path in paths})
+    unique_paths = sorted({Path(path).resolve() if source_authentication is None else Path(path) for path in paths})
     stats["files"] = len(unique_paths)
     if not unique_paths:
         stats["skipped"] = True
@@ -102,7 +108,7 @@ def prefetch_files_to_page_cache(
             raise RuntimeError(f"{log_prefix} no local {label}")
         return stats
 
-    missing = [str(path) for path in unique_paths if not path.is_file()]
+    missing = [str(path) for path in unique_paths if source_authentication is None and not path.is_file()]
     if missing:
         stats["missing"] = missing[:8]
         if mode == "require":
@@ -113,7 +119,8 @@ def prefetch_files_to_page_cache(
         stats["reason"] = f"missing {label}"
         return stats
 
-    total_bytes = sum(path.stat().st_size for path in unique_paths)
+    total_bytes = sum((path.stat() if source_authentication is None else
+                       source_authentication.file_stat(path)).st_size for path in unique_paths)
     stats["bytes"] = int(total_bytes)
     available = _available_memory_bytes()
     stats["available_bytes"] = available
@@ -151,22 +158,14 @@ def prefetch_files_to_page_cache(
         )
     start = time.time()
     chunk_bytes = max(1, int(chunk_mb)) * 1024**2
+    read_file = partial(_read_file_to_page_cache, chunk_bytes=chunk_bytes,
+                        **({"source_authentication": source_authentication} if source_authentication is not None else {}))
     workers = max(1, int(workers))
     if workers == 1 or len(unique_paths) == 1:
-        prefetched = sum(
-            _read_file_to_page_cache(path, chunk_bytes=chunk_bytes)
-            for path in unique_paths
-        )
+        prefetched = sum(map(read_file, unique_paths))
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            prefetched = sum(
-                pool.map(
-                    lambda path: _read_file_to_page_cache(
-                        path, chunk_bytes=chunk_bytes
-                    ),
-                    unique_paths,
-                )
-            )
+            prefetched = sum(pool.map(read_file, unique_paths))
     elapsed = time.time() - start
     stats["prefetched_bytes"] = int(prefetched)
     stats["elapsed_seconds"] = float(elapsed)
@@ -218,10 +217,13 @@ def prefetch_safetensors_checkpoint(
     chunk_mb: int = 64,
     progress: bool = True,
     log_prefix: str = "[source-prefetch]",
+    source_authentication=None,
+    shard_names=None,
 ) -> dict[str, object]:
     """Read local safetensors shards once so later mmap faults hit RAM."""
     mode = str(mode or "off").lower()
-    shards = _unique_safetensor_shards(model_path)
+    shards = (_unique_safetensor_shards(model_path) if shard_names is None else
+              [Path(model_path) / name for name in shard_names])
     stats = prefetch_files_to_page_cache(
         shards,
         mode=mode,
@@ -232,6 +234,7 @@ def prefetch_safetensors_checkpoint(
         progress=progress,
         log_prefix=log_prefix,
         label="safetensors shards",
+        source_authentication=source_authentication,
     )
     stats["model_path"] = str(model_path)
     stats["shards"] = stats.get("files", 0)

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+
+from .recipe_names import recipe_owner_name
 
 GLM5_NEXT_CHECKPOINT_HEAD = "lm_head"
 GLM5_NEXT_SERVING_HEAD = "language_model.lm_head"
@@ -35,14 +38,18 @@ def config_declares_tied_embeddings(cfg: Any) -> bool:
             value = section.get("tie_word_embeddings")
         else:
             value = getattr(section, "tie_word_embeddings", None)
-        if bool(value):
+        if value is True:
             return True
     return False
 
 
 def checkpoint_config(model_path) -> dict:
+    from .checkpoint_read_scope import bound_checkpoint_for
+
+    path = Path(model_path) / "config.json"
+    owner = bound_checkpoint_for(path)
     try:
-        config = json.loads((Path(model_path) / "config.json").read_text())
+        config = json.loads(path.read_text() if owner is None else owner.metadata.get(path.name, b"{}"))
         return config if isinstance(config, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -58,6 +65,47 @@ def output_head_aliases(profile) -> frozenset[str]:
 
 def is_lm_head_name(name: object, profile) -> bool:
     return str(name).removesuffix(".weight") in output_head_aliases(profile)
+
+
+def parse_allow_pinned(value: str | Iterable[str] | None) -> tuple[str, ...]:
+    """Normalize the comma-separated profile pin lift syntax."""
+    if value is None:
+        return ()
+    raw = value.split(",") if isinstance(value, str) else value
+    return tuple(str(item).strip() for item in raw if str(item).strip())
+
+
+def remaining_profile_pins(profile, *, allow_pinned=None) -> tuple[str, ...]:
+    tokens = parse_allow_pinned(allow_pinned)
+    return tuple(dict.fromkeys(
+        pin for pin in (name.removesuffix(".weight") for name in profile.pinned_names())
+        if not any(token in pin for token in tokens)
+    ))
+
+
+def assignment_profile_pins(explicit_ignore, profile, allocator_meta, *, allow_pinned=None) -> set[str]:
+    """Read profile pins and the historical recipe's output head policy."""
+    meta = allocator_meta or {}
+    if "profile_pins" in meta:
+        pins = meta["profile_pins"]
+        if not isinstance(pins, list) or any(not isinstance(pin, str) or not pin for pin in pins):
+            raise ValueError("Recipe profile_pins must contain nonempty strings")
+        if explicit_ignore is not None:
+            measured = {recipe_owner_name(pin, profile) for pin in pins}
+            if {recipe_owner_name(pin, profile) for pin in explicit_ignore} != measured:
+                raise ValueError("Explicit ignore differs from the measured profile pins")
+        return set(pins)
+    if explicit_ignore is not None:
+        return set(explicit_ignore)
+    if profile is None:
+        return set()
+    if allow_pinned is not None:
+        return set(remaining_profile_pins(profile, allow_pinned=allow_pinned))
+    mode = str(meta.get("lm_head_mode") or "")
+    fmt = str(meta.get("lm_head_format") or "BF16").strip().upper()
+    lift_head = mode == "dp" or (mode == "fixed" and fmt != "BF16")
+    return {name.removesuffix(".weight") for name in profile.pinned_names()
+            if not (lift_head and is_lm_head_name(name, profile))}
 
 
 def source_head_shards(model_path, profile) -> dict[str, list[str]]:

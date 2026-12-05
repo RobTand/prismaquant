@@ -70,6 +70,12 @@ def test_canonicalize_assignment_strips_weight_suffix():
     }
 
 
+@pytest.mark.parametrize("fmt", ["BF16", "FP8_E4M3"])
+def test_canonicalize_assignment_refuses_duplicate_owners(fmt):
+    with pytest.raises(ValueError, match="ambiguous aliases for layer"):
+        canonicalize_assignment({"layer": "FP8_E4M3", "layer.weight": fmt})
+
+
 def test_load_assignment_validates_and_is_shared_by_recache(tmp_path):
     path = tmp_path / "layer_config.json"
     path.write_text(

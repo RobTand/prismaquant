@@ -379,9 +379,10 @@ class Qwen3PreTrainedModel(PreTrainedModel):
 
     @classmethod
     def from_pretrained(cls, *args, **kwargs):
-        model = super().from_pretrained(*args, **kwargs)
+        loaded = super().from_pretrained(*args, **kwargs)
+        model = loaded[0] if kwargs.get("output_loading_info") else loaded
         model._prismaquant_reset_rope_caches()
-        return model
+        return loaded
 
     def _prismaquant_reset_rope_caches(self) -> None:
         try:

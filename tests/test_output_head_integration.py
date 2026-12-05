@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from frontier_receipt_fixtures import fixture_kl_receipt
+
 from pact_signed_row_fixtures import _pr1b_signed_row
 from prismaquant.joint_aura_rows import JOINT_CURRENCY
 
@@ -175,7 +177,7 @@ def test_selected_bpp_scope_survives_measured_frontier_publication(tmp_path, adm
     if missing:
         del row[missing]
     validation, recipe = tmp_path / "validation.json", tmp_path / "layer_config.json"
-    validation.write_text(json.dumps({"results": rows}))
+    validation.write_text(json.dumps(fixture_kl_receipt({"results": rows}, kl_scope="full_sequence")))
     assert frontier.main(["--validation-json", str(validation), "--mode", "best-kl",
         "--output-layer-config", str(recipe), "--output-assignment", str(tmp_path / "selected.json"),
         "--output-summary", str(tmp_path / "summary.json")]) == 0

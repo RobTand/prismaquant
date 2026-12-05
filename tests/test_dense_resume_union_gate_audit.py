@@ -30,7 +30,9 @@ def test_dense_producer_preserves_gate_coverage_for_exact_union(
     assignment_path = tmp_path / "layer_config.json"
     assignment_path.write_text(json.dumps(assignment))
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
-    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *args, **kwargs: model)
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *args, **kwargs: (model, {
+        "missing_keys": [], "mismatched_keys": [], "error_msgs": [],
+    }))
     monkeypatch.setattr(builder, "detect_profile_with_warning", lambda *args, **kwargs: profile)
     monkeypatch.setattr(builder, "require_cuda_hot_path", lambda *args: torch.device("cpu"))
     monkeypatch.setattr(builder, "_load_cache_calibration", lambda *args: calibration)

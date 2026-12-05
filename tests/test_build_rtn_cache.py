@@ -66,7 +66,7 @@ def test_staging_writes_use_indent2_dump_profile(tmp_path, monkeypatch):
 }''',
         br'''{
   "weight_map": {
-    "model.layer": "\u00e9.safetensors",
+    "model.language_model.layer": "\u00e9.safetensors",
     "lm_head.weight": "head.safetensors"
   }
 }''',

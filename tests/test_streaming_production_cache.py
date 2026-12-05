@@ -43,6 +43,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from native_export_fixtures import lfm_source
 
 # Scratch root for the subprocess render (never /tmp — it is cleared on OOM).
 _SCRATCH_ROOT = "/home/rob/dq-runs"
@@ -401,6 +402,42 @@ def _equivalence_body(workdir: Path) -> None:
     print("STREAMING_EQUIVALENCE_OK", flush=True)
 
 
+@pytest.mark.parametrize("conv_owner", ["conv", "short_conv"])
+def test_streaming_dense_selection_applies_lfm_pins(conv_owner):
+    from prismaquant.model_profiles.lfm2_moe import Lfm2MoeProfile
+    from prismaquant.streaming_production_cache import _eligible_dense_qname_modules
+
+    with torch.device("meta"):
+        model = nn.ModuleDict({
+            conv_owner: nn.ModuleDict({
+                "in_proj": nn.Linear(32, 32, bias=False),
+                "out_proj": nn.Linear(32, 32, bias=False),
+            }),
+            "feed_forward": nn.ModuleDict({"gate": nn.Linear(32, 32, bias=False)}),
+            "self_attn": nn.ModuleDict({"out_proj": nn.Linear(32, 32, bias=False)}),
+        })
+    profile = Lfm2MoeProfile()
+    pinned = {f"{conv_owner}.in_proj", f"{conv_owner}.out_proj", "feed_forward.gate"}
+    assert all(profile.is_pinned_name(name + ".weight") for name in pinned)
+    assert set(_eligible_dense_qname_modules(model, profile, None)) == {"self_attn.out_proj"}
+    assert set(_eligible_dense_qname_modules(model, profile, profile.pinned_names())) == {"self_attn.out_proj"}
+    assert set(_eligible_dense_qname_modules(model, profile, ())) == pinned | {"self_attn.out_proj"}
+    assert set(_eligible_dense_qname_modules(model, profile, ("feed_forward.gate",))) == (
+        pinned - {"feed_forward.gate"}) | {"self_attn.out_proj"}
+
+
+@pytest.mark.parametrize("projection", ["f_a_proj", "f_b_proj"])
+def test_cache_builders_skip_glm_live_forget_projection(projection):
+    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
+    from prismaquant.streaming_production_cache import _skip_dense_qname
+
+    profile = Glm5NextProfile()
+    name = f"model.language_model.layers.0.self_attn.forget_gate.{projection}"
+    assert _skip_dense_qname(name, profile, (f"self_attn.{projection}",))
+    assert _skip_dense_qname(name, profile, ("forget_gate",))
+    assert not _skip_dense_qname(name, profile, [])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="resident parity uses CUDA")
 def test_streaming_render_matches_resident():
     """Drive the render-equivalence body in a fresh interpreter so the cuBLAS
@@ -459,6 +496,30 @@ def test_streaming_cli_requires_scope_specific_inputs_and_cache_dirs():
     base3 = dict(base2, render_layer_config="/nonexistent/lc.json")
     assert _run_streaming(
         argparse.Namespace(**base3), ["NVFP4"], {}, torch.bfloat16) == 2
+
+
+@pytest.mark.parametrize("missing", ["0.self_attn.out_proj", "1.conv.out_proj"])
+def test_streaming_builder_refuses_missing_source_weight(tmp_path, lfm_source, missing):
+    from safetensors.torch import save_file
+
+    from prismaquant.streaming_production_cache import fill_production_weight_cache_streaming
+
+    source, tensors = lfm_source
+    owner = "model.layers.0.self_attn.out_proj"
+    del tensors[f"model.layers.{missing}.weight"]
+    save_file(tensors, source / "model.safetensors")
+    activations = tmp_path / "activations"
+    activations.mkdir()
+    torch.save({"inputs": torch.ones(4, 128), "name": owner},
+               activations / (owner.replace(".", "__") + ".pt"))
+    cache_dir = tmp_path / "renders"
+    with pytest.raises(RuntimeError, match=r"omitted source slots: .*out_proj.weight"):
+        fill_production_weight_cache_streaming(
+            str(source), render_assignment={owner: "FP8_E4M3"}, activation_cache_dir=activations,
+            formats=["FP8_E4M3"], levers={}, cache_dir=cache_dir, device="cpu", skip_tokens=(),
+        )
+    assert not list(cache_dir.glob("*.pt"))
+    assert not (cache_dir / "render_identity.json").exists()
 
 
 # ---------------------------------------------------------------------------
