@@ -269,7 +269,14 @@ def require_campaign_runtime(commit, digest, source, image_digest, *, image=None
     cell_commit, cell_source = serving_cell_code(matched)
     require((commit, source or "") == (cell_commit or pinned_commit, cell_source),
             "measured Tessera serving code differs from the qualified cells")
-    return table, cells, contract
+    return table, cells, contract, image
+
+
+def require_plan_serving_image(plan, image, *, contract):
+    pinned = ((plan.get("environment") or {}).get("serving") or {}).get("image")
+    require(pinned in (None, image), "serving image differs from the campaign plan")
+    if "architectures" in plan:
+        qualified_image(plan, image, contract=contract)
 
 
 def qualified_image(plan, image, *, contract=None):
@@ -291,7 +298,8 @@ def qualified_image(plan, image, *, contract=None):
     vllm, build = source.get("vllm"), source.get("kernel_build")
     matching = [cell for cell in admitted if vllm and cell["runtime"].get("vllm") == vllm
                 and (build is None or cell["runtime"].get("kernel_build") == build)]
-    require(len(matching) == len(cells) and all(c["runtime"]["image"] == image for c in matching), mismatch)
+    require(len(matching) == len(cells) and all(c["runtime"]["image"] == image for c in matching)
+            and len({c["runtime"].get("kernel_build") for c in matching}) == 1, mismatch)
     return cells
 
 

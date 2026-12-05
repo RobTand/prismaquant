@@ -26012,7 +26012,8 @@ requires Tessera's per-slice cached-unit API for this path.
 The `jobs` command emits a `wire-shard` job per block or contiguous expert
 shard in the qualified serving image. It checks the construction census for
 each dense owner. The serving image must have qualified Tessera cells that name its full reference.
-When the census names a different image, each of those cells must match the census vLLM version and any recorded kernel build.
+When the census names a different image, each cell must match the census vLLM version.
+The cells must agree on one kernel build and match the census build when the census records one.
 The same image runs each cached arm export. After these jobs finish, it emits a
 Stage 1 job per shard in the native capture image,
 and one single-host Stage 2 or Stage 4 job per arm.
@@ -26029,6 +26030,9 @@ The image-bound cells cover eager, resident TP1 decode and batch for the plan's 
 The dense FP8 T2 menu includes R1024 as the uniform FP8 control and R1088 as a second candidate.
 `join-stage2` assembles their
 rank-local censuses and matched A/A trials into the commingling receipt.
+Stage 2 join, pricing, and selection check the measured image against the plan's pinned image when present.
+They check image qualification for the plan's architectures even when the plan leaves the image open.
+Current pricing requires the Stage 2 plan even when the price spec omits the topology.
 `capture-routes` records the native teacher's top-k indices and weights for
 each routed layer on the fit and gate IDs. Pin its `routes.json` as `route_capture`
 alongside `routing_traces`. Stage 1, Stage 2 and the Stage 2 join check the plan,
@@ -26073,6 +26077,10 @@ binds the target and per-unit serving contexts to the validated proposal.
 `build_sequential_topology` joins adjacent blocks in the given layer order, including pairs across layer boundaries.
 
 `build_physical_schedule` requires measured `b2_losses`, exact whole-module `wire_bytes`, and `isolated_phase_ms` for each applicable option.
+Current pricing checks every arm, rank, and phase for qualified launches.
+It checks exact local launch dimensions, the activation contract, and resident mode with or without a topology.
+It uses the batch size for sampled output heads and the phase row count for other operators.
+Only the digest-bound Wave 2C recipe can reuse the first launch check for a repeated observation.
 It refuses missing prices. It charges each module's frame once across TP ranks.
 Record single-token decode batches as separate receipt phases with `M` equal to `batch_size`, for example B1, B4 and B8. Give each reader a positive isolated time for each of those phases.
 For multiple decode batches, set `--pact-objective workload_ms` and `"decode_only": true` in the pinned workload JSON.

@@ -487,7 +487,7 @@ def export_plan(spec, base, output):
 def is_output_head(info):
     from tessera.export_serving import GLM_HEAD
 
-    roles = info["source_roles"]
+    roles = info.get("source_roles") or info["roles"]
     return len(roles) == 1 and roles[0]["tensor"] == GLM_HEAD
 
 
@@ -505,11 +505,14 @@ def require_launch_geometry(name, info, record, m):
 def local_geometry(info, rank_shapes):
     roles = info["source_roles"]
     shapes = [rank_shapes.get(n,(r["rows"],r["cols"])) for n,r in zip(info["member_order"],roles,strict=True)]
-    launch = shapes
+    return [rows for rows,_ in shapes], launch_shape(info, roles, shapes)
+
+
+def launch_shape(info, roles, shapes):
     if "source_layout" in info:
-        launch = [s for r,s in zip(roles,shapes,strict=True) if r["expert"] == roles[0]["expert"] and r["group"] == "w13"]
-    columns, = {cols for _,cols in launch}
-    return [rows for rows,_ in shapes], (sum(rows for rows,_ in launch), columns)
+        shapes = [s for r,s in zip(roles,shapes,strict=True) if r["expert"] == roles[0]["expert"] and r["group"] == "w13"]
+    columns, = {cols for _,cols in shapes}
+    return sum(rows for rows,_ in shapes), columns
 
 
 def manifest_format(info):

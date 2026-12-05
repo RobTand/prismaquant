@@ -6,7 +6,8 @@ from statistics import mean, stdev
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .pact_campaign_io import (
-    campaign_json, campaign_label, pin, pinned_snapshot, read_pin, require, require_campaign_runtime, write,
+    campaign_json, campaign_label, pin, pinned_snapshot, read_pin, require, require_campaign_runtime,
+    require_plan_serving_image, write,
 )
 
 
@@ -312,8 +313,10 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         head_name = head[0] if head else None
         image = spec["image"]
         require(priced["inputs"]["image"] == image, "serving image differs from prices")
-        table, _, _ = require_campaign_runtime(scope.tessera_commit, scope.contract_sha256, scope.serving_source_sha256,
-                                               scope.runtime_image_digest, image=image, contract_raw=contract_raw)
+        table, _, contract, image = require_campaign_runtime(
+            scope.tessera_commit, scope.contract_sha256, scope.serving_source_sha256,
+            scope.runtime_image_digest, image=image, contract_raw=contract_raw)
+        require_plan_serving_image(plan, image, contract=contract)
         launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head_name)
         coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, labels, launches, forward, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
