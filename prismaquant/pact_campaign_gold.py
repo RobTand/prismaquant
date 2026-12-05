@@ -50,7 +50,9 @@ def kl_head_cell_matches(table, op, record, m, *, image, execution_mode):
         )
     except LaneEligibilityError:
         return False
-    pair = launch_identity(record)
+    if record.get("kind") != "dense":
+        return False
+    pair = (record["symbol"], record["decoder"])
     for cell in table.cells:
         if (cell.qualification != "device_qualified" or cell.requires_plugin != "tessera"
                 or cell.family != op.family or cell.regime != regime or cell.predicates
