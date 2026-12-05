@@ -43,11 +43,21 @@ def pact_tessera_mount(stage, producer_commit, contract_sha256):
     return dict(source=str(source), target=str(target), readonly=True)
 
 
+PACT_KERNEL_CACHE_TARGET = Path("/run/prismaquant/kernel-cache")
+PACT_KERNEL_CACHE_ENV = (
+    ("TRITON_CACHE_DIR", "triton"),
+    ("TORCHINDUCTOR_CACHE_DIR", "inductor"),
+    ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+)
+
+
 def pact_container_environment(stage, image):
     path = "/workspace"
     if stage in PACT_PRODUCER_STAGES:
         path += f":{TESSERA_PRODUCER_TARGET}"
     env = dict(PYTHONPATH=path, PACT_IMAGE_DIGEST=image.rpartition("@")[2])
+    if stage in PACT_CAPTURE_STAGES:
+        env["FLA_CACHE_MODE"] = "strict"
     if stage in PACT_SERVING_STAGES:
         env["TESSERA_SERVE_MODE"] = "resident"
     return env
@@ -81,7 +91,7 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
         expected = pact_tessera_mount(stage, pin.get("producer_commit", pin.get("commit")), pin["contract_sha256"])
         if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
             raise RuntimeError("missing read-only pinned Tessera mount")
-    protected = (TESSERA_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, Path("/usr"), Path("/opt"), Path("/workspace"))
+    protected = (TESSERA_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, PACT_KERNEL_CACHE_TARGET, Path("/usr"), Path("/opt"), Path("/workspace"))
     for mount in mounts:
         if mount == expected:
             continue

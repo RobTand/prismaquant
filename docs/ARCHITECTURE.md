@@ -26032,11 +26032,21 @@ and cache paths (`TMPDIR`, `PRISMAQUANT_TMPDIR` when `TMPDIR` is unset,
 `XDG_CACHE_HOME`, `HF_HOME`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`,
 `VLLM_CACHE_ROOT`, `FLASHINFER_WORKSPACE_BASE`, and any non-writable/non-searchable
 `HOME`) into a sibling scratch directory inside its owned temporary staging
-directory — and for `stage2`/`stage4` binds unset `VLLM_RPC_BASE_PATH` to a
+directory — for `stage2`/`stage4` binds unset `VLLM_RPC_BASE_PATH` to a
 short private `/tmp` directory so `AF_UNIX` sockets stay within Linux path
-limits — resetting and
+limits, and cleans up its staging directory loudly on success while logging
+cleanup failures without masking the stage exception on failure — resetting and
 restoring `tempfile.tempdir` on exit so containerized stages never write to a
-read-only checkout or leak scratch into published outputs. On CUDA Spark hosts,
+read-only checkout or leak scratch into published outputs. For PACT containers,
+`tools/tessera_campaign_container.py` mounts a job-owned host-local cache
+directory at `/run/prismaquant/kernel-cache` (exporting `TRITON_CACHE_DIR`,
+`TORCHINDUCTOR_CACHE_DIR`, and `FLASHINFER_WORKSPACE_BASE` onto that bind mount
+instead of NFS or the container overlay) and removes it after container exit.
+PACT capture stages (`capture-routes`, `capture-hessians`, `stage1`) export
+`FLA_CACHE_MODE=strict` and resolve `FLA_CONFIG_DIR` per installed Triton minor
+(`prismaquant/fla_configs/gb10` for Triton 3.6, `gb10-triton-3.8` for Triton 3.8)
+so GB10 FLA Triton kernels run bitwise-identically across fresh container processes
+without applying Triton 3.8 pins onto Triton 3.6 runtimes. On CUDA Spark hosts,
 `campaign_capture_guard` splits the CPU cgroup cap from the device envelope
 (`total_memory - max(host_floor + margin, total_memory // 8)`), enforces that
 CUDA allocator fraction via `enforce_device_envelope` while preserving any
