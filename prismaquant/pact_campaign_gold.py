@@ -1,12 +1,13 @@
 """Measure full-vocabulary teacher KL and admit only reconciled vLLM rank censuses."""
 from collections import defaultdict
-from functools import lru_cache
 from math import exp, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_snapshot, read_pin, require, write
+from .pact_campaign_io import (
+    campaign_json, campaign_label, pin, pinned_snapshot, read_pin, require, require_campaign_runtime, write,
+)
 
 
 def kl_head_module(modules, plan):
@@ -23,52 +24,37 @@ def kl_chunk_rows(token_count):
     return [*(min(16, token_count - 1 - i) for i in range(0, token_count - 1, 16)), 1]
 
 
-@lru_cache(maxsize=4)
-def kl_runtime_eligibility(commit, sha256, image, source, contract_raw):
-    from .pact_campaign_io import require_campaign_runtime
-
-    table, _, _ = require_campaign_runtime(commit, sha256, source, image.rpartition("@")[2],
-                                           image=image, contract_raw=contract_raw)
-    return table
-
-
-def kl_head_cell_matches(table, op, record, m, *, image, execution_mode, serving_source_sha256=None):
+def cell_attests_launch(table, scope, op, pair, platform, m, image):
     from .lane_eligibility import (
-        PINNED_SERVING_SOURCE, LaneEligibilityError, ServingContext, cell_evidence_admits,
-        cell_matches_serving_context, cell_rung_launches,
+        ServingContext, cell_evidence_admits, cell_matches_serving_context, cell_rung_launches,
     )
 
-    if type(m) is not int or m < 1 or (execution_mode == "compiled" and op.structure != "routed_moe"):
-        return False
     regime = "decode" if m == 1 else "batch"
     rung, = set(op.reference_rungs)
-    try:
-        context = ServingContext(
-            platform=record["platform"], structure=op.structure, residency="resident",
-            runtime_image=image, execution_mode=execution_mode,
-            activation_contract=op.activation_contract,
-        )
-    except LaneEligibilityError:
-        return False
-    if record.get("kind") != "dense":
-        return False
-    pair = (record["symbol"], record["decoder"])
+    context = ServingContext(platform=platform, structure=op.structure, residency="resident",
+                             runtime_image=image, execution_mode=scope.execution_mode,
+                             activation_contract=op.activation_contract)
+    symbol, decoder = pair
+    # The modular MoE census appends one backend suffix to the published symbol.
+    base, _, suffix = symbol.partition(":")
+    alias = (base, decoder) if (op.structure == "routed_moe" and base == "vllm.fused_moe.modular_kernel"
+                                and ":" not in suffix) else pair
     for cell in table.cells:
         if (cell.qualification != "device_qualified" or cell.requires_plugin != "tessera"
                 or cell.family != op.family or cell.regime != regime or cell.predicates
                 or not cell.covers_rate(rung)):
             continue
         if (not cell_matches_serving_context(cell, context,
-                                            serving_source_sha256=serving_source_sha256 or PINNED_SERVING_SOURCE)
+                                            serving_source_sha256=scope.serving_source_sha256)
                 or not cell_evidence_admits(cell)[0]):
             continue
         admits, _, launches = cell_rung_launches(cell, rung, table.lanes)
-        if admits and pair in launches:
+        if admits and (pair in launches or alias in launches):
             return True
     return False
 
 
-def kl_dispatch_counts(ranks, head, token_count, scope, checks, *, image=None, contract_raw=None):
+def kl_dispatch_counts(ranks, head, token_count, scope, launches, *, image, table):
     from .pact_campaign_plan import require_launch_geometry
 
     expected = {head[0]} if head else set()
@@ -97,16 +83,13 @@ def kl_dispatch_counts(ranks, head, token_count, scope, checks, *, image=None, c
                         and record["state"] == "served" and record["reason"] is None, "unexpected KL head launch")
                 measured = [p for p, shape in scope.phases.items() if shape.batch_size == m]
                 if measured:
-                    require(all(workload_launch(op, checks[operator][p], p) == launch_identity(record)
+                    require(all(launches[operator, p] == launch_identity(record)
                                 for p in measured), "KL head launch differs from qualified phase")
                 else:
-                    require(image and image.endswith("@" + scope.runtime_image_digest)
-                            and record["platform"] in {c["platform"] for c in checks[operator].values()},
+                    require(record["platform"] in {launches[operator, p][-1] for p in scope.phases},
                             "KL head runtime differs from Stage 2")
-                    table = kl_runtime_eligibility(scope.tessera_commit, scope.contract_sha256, image,
-                                                   scope.serving_source_sha256, contract_raw)
-                    require(kl_head_cell_matches(table, op, record, m, image=image, execution_mode=scope.execution_mode,
-                                                 serving_source_sha256=scope.serving_source_sha256),
+                    require(scope.execution_mode == "eager" and cell_attests_launch(
+                        table, scope, op, (record["symbol"], record["decoder"]), record["platform"], m, image),
                             "unqualified KL head launch")
     return native, fallback
 
@@ -210,12 +193,24 @@ def launch_identity(record):
     return [record[k] for k in ("symbol", "decoder", "contract", "platform")]
 
 
-def workload_launch(op, check, phase):
-    require(check["agreement"]["agrees"] is True and not check["problems"], "unqualified workload launch")
-    return [*op.launches[phase], op.activation_contract, check["platform"]]
+def workload_launches(scope, checks, table, image, *, head):
+    launches = {}
+    for key, op in scope.operators.items():
+        if op.family == "stock":
+            continue
+        for phase, shape in scope.phases.items():
+            check = checks.get(key, {}).get(phase, {})
+            platform = check.get("platform")
+            pair = op.launches[phase]
+            m = shape.batch_size if op.modules == (head,) else shape.M
+            require(check.get("agreement", {}).get("agrees") is True and check.get("problems") == []
+                    and platform and cell_attests_launch(table, scope, op, pair, platform, m, image),
+                    f"unqualified workload launch for {key}/{phase}")
+            launches[key, phase] = [*pair, op.activation_contract, platform]
+    return launches
 
 
-def workload_evidence(phases, gate_coords, scope, labels, checks, *, head=None):
+def workload_evidence(phases, gate_coords, scope, labels, launches, *, head=None):
     require(len(labels) == scope.tensor_parallel and all(labels), "incomplete workload ranks")
     evidence = {}
     for phase in phases:
@@ -231,16 +226,15 @@ def workload_evidence(phases, gate_coords, scope, labels, checks, *, head=None):
             records = {}
             for name, operator in owners.items():
                 op = scope.operators[operator]
-                check = checks[operator][phase]
                 require(op.rank == rank and tuple(op.modules) == (name,), f"unqualified workload operator {operator}/{phase}")
-                records[operator] = (["dense"] if name == head else []) + workload_launch(op, check, phase)
+                records[operator] = (["dense"] if name == head else []) + launches[operator, phase]
             ranks.append(records)
         evidence[phase] = dict(coordinates=coords, ranks=ranks)
     return evidence
 
 
-def run_workload(phases, gate_coords, ids, scope, labels, checks, forward, *, head=None):
-    expected = workload_evidence(phases, gate_coords, scope, labels, checks, head=head)
+def run_workload(phases, gate_coords, ids, scope, labels, launches, forward, *, head=None):
+    expected = workload_evidence(phases, gate_coords, scope, labels, launches, head=head)
     coverage, platforms = {}, set()
     for phase, proof in expected.items():
         coords = proof["coordinates"]
@@ -277,7 +271,7 @@ def matches_serving_scope(runtime, scope):
 
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
-               *, contract_raw=None):
+               *, contract_raw):
     from .kl_measurement import summarize_per_sequence_kl
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
     from .pact_campaign_probe import read_tensors
@@ -316,8 +310,12 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             phases = workload_phases(frontier, scope)
         head = kl_head_module(modules, plan)
         head_name = head[0] if head else None
-        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, labels,
-                                            priced["cell_launch_agreement"], forward, head=head_name)
+        image = spec["image"]
+        require(priced["inputs"]["image"] == image, "serving image differs from prices")
+        table, _, _ = require_campaign_runtime(scope.tessera_commit, scope.contract_sha256, scope.serving_source_sha256,
+                                               scope.runtime_image_digest, image=image, contract_raw=contract_raw)
+        launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head_name)
+        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, scope, labels, launches, forward, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
         head_dispatches = []
     for i,tokens in enumerate(ids):
@@ -330,9 +328,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                 for name, rec in row["records"].items():
                     key = owners[name]
                     require((name != head_name or rec.get("kind") == "dense")
-                            and all(scope.operators[key].launches[p] == (rec["symbol"],rec["decoder"])
-                                and priced["cell_launch_agreement"][key][p]["agreement"]["agrees"] is True
-                                and priced["cell_launch_agreement"][key][p]["platform"] == rec["platform"] for p in matches),
+                            and all(launches[key, p] == launch_identity(rec) for p in matches),
                             "KL dispatch differs from qualified phase")
             native += sum(len(row["records"]) for row in rows)
         path = output / f"window-{i}.npy"
@@ -340,9 +336,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         scores = call("logits",tokens=tokens,destination=str(path),teacher=ref)
         if not teacher:
             ranks = [{k: v[k] for k in ("rank", "dispatch")} for v in scores]
-            observed, substituted = kl_dispatch_counts(
-                ranks, head, len(tokens), scope, priced["cell_launch_agreement"],
-                image=priced["inputs"]["image"] if head else None, contract_raw=contract_raw)
+            observed, substituted = kl_dispatch_counts(ranks, head, len(tokens), scope, launches, image=image, table=table)
             native += observed
             fallback += substituted
             if head:

@@ -9,7 +9,7 @@ from tools.pact_runtime_scales import operative_scales
 def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False, m=None, cells=None):
     from tessera.serving import scheme
     from tessera.export_serving import PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung
-    from tessera.serving.contract import cell_executes, cell_matches_runtime
+    from tessera.serving.contract import cell_executes, cell_matches_runtime, cell_residency_modes
 
     route = next(r for r, family in PAYLOAD_FAMILY_BY_ROUTE.items() if family == op.family)
     regime = scheme.regime_of_m(scope.phases[phase].M if m is None else m)
@@ -27,7 +27,7 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured
                if c["platform"] == record["platform"] and (c["structure"], c["family"], c["regime"]) == (op.structure, op.family, regime)
                and cell_matches_runtime(c, image=image, execution_mode=scope.execution_mode,
                                         activation_contract=op.activation_contract)
-               and "TESSERA_SERVE_MODE=resident" in c.get("requires_serve_flags", ()) and not c.get("predicates")
+               and "resident" in cell_residency_modes(c) and not c.get("predicates")
                and cell_covers_rung(c, rung, definition)
                and ("@" not in fmt or c.get("activation_contract") == op.activation_contract)
                and pair in cell_executes(c, q256=rung, entry=definition)]

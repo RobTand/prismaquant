@@ -177,8 +177,8 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                     if planned:
                         require_launch_geometry(module, info, rec, m)
                     match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, spec["image"],
-                                             measured=bool(planned), m=m, cells=cells)
-                    if planned:
+                                             measured=not historical, m=m, cells=cells)
+                    if not historical:
                         require(match["agreement"]["agrees"] is True and not match["problems"],
                                 f"unqualified measured launch for {key}/{phase}")
                     require(existing.setdefault(phase, match) == match, f"cell qualification differs for {key}/{phase}")

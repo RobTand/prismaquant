@@ -25867,18 +25867,19 @@ PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and resi
 The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.
 Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
 Each row declares the PACT stage and mounts the checkout read-only at `/workspace`.
-The launcher checks the command against the stage and the checkout against the commit that Flux admitted.
+The launcher checks the stage command and its two path operands. It checks the checkout against the commit that Flux admitted.
 Capture jobs and Stage 1 use the capture image with `PYTHONPATH=/workspace`.
 `wire-shard` and `export-arm` mount the pinned Tessera producer source read-only at `/tessera-producer`.
-The launcher checks the full tree against the provisioned manifest and verifies the contract digest.
+The launcher checks the full tree against the provisioned manifest and verifies the contract digest. The provisioner uses the same full tree check, including bytecode files.
 It sets `PYTHONPATH=/workspace:/tessera-producer` for these jobs.
 Stage 2 and Stage 4 mount the pinned contract file read-only at `/run/prismaquant/tessera_runtime_contract.json`.
 They use the serving image's Python package and native extensions, with `PYTHONPATH=/workspace` and `TESSERA_SERVE_MODE=resident`.
 They check the file digest and require qualified cells for the exact image whose evidence admits them.
 For cells with a serving code stamp, they check the installed source digest and require a matching `/opt/tessera/commit` marker.
 Without a code stamp, they require the installed contract and `TESSERA_GIT` to match the tracked pin.
-Stage 2 checks the runtime identity before it publishes the receipt pin. Pricing and Stage 5 check the same identity against the priced image.
-Pricing and served validation use only launches from cells whose evidence admits them.
+Stage 2 checks the runtime identity and any serving image in the plan before it publishes the receipt pin.
+All current price runs require evidence from qualified cells for every measured launch.
+Gold and Stage 5 check saved launches against the pinned contract for the priced image.
 Stage 3 solves the caps in order in one process. The campaign invokes the mounted
 `tools.pact_runtime_*` commands for vLLM measurements, rank-local wire cuts, routed
 scale reductions and launch checks. Each adapter returns the SHA-256 of its complete request.
@@ -25909,7 +25910,7 @@ launches with those row counts on every rank. Stage 4 records the sampled
 head's dense dispatch kind in the workload evidence. It checks each
 full-vocabulary logits chunk against the sampled head launch for its rank and row count.
 For unmeasured row counts it checks the pinned Tessera cell.
-The served record includes those dispatches. Stage 5 repeats both checks.
+The served record includes those dispatches. Stage 5 repeats both checks with the same verified contract.
 
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins

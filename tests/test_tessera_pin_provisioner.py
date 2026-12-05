@@ -401,6 +401,22 @@ def test_a_tampered_cached_tree_is_not_reused(tmp_path, tessera_clone):
         "a cached tree whose bytes moved must be repaired, not reused"
 
 
+def test_provisioner_repairs_bytecode_to_the_strict_manifest(tmp_path, tessera_clone):
+    mod = _load()
+    clone, commit = tessera_clone
+    pins = tmp_path / "pins"
+    tree = mod.materialise(commit, clone, pins)
+    relative = Path("src/tessera/__pycache__/encode.cpython-312.pyc")
+    cached = tree / relative
+    cached.parent.mkdir()
+    cached.write_bytes(b"cached bytecode")
+    assert mod.verified_source(commit, pins) is None
+    report = {}
+    assert mod.materialise(commit, clone, pins, report) == tree
+    assert (Path(report["quarantined"]) / relative).read_bytes() == b"cached bytecode"
+    assert not cached.exists() and mod.source_manifest_holds(tree, commit, strict=True)
+
+
 def test_a_subpackage_the_build_excludes_is_not_expected_in_the_install(tmp_path, tessera_clone):
     """A digest over the whole source tree can never match a real install.
 

@@ -115,7 +115,7 @@ def write_source_manifest(target: Path, commit: str) -> None:
     excludes it by name; otherwise writing it would change the thing it
     records and no cached tree could ever verify.
     """
-    digest, count = tree_digest(target)
+    digest, count = tree_digest(target, strict=True)
     body = json.dumps({"commit": commit, "tree_sha256": digest,
                        "files": count}, indent=1)
     scratch = target / f".{MANIFEST}.writing"

@@ -13,7 +13,7 @@ from .select_validated_frontier import main as select_frontier, parse_tail_eta
 
 
 def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, window_count, *,
-                             head=None, token_count=None, scope=None, checks=None, image=None):
+                             head=None, token_count=None, scope=None, launches=None, image=None, table=None):
     from .pact_campaign_gold import kl_dispatch_counts
     from .pact_campaign_io import require
 
@@ -24,7 +24,7 @@ def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, w
         windows = (coverage or {}).get("kl_head", [])
         require(len(windows) == window_count, "incomplete KL head windows")
         for ranks in windows:
-            observed, _ = kl_dispatch_counts(ranks, head, token_count, scope, checks, image=image)
+            observed, _ = kl_dispatch_counts(ranks, head, token_count, scope, launches, image=image, table=table)
             native += observed
         wanted["kl_head"] = windows
     require(coverage == wanted
@@ -64,9 +64,10 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     if historical:
         require((image, contract_ref) == (replay_recipe["price"]["image"], replay_recipe["price"]["runtime_contract"]),
                 "different recorded runtime image or contract")
-    require_campaign_runtime(scope.tessera_commit, scope.contract_sha256, scope.serving_source_sha256,
-                             scope.runtime_image_digest, image=image, contract_raw=pinned_bytes(price_root, contract_ref),
-                             recorded_runtime=recorded_wave2c_runtime(replay_recipe) if historical else None)
+    table, _, _ = require_campaign_runtime(
+        scope.tessera_commit, scope.contract_sha256, scope.serving_source_sha256,
+        scope.runtime_image_digest, image=image, contract_raw=pinned_bytes(price_root, contract_ref),
+        recorded_runtime=recorded_wave2c_runtime(replay_recipe) if historical else None)
     receipt_root = pin(price_root, receipt_ref).path.parent
     evidence = read_pin(price_root, receipt_ref)["evidence"]
     teacher = read_pin(base, spec["teacher"])
@@ -134,14 +135,15 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             require(measured.keys() == roles.keys() and artifact["assignment_sha256"] == codec.sha256(measured),
                     f"{name}: served assignment differs")
             candidates = {m: measured[units[0]] for m, units in priced["members"].items()}
-            for key, op in scope.operators.items():
-                if op.family == "stock":
-                    continue
-                module, = op.modules
-                if module in fixed or candidates[module] == op.candidate(op.reference_rungs[0]):
-                    checks = priced["cell_launch_agreement"][key]
-                    require(all(checks[p]["agreement"]["agrees"] is True and not checks[p]["problems"] for p in scope.phases),
-                            f"{name}: missing qualified cell for {key}")
+            if historical:
+                for key, op in scope.operators.items():
+                    if op.family == "stock":
+                        continue
+                    module, = op.modules
+                    if module in fixed or candidates[module] == op.candidate(op.reference_rungs[0]):
+                        checks = priced["cell_launch_agreement"][key]
+                        require(all(checks[p]["agreement"]["agrees"] is True and not checks[p]["problems"] for p in scope.phases),
+                                f"{name}: missing qualified cell for {key}")
             if arm["kind"] == "uniform":
                 require(any(e["format_by_block"] == candidates and e["wire_bytes"] == artifact["wire_bytes"]
                             and e["resident_by_rank"] == resident for e in priced["uniform_endpoints"].values()),
@@ -160,7 +162,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                     and served["scope_digest"] == scope.digest() and served["assignment_sha256"] == artifact["assignment_sha256"],
                     f"{name}: receipt differs from the served arm")
         if not historical:
-            from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, workload_phases
+            from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, workload_launches, workload_phases
             from .pact_campaign_plan import deployed
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
             inputs = priced["inputs"]
@@ -181,14 +183,13 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 frontier = read_pin(stage3, case["frontier"])
                 require(frontier["receipt_sha256"] == receipt_ref["sha256"], f"{name}: different workload receipt")
                 phases = workload_phases(frontier, scope)
-            checks = priced["cell_launch_agreement"]
             head = kl_head_module(modules, plan)
-            expected = workload_evidence(phases, protocol["gate_phases"], scope, labels, checks,
-                                         head=head[0] if head else None)
+            head_name = head[0] if head else None
+            launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head_name)
+            expected = workload_evidence(phases, protocol["gate_phases"], scope, labels, launches, head=head_name)
             token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
             verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
-                                     token_count=token_count, scope=scope, checks=checks,
-                                     image=inputs["image"] if head else None)
+                                     token_count=token_count, scope=scope, launches=launches, image=image, table=table)
         if arm["kind"] == "uniform":
             assignment = read_pin(arm_dir, arm["assignment"])
             require(assignment.keys() == roles.keys(), f"{name}: control population differs")

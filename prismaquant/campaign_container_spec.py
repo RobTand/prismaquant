@@ -57,7 +57,9 @@ def pact_container_stage(spec, command):
     stage = spec.get("pact_stage")
     if "pact_stage" in spec:
         if (not isinstance(stage, str) or stage not in PACT_CONTAINER_STAGES
-                or len(command) != 6 or command[:4] != ["python3", "-m", PACT_MODULE, stage]):
+                or len(command) != 6 or command[:4] != ["python3", "-m", PACT_MODULE, stage]
+                or any(not isinstance(path, str) or not path.strip() or path.startswith("-") or "\x00" in path
+                       for path in command[4:])):
             raise RuntimeError("command differs from the declared PACT container stage")
         return stage
     if any(re.fullmatch(r"(?:prismaquant\.|.*/)?pact_campaign(?:\.py|_\w+)?|"

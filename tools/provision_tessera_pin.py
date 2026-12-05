@@ -289,7 +289,7 @@ def verified_source(commit: str, pins_root: Path) -> Path | None:
     against is not read-only.
     """
     target = pins_root / commit
-    return target if source_manifest_holds(target, commit) else None
+    return target if source_manifest_holds(target, commit, strict=True) else None
 
 
 def materialise(commit: str, clone: Path, pins_root: Path,
@@ -330,14 +330,14 @@ def materialise(commit: str, clone: Path, pins_root: Path,
     removed by name, which is a directory another box may be extracting into.
     """
     target = pins_root / commit
-    if source_manifest_holds(target, commit):
+    if verified_source(commit, pins_root):
         return target
 
     pins_root.mkdir(parents=True, exist_ok=True)
     with _PinsLock(pins_root, commit):
         # Re-checked under the lock: another box may have published it while
         # this one waited, and that tree is as good as one written here.
-        if source_manifest_holds(target, commit):
+        if verified_source(commit, pins_root):
             return target
 
         staging = Path(tempfile.mkdtemp(dir=pins_root,
@@ -353,7 +353,7 @@ def materialise(commit: str, clone: Path, pins_root: Path,
             _write_manifest(fresh, commit)
 
             if target.exists():
-                if tree_digest(target)[0] == tree_digest(fresh)[0]:
+                if tree_digest(target, strict=True) == tree_digest(fresh, strict=True):
                     # Already the commit, only unattested.  Attest in place.
                     _write_manifest(target, commit)
                     if report is not None:
@@ -632,7 +632,7 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(build, ignore_errors=True)
 
     # And proved rather than argued: the tree still answers its own manifest.
-    report["source_intact_after_install"] = source_manifest_holds(source, commit)
+    report["source_intact_after_install"] = verified_source(commit, args.pins_root) == source
 
     after, after_absent = installed_identity(args.python, unshipped)
     report["installed_after"] = after

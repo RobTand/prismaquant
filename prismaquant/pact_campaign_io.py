@@ -289,9 +289,9 @@ def qualified_image(plan, image, *, contract=None):
     if source["image"] == image or (image_id and image.endswith("@" + image_id)):
         return cells
     vllm, build = source.get("vllm"), source.get("kernel_build")
-    images = {runtime["image"] for runtime in (cell["runtime"] for cell in admitted)
-              if vllm and runtime.get("vllm") == vllm and (build is None or runtime.get("kernel_build") == build)}
-    require(images == {image}, mismatch)
+    matching = [cell for cell in admitted if vllm and cell["runtime"].get("vllm") == vllm
+                and (build is None or cell["runtime"].get("kernel_build") == build)]
+    require(len(matching) == len(cells) and all(c["runtime"]["image"] == image for c in matching), mismatch)
     return cells
 
 

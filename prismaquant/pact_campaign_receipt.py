@@ -156,6 +156,9 @@ def assemble_stage2(spec, base, output):
         evidence[key] = bound
         return raw
     plan = read_pin(base,spec["plan_inputs"])
+    plan_image = ((plan.get("environment") or {}).get("serving") or {}).get("image")
+    image = spec.get("image")
+    require(plan_image is None or image in (None, plan_image), "join image differs from the Stage 2 plan")
     topo = read_pin(base,spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Stage 2 topology")
     blocks = {b["module"]:b for b in topo["blocks"]}
@@ -334,7 +337,7 @@ def assemble_stage2(spec, base, output):
     scope = expected | measured
     parsed=ComminglingScope.parse(scope)
     require_campaign_runtime(parsed.tessera_commit, parsed.contract_sha256, parsed.serving_source_sha256,
-                             parsed.runtime_image_digest, image=spec.get("image"))
+                             parsed.runtime_image_digest, image=plan_image or image)
     evidence["resident_tensors"]=write(output,"backings.json",codec.encoded(dict(scope_sha256=parsed.digest(),
                                      modules={k:v["modules"] for k,v in operators.items()},backings=backings)))
     def pooled(cases):
