@@ -68,6 +68,57 @@ def _verified_policy():
                 max_buffer_bytes=1024**2, max_scratch_bytes=1024**2)
 
 
+@pytest.mark.parametrize('case', ['dense', 'routed', 'max', 'gram', 'inputs'])
+def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path, case):
+    from prismaquant.activation_cache_io import write_activation_cache_entry
+
+    source = tmp_path/'source'
+    source.mkdir()
+    (source/'config.json').write_text('{}')
+    (source/'model.safetensors').write_bytes(b'fixture')
+    name = 'lm_head' if case == 'dense' else 'model.layers.0.mlp.experts.3.down_proj'
+    maximum = 7.0 if case == 'max' else 0.0
+    x = torch.empty((0, 1 if case == 'inputs' else 2))
+    h = torch.eye(2) if case == 'gram' else torch.zeros(2, 2)
+    census = dict(model=str(source), counts={name:0}, max_abs={name:maximum}, unit_shapes={name:[4,2]},
+                  layer_stride=1, anchor_groups={'u:'+name:[name]}, **canonical_fields())
+    path = tmp_path/'census.json'
+    path.write_text(json.dumps(census))
+    capture_id = identity(path, {'fit_ids_sha256':'draw'}, 2)
+    if case != 'dense':
+        capture_id['unrouted_experts'] = [name]
+    root = tmp_path/'capture'
+    publish = lambda: cc.publish_capture(root, census_path=path, identity=capture_id,
+        acts={name:x}, hessians={name:h}, counts=census['counts'], maxima=census['max_abs'])
+    manifest = root/'capture_manifest.json'
+    if case == 'routed':
+        assert publish()['path'] == str(manifest)
+    else:
+        reason = {'dense':'declared unrouted expert', 'inputs':'tensor geometry'}.get(case, 'nonzero statistics')
+        with pytest.raises(RuntimeError, match=reason):
+            publish()
+        assert not manifest.exists()
+        if case == 'dense':
+            with pytest.raises(RuntimeError, match='invalid unrouted expert scope'):
+                cc.validate_capture_contract(dict(schema=cc.SCHEMA, status='complete',
+                    identity=capture_id | dict(unrouted_experts=[name]), entries={name:{}}))
+        # Simulate an older writer that stored the invalid tensors with valid file hashes.
+        file = write_activation_cache_entry(root/'inputs', name, x, source=cc.SOURCE,
+                                            hessian=h, count=0, max_abs=maximum)
+        manifest.write_text(json.dumps(dict(schema=cc.SCHEMA, status='complete', identity=capture_id,
+            entries={name:dict(path=str(file.relative_to(root)), sha256=cc.sha256(file))})))
+    for policy in (None, _verified_policy()):
+        load = lambda: cc.prefetch_capture(manifest, expected_identity=capture_id, census=census,
+            names=[name], device='cpu', expected_sha256=cc.sha256(manifest), verified_load_policy=policy)
+        if case == 'routed':
+            (acts, hessians, counts, maxima), _ = load()
+            assert counts == {name:0} and maxima == {name:0.}
+            assert torch.equal(acts[name], x) and torch.equal(hessians[name], h)
+        else:
+            with pytest.raises(RuntimeError, match=reason):
+                load()
+
+
 @pytest.mark.parametrize('value', [None, '', '1', 'true', '00'])
 def test_dev_metadata_drift_uses_stored_capture_without_rehash(capture, monkeypatch, capsys, value):
     root, _path, census, capture_id, acts, hessians, record = capture

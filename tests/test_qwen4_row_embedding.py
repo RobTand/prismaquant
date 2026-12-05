@@ -1,5 +1,6 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 import torch
@@ -38,6 +39,44 @@ def test_requested_rows_cross_shards_and_restore_order(tmp_path, monkeypatch, pa
     save_file({"shard_0": table[:2] + 1}, z)
     with pytest.raises(RuntimeError, match="shard changed"):
         embedding(torch.tensor([0]))
+
+
+def test_parallel_submission_failure_drains_started_shard(tmp_path, monkeypatch):
+    from prismaquant import row_embedding
+
+    parts = [(tmp_path / name, "weight") for name in ("a", "b")]
+    for i, (path, key) in enumerate(parts):
+        save_file({key: torch.full((2, 4), float(i))}, path)
+    embedding = RowEmbedding((4, 4), parts, device="cpu", dtype=torch.float32)
+    ids = torch.tensor([1, 3, 1])
+    started, release = Event(), Event()
+    futures = []
+    wait = row_embedding.wait
+
+    def drain(pending):
+        assert list(pending) == futures and all(job.running() for job in futures)
+        release.set()
+        return wait(pending)
+
+    def read(fn, args):
+        started.set()
+        assert release.wait(20)
+        return fn(*args)
+
+    monkeypatch.setattr(row_embedding, "wait", drain)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        def submit(fn, *args):
+            if futures:
+                assert started.wait(20)
+                raise RuntimeError("shard submission failed")
+            futures.append(pool.submit(read, fn, args))
+            return futures[-1]
+        try:
+            with pytest.raises(RuntimeError, match="shard submission failed"):
+                embedding(ids, submit_read=submit)
+            assert len(futures) == 1 and futures[0].done() and futures[0].exception() is None
+        finally:
+            release.set()
 
 
 def test_replica_binding_rejects_wrong_bytes_and_stale_files(tmp_path):

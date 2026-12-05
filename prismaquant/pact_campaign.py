@@ -302,14 +302,19 @@ def main(argv=None):
             if output.exists() or output.is_symlink():
                 raise ValueError(f"output exists at {output}")
             staged.rename(output)
-            if args.stage == "capture-hessians":
+            try:
+                parent_fd = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
                 try:
+                    os.fsync(parent_fd)
+                finally:
+                    os.close(parent_fd)
+                if args.stage == "capture-hessians":
                     from .tessera_calibration_cache import open_hessian_reference
                     with open_hessian_reference(output.resolve() / "hessian_capture.references.json"):
                         pass
-                except BaseException:
-                    output.rename(staged)
-                    raise
+            except BaseException:
+                output.rename(staged)
+                raise
     except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
         parser.exit(2, f"{parser.prog}: {exc}\n")
 

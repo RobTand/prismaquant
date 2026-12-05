@@ -1718,7 +1718,12 @@ class _CaptureSourceSlice:
         return self.reader._read_tensor(self.value.__getitem__, index, sliced=index is not Ellipsis)
 
 
-def _validate_tensors(name, payload, census, max_rows, *, check_finite=True):
+def require_zero_capture_statistics(name, count, maximum, inputs, hessian):
+    if count == 0 and (maximum != 0.0 or inputs.shape != (0, hessian.shape[1]) or hessian.any().item()):
+        raise RuntimeError(f'{name}: unrouted calibration capture has nonzero statistics')
+
+
+def _validate_tensors(name, payload, census, max_rows, *, check_finite=True, metadata_only=False):
     import torch
     columns = int(census['unit_shapes'][name][1])
     count = census['counts'][name]
@@ -1734,10 +1739,10 @@ def _validate_tensors(name, payload, census, max_rows, *, check_finite=True):
             not isinstance(h, torch.Tensor) or h.dtype != torch.float32 or
             list(h.shape) != [columns, columns]):
         raise RuntimeError(f'{name}: calibration capture tensor geometry or precision changed')
-    if count == 0 and (payload['max_abs'] != 0.0 or h.count_nonzero().item()):
-        raise RuntimeError(f'{name}: unrouted calibration capture has nonzero statistics')
-    if check_finite and (not torch.isfinite(x).all() or not torch.isfinite(h).all()):
-        raise RuntimeError(f'{name}: calibration capture contains nonfinite tensors')
+    if not metadata_only:
+        require_zero_capture_statistics(name, count, payload['max_abs'], x, h)
+        if check_finite and (not torch.isfinite(x).all() or not torch.isfinite(h).all()):
+            raise RuntimeError(f'{name}: calibration capture contains nonfinite tensors')
     return x, h
 
 
@@ -1835,7 +1840,7 @@ def _verified_capture_entry(path, name, *, expected_sha256, census, max_rows,
         if (not isinstance(payload, dict) or set(payload) !=
                 {'inputs', 'hessian', 'name', 'source', 'count', 'max_abs'}):
             raise RuntimeError(f'{name}: verified capture payload has unexpected owners')
-        x, h = _validate_tensors(name, payload, census, max_rows, check_finite=False)
+        x, h = _validate_tensors(name, payload, census, max_rows, check_finite=False, metadata_only=not check_finite)
         if not x.is_contiguous() or not h.is_contiguous():
             raise RuntimeError(f'{name}: verified capture requires contiguous canonical tensors')
         if check_finite:
@@ -1930,6 +1935,23 @@ def _require_verified_entry(path, name, record, verified):
         raise RuntimeError(f'{name}: capture entry changed since its writer or quantum verified it')
 
 
+def _unrouted_experts(identity):
+    declared = identity.get('unrouted_experts', ())
+    if (not isinstance(declared, (list, tuple)) or any(not isinstance(name, str) or
+            not name.rpartition('.')[0].rpartition('.')[2].isdecimal() for name in declared) or
+            list(declared) != sorted(set(declared)) or not set(declared) <= set(identity['units'])):
+        raise RuntimeError('invalid unrouted expert scope in calibration capture')
+    return set(declared)
+
+
+def _require_capture_counts(counts, identity, names):
+    declared = _unrouted_experts(identity)
+    for name in names:
+        count = counts[name]
+        if type(count) is not int or count < 0 or (count == 0) != (name in declared):
+            raise RuntimeError(f'{name}: zero-count calibration capture requires a declared unrouted expert')
+
+
 def _capture_scope_names(census, identity):
     """Validate complete coverage of the explicitly requested census units."""
     names = sorted(identity['units'])
@@ -1945,6 +1967,7 @@ def _capture_scope_names(census, identity):
                 raise RuntimeError(f'{name}: capture unit shape differs from census')
     else:
         raise RuntimeError('calibration capture unit scope is invalid')
+    _require_capture_counts(census['counts'], identity, names)
     return names
 
 
@@ -2011,7 +2034,7 @@ def publish_capture(root, *, census_path, identity, acts=None, hessians=None,
             if record.get('path') != str(expected_path):
                 raise RuntimeError(f'{name}: capture file is outside its canonical location')
             path = root/expected_path
-            if verified is not None and name in verified:
+            if verified is not None and name in verified and census['counts'][name] > 0:
                 # Nothing is read, so there are no pages to release.
                 _require_verified_entry(path, name, record, verified[name])
                 loaded_verified = True
@@ -2339,6 +2362,7 @@ def validate_capture_contract(manifest):
             not identity.get('source_files') or not identity.get('units') or
             set(manifest.get('entries',{})) != set(identity['units'])):
         raise RuntimeError('canonical capture runtime, source or completeness is invalid')
+    _unrouted_experts(identity)
     return manifest
 
 
@@ -2349,6 +2373,10 @@ def open_hessian_reference(path):
     only metadata; every mapping value access authenticates one existing input
     file and its committed H. The caller must close this owner.
     """
+    def validate(reference):
+        identity = validate_capture_contract(reference.canonical_manifest())['identity']
+        _require_capture_counts(reference.counts, identity, identity['units'])
+
     try:
         from tessera.hessian_capture import ReferenceHessians
     except ImportError as error:
@@ -2373,10 +2401,10 @@ def open_hessian_reference(path):
                     if (reference.document_sha256 != child['sha256'] or
                             reference.binding() != child['binding']):
                         raise RuntimeError('Hessian collection child changed during capture validation')
-                    validate_capture_contract(reference.canonical_manifest())
+                    validate(reference)
             owner.require_current()
         else:
-            validate_capture_contract(owner.canonical_manifest())
+            validate(owner)
         return owner
     except BaseException:
         owner.close()
@@ -2679,6 +2707,7 @@ def prefetch_capture(path, *, expected_identity=None, census, names, device,
         where=str(path),
         refusal=lambda: RuntimeError('calibration capture identity, completeness or scope mismatch'))
     expected_identity = stored_identity
+    _require_capture_counts(census['counts'], stored_identity, names)
     if metadata_owner is None:
         execution = _load_execution(verified_load_policy, stored_identity, load_execution)
     if execution is not None:

@@ -71,9 +71,13 @@ class RowEmbedding(nn.Module):
                 if file_stat_signature(os.fstat(fd)) != signature:
                     raise RuntimeError(f"embedding shard changed during lookup: {path}")
         if len(reads) > 1 and submit_read is not None:
-            jobs = [submit_read(read_shard, *binding, requests) for binding, requests in reads.items()]
-            wait(jobs)
-            for job in jobs:
+            submitted = []
+            try:
+                for binding, requests in reads.items():
+                    submitted.append(submit_read(read_shard, *binding, requests))
+            finally:
+                wait(submitted)
+            for job in submitted:
                 job.result()
         else:
             for binding, requests in reads.items():
