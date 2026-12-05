@@ -328,10 +328,75 @@ def _stage1_route_at(trace, sequence):
     return trace["topk_ids"][sequence], trace["topk_weights"][sequence] if "topk_weights" in trace else None
 
 
+def _stage1_saved_activations(config, first_layer, tokens):
+    depth = config.num_hidden_layers - first_layer
+    if depth <= 0:
+        return 0
+    hidden = config.hidden_size
+    heads = getattr(config, "num_attention_heads", 0)
+    head_dim = getattr(config, "head_dim", None) or hidden // max(heads, 1)
+    layer_types = getattr(config, "layer_types", ()) or ()
+    linear = layer_types[first_layer:config.num_hidden_layers].count("linear_attention")
+
+    # Frozen blocks still save residual, norm, gate, and routed expert activations.
+    mlp = (getattr(config, "intermediate_size", 0) or 0) + (getattr(config, "shared_expert_intermediate_size", 0) or 0)
+    routed = getattr(config, "num_experts_per_tok", 0) or 0
+    moe = getattr(config, "moe_intermediate_size", 0) or 0
+    experts = getattr(config, "num_experts", 0) or 0
+    block = depth * tokens * (4 * hidden + 4 * mlp + routed * (hidden + 4 * moe + 4) + 2 * experts)
+    # Eager attention keeps Q/K/V, gate rows and both softmax dtypes.
+    attention = (depth - linear) * heads * tokens * (8 * head_dim + 2 * tokens)
+    if linear:
+        # Charge the eager delta rule's padded rows, triangular work, and recurrent states.
+        chunk = 64
+        chunks = (tokens + chunk - 1) // chunk
+        key, value = config.linear_key_head_dim, config.linear_value_head_dim
+        attention += linear * config.linear_num_value_heads * chunks * (
+            chunk * (12 * (key + value) + 8 * chunk) + 2 * key * value)
+    # Qwen4 saves two BF16 rows and an FP32 norm row per hyper-connection.
+    # Charge both residuals per decoder layer and the mixer before the output head.
+    branches = getattr(config, "hc_count", 0)
+    hyper = (2 * depth + 1) * tokens * branches * (2 * hidden + 4)
+    hyper += (2 * depth + 1) * tokens * getattr(config, "hc_lowrank", 0)
+    return 4 * (block + attention + hyper)
+
+
+def _reserve_stage1(guard, rosters, weights_by_shard, fixed, model, fit, dense, stacks, traces):
+    from tessera.alphabet import BF16_GRID
+    from .memory_management import reserve_allocation
+
+    # Reach validation may construct two FP64 copies of the finite BF16 alphabet.
+    sigma_bytes = 16 * len(set(BF16_GRID.values)) + 8
+    resident = decode_peak = score_scratch = width = 0
+    for (_, block, _, formats), weights in zip(rosters, weights_by_shard, strict=True):
+        render_bytes = sum(w.numel() * w.element_size() for w in weights.values()) * len(formats)
+        weight_scratch = 32 * max(w.numel() for w in weights.values())
+        decode_scratch = max(weight_scratch, sigma_bytes) if fit.device.type == "cpu" else weight_scratch
+        decode_peak = max(decode_peak, resident + render_bytes + decode_scratch)
+        if block["module"] not in fixed:
+            resident += render_bytes
+            score_scratch = max(score_scratch, weight_scratch)
+            width = max(width, max(max(w.shape) for w in weights.values()))
+
+    scoring_peak = 0
+    if resident:
+        config = getattr(model.config, "text_config", model.config)
+        first = min(b.get("layer_index", 0) for _, b, _, _ in rosters if b["module"] not in fixed)
+        tapped = sum(module.out_features for module in dense.values()) + sum(
+            traces[layer]["topk_ids"].shape[-1] * sum(getattr(module, parent).shape[-2] for parent in groups)
+            for module, groups, layer in stacks.values())
+        tokens = fit.shape[1]
+        # Reserve logits, eight FP32 Fisher buffers, and projection rows and cotangents.
+        scoring_peak = resident + score_scratch + 4 * tokens * (9 * config.vocab_size + 8 * width + tapped + 4)
+        scoring_peak += _stage1_saved_activations(config, first, tokens)
+    reserve_allocation(guard.check, "Stage 1 renders and scoring workspace",
+                       cpu_bytes=sigma_bytes if fit.device.type != "cpu" else 0,
+                       device_bytes=max(decode_peak, scoring_peak))
+
+
 def stage1(spec, base, output, *, device="cuda"):
     require_spark_host()
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
-    from .memory_management import reserve_allocation
     from .pact_campaign_wire import scored_wires
     from .tensor_digests import token_ids_int32_sha256
 
@@ -380,20 +445,7 @@ def stage1(spec, base, output, *, device="cuda"):
     packed = [(module, groups, partial(_stage1_route_at, traces[layer])) for module, groups, layer in stacks.values()]
     bundled = "shards" in spec
     if bundled:
-        resident_bytes = sum(w.numel() * w.element_size() * len(formats)
-                             for (_, _, _, formats), weights in zip(rosters, weights_by_shard, strict=True)
-                             for w in weights.values())
-        # Allow one weight's decode or FP32 scoring scratch at a time.
-        scratch_bytes = 32 * max(w.numel() for weights in weights_by_shard for w in weights.values())
-        if dense or packed:
-            vocab = getattr(model.config, "text_config", model.config).vocab_size
-            width = max(max(w.shape) for weights in weights_by_shard for w in weights.values())
-            tapped = sum(module.out_features for module in dense.values()) + sum(
-                traces[layer]["topk_ids"].shape[-1] * sum(getattr(module, parent).shape[-2] for parent in groups)
-                for module, groups, layer in stacks.values())
-            # Reserve logits, up to eight FP32 Fisher buffers, and projection rows and cotangents.
-            scratch_bytes += 4 * fit.shape[1] * (9 * vocab + 8 * width + tapped + 4)
-        reserve_allocation(guard.check, "Stage 1 renders and scoring workspace", device_bytes=resident_bytes + scratch_bytes)
+        _reserve_stage1(guard, rosters, weights_by_shard, fixed, model, fit, dense, stacks, traces)
 
     scored, renders, menus = [], {}, {}
     for (sub_spec, block, members, formats), weights in zip(rosters, weights_by_shard, strict=True):

@@ -3254,10 +3254,12 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     assert allocator_state["set_calls"] == [(0, pytest.approx(expected_device / gb10_total))]
 
 
-@pytest.mark.parametrize("width", [2, "omitted", None, 0, -1, True, "2"])
-def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width):
-    model, work = tmp_path / "model", tmp_path / "work"
+@pytest.mark.parametrize("width, wires", [(2, mode) for mode in ("local", "symlink", "absolute")]
+                         + [(width, "local") for width in ("omitted", None, 0, -1, True, "2")])
+def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
+    model, work, external = (tmp_path / name for name in ("model", "work", "external"))
     model.mkdir()
+    work.mkdir()
     dense, moe, fixed, head = "model.layers.0.dense", "model.layers.2.experts", "model.layers.1.fixed", "lm_head"
     expert_units = {f"{moe}.{i}.{role}": dict(expert=i) for i in range(2) for role in ("gate", "up")}
     blocks = [dict(module=dense, layer_index=0, members=[dense]), dict(module=moe, layer_index=2, members=list(expert_units))]
@@ -3268,12 +3270,17 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width):
     bounds = [(dense, 0, 1), (moe, 0, 2), (moe, 2, 4), (head, 0, 1), (fixed, 0, 1)]
     parts = []
     for block, start, end in bounds:
-        root = work / f"wire-{block}-{start}-{end}"
+        entry = work / f"wire-{block}-{start}-{end}"
+        root = entry if wires == "local" else external / entry.name
         identity = dict(block=block, start=start, end=end)
         ref = write(root, "wire-shard.json", codec.encoded(dict(inputs=identity)))
-        write(root, "wire-shard.pin.json", codec.encoded(ref))
-        parts.append(identity | dict(wire_shard=ref | dict(path=str(root / ref["path"]))))
-    out = tmp_path / "jobs"
+        absolute = ref | dict(path=str(root / ref["path"]))
+        write(entry if wires == "absolute" else root, "wire-shard.pin.json",
+              codec.encoded(absolute if wires == "absolute" else ref))
+        if wires == "symlink":
+            entry.symlink_to(root, target_is_directory=True)
+        parts.append(identity | dict(wire_shard=absolute))
+    out = (tmp_path if wires == "local" else external) / "jobs"
     spec = dict(stage="stage1", image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement={},
                 work_dir=str(work), experts_per_shard=1)
     if width != "omitted":
@@ -3292,14 +3299,15 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width):
         return
     assert [p["shards"] for p in payloads] == [[parts[0], parts[4]], parts[1:4]]
     assert [row["name"] for row in rows] == ["b2-chunk-0-l0-1", "b2-chunk-1-l2-3"]
+    result = work / "b2-bundles"
+    expected = {work: True, result: False} | ({external: True} if wires != "local" else {})
     for row, payload in zip(rows, payloads, strict=True):
         assert not payload.keys() & {"block", "start", "end", "wire_shard"}
         mounts = campaign_json(row["argv"][4].encode())["container"]["mounts"]
-        result = work / "b2-bundles"
         assert row["argv"][-1] == str(result / row["name"])
-        assert [m for m in mounts if Path(m["target"]).is_relative_to(work)] == [
-            dict(source=str(work), target=str(work), readonly=True),
-            dict(source=str(result), target=str(result), readonly=False)]
+        assert {Path(m["target"]): m for m in mounts if Path(m["target"]).is_relative_to(work)
+                or Path(m["target"]).is_relative_to(external)} == {
+                    path: dict(source=str(path), target=str(path), readonly=ro) for path, ro in expected.items()}
 
 
 @pytest.fixture
@@ -3326,11 +3334,9 @@ def stage1_bundle(tmp_path, monkeypatch, put):
                     out[mask] = gate + up
             return x + out * weights
 
-    ids = torch.tensor([[0, 1, 0], [2, 4, 6]])
-    forwards = []
-
+    ids, forwards = torch.tensor([[0, 1, 0], [2, 4, 6]]), []
     class Teacher(torch.nn.Module):
-        config = SimpleNamespace(vocab_size=4096)
+        config = SimpleNamespace(vocab_size=4096, hidden_size=32, num_hidden_layers=2)
         def __init__(self):
             super().__init__()
             self.emb = torch.nn.Embedding(8, 32, dtype=torch.bfloat16)
@@ -3358,39 +3364,36 @@ def stage1_bundle(tmp_path, monkeypatch, put):
     dense, fixed = "layers.0.dense", "layers.1.fixed"
     blocks = [dict(module=dense, layer_index=0, members=[dense], candidate_formats=[[f, f] for f in menus])]
     stacks, units, bounds = {}, {}, [(dense, 0, 1)]
-    for i in range(2):
-        name = f"layers.{i}.experts"
+    for i, name in enumerate(("layers.0.experts", "layers.1.experts")):
         members = [f"{name}.{e}.{r}" for e in range(2) for r in ("gate", "up")]
         units.update({member: dict(expert=j // 2) for j, member in enumerate(members)})
         stacks[name] = dict(layer=i)
         blocks.append(dict(module=name, layer_index=i, members=members, candidate_formats=[[f, f] for f in menus[:3]]))
         bounds.extend([(name, 0, 2), (name, 2, 4)])
-    bounds.append((fixed, 0, 1))
     topo = dict(blocks=blocks, fixed_wire_manifest={fixed: menus[0]})
     topo_ref = put("topology.json", topo)
     plan = dict(topology_sha256=topo_ref["sha256"], fixed_members={fixed: [fixed]}, stacks=stacks,
                 expert_units=units, source_keys={n: n + ".weight" for n in (dense, fixed)})
     save_file(dict(input_ids=ids), tmp_path / "ids")
-    save_file(probe.capture_routes(model, {i: layer["experts"] for i, layer in enumerate(model.layers)},
+    save_file(probe.capture_routes(model, dict(enumerate(layer["experts"] for layer in model.layers)),
                                    {"fit": ids}), tmp_path / "routes")
-    source = {"teacher": "a" * 64}
-    spec = dict(plan_inputs=put("plan.json", plan), topology=topo_ref, fit_ids=file_pin(tmp_path / "ids"),
-                gate_ids=file_pin(tmp_path / "ids"), source_files=put("source.json", source), image=QWEN4_IMAGE,
-                capture_image=QWEN4_IMAGE, hessian_reference=put("hessian.json", {}), k_probes=2, seed_base=5774,
+    source, ids_pin = {"teacher": "a" * 64}, file_pin(tmp_path / "ids")
+    spec = dict(plan_inputs=put("plan.json", plan), topology=topo_ref, fit_ids=ids_pin, gate_ids=ids_pin,
+                source_files=put("source.json", source), image=QWEN4_IMAGE, capture_image=QWEN4_IMAGE,
+                hessian_reference=put("hessian.json", {}), k_probes=2, seed_base=5774,
                 routing_traces=file_pin(tmp_path / "routes"), calibration=put("calibration.json",
                     dict(fit_ids_sha256=token_ids_int32_sha256(ids), fit_tokens=ids.numel())))
     spec["route_capture"] = put("route_capture.json", dict(inputs=spec.copy(), routing_traces=spec["routing_traces"]))
     parts = []
     with fixture_build():
-        for j, (name, start, end) in enumerate(bounds):
+        for j, (name, start, end) in enumerate([*bounds, (fixed, 0, 1)]):
             item = dict(block=name, start=start, end=end)
             block, members, formats = shard_roster(plan, topo, spec | item)
             weights, _, packed = probe.block_projections(plan, block, members, dict(model.named_modules()), profile)
             catalog = {}
             for fmt in formats:
                 family, rung = fmt.split("@")[0].split("_R")
-                grid = get_tessera_family(family).payload_grid()
-                q256 = int(rung)
+                grid, q256 = get_tessera_family(family).payload_grid(), int(rung)
                 recipe = served_recipe(grid, q256, "routed_moe" if packed else "dense")
                 catalog[fmt] = {}
                 for k, (unit, w) in enumerate(weights.items()):
@@ -3404,17 +3407,14 @@ def stage1_bundle(tmp_path, monkeypatch, put):
                         source_wire_sha256=ref["sha256"], blob_bytes=ref["byte_count"], identity=dict(source=tensor_identity(w)))
             parts.append(item | dict(wire_shard=put(f"wire-{j}/manifest.json", dict(inputs=spec | item, catalog=catalog))))
 
-    cgroup = tmp_path / "cgroup"
-    cgroup.mkdir()
-    (cgroup / "memory.max").write_text(str(16 << 30))
-    (cgroup / "memory.current").write_text("0")
-    (cgroup / "memory.stat").write_text("anon 0\nfile 0\nshmem 0\nfile_dirty 0\nfile_writeback 0\n")
-    membership = tmp_path / "membership"
-    membership.write_text("0::/\n")
+    for name, value in {"memory.max": str(16 << 30), "memory.current": "0",
+                        "memory.stat": "anon 0\nfile 0\nshmem 0\nfile_dirty 0\nfile_writeback 0\n",
+                        "membership": "0::/\n"}.items():
+        (tmp_path / name).write_text(value)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
     monkeypatch.setattr(memory, "_host_memory_info", lambda: (32 << 30, 32 << 30))
     def guard(budget):
-        return memory.CaptureMemoryGuard("cpu", cgroup_root=cgroup, membership=membership, device_bytes=budget)
+        return memory.CaptureMemoryGuard("cpu", cgroup_root=tmp_path, membership=tmp_path / "membership", device_bytes=budget)
     loads, snapshots = [], []
     def teacher(*args, device, resource_check):
         loads.append(resource_check("fixture teacher"))
@@ -3425,7 +3425,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
         return original_snapshot(*args)
     monkeypatch.setattr(probe, "require_spark_host", lambda: None)
     monkeypatch.setattr(probe, "native_teacher", teacher)
-    monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(1 << 20))
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
     monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
     return SimpleNamespace(spec=spec, parts=parts, guard=guard, loads=loads, snapshots=snapshots,
                            forwards=forwards, stage=probe.stage1, model=model)
@@ -3495,8 +3495,8 @@ def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monke
         with pytest.raises(ValueError, match=message):
             run.stage(spec | change, tmp_path, out, device="cpu")
     assert not run.loads
-    # The 256 KiB envelope fits the 90 KiB decode peak and three 48 KiB FP32 logits-sized tensors.
-    monkeypatch.setattr(pact_campaign_probe, "campaign_capture_guard", lambda device: run.guard(256 << 10))
+    monkeypatch.setattr(run.model.config, "vocab_size", 32768)
+    monkeypatch.setattr(pact_campaign_probe, "campaign_capture_guard", lambda device: run.guard(1280 << 10))
     monkeypatch.setattr(pact_campaign_wire, "scored_wires", lambda *args: pytest.fail("decoded before admission"))
     with pytest.raises(RuntimeError, match="capture device memory refusal"):
         run.stage(spec, tmp_path, out, device="cpu")

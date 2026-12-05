@@ -4,8 +4,8 @@ from itertools import groupby
 from pathlib import Path
 import re
 
-from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_SERVING_STAGES
-from .campaign_container_spec import pact_container_environment, pact_tessera_mount
+from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_PROTECTED_TARGETS, PACT_SERVING_STAGES
+from .campaign_container_spec import mount_paths_overlap, pact_container_environment, pact_tessera_mount
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
@@ -221,7 +221,12 @@ def jobs(spec, base, output, published):
     def add(name, inputs, ranks):
         require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
         directories = {published.resolve()}
-        payload = job_pins(common | inputs, base, directories=directories)
+        fields = common | inputs
+        wires = set()
+        shards = fields.pop("shards") if bundled else None
+        payload = job_pins(fields, base, directories=directories)
+        if bundled:
+            payload["shards"] = job_pins(shards, base, directories=wires)
         job = write(output, f"{name}.json", codec.encoded(payload))
         mounts = {}
         def mount(source, target, readonly=True):
@@ -252,8 +257,20 @@ def jobs(spec, base, output, published):
             writable.add(Path(payload["source_digest_cache"]))
         if bundled:
             mount(root, root)
-            directories = {path for path in directories if not path.is_relative_to(root)
-                           or any(path.is_relative_to(directory) for directory in writable)}
+            external = {path for path in wires if not path.is_relative_to(root)}
+            resolved_writable = {path.resolve() for path in writable}
+            require(not any(mount_paths_overlap(path, target) for path in wires for target in resolved_writable)
+                    and not any(root.is_relative_to(path) for path in external),
+                    "wire shard overlaps a writable directory or the work directory")
+            blocked = (*PACT_PROTECTED_TARGETS, *resolved_writable, root, Path(checkout["source"]))
+            parents = Counter(path.parent for path in external)
+            # Promote siblings within one producer tree only when its root can be bound safely.
+            roots = {parent for parent, count in parents.items() if count > 1
+                     and not any(mount_paths_overlap(parent, path) for path in blocked)}
+            directories = roots | {path for path in directories | external
+                                   if not any(path.is_relative_to(parent) for parent in roots)
+                                   and (not path.is_relative_to(root)
+                                        or any(path.is_relative_to(directory) for directory in writable))}
         for path in sorted(directories - {root}):
             if str(path) not in mounts:
                 mount(path, path)
