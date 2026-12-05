@@ -83,20 +83,31 @@ def row_matches_kl_scope(row, scope, evidence=None):
                     for key, value in scope.items()))
 
 
-def require_common_kl_input_binding(rows):
+def require_common_kl_input_binding(rows, *, expected_draw=None, expected_scope=None):
     common = None
     digests = {}
     for inputs in rows:
+        if expected_draw is not None and not (isinstance(expected_draw, str) and expected_draw):
+            raise ValueError("Frontier row lacks a source and render binding for its calibration draw. Remeasure KL.")
         if (not isinstance(inputs, Mapping) or not isinstance(inputs.get("source_binding"), Mapping)
                 or not is_sha256hex(inputs.get("cache_sha256"))
                 or not isinstance(inputs.get("render_files"), list)):
             raise ValueError("Frontier row lacks a source and render binding. Remeasure KL.")
-        binding = inputs["source_binding"], inputs["cache_sha256"]
+        draw = inputs.get("draw_digest")
+        scope = inputs.get("kl_scope")
+        if not isinstance(draw, str) or not draw or scope not in ("full_sequence", "last_token"):
+            raise ValueError("Frontier row lacks a calibration draw and KL scope binding. Remeasure KL.")
+        if expected_draw is not None and draw != expected_draw:
+            raise ValueError("Frontier row lacks a source and render binding for its calibration draw. Remeasure KL.")
+        if expected_scope is not None and any(inputs.get(key, value) != value for key, value in expected_scope.items()):
+            raise ValueError("Frontier row differs from its measurement scope. Remeasure KL.")
+        binding = (inputs["source_binding"], inputs["cache_sha256"], draw, scope, inputs.get("measurement_purpose"))
         if common is None:
             common = binding
         elif binding != common:
             raise ValueError(
-                "Frontier comparison requires a common checkpoint binding and production cache digest. Remeasure KL.")
+                "Frontier comparison requires a common checkpoint binding, calibration draw, KL scope, "
+                "and production cache digest. Remeasure KL.")
         for render in inputs["render_files"]:
             if (not isinstance(render, list) or len(render) != 3
                     or not all(isinstance(value, str) and value for value in render[:2])

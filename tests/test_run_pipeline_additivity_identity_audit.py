@@ -302,7 +302,9 @@ def test_frontier_rechecks_losing_disk_render(tmp_path):
     assert pipeline.stale_frontier_measurements(paths, *args) == [candidate]
 
 
-@pytest.mark.parametrize("field", ["kl_scope", "token_scope", "eval_protocol", "cache_sha256", "source_binding", "render_files"])
+@pytest.mark.parametrize("field", [
+    "kl_scope", "token_scope", "eval_protocol", "cache_sha256", "source_binding", "render_files", "draw_digest",
+])
 def test_frontier_merge_refuses_incompatible_inputs(tmp_path, field):
     from prismaquant import pipeline
     from prismaquant.digests import DIRECT_UTF8_STRICT
@@ -314,7 +316,7 @@ def test_frontier_merge_refuses_incompatible_inputs(tmp_path, field):
     receipt = json.loads(first.read_text())
     second.write_text(json.dumps(receipt))
     assert len(pipeline.merge_frontier_measurements([first, second])["results"]) == 2
-    if field in ("cache_sha256", "source_binding", "render_files"):
+    if field in ("cache_sha256", "source_binding", "render_files", "draw_digest"):
         row = receipt["results"][0]
         resolved = row["resolved_assignment_payload"]
         inputs = resolved["measurement_inputs"]
@@ -322,14 +324,18 @@ def test_frontier_merge_refuses_incompatible_inputs(tmp_path, field):
             "cache_sha256": "a" * 64,
             "source_binding": dict(inputs["source_binding"], effective_dtype="torch.float32"),
             "render_files": [[unit, fmt, "a" * 64] for unit, fmt, _ in inputs["render_files"]],
+            "draw_digest": "f" * 32,
         }[field]
         row["measurement_inputs"] = inputs
         row["resolved_assignment_payload_sha256"] = DIRECT_UTF8_STRICT.sha256(resolved)
     else:
         receipt["calibration"][field] = "other"
     second.write_text(json.dumps(receipt))
-    with pytest.raises(ValueError, match="scope|incompatible|common checkpoint binding|Conflicting disk render digests"):
+    with pytest.raises(ValueError, match="scope|incompatible|common checkpoint binding|Conflicting disk render digests|calibration draw"):
         pipeline.merge_frontier_measurements([first, second])
+    if field == "draw_digest":
+        with pytest.raises(ValueError, match="calibration draw"):
+            pipeline.merge_frontier_measurements([second])
 
 
 @pytest.fixture

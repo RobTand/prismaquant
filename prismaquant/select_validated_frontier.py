@@ -722,6 +722,10 @@ def measured_rows(
         if not served and row not in _campaign_controls:
             if kl_scope is not None and not row_matches_kl_scope(row, kl_scope, evidence):
                 raise ValueError("Frontier row differs from its measurement scope. Remeasure KL.")
+            if isinstance(evidence, Mapping) and any(
+                    key in row and key in evidence and row[key] != evidence[key]
+                    for key in ("kl_scope", "measurement_purpose")):
+                raise ValueError("Frontier row differs from its measurement scope. Remeasure KL.")
             kl_inputs.append(evidence)
         kl = _row_metric(row, metric)
         bpp = row.get("bpp")
@@ -785,9 +789,11 @@ def measured_rows(
             },
         })
     if kl_scope is not None or any(inputs is not None for inputs in kl_inputs):
-        require_common_kl_input_binding(kl_inputs)
-    if kl_scope is not None and any(not draw or inputs.get("draw_digest") != draw for inputs in kl_inputs):
-        raise ValueError("Frontier row lacks a source and render binding for its calibration draw. Remeasure KL.")
+        require_common_kl_input_binding(
+            kl_inputs,
+            expected_draw=(draw if isinstance(draw, str) else "") if kl_scope is not None else None,
+            expected_scope=kl_scope,
+        )
     counts = {row.get("quantizable_params") for row in rows}
     if len({row["bpp_scope"] for row in rows}) > 1 or len(counts) > 1:
         raise ValueError("frontier comparison requires a common bpp measurement population")
