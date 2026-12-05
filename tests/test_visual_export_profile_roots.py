@@ -64,7 +64,8 @@ def test_native_main_emits_gemma_visual_recipe_and_matching_config(
             if not hasattr(parent, component):
                 parent.add_module(component, torch.nn.Module())
             parent = getattr(parent, component)
-        parent.add_module(name.rsplit(".", 1)[-1], torch.nn.Linear(32, 32, device="meta"))
+        parent.add_module(name.rsplit(".", 1)[-1], torch.nn.Linear(
+            32, 32, bias=name == VISION, device="meta"))
     monkeypatch.setattr(exporter, "_native_export_skeleton", lambda *args, **kwargs: skeleton)
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path",
                         lambda *args, **kwargs: torch.device("cpu"))
@@ -103,6 +104,35 @@ def test_native_main_emits_gemma_visual_recipe_and_matching_config(
         assert not any(_matches_name(target, group["targets"])
                        for group in groups.values())
     assert torch.equal(emitted[VISION + ".bias"], tensors[VISION + ".bias"])
+
+
+@pytest.mark.parametrize("change", ["bare", "alternate-root", "writer-omission"])
+def test_native_export_requires_exact_visual_position_key(tmp_path, monkeypatch, change):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_5", "vision_config": {}, "text_config": {"num_hidden_layers": 1},
+    }))
+    required = "model.visual.pos_embed.weight"
+    name = {"bare": required.removesuffix(".weight"), "alternate-root": required.removeprefix("model."),
+            "writer-omission": required}[change]
+    save_file({name: _weight()}, source / "model.safetensors")
+    recipe, output = tmp_path / "recipe.json", tmp_path / "output"
+    recipe.write_text("{}")
+    skeleton = torch.nn.Module()
+    skeleton.model = torch.nn.Module()
+    skeleton.model.visual = torch.nn.Module()
+    skeleton.model.visual.pos_embed = torch.nn.Embedding(32, 32, device="meta")
+    monkeypatch.setattr(exporter, "_native_export_skeleton", lambda *a, **k: skeleton)
+    monkeypatch.setattr(exporter, "materialize_tensors_streaming", lambda *a, **k: ({}, {}))
+    monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
+    if change == "writer-omission":
+        monkeypatch.setattr(exporter, "_load_source_passthrough", lambda *a, **k: {})
+        monkeypatch.setattr(exporter, "validate_mtp_assignment_coverage", lambda *a: None)
+        monkeypatch.setattr(exporter, "_materialize_mtp_tensors", lambda *a, **k: {})
+    with pytest.raises(ValueError, match=r"(missing source slots|did not emit required persistent keys).*pos_embed"):
+        exporter.main(["--model", str(source), "--layer-config", str(recipe), "--output", str(output)])
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("name", [

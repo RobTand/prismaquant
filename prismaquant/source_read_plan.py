@@ -282,7 +282,7 @@ def safetensors_header_length(handle, path: str, size: int) -> int:
         range_error=f"{path} has an invalid safetensors header length")
 
 
-def read_safetensors_header(path: str, *, source_reads=None) -> tuple[dict, int, int]:
+def read_safetensors_header(path: str, *, source_reads=None, loads=json.loads) -> tuple[dict, int, int]:
     """``(header, payload base, file size)`` of one shard.
 
     ``source_reads`` reads the header from somewhere other than the shard's
@@ -294,14 +294,15 @@ def read_safetensors_header(path: str, *, source_reads=None) -> tuple[dict, int,
     if source_reads is None:
         with open(path, "rb") as handle:
             length = safetensors_header_length(handle, path, size)
-            header = json.loads(handle.read(length))
+            raw_header = handle.read(length)
     else:
         raw = source_reads.prefix(path, nbytes=8, where="safetensors header")
         length = safetensors_header_length(io.BytesIO(raw), path, size)
         if len(raw) < 8 + length:
             raise ValueError(f"{path}: the staged header range holds {len(raw)} "
                              f"bytes, not the {8 + length} its length prefix names")
-        header = json.loads(raw[8:8 + length])
+        raw_header = raw[8:8 + length]
+    header = loads(raw_header)
     if type(header) is not dict:
         raise ValueError(f"{path}: the safetensors header is not an object")
     return header, 8 + length, size

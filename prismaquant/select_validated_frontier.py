@@ -27,9 +27,11 @@ from prismaquant.layer_config import (
     assignment_standing_fields,
     canonicalize_format,
     is_layer_config_meta_key,
+    kl_measurement_scope,
     layer_config_metadata,
     quantizable_population_counts,
     require_bound_assignment_policy,
+    row_matches_kl_scope,
     verified_resolved_assignment_payload,
 )
 from prismaquant.saturation_select import find_saturation_bpp
@@ -40,7 +42,7 @@ from prismaquant.footprint import (
 )
 from .serving_scope_metadata import recipe_serving_metadata
 from .contract_checks import strict_json_loads
-from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT
+from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, is_sha256hex
 from .pact_v2_promotion import (
     ACCOUNTING_FIELDS, DECODE_METRICS, PACT_V2_PAYLOAD_BPP_SCOPE, canonical_decode_workload,
     frontier_observations, validated_pact_v2_receipt, whole_model_bpp,
@@ -693,9 +695,12 @@ def measured_rows(
     _source_cache: dict[str, object] | None = None,
     _verify_identity: bool = False,
     _campaign_controls: Sequence[Mapping] = (),
+    _kl_receipt: Mapping | None = None,
 ) -> list[dict]:
     """Return finite measured KL/bpp rows sorted by bpp."""
     _refuse_proposal(results)
+    kl_scope = kl_measurement_scope(_kl_receipt) if _kl_receipt is not None else None
+    draw = _kl_receipt.get("calibration", {}).get("calib_hash") if kl_scope is not None else None
     rows: list[dict] = []
     legacy_scope = tessera_scope = False
     for row in results:
@@ -706,6 +711,20 @@ def measured_rows(
         except (OSError, json.JSONDecodeError, UnicodeError, TypeError):
             source = None
         row, scoped = _bind_served_row(row, source)
+        served = PACT_V2_RECEIPT_PIN in row
+        digest = row.get("assignment_sha256")
+        evidence = row.get("resolved_assignment_payload", {}).get("measurement_inputs")
+        legacy = not served and "resolved_assignment_payload" not in row
+        if legacy and _verify_identity and path:
+            digest = _legacy_measured_digest(row, source)
+        if kl_scope is not None and not served and row not in _campaign_controls:
+            if not row_matches_kl_scope(row, kl_scope, evidence):
+                raise ValueError("Frontier row differs from its measurement scope. Remeasure KL.")
+            if (not isinstance(evidence, Mapping) or not isinstance(evidence.get("source_binding"), Mapping)
+                    or not is_sha256hex(evidence.get("cache_sha256"))
+                    or not isinstance(evidence.get("render_files"), list)
+                    or not draw or evidence.get("draw_digest") != draw):
+                raise ValueError("Frontier row lacks a source and render binding. Remeasure KL.")
         kl = _row_metric(row, metric)
         bpp = row.get("bpp")
         label = row.get("label")
@@ -715,13 +734,9 @@ def measured_rows(
         bpp_f = float(bpp)
         if not (math.isfinite(kl_f) and math.isfinite(bpp_f)):
             continue
-        served = PACT_V2_RECEIPT_PIN in row
-        digest = row.get("assignment_sha256")
         tessera_scope |= scoped
-        if not served and "resolved_assignment_payload" not in row:
+        if legacy:
             legacy_scope |= row not in _campaign_controls
-            if _verify_identity:
-                digest = _legacy_measured_digest(row, source)
         if legacy_scope and tessera_scope:
             raise ValueError("legacy measured row cannot authenticate its Tessera serving scope; remeasure")
         scope, count = _measured_bpp_accounting(row, pact=served or row in _campaign_controls)
@@ -740,7 +755,7 @@ def measured_rows(
             "changed_vs_base": int(row.get("changed_vs_base", 0) or 0),
             "assignment_hash": row.get("assignment_hash"),
             "assignment_sha256": digest,
-            **({"measurement_inputs": row["measurement_inputs"]} if "measurement_inputs" in row else {}),
+            **({"measurement_inputs": evidence} if evidence is not None else {}),
             **({"comparison_only": True} if comparison_only else {}),
             "mse": dict(row.get("mse", {}) or {}),
             **_row_surrogate(row),
@@ -1456,14 +1471,14 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
     if not isinstance(results, list):
         raise ValueError("--validation-json must contain a results list")
     require_bound_assignment_policy(payload, {})
-
     tail_veto = None if args.tail_veto == "none" else args.tail_veto
     tail_eta_arg = args.tail_eta
     tail_eta_auto_mode = tail_eta_arg == "auto"
     source_cache: dict[str, object] = {}
     vetoed_rows: list[dict] = []
     diagnostic_rows = measured_rows(results, metric=args.metric, _source_cache=source_cache,
-                                    _verify_identity=True, _campaign_controls=_campaign_controls)
+                                    _verify_identity=True, _campaign_controls=_campaign_controls,
+                                    _kl_receipt=None if _recorded_wave2c else payload)
     if _recorded_wave2c:
         # The pinned Wave 2C selection predates model accounting and decode observations.
         added_fields = {*ACCOUNTING_FIELDS, *DECODE_METRICS, "decode_workload", "quantizable_bpp", "comparison_only",

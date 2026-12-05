@@ -107,7 +107,6 @@ from prismaquant.digests import (
     bytes_sha256hex,
     canonical_json,
     chunks_sha256hex,
-    file_digest_sha256hex,
     text_sha256hex,
 )
 from prismaquant.file_identity import file_stat_signature, _production_cache_files
@@ -331,24 +330,6 @@ class _WindowTrackedWeights(dict):
     def __reduce__(self):
         # The index is process-local bookkeeping, regenerated on demand.
         return dict, (dict(self),)
-
-
-def render_file_digest(path: Path, observed: dict) -> str:
-    """Hash an open cache file and record the identity used for the read."""
-    if path not in observed:
-        entry = file_stat_signature(path.lstat())
-        with path.open("rb") as stream:
-            signature = file_stat_signature(os.fstat(stream.fileno()))
-            digest = file_digest_sha256hex(stream)
-        observed[path] = ((entry, signature), digest)
-        require_render_files_unchanged({path: observed[path]})
-    return observed[path][1]
-
-
-def require_render_files_unchanged(observed: dict) -> None:
-    for path, (signature, _) in observed.items():
-        if (file_stat_signature(path.lstat()), file_stat_signature(path.stat())) != signature:
-            raise ValueError(f"Cache file changed during render or replay: {path}")
 
 
 @dataclass
@@ -1239,9 +1220,15 @@ class ProductionWeightCache:
 
     def assignment_file_digests(self, assignment, observed):
         """Bind each disk render key to bytes at its current cache location."""
+        from .streamed_model_identity import render_file_digest
+
         files, _, _ = self._assignment_file_sources(assignment, include_packed_experts=True)
         return [[name, fmt, render_file_digest(path, observed)]
                 for (name, fmt), path in sorted(files.items())]
+
+    def bind_render_file_reads(self, observed):
+        """Require the recorded bytes at each disk render load in this process."""
+        self._recipe_cache_file_reads = {path.absolute(): value for path, value in observed.items()}
 
     def prefetch_assignment_file_pages(
         self,
@@ -1490,6 +1477,16 @@ class ProductionWeightCache:
         # same-size pop/add swap is caught there.
         self._require_injective_filenames()
         path = Path(self._path_for_value(value)).absolute()
+        replay = getattr(self, "_recipe_cache_file_reads", {}).get(path)
+        if replay is not None:
+            from .io_engine import _verified_decode, load_file
+
+            (_, signature), digest = replay
+            return load_file(
+                path.resolve(strict=True), signature[2], binding=digest,
+                decode=partial(_verified_decode, digest, partial(self._decode_file_tensor, None)),
+                sealed=True,
+            )
         limit = getattr(self, "_file_load_max_bytes", 0)
         window_files = getattr(self, '_resident_window_files', None)
         window_entry = None

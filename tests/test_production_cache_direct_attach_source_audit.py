@@ -140,7 +140,12 @@ def _check_independent_attachment(tmp_path, monkeypatch, case, cache_source, *, 
     expected_source = model_dir if case == "hf_id" else attach_source
 
     def detect_profile(path):
-        assert Path(path) == Path(expected_source)
+        if validation:
+            assert Path(path) == Path(expected_source)
+        else:
+            assert Path(path) != Path(expected_source)
+            for name in ("config.json", "model.safetensors"):
+                assert (Path(path) / name).read_bytes() == (Path(expected_source) / name).read_bytes()
         return DefaultProfile()
 
     monkeypatch.setattr(model_profiles, "detect_profile", detect_profile)

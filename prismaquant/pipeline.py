@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from prismaquant.digests import (
     DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex)
+from prismaquant.layer_config import kl_measurement_scope, row_matches_kl_scope
 from prismaquant.source_read_plan import read_safetensors_header
 from prismaquant.output_head import parse_allow_pinned
 
@@ -493,38 +494,20 @@ def calibration_draw_digest(
         [calibration_data_hash(ids) for ids in draw.selection_repeats])["calib_hash"]
 
 
-_KL_SCOPE_FIELDS = ("kl_scope", "token_scope", "eval_protocol", "evaluation_protocol",
-                    "measurement_protocol", "measurement_purpose")
-
-
-def _kl_measurement_scope(receipt):
-    return {key: receipt.get("calibration", {}).get(key, receipt.get(key))
-            for key in _KL_SCOPE_FIELDS}
-
-
-def _row_matches_kl_scope(row, scope):
-    if not isinstance(row, Mapping) or row.get("kl_scope") != scope["kl_scope"]:
-        return False
-    evidence = row.get("measurement_inputs", {})
-    return (isinstance(evidence, Mapping)
-            and all(row.get(key) == value and evidence.get(key, value) == value
-                    for key, value in scope.items()))
-
-
 def merge_frontier_measurements(parts):
     """Merge point receipts with one calibration draw and measurement scope."""
     merged = None
     for path in parts:
         receipt = json.loads(Path(path).read_bytes())
-        scope = _kl_measurement_scope(receipt)
+        scope = kl_measurement_scope(receipt)
         if (not receipt["results"] or not scope["kl_scope"]
-                or not all(_row_matches_kl_scope(row, scope) for row in receipt["results"])):
+                or not all(row_matches_kl_scope(row, scope) for row in receipt["results"])):
             raise ValueError(f"{path}: frontier row differs from its measurement scope")
         if merged is None:
             merged = receipt
         elif any(receipt.get(key) != merged.get(key)
                  for key in ("model", "calibration", "assignment_materialization", "kl_cuda_graphs")) \
-                or scope != _kl_measurement_scope(merged):
+                or scope != kl_measurement_scope(merged):
             raise ValueError(f"{path}: incompatible frontier measurement headers")
         else:
             merged["results"].extend(receipt["results"])
@@ -541,18 +524,32 @@ def _matches_kl_render_inputs(evidence, assignment, cache, cache_digest, source,
 
 def stale_frontier_measurements(parts, model, cache_path, cache_dir, draw_digest, kl_scope):
     """Find receipts whose rows cannot participate in the current frontier."""
+    for _ in range(2):
+        stale, stable = _scan_frontier_measurements(parts, model, cache_path, cache_dir, draw_digest, kl_scope)
+        if stable:
+            return stale
+    return list(parts)
+
+
+def _scan_frontier_measurements(parts, model, cache_path, cache_dir, draw_digest, kl_scope):
     from .footprint import assignment_serialization_sha256
     from .layer_config import verified_resolved_assignment_payload
     from .model_profiles import profile_from_config
     from .output_head import checkpoint_config
     from .streamed_model_identity import (
-        build_source_model_binding, read_production_cache_index, validate_source_model_binding,
+        build_source_model_binding, checkpoint_read_fence, read_production_cache_index,
+        require_checkpoint_read_fence, require_render_files_unchanged, validate_source_model_binding,
     )
 
     stale = [path for path in parts if not Path(path).is_file()]
     existing = [path for path in parts if path not in stale]
     if not existing:
-        return stale
+        return stale, True
+    source_fence = checkpoint_read_fence(model)
+    from .streamed_identity_cache import stat_fingerprint
+
+    participants = {path: stat_fingerprint(path, path.stat())
+                    for path in map(Path, [cache_path, *existing])}
     cache, cache_digest = read_production_cache_index(cache_path)
     source = validate_source_model_binding(cache.metadata.get("source_binding"))
     digest_cache = Path(cache_dir) / "source_identity_cache.json"
@@ -567,22 +564,29 @@ def stale_frontier_measurements(parts, model, cache_path, cache_dir, draw_digest
     for path in existing:
         try:
             receipt = json.loads(Path(path).read_bytes())
-            scope = _kl_measurement_scope(receipt)
+            scope = kl_measurement_scope(receipt)
             if (scope["kl_scope"] != kl_scope or Path(receipt["model"]).resolve() != Path(model).resolve()
                     or receipt["calibration"]["calib_hash"] != draw_digest or not receipt["results"]):
                 raise ValueError("Measurement header changed")
             for row in receipt["results"]:
-                evidence = row["measurement_inputs"]
                 resolved = verified_resolved_assignment_payload(row)
+                evidence = resolved["measurement_inputs"]
                 effective = resolved.get("effective_assignment", resolved["assignment"])
-                if (not _row_matches_kl_scope(row, scope)
+                if (not row_matches_kl_scope(row, scope, evidence)
                         or evidence["draw_digest"] != draw_digest
                         or resolved["effective_assignment_sha256"] != assignment_serialization_sha256(effective)
                         or not _matches_kl_render_inputs(evidence, effective, cache, cache_digest, source, observed)):
                     raise ValueError("Measurement row inputs changed")
         except (AttributeError, OSError, KeyError, TypeError, ValueError, RuntimeError):
             stale.append(path)
-    return stale
+    try:
+        require_render_files_unchanged(observed)
+        require_checkpoint_read_fence(source_fence)
+        stable = all(stat_fingerprint(path, path.stat()) == before
+                     for path, before in participants.items())
+    except (OSError, ValueError):
+        stable = False
+    return stale, stable
 
 
 def assignment_kl_measurement(
@@ -645,12 +649,20 @@ def assignment_kl_measurement(
     )}
     manifest = Path(str(path) + ".settings.json")
     previous = _load_stage_manifest(manifest).get("stages", {}).get("assignment-kl") if manifest.is_file() else None
-    scope = _kl_measurement_scope(payload)
-    if not all(_row_matches_kl_scope(row, scope) for row in results):
+    try:
+        scope = kl_measurement_scope(payload)
+    except ValueError:
+        return None
+    if not all(row_matches_kl_scope(row, scope) for row in results):
         return None
     for row in results:
-        evidence = row.get("measurement_inputs") if isinstance(row, Mapping) else None
-        if not isinstance(evidence, Mapping) or evidence.get("draw_digest") != draw_digest:
+        try:
+            resolved = verified_resolved_assignment_payload(row)
+        except ValueError:
+            continue
+        evidence = resolved.get("measurement_inputs")
+        if (not isinstance(evidence, Mapping) or evidence.get("draw_digest") != draw_digest
+                or not row_matches_kl_scope(row, scope, evidence)):
             continue
         cache_sha256 = evidence.get("cache_sha256")
         if not isinstance(cache_sha256, str) or len(cache_sha256) != 64:
@@ -661,7 +673,6 @@ def assignment_kl_measurement(
         ):
             continue
         try:
-            resolved = verified_resolved_assignment_payload(row)
             request = canonicalize_assignment(resolved["assignment"], profile)
             effective = canonicalize_assignment(resolved.get("effective_assignment", request), profile)
             request_digest = assignment_serialization_sha256(request)

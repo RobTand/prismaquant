@@ -9,6 +9,188 @@ from prismaquant import export_native_compressed as enc
 from native_export_fixtures import lfm_source, untied_gemma4_source
 
 
+def test_kl_refuses_unowned_indexed_tensor(tmp_path, lfm_source):
+    import pickle
+    from safetensors.torch import save_file
+    from prismaquant import validate_assignments_kl as kl
+
+    src, tensors = lfm_source
+    norm, head = "model.embedding_norm.weight", "model.embed_tokens.weight"
+    first, second = "a.safetensors", "z.safetensors"
+    save_file({name: value for name, value in tensors.items() if name != norm}, src / first)
+    save_file({norm: tensors[norm], head: torch.zeros_like(tensors[head])}, src / second)
+    (src / "model.safetensors").unlink()
+    (src / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {name: second if name == norm else first for name in tensors},
+    }))
+    probe, assignment, receipt = (tmp_path / name for name in ("probe", "assignment", "receipt"))
+    probe.write_bytes(pickle.dumps({"stats": {}}))
+    assignment.write_text("{}")
+    with pytest.raises(ValueError, match=r"Unowned keys: .*model\.embed_tokens\.weight"):
+        kl.main(["--model", str(src), "--probe", str(probe), "--base-assignment", str(assignment),
+                 "--assignment", str(assignment), "--output", str(receipt)])
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize("rows", [None, 1])
+def test_strict_kl_requires_mtp_source_projection(tmp_path, monkeypatch, rows):
+    from safetensors.torch import save_file
+    from transformers import Qwen3_5TextConfig
+    from prismaquant import streaming_skeleton, validate_assignments_kl as kl
+    from prismaquant.model_profiles import detect_profile
+
+    config = Qwen3_5TextConfig(
+        vocab_size=32, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=16, layer_types=["full_attention"],
+    )
+    (tmp_path / "config.json").write_text('{"model_type": "qwen3_5", "text_config": {}}')
+    profile = detect_profile(str(tmp_path))
+    with torch.device("meta"):
+        shapes = {name: value.shape for name, value in profile.build_mtp_module(config).state_dict().items()}
+    shape = shapes.pop("fc.weight")
+    source = {f"mtp.{name}": torch.full(size, 0.125) for name, size in shapes.items()}
+    if rows is not None:
+        source["mtp.fc.weight"] = torch.full((rows, shape[1]), 0.25)
+    save_file(source, tmp_path / "model.safetensors")
+    monkeypatch.setenv("PRISMAQUANT_STRICT_PRODUCTION_CACHE", "1")
+    monkeypatch.setattr(streaming_skeleton, "load_streaming_auto_config", lambda *a, **k: config)
+    monkeypatch.setattr(streaming_skeleton, "build_streaming_skeleton", lambda *a, **k: torch.nn.Module())
+    with pytest.raises(RuntimeError, match=r"(module_params_unset=.*fc\.weight|size mismatch for fc\.weight)"):
+        kl._structural_bpp_exclusions(str(tmp_path), profile, {"mtp.fc"})
+
+
+@pytest.mark.parametrize("envelope", [False, True])
+def test_native_export_refuses_unbound_validated_recipe(tmp_path, lfm_source, envelope):
+    src, _ = lfm_source
+    assignment = {"model.layers.0.self_attn.out_proj": "FP8_E4M3"}
+    recipe, output = tmp_path / "recipe", tmp_path / "export"
+    meta = {"__prismaquant__": {"selected_by": "validated_frontier:best-kl"}}
+    recipe.write_text(json.dumps(
+        {"schema": "prismaquant.validated_frontier_assignment.v1", "assignment": assignment}
+        if envelope else assignment | meta))
+    with pytest.raises(ValueError, match="requires a measured source and render binding"):
+        enc.main(["--model", str(src), "--output", str(output), "--layer-config", str(recipe)])
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("changed", ["source", "render"])
+def test_cached_export_loads_bound_bytes(tmp_path, lfm_source, monkeypatch, changed):
+    import pickle
+    import shutil
+    from safetensors.torch import load_file, save_file
+    from prismaquant.native_render_levers import NativeRenderLevers
+    from prismaquant.production_weight_cache import ProductionWeightCache
+    from prismaquant.streamed_model_identity import build_source_model_binding
+
+    src, tensors = lfm_source
+    owner, fmt = "model.layers.0.self_attn.out_proj", "FP8_E4M3"
+    key, norm = owner + ".weight", "model.embedding_norm.weight"
+    render_dir, other_render = tmp_path / "render", tmp_path / "other-render"
+    render_dir.mkdir()
+    other_render.mkdir()
+    torch.save(tensors[key], render_dir / "weight.pt")
+    torch.save(torch.zeros_like(tensors[key]), other_render / "weight.pt")
+    other_source = tmp_path / "other-source"
+    shutil.copytree(src, other_source)
+    save_file(tensors | {norm: torch.zeros_like(tensors[norm])}, other_source / "model.safetensors")
+    model_parent, alternate_parent = tmp_path / "release", tmp_path / "other-release"
+    model_parent.mkdir()
+    alternate_parent.mkdir()
+    src.rename(model_parent / "model")
+    other_source.rename(alternate_parent / "model")
+    source_link, render_link = tmp_path / "current-model", tmp_path / "current-render"
+    source_link.symlink_to(model_parent, target_is_directory=True)
+    render_link.symlink_to(render_dir, target_is_directory=True)
+    model = source_link / "model"
+    cache = ProductionWeightCache(
+        {(owner, fmt): str(render_link / "weight.pt")}, NativeRenderLevers().record(),
+        metadata={"source_binding": build_source_model_binding(model, dtype=torch.bfloat16)},
+    )
+    recipe, cache_path, output = (tmp_path / name for name in ("recipe", "cache", "output"))
+    recipe.write_text(json.dumps({owner: fmt}))
+    cache_path.write_bytes(pickle.dumps(cache))
+    materialize = enc.materialize_tensors_streaming
+    link, original, replacement = ((source_link, model_parent, alternate_parent) if changed == "source"
+                                   else (render_link, render_dir, other_render))
+
+    def replace_parent(target):
+        pending = tmp_path / "next-parent"
+        pending.symlink_to(target, target_is_directory=True)
+        pending.replace(link)
+
+    def materialize_during_change(*args, **kwargs):
+        replace_parent(replacement)
+        try:
+            return materialize(*args, **kwargs)
+        finally:
+            replace_parent(original)
+
+    monkeypatch.setattr(enc, "materialize_tensors_streaming", materialize_during_change)
+    argv = ["--model", str(model), "--output", str(output), "--layer-config", str(recipe),
+            "--production-weight-cache", str(cache_path)]
+    if changed == "render":
+        with pytest.raises(RuntimeError, match="checksum changed"):
+            enc.main(argv)
+        assert not output.exists()
+    else:
+        enc.main(argv)
+        published = load_file(output / "model.safetensors")
+        assert torch.equal(published[norm], tensors[norm])
+        assert published[key].float().count_nonzero() > 0
+
+
+def test_frontier_scan_checks_earlier_renders_after_last_row(tmp_path, lfm_source, monkeypatch):
+    import pickle
+    from prismaquant import pipeline
+    from prismaquant.digests import DIRECT_UTF8_STRICT, file_sha256hex
+    from prismaquant.footprint import assignment_serialization_sha256
+    from prismaquant.production_weight_cache import ProductionWeightCache
+    from prismaquant.streamed_model_identity import build_source_model_binding
+
+    src, tensors = lfm_source
+    fmt = "FP8_E4M3"
+    owners = ["model.layers.0.self_attn.out_proj", "model.layers.0.self_attn.v_proj"]
+    source = build_source_model_binding(src, dtype=torch.bfloat16)
+    files = {owner: tmp_path / f"render-{i}.pt" for i, owner in enumerate(owners)}
+    for owner, file in files.items():
+        torch.save(tensors[owner + ".weight"], file)
+    cache = ProductionWeightCache({(owner, fmt): str(file) for owner, file in files.items()}, {},
+                                  metadata={"source_binding": source})
+    cache_path = tmp_path / "cache"
+    cache_path.write_bytes(pickle.dumps(cache))
+    draw = "1" * 32
+    parts = []
+    for owner in owners:
+        assignment = {owner: fmt}
+        resolved = {
+            "assignment": assignment, "effective_assignment_sha256": assignment_serialization_sha256(assignment),
+            "measurement_inputs": {"draw_digest": draw, "kl_scope": "full_sequence",
+                                   "cache_sha256": file_sha256hex(cache_path), "source_binding": source,
+                                   "render_files": [[owner, fmt, file_sha256hex(files[owner])]]},
+        }
+        part = tmp_path / f"{len(parts)}.json"
+        part.write_text(json.dumps({
+            "model": str(src), "calibration": {"calib_hash": draw, "kl_scope": "full_sequence"},
+            "results": [{"kl_scope": "full_sequence", "resolved_assignment_payload": resolved,
+                         "resolved_assignment_payload_sha256": DIRECT_UTF8_STRICT.sha256(resolved)}],
+        }))
+        parts.append(part)
+    args = (parts, src, cache_path, tmp_path, draw, "full_sequence")
+    assert pipeline.stale_frontier_measurements(*args) == []
+    digest = ProductionWeightCache.assignment_file_digests
+    changed = False
+
+    def read_after_update(self, assignment, observed):
+        nonlocal changed
+        if not changed and owners[1] in assignment and files[owners[0]] in observed:
+            torch.save(torch.zeros_like(tensors[owners[0] + ".weight"]), files[owners[0]])
+            changed = True
+        return digest(self, assignment, observed)
+
+    monkeypatch.setattr(ProductionWeightCache, "assignment_file_digests", read_after_update)
+    assert pipeline.stale_frontier_measurements(*args) == [parts[0]]
+
+
 def test_sparse_lfm_recipe_requires_final_norm(tmp_path, lfm_source):
     from safetensors.torch import save_file
 

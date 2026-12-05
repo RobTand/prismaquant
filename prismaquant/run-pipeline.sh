@@ -1680,7 +1680,8 @@ PYDIGEST
           "FRONTIER_REQUEST_DIGEST=$VAK_REQUEST_DIGEST"
       done
       # Lazy expert fill can extend the shared index after an earlier point.
-      # Recheck all rows before selection.
+      # Recheck all rows before selection. The scan rechecks file identities
+      # after the last row and repeats if a participating file changed.
       for ((pass = 0; pass <= VALIDATED_ASSIGNMENT_COUNT; pass++)); do
         stale="$(frontier_stale_parts "$PROD_CACHE_RAW" "${VAK_PART_FILES[@]}")"
         [[ -n "$stale" ]] || break

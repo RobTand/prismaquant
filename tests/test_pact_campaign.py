@@ -934,6 +934,7 @@ def test_packed_cotangent_is_checked_after_splitting():
 
 
 def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
+    from frontier_receipt_fixtures import fixture_kl_receipt
     from prismaquant.pact_campaign_select import uniform_control_standing
     from prismaquant.select_validated_frontier import main
     from prismaquant.pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE
@@ -952,12 +953,13 @@ def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
     reference = dict(label="reference", bpp=4.0, kl=.1, bpp_scope=PACT_V2_PAYLOAD_BPP_SCOPE,
                      **assignment_ref("reference", assignment),
                      mse={"predicted_dloss_sum":1}, **standing)
-    validation=write(tmp_path,"validation",codec.encoded({"results":[reference]}))
+    validation = write(tmp_path, "validation", codec.encoded(fixture_kl_receipt({"results": [reference]})))
     args = ["--validation-json",str(tmp_path/validation["path"]),"--mode","best-kl",
             "--output-layer-config",str(tmp_path/"selected"),"--output-assignment",str(tmp_path/"assignment"),
             "--output-summary",str(tmp_path/"summary")]
     with pytest.raises(ValueError, match="mixed reference"):
         main(args)
+    (tmp_path / "validation").write_bytes(codec.encoded({"results": [reference]}))
     with pytest.raises(ValueError, match="comparison-only control"):
         main(args, _campaign_controls=[reference])
     assert not (tmp_path/"selected").exists()

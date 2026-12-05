@@ -39,7 +39,7 @@ def stat_fingerprint(path: str | Path, observed: os.stat_result) -> dict[str, ob
 
 
 def _local_checkpoint_shards(
-    source_model: str | Path,
+    source_model: str | Path, *, loads=json.loads,
 ) -> tuple[dict[str, str] | None, list[Path] | None]:
     """Resolve the exact safetensors file set consumed by a local checkpoint.
 
@@ -58,7 +58,7 @@ def _local_checkpoint_shards(
         try:
             from .staged_whole_file import read_source_metadata_text
 
-            payload = json.loads(read_source_metadata_text(
+            payload = loads(read_source_metadata_text(
                 index_path, label="checkpoint index", encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError(

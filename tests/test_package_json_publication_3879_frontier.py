@@ -5,9 +5,10 @@ import json
 import pytest
 
 from prismaquant import select_validated_frontier as frontier
-from prismaquant.digests import DIRECT_UTF8_LAX, JsonProfile
+from prismaquant.digests import JsonProfile
 from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE
+from frontier_receipt_fixtures import fixture_kl_receipt
 
 LAYER = b'''{
   "__prismaquant__": {
@@ -226,6 +227,27 @@ def test_frontier_publication_profile_calls(
             "schema": "prismaquant.allocator.pareto_assignment.v1", "assignment": assignment,
         },
     }
+    inputs["validation.json"] = fixture_kl_receipt(
+        inputs["validation.json"], read_source=inputs.__getitem__)
+    measured, = inputs["validation.json"]["results"]
+    resolved = measured["resolved_assignment_payload"]
+    evidence = resolved["measurement_inputs"]
+    layer = json.loads(LAYER)
+    layer["__prismaquant__"]["measurement_inputs"] = dict(evidence, assignment_sha256=digest)
+
+    def measured_fields(row):
+        row.update(mse=mse, measurement_inputs=evidence, resolved_assignment_payload=resolved,
+                   resolved_assignment_payload_sha256=measured["resolved_assignment_payload_sha256"])
+
+    def expected_documents(assignment_snapshot, summary_snapshot):
+        envelope = json.loads(_with_model_bpp(assignment_snapshot))
+        envelope["__prismaquant__"] = layer["__prismaquant__"]
+        measured_fields(envelope["selected"])
+        summary = json.loads(_with_model_bpp(summary_snapshot))
+        for row in (summary["selected"], summary["practical_knee"], *summary["frontier"]):
+            measured_fields(row)
+        return envelope, summary
+
     monkeypatch.setattr(frontier, "_load_json", lambda path: inputs[str(path)])
     calls = []
     original = JsonProfile.text
@@ -248,25 +270,20 @@ def test_frontier_publication_profile_calls(
 
     captured = capsysbinary.readouterr()
     files = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
-    expected_files = {"layer.json": LAYER}
+    expected_values = [layer]
     if message is None:
-        expected_files.update({"assignment.json": _with_model_bpp(assignment_bytes),
-                               "summary.json": _with_model_bpp(summary_bytes)})
+        expected_values.extend(expected_documents(assignment_bytes, summary_bytes))
+    expected_files = {name: (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+                      for name, value in zip(("layer.json", "assignment.json", "summary.json"), expected_values)}
     assert files == expected_files
     assert captured.out == (STDOUT if message is None else b"")
     assert captured.err == b""
     assert status == (0 if message is None else None)
     assert terminal == (None if message is None else (TypeError, message, None))
 
-    expected_assignment = json.loads(_with_model_bpp(EMPTY_ASSIGNMENT))
-    expected_assignment["selected"]["mse"] = mse
-    expected_values = [json.loads(LAYER), expected_assignment]
-    if message is None:
-        expected_summary = json.loads(_with_model_bpp(EMPTY_SUMMARY))
-        for row in (expected_summary["selected"], expected_summary["practical_knee"],
-                    *expected_summary["frontier"]):
-            row["mse"] = mse
-        expected_values.append(expected_summary)
-    assert [call for call in calls if call[0] != DIRECT_UTF8_LAX.name] == [
+    if message is not None:
+        expected_assignment, _ = expected_documents(EMPTY_ASSIGNMENT, EMPTY_SUMMARY)
+        expected_values.append(expected_assignment)
+    assert [call for call in calls if call[0] == "direct-ascii-indent2-lax"] == [
         ("direct-ascii-indent2-lax", value) for value in expected_values
     ]

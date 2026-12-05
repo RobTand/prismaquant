@@ -73,9 +73,11 @@ import re
 import shutil
 import time
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 import torch
@@ -109,6 +111,7 @@ from prismaquant.probe_inventory import (
 from .layer_streaming import _build_source_dtype_map
 from .streamed_identity_cache import indexed_checkpoint_tensors
 from .layer_config import (
+    VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA,
     canonicalize_assignment as _canonicalize_assignment,
     canonicalize_format,
     layer_config_entries,
@@ -200,7 +203,7 @@ def _resolve_perturbed_x_export_inputs(root: str | Path) -> tuple[Path, Path]:
 def _activation_index_fingerprint(index, cache_dir: Path, observed=None) -> dict[str, object]:
     """Bind retained export layers to activation file contents."""
     from .digests import DIRECT_ASCII_LAX
-    from .production_weight_cache import render_file_digest
+    from .streamed_model_identity import render_file_digest
 
     paths = getattr(index, "_paths", {})
     observed = {} if observed is None else observed
@@ -278,7 +281,8 @@ def _production_cache_fingerprint(
 ) -> dict[str, object]:
     """Bind retained export layers to renders, levers, and activation scales."""
     from .digests import DIRECT_ASCII_LAX, DIRECT_ASCII_LAX_DEFAULT_STR, bytes_sha256hex
-    from .production_weight_cache import activation_hook_scope_of, render_file_digest
+    from .production_weight_cache import activation_hook_scope_of
+    from .streamed_model_identity import render_file_digest
     from .tensor_digests import tensor_payload_buffer
 
     weights = getattr(cache, "weights", {}) or {}
@@ -2152,6 +2156,7 @@ def materialize_tensors_streaming(
     export_cache_dir: str | None = None,
     layer_range: tuple[int, int] | None = None,
     model: nn.Module | None = None,
+    source_identity: dict | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict]:
     """Export selected layers, or emit the checkpoint's head and all layers.
 
@@ -2279,7 +2284,6 @@ def materialize_tensors_streaming(
     fp8_scale_inv_map = _build_fp8_scale_inv_map(
         model_path, multimodal=multimodal_skeleton, profile=profile)
     from .source_read_plan import select_source_tensors, source_geometry
-    from .streamed_model_identity import indexed_source_geometry
     from .streaming_skeleton import require_source_shapes, visual_recipe_prefixes
 
     visual_prefixes = visual_recipe_prefixes(profile)
@@ -2299,18 +2303,6 @@ def materialize_tensors_streaming(
             if module is output and f"{name}.weight" not in geometry:
                 expected.pop(f"{name}.weight", None)
     require_source_shapes(expected, geometry, where="Native export")
-
-    source_config = {} if multimodal_skeleton else checkpoint_config(model_path)
-    if multimodal_skeleton or any(source_config.get(key) is not None
-                                  for key in ("vision_config", "audio_config")):
-        sidecar_prefixes = (*visual_prefixes, *profile.source_passthrough_prefixes())
-        full = model if multimodal_skeleton else _native_export_skeleton(model_path, multimodal=True)
-        expected_sidecars = {recipe_owner_name(key, profile): tuple(value.shape)
-                             for key, value in full.state_dict().items() if key.startswith(sidecar_prefixes)}
-        sidecar_geometry = {recipe_owner_name(key, profile): value
-                            for key, value in indexed_source_geometry(model_path, sidecar_prefixes).items()}
-        require_source_shapes(expected_sidecars, sidecar_geometry, where="Visual or auxiliary")
-        del full
 
     if fp8_scale_inv_map:
         print(f"[export-stream] fp8 scale_inv map: "
@@ -2477,6 +2469,7 @@ def materialize_tensors_streaming(
                 declared_buffer_dtypes=declared_buffer_dtypes,
                 extra_shard_paths=set(weight_shard.values()),
                 digest_cache_path=cache_path / "source_identity_cache.json",
+                source_identity=source_identity,
             ),
         )
 
@@ -4146,6 +4139,7 @@ def _export_resume_fingerprint(
     declared_buffer_dtypes: dict,
     extra_shard_paths: object = (),
     digest_cache_path: str | Path | None = None,
+    source_identity: dict | None = None,
 ) -> dict:
     """Bind each layer record to its payload schema, source, dtype, and recipe.
 
@@ -4178,7 +4172,7 @@ def _export_resume_fingerprint(
 
     fp_state["input_global_scales_sha256"] = DIRECT_ASCII_LAX.sha256(_INPUT_GLOBAL_SCALES or {})
     fp_state["assignment_hash"] = DIRECT_ASCII_SPACED_LAX.sha256(assignment)[:16]
-    fp_state["source_identity"] = build_source_checkpoint_identity(
+    fp_state["source_identity"] = source_identity or build_source_checkpoint_identity(
         model_path,
         extra_shard_paths=extra_shard_paths,
         digest_cache_path=digest_cache_path,
@@ -4501,6 +4495,11 @@ def main(argv: Sequence[str] | None = None):
 
 
 def _main_impl(argv: Sequence[str] | None = None):
+    with ExitStack() as resources:
+        return _export(argv, resources)
+
+
+def _export(argv, resources):
     global _ACTIVATION_CACHE_FINGERPRINT
     global _RENDER_LEVERS, _CACHED_ACTIVATIONS, _INPUT_GLOBAL_SCALES
     global _PRODUCTION_WEIGHT_CACHE, _PRODUCTION_CACHE_FINGERPRINT
@@ -4634,27 +4633,13 @@ def _main_impl(argv: Sequence[str] | None = None):
     )
 
     from .model_profiles import detect_profile, DefaultProfile
-    from .production_weight_cache import require_render_files_unchanged
-    from .streamed_model_identity import checkpoint_read_fence, require_checkpoint_read_fence
+    from .streamed_model_identity import (
+        build_source_checkpoint_identity, build_source_model_binding, checkpoint_read_fence, copy_bound_checkpoint,
+        read_production_cache_index, require_checkpoint_read_fence, require_render_files_unchanged,
+    )
 
-    source_fence = checkpoint_read_fence(args.model)
-    profile = detect_profile(args.model)
-    print(f"[export-stream] model profile: {profile.name}", flush=True)
-    if isinstance(profile, DefaultProfile):
-        # The export's fused-coherence gate keys off this profile's
-        # packed_modules_mapping plus fallback fused groups. DefaultProfile
-        # checks qkv_proj/gate_up_proj and the known DeltaNet
-        # in_proj_ba/in_proj_qkvz groups, but unknown architecture-specific
-        # merged columns and packed-MoE expert constraints are still invisible
-        # when --model's architecture is not registered. Make that blind spot
-        # loud.
-        print(
-            "[export-stream] WARNING: resolved DefaultProfile for "
-            f"{args.model!r} -- architecture not registered. Fused-coherence "
-            "checks cover only qkv_proj/gate_up_proj; arch-specific merged "
-            "columns / packed-MoE experts are NOT verified and may ship "
-            "silently corrupt. Register a ModelProfile for this architecture "
-            "or confirm it is a vanilla transformer.", flush=True)
+    original_model = args.model
+    source_fence = checkpoint_read_fence(original_model)
 
     if args.perturbed_x_dir:
         px_layer_config, px_cache_dir = _resolve_perturbed_x_export_inputs(
@@ -4678,7 +4663,6 @@ def _main_impl(argv: Sequence[str] | None = None):
     budget = whole_artifact_budget_from_assignment_payload(
         raw_recipe, where="export_native_compressed preflight", assignment=producer_entries,
     )
-    _native_head_key(entries, profile)
     from .research_cost_acceptance import enforce_research_export_acknowledgement
     enforce_research_export_acknowledgement(
         raw_recipe,
@@ -4690,23 +4674,55 @@ def _main_impl(argv: Sequence[str] | None = None):
 
     _allocator_meta = _layer_config_metadata(raw_recipe)
     measured = _allocator_meta.get("measurement_inputs")
-    if "measurement_inputs" in _allocator_meta and (
+    selected = (raw_recipe.get("schema") == VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA
+                or str(_allocator_meta.get("selected_by", "")).startswith("validated_frontier:"))
+    if (selected or "measurement_inputs" in _allocator_meta) and (
         not isinstance(measured, Mapping) or not args.production_weight_cache
     ):
-        raise ValueError("Native export requires the measured production cache for this recipe")
+        raise ValueError("Native export requires a measured source and render binding. Remeasure KL.")
+
+    dtype = torch.bfloat16
+    source_identity = None
+    if args.production_weight_cache:
+        production_cache, cache_sha256 = read_production_cache_index(args.production_weight_cache)
+        expected_source_binding = build_source_model_binding(original_model, dtype=dtype)
+        production_cache.require_source_binding(
+            expected_source_binding, where="native export cache attachment",
+        )
+        if measured is not None and (measured.get("source_binding") != expected_source_binding
+                                     or measured.get("cache_sha256") != cache_sha256):
+            raise ValueError("Native export source or cache differs from the KL measurement")
+        source_identity = expected_source_binding["checkpoint"]
+    elif args.export_cache_dir:
+        source_identity = build_source_checkpoint_identity(original_model, current_bytes=True)
+    if source_identity is not None:
+        snapshot = resources.enter_context(TemporaryDirectory(prefix="pq-export-source-"))
+        copy_bound_checkpoint(original_model, snapshot, source_identity)
+        args.model = snapshot
+
+    profile = detect_profile(args.model)
+    print(f"[export-stream] model profile: {profile.name}", flush=True)
+    if isinstance(profile, DefaultProfile):
+        # The export's fused-coherence gate keys off this profile's
+        # packed_modules_mapping plus fallback fused groups. DefaultProfile
+        # checks qkv_proj/gate_up_proj and the known DeltaNet
+        # in_proj_ba/in_proj_qkvz groups, but unknown architecture-specific
+        # merged columns and packed-MoE expert constraints are still invisible
+        # when --model's architecture is not registered. Make that blind spot
+        # loud.
+        print(
+            "[export-stream] WARNING: resolved DefaultProfile for "
+            f"{args.model!r} -- architecture not registered. Fused-coherence "
+            "checks cover only qkv_proj/gate_up_proj; arch-specific merged "
+            "columns / packed-MoE experts are NOT verified and may ship "
+            "silently corrupt. Register a ModelProfile for this architecture "
+            "or confirm it is a vanilla transformer.", flush=True)
+
     if _allocator_meta.get("target_profile"):
         _ALLOCATOR_TARGET_PROFILE = str(_allocator_meta["target_profile"])
         print(f"[export] allocator target profile (from layer_config): "
               f"{_ALLOCATOR_TARGET_PROFILE}", flush=True)
-    dtype = torch.bfloat16
     if args.production_weight_cache:
-        from prismaquant.streamed_model_identity import build_source_model_binding, read_production_cache_index
-
-        production_cache, cache_sha256 = read_production_cache_index(args.production_weight_cache)
-        expected_source_binding = build_source_model_binding(args.model, dtype=dtype)
-        production_cache.require_source_binding(
-            expected_source_binding, where="native export cache attachment",
-        )
         production_cache.bind_recipe_names(profile)
         if args.production_cache_dir_override:
             production_cache.relocate(args.production_cache_dir_override)
@@ -4727,6 +4743,23 @@ def _main_impl(argv: Sequence[str] | None = None):
 
     multimodal = profile.requires_multimodal_skeleton()
     model = _native_export_skeleton(args.model, multimodal=multimodal)
+    from .streamed_model_identity import indexed_source_geometry
+    from .streaming_skeleton import require_source_shapes, visual_recipe_prefixes
+
+    visual_prefixes = visual_recipe_prefixes(profile)
+    sidecar_prefixes = (*visual_prefixes, *profile.source_passthrough_prefixes())
+    expected_sidecars = {}
+    source_config = {} if multimodal else checkpoint_config(args.model)
+    if multimodal or any(source_config.get(key) is not None for key in ("vision_config", "audio_config")):
+        full = model if multimodal else _native_export_skeleton(args.model, multimodal=True)
+        expected_sidecars = {
+            profile.export_tensor_name(profile.live_to_recipe_name(key)): tuple(value.shape)
+            for key, value in full.state_dict().items() if key.startswith(sidecar_prefixes)
+        }
+        require_source_shapes(expected_sidecars, indexed_source_geometry(args.model, sidecar_prefixes),
+                              where="Visual or auxiliary")
+        del full
+
     assignment = _canonicalize_assignment(entries, profile)
     canonical_budget = {"whole_artifact_budget": dict(
         budget, selection_assignment_sha256=assignment_serialization_sha256(assignment),
@@ -4750,9 +4783,7 @@ def _main_impl(argv: Sequence[str] | None = None):
     if measured is not None:
         if _ALLOW_PACKED_EXPERT_RTN:
             raise ValueError("Native export requires measured renders for packed experts")
-        if (measured.get("source_binding") != expected_source_binding
-                or measured.get("cache_sha256") != cache_sha256
-                or measured.get("assignment_sha256") != assignment_serialization_sha256(assignment)
+        if (measured.get("assignment_sha256") != assignment_serialization_sha256(assignment)
                 or measured.get("render_files") != production_cache.assignment_file_digests(assignment, render_fence)):
             raise ValueError("Native export source, assignment or renders differ from the KL measurement")
 
@@ -4791,6 +4822,7 @@ def _main_impl(argv: Sequence[str] | None = None):
         _PRODUCTION_CACHE_FINGERPRINT = _production_cache_fingerprint(
             production_cache, expected_keys, render_fence,
         )
+        production_cache.bind_render_file_reads(render_fence)
         production_cache.require_assignment_shapes(assignment, sidecar_shapes)
         print(
             "[export-stream] production-weight-cache direct path: "
@@ -5003,6 +5035,7 @@ def _main_impl(argv: Sequence[str] | None = None):
             export_cache_dir=args.export_cache_dir,
             layer_range=args.layer_range,
             model=model,
+            source_identity=source_identity,
         )
     finally:
         try:
@@ -5060,6 +5093,16 @@ def _main_impl(argv: Sequence[str] | None = None):
     else:
         writer.add_tensors(mtp_tensors)
 
+    required = set()
+    for key in expected_sidecars:
+        if (key.startswith(visual_prefixes) and key.endswith(".weight")
+                and assignment.get(recipe_owner_name(key, profile)) in {"NVFP4", "MXFP4"}):
+            key += "_packed"
+        required.add(key)
+    missing = required - writer.seen_keys
+    if missing:
+        raise ValueError(f"Native export did not emit required persistent keys: {sorted(missing)[:8]}")
+
     print("[export-stream] finalizing safetensors shards ...", flush=True)
     t_write = time.time()
     writer.finalize()
@@ -5091,11 +5134,11 @@ def _main_impl(argv: Sequence[str] | None = None):
         args.model, out_dir, config_assignment, config_bf16_passthrough,
         extra_ignore=extra_ignore,
         transform_config=None)
-    _copy_tokenizer(args.model, out_dir)
+    _copy_tokenizer(original_model, out_dir, code_root=args.model)
 
     with open(out_dir / "mixed_native_manifest.json", "w") as f:
         f.write(INSERTION_ASCII_INDENT2_LAX.text({
-            "source_model": args.model,
+            "source_model": original_model,
             "source_recipe": args.layer_config,
             "format_histogram": {f"{k[0]}/{k[1]}": v for k, v in hist.items()},
             "n_assignment_entries": len(config_assignment),
@@ -5120,7 +5163,7 @@ def _main_impl(argv: Sequence[str] | None = None):
     try:
         _write_shipcard(
             out_dir,
-            source_model=args.model,
+            source_model=original_model,
             layer_config_path=args.layer_config,
             assignment=assignment,
             config_assignment=config_assignment,
@@ -5558,7 +5601,7 @@ def _apply_visual_recipe_quant(
     return out
 
 
-def _copy_tokenizer(src_model: str, out_dir: Path) -> None:
+def _copy_tokenizer(src_model: str, out_dir: Path, *, code_root: str | None = None) -> None:
     src = Path(src_model)
     for name in (
         "tokenizer_config.json", "tokenizer.json", "chat_template.jinja",
@@ -5583,7 +5626,7 @@ def _copy_tokenizer(src_model: str, out_dir: Path) -> None:
     # (there's only ever a handful — the custom modules and occasionally
     # a `modular_*.py` generator; the autogen header warns not to ship
     # both but copying is harmless).
-    for py in src.glob("*.py"):
+    for py in Path(code_root or src_model).glob("*.py"):
         shutil.copy2(py, out_dir / py.name)
 
 

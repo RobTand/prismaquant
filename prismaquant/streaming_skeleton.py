@@ -47,7 +47,8 @@ def require_source_shapes(expected, geometry, *, where):
             raise ValueError(f"{where} {name} source shape {actual} != {shape}")
 
 
-def assignment_structure(model_path, model, profile, assignment_names=None, *, sidecar_shapes=None) -> set[str]:
+def assignment_structure(model_path, model, profile, assignment_names=None, *,
+                         sidecar_shapes=None, check_sidecar_sources=None) -> set[str]:
     """Classify structural owners on the body, visual, and MTP skeletons."""
     structural = set()
 
@@ -59,15 +60,17 @@ def assignment_structure(model_path, model, profile, assignment_names=None, *, s
     def classify(skeleton, assigned, *, sidecar=False):
         tensors = structural_passthrough_tensors(skeleton, profile)
         fixed = {recipe_owner_name(name, profile) for name in tensors}
-        shapes = {owner: tuple(param.shape)
+        slots = {name: tuple(param.shape)
                   for name, param in skeleton.named_parameters(remove_duplicate=False)
-                  if name not in tensors and (owner := recipe_owner_name(name, profile)) in assigned}
+                  if name not in tensors and recipe_owner_name(name, profile) in assigned}
+        shapes = {recipe_owner_name(name, profile): shape for name, shape in slots.items()}
         missing = assigned - fixed - shapes.keys()
         if missing:
             raise ValueError(f"assigned auxiliary projection absent from model skeleton: {sorted(missing)}")
         structural.update(fixed)
         if sidecar and sidecar_shapes is not None:
             sidecar_shapes.update(shapes)
+        return slots
 
     resident = tuple(recipe_owner_name(prefix.rstrip("."), profile) + "."
                      for prefix in profile.head_resident_extra_prefixes(model))
@@ -84,10 +87,15 @@ def assignment_structure(model_path, model, profile, assignment_names=None, *, s
             has_visual = any(name.startswith(visual_prefixes) for name, _ in model.named_modules())
             visual_model = model if has_visual else build_streaming_skeleton(
                 config, multimodal=True, log_prefix="[assignment-structure]")
-            classify(visual_model, visual, sidecar=True)
+            slots = classify(visual_model, visual, sidecar=True)
+            if check_sidecar_sources is not None:
+                check_sidecar_sources(visual_model, slots, visual_prefixes)
         if classify_mtp:
             with torch.device("meta"):
-                classify(build_mtp_wrapper(config, profile), mtp, sidecar=True)
+                wrapper = build_mtp_wrapper(config, profile)
+                classify(wrapper, mtp, sidecar=True)
+                if check_sidecar_sources is not None and mtp:
+                    check_sidecar_sources(wrapper.mtp, None, (profile.mtp_source_prefix(),))
     return structural
 
 

@@ -90,7 +90,6 @@ from prismaquant.source_prefetch import (
     prefetch_safetensors_checkpoint,
 )
 from .digests import DIRECT_UTF8_STRICT, file_digest_sha256hex
-from .production_weight_cache import require_render_files_unchanged
 
 
 def _load_probe_stats(path: str | Path, *, calib_hashes_out: set | None = None) -> dict:
@@ -264,26 +263,30 @@ def _profile_excludes_bpp_name(name: str, fmt: str, profile, *, structural_passt
     return False
 
 
-def _require_visual_source_shapes(model_path, profile, sidecar_shapes):
-    from .streamed_model_identity import indexed_source_geometry
-    from .streaming_skeleton import require_source_shapes, visual_recipe_prefixes
-
-    prefixes = visual_recipe_prefixes(profile)
-    expected = {owner: shape for owner, shape in sidecar_shapes.items() if owner.startswith(prefixes)}
-    if expected:
-        geometry = {recipe_owner_name(key, profile): tensor
-                    for key, tensor in indexed_source_geometry(model_path, prefixes).items()
-                    if key.endswith(".weight")}
-        require_source_shapes(expected, geometry, where="Visual Linear")
-
-
 def _structural_bpp_exclusions(model_path: str, profile, assignment_names=None, *, sidecar_shapes=None) -> set[str]:
-    from .streaming_skeleton import assignment_structure, build_streaming_skeleton, load_streaming_auto_config
+    from .model_profiles.base import load_complete_mtp_state_dict
+    from .streamed_model_identity import indexed_source_geometry
+    from .streaming_skeleton import (
+        assignment_structure, build_streaming_skeleton, load_streaming_auto_config, require_source_shapes,
+    )
+
+    def check_sidecar_sources(skeleton, slots, prefixes):
+        geometry = indexed_source_geometry(model_path, prefixes)
+        if slots is None:
+            prefix, = prefixes
+            raw = {name.removeprefix(prefix): tensor for name, tensor in geometry.items()}
+            load_complete_mtp_state_dict(profile, skeleton, raw, where="MTP KL source", assign=True)
+        else:
+            expected = {profile.export_tensor_name(profile.live_to_recipe_name(name)): shape
+                        for name, shape in slots.items()}
+            require_source_shapes(expected, geometry, where="Visual Linear")
 
     config = load_streaming_auto_config(model_path, model_path, trust_remote_code=profile.trust_remote_code)
     model = build_streaming_skeleton(config, multimodal=profile.requires_multimodal_skeleton(),
                                      log_prefix="[validate-kl]")
-    return assignment_structure(model_path, model, profile, assignment_names, sidecar_shapes=sidecar_shapes)
+    return assignment_structure(model_path, model, profile, assignment_names,
+                                sidecar_shapes=sidecar_shapes,
+                                check_sidecar_sources=check_sidecar_sources if _strict_production_cache_enabled() else None)
 
 
 def _assignment_bpp_details(
@@ -1312,7 +1315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pristine_cache_dir: object = "__unset__"
     from prismaquant.streamed_model_identity import (
         build_source_model_binding, checkpoint_read_fence, read_production_cache_index,
-        require_checkpoint_read_fence,
+        require_checkpoint_read_fence, require_render_files_unchanged,
         resolve_source_checkpoint_path, source_model_decode_contract,
     )
 
@@ -1344,8 +1347,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.model, profile, assignment_names, sidecar_shapes=sidecar_shapes,
     ) if profile else set()
     structural_passthrough -= output_head_aliases(profile)
-    if _strict_production_cache_enabled():
-        _require_visual_source_shapes(args.model, profile, sidecar_shapes)
     bpp_by_row = {}
     effective_assignments = []
     for assignment, row in assignments:
@@ -1708,6 +1709,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 resolved = row["resolved_assignment_payload"]
                 resolved["measurement_inputs"] = row["measurement_inputs"]
                 row["resolved_assignment_payload_sha256"] = DIRECT_UTF8_STRICT.sha256(resolved)
+            production_cache.bind_render_file_reads(cache_files)
             for assignment, _ in assignments:
                 production_cache.require_assignment_shapes(assignment, sidecar_shapes)
         if production_cache is not None and _strict_production_cache_enabled():

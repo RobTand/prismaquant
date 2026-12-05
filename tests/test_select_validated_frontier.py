@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import subprocess
 import sys
@@ -9,6 +8,8 @@ from pathlib import Path
 import math
 
 import pytest
+
+from frontier_receipt_fixtures import fixture_kl_receipt, payload_sha256 as _canonical_payload_sha256
 
 from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE as BODY_BPP, RESOLVED_ASSIGNMENT_SCHEMA
@@ -39,24 +40,49 @@ _STALE_CB_STAMP = {"schema": "prismaquant.cb_serialized_payload.v2",
                    "formats": ["NVFP4_CB_K16"]}
 
 
-def _canonical_payload_sha256(payload):
-    return hashlib.sha256(
-        json.dumps(
-            payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
-    ).hexdigest()
-
-
 def _selector_args(validation, layer_config, assignment, summary, *options, mode="best-kl"):
     return [
         "--validation-json", str(validation), "--mode", mode,
         "--output-layer-config", str(layer_config), "--output-assignment", str(assignment),
         "--output-summary", str(summary), *options,
     ]
+
+
+@pytest.mark.parametrize("change", ["outer-absent", "outer-conflict", "missing-scope", "mixed-scope"])
+def test_selector_binds_verified_inputs_and_checks_every_scope(tmp_path, change):
+    source = tmp_path / "source"
+    assignment = {"model.layers.0.mlp.down_proj": "NVFP4"}
+    source.write_text(json.dumps({"assignment": assignment}))
+    rows = [
+        {"label": label, "path": str(source), "bpp": 4.0, "bpp_scope": BODY_BPP, "kl_mean": kl,
+         "assignment_sha256": assignment_serialization_sha256(assignment)}
+        for label, kl in (("better", 0.01), ("worse", 0.02))
+    ]
+    receipt = fixture_kl_receipt({"results": rows})
+    better, worse = receipt["results"]
+    resolved = better["resolved_assignment_payload"]
+    evidence = resolved["measurement_inputs"]
+    if change == "outer-conflict":
+        better["measurement_inputs"] = dict(evidence, cache_sha256="d" * 64)
+    if change == "missing-scope":
+        del worse["kl_scope"]
+    if change == "mixed-scope":
+        worse["kl_scope"] = "full_sequence"
+        worse_resolved = worse["resolved_assignment_payload"]
+        worse_resolved["measurement_inputs"] = dict(evidence, kl_scope="full_sequence")
+        worse["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(worse_resolved)
+    validation, flat, envelope, summary = (tmp_path / name for name in ("validation", "flat", "envelope", "summary"))
+    validation.write_text(json.dumps(receipt))
+    args = _selector_args(validation, flat, envelope, summary)
+    if change == "outer-absent":
+        assert main(args) == 0
+        expected = dict(evidence, assignment_sha256=assignment_serialization_sha256(assignment))
+        for output in (flat, envelope):
+            assert json.loads(output.read_text())["__prismaquant__"]["measurement_inputs"] == expected
+    else:
+        with pytest.raises(ValueError, match="outside the verified assignment payload|differs from its measurement scope"):
+            main(args)
+        assert not any(path.exists() for path in (flat, envelope, summary))
 
 
 def _with_verified_allocations(tmp_path, rows):
@@ -549,7 +575,7 @@ def test_selector_cli_reports_mixed_era_surrogates_without_pooling(tmp_path, cap
     for row in results:
         row["assignment_sha256"] = assignment_serialization_sha256(assignment)
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({"results": results}))
+    validation_path.write_text(json.dumps(fixture_kl_receipt({"results": results})))
     summary_path = tmp_path / "selection.json"
     assert main(_selector_args(
         validation_path, tmp_path / "layer_config.json",
@@ -611,7 +637,7 @@ def test_select_validated_frontier_cli_writes_layer_config(tmp_path):
         "assignment": assignment,
     }))
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({
+    validation_path.write_text(json.dumps(fixture_kl_receipt({
         "results": [{
             "label": "candidate",
             "path": str(assignment_path),
@@ -620,7 +646,7 @@ def test_select_validated_frontier_cli_writes_layer_config(tmp_path):
             "assignment_sha256": assignment_serialization_sha256(assignment),
             "format_counts": {"NVFP4": 1, "MXFP8_E4M3": 1, "BF16": 1},
         }],
-    }))
+    })))
     layer_config = tmp_path / "layer_config.json"
     layer_config.write_text(json.dumps({
         "__prismaquant__": {
@@ -666,7 +692,7 @@ def test_selector_uses_validator_resolved_full_assignment_not_raw_delta(tmp_path
         resolved["assignment"]
     )
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({
+    validation_path.write_text(json.dumps(fixture_kl_receipt({
         "results": [{
             "label": "candidate",
             "path": str(raw_path),
@@ -678,7 +704,7 @@ def test_selector_uses_validator_resolved_full_assignment_not_raw_delta(tmp_path
                 _canonical_payload_sha256(resolved)
             ),
         }],
-    }))
+    })))
     layer_config = tmp_path / "layer_config.json"
     assignment_out = tmp_path / "selected_assignment.json"
 
@@ -702,7 +728,7 @@ def test_frontier_refuses_unbound_ignore_and_emits_bound_policy(tmp_path):
         "assignment_sha256": digest, "profile_pins": pins, "resolved_assignment_payload": resolved,
         "resolved_assignment_payload_sha256": _canonical_payload_sha256(resolved),
     }
-    validation.write_text(json.dumps({"results": [row]}))
+    validation.write_text(json.dumps(fixture_kl_receipt({"results": [row]})))
     args = _selector_args(validation, recipe, picked, summary)
     with pytest.raises(ValueError, match="profile_pins.*outside"):
         main(args)
@@ -712,7 +738,7 @@ def test_frontier_refuses_unbound_ignore_and_emits_bound_policy(tmp_path):
     resolved.update(profile_pins=pins, effective_assignment=effective,
                     effective_assignment_sha256=assignment_serialization_sha256(effective))
     row["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(resolved)
-    validation.write_text(json.dumps({"results": [row]}))
+    validation.write_text(json.dumps(fixture_kl_receipt({"results": [row]})))
     assert main(args) == 0
     assert json.loads(picked.read_text())["assignment"] == effective
     for output in (recipe, picked):
@@ -746,7 +772,7 @@ def test_selector_publishes_hash_bound_serving_scope(tmp_path, measured_head_row
     scope = selected["tessera_serving_scope"]
     recipe, assignment, summary = (tmp_path / f"{name}.json" for name in ("recipe", "assignment", "summary"))
     validation = tmp_path / "validation.json"
-    validation.write_text(json.dumps({"results": [row]}))
+    validation.write_text(json.dumps(fixture_kl_receipt({"results": [row]})))
     args = _selector_args(validation, recipe, assignment, summary)
     if conflict:
         destination = selected["assignment"] | {"__prismaquant__": {
@@ -851,7 +877,7 @@ def test_unbound_legacy_tp_cannot_set_the_kl_baseline(tmp_path, measured_head_ro
         with pytest.raises(ValueError, match="authenticate.*remeasure"):
             rank([legacy, valid])
     validation, recipe, picked, summary = (tmp_path / name for name in ("kl", "recipe", "picked", "summary"))
-    validation.write_text(json.dumps({"results": [legacy, valid]}))
+    validation.write_text(json.dumps(fixture_kl_receipt({"results": [legacy, valid]})))
     with pytest.raises(ValueError, match="authenticate.*remeasure"):
         main(_selector_args(validation, recipe, picked, summary, "--max-kl-delta", "0.01",
                             "--decode-workload", "B1", mode="best-tok-per-j"))
@@ -897,7 +923,7 @@ def test_resolved_source_tp_must_be_bound_before_kl_baseline(tmp_path, measured_
     valid = measured_head_row | dict(label="bound", decode_tok_per_j=2, decode_workload="B1")
     rows = [historic, valid]
     validation, recipe, pick, summary = (tmp_path / n for n in ("kl", "recipe", "pick", "summary"))
-    validation.write_text(json.dumps({"results": rows}))
+    validation.write_text(json.dumps(fixture_kl_receipt({"results": rows})))
     args = _selector_args(validation, recipe, pick, summary, "--max-kl-delta", ".01",
                           "--decode-workload", "B1", mode="best-tok-per-j")
     if binding == "tp2":
@@ -940,7 +966,7 @@ def test_frontier_refuses_unbound_serving_metadata_before_any_write(tmp_path, me
         recipe.write_text(json.dumps(resolved["assignment"] | {"__prismaquant__": {"tp_degree": 4}}))
         picked.write_text("previous assignment")
         summary.write_text("previous summary")
-    validation.write_text(json.dumps({"results": [row]}))
+    validation.write_text(json.dumps(fixture_kl_receipt({"results": [row]})))
     before = {path: path.read_bytes() for path in tmp_path.iterdir()}
     with pytest.raises(ValueError, match="authenticate.*scope; remeasure" if legacy else "TP degree requires"):
         main(_selector_args(validation, recipe, picked, summary))
@@ -963,7 +989,7 @@ def test_selector_rejects_spliced_resolved_assignment_payload(tmp_path):
     spliced_payload["assignment"][qname] = "MXFP8_E4M3"
 
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({
+    validation_path.write_text(json.dumps(fixture_kl_receipt({
         "results": [{
             "label": "spliced",
             "path": str(raw_path),
@@ -973,7 +999,7 @@ def test_selector_rejects_spliced_resolved_assignment_payload(tmp_path):
             "resolved_assignment_payload": spliced_payload,
             "resolved_assignment_payload_sha256": validator_payload_sha256,
         }],
-    }))
+    })))
     with pytest.raises(ValueError) as error:
         main(_selector_args(
             validation_path, tmp_path / "layer_config.json",
@@ -1009,7 +1035,7 @@ def test_selector_carries_non_cb_whole_artifact_budget_to_layer_config(tmp_path)
         "assignment": assignment,
     }))
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({
+    validation_path.write_text(json.dumps(fixture_kl_receipt({
         "results": [{
             "label": "candidate",
             "path": str(assignment_path),
@@ -1017,7 +1043,7 @@ def test_selector_carries_non_cb_whole_artifact_budget_to_layer_config(tmp_path)
             "last_token_kl": 0.01,
             "assignment_sha256": assignment_serialization_sha256(assignment),
         }],
-    }))
+    })))
     layer_config = tmp_path / "layer_config.json"
     assignment_out = tmp_path / "selected_assignment.json"
 
@@ -1039,7 +1065,7 @@ def test_selector_refuses_a_retired_codebook_rung(tmp_path):
         "assignment": assignment,
     }))
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({
+    validation_path.write_text(json.dumps(fixture_kl_receipt({
         "results": [{
             "label": "candidate_cb",
             "path": str(assignment_path),
@@ -1047,7 +1073,7 @@ def test_selector_refuses_a_retired_codebook_rung(tmp_path):
             "last_token_kl": 0.01,
             "assignment_sha256": assignment_serialization_sha256(assignment),
         }],
-    }))
+    })))
 
     result = _run_selector(*_selector_args(
         validation_path, tmp_path / "layer_config.json",
@@ -1111,7 +1137,7 @@ def test_budget_selector_requires_reconciled_export_gate(
     assignment_path = tmp_path / f"{case}.json"
     assignment_path.write_text(json.dumps(assignment_payload))
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({
+    validation_path.write_text(json.dumps(fixture_kl_receipt({
         "results": [{
             "label": case,
             "path": str(assignment_path),
@@ -1122,7 +1148,7 @@ def test_budget_selector_requires_reconciled_export_gate(
             ),
             "whole_artifact_upper_bound_bytes": 9_000,
         }],
-    }))
+    })))
 
     with pytest.raises(ValueError, match=expected_error):
         main(_selector_args(
@@ -1158,7 +1184,7 @@ def test_budget_cli_tail_veto_inert_ignores_over_cap_tail_columns(tmp_path):
     fit_path = _write_candidate("fit", 9_000, stamped=True)
     over_path = _write_candidate("over", 12_000, stamped=False)
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({
+    validation_path.write_text(json.dumps(fixture_kl_receipt({
         "results": [
             {
                 "label": "fit",
@@ -1178,7 +1204,7 @@ def test_budget_cli_tail_veto_inert_ignores_over_cap_tail_columns(tmp_path):
                 "whole_artifact_upper_bound_bytes": 12_000,
             },
         ],
-    }))
+    })))
     summary_path = tmp_path / "selection.json"
 
     assert main(_selector_args(
@@ -1201,7 +1227,7 @@ def test_selector_drops_a_stale_cb_stamp_on_a_non_cb_assignment(tmp_path):
         "assignment": assignment,
     }))
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({
+    validation_path.write_text(json.dumps(fixture_kl_receipt({
         "results": [{
             "label": "candidate",
             "path": str(assignment_path),
@@ -1209,7 +1235,7 @@ def test_selector_drops_a_stale_cb_stamp_on_a_non_cb_assignment(tmp_path):
             "last_token_kl": 0.01,
             "assignment_sha256": assignment_serialization_sha256(assignment),
         }],
-    }))
+    })))
 
     assert main(_selector_args(
         validation_path, tmp_path / "layer_config.json",
@@ -1230,7 +1256,7 @@ def test_select_validated_frontier_diagnostics_include_dominated_rows(tmp_path):
         assignment_paths[label] = path
 
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({
+    validation_path.write_text(json.dumps(fixture_kl_receipt({
         "results": [
             {"label": "a", "path": str(assignment_paths["a"]), "bpp_scope": BODY_BPP, "bpp": 4.5,
              "assignment_sha256": assignment_sha256,
@@ -1243,7 +1269,7 @@ def test_select_validated_frontier_diagnostics_include_dominated_rows(tmp_path):
              "assignment_sha256": assignment_sha256,
              "last_token_kl": 0.05, "mse": {"predicted_dloss_sum": 3.0}},
         ],
-    }))
+    })))
     layer_config = tmp_path / "layer_config.json"
     assignment_out = tmp_path / "selected_assignment.json"
     summary_path = tmp_path / "selection.json"
@@ -1523,7 +1549,7 @@ def _write_validation(tmp_path, rows, columns=("kl_p99",)):
             **{c: row[c] for c in columns if c in row},
         })
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({"results": results}))
+    validation_path.write_text(json.dumps(fixture_kl_receipt({"results": results})))
     return validation_path
 
 
@@ -1679,7 +1705,7 @@ def _rate_axis_cli_fixture(tmp_path, *, formats):
         "assignment": assignment,
     }))
     validation_path = tmp_path / "validation.json"
-    validation_path.write_text(json.dumps({
+    validation_path.write_text(json.dumps(fixture_kl_receipt({
         "results": [
             {
                 "label": "alloc_4.0",
@@ -1700,7 +1726,7 @@ def _rate_axis_cli_fixture(tmp_path, *, formats):
                 "format_counts": {formats[0]: 1, formats[1]: 1},
             },
         ],
-    }))
+    })))
     layer_config = tmp_path / "layer_config.json"
     layer_config.write_text(json.dumps({
         "__prismaquant__": {"target_profile": "research"},
@@ -1913,7 +1939,7 @@ def test_comparison_only_row_sharing_override_path_does_not_block_eligible_winne
             row["comparison_only"] = True
         rows.append(row)
     validation = tmp_path / "validation.json"
-    validation.write_text(json.dumps({"results": rows}))
+    validation.write_text(json.dumps(fixture_kl_receipt({"results": rows})))
     recipe, picked, summary = (tmp_path / name for name in ("recipe.json", "assignment.json", "summary.json"))
     assert main(_selector_args(validation, recipe, picked, summary)) == 0
     published = json.loads(summary.read_text())

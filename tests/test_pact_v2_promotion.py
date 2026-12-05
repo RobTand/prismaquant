@@ -7,6 +7,8 @@ import sys
 
 import pytest
 
+from frontier_receipt_fixtures import fixture_kl_receipt
+
 from prismaquant import pact_v2_promotion as promotion
 from prismaquant import select_validated_frontier as selector
 from prismaquant import tessera_export_lane as exporter
@@ -550,7 +552,9 @@ def test_legacy_resolved_assignment_survives_source_replacement(tmp_path, served
     assert picked["kl"] == .21 and picked["resolved_assignment_payload"]["assignment"] == legacy
     with pytest.raises(ValueError, match="payload does not match the identity"):
         selector.measured_rows([row | {"resolved_assignment_payload_sha256": "6" * 64}])
-    assert selector.main(_selection_args(tmp_path, row)) == 0
+    argv = _selection_args(tmp_path, row)
+    (tmp_path / "validation.json").write_text(json.dumps(fixture_kl_receipt({"results": [row]})))
+    assert selector.main(argv) == 0
     assert json.loads((tmp_path / "assignment.json").read_bytes())["assignment"] == legacy
 
 

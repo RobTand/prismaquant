@@ -33095,10 +33095,17 @@ The pipeline passes `ALLOW_PINNED` to KL as `--allow-pinned`. Replay, cache look
 Each validation result records those pins in `profile_pins`.
 The pipeline binds cached KL results to `ALLOW_PINNED` before reuse.
 Before ranking, the pipeline verifies each frontier row against the checkpoint,
-calibration draw, measurement scope, and render cache. It measures stale rows again.
-Both selected recipes carry the checkpoint and render identities. Native export
-checks them before it writes the artifact. The pipeline measures a recached
-selection with the recached renders before it sends the recipe to export.
+calibration draw, measurement scope, and render cache. It checks file identities
+again after the last row and measures stale rows again.
+The selector checks the scope of each assignment-KL row. It reads the binding
+from the verified payload. Both selected recipes carry the checkpoint and render identities.
+Native export requires that binding for a validated selection.
+Native export loads the bound checkpoint from a private verified copy.
+It verifies serialized render bytes before it decodes them.
+It checks exact persistent sidecar keys in the source and in the export.
+Strict KL checks assigned visual and MTP sources before it loads the teacher.
+Indexed shards must contain exactly the tensor keys that the index assigns them.
+The pipeline measures a recached selection with the recached renders before export.
 KL loads passthrough weights at source precision. Mixed-dtype Linears, convolutions, and norms return the activation dtype.
 Native FP8 export requires declared 128 × 128 blocks and a scale grid that matches the weight shape.
 Runtime-native readers use `weight_scale_inv`. Compressed-tensors uses `weight_scale`.

@@ -20,6 +20,8 @@ from unittest.mock import ANY, patch
 
 import pytest
 
+from frontier_receipt_fixtures import fixture_kl_receipt
+
 import prismaquant.allocator as alloc
 import prismaquant.allocator_candidates as ac
 from prismaquant import shipcard
@@ -445,13 +447,13 @@ def _run_selector(tmp_path, meta):
         "assignment": assignment,
     }))
     validation = tmp_path / "validation.json"
-    validation.write_text(json.dumps({"results": [{
+    validation.write_text(json.dumps(fixture_kl_receipt({"results": [{
         "label": "alloc_4.0", "path": str(assignment_path), "bpp": 4.0,
         "bpp_scope": "body_assignment_tensor_payload",
         "last_token_kl": 0.02,
         "assignment_sha256": assignment_serialization_sha256(assignment),
         "format_counts": {"NVFP4": 1, "BF16": 1},
-    }]}))
+    }]})))
     layer_config = tmp_path / "layer_config.json"
     layer_config.write_text(json.dumps({
         "model.layers.0.self_attn.q_proj": {"data_type": "float", "bits": 16},

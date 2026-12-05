@@ -4,6 +4,7 @@ import json
 from prismaquant import digests, layer_config, select_validated_frontier as selector
 from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import RESOLVED_ASSIGNMENT_SCHEMA
+from frontier_receipt_fixtures import fixture_kl_receipt
 
 
 def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypatch):
@@ -21,7 +22,7 @@ def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypat
         ensure_ascii=False, allow_nan=False,
     ).encode("utf-8")
     validation = tmp_path / "validation.json"
-    validation.write_text(json.dumps({"results": [{
+    receipt = fixture_kl_receipt({"results": [{
         "label": "candidate",
         "path": source,
         "bpp": 2.3, "bpp_scope": "body_assignment_tensor_payload",
@@ -29,7 +30,11 @@ def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypat
         "assignment_sha256": identity,
         "resolved_assignment_payload": payload,
         "resolved_assignment_payload_sha256": hashlib.sha256(expected).hexdigest(),
-    }]}))
+    }]})
+    payload = receipt["results"][0]["resolved_assignment_payload"]
+    expected = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False, allow_nan=False).encode("utf-8")
+    validation.write_text(json.dumps(receipt))
 
     owner_outputs = []
     hash_inputs = []

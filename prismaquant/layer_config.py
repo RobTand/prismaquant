@@ -31,6 +31,8 @@ PACT_V2_ASSIGNMENT_SCHEMA = "prismaquant.pact_v2_assignment.v1"
 PACT_V2_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.v1"
 SERVED_VALIDATION_KEY = "pact_v2_served_validation"
 PACT_V2_RECEIPT_PIN = "served_validation_receipt_sha256"
+_KL_SCOPE_FIELDS = ("kl_scope", "token_scope", "eval_protocol", "evaluation_protocol",
+                    "measurement_protocol", "measurement_purpose")
 
 
 def is_layer_config_meta_key(name: str) -> bool:
@@ -59,6 +61,26 @@ def verified_resolved_assignment_payload(row: Mapping) -> Mapping:
         )
     require_bound_assignment_policy(row, payload)
     return payload
+
+
+def kl_measurement_scope(receipt):
+    calibration = receipt.get("calibration", {})
+    if not isinstance(calibration, Mapping):
+        raise ValueError("Invalid KL calibration header")
+    scope = {key: calibration.get(key, receipt.get(key)) for key in _KL_SCOPE_FIELDS}
+    if any(key in receipt and receipt[key] != value for key, value in scope.items()):
+        raise ValueError("Conflicting KL measurement scope in receipt header")
+    return scope
+
+
+def row_matches_kl_scope(row, scope, evidence=None):
+    if not isinstance(row, Mapping) or scope["kl_scope"] not in ("full_sequence", "last_token"):
+        return False
+    if evidence is None:
+        evidence = row.get("measurement_inputs", {})
+    return (isinstance(evidence, Mapping)
+            and all(row.get(key) == value and evidence.get(key, value) == value
+                    for key, value in scope.items()))
 
 
 def quantizable_population_counts(population: Mapping) -> tuple[int, int]:
