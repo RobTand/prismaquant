@@ -38,7 +38,7 @@ def _export_writes(root, monkeypatch):
         "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
         "vision_config": {"num_hidden_layers": 1},
     }))
-    vision = "model.vision_tower.vision_model.encoder.layers.0.attn.qkv"
+    vision = "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear"
     save_file({vision + ".weight": torch.ones(32, 32, dtype=torch.bfloat16) / 64},
               str(source / "model.safetensors"))
     recipe = root / "layer_config.json"

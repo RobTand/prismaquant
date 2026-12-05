@@ -58,7 +58,7 @@ def test_native_main_emits_gemma_visual_recipe_and_matching_config(
     monkeypatch.setattr(exporter, "materialize_tensors_streaming",
                         lambda *args, **kwargs: ({}, {}))
     skeleton = torch.nn.Module()
-    for name in (VISION, PROJECTOR):
+    for name in (VISION, PROJECTOR, bf16):
         parent = skeleton
         for component in name.split(".")[:-1]:
             if not hasattr(parent, component):

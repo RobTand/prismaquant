@@ -105,6 +105,7 @@ def test_additivity_remeasures_old_single_assignment(tmp_path, fails):
     result = run_shell(tmp_path, block + '\nprintf "AUDIT_RESULT=%s" "$AURA_MEASURED_KL"', values)
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "calls.txt").exists(), "The report reused an old single-assignment KL."
+    assert "--allow-pinned conv.out_proj" in (tmp_path / "calls.txt").read_text()
     assert result.stdout.endswith("AUDIT_RESULT=" + ("" if fails else "0.75"))
 
 
@@ -141,7 +142,7 @@ def measurement_environment(tmp_path, *, real_calibration=False):
         PreTrainedTokenizerFast(tokenizer_object=tokenizer).save_pretrained(model)
     cache = artifacts / "cache.pkl"
     cache.write_bytes(b"cache")
-    settings = dict(stage_request(), MODEL_PATH=model, FORMATS="FP8_DYNAMIC")
+    settings = dict(stage_request(), MODEL_PATH=model, FORMATS="FP8_DYNAMIC", ALLOW_PINNED="conv.out_proj")
     request = artifacts / "stage_settings.json"
     request.write_text(json.dumps(stage_settings_document(settings)))
     draw_hash = calibration_data_hash(load_calibration(Tokenizer(), str(corpus), 8, 128))
@@ -152,6 +153,7 @@ def measurement_environment(tmp_path, *, real_calibration=False):
         "FORMATS": "FP8_DYNAMIC", "DATASET": corpus, "AURA_COST_NSAMPLES": 8,
         "AURA_COST_SEQLEN": 128, "AURA_COST_CALIB_SEED": 42, "DEVICE": "cuda",
         "PRODUCTION_RENDER_COST_CACHE_PATH": cache, "PRODUCTION_RENDER_COST_CACHE_DIR": artifacts,
+        "ALLOW_PINNED": "conv.out_proj",
         "AUDIT_DRAW_HASH": draw_hash, "AUDIT_REAL_CALIBRATION": int(real_calibration),
     }, settings
 
@@ -188,7 +190,7 @@ def test_bound_assignment_and_draw_reuses_measurement(tmp_path, record_name):
     assert result.stdout.endswith("AUDIT_RESULT=0.125")
 
 
-@pytest.mark.parametrize("drift", ["assignment_bytes", "draw", "result_bytes", "cache", "render"])
+@pytest.mark.parametrize("drift", ["assignment_bytes", "draw", "result_bytes", "cache", "render", "pins"])
 def test_bound_record_rejects_changed_inputs(tmp_path, drift):
     from prismaquant import pipeline
     from prismaquant.footprint import assignment_serialization_sha256
@@ -213,7 +215,7 @@ def test_bound_record_rejects_changed_inputs(tmp_path, drift):
     elif drift == "cache":
         Path(values["PRODUCTION_RENDER_COST_CACHE_PATH"]).write_bytes(b"new-cache")
     else:
-        settings["PRISMAQUANT_GPTQ_DAMP"] = "new-render"
+        settings["ALLOW_PINNED" if drift == "pins" else "PRISMAQUANT_GPTQ_DAMP"] = "changed"
         document = pipeline.stage_settings_document(settings)
     assert pipeline.assignment_kl_measurement(record, assignment, document, **kwargs) is None
 

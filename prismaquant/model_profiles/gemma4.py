@@ -155,7 +155,7 @@ class Gemma4Profile(ModelProfile):
             prefix += "language_model."
         return [f"{prefix}{name}." for name in (
             "embed_tokens_per_layer", "per_layer_model_projection", "per_layer_projection_norm",
-        ) if getattr(base, name, None) is not None]
+        )]
 
     def export_tensor_name(self, model_qname: str) -> str:
         """Keep body/expert export keys in recipe form.

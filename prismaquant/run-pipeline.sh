@@ -1629,6 +1629,7 @@ PY
       --device "$DEVICE"
       --kl-scope "$VALIDATED_FRONTIER_KL_SCOPE"
       --kl-cuda-graphs "$VALIDATED_FRONTIER_KL_CUDA_GRAPHS"
+      --allow-pinned "$ALLOW_PINNED"
       --source-prefetch "$VALIDATED_SOURCE_PREFETCH"
       --source-prefetch-max-gb "$VALIDATED_SOURCE_PREFETCH_MAX_GB"
       --source-prefetch-headroom-gb "$VALIDATED_SOURCE_PREFETCH_HEADROOM_GB"
@@ -1923,6 +1924,7 @@ if [[ "$COST_MODE" == "aura" && "$AURA_ADDITIVITY_GATE" != "0" \
         --calib-seqlen "$AURA_COST_SEQLEN" \
         --calib-seed "$AURA_COST_CALIB_SEED" \
         --measurement-purpose additivity \
+        --allow-pinned "$ALLOW_PINNED" \
         --kl-scope full_sequence \
         --assignment-materialization inplace \
         --production-weight-cache "$PRODUCTION_RENDER_COST_CACHE_PATH" \

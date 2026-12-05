@@ -484,7 +484,9 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/contract_checks",
         ":prismaquant/pact_selection",
+        ":prismaquant/recipe_names",
         ":prismaquant/schemas",
     ],
 )
@@ -7070,6 +7072,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/mxfp4_widen",
         ":prismaquant/probe_inventory",
+        ":prismaquant/recipe_names",
         ":prismaquant/residency_map",
         ":prismaquant/residency_shard_reader",
         ":prismaquant/source_read_plan",
@@ -8348,6 +8351,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/model_walk",
+        ":prismaquant/recipe_names",
     ],
 )
 
@@ -8381,6 +8385,7 @@ pq_py_library(
         ":prismaquant/output_head",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/probe_inventory",
+        ":prismaquant/recipe_names",
         ":prismaquant/render_cache_paths",
         ":prismaquant/render_score",
         ":prismaquant/residency_map",
@@ -10329,7 +10334,6 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_profiles/structure/__init__",
         ":prismaquant/model_profiles/vllm_registry",
-        ":prismaquant/model_runtime",
         ":prismaquant/name_projection",
         ":prismaquant/native_render_codec",
         ":prismaquant/native_render_levers",
@@ -10338,6 +10342,7 @@ pq_py_library(
         ":prismaquant/probe_inventory",
         ":prismaquant/production_weight_cache",
         ":prismaquant/qnames",
+        ":prismaquant/recipe_names",
         ":prismaquant/research_cost_acceptance",
         ":prismaquant/routed_experts",
         ":prismaquant/schemas",
@@ -10350,7 +10355,6 @@ pq_py_library(
         ":prismaquant/streaming_skeleton",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
-        "@pq_pip//transformers",
     ],
 )
 
@@ -14847,6 +14851,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/recipe_names",
+    srcs = [
+        "prismaquant/recipe_names.py",
+    ],
+)
+
+pq_py_library(
     name = "tools/check_stageb_a4_quantizer",
     srcs = [
         "tools/check_stageb_a4_quantizer.py",
@@ -15960,6 +15971,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/spec_documents",
+        ":prismaquant/recipe_names",
         "@pq_pip//torch",
     ],
 )
@@ -16551,6 +16563,7 @@ pq_py_library(
         ":prismaquant/gpu_guard",
         ":prismaquant/kl_measurement",
         ":prismaquant/layer_config",
+        ":prismaquant/layer_streaming",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -16562,6 +16575,7 @@ pq_py_library(
         ":prismaquant/priced_cell",
         ":prismaquant/production_weight_cache",
         ":prismaquant/read_traffic",
+        ":prismaquant/recipe_names",
         ":prismaquant/schemas",
         ":prismaquant/select_validated_frontier",
         ":prismaquant/serving_scope_metadata",
@@ -18132,7 +18146,9 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/model_profiles/structure/__init__",
         ":prismaquant/model_runtime",
+        ":prismaquant/recipe_names",
         ":prismaquant/staged_tier_policy",
         ":prismaquant/staged_whole_file",
         "@pq_pip//accelerate",

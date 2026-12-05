@@ -22,6 +22,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from native_export_fixtures import lfm_source, untied_gemma4_source
+
 from prismaquant.name_projection import fused_sibling_group_key
 import prismaquant.export_native_compressed as _test_exporter
 from prismaquant.native_render_levers import NativeRenderLevers
@@ -66,36 +68,6 @@ from prismaquant.model_profiles.qwen3_5 import Qwen3_5Profile
 from prismaquant.model_profiles.gemma4 import Gemma4Profile
 from prismaquant import format_registry as fr
 from prismaquant.layer_streaming import _dequant_fp8_block_weight
-
-
-@pytest.fixture
-def lfm_source(tmp_path, monkeypatch):
-    from safetensors.torch import save_file
-    from transformers import Lfm2MoeConfig, Lfm2MoeForCausalLM
-
-    from prismaquant import gpu_guard
-
-    src = tmp_path / "source"
-    src.mkdir()
-    cfg = Lfm2MoeConfig(
-        vocab_size=128, hidden_size=128, intermediate_size=256, num_hidden_layers=2,
-        num_dense_layers=2, num_attention_heads=4, num_key_value_heads=2,
-        layer_types=["full_attention", "conv"], tie_word_embeddings=True,
-    )
-    cfg.architectures = ["Lfm2MoeForCausalLM"]
-    cfg.save_pretrained(src)
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(5827)
-        model = Lfm2MoeForCausalLM(cfg)
-        source = {key: torch.randn(value.shape).bfloat16()
-                  for key, value in model.state_dict().items() if key != "lm_head.weight"}
-        source["model.embedding_norm.weight"] = torch.randn(cfg.hidden_size)
-        for projection in ("in_proj", "out_proj"):
-            name = f"model.layers.1.conv.{projection}.weight"
-            source[name] = torch.rand(source[name].shape)
-    save_file(source, src / "model.safetensors")
-    monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
-    return src, source
 
 
 @pytest.mark.parametrize("ignore,explicit", [
@@ -180,52 +152,9 @@ def test_qwen_vl_export_keeps_visual_embedding_and_mtp_norm(tmp_path, monkeypatc
         assert name + ".weight_scale" in written
 
 
-@pytest.fixture
-def untied_gemma4_source(tmp_path, monkeypatch, request):
-    from safetensors.torch import save_file
-    from transformers import Gemma4ForCausalLM, Gemma4TextConfig
-
-    from prismaquant import gpu_guard
-
-    src = tmp_path / "src"
-    src.mkdir()
-    cfg = Gemma4TextConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
-                           num_attention_heads=2, num_key_value_heads=1, head_dim=16, global_head_dim=16,
-                           hidden_size_per_layer_input=getattr(request, "param", 0),
-                           vocab_size_per_layer_input=64, layer_types=["full_attention"],
-                           tie_word_embeddings=False)
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(1)
-        model = Gemma4ForCausalLM(cfg)
-    tensors = {
-        ("model.language_model." + k.removeprefix("model.") if k.startswith("model.") else k):
-        v.detach().to(torch.bfloat16).contiguous().clone()
-        for k, v in model.state_dict().items()
-    }
-    if cfg.hidden_size_per_layer_input:
-        tensors["model.language_model.per_layer_projection_norm.weight"] = torch.full(
-            (cfg.hidden_size_per_layer_input,), 0.123456, dtype=torch.float32)
-    head_weight = torch.ones_like(tensors.pop("lm_head.weight"))
-    (src / "config.json").write_text(json.dumps({
-        "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
-        "tie_word_embeddings": False, "text_config": cfg.to_dict(),
-    }))
-    monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
-
-    def write(*heads):
-        for name in heads:
-            tensors[name + ".weight"] = head_weight * (3 if len(heads) > 1 and name != "lm_head" else 1)
-        save_file(tensors, src / "model.safetensors")
-        if len(heads) > 1:
-            index = {"weight_map": dict.fromkeys(tensors, "model.safetensors")}
-            (src / "model.safetensors.index.json").write_text(json.dumps(index))
-        return src, head_weight
-
-    return write
-
-
 @pytest.mark.parametrize("untied_gemma4_source", [128], indirect=True)
-@pytest.mark.parametrize("case", ["recipe", "checkpoint", "text", "fp32", "source_fp8", "missing"])
+@pytest.mark.parametrize("case", ["recipe", "checkpoint", "text", "fp32", "source_fp8",
+                                  "block64", "bad_grid", "missing", "missing_bf16", "omitted", "disabled"])
 def test_gemma4_exports_per_layer_input_head(tmp_path, untied_gemma4_source, case):
     from safetensors.torch import load_file, save_file
 
@@ -243,22 +172,30 @@ def test_gemma4_exports_per_layer_input_head(tmp_path, untied_gemma4_source, cas
     weight = disk + ".weight"
     if case == "fp32":
         source[weight] = torch.full_like(source[weight], 0.123456, dtype=torch.float32)
-    if case == "source_fp8":
-        cfg["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    if case in {"source_fp8", "block64", "bad_grid"}:
+        block = 64 if case == "block64" else 128
+        cfg["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [block, block]}
         source[weight] = torch.full_like(source[weight], 2, dtype=torch.float8_e4m3fn)
-        source[disk + ".weight_scale_inv"] = torch.full((1, 1), 3.0)
-    if case == "missing":
+        source[disk + ".weight_scale_inv"] = torch.full((2 if case != "source_fp8" else 1, 1), 3.0)
+    if case in {"missing", "missing_bf16", "omitted", "disabled"}:
         del source[weight]
+    if case == "disabled":
+        cfg["text_config"]["hidden_size_per_layer_input"] = 0
     cfg_path.write_text(json.dumps(cfg))
     save_file(source, src / "model.safetensors")
     immutable = ("model.embed_tokens_per_layer", "model.per_layer_projection_norm")
-    projection_format = "BF16" if case in {"fp32", "source_fp8"} else "FP8_E4M3"
+    projection_format = "BF16" if case in {"fp32", "source_fp8", "block64", "bad_grid", "missing_bf16"} else "FP8_E4M3"
     body = "model.layers.0.self_attn.o_proj"
-    recipe.write_text(json.dumps({**dict.fromkeys((*immutable, body), "FP8_E4M3"),
-                                  (disk if case == "checkpoint" else name): projection_format}))
+    assignment = dict.fromkeys((body,) if case == "disabled" else (*immutable, body), "FP8_E4M3")
+    if case != "omitted":
+        assignment[disk if case == "checkpoint" else name] = projection_format
+    recipe.write_text(json.dumps(assignment))
     args = ["--model", str(src), "--layer-config", str(recipe), "--output", str(out)]
-    if case == "missing":
-        with pytest.raises(ValueError, match="quantized resident Linear.*per_layer_model_projection"):
+    failure = {"block64": "FP8_SOURCE.*block size", "bad_grid": "expected .out_blocks, in_blocks.",
+               "missing": "quantized resident Linear", "missing_bf16": "resident Linear",
+               "omitted": "resident Linear", "disabled": "absent from model skeleton"}.get(case)
+    if failure:
+        with pytest.raises(ValueError, match=f"(?=.*{failure})(?=.*per_layer_model_projection)"):
             enc.main(args)
         assert not out.exists()
         return
@@ -4039,6 +3976,7 @@ class TestPassthroughSourceIntegrityCoercion(unittest.TestCase):
         save_file(tensors, str(shard))
         with open(td / "model.safetensors.index.json", "w") as f:
             json.dump({"weight_map": {k: shard.name for k in tensors}}, f)
+        (td / "config.json").write_text('{"quantization_config":{"weight_block_size":[128,128]}}')
         return str(td)
 
     def _fp8_qkv(self, td: Path) -> tuple[str, dict[str, str]]:

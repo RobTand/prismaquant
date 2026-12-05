@@ -10,10 +10,40 @@ profile that motivated it, LFM2.5) and the safety behaviors.
 """
 import re
 
+import pytest
 import torch
 
 from prismaquant.layer_streaming import _pack_per_expert_into_packed
 from prismaquant.model_profiles.lfm2_moe import Lfm2MoeProfile
+
+
+@pytest.mark.parametrize("wrapper", [False, True])
+def test_gemma_packs_split_experts_in_both_namespaces(wrapper):
+    from transformers import Gemma4Config, Gemma4ForCausalLM, Gemma4ForConditionalGeneration, Gemma4TextConfig
+
+    from prismaquant.layer_streaming import _build_expert_packer
+
+    cfg = Gemma4TextConfig(hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                           num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+                           global_head_dim=16, enable_moe_block=True, num_experts=2,
+                           moe_intermediate_size=32, top_k_experts=1, vocab_size=64,
+                           layer_types=["full_attention"], hidden_size_per_layer_input=0)
+    cfg.architectures = ["Gemma4ForCausalLM"]
+    with torch.device("meta"):
+        if wrapper:
+            root = Gemma4Config(text_config=cfg, architectures=["Gemma4ForConditionalGeneration"])
+            model = Gemma4ForConditionalGeneration(root)
+        else:
+            model = Gemma4ForCausalLM(cfg)
+    prefix = "model.language_model" if wrapper else "model"
+    disk = f"{prefix}.layers.0.moe.experts"
+    live = f"{prefix}.layers.0.experts"
+    tensors = {f"{disk}.{i}.{leaf}_proj.weight": torch.full((32, 32), 3 * i + j)
+               for i in range(2) for j, leaf in enumerate(("gate", "up", "down"))}
+    _build_expert_packer(model, dict.fromkeys(tensors, "model.safetensors"))(tensors)
+    assert set(tensors) == {f"{live}.gate_up_proj", f"{live}.down_proj"}
+    assert tensors[f"{live}.gate_up_proj"][:, [0, 32], 0].tolist() == [[0, 1], [3, 4]]
+    assert tensors[f"{live}.down_proj"][:, 0, 0].tolist() == [2, 5]
 
 
 def _lfm_pat():

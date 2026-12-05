@@ -2315,6 +2315,7 @@ pq_py_library(
         "//:prismaquant/production_weight_cache",
         "//:prismaquant/source_format_contracts",
         "//:prismaquant/streamed_model_identity",
+        ":native_export_fixtures",
         "@pq_pip//compressed_tensors",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
@@ -3071,6 +3072,21 @@ pq_py_test(
 filegroup(
     name = "files/fixtures/tessera_route_trace_union",
     srcs = glob(["fixtures/tessera_route_trace_union/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+pq_py_library(
+    name = "native_export_fixtures",
+    srcs = [
+        "native_export_fixtures.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/gpu_guard",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
 )
 
 pq_py_test(
@@ -4890,6 +4906,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -6240,6 +6257,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
@@ -7174,6 +7192,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
@@ -8732,6 +8751,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
@@ -9709,6 +9729,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -10085,6 +10106,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -14288,6 +14310,28 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_native_export_kl_pins_lib",
+    srcs = [
+        "test_native_export_kl_pins.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/export_native_compressed",
+        "//:prismaquant/fixed_head",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/production_weight_cache",
+        "//:prismaquant/streamed_model_identity",
+        "//:prismaquant/validate_assignments_kl",
+        ":native_export_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
 )
 
 pq_py_library(
@@ -20112,6 +20156,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -22308,6 +22353,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -23034,6 +23080,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -27318,6 +27365,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
@@ -28336,6 +28384,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_runtime_observer.py",
         "native_source_contract_fixtures.py",
         "nvfp4_served_qdq_fixtures.py",
@@ -28543,6 +28592,7 @@ pq_py_library(
         "//:prismaquant/model_profiles/qwen3_5",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -29475,6 +29525,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -30997,6 +31048,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -31073,6 +31125,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -32698,6 +32751,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -36262,6 +36316,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -36947,6 +37002,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -38071,6 +38127,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -39982,6 +40039,21 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
     ],
+)
+
+pq_py_test(
+    name = "test_native_export_kl_pins",
+    path = "tests/test_native_export_kl_pins.py",
+    library = ":test_native_export_kl_pins_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
@@ -43328,6 +43400,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",
@@ -44348,6 +44421,8 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/export_native_compressed",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/gemma4",
         "//:prismaquant/name_projection",
         "//:prismaquant/production_weight_cache",
         "@pq_pip//pytest",
@@ -45386,6 +45461,7 @@ pq_py_test(
         "lane_table_fixtures.py",
         "legacy_capture_fixtures.py",
         "native_dispatch_fixture.py",
+        "native_export_fixtures.py",
         "native_original_fixtures.py",
         "native_runtime_fixtures.py",
         "native_runtime_observer.py",

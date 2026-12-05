@@ -28,6 +28,10 @@
   "naming": {
     "live_to_recipe": [
       {
+        "strip_prefix": "language_model.model.",
+        "add_prefix": "model."
+      },
+      {
         "strip_prefix": "model.language_model.",
         "add_prefix": "model."
       },
@@ -151,7 +155,7 @@
     ]
   },
   "moe": {
-    "per_expert_regex": "re:^language_model[.]model[.]layers[.][0-9]+[.]moe[.]experts[.][0-9]+[.](gate|up|down)_proj$"
+    "per_expert_regex": "re:^(language_model[.])?model[.]layers[.][0-9]+[.]moe[.]experts[.][0-9]+[.](gate|up|down)_proj$"
   },
   "passthrough_prefixes": [
     "model.vision_tower.",

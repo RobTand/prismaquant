@@ -18,6 +18,7 @@ from typing import Any
 import torch.nn as nn
 
 from ...contract_checks import _optional_str
+from ...recipe_names import recipe_owner_entries, recipe_owner_name
 from ..spec_documents import read_structure_document, structure_spec_ids
 
 
@@ -967,15 +968,12 @@ def structural_passthrough_tensors(model: nn.Module, profile) -> set[str]:
 
 
 def structural_passthrough_recipe_names(model: nn.Module, profile) -> set[str]:
-    return {profile.live_to_recipe_name(name).removesuffix(".weight")
-            for name in structural_passthrough_tensors(model, profile)}
+    return {recipe_owner_name(name, profile) for name in structural_passthrough_tensors(model, profile)}
 
 
 def recipe_keeps_source(name, profile, *, structural_passthrough=(), pins=None) -> bool:
-    if structural_passthrough:
-        owner = name.removesuffix(".weight")
-        if owner in structural_passthrough or getattr(profile, "live_to_recipe_name", str)(owner) in structural_passthrough:
-            return True
+    if structural_passthrough and recipe_owner_name(name, profile) in structural_passthrough:
+        return True
     match_pin = getattr(profile, "is_pinned_name", None)
     return bool(match_pin and (match_pin(name) if pins is None else match_pin(name, pins=pins)))
 
@@ -984,19 +982,11 @@ def resolve_effective_assignment(
     assignment: Mapping[str, str], profile, *, structural_passthrough=(), pins=None, normalize_names=True,
 ) -> tuple[dict[str, str], set[str]]:
     """Resolve recipe aliases and keep immutable tensors at source precision."""
-    effective = {}
-    immutable = set()
-    normalize = getattr(profile, "live_to_recipe_name", str)
-    for name, fmt in assignment.items():
-        recipe_name = normalize(name.removesuffix(".weight"))
-        key = recipe_name if normalize_names else name
-        if key in effective:
-            raise ValueError(f"ambiguous recipe aliases for {key}")
-        if recipe_keeps_source(name, profile, structural_passthrough=structural_passthrough, pins=pins):
-            immutable.add(key)
-            fmt = "BF16"
-        effective[key] = fmt
-    return effective, immutable
+    canonical = recipe_owner_entries(assignment, profile, where="assignment")
+    entries = canonical if normalize_names else assignment
+    immutable = {name for name in entries if recipe_keeps_source(
+        name, profile, structural_passthrough=structural_passthrough, pins=pins)}
+    return dict(entries, **dict.fromkeys(immutable, "BF16")), immutable
 
 
 def _split_param_name(full_name: str) -> tuple[str, str]:

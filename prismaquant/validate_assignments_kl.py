@@ -58,9 +58,9 @@ from prismaquant.model_profiles import detect_profile_with_warning
 from prismaquant.model_profiles.structure import (
     recipe_keeps_source,
     resolve_effective_assignment,
-    structural_passthrough_recipe_names,
 )
-from .output_head import assignment_profile_pins, output_head_aliases
+from .recipe_names import recipe_owner_entries
+from .output_head import assignment_profile_pins, output_head_aliases, remaining_profile_pins
 from prismaquant.footprint import (
     assignment_serialization_sha256,
     whole_artifact_budget_from_assignment_payload,
@@ -212,10 +212,11 @@ def _measured_assignment_row(row, kl_summary, bpp_details, *, read_gb_per_token,
     }
 
 
-def _profile_excludes_bpp_name(name: str, fmt: str, profile, *, structural_passthrough=()) -> bool:
+def _profile_excludes_bpp_name(name: str, fmt: str, profile, *, structural_passthrough=(), pins=None) -> bool:
     del fmt
-    if recipe_keeps_source(name, profile, structural_passthrough=structural_passthrough):
-        return True
+    keeps_source = recipe_keeps_source(name, profile, structural_passthrough=structural_passthrough, pins=pins)
+    if keeps_source or pins is not None:
+        return keeps_source
     if profile is None:
         return False
     embedding_name = getattr(profile, "embedding_name", None)
@@ -232,13 +233,13 @@ def _profile_excludes_bpp_name(name: str, fmt: str, profile, *, structural_passt
     return False
 
 
-def _structural_bpp_exclusions(model_path: str, profile) -> set[str]:
-    from .streaming_skeleton import build_streaming_skeleton, load_streaming_auto_config
+def _structural_bpp_exclusions(model_path: str, profile, assignment_names=None) -> set[str]:
+    from .streaming_skeleton import assignment_structure, build_streaming_skeleton, load_streaming_auto_config
 
     config = load_streaming_auto_config(model_path, model_path, trust_remote_code=profile.trust_remote_code)
     model = build_streaming_skeleton(config, multimodal=profile.requires_multimodal_skeleton(),
                                      log_prefix="[validate-kl]")
-    return structural_passthrough_recipe_names(model, profile)
+    return assignment_structure(model_path, model, profile, assignment_names)
 
 
 def _assignment_bpp_details(
@@ -249,6 +250,7 @@ def _assignment_bpp_details(
     profile=None,
     head_formats: frozenset[str] | None = None,
     structural_passthrough: frozenset[str] | set[str] = frozenset(),
+    pins=None,
     where: str = "assignment bpp",
 ) -> dict[str, float | int | str]:
     from .output_head import is_lm_head_name
@@ -258,7 +260,7 @@ def _assignment_bpp_details(
             if fmt != "BF16" and fmt not in head_formats:
                 raise ValueError(f"{where}: {name} has no output head route for {fmt}")
             return not head_formats
-        return _profile_excludes_bpp_name(name, fmt, profile, structural_passthrough=structural_passthrough)
+        return _profile_excludes_bpp_name(name, fmt, profile, structural_passthrough=structural_passthrough, pins=pins)
 
     names = [name for name, fmt in assignment.items() if not excluded(name, fmt)]
     missing = [name for name in names if name not in stats]
@@ -602,6 +604,7 @@ def _materialize_assignment_inplace(
     assignment: Mapping[str, str],
     production_cache,
     *,
+    profile=None,
     progress: bool = False,
     log_prefix: str = "[validate-kl/inplace]",
 ) -> dict[str, object]:
@@ -612,7 +615,7 @@ def _materialize_assignment_inplace(
     It avoids whole-assignment hook clone/restore overhead and keeps rendered
     weights flowing through ``ProductionWeightCache`` one tensor at a time.
     """
-    quant_map = build_quantizable_map(model)
+    quant_map = build_quantizable_map(model, profile=profile)
     copied = 0
     copied_bytes = 0
     format_counts: Counter[str] = Counter()
@@ -947,6 +950,7 @@ def _measure_inplace_assignment_kl(
             model,
             assignment,
             production_cache,
+            profile=profile,
             progress=True,
         )
         # The install is one-way and the hooks below run under
@@ -1240,6 +1244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=float,
         default=24.0,
     )
+    parser.add_argument("--allow-pinned", help="Comma-separated profile pins to lift, as in ALLOW_PINNED.")
     args = parser.parse_args(argv)
 
     if args.disable_frozen_weight_cache:
@@ -1279,26 +1284,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.model, local_files_only=args.local_files_only,
     ))
     profile = detect_profile_with_warning(args.model, entrypoint="validate-kl")
+    stats = recipe_owner_entries(stats, profile, where="probe stats")
+    if costs is not None:
+        costs = recipe_owner_entries(costs, profile, where="cost table")
+    assignment_names = {name for assignment, _ in assignments
+                        for name in recipe_owner_entries(assignment, profile, where="assignment")}
     head_formats_by_row = {}
     for assignment, row in assignments:
         head_formats_by_row[row["label"], row["path"]] = fr.output_head_formats(
             args.model, profile, tessera_scope=row.get("tessera_serving_scope"), assignment=assignment,
             **({"export_container": row["export_container"]} if "export_container" in row else {}),
         )
-    structural_passthrough = _structural_bpp_exclusions(args.model, profile) if profile else set()
+    structural_passthrough = _structural_bpp_exclusions(args.model, profile, assignment_names) if profile else set()
     structural_passthrough -= output_head_aliases(profile)
     bpp_by_row = {}
     effective_assignments = []
     for assignment, row in assignments:
         row_key = row["label"], row["path"]
-        pins = assignment_profile_pins(None, profile, row) if profile else None
+        pins = () if profile is None else (
+            assignment_profile_pins(None, profile, row) if args.allow_pinned is None
+            else remaining_profile_pins(profile, allow_pinned=args.allow_pinned)
+        )
+        row["profile_pins"] = sorted(pins)
         effective, immutable = resolve_effective_assignment(
             assignment, profile, structural_passthrough=structural_passthrough, pins=pins,
-            normalize_names=False,
         )
         bpp_by_row[row_key] = _assignment_bpp_details(
             stats, effective, specs_by_name, profile=profile, head_formats=head_formats_by_row[row_key],
             structural_passthrough=immutable,
+            pins=pins,
             where=f"assignment {row['label']!r} ({row['path']})",
         )
         effective_assignments.append((effective, row))
@@ -1313,6 +1327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         production_cache.require_source_binding(
             expected_source_binding, where="assignment validation cache attachment",
         )
+        production_cache.bind_recipe_names(profile)
         if args.production_cache_dir_override:
             # Remember the as-pickled cache_dir: if the M4 lazy gap-fill
             # re-pickles this cache, the session's dir override must not be
@@ -1427,13 +1442,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     model.to(device)
             if not args.device_map and device.type != "cuda":
                 model.to(device)
+        from .layer_streaming import restore_replay_source_dtypes
         from .output_head import output_head_shares_storage
 
+        restore_replay_source_dtypes(model, args.model, profile, compute_dtype=dtype)
         if output_head_shares_storage(model):
             for assignment, row in assignments:
                 bpp_by_row[row["label"], row["path"]] = _assignment_bpp_details(
                     stats, assignment, specs_by_name, profile=profile, head_formats=frozenset(),
                     structural_passthrough=structural_passthrough,
+                    pins=row["profile_pins"],
                     where=f"assignment {row['label']!r} ({row['path']})",
                 )
         model.eval()

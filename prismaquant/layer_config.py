@@ -12,17 +12,14 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 
+from .contract_checks import strict_json_loads
+from .recipe_names import recipe_owner_entries, strip_weight_leaf as strip_weight
 from prismaquant.schemas import (
     LAYER_CONFIG_META_KEY, RECIPE_SERVING_FIELDS,
     refuse_retired_codebook_format,
     validate_assignment_metadata_location,
     validate_layer_config_payload,
 )
-
-
-def strip_weight(name: str) -> str:
-    """Normalize tensor names to module qnames."""
-    return name[:-len(".weight")] if name.endswith(".weight") else name
 
 
 BODY_ASSIGNMENT_BPP_SCOPE = "body_assignment_tensor_payload"
@@ -351,18 +348,21 @@ def canonicalize_format(entry: dict | str | int) -> str:
     raise ValueError(f"unsupported scheme: {entry!r}")
 
 
-def canonicalize_assignment(raw: Mapping) -> dict[str, str]:
-    return {
-        strip_weight(str(name)): canonicalize_format(entry)
+def canonicalize_assignment(raw: Mapping, profile=None) -> dict[str, str]:
+    return recipe_owner_entries({
+        name: canonicalize_format(entry)
         for name, entry in raw.items()
         if not is_layer_config_meta_key(name)
-    }
+    }, profile, where="layer config")
 
 
 def load_assignment(path: str | Path) -> dict[str, str]:
     """Read a flat layer config or a Pareto v2 assignment envelope."""
-    path = Path(path)
-    return canonicalize_assignment(layer_config_entries(json.loads(path.read_text()), where=str(path)))
+    return canonicalize_assignment(layer_config_entries(read_layer_config_json(path), where=str(path)))
+
+
+def read_layer_config_json(path: str | Path):
+    return strict_json_loads(Path(path).read_text(), duplicate=lambda key: ValueError(f"duplicate JSON key {key!r}"))
 
 
 def layer_config_entries(payload, *, where: str) -> Mapping:

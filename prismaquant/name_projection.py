@@ -77,6 +77,8 @@ import dataclasses
 import re
 from collections.abc import Container, Iterable, Sequence
 
+from .recipe_names import strip_weight_leaf
+
 __all__ = [
     "CHECKPOINT",
     "DECLARED_OUT_OF_GRAPH",
@@ -155,18 +157,6 @@ def block_id_from_qname(qname: str) -> str:
                 continue
             return ".".join(parts[: idx + 2])
     return qname
-
-
-def strip_weight_leaf(tensor_name: str) -> str:
-    """Drop a trailing ``.weight``; leave any other name unchanged.
-
-    The recipe namespace spells units WITHOUT the parameter leaf (stats
-    rows, assignment dicts, hook targets), while live/checkpoint/export
-    spellings carry it. This module owns that conversion so consumers
-    stop re-deriving it with private ``_recipe_name`` helpers.
-    """
-    name = str(tensor_name)
-    return name[: -len(".weight")] if name.endswith(".weight") else name
 
 
 _OUTPUT_HEAD_CACHE_UNITS = ("lm_head", "language_model.lm_head")

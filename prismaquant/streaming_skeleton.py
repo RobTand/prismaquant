@@ -7,6 +7,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import torch
+from torch import nn
+
+from .model_profiles.structure import structural_passthrough_recipe_names
+from .recipe_names import recipe_owner_name
 
 try:
     from accelerate import init_empty_weights
@@ -15,6 +19,57 @@ except ModuleNotFoundError:
     def init_empty_weights():
         with torch.device("meta"):
             yield
+
+
+def build_mtp_wrapper(config, profile) -> nn.Module:
+    inner = profile.build_mtp_module(getattr(config, "text_config", config))
+    if inner is None:
+        raise RuntimeError(f"profile {profile.name!r} declares MTP but does not build an MTP module")
+    wrapper = nn.Module()
+    wrapper.add_module("mtp", inner)
+    return wrapper
+
+
+def visual_recipe_prefixes(profile) -> tuple[str, ...]:
+    roots = profile.visual_root_prefixes() if profile is not None else ()
+    return tuple(prefix + "." for root in roots or ("model.visual",)
+                 for prefix in (root, root.removeprefix("model.")))
+
+
+def assignment_structure(model_path, model, profile, assignment_names=None) -> set[str]:
+    """Classify structural owners on the body, visual, and MTP skeletons."""
+    structural = structural_passthrough_recipe_names(model, profile)
+    visual_prefixes = visual_recipe_prefixes(profile)
+    visual = {name for name in assignment_names or () if name.startswith(visual_prefixes)}
+    mtp = {name for name in assignment_names or () if name.startswith("mtp.")}
+    resident_prefixes = tuple(recipe_owner_name(prefix.rstrip("."), profile)
+                              for prefix in profile.head_resident_extra_prefixes(model))
+    resident_children = tuple(root + "." for root in resident_prefixes)
+    resident = {name for name in assignment_names or ()
+                if name in resident_prefixes or name.startswith(resident_children)}
+
+    def classify(skeleton, assigned):
+        names = structural_passthrough_recipe_names(skeleton, profile)
+        modules = {recipe_owner_name(name, profile) for name, _ in skeleton.named_modules()}
+        missing = assigned - names - modules
+        if missing:
+            raise ValueError(f"assigned auxiliary projection absent from model skeleton: {sorted(missing)}")
+        structural.update(names)
+
+    if resident:
+        classify(model, resident)
+    classify_mtp = profile.has_mtp() and (mtp or assignment_names is None)
+    if visual or classify_mtp:
+        config = load_streaming_auto_config(model_path, model_path, trust_remote_code=profile.trust_remote_code)
+        if visual:
+            has_visual = any(name.startswith(visual_prefixes) for name, _ in model.named_modules())
+            visual_model = model if has_visual else build_streaming_skeleton(
+                config, multimodal=True, log_prefix="[assignment-structure]")
+            classify(visual_model, visual)
+        if classify_mtp:
+            with torch.device("meta"):
+                classify(build_mtp_wrapper(config, profile), mtp)
+    return structural
 
 
 @contextmanager

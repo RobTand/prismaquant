@@ -32979,16 +32979,20 @@ use this lookup to share one pin per projection across both spellings.
 Both production cache builders use these names for explicit skip lists.
 An explicit empty list clears the skips. A declared fused runtime owner
 inherits a pin when each of its source members is pinned.
-Native export and KL validation resolve recipe aliases and pins before they
-check the production cache. Replay and bpp use the effective assignment.
-Export classifies visual and MTP module ownership and reads passthrough
-tensors at source precision, including pins omitted from the recipe.
-Decoder and resident Linears use the same source FP8 weight and scale copy.
+Native export and KL validation resolve recipes, probe stats, and cache keys to the same owners.
+They refuse multiple names for one owner in a recipe or probe stats, and for one render in the cache.
+Both classify visual and MTP tensors by the module that owns them. Structural tensors keep their source precision.
+The pipeline passes `ALLOW_PINNED` to KL as `--allow-pinned`. Replay, cache lookup, and bpp use the resolved pins.
+Each validation result records those pins in `profile_pins`.
+The pipeline binds cached KL results to `ALLOW_PINNED` before reuse.
+KL loads passthrough weights at source precision. Mixed-dtype Linears, convolutions, and norms return the activation dtype.
+Native FP8 export requires declared 128 × 128 blocks and a scale grid that matches the weight shape.
 Runtime-native readers use `weight_scale_inv`. Compressed-tensors uses `weight_scale`.
-Gemma 4 keeps its per-layer input embedding, projection, and projection norm
-resident. Export requires the weight and sidecars for a quantized resident Linear.
-The Gemma 4 text-only target uses `model.*`. The conditional generation target
-uses `language_model.model.*`.
+Gemma 4 keeps its per-layer input embedding, projection, and projection norm resident.
+Export checks the weight of each enabled resident projection and the sidecars of quantized resident Linears.
+An assignment that names a disabled auxiliary projection fails before export.
+The Gemma 4 text-only target uses `model.*`. The conditional generation target uses `language_model.model.*`.
+The split expert loader packs both layouts into their corresponding live expert parameters.
 
 Two implementation facts are load-bearing and measured (torch 2.11):
 `data_ptr()` is 0 for every meta storage, so identity keys on the

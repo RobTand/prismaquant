@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,22 @@ def output_head_aliases(profile) -> frozenset[str]:
 
 def is_lm_head_name(name: object, profile) -> bool:
     return str(name).removesuffix(".weight") in output_head_aliases(profile)
+
+
+def parse_allow_pinned(value: str | Iterable[str] | None) -> tuple[str, ...]:
+    """Normalize the comma-separated profile pin lift syntax."""
+    if value is None:
+        return ()
+    raw = value.split(",") if isinstance(value, str) else value
+    return tuple(str(item).strip() for item in raw if str(item).strip())
+
+
+def remaining_profile_pins(profile, *, allow_pinned=None) -> tuple[str, ...]:
+    tokens = parse_allow_pinned(allow_pinned)
+    return tuple(dict.fromkeys(
+        pin for pin in (name.removesuffix(".weight") for name in profile.pinned_names())
+        if not any(token in pin for token in tokens)
+    ))
 
 
 def assignment_profile_pins(explicit_ignore, profile, allocator_meta) -> set[str]:

@@ -89,6 +89,7 @@ import prismaquant.native_render_codec as _native_render_codec
 from .perturbed_x_cache import _check_resumed_render_score_policies
 from .mapped_weights import load_mapped_weights
 from . import name_projection
+from .recipe_names import recipe_owner_name
 from .native_render_levers import NativeRenderLevers
 from .render_cache_paths import (
     cache_weight_filename, require_injective_cache_filenames,
@@ -385,6 +386,10 @@ class ProductionWeightCache:
     # (#2219); None until the first residency open. The class attribute backs
     # caches unpickled from older pickles that predate the field.
     _injectivity_checked_keys: int | None = None
+    _recipe_cache_aliases = None
+
+    def __getstate__(self):
+        return {name: value for name, value in vars(self).items() if name != "_recipe_cache_aliases"}
 
     def __post_init__(self) -> None:
         # Normalize to ``activation_max_abs`` if a caller used the legacy
@@ -1086,9 +1091,27 @@ class ProductionWeightCache:
             candidates.append("FP8_E4M3")
         return list(dict.fromkeys(candidates))
 
+    def bind_recipe_names(self, profile) -> None:
+        """Index alternate names without changing the stored cache keys."""
+        aliases: dict[str, set[str]] = {}
+        for name, _ in self.weights:
+            owner = recipe_owner_name(name, profile)
+            if owner != name:
+                aliases.setdefault(owner, set()).add(name)
+        self._recipe_cache_aliases = aliases
+
     def resolve_key(self, name: str, fmt: str) -> tuple[str, str] | None:
         """Resolve recipe aliases to the concrete stored cache key."""
-        return name_projection.resolve_production_cache_key(name, self._format_candidates(fmt), self.weights)
+        formats = self._format_candidates(fmt)
+        aliases = (self._recipe_cache_aliases or {}).get(name)
+        if not aliases:
+            return name_projection.resolve_production_cache_key(name, formats, self.weights)
+        keys = [key for spelling in sorted(aliases | {name})
+                if (key := next(((spelling, f) for f in formats if (spelling, f) in self.weights), None))]
+        if len(keys) > 1:
+            kind = "output head cache entries" if name in {"lm_head", "language_model.lm_head"} else "cache aliases"
+            raise ValueError(f"ambiguous {kind} for {name}: {keys}")
+        return next(iter(keys), None)
 
     def estimate_nbytes(
         self,

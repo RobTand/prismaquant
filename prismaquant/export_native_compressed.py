@@ -86,6 +86,7 @@ from safetensors.torch import save_file
 
 from . import io_spans
 from . import name_projection
+from .recipe_names import recipe_owner_name
 from . import nvfp4_activation_contract as _nvfp4_activation_contract
 from .output_head import assignment_profile_pins as _bf16_passthrough_for_assignment
 from .output_head import is_lm_head_name, native_output_head_formats, output_head_aliases
@@ -102,9 +103,11 @@ from prismaquant.probe_inventory import (
     packed_expert_parent_for_projection as _packed_expert_parent_for_projection,
     packed_experts_param_names as _packed_experts_param_names,
 )
+from .layer_streaming import _build_source_dtype_map
 from .layer_config import (
     canonicalize_assignment as _canonicalize_assignment,
     canonicalize_format,
+    read_layer_config_json,
 )
 from .layer_config import (
     layer_config_metadata as _layer_config_metadata,
@@ -1976,41 +1979,6 @@ def _compute_layer_joint_nvfp4(layer_mod: nn.Module,
     return out
 
 
-_SAFETENSORS_DTYPE_TO_TORCH = {
-    "BF16": torch.bfloat16,
-    "F16": torch.float16,
-    "F32": torch.float32,
-    "F64": torch.float64,
-    "F8_E4M3": torch.float8_e4m3fn,
-    "F8_E5M2": torch.float8_e5m2,
-}
-
-
-def _build_source_dtype_map(
-    model_to_shard: dict[str, str],
-    model_to_ckpt: dict[str, str],
-) -> dict[str, torch.dtype]:
-    """Return live tensor qname -> dtype from source safetensors metadata."""
-    from safetensors import safe_open
-
-    by_shard: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    for model_name, shard in model_to_shard.items():
-        by_shard[shard].append((model_name, model_to_ckpt[model_name]))
-
-    out: dict[str, torch.dtype] = {}
-    for shard, pairs in by_shard.items():
-        with safe_open(shard, framework="pt") as f:
-            keys = set(f.keys())
-            for model_name, ckpt_name in pairs:
-                if ckpt_name not in keys:
-                    continue
-                label = f.get_slice(ckpt_name).get_dtype()
-                dtype = _SAFETENSORS_DTYPE_TO_TORCH.get(label)
-                if dtype is not None:
-                    out[model_name] = dtype
-    return out
-
-
 def _dtype_hist_label(dtype: torch.dtype) -> str:
     if dtype == torch.bfloat16:
         return "BF16"
@@ -2066,114 +2034,20 @@ def _passthrough_tensor(
 # (KeyError: None on rope_parameters[None]).
 
 
-def _build_fp8_source_map(
-    model_path: str, *, profile=None, multimodal: bool = False,
-) -> dict[str, tuple[str, str]]:
-    """Scan the source safetensors index for native-FP8 block-scaled
-    Linears and return `{live_base_name: (shard_path, ckpt_scale_inv_key)}`.
+def _build_fp8_source_map(model_path: str, *, profile=None, multimodal: bool = False):
+    from .layer_streaming import Fp8ScaleInvMap, _build_fp8_scale_inv_map
 
-    A tensor qualifies as FP8-sourced when `<base>.weight` has a sibling
-    `<base>.weight_scale_inv` in the index (the 128×128 block-scale
-    convention MiniMax-M2, DeepSeek-V3, and NVIDIA FP8 checkpoints use).
-    The returned keys are the LIVE-MODEL attribute paths (i.e., the same
-    form as `full` in the per-layer loop), obtained by applying the same
-    source → live name rewrite that `layer_streaming._build_weight_map`
-    performs for the `.weight` tensors — so the exporter can look up
-    directly by `live_base` without re-running the rewrite.
+    scales = _build_fp8_scale_inv_map(model_path, profile=profile, multimodal=multimodal)
+    return Fp8ScaleInvMap({key.removesuffix(".weight"): value for key, value in scales.items()},
+                         scales.block)
 
-    `multimodal` must match what was passed to `_build_weight_map`:
-    text-only path strips `model.language_model.` prefix; multimodal
-    preserves it. (MiniMax-M2 is text-only; set False.)
 
-    Returns `{}` when the source has no `.weight_scale_inv` sibling for
-    any `.weight` — i.e., the source is not FP8-block quantized. In that
-    case the FP8_SOURCE format is inert (allocator's passthrough-
-    integrity filter drops it from every Linear's candidate set).
-    """
-    if profile is not None:
-        pairs_fn = getattr(profile, "fp8_scale_pairs", None)
-        if callable(pairs_fn):
-            explicit = pairs_fn(model_path)
-            if explicit is not None:
-                return {
-                    (key[:-7] if key.endswith(".weight") else key): value
-                    for key, value in explicit.items()
-                }
-
-    idx_path = os.path.join(model_path, "model.safetensors.index.json")
-    if not os.path.exists(idx_path):
-        single = os.path.join(model_path, "model.safetensors")
-        if not os.path.exists(single):
-            return {}
-        from safetensors import safe_open
-        with safe_open(single, framework="pt") as f:
-            raw = {k: single for k in f.keys()}
-    else:
-        with open(idx_path) as f:
-            raw = json.load(f)["weight_map"]
-
-    def _rename_weight(k: str) -> str | None:
-        weight_key = f"{k}.weight"
-        if profile is not None:
-            mapper = getattr(profile, "checkpoint_to_live_name", None)
-            if callable(mapper):
-                try:
-                    live_weight = mapper(weight_key, multimodal=multimodal)
-                except TypeError:
-                    live_weight = mapper(weight_key)
-                except Exception:
-                    live_weight = None
-                if live_weight is None:
-                    return None
-                live_weight = str(live_weight)
-                return (
-                    live_weight[:-7]
-                    if live_weight.endswith(".weight")
-                    else live_weight
-                )
-
-        # Mirror `layer_streaming._rename_text_only`, but WITHOUT the
-        # `.weight_scale_inv` drop — we need those keys preserved.
-        if not multimodal:
-            if (k.startswith("model.visual.")
-                    or k.startswith("model.audio_tower.")
-                    or k.startswith("model.vision_tower.")
-                    or k.startswith("model.embed_vision.")
-                    or k.startswith("model.embed_audio.")
-                    or k.startswith("mtp.")):
-                return None
-            if k.startswith("model.language_model."):
-                return "model." + k[len("model.language_model."):]
-            return k
-        # multimodal umbrella
-        if k.startswith("mtp."):
-            return None
-        return k
-
-    # Group by `<live_base>`: the live-model qname without `.weight` /
-    # `.weight_scale_inv` suffix.
-    bases: dict[str, dict[str, tuple[str, str]]] = {}
-    for ck_key, shard in raw.items():
-        for suffix in (".weight_scale_inv", ".weight"):
-            if ck_key.endswith(suffix):
-                ck_base = ck_key[: -len(suffix)]
-                live_base = _rename_weight(ck_base)
-                if live_base is None:
-                    break
-                bases.setdefault(live_base, {})[suffix[1:]] = (
-                    os.path.join(model_path, shard), ck_key,
-                )
-                break
-
-    out: dict[str, tuple[str, str]] = {}
-    for live_base, kinds in bases.items():
-        if "weight" in kinds and "weight_scale_inv" in kinds:
-            # Only the scale_inv half is new information — the `.weight`
-            # shard+ckpt_key is already in `weight_ckpt` from the main
-            # loader. Callers combine the two.
-            shard, ckpt_scale_inv_key = kinds["weight_scale_inv"]
-            out[live_base] = (shard, ckpt_scale_inv_key)
-    return out
+def _require_fp8_source_block(name, scales):
+    supported = tuple(_native_render_codec.FP8_SOURCE_SCHEME["weights"]["block_structure"])
+    declared = getattr(scales, "block", supported)
+    if declared != supported:
+        raise ValueError(f"FP8_SOURCE {name} declares block size {declared}; export requires {supported}")
+    return supported
 
 
 def _resolved_linear_export_format(recipe_fmt: str | None, *, keeps_source: bool, source_fp8: bool) -> str:
@@ -2242,11 +2116,13 @@ def _fp8_source_config_overlay(
         if head_key is not None and is_lm_head_name(recipe_key, profile):
             recipe_key = head_key
         recipe_fmt = config_assignment.get(recipe_key)
-        if recipe_fmt != "FP8_SOURCE" and _resolved_linear_export_format(
+        if _resolved_linear_export_format(
             recipe_fmt, keeps_source=recipe_key in bf16_passthrough, source_fp8=True,
         ) == "FP8_SOURCE":
-            config_assignment[recipe_key] = "FP8_SOURCE"
-            overrides.add(recipe_key)
+            _require_fp8_source_block(recipe_key, fp8_source_map)
+            if recipe_fmt != "FP8_SOURCE":
+                config_assignment[recipe_key] = "FP8_SOURCE"
+                overrides.add(recipe_key)
 
     config_bf16_passthrough = set(bf16_passthrough) - overrides
     return config_assignment, config_bf16_passthrough, overrides
@@ -2291,6 +2167,7 @@ def materialize_tensors_streaming(
         _build_concat_merger,
         _build_expert_packer,
         _build_fp8_scale_inv_map,
+        _check_fp8_scale_grid,
         _build_install_resolver,
         _build_weight_map,
         _fast_install,
@@ -2356,8 +2233,7 @@ def materialize_tensors_streaming(
     head_ignored = any(is_lm_head_name(name, profile) for name in bf16_passthrough)
 
     def recipe_key_for(live_name: str) -> str:
-        name = profile.live_to_recipe_name(live_name)
-        return head_key if head_key is not None and is_lm_head_name(name, profile) else name
+        return head_key if head_key is not None and is_lm_head_name(live_name, profile) else recipe_owner_name(live_name, profile)
 
     def keeps_source(live_name: str, key: str) -> bool:
         return (f"{live_name}.weight" in structural_tensors
@@ -2451,6 +2327,7 @@ def materialize_tensors_streaming(
             raise RuntimeError(f"FP8_SOURCE requires a source FP8 weight and scale for {name}")
         scale_shard, scale_key = fp8_source_map[name]
         weight_shard_path = weight_shard[weight_name]
+        block = _require_fp8_source_block(name, fp8_scale_inv_map)
         with safe_open(weight_shard_path, framework="pt") as shard:
             weight = shard.get_tensor(weight_ckpt[weight_name])
             scale = shard.get_tensor(scale_key) if scale_shard == weight_shard_path else None
@@ -2459,6 +2336,7 @@ def materialize_tensors_streaming(
                 scale = shard.get_tensor(scale_key)
         if weight.dtype != torch.float8_e4m3fn:
             raise RuntimeError(f"FP8_SOURCE requires E4M3 weight for {name}, got {weight.dtype}")
+        _check_fp8_scale_grid(name, weight.shape, scale.shape, block)
         out[weight_name] = weight.contiguous()
         # Alternate source scale encodings (e.g. DeepSeek .scale) use the
         # existing FP32 conversion for compressed-tensors.
@@ -2529,15 +2407,17 @@ def materialize_tensors_streaming(
 
     if layer_range is None:
         for name, (key, fmt) in resident_linears.items():
-            if fmt == "BF16":
+            if fmt == "BF16" and is_lm_head_name(key, profile):
                 continue
-            suffixes = [fp8_scale_suffix(name) if fmt == "FP8_SOURCE" else "weight_scale"]
-            suffixes.append("weight_packed" if fmt in {"NVFP4", "MXFP4"} else "weight")
+            suffixes = ["weight_packed" if fmt in {"NVFP4", "MXFP4"} else "weight"]
+            if fmt != "BF16":
+                suffixes.append(fp8_scale_suffix(name) if fmt == "FP8_SOURCE" else "weight_scale")
             if fmt == "NVFP4":
                 suffixes.extend(("weight_global_scale", "input_global_scale"))
             missing = {f"{name}.{suffix}" for suffix in suffixes} - out.keys()
             if missing:
-                raise ValueError(f"quantized resident Linear {key} did not emit {sorted(missing)}")
+                kind = "quantized resident Linear" if fmt != "BF16" else "resident Linear"
+                raise ValueError(f"{kind} {key} did not emit {sorted(missing)}")
 
     for mod_name, mod in model.named_modules():
         non_persistent = getattr(mod, "_non_persistent_buffers_set", set())
@@ -4757,8 +4637,7 @@ def _main_impl(argv: Sequence[str] | None = None):
     if args.layer_config is None:
         ap.error("--layer-config is required unless --perturbed-x-dir is supplied")
 
-    with open(args.layer_config) as recipe_file:
-        raw_recipe = json.load(recipe_file)
+    raw_recipe = read_layer_config_json(args.layer_config)
     validate_layer_config_payload(raw_recipe, args.layer_config)
     _native_head_key(raw_recipe, profile)
     from .research_cost_acceptance import enforce_research_export_acknowledgement
@@ -4767,10 +4646,8 @@ def _main_impl(argv: Sequence[str] | None = None):
         acknowledged=args.allow_research_cost_selection,
         where="export_native_compressed",
     )
-    from .model_profiles.structure import (
-        resolve_effective_assignment,
-        structural_passthrough_recipe_names,
-    )
+    from .model_profiles.structure import resolve_effective_assignment
+    from .streaming_skeleton import assignment_structure
 
     _allocator_meta = _layer_config_metadata(raw_recipe)
     if _allocator_meta.get("target_profile"):
@@ -4779,25 +4656,9 @@ def _main_impl(argv: Sequence[str] | None = None):
               f"{_ALLOCATOR_TARGET_PROFILE}", flush=True)
     multimodal = profile.requires_multimodal_skeleton()
     model = _native_export_skeleton(args.model, multimodal=multimodal)
-    assignment = _canonicalize_assignment(raw_recipe)
-    structural_passthrough = structural_passthrough_recipe_names(model, profile) - output_head_aliases(profile)
-    visual_prefixes = _visual_prefixes(profile)
-    visual_names = {name for name in assignment if name.startswith(visual_prefixes)}
-    if visual_names:
-        visual_model = model if multimodal else _native_export_skeleton(args.model, multimodal=True)
-        visual_linears = {
-            name.removeprefix("model.") for name, owner in visual_model.named_modules()
-            if name.startswith(visual_prefixes) and isinstance(owner, nn.Linear)
-        }
-        structural_passthrough.update(name for name in visual_names
-                                      if name.removeprefix("model.") not in visual_linears)
-        del visual_model
-    if profile.has_mtp() and any(name.startswith("mtp.") for name in assignment):
-        with torch.device("meta"):
-            mtp = _build_mtp_export_wrapper(args.model, profile)
-        structural_passthrough.update(structural_passthrough_recipe_names(mtp, profile))
-        del mtp
-    bf16_passthrough = {profile.live_to_recipe_name(name.removesuffix(".weight"))
+    assignment = _canonicalize_assignment(raw_recipe, profile)
+    structural_passthrough = assignment_structure(args.model, model, profile, assignment) - output_head_aliases(profile)
+    bf16_passthrough = {recipe_owner_name(name, profile)
                         for name in _bf16_passthrough_for_assignment(args.ignore, profile, _allocator_meta)}
     head_key = _native_head_key(assignment, profile)
     if head_key is not None and any(is_lm_head_name(name, profile) for name in bf16_passthrough):
@@ -4820,6 +4681,7 @@ def _main_impl(argv: Sequence[str] | None = None):
         production_cache.require_source_binding(
             expected_source_binding, where="native export cache attachment",
         )
+        production_cache.bind_recipe_names(profile)
         if args.production_cache_dir_override:
             production_cache.relocate(args.production_cache_dir_override)
         if args.production_cache_lru_gb and args.production_cache_lru_gb > 0:
@@ -5435,20 +5297,6 @@ def write_config_with_quantization(
         f.write(INSERTION_ASCII_INDENT2_LAX.text(cfg))
 
 
-def _build_mtp_export_wrapper(src_model: str, profile) -> nn.Module:
-    from prismaquant.model_runtime import initialize_model_runtime
-    initialize_model_runtime()
-    from transformers import AutoConfig
-
-    cfg = AutoConfig.from_pretrained(src_model, trust_remote_code=True)
-    inner = profile.build_mtp_module(getattr(cfg, "text_config", cfg))
-    if inner is None:
-        raise RuntimeError(f"profile '{profile.name}' declares MTP but does not build an MTP module")
-    wrapper = nn.Module()
-    wrapper.add_module("mtp", inner)
-    return wrapper
-
-
 def _materialize_mtp_tensors(src_model: str,
                              assignment: dict[str, str],
                              *,
@@ -5476,7 +5324,10 @@ def _materialize_mtp_tensors(src_model: str,
     from prismaquant.model_profiles.base import load_complete_mtp_state_dict
     from prismaquant.model_profiles.structure import structural_passthrough_tensors
 
-    wrapper = _build_mtp_export_wrapper(src_model, profile).to(dtype=torch.bfloat16)
+    from .streaming_skeleton import build_mtp_wrapper, load_streaming_auto_config
+
+    config = load_streaming_auto_config(src_model, src_model, trust_remote_code=profile.trust_remote_code)
+    wrapper = build_mtp_wrapper(config, profile).to(dtype=torch.bfloat16)
     inner = wrapper.mtp
     immutable = structural_passthrough_tensors(wrapper, profile)
     inner.load_state_dict({name: tensor for name, tensor in raw.items()
@@ -5579,15 +5430,6 @@ def _filter_source_passthrough_against_materialized(
     }
 
 
-def _visual_prefixes(profile) -> tuple[str, ...]:
-    roots = profile.visual_root_prefixes() if profile is not None else ()
-    return tuple(
-        prefix + "."
-        for root in roots or ("model.visual",)
-        for prefix in ((root, root[6:]) if root.startswith("model.") else (root,))
-    )
-
-
 def _apply_visual_recipe_quant(
     src_extra: dict[str, torch.Tensor],
     assignment: dict[str, str],
@@ -5610,7 +5452,9 @@ def _apply_visual_recipe_quant(
     moved to CPU before storage so they're ready for the sharded
     safetensors writer.
     """
-    prefixes = _visual_prefixes(profile)
+    from .streaming_skeleton import visual_recipe_prefixes
+
+    prefixes = visual_recipe_prefixes(profile)
     out: dict[str, torch.Tensor] = {}
     touched = 0
     for key, tensor in src_extra.items():
@@ -5621,7 +5465,7 @@ def _apply_visual_recipe_quant(
             out[key] = tensor
             continue
         base = key[:-len(".weight")]
-        fmt = assignment.get(base)
+        fmt = assignment.get(recipe_owner_name(base, profile), assignment.get(base))
         if fmt is not None:
             fmt = _native_render_codec.canonical_export_format(fmt)
         if fmt is None or fmt == "BF16":

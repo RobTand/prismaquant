@@ -390,7 +390,7 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     # --- validated frontier ------------------------------------------------
     # Pareto labels can survive a changed allocation. Bind the request bytes.
     "frontier-kl-point": _key_pairs(
-        "MODEL_PATH", "FORMATS", "FRONTIER_REQUEST_DIGEST",
+        "MODEL_PATH", "FORMATS", "FRONTIER_REQUEST_DIGEST", "ALLOW_PINNED",
         "DATASET<-VALIDATED_FRONTIER_DATASET",
         "NS<-VALIDATED_FRONTIER_NSAMPLES",
         "SL<-VALIDATED_FRONTIER_SEQLEN",
@@ -402,7 +402,7 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "assignment-kl": _key_pairs(
         "MODEL_PATH", "FORMATS", "ASSIGNMENT_DIGEST", "DRAW_DIGEST", "MEASUREMENT_DIGEST", "MEASUREMENT_CACHE_DIGEST",
-        "OUTPUT_HEAD_FORMATS", *_RENDER_SETTINGS, *_CB_SERIALIZATION_SETTINGS,
+        "OUTPUT_HEAD_FORMATS", "ALLOW_PINNED", *_RENDER_SETTINGS, *_CB_SERIALIZATION_SETTINGS,
     ),
     # --- GGUF lane ---------------------------------------------------------
     # llama.cpp's converter reads only the checkpoint.
