@@ -99,39 +99,45 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
         packed = [(*packed, routes)]
     stacks = [(module, groups, lambda lookup=lookup: lookup(sequence))
               for module, groups, lookup in packed or ()]
+    def accumulate(grads, active):
+        for (_, group, x, weights), grad in zip(captured, grads, strict=True):
+            require(grad is not None, f"priced projection has no gradient: {group}")
+            rows = x.reshape(-1, x.shape[-1]).float()
+            for name, w, g in zip(group, weights, grad.split([w.shape[0] for w in weights], -1), strict=True):
+                g = g.detach().reshape(-1, w.shape[0]).float()
+                active[name] = g.any() | active.get(name, False)
+                gw = g.T @ rows
+                for fmt in menus[name]:
+                    format_spec, activation_maxima = candidates[fmt]
+                    rendered = renders[name, fmt]
+                    dw = (rendered.float() - w.detach().float()).to(w.dtype).float()
+                    qx = _activation_qdq(x, format_spec, activation_maxima, name, fp32=True)
+                    ga = g.T @ (qx.reshape_as(rows).float() - rows)
+                    z = (gw * dw).sum() + (ga * rendered.float()).sum()
+                    key = name, fmt
+                    totals[key] = totals.get(key, 0) + z.double().square() / (2 * probes)
+
+    def score_window(sequence, ids):
+        logits = model(input_ids=ids.unsqueeze(0), use_cache=False).logits
+        names = [name for _, group, _, _ in captured for name in group]
+        require(len(names) == len(set(names)) and dense.keys() <= set(names), "incomplete or repeated dense taps")
+        if not captured:
+            return  # This token window did not route to this expert shard.
+        active = {}
+        outputs = [out for out, *_ in captured]
+        for probe in range(probes):
+            scalar = fisher_probe_scalar(logits, seed=seed + probe, token_scope="all", distribution="rademacher",
+                                         global_row_offset=sequence, token_count_override=fit_ids.numel())
+            require(scalar.requires_grad, f"priced owners have no gradient: {names[:3]}")
+            accumulate(torch.autograd.grad(scalar, outputs, retain_graph=probe + 1 < probes, allow_unused=True), active)
+            del scalar
+        for name, present in active.items():
+            seen[name] = seen.get(name, 0) + present.long()
+
     with projection_taps(dense, stacks, observe):
         for sequence, ids in enumerate(fit_ids):
+            score_window(sequence, ids)
             captured.clear()
-            logits = model(input_ids=ids.unsqueeze(0), use_cache=False).logits
-            names = [name for _, group, _, _ in captured for name in group]
-            require(len(names) == len(set(names)) and dense.keys() <= set(names), "incomplete or repeated dense taps")
-            if not captured:
-                continue  # This token window did not route to this expert shard.
-            active = {}
-            for probe in range(probes):
-                scalar = fisher_probe_scalar(logits, seed=seed + probe, token_scope="all", distribution="rademacher",
-                                             global_row_offset=sequence, token_count_override=fit_ids.numel())
-                require(scalar.requires_grad, f"priced owners have no gradient: {names[:3]}")
-                grads = torch.autograd.grad(scalar, [out for out, *_ in captured], retain_graph=probe + 1 < probes,
-                                            allow_unused=True)
-                for (_, group, x, weights), grad in zip(captured, grads, strict=True):
-                    require(grad is not None, f"priced projection has no gradient: {group}")
-                    rows = x.reshape(-1, x.shape[-1]).float()
-                    for name, w, g in zip(group, weights, grad.split([w.shape[0] for w in weights], -1), strict=True):
-                        g = g.detach().reshape(-1, w.shape[0]).float()
-                        active[name] = g.any() | active.get(name, False)
-                        gw = g.T @ rows
-                        for fmt in menus[name]:
-                            format_spec, activation_maxima = candidates[fmt]
-                            rendered = renders[name, fmt]
-                            dw = (rendered.float() - w.detach().float()).to(w.dtype).float()
-                            qx = _activation_qdq(x, format_spec, activation_maxima, name, fp32=True)
-                            ga = g.T @ (qx.reshape_as(rows).float() - rows)
-                            z = (gw * dw).sum() + (ga * rendered.float()).sum()
-                            key = name, fmt
-                            totals[key] = totals.get(key, 0) + z.double().square() / (2 * probes)
-            for name, present in active.items():
-                seen[name] = seen.get(name, 0) + present.long()
     seen = {name:count.item() for name,count in seen.items()}
     missing = set(renders) - totals.keys()
     require(not missing, f"priced owners received no gradient: {sorted(missing)[:3]}")
@@ -377,9 +383,17 @@ def stage1(spec, base, output, *, device="cuda"):
         resident_bytes = sum(w.numel() * w.element_size() * len(formats)
                              for (_, _, _, formats), weights in zip(rosters, weights_by_shard, strict=True)
                              for w in weights.values())
-        # One wire decodes at a time. Allow for index planes, FP32 intermediates and dense slice assembly.
+        # Allow one weight's decode or FP32 scoring scratch at a time.
         scratch_bytes = 32 * max(w.numel() for weights in weights_by_shard for w in weights.values())
-        reserve_allocation(guard.check, "Stage 1 decoded renders", device_bytes=resident_bytes + scratch_bytes)
+        if dense or packed:
+            vocab = getattr(model.config, "text_config", model.config).vocab_size
+            width = max(max(w.shape) for weights in weights_by_shard for w in weights.values())
+            tapped = sum(module.out_features for module in dense.values()) + sum(
+                traces[layer]["topk_ids"].shape[-1] * sum(getattr(module, parent).shape[-2] for parent in groups)
+                for module, groups, layer in stacks.values())
+            # Reserve logits, up to eight FP32 Fisher buffers, and projection rows and cotangents.
+            scratch_bytes += 4 * fit.shape[1] * (9 * vocab + 8 * width + tapped + 4)
+        reserve_allocation(guard.check, "Stage 1 renders and scoring workspace", device_bytes=resident_bytes + scratch_bytes)
 
     scored, renders, menus = [], {}, {}
     for (sub_spec, block, members, formats), weights in zip(rosters, weights_by_shard, strict=True):

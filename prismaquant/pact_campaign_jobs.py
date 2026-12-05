@@ -7,7 +7,7 @@ import re
 from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_SERVING_STAGES
 from .campaign_container_spec import pact_container_environment, pact_tessera_mount
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_plan import candidate_format, producer_blocks
+from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, serving_cell_code, write
 
@@ -139,27 +139,22 @@ def job_pins(value, base, *, directories=None):
 
 
 def _bundle_stage1(shards, width, plan):
-    layers = {}
-    for block, _ in shards:
+    layers, head = defaultdict(list), []
+    for block, shard in shards:
         name = block["module"]
         if "layer_index" in block:
-            layers[name] = block["layer_index"]
+            layers[block["layer_index"]].append(shard)
         elif match := re.search(r"(?:^|\.)layers\.(\d+)\.", name):
-            layers[name] = int(match[1])
+            layers[int(match[1])].append(shard)
         else:
-            require(plan.get("output_head_tensor") and plan["source_keys"].get(name) == plan["output_head_tensor"],
+            require((tensor := output_head_tensor(plan)) and plan["source_keys"].get(name) == tensor,
                     f"missing Stage 1 layer index for {name}")
-            layers[name] = None
-    head_layer = max((layer for layer in layers.values() if layer is not None), default=-1) + 1
-    layers = {name: head_layer if layer is None else layer for name, layer in layers.items()}
-    order = list(dict.fromkeys(layers.values()))
-    chunk_for = {layer: i // width for i, layer in enumerate(order)}
-    bundles = defaultdict(list)
-    for block, shard in shards:
-        bundles[chunk_for[layers[block["module"]]]].append(shard)
-    for chunk, members in bundles.items():
-        span = order[chunk * width:(chunk + 1) * width]
-        yield f"b2-chunk-{chunk}-l{span[0]}-{span[-1]}", members
+            head.append(shard)
+    if head:
+        layers[max(layers, default=-1) + 1] = head
+    for chunk, (_, indices) in enumerate(groupby(sorted(layers), key=lambda layer: layer // width)):
+        span = list(indices)
+        yield f"b2-chunk-{chunk}-l{span[0]}-{span[-1]}", [shard for layer in span for shard in layers[layer]]
 
 
 def jobs(spec, base, output, published):
@@ -169,9 +164,18 @@ def jobs(spec, base, output, published):
     serving = stage in PACT_SERVING_STAGES
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
+    bundled = stage == "stage1" and "layers_per_shard" in spec
+    if bundled:
+        layer_width = spec["layers_per_shard"]
+        require(type(layer_width) is int and layer_width >= 1, "invalid layers_per_shard")
+        require(not spec["measurement"].keys() & {"block", "start", "end", "wire_shard"},
+                "bundled Stage 1 has single shard fields")
+        root = root.resolve()
+    results = root / "b2-bundles" if bundled else root
+    require(not bundled or not results.is_symlink(), "bundle output directory must not be a symlink")
     def job_row(name, job, **resources):
         return dict(name=name, spec=job, hosts=1, **SPARK_PLACEMENT, **resources,
-                    argv=["python3", "-m", PACT_MODULE, stage, str(published/job["path"]), str(root/name)])
+                    argv=["python3", "-m", PACT_MODULE, stage, str(published/job["path"]), str(results/name)])
     if stage in ("solve", "select"):
         job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
         write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
@@ -243,12 +247,16 @@ def jobs(spec, base, output, published):
             target = Path(plan["model"] if stage == "export-arm" else payload["checkpoint"]).resolve(strict=True)
             mount(target, target)
         mount("/etc/hostname", SPARK_HOST_FILE)
-        for path in sorted(directories):
-            if str(path) not in mounts and path != root:
-                mount(path, path)
-        writable = {root}
+        writable = {results}
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
+        if bundled:
+            mount(root, root)
+            directories = {path for path in directories if not path.is_relative_to(root)
+                           or any(path.is_relative_to(directory) for directory in writable)}
+        for path in sorted(directories - {root}):
+            if str(path) not in mounts:
+                mount(path, path)
         for path in sorted(writable):
             require(path.is_absolute() and str(path) not in mounts
                     and not Path(checkout["source"]).is_relative_to(path.resolve())
@@ -269,10 +277,6 @@ def jobs(spec, base, output, published):
     elif stage in ("stage1", "wire-shard"):
         width = spec["experts_per_shard"]
         require(type(width) is int and width >= 1, "invalid experts_per_shard")
-        layers_per_shard = spec.get("layers_per_shard") if stage == "stage1" else None
-        if layers_per_shard is not None:
-            require(type(layers_per_shard) is int and layers_per_shard >= 1, "invalid layers_per_shard")
-            require(not common.keys() & {"block", "start", "end", "wire_shard"}, "bundled Stage 1 has single shard fields")
         shards = []
         for b in producer_blocks(plan, topology):
             members = b["members"]
@@ -291,13 +295,13 @@ def jobs(spec, base, output, published):
                             and recording["inputs"]["end"] == end, "wire shard has different bounds")
                     shard["wire_shard"] = dict(binding, path=str(directory / binding["path"]))
                 prefix = "wire" if stage == "wire-shard" else "b2"
-                if layers_per_shard is None:
+                if not bundled:
                     add(f"{prefix}-{suffix}", shard, 1)
                 else:
                     shards.append((b, shard))
                 start = end
-        if layers_per_shard is not None:
-            for name, bundle in _bundle_stage1(shards, layers_per_shard, plan):
+        if bundled:
+            for name, bundle in _bundle_stage1(shards, layer_width, plan):
                 add(name, dict(shards=bundle), 1)
     elif stage in ("export-arm", "stage2", "stage4"):
         if stage == "stage2":
