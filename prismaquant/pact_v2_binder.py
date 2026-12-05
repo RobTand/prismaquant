@@ -17,9 +17,9 @@ from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
 from .fused_tuple_pruner import EnumeratedTupleCandidate
 from .pact_exact_v2 import (
-    Assignment, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
-    PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_latency_aware_frontier_point,
-    solve_pact_v2,
+    Assignment, BalancedSelectionPolicy, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
+    PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_balanced_workload_point,
+    select_latency_aware_frontier_point, solve_pact_v2,
 )
 from .pact_quality_resolver import QualityGap, QualityResolver, QualityScopeKey
 from .activation_operators import candidate_activation, resolve_activation_contract
@@ -83,6 +83,13 @@ def decode_workload(m=1) -> WorkloadSpec:
 
 def prefill_workload(m) -> WorkloadSpec:
     return WorkloadSpec("step", 1, ((m, 1),))
+
+
+def balanced_workload_spec(decode_m: int, prefill_m: int, *, decode_weight: int = 1,
+                           prefill_weight: int = 1, unit: str = "request") -> WorkloadSpec:
+    if any(type(n) is not int or n <= 0 for n in (decode_m, prefill_m, decode_weight, prefill_weight)):
+        raise ValueError("balanced workload requires positive integer phase sizes and weights")
+    return WorkloadSpec(unit, decode_weight + prefill_weight, ((decode_m, decode_weight), (prefill_m, prefill_weight)))
 
 
 @dataclass(frozen=True)
@@ -580,7 +587,8 @@ def _published_point(point, binding, fixed_launches):
 
 def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
                     caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
-                    backend="python", max_loss_rel: Number | None = None) -> tuple[dict, _Binding | None, SolveResult]:
+                    backend="python", max_loss_rel: Number | None = None,
+                    balanced_selection: BalancedSelectionPolicy | None = None) -> tuple[dict, _Binding | None, SolveResult]:
     """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
         raise ValueError(f"unsupported PACT objective or goal: {objective}/{goal}")
@@ -591,6 +599,11 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
             raise ValueError("conflicting max_loss_rel values")
         max_loss_rel = caps.max_loss_rel
     selection = {}
+    if balanced_selection is not None:
+        if goal != "frontier" or max_loss_rel is not None:
+            raise ValueError("balanced selection requires goal='frontier' and no separate max_loss_rel")
+        selection = dict(rule="balanced_workload_loss_v1", **{
+            key: None if value is None else str(value) for key, value in asdict(balanced_selection).items()})
     if max_loss_rel is not None:
         (ticks,), scale = exact_column((max_loss_rel,))
         if goal != "frontier" or ticks < 0:
@@ -616,11 +629,21 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
     points = [_published_point(point, binding, bound.fixed_launches) for point in result.points]
     selected_point_id = points[0]["point_id"] if points and goal == "optimum" else None
     if points and selection:
-        pick, optimum = select_latency_aware_frontier_point(result, max_loss_rel=max_loss_rel)
+        delta_keys = ("loss", "workload_ticks", "wire_bytes")
+        if balanced_selection is None:
+            pick, optimum = select_latency_aware_frontier_point(result, max_loss_rel=max_loss_rel)
+        else:
+            picked = select_balanced_workload_point(result, **asdict(balanced_selection))
+            pick, optimum = picked.selected_index, picked.pure_loss_index
+            fastest = points[picked.pure_latency_index]
+            selection.update(score=str(picked.score), norm_loss=str(picked.norm_loss),
+                             norm_latency=str(picked.norm_latency), eligible_count=picked.eligible_count,
+                             pure_latency_point_id=fastest["point_id"],
+                             **{f"delta_vs_fastest_{k}": points[pick][k] - fastest[k] for k in delta_keys})
         selected, baseline = points[pick], points[optimum]
         selected_point_id = selected["point_id"]
         selection.update(selected_point_id=selected_point_id, pure_loss_point_id=baseline["point_id"],
-                         **{f"delta_{k}": selected[k] - baseline[k] for k in ("loss", "workload_ticks", "wire_bytes")})
+                         **{f"delta_{k}": selected[k] - baseline[k] for k in delta_keys})
     workload_spec = asdict(spec)
     if objective == "decode_ms" or not spec.decode_only:
         del workload_spec["decode_only"]

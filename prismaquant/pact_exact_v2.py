@@ -272,6 +272,84 @@ def select_latency_aware_frontier_point(
     return selected, optimum
 
 
+@dataclass(frozen=True)
+class BalancedSelectionPolicy:
+    loss_weight: Number = 1
+    latency_weight: Number = 1
+    max_loss_rel: Number | None = None
+    max_latency_rel: Number | None = None
+
+    def __post_init__(self):
+        (loss, latency), _ = exact_column((self.loss_weight, self.latency_weight))
+        if min(loss, latency) <= 0:
+            raise ValueError("balanced selection requires positive weights")
+        total = loss + latency
+        object.__setattr__(self, "loss_weight", Fraction(loss, total))
+        object.__setattr__(self, "latency_weight", Fraction(latency, total))
+        for name in ("max_loss_rel", "max_latency_rel"):
+            value = getattr(self, name)
+            if value is not None:
+                (ticks,), scale = exact_column((value,))
+                if ticks < 0:
+                    raise ValueError(f"{name} must be nonnegative")
+                object.__setattr__(self, name, Fraction(ticks, scale))
+
+
+@dataclass(frozen=True)
+class BalancedSelection:
+    selected_index: int
+    pure_loss_index: int
+    pure_latency_index: int
+    score: Fraction
+    norm_loss: Fraction
+    norm_latency: Fraction
+    loss_weight: Fraction
+    latency_weight: Fraction
+    eligible_count: int
+
+
+def select_balanced_workload_point(
+    skyline: SolveResult, *, loss_weight: Number = 1, latency_weight: Number = 1,
+    max_loss_rel: Number | None = None, max_latency_rel: Number | None = None,
+) -> BalancedSelection:
+    """Select one point using exact loss and latency ranges from the full frontier."""
+    points = skyline.points
+    if not skyline.complete or not points:
+        raise ValueError("balanced selection requires a complete, feasible skyline")
+    policy = BalancedSelectionPolicy(loss_weight, latency_weight, max_loss_rel, max_latency_rel)
+    indices = range(len(points))
+
+    def order(i):
+        return points[i].totals.vector, points[i].assignment
+
+    pure_loss = min(indices, key=order)
+    fastest = min(indices, key=lambda i: (points[i].totals.workload_ticks, order(i)))
+    base_loss, base_lat = points[pure_loss].totals.loss, points[fastest].totals.workload_ticks
+    loss_range = max(p.totals.loss for p in points) - base_loss
+    lat_range = max(p.totals.workload_ticks for p in points) - base_lat
+    loss_limit = None if policy.max_loss_rel is None else abs(base_loss) * policy.max_loss_rel
+    lat_limit = None if policy.max_latency_rel is None else abs(base_lat) * policy.max_latency_rel
+    best = None
+    count = 0
+    for i, point in enumerate(points):
+        loss = point.totals.loss - base_loss
+        latency = point.totals.workload_ticks - base_lat
+        if (loss_limit is not None and loss > loss_limit) or (lat_limit is not None and latency > lat_limit):
+            continue
+        count += 1
+        norm_loss = Fraction(loss, loss_range) if loss_range else Fraction(0)
+        norm_lat = Fraction(latency, lat_range) if lat_range else Fraction(0)
+        score = policy.loss_weight * norm_loss + policy.latency_weight * norm_lat
+        key = score, order(i)
+        if best is None or key < best:
+            best = key
+            selected, selected_loss, selected_lat = i, norm_loss, norm_lat
+    if best is None:
+        raise ValueError("no frontier point satisfies the balanced selection caps")
+    return BalancedSelection(selected, pure_loss, fastest, best[0], selected_loss, selected_lat,
+                             policy.loss_weight, policy.latency_weight, count)
+
+
 def _check_ids(plan, ids):
     _require_coverage(isinstance(ids, frozenset) and ids <= plan.first_use.keys(), f"unpriced identity in {ids!r}")
 
