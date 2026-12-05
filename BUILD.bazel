@@ -8014,7 +8014,6 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_v2_schedule_builder",
         ":prismaquant/tessera_runtime_contract",
-        "@pq_pip//tessera_quant",
     ],
 )
 

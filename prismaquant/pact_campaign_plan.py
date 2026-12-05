@@ -5,6 +5,7 @@ from fnmatch import fnmatchcase
 from functools import lru_cache
 from itertools import groupby
 from math import prod
+import re
 
 from .activation_operators import candidate_format
 from .source_read_plan import read_artifact_header
@@ -490,10 +491,13 @@ def is_output_head(info):
     return len(roles) == 1 and roles[0]["tensor"] == GLM_HEAD
 
 
-def require_launch_geometry(name, info, record, m):
-    from tessera.serving.scheme import parse_eager_shape
+_EAGER_SHAPE = re.compile(r"M([1-9][0-9]*):N([1-9][0-9]*):K([1-9][0-9]*)")
 
-    require(parse_eager_shape(record["shape"]) == (m, *info["local_shape"])
+
+def require_launch_geometry(name, info, record, m):
+    shape = record.get("shape")
+    match = _EAGER_SHAPE.fullmatch(shape) if isinstance(shape, str) else None
+    require(match is not None and tuple(map(int, match.groups())) == (m, *info["local_shape"])
             and record["contract"] == info["contract"] and record["policy"] == info["family"] + ":resident",
             f"wrong native launch geometry or contract for {name}")
 

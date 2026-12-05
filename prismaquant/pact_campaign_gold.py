@@ -24,24 +24,48 @@ def kl_chunk_rows(token_count):
 
 
 @lru_cache(maxsize=4)
-def kl_runtime_contract(commit, sha256):
-    from .lane_eligibility import cell_evidence_admits
+def kl_runtime_eligibility(commit, sha256):
     from .tessera_runtime_contract import installed_runtime_snapshot
 
     snapshot = installed_runtime_snapshot()
     pin = snapshot.require_exact_pin()
     require((commit, sha256) == (pin.commit, snapshot.sha256), "KL head runtime differs from the pinned contract")
-    admitted = {cell.id for cell in snapshot.eligibility.cells if cell_evidence_admits(cell)[0]}
-    contract = campaign_json(snapshot.raw)
-    lane = contract["lane_eligibility"]
-    lane["cells"] = [cell for cell in lane["cells"] if cell["id"] in admitted and not cell.get("predicates")]
-    return contract
+    return snapshot.eligibility
+
+
+def kl_head_cell_matches(table, op, record, m, *, image, execution_mode):
+    from .lane_eligibility import (
+        LaneEligibilityError, ServingContext, cell_evidence_admits, cell_matches_serving_context, cell_rung_launches,
+    )
+
+    if type(m) is not int or m < 1 or (execution_mode == "compiled" and op.structure != "routed_moe"):
+        return False
+    regime = "decode" if m == 1 else "batch"
+    rung, = set(op.reference_rungs)
+    try:
+        context = ServingContext(
+            platform=record["platform"], structure=op.structure, residency="resident",
+            runtime_image=image, execution_mode=execution_mode,
+            activation_contract=op.activation_contract,
+        )
+    except LaneEligibilityError:
+        return False
+    pair = launch_identity(record)
+    for cell in table.cells:
+        if (cell.qualification != "device_qualified" or cell.requires_plugin != "tessera"
+                or cell.family != op.family or cell.regime != regime or cell.predicates
+                or not cell.covers_rate(rung)):
+            continue
+        if not cell_matches_serving_context(cell, context) or not cell_evidence_admits(cell)[0]:
+            continue
+        admits, _, launches = cell_rung_launches(cell, rung, table.lanes)
+        if admits and pair in launches:
+            return True
+    return False
 
 
 def kl_dispatch_counts(ranks, head, token_count, scope, checks, *, image=None):
-    from tessera.serving.scheme import regime_of_m
     from .pact_campaign_plan import require_launch_geometry
-    from .pact_campaign_prices import qualified_launch_agreement
 
     expected = {head[0]} if head else set()
     sizes = kl_chunk_rows(token_count)
@@ -75,11 +99,9 @@ def kl_dispatch_counts(ranks, head, token_count, scope, checks, *, image=None):
                     require(image and image.endswith("@" + scope.runtime_image_digest)
                             and record["platform"] in {c["platform"] for c in checks[operator].values()},
                             "KL head runtime differs from Stage 2")
-                    contract = kl_runtime_contract(scope.tessera_commit, scope.contract_sha256)
-                    agreement, problems = qualified_launch_agreement(
-                        contract, op, "kl_head", regime_of_m(m), record, image=image,
-                        execution_mode=scope.execution_mode)
-                    require(agreement["agrees"] is True and not problems, "unqualified KL head launch")
+                    table = kl_runtime_eligibility(scope.tessera_commit, scope.contract_sha256)
+                    require(kl_head_cell_matches(table, op, record, m, image=image, execution_mode=scope.execution_mode),
+                            "unqualified KL head launch")
     return native, fallback
 
 
