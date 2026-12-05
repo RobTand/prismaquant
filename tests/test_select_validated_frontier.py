@@ -48,7 +48,9 @@ def _selector_args(validation, layer_config, assignment, summary, *options, mode
     ]
 
 
-@pytest.mark.parametrize("change", ["outer-absent", "outer-conflict", "missing-scope", "mixed-scope"])
+@pytest.mark.parametrize("change", [
+    "outer-absent", "outer-conflict", "missing-scope", "mixed-scope", "mixed-cache", "mixed-checkpoint",
+])
 def test_selector_binds_verified_inputs_and_checks_every_scope(tmp_path, change):
     source = tmp_path / "source"
     assignment = {"model.layers.0.mlp.down_proj": "NVFP4"}
@@ -71,6 +73,16 @@ def test_selector_binds_verified_inputs_and_checks_every_scope(tmp_path, change)
         worse_resolved = worse["resolved_assignment_payload"]
         worse_resolved["measurement_inputs"] = dict(evidence, kl_scope="full_sequence")
         worse["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(worse_resolved)
+    if change in ("mixed-cache", "mixed-checkpoint"):
+        worse_resolved = worse["resolved_assignment_payload"]
+        binding = evidence["source_binding"]
+        checkpoint = dict(binding["checkpoint"], shards=[{"name": "model.safetensors", "size": 32, "sha256": "e" * 64}])
+        del checkpoint["content_sha256"]
+        checkpoint["content_sha256"] = _canonical_payload_sha256(checkpoint)
+        changes = ({"cache_sha256": "d" * 64} if change == "mixed-cache"
+                   else {"source_binding": dict(binding, checkpoint=checkpoint)})
+        worse_resolved["measurement_inputs"] = dict(evidence, **changes)
+        worse["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(worse_resolved)
     validation, flat, envelope, summary = (tmp_path / name for name in ("validation", "flat", "envelope", "summary"))
     validation.write_text(json.dumps(receipt))
     args = _selector_args(validation, flat, envelope, summary)
@@ -80,7 +92,7 @@ def test_selector_binds_verified_inputs_and_checks_every_scope(tmp_path, change)
         for output in (flat, envelope):
             assert json.loads(output.read_text())["__prismaquant__"]["measurement_inputs"] == expected
     else:
-        with pytest.raises(ValueError, match="outside the verified assignment payload|differs from its measurement scope"):
+        with pytest.raises(ValueError, match="outside the verified assignment payload|differs from its measurement scope|common checkpoint binding"):
             main(args)
         assert not any(path.exists() for path in (flat, envelope, summary))
 

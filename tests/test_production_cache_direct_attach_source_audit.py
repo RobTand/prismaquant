@@ -140,12 +140,12 @@ def _check_independent_attachment(tmp_path, monkeypatch, case, cache_source, *, 
     expected_source = model_dir if case == "hf_id" else attach_source
 
     def detect_profile(path):
-        if validation:
-            assert Path(path) == Path(expected_source)
-        else:
-            assert Path(path) != Path(expected_source)
-            for name in ("config.json", "model.safetensors"):
-                assert (Path(path) / name).read_bytes() == (Path(expected_source) / name).read_bytes()
+        from prismaquant.checkpoint_read_scope import bound_checkpoint_for
+
+        assert Path(path).resolve() == Path(expected_source).resolve()
+        source = bound_checkpoint_for(Path(path) / "config.json")
+        assert source.metadata["config.json"] == (Path(expected_source) / "config.json").read_bytes()
+        assert source.weight_map == dict.fromkeys(("embed.weight", "l1.weight", "l2.weight"), "model.safetensors")
         return DefaultProfile()
 
     monkeypatch.setattr(model_profiles, "detect_profile", detect_profile)

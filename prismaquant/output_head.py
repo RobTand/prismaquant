@@ -44,8 +44,12 @@ def config_declares_tied_embeddings(cfg: Any) -> bool:
 
 
 def checkpoint_config(model_path) -> dict:
+    from .checkpoint_read_scope import bound_checkpoint_for
+
+    path = Path(model_path) / "config.json"
+    owner = bound_checkpoint_for(path)
     try:
-        config = json.loads((Path(model_path) / "config.json").read_text())
+        config = json.loads(path.read_text() if owner is None else owner.metadata.get(path.name, b"{}"))
         return config if isinstance(config, dict) else {}
     except (OSError, ValueError):
         return {}

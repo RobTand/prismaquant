@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 
-from .contract_checks import strict_json_loads
+from .contract_checks import checkpoint_index_json, strict_json_loads
 from .file_identity import file_stat_signature
 
 from prismaquant.dev_mode import dev_mode_enabled, dev_stamp, dev_warning, seal_check
@@ -122,7 +122,8 @@ def _read_source_checkpoint_digest_cache(
     return reusable
 
 
-canonical_fingerprint_key = DIRECT_ASCII_LAX.text
+def canonical_fingerprint_key(fingerprint):
+    return DIRECT_ASCII_LAX.text(fingerprint)
 
 
 def portable_fingerprint_key(fingerprint: dict[str, object]) -> str:
@@ -512,7 +513,7 @@ def source_model_decode_contract(original_checkpoint_root: str | Path) -> str | 
     from .source_read_plan import live_weight_map
 
     root = Path(original_checkpoint_root)
-    raw, _ = _local_checkpoint_shards(root, loads=_checkpoint_index_json)
+    raw, _ = _local_checkpoint_shards(root, loads=checkpoint_index_json)
     if raw is None:
         return None
     headers = checkpoint_shard_headers(root, raw)
@@ -617,10 +618,6 @@ def indexed_source_geometry(model_path, prefixes):
     }, {})
 
 
-def _checkpoint_index_json(raw):
-    return strict_json_loads(raw, duplicate=lambda key: ValueError(f"Checkpoint index repeats key {key!r}"))
-
-
 def checkpoint_shard_headers(root, weight_map):
     """Require exact agreement between each shard header and the index."""
     from .source_read_plan import read_safetensors_header
@@ -644,7 +641,7 @@ def checkpoint_shard_headers(root, weight_map):
     return headers
 
 
-def checkpoint_read_fence(root: str | Path) -> dict:
+def checkpoint_read_fence(root: str | Path, *, weight_map=None) -> dict:
     """Record the directory entries and files used by checkpoint loaders."""
     root = Path(root)
     def signature(path):
@@ -654,11 +651,13 @@ def checkpoint_read_fence(root: str | Path) -> dict:
     paths.update(root / name for name in SOURCE_CHECKPOINT_METADATA_FILES
                  if (root / name).exists())
     fence = {path: signature(path) for path in paths}
-    weight_map, _ = _local_checkpoint_shards(root, loads=_checkpoint_index_json)
+    if weight_map is None:
+        weight_map, _ = _local_checkpoint_shards(root, loads=checkpoint_index_json)
+        if weight_map:
+            checkpoint_shard_headers(root, weight_map)
     if not weight_map:
         raise ValueError(f"Checkpoint has no indexed safetensors under {root}")
     fence.update({root / name: signature(root / name) for name in set(weight_map.values())})
-    checkpoint_shard_headers(root, weight_map)
     require_checkpoint_read_fence(fence)
     return fence
 
@@ -674,20 +673,11 @@ def require_checkpoint_read_fence(fence: dict) -> None:
             raise ValueError(f"Checkpoint source changed during load: {path}")
 
 
-def copy_bound_checkpoint(root, destination, checkpoint):
-    """Copy the bound files into a private directory and verify the copied bytes."""
-    from .io_buffers import copy_extent
-
-    root, destination = Path(root), Path(destination)
-    for row in (*checkpoint["metadata"], *checkpoint["shards"]):
-        source, target = root / row["name"], destination / row["name"]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with source.open("rb") as reader, target.open("xb") as writer:
-            size = os.fstat(reader.fileno()).st_size
-            if (size != row["size"]
-                    or copy_extent(reader.fileno(), writer.fileno(), 0, size) != row["sha256"]):
-                raise ValueError(f"Checkpoint source bytes differ from the binding: {source}")
-            os.fchmod(writer.fileno(), 0o400)
+def authorized_staged_weight_map(staged, original):
+    staged_map, _ = _local_checkpoint_shards(staged, loads=checkpoint_index_json)
+    if not staged_map or any(original.get(key) != shard for key, shard in staged_map.items()):
+        raise ValueError("Staged checkpoint index is not a subset of the verified original index")
+    return staged_map
 
 
 def build_source_model_binding(

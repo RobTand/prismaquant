@@ -313,7 +313,7 @@ def test_tied_embeddings_complete_body_only_kl_validation(tmp_path, monkeypatch)
 
     import torch
     from safetensors.torch import save_file
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
     from prismaquant import validate_assignments_kl as kl
 
     class TiedModel(torch.nn.Module):
@@ -344,7 +344,7 @@ def test_tied_embeddings_complete_body_only_kl_validation(tmp_path, monkeypatch)
     save_file(model.state_dict(), tmp_path / "model.safetensors")
     monkeypatch.setattr(kl, "require_cuda_hot_path", lambda *args: torch.device("cpu"))
     monkeypatch.setattr(kl, "stage_multimodal", lambda *args, **kwargs: (str(tmp_path), None))
-    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *args, **kwargs: (
+    monkeypatch.setattr(kl, "load_bound_causal_lm", lambda *args, **kwargs: (
         model, {"missing_keys": [], "mismatched_keys": [], "error_msgs": []}))
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
     monkeypatch.setattr(kl.calibration_data, "load_validation_calibration",

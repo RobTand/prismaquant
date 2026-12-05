@@ -25,7 +25,7 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import torch
@@ -61,7 +61,8 @@ from prismaquant.model_profiles.structure import (
     resolve_effective_assignment,
 )
 from .recipe_names import recipe_owner_entries, recipe_owner_name
-from .output_head import assignment_profile_pins, checkpoint_config, output_head_aliases
+from .output_head import assignment_profile_pins, output_head_aliases
+from .source_load_contract import load_bound_causal_lm, require_complete_pretrained_load
 from prismaquant.footprint import (
     assignment_serialization_sha256,
     whole_artifact_budget_from_assignment_payload,
@@ -1120,6 +1121,11 @@ def _measure_inplace_assignment_kl(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    with ExitStack() as resources:
+        return _run_kl_validation(argv, resources)
+
+
+def _run_kl_validation(argv, resources) -> int:
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     parser = argparse.ArgumentParser(description="Validate assignment JSONs with real KL")
@@ -1313,16 +1319,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     dtype = _dtype_from_name(args.dtype)
     production_cache = None
     pristine_cache_dir: object = "__unset__"
+    from .bound_checkpoint import open_bound_checkpoint
     from prismaquant.streamed_model_identity import (
-        build_source_model_binding, checkpoint_read_fence, read_production_cache_index,
+        authorized_staged_weight_map, build_source_model_binding, checkpoint_read_fence,
+        read_production_cache_index,
         require_checkpoint_read_fence, require_render_files_unchanged,
-        resolve_source_checkpoint_path, source_model_decode_contract,
+        resolve_source_checkpoint_path,
     )
 
     args.model = str(resolve_source_checkpoint_path(
         args.model, local_files_only=args.local_files_only,
     ))
-    source_fence = checkpoint_read_fence(args.model)
+    expected_source_binding = build_source_model_binding(
+        args.model, dtype=dtype, local_files_only=args.local_files_only,
+    )
+    source = resources.enter_context(open_bound_checkpoint(args.model, expected_source_binding["checkpoint"]))
+    source_fence = checkpoint_read_fence(args.model, weight_map=source.weight_map)
     profile = detect_profile_with_warning(args.model, entrypoint="validate-kl")
     spellings_by_row = {}
     base_assignment, assignments = _validation_assignments(
@@ -1371,13 +1383,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         effective_assignments.append((effective, row))
     assignments = effective_assignments
-    native_source = source_model_decode_contract(args.model) is not None
+    native_source = "source_decode" in expected_source_binding
     if args.production_weight_cache:
         production_cache, cache_sha256 = read_production_cache_index(
             args.production_weight_cache, file_digest_sha256hex)
-        expected_source_binding = build_source_model_binding(
-            args.model, dtype=dtype, local_files_only=args.local_files_only,
-        )
         production_cache.require_source_binding(
             expected_source_binding, where="assignment validation cache attachment",
         )
@@ -1428,10 +1437,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     work_root.mkdir(parents=True, exist_ok=True)
     remove_work_root = args.work_dir is None
     try:
-        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoConfig, AutoTokenizer
 
+        weight_map = source.weight_map
         if staged != args.model:
-            source_fence.update(checkpoint_read_fence(staged))
+            weight_map = authorized_staged_weight_map(staged, weight_map)
+            source_fence.update(checkpoint_read_fence(staged, weight_map=weight_map))
         require_checkpoint_read_fence(source_fence)
         tokenizer_kwargs = {
             "trust_remote_code": True,
@@ -1439,7 +1450,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         load_kwargs = {
             "torch_dtype": dtype,
-            "trust_remote_code": True,
             "local_files_only": bool(args.local_files_only or Path(staged).exists()),
             "key_mapping": staged_causal_lm_key_mapping(args.model, staged),
             "output_loading_info": True,
@@ -1468,26 +1478,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.model, device=device, dtype=dtype,
                 offload_folder=str(work_root / "resident-source-offload"),
                 resource_check=CaptureMemoryGuard(device).check,
+                source_authentication=source,
             )
             source_prefetch_stats = {
                 "skipped": True,
                 "reason": "native FP8 uses the resident source owner's bounded prefetch",
             }
         else:
-            from .streamed_identity_cache import indexed_checkpoint_tensors
-
-            single = Path(staged) / "model.safetensors"
-            weights_file = (
-                single.name if indexed_checkpoint_tensors(staged).keys() == {single}
-                else "model.safetensors.index.json"
-            )
-            if weights_file != single.name or checkpoint_config(staged).get("transformers_weights"):
-                config = AutoConfig.from_pretrained(staged, **tokenizer_kwargs)
-                config.transformers_weights = weights_file
-                load_kwargs["config"] = config
-            load_kwargs["use_safetensors"] = True
+            config_root = str(source.resolved_root) if staged == args.model else staged
+            config = AutoConfig.from_pretrained(config_root, **tokenizer_kwargs)
+            load_kwargs["state_dict"] = source.state_dict(weight_map)
             source_prefetch_stats = prefetch_safetensors_checkpoint(
                 staged,
+                source_authentication=source,
+                shard_names=set(weight_map.values()),
                 mode=args.source_prefetch,
                 max_resident_bytes=(
                     int(float(args.source_prefetch_max_gb) * 1024**3)
@@ -1500,7 +1504,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log_prefix="[validate-kl/source]",
             )
             try:
-                model, loading = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
+                model, loading = load_bound_causal_lm(config, config_root, **load_kwargs)
             except ValueError as exc:
                 if (
                     "requires `accelerate`" not in str(exc)
@@ -1508,18 +1512,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ):
                     raise
                 load_kwargs.pop("device_map", None)
-                model, loading = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
+                model, loading = load_bound_causal_lm(config, config_root, **load_kwargs)
                 if device.type == "cuda":
                     model.to(device)
-            from .source_load_contract import require_complete_pretrained_load
-
             require_complete_pretrained_load(loading, where="KL teacher")
             if not args.device_map and device.type != "cuda":
                 model.to(device)
         from .layer_streaming import restore_replay_source_dtypes
         from .output_head import output_head_shares_storage
 
-        restore_replay_source_dtypes(model, args.model, profile, compute_dtype=dtype)
+        restore_replay_source_dtypes(model, args.model, profile, compute_dtype=dtype, authorized_keys=weight_map)
+        source.require_unchanged()
         require_checkpoint_read_fence(source_fence)
         if output_head_shares_storage(model):
             for assignment, row in assignments:
@@ -1913,6 +1916,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 torch.cuda.empty_cache()
 
         require_render_files_unchanged(cache_files)
+        source.require_unchanged()
         require_checkpoint_read_fence(source_fence)
         git = _git_provenance()
         out = {

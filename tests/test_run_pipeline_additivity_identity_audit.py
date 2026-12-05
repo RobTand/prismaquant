@@ -302,9 +302,10 @@ def test_frontier_rechecks_losing_disk_render(tmp_path):
     assert pipeline.stale_frontier_measurements(paths, *args) == [candidate]
 
 
-@pytest.mark.parametrize("field", ["kl_scope", "token_scope", "eval_protocol"])
-def test_frontier_merge_refuses_incompatible_scope(tmp_path, field):
+@pytest.mark.parametrize("field", ["kl_scope", "token_scope", "eval_protocol", "cache_sha256", "source_binding"])
+def test_frontier_merge_refuses_incompatible_inputs(tmp_path, field):
     from prismaquant import pipeline
+    from prismaquant.digests import DIRECT_UTF8_STRICT
 
     values, _ = measurement_environment(tmp_path)
     root = tmp_path / "artifacts"
@@ -313,9 +314,18 @@ def test_frontier_merge_refuses_incompatible_scope(tmp_path, field):
     receipt = json.loads(first.read_text())
     second.write_text(json.dumps(receipt))
     assert len(pipeline.merge_frontier_measurements([first, second])["results"]) == 2
-    receipt["calibration"][field] = "other"
+    if field in ("cache_sha256", "source_binding"):
+        row = receipt["results"][0]
+        resolved = row["resolved_assignment_payload"]
+        inputs = resolved["measurement_inputs"]
+        inputs[field] = ("a" * 64 if field == "cache_sha256"
+                         else dict(inputs[field], effective_dtype="torch.float32"))
+        row["measurement_inputs"] = inputs
+        row["resolved_assignment_payload_sha256"] = DIRECT_UTF8_STRICT.sha256(resolved)
+    else:
+        receipt["calibration"][field] = "other"
     second.write_text(json.dumps(receipt))
-    with pytest.raises(ValueError, match="scope|incompatible"):
+    with pytest.raises(ValueError, match="scope|incompatible|common checkpoint binding"):
         pipeline.merge_frontier_measurements([first, second])
 
 
@@ -398,7 +408,8 @@ def test_additivity_request_runs_real_validator_intake(
     monkeypatch.setattr(validator, "detect_profile_with_warning", lambda *a, **k: None)
     monkeypatch.setattr(validator, "stage_multimodal", lambda path: (path, None))
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: Tokenizer())
-    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **k: None)
+    monkeypatch.setattr(validator, "load_bound_causal_lm",
                         lambda *a, **k: (torch.nn.Linear(32, 32, bias=False),
                                          {"missing_keys": [], "mismatched_keys": [], "error_msgs": []}))
     monkeypatch.setattr(validator, "prefetch_safetensors_checkpoint", lambda *a, **k: {})

@@ -117,7 +117,11 @@ def _source_safe_open(path, *, source_authentication=None, **kwargs):
         return _original_source_reader(source_authentication, path, kwargs)
     opener = staged_shard_opener(path, safe_open)
     if source_authentication is None:
-        return opener(path, **kwargs)
+        from .checkpoint_read_scope import bound_checkpoint_for
+
+        source_authentication = bound_checkpoint_for(path)
+        if source_authentication is None:
+            return opener(path, **kwargs)
     return source_authentication.safe_open(opener, path, **kwargs)
 
 
@@ -251,15 +255,13 @@ def _build_source_dtype_map(
     model_to_ckpt: dict[str, str],
 ) -> dict[str, torch.dtype]:
     """Return live tensor qname -> dtype from source safetensors metadata."""
-    from safetensors import safe_open
-
     by_shard: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for model_name, shard in model_to_shard.items():
         by_shard[shard].append((model_name, model_to_ckpt[model_name]))
 
     out: dict[str, torch.dtype] = {}
     for shard, pairs in by_shard.items():
-        with safe_open(shard, framework="pt") as f:
+        with _source_safe_open(shard, framework="pt") as f:
             keys = set(f.keys())
             for model_name, ckpt_name in pairs:
                 if ckpt_name not in keys:
@@ -296,14 +298,14 @@ def _replay_norm_output(_module, args, kwargs, output):
 
 
 @torch.no_grad()
-def restore_replay_source_dtypes(model, model_path, profile, *, compute_dtype):
+def restore_replay_source_dtypes(model, model_path, profile, *, compute_dtype, authorized_keys=None):
     """Restore exact floating-point source values after a uniform Transformers load."""
     try:
         shards, keys = _build_weight_map(model_path, multimodal=True, profile=profile)
     except FileNotFoundError:
         return
-    from safetensors import safe_open
-
+    if authorized_keys is not None:
+        shards = {name: path for name, path in shards.items() if keys[name] in authorized_keys}
     tensors = dict(model.named_parameters(remove_duplicate=False))
     tensors.update(model.named_buffers(remove_duplicate=False))
     owners = {recipe_owner_name(name, profile): name for name in tensors}
@@ -318,7 +320,7 @@ def restore_replay_source_dtypes(model, model_path, profile, *, compute_dtype):
             by_shard[shards[name]].append((keys[name], live, value))
     restored = set()
     for shard, entries in by_shard.items():
-        with safe_open(shard, framework="pt") as source:
+        with _source_safe_open(shard, framework="pt") as source:
             for key, live, value in entries:
                 tensor = source.get_tensor(key)
                 if tensor.shape != value.shape:

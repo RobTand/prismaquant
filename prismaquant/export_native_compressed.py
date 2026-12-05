@@ -77,7 +77,6 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 import torch
@@ -110,6 +109,9 @@ from prismaquant.probe_inventory import (
 )
 from .layer_streaming import _build_source_dtype_map
 from .streamed_identity_cache import indexed_checkpoint_tensors
+from .bound_checkpoint import open_bound_checkpoint
+from .checkpoint_read_scope import bound_checkpoint_for, open_checkpoint_shard
+from .staged_whole_file import read_source_metadata_text
 from .layer_config import (
     VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA,
     canonicalize_assignment as _canonicalize_assignment,
@@ -356,8 +358,7 @@ def _source_weight_shape_for_recipe(
     idx_path = Path(src_model) / "model.safetensors.index.json"
     if not idx_path.exists():
         return None
-    with open(idx_path) as f:
-        weight_map = json.load(f).get("weight_map", {})
+    weight_map = json.loads(read_source_metadata_text(idx_path, label="native export index"))["weight_map"]
     candidates = [recipe_key + ".weight"]
     if profile is not None:
         source_name = profile.source_tensor_name(recipe_key)
@@ -373,8 +374,7 @@ def _source_weight_shape_for_recipe(
         shard = weight_map.get(ckpt_key)
         if shard is None:
             continue
-        from safetensors import safe_open
-        with safe_open(str(Path(src_model) / shard), framework="pt") as sf:
+        with open_checkpoint_shard(str(Path(src_model) / shard), framework="pt") as sf:
             return list(sf.get_slice(ckpt_key).get_shape())
     return None
 
@@ -2180,6 +2180,7 @@ def materialize_tensors_streaming(
     )
     from .model_profiles.structure import recipe_keeps_source, structural_passthrough_tensors
     from .streaming_model import _init_rotary_inplace, read_ahead_source_files
+    source_authentication = bound_checkpoint_for(Path(model_path) / "config.json")
     read_ahead_seen: set = set()
 
     # ----- 1. Meta skeleton + manual head materialization -----
@@ -2270,8 +2271,7 @@ def materialize_tensors_streaming(
                     for key in keys} if concat_groups else {}
 
     def _read_source_tensor_verbatim(ckpt_key: str) -> torch.Tensor:
-        from safetensors import safe_open
-        with safe_open(str(source_paths[ckpt_key]), framework="pt") as sf:
+        with open_checkpoint_shard(source_paths[ckpt_key], framework="pt") as sf:
             return sf.get_tensor(ckpt_key)
 
     # Native-FP8 dequant map, keyed by live weight-qname. Passed to
@@ -2323,19 +2323,17 @@ def materialize_tensors_streaming(
         return "weight_scale_inv" if profile.runtime_loads_source_fp8(name) else "weight_scale"
 
     def emit_source_fp8(name: str) -> None:
-        from safetensors import safe_open
-
         weight_name = f"{name}.weight"
         if not _has_scaled_fp8_weight(name, fp8_source_map, source_dtype_by_name):
             raise RuntimeError(f"FP8_SOURCE requires a source FP8 weight and scale for {name}")
         scale_shard, scale_key = fp8_source_map[name]
         weight_shard_path = weight_shard[weight_name]
         block = _require_fp8_source_block(name, fp8_scale_inv_map)
-        with safe_open(weight_shard_path, framework="pt") as shard:
+        with open_checkpoint_shard(weight_shard_path, framework="pt") as shard:
             weight = shard.get_tensor(weight_ckpt[weight_name])
             scale = shard.get_tensor(scale_key) if scale_shard == weight_shard_path else None
         if scale is None:
-            with safe_open(scale_shard, framework="pt") as shard:
+            with open_checkpoint_shard(scale_shard, framework="pt") as shard:
                 scale = shard.get_tensor(scale_key)
         if weight.dtype != torch.float8_e4m3fn:
             raise RuntimeError(f"FP8_SOURCE requires E4M3 weight for {name}, got {weight.dtype}")
@@ -2522,12 +2520,13 @@ def materialize_tensors_streaming(
         # 128x128 block dequant inline, so `mod.weight` receives the
         # true dequanted weight rather than raw fp8 codes cast to bf16.
         load_t0 = time.time()
-        read_ahead_source_files(weight_shard, layers_prefix, range(L + 1, stop), read_ahead_seen)
+        if source_authentication is None:
+            read_ahead_source_files(weight_shard, layers_prefix, range(L + 1, stop), read_ahead_seen)
         tensors = _read_layer_to_device(
             f"{layers_prefix}{L}.", weight_shard, weight_ckpt, dtype, device,
             fp8_scale_inv_map=fp8_scale_inv_map, pack_experts=expert_packer,
             merge_concat=concat_merger,
-            buffer_dtypes=declared_buffer_dtypes)
+            buffer_dtypes=declared_buffer_dtypes, source_authentication=source_authentication)
         resolver = _build_install_resolver(model, layer_qname)
         _fast_install(resolver, tensors, device, model=model)
         load_s = time.time() - load_t0
@@ -4634,12 +4633,11 @@ def _export(argv, resources):
 
     from .model_profiles import detect_profile, DefaultProfile
     from .streamed_model_identity import (
-        build_source_checkpoint_identity, build_source_model_binding, checkpoint_read_fence, copy_bound_checkpoint,
+        build_source_checkpoint_identity, build_source_model_binding, checkpoint_read_fence,
         read_production_cache_index, require_checkpoint_read_fence, require_render_files_unchanged,
     )
 
     original_model = args.model
-    source_fence = checkpoint_read_fence(original_model)
 
     if args.perturbed_x_dir:
         px_layer_config, px_cache_dir = _resolve_perturbed_x_export_inputs(
@@ -4696,9 +4694,11 @@ def _export(argv, resources):
     elif args.export_cache_dir:
         source_identity = build_source_checkpoint_identity(original_model, current_bytes=True)
     if source_identity is not None:
-        snapshot = resources.enter_context(TemporaryDirectory(prefix="pq-export-source-"))
-        copy_bound_checkpoint(original_model, snapshot, source_identity)
-        args.model = snapshot
+        source = resources.enter_context(open_bound_checkpoint(original_model, source_identity))
+        source_fence = checkpoint_read_fence(original_model, weight_map=source.weight_map)
+        args.model = str(source.resolved_root)
+    else:
+        source_fence = checkpoint_read_fence(original_model)
 
     profile = detect_profile(args.model)
     print(f"[export-stream] model profile: {profile.name}", flush=True)
@@ -4912,10 +4912,11 @@ def _export(argv, resources):
                                  for name in assignment if ".experts." in name)
             idx = ActivationIndex(cache_dir, sorted(_recipe_names))
             _ACTIVATION_CACHE_FINGERPRINT = _activation_index_fingerprint(idx, cache_dir, render_fence)
+            idx.bind_file_digests(render_fence)
             scales: dict[str, float] = {}
             for name in idx.names():
+                acts = idx.load(name)
                 try:
-                    acts = idx.load(name)
                     scales[name] = _native_render_codec.compute_nvfp4_input_global_scale(acts, levers=_export_render_options())
                 except Exception as e:
                     print(f"[export-stream] WARN could not load "
@@ -5115,10 +5116,8 @@ def _export(argv, resources):
     # ignore entry, compressed-tensors' `find_matched_target` raises
     # `ValueError: Unable to find matching target for visual.merger.*`.
     def _source_shape_iter():
-        from safetensors import safe_open
-
         for shard, keys in indexed_checkpoint_tensors(args.model).items():
-            with safe_open(str(shard), framework="pt") as sf:
+            with open_checkpoint_shard(shard, framework="pt") as sf:
                 for key in keys:
                     yield key, list(sf.get_slice(key).get_shape())
 
@@ -5390,7 +5389,7 @@ def write_config_with_quantization(
     from .model_profiles import detect_profile
     profile = detect_profile(src_model)
     src_cfg_path = Path(src_model) / "config.json"
-    cfg = json.load(open(src_cfg_path))
+    cfg = json.loads(read_source_metadata_text(src_cfg_path, label="native export config"))
     qc = build_quantization_config(assignment, bf16_passthrough,
                                    extra_ignore, profile=profile)
     if qc:
@@ -5465,11 +5464,9 @@ def _load_source_passthrough(src_model: str,
     MTP head weights that the recipe doesn't touch but vLLM expects to
     find at load time.
     """
-    from safetensors import safe_open
-
     out = {}
     for shard, keys in indexed_checkpoint_tensors(src_model, prefix_filters).items():
-        with safe_open(str(shard), framework="pt") as sf:
+        with open_checkpoint_shard(shard, framework="pt") as sf:
             out.update((key, sf.get_tensor(key)) for key in keys)
     return out
 
@@ -5626,8 +5623,15 @@ def _copy_tokenizer(src_model: str, out_dir: Path, *, code_root: str | None = No
     # (there's only ever a handful — the custom modules and occasionally
     # a `modular_*.py` generator; the autogen header warns not to ship
     # both but copying is harmless).
-    for py in Path(code_root or src_model).glob("*.py"):
-        shutil.copy2(py, out_dir / py.name)
+    code_root = Path(code_root or src_model)
+    owner = bound_checkpoint_for(code_root / "config.json")
+    if owner is None:
+        for py in code_root.glob("*.py"):
+            shutil.copy2(py, out_dir / py.name)
+    else:
+        for name, raw in owner.metadata.items():
+            if name.endswith(".py"):
+                (out_dir / name).write_bytes(raw)
 
 
 
@@ -5643,8 +5647,7 @@ def _source_has_prefixed_weights(src_model: str, prefix: str) -> bool:
     idx_path = Path(src_model) / "model.safetensors.index.json"
     if not idx_path.exists():
         return False
-    with open(idx_path) as f:
-        weight_map = json.load(f).get("weight_map", {})
+    weight_map = json.loads(read_source_metadata_text(idx_path, label="native MTP index"))["weight_map"]
     return any(k.startswith(prefix) for k in weight_map)
 
 

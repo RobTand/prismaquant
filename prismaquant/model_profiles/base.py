@@ -588,23 +588,28 @@ class ModelProfile(ABC):
         `num_nextn_predict_layers` from the base config while stripping
         the weights, and callers detect the empty dict and emit an empty
         shard artifact. See PR #1."""
-        from safetensors.torch import safe_open
+        from ..checkpoint_read_scope import bound_checkpoint_for, open_checkpoint_shard
 
         prefix = self.mtp_source_prefix()
         if not prefix:
             return {}
         src = Path(model_path)
         index = src / "model.safetensors.index.json"
-        if not index.is_file():
-            with safe_open(str(src / "model.safetensors"), framework="pt") as sf:
+        owner = bound_checkpoint_for(index)
+        if owner is not None:
+            weight_map = owner.weight_map
+        elif index.is_file():
+            weight_map = json.loads(index.read_text())["weight_map"]
+        else:
+            with open_checkpoint_shard(src / "model.safetensors", framework="pt") as sf:
                 return {key[len(prefix):]: sf.get_tensor(key) for key in sf.keys() if key.startswith(prefix)}
         by_shard = {}
-        for key, shard in json.loads(index.read_text())["weight_map"].items():
+        for key, shard in weight_map.items():
             if key.startswith(prefix):
                 by_shard.setdefault(shard, []).append(key)
         out = {}
         for shard, keys in by_shard.items():
-            with safe_open(str(src / shard), framework="pt") as sf:
+            with open_checkpoint_shard(src / shard, framework="pt") as sf:
                 out.update((key[len(prefix):], sf.get_tensor(key)) for key in keys)
         return out
 

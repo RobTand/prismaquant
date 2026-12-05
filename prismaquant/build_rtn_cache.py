@@ -108,11 +108,13 @@ def stage_multimodal(model_path: str):
     Returns (staged_path, cleanup_path).  If no staging needed,
     returns (model_path, None).
     """
+    from .staged_whole_file import read_source_metadata_text
+    from .checkpoint_read_scope import bound_checkpoint_for
+
     src_cfg_path = Path(model_path) / "config.json"
     if not src_cfg_path.exists():
         return model_path, None
-    with open(src_cfg_path) as f:
-        cfg = json.load(f)
+    cfg = json.loads(read_source_metadata_text(src_cfg_path, label="text-only KL config"))
 
     needs_staging = (
         "vision_config" in cfg
@@ -196,8 +198,11 @@ def stage_multimodal(model_path: str):
 
     index = "model.safetensors.index.json"
     idx_path = Path(model_path) / index
-    if idx_path.is_file():
-        idx = json.loads(idx_path.read_text())
+    owner = bound_checkpoint_for(src_cfg_path)
+    if owner is not None or idx_path.is_file():
+        idx = json.loads(read_source_metadata_text(idx_path, label="text-only KL index")) if idx_path.is_file() else {}
+        if owner is not None:
+            idx["weight_map"] = owner.weight_map
         idx["weight_map"] = {name: shard for name, shard in idx["weight_map"].items()
                              if not any(part in name for part in ("vision", "visual", "embed_audio", "audio_tower"))}
         with (Path(staged) / index).open("w") as file:

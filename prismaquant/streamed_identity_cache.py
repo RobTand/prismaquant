@@ -103,10 +103,11 @@ def _local_checkpoint_shards(
         return dict(sorted(canonical_map.items())), shard_paths
     single = root / "model.safetensors"
     if single.is_file():
-        from safetensors import SafetensorError, safe_open
+        from safetensors import SafetensorError
+        from .checkpoint_read_scope import open_checkpoint_shard
 
         try:
-            with safe_open(str(single), framework="pt", device="cpu") as handle:
+            with open_checkpoint_shard(str(single), framework="pt", device="cpu") as handle:
                 tensor_names = list(handle.keys())
         except (OSError, SafetensorError) as exc:
             raise RuntimeError(

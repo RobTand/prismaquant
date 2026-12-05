@@ -22,7 +22,10 @@ from pathlib import Path
 from typing import Any
 from prismaquant.digests import (
     DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex)
-from prismaquant.layer_config import kl_measurement_scope, row_matches_kl_scope
+from prismaquant.layer_config import (
+    kl_measurement_scope, require_common_kl_input_binding, row_matches_kl_scope,
+    verified_resolved_assignment_payload,
+)
 from prismaquant.source_read_plan import read_safetensors_header
 from prismaquant.output_head import parse_allow_pinned
 
@@ -513,6 +516,11 @@ def merge_frontier_measurements(parts):
             merged["results"].extend(receipt["results"])
     if merged is None:
         raise ValueError("No frontier point receipts to merge")
+    require_common_kl_input_binding(
+        (verified_resolved_assignment_payload(row) if "resolved_assignment_payload" in row else row)
+        .get("measurement_inputs", {})
+        for row in merged["results"]
+    )
     return merged
 
 

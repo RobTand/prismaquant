@@ -290,6 +290,12 @@ def read_safetensors_header(path: str, *, source_reads=None, loads=json.loads) -
     preparation's staged reads (``stage_b_prep_io.StagedPreparationReads``,
     PQ #1092). None opens the file.
     """
+    if source_reads is None:
+        from .checkpoint_read_scope import bound_checkpoint_for
+
+        owner = bound_checkpoint_for(path)
+        if owner is not None:
+            return owner.read_header(path, loads=loads)
     size = os.path.getsize(path)
     if source_reads is None:
         with open(path, "rb") as handle:

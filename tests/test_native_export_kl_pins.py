@@ -9,6 +9,40 @@ from prismaquant import export_native_compressed as enc
 from native_export_fixtures import lfm_source, untied_gemma4_source
 
 
+def test_bound_shard_reads_survive_source_directory_rename(tmp_path, lfm_source):
+    from prismaquant.bound_checkpoint import open_bound_checkpoint
+    from prismaquant.streamed_model_identity import build_source_checkpoint_identity
+
+    src, tensors = lfm_source
+    checkpoint = build_source_checkpoint_identity(src, current_bytes=True)
+    key = "model.embed_tokens.weight"
+    with open_bound_checkpoint(src, checkpoint) as source:
+        weights = source.state_dict({key: "model.safetensors"})
+        src.rename(tmp_path / "moved")
+        assert not src.exists()
+        assert torch.equal(weights[key][...], tensors[key])
+        source.require_unchanged()
+
+
+def test_lazy_activation_refuses_bytes_outside_export_fingerprint(tmp_path, monkeypatch):
+    from prismaquant.activation_index import ActivationIndex
+
+    name = "model.layers.0.self_attn.q_proj"
+    path = tmp_path / "model__layers__0__self_attn__q_proj.pt"
+    expected = torch.ones(4, 8)
+    torch.save({"inputs": expected}, path)
+    index = ActivationIndex(tmp_path, [name])
+    observed = {}
+    enc._activation_index_fingerprint(index, tmp_path, observed)
+    index.bind_file_digests(observed)
+    cache = enc._LazyActivationCache(index)
+    assert torch.equal(cache.get(name), expected)
+    torch.save({"inputs": torch.zeros_like(expected)}, path)
+    monkeypatch.setattr(torch, "load", lambda *_args, **_kwargs: pytest.fail("Unverified bytes reached the deserializer"))
+    with pytest.raises(ValueError, match="Activation SHA-256"):
+        cache.get(name)
+
+
 def test_kl_refuses_unowned_indexed_tensor(tmp_path, lfm_source):
     import pickle
     from safetensors.torch import save_file
@@ -237,7 +271,7 @@ def test_lfm_export_and_strict_kl_share_pin_policy(tmp_path, lfm_source, monkeyp
     import pickle
 
     from safetensors.torch import load_file, save_file
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     from prismaquant import validate_assignments_kl as kl
     from prismaquant.fixed_head import remaining_profile_pins
@@ -268,7 +302,7 @@ def test_lfm_export_and_strict_kl_share_pin_policy(tmp_path, lfm_source, monkeyp
     cache_path.write_bytes(pickle.dumps(cache))
     probe.write_bytes(pickle.dumps({"stats": {name: {"n_params": 16384, "in_features": 128, "out_features": 128}
                                               for name in selected}}))
-    actual_loader = AutoModelForCausalLM.from_pretrained
+    actual_loader = kl.load_bound_causal_lm
     loaded = []
 
     def load_model(*args, **kwargs):
@@ -278,7 +312,7 @@ def test_lfm_export_and_strict_kl_share_pin_policy(tmp_path, lfm_source, monkeyp
 
     monkeypatch.setenv("PRISMAQUANT_STRICT_PRODUCTION_CACHE", "1")
     monkeypatch.setattr(kl, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
-    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", load_model)
+    monkeypatch.setattr(kl, "load_bound_causal_lm", load_model)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
     monkeypatch.setattr(kl.calibration_data, "load_validation_calibration",
                         lambda *_: kl.calibration_data.CalibrationDraw((torch.tensor([[1, 2, 3]]),)))

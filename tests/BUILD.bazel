@@ -11422,6 +11422,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/build_production_cache",
+        "//:prismaquant/checkpoint_read_scope",
         "//:prismaquant/export_native_compressed",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/default",
@@ -14348,6 +14349,8 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/activation_index",
+        "//:prismaquant/bound_checkpoint",
         "//:prismaquant/digests",
         "//:prismaquant/export_native_compressed",
         "//:prismaquant/fixed_head",
@@ -40010,6 +40013,7 @@ pq_py_library(
         "//:prismaquant/aura_checkpoint_journal",
         "//:prismaquant/aura_cost",
         "//:prismaquant/aura_provenance",
+        "//:prismaquant/bound_checkpoint",
         "//:prismaquant/cost_currency",
         "//:prismaquant/cost_streaming",
         "//:prismaquant/dev_mode",

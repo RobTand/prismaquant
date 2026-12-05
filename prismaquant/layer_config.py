@@ -83,6 +83,16 @@ def row_matches_kl_scope(row, scope, evidence=None):
                     for key, value in scope.items()))
 
 
+def require_common_kl_input_binding(rows):
+    bindings = iter(rows)
+    first = next(bindings, {})
+    for inputs in bindings:
+        fields = ("source_binding", "cache_sha256")
+        if any(inputs.get(field) != first.get(field) for field in fields):
+            raise ValueError(
+                "Frontier comparison requires a common checkpoint binding and production cache digest. Remeasure KL.")
+
+
 def quantizable_population_counts(population: Mapping) -> tuple[int, int]:
     blocks = (population.get(key) for key in ("body", "head")) if isinstance(population, Mapping) else (None, None)
     body, head = blocks

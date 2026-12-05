@@ -28,6 +28,7 @@ from prismaquant.layer_config import (
     canonicalize_format,
     is_layer_config_meta_key,
     kl_measurement_scope,
+    require_common_kl_input_binding,
     layer_config_metadata,
     quantizable_population_counts,
     require_bound_assignment_policy,
@@ -702,6 +703,7 @@ def measured_rows(
     kl_scope = kl_measurement_scope(_kl_receipt) if _kl_receipt is not None else None
     draw = _kl_receipt.get("calibration", {}).get("calib_hash") if kl_scope is not None else None
     rows: list[dict] = []
+    kl_inputs = []
     legacy_scope = tessera_scope = False
     for row in results:
         path = row.get("path")
@@ -725,6 +727,7 @@ def measured_rows(
                     or not isinstance(evidence.get("render_files"), list)
                     or not draw or evidence.get("draw_digest") != draw):
                 raise ValueError("Frontier row lacks a source and render binding. Remeasure KL.")
+            kl_inputs.append(evidence)
         kl = _row_metric(row, metric)
         bpp = row.get("bpp")
         label = row.get("label")
@@ -786,6 +789,7 @@ def measured_rows(
                 if row.get(column) is not None
             },
         })
+    require_common_kl_input_binding(kl_inputs)
     counts = {row.get("quantizable_params") for row in rows}
     if len({row["bpp_scope"] for row in rows}) > 1 or len(counts) > 1:
         raise ValueError("frontier comparison requires a common bpp measurement population")
