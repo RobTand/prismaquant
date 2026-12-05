@@ -10,23 +10,13 @@ from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_snapsho
 
 
 def kl_head_module(modules, plan):
-    from tessera.export_serving import GLM_HEAD
-    from .pact_campaign_plan import local_geometry
+    from .pact_campaign_plan import is_output_head, local_geometry
 
-    heads = [(name, info) for name, info in modules.items()
-             if [role["tensor"] for role in info["source_roles"]] == [GLM_HEAD]]
+    heads = [(name, info) for name, info in modules.items() if is_output_head(info)]
     if heads:
         (name, info), = heads
         return name, dict(info, local_shape=local_geometry(info, plan["rank_shapes"])[1])
     return None
-
-
-def require_launch_geometry(name, info, record, m):
-    from tessera.serving.scheme import parse_eager_shape
-
-    require(parse_eager_shape(record["shape"]) == (m, *info["local_shape"])
-            and record["contract"] == info["contract"] and record["policy"] == info["family"] + ":resident",
-            f"wrong native launch geometry or contract for {name}")
 
 
 def kl_chunk_rows(token_count):
@@ -50,6 +40,7 @@ def kl_runtime_contract(commit, sha256):
 
 def kl_dispatch_counts(ranks, head, token_count, scope, checks, *, image=None):
     from tessera.serving.scheme import regime_of_m
+    from .pact_campaign_plan import require_launch_geometry
     from .pact_campaign_prices import qualified_launch_agreement
 
     expected = {head[0]} if head else set()
@@ -74,8 +65,9 @@ def kl_dispatch_counts(ranks, head, token_count, scope, checks, *, image=None):
                 require(op.rank == rank and tuple(op.modules) == (name,) and op.structure == "dense"
                         and (*op.role_rows, op.columns) == info["local_shape"]
                         and op.candidate(op.reference_rungs[0]) == info["format"]
+                        and record.get("kind") == "dense"
                         and record["state"] == "served" and record["reason"] is None, "unexpected KL head launch")
-                measured = [p for p, shape in scope.phases.items() if shape.M == m]
+                measured = [p for p, shape in scope.phases.items() if shape.batch_size == m]
                 if measured:
                     require(all(workload_launch(op, checks[operator][p], p) == launch_identity(record)
                                 for p in measured), "KL head launch differs from qualified phase")

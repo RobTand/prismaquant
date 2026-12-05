@@ -1,11 +1,12 @@
 """Write measurement job inputs without opening a CUDA device or starting vLLM."""
+from collections import Counter
 from itertools import groupby
 from pathlib import Path
 import re
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_plan import producer_blocks
-from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_layout, qualified_image, wire_roles
+from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
 
 
@@ -44,10 +45,7 @@ def execution_order(spec, base, roster):
 def plan_placements(spec, base, output):
     """Expand cyclic runs of menu choices into complete Stage 2 assignments."""
     topology = read_pin(base, spec["topology"])
-    blocks = topology["blocks"]
-    if "execution_order" in spec:
-        by_name = {b["module"]: b for b in blocks}
-        blocks = [by_name[m] for m in execution_order(spec, base, by_name.keys())]
+    blocks = placement_blocks(spec, base, topology)
     arms = {}
     for name, policy in spec["arms"].items():
         campaign_label(name)
@@ -58,7 +56,7 @@ def plan_placements(spec, base, output):
         require(layout in ("uniform", "blocked", "alternating"), "unknown placement")
         require("execution_order" in spec or layout == "uniform" and len(set(pattern)) == 1,
                 "mixed placement layout needs the measured execution order")
-        assignment, families = {}, []
+        assignment = {}
         for i, block in enumerate(blocks):
             choice = pattern[(i // width) % len(pattern)]
             menu = block["candidate_formats"]
@@ -66,16 +64,41 @@ def plan_placements(spec, base, output):
                 require(0 <= choice < len(menu), f"placement menu index outside {block['module']}")
                 fmt = menu[choice][1]
             else:
-                fmt = dict(menu)[choice]
+                fmt = dict(menu).get(choice)
+                require(fmt is not None, f"placement choice outside {block['module']}")
             assignment.update(dict.fromkeys(block["members"], fmt))
-            families.append(fmt.split("_R")[0])
-        require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
+        require_placement(blocks, topology, layout, assignment, name)
         arms[name] = dict(placement=dict(layout=layout),
                           assignment=write(output, f"{name}.json", codec.encoded(assignment)))
         if "execution_order" in spec:
             arms[name]["placement"]["execution_order"] = job_pins(spec["execution_order"], base)
     require(arms, "empty placement set")
     write(output, "placements.json", codec.encoded(arms))
+
+
+def placement_blocks(spec, base, topology):
+    blocks = {b["module"]: b for b in topology["blocks"]}
+    order = execution_order(spec, base, blocks.keys()) if "execution_order" in spec else blocks
+    return [blocks[m] for m in order]
+
+
+def require_placement(blocks, topology, layout, assignment, name):
+    menus, families = [], []
+    for block in blocks:
+        formats = {assignment[unit] for unit in block["members"]}
+        menu = {fmt for _, fmt in block["candidate_formats"]}
+        require(len(formats) == 1 and formats <= menu, f"{name}: assignment outside {block['module']}")
+        menus.append({fmt.split("_R")[0] for fmt in menu})
+        families.append(formats.pop().split("_R")[0])
+    require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
+    if layout == "uniform":
+        fixed = topology.get("fixed_wire_manifest", {})
+        require(len(set(families) | {fmt.split("_R")[0] for fmt in fixed.values()}) == 1,
+                f"{name}: fixed frames differ from the uniform bootstrap family")
+    else:
+        # Fixed frames have the same counts in both arms and do not enter the measured trace.
+        require(placement_feasible(menus, counts=Counter(families)),
+                f"{name}: no blocked and alternating placements with equal family counts in the measured order")
 
 
 def job_pins(value, base, *, directories=None):
@@ -205,6 +228,12 @@ def jobs(spec, base, output, published):
                 start = end
     elif stage in ("export-arm", "stage2", "stage4"):
         for name, arm in spec["arms"].items():
+            request = common | arm
+            if stage == "stage2" and request.get("placement", {}).get("layout", "uniform") != "uniform":
+                placement = request["placement"]
+                require("execution_order" in placement, "mixed measurement needs the bootstrap execution order")
+                blocks = placement_blocks(spec | placement, base, topology)
+                require_placement(blocks, topology, placement["layout"], read_pin(base, request["assignment"]), name)
             add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"])
     else:
         raise ValueError(f"unknown measurement stage {stage}")

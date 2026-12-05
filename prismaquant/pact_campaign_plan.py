@@ -421,9 +421,14 @@ def build_campaign_plan(spec, base, output):
     if count in layers:
         ordered.append(layers[count])
     if head_recipe:
-        choices = [[fmt for _, fmt in block.candidate_formats] for layer in ordered for block in layer]
-        require(placement_feasible(choices, manifest.values()),
+        choices = [{fmt for _, fmt in block.candidate_formats} for layer in ordered for block in layer]
+        families = [{fmt.split("_R")[0] for fmt in menu} for menu in choices]
+        require(choices and set.intersection(*families, *({fmt.split("_R")[0]} for fmt in manifest.values())),
+                "output head requires a uniform bootstrap family")
+        require(placement_feasible(families),
                 "output head requires an alternating held-out placement for mixed families")
+        require(set.intersection(*choices, *({fmt} for fmt in manifest.values())),
+                "output head requires one exact format for a uniform control")
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
     # Count unique registered model parameters; serialized buffers remain in fixed_source_bytes.
@@ -473,6 +478,21 @@ def export_plan(spec, base, output):
     write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
         write(output, "body-plan.json", indent2_json_file_bytes({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
+
+
+def is_output_head(info):
+    from tessera.export_serving import GLM_HEAD
+
+    roles = info["source_roles"]
+    return len(roles) == 1 and roles[0]["tensor"] == GLM_HEAD
+
+
+def require_launch_geometry(name, info, record, m):
+    from tessera.serving.scheme import parse_eager_shape
+
+    require(parse_eager_shape(record["shape"]) == (m, *info["local_shape"])
+            and record["contract"] == info["contract"] and record["policy"] == info["family"] + ":resident",
+            f"wrong native launch geometry or contract for {name}")
 
 
 def local_geometry(info, rank_shapes):

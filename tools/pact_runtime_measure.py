@@ -6,7 +6,7 @@ from random import Random
 from statistics import mean
 import os
 
-from prismaquant.pact_campaign_plan import deployed, local_geometry
+from prismaquant.pact_campaign_plan import deployed, is_output_head, local_geometry, require_launch_geometry
 from prismaquant.pact_campaign_io import captured_trace, qualified_image, require_spark_host, runtime_result, serve_runtime_request
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, write
@@ -33,6 +33,14 @@ def measurement_manifest(checkpoint, digest, archive):
     ref = dict(path=name, sha256=digest)
     raw = pinned_bytes(checkpoint, ref)
     return campaign_json(raw), write(archive, name, raw) if archive is not None else ref
+
+
+def require_forward_geometry(rows, modules, prompts):
+    tokens = sum(map(len, prompts))
+    for row in rows:
+        for name, record in row["records"].items():
+            info = modules[name]
+            require_launch_geometry(name, info, record, len(prompts) if is_output_head(info) else tokens)
 
 
 def measure_arm(stage, spec, base, output):
@@ -101,6 +109,8 @@ def measure_arm(stage, spec, base, output):
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
         modules, assignment = deployed(plan, topo, manifest)
+        if stage == "stage4" and kind == "uniform":
+            require(len({info["format"] for info in modules.values()}) == 1, "uniform control requires one exact format")
         rank_frames = bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)
         from tools.pact_runtime_scales import checkpoint_scales
         scales = checkpoint_scales(checkpoint, loader_files, modules)
@@ -123,7 +133,7 @@ def measure_arm(stage, spec, base, output):
     snapshot.require_unchanged()
     degree = plan["tensor_parallel"]
     require(torch.cuda.device_count() >= degree, "all TP ranks must be on the same host")
-    from prismaquant.pact_campaign_gold import dispatch_labels, require_launch_geometry
+    from prismaquant.pact_campaign_gold import dispatch_labels
     labels = dispatch_labels({m:v["format"] for m,v in modules.items()}, degree)
     sequence = 0
     campaign = codec.sha256(dict(stage=stage, spec=spec, base=str(base), output=str(output)))
@@ -147,9 +157,7 @@ def measure_arm(stage, spec, base, output):
         generations = llm.generate([dict(prompt_token_ids=p) for p in prompts],
             SamplingParams(temperature=0, max_tokens=1, logprobs=1, detokenize=False, ignore_eos=True), use_tqdm=False)
         rows = call("finish")
-        for row in rows:
-            for name, record in row["records"].items():
-                require_launch_geometry(name, modules[name], record, sum(map(len, prompts)))
+        require_forward_geometry(rows, modules, prompts)
         return rows, generations
     try:
         if stage == "stage4":
