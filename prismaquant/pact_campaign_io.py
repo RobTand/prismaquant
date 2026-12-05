@@ -9,6 +9,7 @@ from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_exact_v2 import Limits
 from .pact_v2_binder import PinnedFile, WorkloadCaps, WorkloadSpec
+from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
 
 # The Rust solver and residency mapping can open process descriptors (#5489).
@@ -216,16 +217,6 @@ def pinned_campaign_contract(raw):
     return campaign_json(raw)
 
 
-def evidence_admitted_cells(contract, *, table=None):
-    from .tessera_runtime_contract import RuntimeContractSnapshot, cell_evidence_admits
-
-    if table is None:
-        table = RuntimeContractSnapshot.from_bytes(codec.encoded(dict(contract)), "PACT runtime contract").eligibility
-    admitted = {cell.id for cell in table.cells if cell.qualification == "device_qualified"
-                and cell.requires_plugin == "tessera" and cell_evidence_admits(cell)[0]}
-    return [cell for cell in contract.get("lane_eligibility", {}).get("cells", []) if cell["id"] in admitted]
-
-
 def serving_cell_code(cells):
     from .lane_eligibility import parse_runtime_code
 
@@ -273,41 +264,9 @@ def require_campaign_runtime(commit, digest, source, image_digest, *, image=None
 
 
 def require_plan_serving_image(plan, image, *, contract=None):
-    architectures = plan.get("architectures")
-    require(isinstance(architectures, list) and architectures
-            and all(isinstance(name, str) and name.strip() for name in architectures),
-            "campaign plan requires a non-empty architectures list")
     pinned = ((plan.get("environment") or {}).get("serving") or {}).get("image")
     require(pinned in (None, image), "serving image differs from the campaign plan")
     qualified_image(plan, image, contract=contract)
-
-
-def qualified_image(plan, image, *, contract=None):
-    from tessera.export_serving import construction_entry
-    from .tessera_runtime_contract import contract_path
-
-    if contract is None:
-        contract = pinned_campaign_contract(contract_path().read_bytes())
-    entries = [construction_entry([arch], contract) for arch in plan["architectures"]]
-    mismatch = "serving image differs from the construction census"
-    require(entries and all(entries), mismatch)
-    census, *aliases = entries
-    require(all(entry == census | {"architecture": entry["architecture"]} for entry in aliases), mismatch)
-    admitted = evidence_admitted_cells(contract)
-    cells = [cell for cell in admitted if cell["runtime"]["image"] == image]
-    require(cells, "serving image has no qualified Tessera cell")
-    source = census["runtime"]
-    image_id = source.get("image_id")
-    if source["image"] == image or (image_id and image.endswith("@" + image_id)):
-        return cells
-    vllm, build = source.get("vllm"), source.get("kernel_build")
-    matching = [cell for cell in admitted if vllm and cell["runtime"].get("vllm") == vllm
-                and (build is None or cell["runtime"].get("kernel_build") == build)]
-    declared = cells[0]["runtime"].get("kernel_build")
-    require(len(matching) == len(cells) and all(c["runtime"]["image"] == image for c in matching)
-            and isinstance(declared, str) and declared.strip()
-            and all(c["runtime"].get("kernel_build") == declared for c in matching), mismatch)
-    return cells
 
 
 def wire_roles(record):

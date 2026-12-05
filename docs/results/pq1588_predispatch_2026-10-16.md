@@ -127,3 +127,9 @@ The producer and serving pin is `d983ef2dc9f42a8c42dfbe2559d4b4ee05674160` (PQ #
 The contract SHA-256 is `a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0`.
 The exporter, wire recipes, and grammar have the same SHA-256 values as in the v78 refresh.
 The packet covers the original GLM rows. Their hour estimates and unpriced flags remain the October evidence.
+
+## Contract v81 pin update, 2026-12-05
+
+The producer and serving pin is `47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea`.
+The contract, exporter, and wire recipe digests match the preceding refresh.
+The grammar SHA-256 is `a63724def606fde4cd531c6525084598ae944011add8c147a2ff086a0a324f6a`.

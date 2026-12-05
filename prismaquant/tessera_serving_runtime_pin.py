@@ -387,7 +387,7 @@ TESSERA_SERVING_RUNTIME_CONTRACT_SHA256_PENDING = "PENDING_TESSERA_CONTRACT_SHA2
 #: activation_contract shared (v74). Native extension rows are unchanged.
 #: Contract v81 adds 20 image-bound Qwen4 cells and four RDNA libraries.
 TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (
-    "d983ef2dc9f42a8c42dfbe2559d4b4ee05674160"
+    "47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea"
 )
 TESSERA_SERVING_RUNTIME_PINNED_VERSION = "0.1.0"
 TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
@@ -401,7 +401,7 @@ TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
 #: which names the venv; ``tests/test_tessera_serving_code_identity.py``
 #: enforces that, because this module imports nothing from the package.
 TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT = (
-    "d983ef2dc9f42a8c42dfbe2559d4b4ee05674160"
+    "47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea"
 )
 TESSERA_SERVING_RUNTIME_PINNED_SERVING_SOURCE_SHA256: str | None = None
 

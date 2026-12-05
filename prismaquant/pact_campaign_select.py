@@ -12,13 +12,16 @@ from .pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE, admit_served_pact_v2_p
 from .select_validated_frontier import main as select_frontier, parse_tail_eta
 
 
-def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, window_count, *,
+def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, window_count, *, frames_sha256,
                              head=None, token_count=None, scope=None, launches=None, image=None, table=None):
     from .pact_campaign_gold import kl_dispatch_counts
     from .pact_campaign_io import require
 
     coverage = artifact.get("workload_dispatch")
-    wanted = dict(gate_ids_sha256=gate, manifest_sha256=artifact["manifest"]["sha256"], phases=expected)
+    require((coverage or {}).get("frames_sha256") == frames_sha256,
+            "served roles or activation scales differ from priced wires")
+    wanted = dict(gate_ids_sha256=gate, manifest_sha256=artifact["manifest"]["sha256"],
+                  frames_sha256=frames_sha256, phases=expected)
     native = (len(expected) + window_count) * sum(map(len, rank_operators))
     if head:
         windows = (coverage or {}).get("kl_head", [])
@@ -174,6 +177,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
         if not historical:
             from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, workload_launches, workload_phases
             from .pact_campaign_plan import deployed
+            from .pact_campaign_prices import priced_frame_identities
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
             require(evidence["protocol"]["sha256"] == scope.protocol_sha256
                     and evidence["gate_ids"]["sha256"] == gate, f"{name}: workload inputs differ from scope")
@@ -195,6 +199,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             expected = workload_evidence(phases, protocol["gate_phases"], scope, modules, labels, launches, head=head_name)
             token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
             verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
+                                     frames_sha256=codec.sha256(priced_frame_identities(priced, modules)),
                                      token_count=token_count, scope=scope, launches=launches, image=image, table=table)
             if arm["kind"] == "pact":
                 platforms = {record[-1] for phase in expected.values() for rank in phase["ranks"] for record in rank.values()}

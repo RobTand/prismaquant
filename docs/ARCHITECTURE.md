@@ -2781,7 +2781,7 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The producer and serving pin is `d983ef2dc9f42a8c42dfbe2559d4b4ee05674160` under schema v2.
+The producer and serving pin is `47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea` under schema v2.
 Contract v81 uses lane schema v12, has 38 cells, and has SHA-256
 `a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
@@ -2802,7 +2802,9 @@ The plan writer uses the v68 projection API, `tessera.serving_plan.v1`, and the 
 The default pipeline uses compressed-tensors and cannot reach a Tessera cell.
 The optional Qwen3 Tessera lane uses the vanilla image, which has no routed R768 cell.
 Contract v80 publishes the Qwen4 text-body construction census with `selected_targets`.
-PrismaQuant reads serving cells independently of the construction block.
+Body cell lookup uses the serving cell table.
+If the census image differs, output-head admission matches the census vLLM version and any kernel build the census records.
+The matched cells must cover one image and share one recorded kernel build.
 Contract v81 adds 20 image-bound Qwen4 cells. The evidence gate refuses four legacy FP8 cells whose smoke status is `repetitive`.
 See PQ #5774 and Tessera #2531.
 
@@ -25293,9 +25295,9 @@ Export requires the quantized head weight and scale before it writes the serving
 The exporter refuses duplicate aliases and uses `ignore` for a head kept at source precision.
 LFM2-MoE always ties its head. DeepSeek V4 and V4.1
 omit the head's quantization config. On Tessera, the pinned producer checks
-the complete tensor inventory. The menu checks the global vocabulary for
-padding and checks the row shard at the assignment's TP degree against the
-pinned runtime contract. Candidate and final allowability use the producer's
+the complete tensor inventory. The menu checks producer admission for each
+head candidate's activation contract, geometry, TP degree, and serving target.
+Candidate and final allowability use the producer's
 vocabulary-parallel row count for the checkpoint head, including when the
 recipe names a serving alias. The format must match a qualified cell.
 One recipe reader reconciles the container, TP degree, and Tessera scope in
@@ -25903,7 +25905,13 @@ after the decoder layers when the Tessera producer admits that tensor. A head
 alias in `candidate_formats` or `fixed_wire_manifest` selects the exact
 checkpoint tensor. Decoder roles and modules can also end in `.lm_head`.
 If both fields declare the output head, they must use the same alias and format.
-The planner uses Tessera's FP8 and vocabulary geometry checks at each TP degree.
+Tessera maps the selected tensor to a `ParallelLMHead` in the construction census.
+The planner requires producer admission and PrismaQuant's decode and batch
+cell evidence for the serving image and activation contract.
+A cached head export requires an architecture-qualified serving image and
+binds it and the TP degree in the Tessera export manifest.
+If the plan omits `output_head_tensor`, the exact legacy `source_keys` entry
+`"lm_head": "lm_head.weight"` identifies the head. An explicit null declares no head.
 Head campaigns use canonical candidate names for the exact control across
 variable blocks and fixed Tessera frames. The plan checks whether mixed
 family counts can fit both a blocked and an alternating placement. For each
@@ -25912,13 +25920,16 @@ with the same counts in the pinned execution order.
 Stage 2 records a lone variable block so Stage 3 can price it with zero edges.
 Stage 3 sums the measured fixed frame bytes and checks any declared total.
 A whole trial includes the selected head. A prefix trial ends at its cut.
-With one generated token per request, the sampled head launch has one row
-per prompt. Body launches use the total prompt tokens. Stage 3 qualifies
+Stage 2 requires a dense launch for the sampled head. With one generated token
+per request, the launch has one row per prompt. Body launches use the total
+prompt tokens. Stage 3 qualifies
 launches with those row counts on every rank. Stage 4 records the sampled
 head's dense dispatch kind in the workload evidence. It checks each
 full-vocabulary logits chunk against the sampled head launch for its rank and row count.
 For unmeasured row counts it checks the pinned Tessera cell.
-The served record includes those dispatches. Stage 5 repeats both checks with the same verified contract.
+Stage 4 seals the priced role and operative activation scale identities in
+the workload evidence. Stage 5 checks the dispatch and frame evidence for
+each control and PACT point before selection.
 
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins
@@ -25981,7 +25992,8 @@ the LFM convolution inputs and outputs, have explicit checkpoint-name entries.
 
 Run `plan configs/pact/qwen4-35b-a3b.json OUT` with the same module to enumerate
 checkpoint tensors, profile fusion groups, producer-ordered expert leaves, and
-per-block candidate formats. The plan lists checkpoint-name `PASSTHROUGH`
+per-block candidate formats. The terminal block selects the untied
+`lm_head.weight` and has its own dense menu. The plan lists checkpoint-name `PASSTHROUGH`
 entries. `export-plan` expands an assignment into a producer plan.
 Stage 2 supplies physical execution order and unique resident storage by rank.
 The exact solver uses a block and its measured adjacent edges as its unit of
@@ -30082,7 +30094,7 @@ silently corrupts.
 | Incomplete fused groups → BF16 + `ignore` | `allocator.py:1461`; ignore back-fill `:7643-7700` | the fused loader expects all siblings; a missing `v_proj` breaks the merged Linear |
 | Packed `config_groups` use vLLM **canonical** scheme names | `:7980-7994` | no scheme binds to FusedMoE; `w2_input_global_scale` never registers; `load_weights` KeyError |
 | Multi-format menu must not resolve to `DefaultProfile` | `validate_default_profile_format_menu` `allocator.py:940-967`, called `:1550-1554` | silently produces the fused-coherence bug class above |
-| The target lane admits the quantized output head | `output_head.py` checks the checkpoint tie and the stock head route. The Tessera menu checks the producer, head geometry, and pinned cells. | A refused head retains its source weights. |
+| The target lane admits the quantized output head | `output_head.py` checks the checkpoint tie and the stock head route. The Tessera menu checks the producer, head geometry, and pinned cells. PACT and the Tessera menu use `qualified_image` to bind the target image to the architecture in the pinned construction census. | Allocation omits a refused head format. Standalone export refuses an assignment that selects it. |
 | Final serving promotion is a no-op | `validate_final_serving_promotion_noop` `allocator.py:1025-1042`, called `:2669` | a late promotion means the DP priced an assignment that is not the one shipped |
 | Passthrough integrity (BF16/FP8_SOURCE only if the source already is) | `allocator_candidates.py:24-27`, `:112-120`; export judges it against the *same* `_scan_source_dtype_manifest` vocabulary (§6.3) | synthesising BF16 from a dequantised FP8 source burns 8 bpp for nothing |
 | A candidate's exact per-unit payload never exceeds its known source-format payload | `_source_bpp_applicability` compares integer byte counts. Scaled owners come from `SOURCE_PASSTHROUGH_CONTRACTS` and use producer payload calculations (`footprint.py:92-96`). Plain tensors use their safetensors dtype width (`source_dtype_payload.py:7`). The allocator records every elimination under `format_applicability.json:source_bpp_legality`. | without the gate, a quality-favoured rung can spend more bytes than the representation it replaces while still appearing in a compression frontier; an unknown source owner could hide the same error behind a guessed bpp |
@@ -30870,9 +30882,9 @@ checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
 digests (#5807). The fill reads and hashes the shards through an open checkpoint
 snapshot. It refuses a symlink at the checkpoint root or a weight manifest
-that differs from the shard bytes. The pinned Tessera commit `d983ef2dc` omits this field in
-`tools/tessera_route_census.py`. A real census can close `route.census` after
-the producer change in RobTand/tessera#2440 and a PrismaQuant pin update.
+that differs from the shard bytes. At the pinned Tessera commit `47c9d81b1`,
+`tools/tessera_route_census.py` emits `checkpoint_identity` after the
+checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight
 content manifest. RobTand/prismaquant#5826 tracks engine-load binding for
 the separate `route.trace` slot.

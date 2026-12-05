@@ -41,7 +41,7 @@ because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
 ## Current v81 pin
 
-The pin names `d983ef2dc9f42a8c42dfbe2559d4b4ee05674160`, contract v81, and lane schema v12.
+The pin names `47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea`, contract v81, and lane schema v12.
 The packaged contract SHA-256 is `a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0`.
 
 - v79 adds four RDNA register-direct HIP libraries to the seven existing native extensions.

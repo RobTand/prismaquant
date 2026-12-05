@@ -223,7 +223,7 @@ def test_kl_body_overlay_keeps_the_base_head_lane(tmp_path, head_context):
     fmt, body = "TESSERA_E4M3_K1_R1024", "model.language_model.layers.0.mlp.down_proj"
     scope = {"tp_degree": 2, "target": {
         "platform": "sm_121", "execution_mode": "eager", "residency": "resident",
-        "runtime_image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
+        "runtime_image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
     }, "by_unit": {}}
     if head_context != "missing":
         context = scope["target"] | {"structure": "dense"}
