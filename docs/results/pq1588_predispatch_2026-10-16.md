@@ -120,3 +120,10 @@ The producer and serving pin is `304bcd597387a3c7f34f31c0901b9bb20d2ffea6` (PQ #
 The contract SHA-256 is `dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa`.
 The exporter, wire recipes, and grammar record the `reader-pin-304bcd59` byte state (`export.py` `17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318`, `wire_recipes.py` `a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d`, `grammar.py` `9f7b3d5be84802ce3f5ae3288b02a0e03ea230d40fa47946b136bf1b31e95606`).
 All 14 requested rows retain their cell state, unpriced flags, and hour estimates.
+
+## Contract v81 refresh, 2026-12-05
+
+The producer and serving pin is `d983ef2dc9f42a8c42dfbe2559d4b4ee05674160` (PQ #5774).
+The contract SHA-256 is `a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0`.
+The exporter, wire recipes, and grammar have the same SHA-256 values as in the v78 refresh.
+The packet covers the original GLM rows. Their hour estimates and unpriced flags remain the October evidence.

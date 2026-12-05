@@ -187,14 +187,11 @@ class LiveProbe:
         self.torch.cuda.synchronize()
         return {name: a.elapsed_time(b) for name,(a,b) in events.items()}
 
-    def extensions(self):
+    def extensions(self, patterns):
         """Hash each mapped Tessera kernel from the worker that issued its launch."""
         from fnmatch import fnmatchcase
         from prismaquant.digests import file_digest_sha256hex
         import os
-        from prismaquant.tessera_runtime_contract import packaged_contract_payload
-
-        patterns = [row["filename_glob"] for row in packaged_contract_payload()["native_extensions"]]
         found = {}
         for line in Path("/proc/self/maps").read_text().splitlines():
             fields = line.split(None, 5)

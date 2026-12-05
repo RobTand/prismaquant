@@ -447,19 +447,15 @@ TESSERA_DEV_PIN_ENV = "PRISMAQUANT_TESSERA_DEV_PIN"
 #: cell run_tables [[7]] (v71), moves activation_quantizers to v3 with sm_121
 #: and bare-metal ROCm gfx1151/gfx1201 row_terms_v1 vectors (v72-v75), and marks
 #: fused_module activation_contract shared (v74).
-#: Re-pinned 2026-12-04 to 304bcd5973 (contract v78, #5602 Order 7): adds
-#: Order 6C routed FP8 T=2 native extensions (tessera_regdirect_routed,
-#: tessera_two_term_fp8_quant; v76), below-sm_89 FP16 E4M3 Triton stamps (v77),
-#: and per-(platform, family) arithmetic_identities + non-sm_121 cell
-#: silicon_receipt enforcement (v78, #1841).
-TESSERA_DEV_PIN_COMMIT = "304bcd597387a3c7f34f31c0901b9bb20d2ffea6"
+#: Contract v81 adds 20 image-bound Qwen4 cells and four RDNA libraries.
+TESSERA_DEV_PIN_COMMIT = "d983ef2dc9f42a8c42dfbe2559d4b4ee05674160"
 
 #: sha256 of ``tessera/serving/runtime_contract.json`` at that commit -- the
 #: bytes a human read when the answer below was accepted.  Recorded, and
 #: compared into provenance against the bytes this run read, so prose-only
 #: drift is visible; it is not the refusal.
 TESSERA_DEV_PIN_CONTRACT_SHA256 = (
-    "dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa"
+    "a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0"
 )
 
 #: Reviewed admission values, separate from the installed runtime's identity.
@@ -960,7 +956,8 @@ def contract_answer(contract: "TesseraContract") -> dict:
             + ([{"image": cell.runtime_image,
                    "execution_modes": sorted(cell.execution_modes),
                    **({"kernel_build": cell.runtime_kernel_build} if cell.runtime_kernel_build else {}),
-                   **({"graph_mode": cell.graph_mode} if cell.graph_mode != "none" else {})}]
+                   **({"graph_mode": cell.graph_mode} if cell.graph_mode != "none" else {}),
+                   **cell.runtime_image_policy()}]
                  if contract.requires_serving_context else [])
             # v6's per-cell runtime versions and evidence. Both are ANSWER,
             # not identity: ``cell_evidence_admits`` decides on the evidence

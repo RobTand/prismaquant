@@ -487,7 +487,7 @@ def export_plan(spec, base, output):
 def is_output_head(info):
     from tessera.export_serving import GLM_HEAD
 
-    roles = info["source_roles"]
+    roles = info.get("source_roles") or info["roles"]
     return len(roles) == 1 and roles[0]["tensor"] == GLM_HEAD
 
 
@@ -502,14 +502,24 @@ def require_launch_geometry(name, info, record, m):
             f"wrong native launch geometry or contract for {name}")
 
 
-def local_geometry(info, rank_shapes):
+def local_geometry(info, plan):
     roles = info["source_roles"]
-    shapes = [rank_shapes.get(n,(r["rows"],r["cols"])) for n,r in zip(info["member_order"],roles,strict=True)]
-    launch = shapes
+    if plan["tensor_parallel"] == 1:
+        shapes = [(r["rows"], r["cols"]) for r in roles]
+    else:
+        rank_shapes = plan.get("rank_shapes", {})
+        shapes = []
+        for unit in info["member_order"]:
+            require(unit in rank_shapes, f"missing rank shape for {unit}")
+            shapes.append(rank_shapes[unit])
+    return [rows for rows,_ in shapes], launch_shape(info, roles, shapes)
+
+
+def launch_shape(info, roles, shapes):
     if "source_layout" in info:
-        launch = [s for r,s in zip(roles,shapes,strict=True) if r["expert"] == roles[0]["expert"] and r["group"] == "w13"]
-    columns, = {cols for _,cols in launch}
-    return [rows for rows,_ in shapes], (sum(rows for rows,_ in launch), columns)
+        shapes = [s for r,s in zip(roles,shapes,strict=True) if r["expert"] == roles[0]["expert"] and r["group"] == "w13"]
+    columns, = {cols for _,cols in shapes}
+    return sum(rows for rows,_ in shapes), columns
 
 
 def manifest_format(info):
@@ -525,15 +535,27 @@ def manifest_format(info):
 def deployed(plan, topo, manifest):
     """Bind producer module and role names to profile units in producer order."""
 
-    expected = {b["module"]: b["members"] for b in topo["blocks"]}
+    require(topo is not None or not plan["fixed_members"], "fixed frames require a topology")
+    expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
+    fixed = topo["fixed_wire_manifest"] if topo is not None else {}
     by_roster = {tuple(members):m for m,members in (expected | plan["fixed_members"]).items()}
+    if topo is None:
+        dense = plan.get("producer_modules", {})
+        stacks = plan.get("stacks", {})
+        sources = dense | {module: info["source"] for module, info in stacks.items()}
+        by_source = {source: module for module, source in sources.items()}
+        require(len(by_source) == len(dense) + len(stacks), "ambiguous producer module mapping")
     source_keys = {v: k for k,v in plan["source_keys"].items()}
     source_keys.update({v["tensor"]: k for k,v in plan["expert_units"].items()})
     modules, assignment = {}, {}
     for native, info in manifest["modules"].items():
         roles = [source_keys[r["tensor"]] for r in info["roles"]]
         grouped = list(dict.fromkeys(roles))
-        module = by_roster[tuple(grouped)]
+        if topo is None:
+            require(not by_source or native in by_source, f"unexpected producer module {native}")
+            module = by_source.get(native, native)
+        else:
+            module = by_roster[tuple(grouped)]
         require(module not in modules, "ambiguous producer module")
         fmt, contract = manifest_format(info)
         source_roles = []
@@ -558,9 +580,10 @@ def deployed(plan, topo, manifest):
         require(len(source_roles) == len(grouped), f"interleaved source rows at {module}")
         modules[module] = info | dict(source_module=native, member_order=grouped, source_roles=source_roles,
                                       format=fmt, contract=contract)
-        if module in expected:
+        if topo is None or module in expected:
             assignment.update(dict.fromkeys(grouped, fmt))
         else:
-            require(fmt == topo["fixed_wire_manifest"][module], f"wrong fixed format for {module}")
-    require(modules.keys() == expected.keys() | topo["fixed_wire_manifest"].keys(), "incomplete export roster")
+            require(fmt == fixed[module], f"wrong fixed format for {module}")
+    if topo is not None:
+        require(modules.keys() == expected.keys() | fixed.keys(), "incomplete export roster")
     return modules, assignment

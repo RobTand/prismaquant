@@ -1,15 +1,15 @@
 """Check measured launches and operative scales with the installed Tessera runtime."""
 from pathlib import Path
 
-from prismaquant.pact_campaign_io import require, serve_runtime_request
+from prismaquant.pact_campaign_io import evidence_admitted_cells, require, serve_runtime_request
 from prismaquant.pact_campaign_prices import assemble_prices
 from tools.pact_runtime_scales import operative_scales
 
 
-def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False, m=None):
+def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False, m=None, cells=None):
     from tessera.serving import scheme
     from tessera.export_serving import PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung
-    from tessera.serving.contract import cell_executes, cell_matches_runtime
+    from tessera.serving.contract import cell_executes, cell_matches_runtime, cell_residency_modes
 
     route = next(r for r, family in PAYLOAD_FAMILY_BY_ROUTE.items() if family == op.family)
     regime = scheme.regime_of_m(scope.phases[phase].M if m is None else m)
@@ -21,11 +21,13 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured
             f"dispatcher differs at {phase}/{fmt}")
     definition = next(f for f in contract["formats"] if f["family"] == op.family)
     rung, = set(op.reference_rungs)
-    matched = [c["id"] for c in contract["lane_eligibility"]["cells"]
-               if c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"
-               and c["platform"] == record["platform"] and (c["structure"], c["family"], c["regime"]) == (op.structure, op.family, regime)
-               and cell_matches_runtime(c, image=image, execution_mode=scope.execution_mode)
-               and "TESSERA_SERVE_MODE=resident" in c.get("requires_serve_flags", ()) and not c.get("predicates")
+    if cells is None:
+        cells = evidence_admitted_cells(contract)
+    matched = [c["id"] for c in cells
+               if c["platform"] == record["platform"] and (c["structure"], c["family"], c["regime"]) == (op.structure, op.family, regime)
+               and cell_matches_runtime(c, image=image, execution_mode=scope.execution_mode,
+                                        activation_contract=op.activation_contract)
+               and "resident" in cell_residency_modes(c) and not c.get("predicates")
                and cell_covers_rung(c, rung, definition)
                and ("@" not in fmt or c.get("activation_contract") == op.activation_contract)
                and pair in cell_executes(c, q256=rung, entry=definition)]
@@ -34,8 +36,6 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured
         from tessera.serving.census import cell_launch_agreement
 
         name, = op.modules
-        cells = [c for c in contract["lane_eligibility"]["cells"]
-                 if c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"]
         agreement, problems = cell_launch_agreement(
             {phase: {name: record}}, cells=cells, formats=contract["formats"], phase_regimes={phase: regime},
             platform=record["platform"], rungs_by_module={name: rung}, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,

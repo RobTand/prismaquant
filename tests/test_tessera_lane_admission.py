@@ -492,68 +492,30 @@ def test_lane_spec_executes_is_derived_from_the_packaged_contract(packaged_contr
 
 
 def test_lane_spec_activation_contracts_match_the_cells(packaged_contract):
-    """The priced A side is what the attesting cells execute -- checked in code.
-
-    Issue #165: the allocator prices ``tessera_serving_route``'s layout fact
-    while the serve executes the cells' ``activation_contract``, and the two
-    vocabularies do not match character for character
-    (``w4a4-nvfp4-e2m1-group16-ue4m3`` vs ``e2m1_group16_ue4m3_static``).  The
-    roster used to be a literal pair here, and it went stale the day
-    Tessera's contract reached v5 and the 16-bit family gained its two cells
-    -- a third family the test had no room for.  So the roster is read from
-    the contract, and what is asserted is the property that has to hold at
-    any number of families: a cell's family agrees with itself about its A
-    side, and the value it publishes is the value the admission prices.
-
-    The second leg is deliberately NOT substring containment in the lane
-    spec's rationale prose: a test gate that reads prose is fixed by editing
-    prose, which is the exact edit the field's own ``if_this_changes`` note
-    forbids.  It is the runtime comparison
-    (``tessera_menu.check_tessera_activation_agreement``), exercised here on
-    the real packaged table through the real seam.
-    """
+    """Compare the priced activation with the operator on each published cell."""
     from prismaquant import tessera_menu as tm
-    from prismaquant.tessera_formats import (
-        tessera_serving_route, tessera_wire_recipe,
-    )
+    from prismaquant.activation_operators import candidate_format, resolve_activation_contract
+    from prismaquant.tessera_formats import tessera_serving_route
     from prismaquant.tessera_runtime_contract import cell_activation_projection
 
-    contract = packaged_contract
-    by_family: dict[str, set[str]] = {}
-    for cell in contract["lane_eligibility"]["cells"]:
-        by_family.setdefault(cell["family"], set()).add(
-            cell["activation_contract"])
-    assert by_family, "the packaged contract publishes no cells at all"
-    for family, contracts in by_family.items():
-        assert len(contracts) == 1, (
-            f"{family} publishes {len(contracts)} activation contracts across "
-            f"its cells: {sorted(contracts)}")
-    # and the formats[] row agrees with the cells that name it
-    rows = {r["name_pattern"].split("_R{")[0]: r for r in contract["formats"]}
-    for family, contracts in by_family.items():
-        assert rows[family]["activation_contract"] == next(iter(contracts))
-
-    # and the producer prices what the cells execute, at every rung the
-    # cells attest -- derived from both owners, never a literal triple.
-    for family, contracts in sorted(by_family.items()):
-        bits, group = cell_activation_projection(next(iter(contracts)))
-        rungs = sorted({
-            rung
-            for cell in contract["lane_eligibility"]["cells"]
-            if cell["family"] == family
-            for rung in cell["rungs_q256"]
-        })
-        assert rungs, f"{family} attests no rungs at all"
-        for rung in rungs:
-            wire = tessera_wire_recipe(family, rung)
-            route = tessera_serving_route(family, wire, rung)
-            assert (route.act_bits, route.act_group_size) == (bits, group), (
-                f"{family} R{rung}: priced {(route.act_bits, route.act_group_size)} "
-                f"but the cells execute {next(iter(contracts))} -> {(bits, group)}")
-            # through the real seam, on the real packaged table: agreement
-            # holds, so admission reports the priced value without raising.
-            admission = tm.route_admission(f"{family}_R{rung}")
-            assert admission.activation_contract == route.contract
+    rows = {row["name_pattern"].split("_R{")[0]: row for row in packaged_contract["formats"]}
+    cells = packaged_contract["lane_eligibility"]["cells"]
+    assert {cell["family"] for cell in cells} == set(rows)
+    for cell in cells:
+        family = cell["family"]
+        operator = cell["activation_contract"]
+        assert rows[family]["activation_contract"] == resolve_activation_contract(family)
+        bits, group = cell_activation_projection(operator)
+        context = ServingContext(
+            platform=cell["platform"], structure=cell["structure"], residency="resident",
+            runtime_image=cell["runtime"]["image"],
+            execution_mode=cell["runtime"]["execution_modes"][0])
+        for rung in cell["rungs_q256"]:
+            route = tessera_serving_route(family, rung=rung)
+            assert (route.act_bits, route.act_group_size) == (bits, group), cell["id"]
+            name = candidate_format(f"{family}_R{rung}", operator)
+            admission = tm.route_admission(name, serving_context=context)
+            assert admission.activation_contract == (operator if "@" in name else route.contract)
 
 
 def test_a_priced_a_side_the_cells_do_not_execute_is_refused():
@@ -611,7 +573,9 @@ def test_route_admission_refuses_a_drifted_a_side(tmp_path, monkeypatch, package
     for platform in contract["lane_eligibility"]["platforms"].values():
         if isinstance(platform, dict):
             platform.pop("activation_contracts", None)
-    for cell in contract["lane_eligibility"]["cells"]:
+    block = contract["lane_eligibility"]
+    block["cells"] = [cell for cell in block["cells"] if not cell["runtime"].get("exact_image_only")]
+    for cell in block["cells"]:
         if cell["family"] == "TESSERA_E2M1_K2":
             cell["activation_contract"] = "fp8_per_token_dynamic"
     path = _write(tmp_path, contract, "a_side_drift.json")

@@ -662,14 +662,20 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     else:
         argv += ["--user=0:0"]
     workspace = dict(source=cwd, target="/workspace", readonly=True)
+    stage = _spec_contract["pact_container_stage"](spec, command)
+    if stage and "checkout_mount" not in spec:
+        raise RuntimeError("PACT campaign requires the admitted checkout mount")
     if "checkout_mount" in spec:
         source = admission["source"]
         if (source["checkout"] != cwd or spec["checkout_mount"] != dict(workspace, commit=source["commit"])
-                or spec.get("env", {}).get("PYTHONPATH") != workspace["target"]):
+                or not stage and spec.get("env", {}).get("PYTHONPATH") != workspace["target"]):
             raise RuntimeError("checkout mount or PYTHONPATH differs from the admitted source")
         workspace = spec["checkout_mount"]
     staged_env, staged_mounts = staged_input_environment(spec, environ)
-    for mount in [workspace, *spec["container"].get("mounts", []), *staged_mounts]:
+    mounts = [*spec["container"].get("mounts", []), *staged_mounts]
+    if stage:
+        _spec_contract["validate_pact_mounts"](spec, stage, mounts, Path(cwd))
+    for mount in [workspace, *mounts]:
         value = f"type=bind,src={mount['source']},dst={mount['target']}"
         if mount.get("readonly", False):
             value += ",readonly"

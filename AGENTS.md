@@ -59,12 +59,22 @@ Do not create a bookkeeping issue just to deliver a slice.
    `prismaquant/tessera_runtime/tessera_serving_runtime_pin.json`. That lane
    has no enable flag — the checkpoint's `quant_method` selects the plugin, and
    the single operator knob is `TESSERA_SERVE_MODE=resident|streamed` — and it
-   is gated on an unforked vLLM (the plugin is installed into the stock image,
-   no core patches), on `device_qualified` native cells in Tessera's packaged
-   `runtime_contract.json`, and on every such cell declaring
-   `requires_plugin: "tessera"`, because stock vLLM has no reader for these
-   bytes and the route is plugin-gated rather than merely flag-gated. Its
-   admission is pinned to an **exact Tessera commit plus the SHA-256 of the
+   is gated on stock vLLM with the plugin installed, subject to the Qwen4
+   exception below. It requires `device_qualified` native cells in Tessera's
+   packaged `runtime_contract.json`. Each cell must declare
+   `requires_plugin: "tessera"` because stock vLLM needs the plugin to read
+   these bytes.
+   **Qwen4 exception** (Rob, 2026-12-04 14:23 UTC, Tessera #2425 and #2428).
+   The reviewed image carries the four-line component-boundary mapper patch
+   in `vllm/model_executor/models/qwen3_5.py`. It scopes
+   `.in_proj_qkv.`, `.in_proj_z.`, `.in_proj_b.`, and `.in_proj_a.`.
+   Each Qwen4 cell must declare `runtime.exact_image_only: true` with
+   `must_understand: ["exact_image_only"]` and name the reviewed image.
+   Contract v81 names the manifest digest
+   `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`.
+   The cell requires the full image reference even when a second image
+   reports the same kernel build. This exception covers that patch on that image.
+   Admission is pinned to an **exact Tessera commit plus the SHA-256 of the
    `runtime_contract.json` that commit packages** (pin schema
    `prismaquant.tessera_serving_runtime_pin.v2`, 2026-09-04: Rob retired the
    release-tag requirement). `require_pinned_tessera_runtime` refuses unless
@@ -81,7 +91,7 @@ Do not create a bookkeeping issue just to deliver a slice.
    served KL or a shipped PrismaQuant MoE artifact. Preserve
    `lane_eligibility.cell_evidence_admits` and the independent export and
    serving gates; do not infer admission beyond a matched cell. The non-vLLM-native lanes are
-   sanctioned, not exceptions; what is forbidden is a forked runtime.
+   sanctioned. Core vLLM patches require an explicit exception.
    Tessera is a numerical-format dependency; import its format and producer
    APIs where needed. Prefer published interfaces and keep serving-specific
    imports in integration or measurement paths running in their declared

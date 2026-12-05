@@ -272,6 +272,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/tessera_producer_tree",
+    srcs = [
+        "prismaquant/tessera_producer_tree.py",
+    ],
+    data = [
+        "prismaquant/digests.py",
+        "prismaquant/tessera_producer_tree.py",
+    ],
+    deps = [
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "archive/grouped_kl_2026-05-28/tests/test_grouped_kl_cost",
     srcs = [
         "archive/grouped_kl_2026-05-28/tests/test_grouped_kl_cost.py",
@@ -5811,7 +5825,6 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_prices",
         ":prismaquant/pact_campaign_probe",
-        ":prismaquant/tessera_runtime_contract",
         ":prismaquant/tessera_serving_scope",
         "@pq_pip//numpy",
         "@pq_pip//safetensors",
@@ -5984,6 +5997,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/source_read_plan",
         ":prismaquant/tessera_reuse_authority",
+        ":prismaquant/tessera_serving_runtime_pin",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
     ],
@@ -8017,7 +8031,6 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_v2_schedule_builder",
-        ":prismaquant/tessera_runtime_contract",
     ],
 )
 
@@ -9272,10 +9285,12 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/campaign_container_spec",
         ":prismaquant/digests",
         ":prismaquant/flux_jobs",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/tessera_serving_runtime_pin",
     ],
 )
 
@@ -12243,6 +12258,7 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/lane_eligibility",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/tensor_digests",
@@ -12535,7 +12551,6 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_gold",
         ":prismaquant/pact_campaign_io",
-        ":prismaquant/tessera_runtime_contract",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
@@ -12832,6 +12847,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
         ":prismaquant/quality_prefill_population",
@@ -13112,6 +13128,14 @@ pq_py_library(
     name = "prismaquant/campaign_container_spec",
     srcs = [
         "prismaquant/campaign_container_spec.py",
+    ],
+    data = [
+        "prismaquant/campaign_container_spec.py",
+        "prismaquant/tessera_producer_tree.py",
+        "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
+    ],
+    deps = [
+        ":prismaquant/tessera_producer_tree",
     ],
 )
 
@@ -14074,6 +14098,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/campaign_container_spec",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_gold",
         ":prismaquant/pact_campaign_io",
@@ -17964,11 +17989,13 @@ pq_py_library(
         "tools/provision_tessera_pin.py",
     ],
     data = [
+        "prismaquant/tessera_producer_tree.py",
         "prismaquant/tessera_runtime_contract.py",
         "pyproject.toml",
         "tools/provision_tessera_pin.py",
     ],
     deps = [
+        ":prismaquant/tessera_producer_tree",
         "@pq_pip//setuptools",
     ],
 )

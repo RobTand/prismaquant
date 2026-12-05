@@ -123,14 +123,16 @@ def _positive_coordinate(value, label):
 
 
 def _scope_mapping(value):
+    omitted = ()
     if isinstance(value, OperatorScope) and (value.activation_contract is None
             or value.activation_contract == resolve_activation_contract(value.family)):
-        return {key: _scope_mapping(item) for key, item in vars(value).items()
-                if key != "activation_contract"}
+        omitted = ("activation_contract",)
+    elif isinstance(value, ComminglingScope) and value.serving_source_sha256 is None:
+        omitted = ("serving_source_sha256",)
     if is_dataclass(value):
         value = vars(value)
     if isinstance(value, Mapping):
-        return {key: _scope_mapping(item) for key, item in value.items()}
+        return {key: _scope_mapping(item) for key, item in value.items() if key not in omitted}
     return value
 
 
@@ -151,7 +153,8 @@ def _normalize_raw_scope(value):
                                     and contract == resolve_activation_contract(family)):
                 op = {k: v for k, v in op.items() if k != "activation_contract"}
         normalized[label] = op
-    return {**value, "operators": normalized}
+    return {**{k: v for k, v in value.items() if k != "serving_source_sha256" or v is not None},
+            "operators": normalized}
 
 
 def _scope_match(actual, expected, path="scope"):
@@ -279,6 +282,7 @@ class ComminglingScope:
     protocol_sha256: str
     workload_denominator: str
     required_fused_strata: tuple[str, ...]
+    serving_source_sha256: str | None = None
 
     def digest(self) -> str:
         """Hash the serving scope with the receipt's canonical JSON encoding."""
@@ -286,12 +290,14 @@ class ComminglingScope:
 
     @classmethod
     def parse(cls, raw):
-        d = _record_fields(cls, raw)
+        d = _record_fields(cls, {"serving_source_sha256": None, **check.mapping(raw, where=cls.__name__)})
         check.require(d["checkpoint_kind"] in ("checkpoint", "operator_fixture"), "unknown checkpoint_kind")
         for key in ("checkpoint_sha256", "profile_sha256", "contract_sha256", "kernel_build_sha256", "protocol_sha256"):
             check.sha256(d[key], where=key)
         check.string(d["runtime_image_digest"], where="runtime_image_digest", pattern=re.compile("sha256:[0-9a-f]{64}"))
         check.string(d["tessera_commit"], where="tessera_commit", pattern=re.compile("[0-9a-f]{40}"))
+        if d["serving_source_sha256"] is not None:
+            check.sha256(d["serving_source_sha256"], where="serving_source_sha256")
         check.require(d["tessera_serve_mode"] in ("resident", "streamed"), "invalid tessera_serve_mode")
         check.require(d["tessera_e4m3_decode_once"] in ("unset", "0", "1"), "invalid tessera_e4m3_decode_once")
         check.require(type(d["forward_compiled"]) is bool, "invalid forward_compiled")

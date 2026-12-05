@@ -83,12 +83,16 @@ def test_a_tagged_base_image_is_refused(tmp_path: Path) -> None:
         load_serving_runtime_patch_set(NAME, root=_write(tmp_path, manifest))
 
 
-def test_a_derived_image_with_a_registry_port_is_refused(tmp_path: Path) -> None:
+def test_a_derived_image_with_a_registry_port_is_pinnable(tmp_path: Path) -> None:
     manifest = _manifest()
     manifest["derived_image"] = (
         "192.168.1.107:5000/prismaquant/glm53-nope-sm121@sha256:" + "0" * 64)
-    with pytest.raises(ServingRuntimePatchSetError, match="port 80"):
-        load_serving_runtime_patch_set(NAME, root=_write(tmp_path, manifest))
+    patch_set = load_serving_runtime_patch_set(NAME, root=_write(tmp_path, manifest))
+    assert patch_set.serve_image_reference() == manifest["derived_image"]
+    manifest["derived_image"] = "192.168.1.107:5000/prismaquant/glm53-nope-sm121:latest"
+    (tmp_path / "tag").mkdir()
+    with pytest.raises(ServingRuntimePatchSetError, match="digest-pinned"):
+        load_serving_runtime_patch_set(NAME, root=_write(tmp_path / "tag", manifest))
 
 
 def test_a_patch_set_claiming_attestation_is_refused(tmp_path: Path) -> None:

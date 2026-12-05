@@ -220,9 +220,11 @@ def export_arm(spec, base, output):
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import measured_environment
     from .pact_campaign_io import qualified_image
+    from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
 
     plan = read_pin(base,spec["plan_inputs"])
     measured_environment(plan, spec, "serving")
+    require_pinned_tessera_runtime()
     if plan.get("environment"):
         qualified_image(plan, spec["image"])
     table = read_pin(base,spec["catalog"])

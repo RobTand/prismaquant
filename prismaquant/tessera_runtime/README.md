@@ -39,7 +39,18 @@ git -C "$TS" cat-file -p "$SHA:src/tessera/serving/runtime_contract.json" | sha2
 The commands name the canonical remote rather than somebody's checkout,
 because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
-## Current v78 pin
+## Current v81 pin
+
+The pin names `d983ef2dc9f42a8c42dfbe2559d4b4ee05674160`, contract v81, and lane schema v12.
+The packaged contract SHA-256 is `a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0`.
+
+- v79 adds four RDNA register-direct HIP libraries to the seven existing native extensions.
+- v80 adds the Qwen4 text-body construction census and its `selected_targets`.
+- v81 adds 20 image-bound Qwen4 cells to the 18 existing cells. Each Qwen4 cell carries `exact_image_only: true` and `must_understand: ["exact_image_only"]`.
+  Four legacy FP8 cells record repetitive smoke output. The evidence gate refuses those cells.
+  The PACT plan uses the BF16, FP8 T2, and E2M1 T2 cells for resident, eager TP1 on `sm_121`.
+
+## Previous v78 pin
 
 The pin names `304bcd597387a3c7f34f31c0901b9bb20d2ffea6`, contract v78, lane schema v12, with 18 cells.
 The packaged contract SHA-256 is `dba627710ce99daa8b1e0f9042a2f90a748372b12206ae00cc8b41e56e9f71fa`.

@@ -177,14 +177,13 @@ def lane_cells_on_one_image(payload: dict, image: str | None = None, *,
 
     ``image`` defaults to ``versions.default_serve_image`` (dense E4M3 at
     v39). A fixture needing a specific family can instead name ``family``;
-    its published cells must select exactly one image, never an arbitrary
-    first image. A FIXTURE, never an attestation.
+    its portable cells must select exactly one image. A FIXTURE, never an attestation.
     """
     payload = copy.deepcopy(payload)
     if family is not None:
         assert image is None, 'fixture must select image or family, not both'
         images = {c['runtime']['image'] for c in payload['lane_eligibility']['cells']
-                  if c['family'] == family}
+                  if c['family'] == family and not c['runtime'].get('exact_image_only')}
         assert len(images) == 1, f'{family}: fixture needs exactly one image, got {images}'
         image = images.pop()
     if image is None:

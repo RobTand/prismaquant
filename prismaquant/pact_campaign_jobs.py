@@ -4,10 +4,12 @@ from itertools import groupby
 from pathlib import Path
 import re
 
+from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_SERVING_STAGES
+from .campaign_container_spec import pact_container_environment, pact_tessera_mount
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_plan import candidate_format, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
-from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
+from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, serving_cell_code, write
 
 
 def execution_order(spec, base, roster):
@@ -139,17 +141,20 @@ def job_pins(value, base, *, directories=None):
 def jobs(spec, base, output, published):
     stage = spec["stage"]
     capture_only = stage in ("capture-routes", "capture-hessians")
-    capture = capture_only or stage == "stage1"
+    capture = stage in PACT_CAPTURE_STAGES
+    serving = stage in PACT_SERVING_STAGES
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
     def job_row(name, job, **resources):
         return dict(name=name, spec=job, hosts=1, **SPARK_PLACEMENT, **resources,
-                    argv=["python3", "-m", "prismaquant.pact_campaign", stage, str(published/job["path"]), str(root/name)])
+                    argv=["python3", "-m", PACT_MODULE, stage, str(published/job["path"]), str(root/name)])
     if stage in ("solve", "select"):
         job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
         write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
         return
+    require(capture or serving or stage in PACT_PRODUCER_STAGES, f"unknown measurement stage {stage}")
     from .flux_jobs import _source_identity
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
     source = _source_identity(Path(__file__).resolve().parents[1])
     checkout = dict(source=source["checkout"], target="/workspace", readonly=True, commit=source["commit"])
     plan = read_pin(base, spec["plan_inputs"])
@@ -164,13 +169,21 @@ def jobs(spec, base, output, published):
                     and expected.get("packages", {}) == pins[lane].get("packages", {}), "different campaign environment")
             require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[lane]["image"] or ""),
                     f"missing {lane} image digest")
-        if not capture_only:
+        if not (capture_only or serving):
             qualified_image(plan, pins["serving"]["image"])
         image = pins["capture" if capture else "serving"]["image"]
         require(spec.get("image", image) == image, "job override differs from campaign image")
     else:
         image = spec["image"]
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
+    tessera_mount = None
+    if not capture:
+        tessera_pin = load_tessera_serving_runtime_pin()
+        require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
+        tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
+    if serving:
+        contract = pinned_campaign_contract(Path(tessera_mount["source"]).read_bytes())
+        serving_cell_code(qualified_image(plan, image, contract=contract))
     common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve())) for k in ("plan_inputs", "topology")}
     require(not common.keys() & spec["measurement"].keys(), "measurement overrides topology pins")
     common.update(spec["measurement"], image=image)
@@ -219,8 +232,11 @@ def jobs(spec, base, output, published):
                     "writable campaign directory overlaps an input or checkout")
             path.mkdir(parents=True, exist_ok=True)
             mount(path, path, readonly=False)
-        launch = dict(container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
-                      env=dict(PYTHONPATH=checkout["target"], PACT_IMAGE_DIGEST=image.split("@")[1]))
+        if tessera_mount:
+            require(tessera_mount["target"] not in mounts, "campaign data overlaps the Tessera mount")
+            mounts[tessera_mount["target"]] = tessera_mount
+        launch = dict(pact_stage=stage, container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
+                      env=pact_container_environment(stage, image))
         row = job_row(name, job, image=image, tensor_parallel=ranks)
         row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", codec.text(launch), "--", *row["argv"]]
         rows.append(row)
@@ -265,8 +281,6 @@ def jobs(spec, base, output, published):
             require_submitted_pairs(placements)
         for name, arm in spec["arms"].items():
             add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"])
-    else:
-        raise ValueError(f"unknown measurement stage {stage}")
     require(rows, "empty measurement job set")
     write(output, "jobs.json", codec.encoded(rows))
 
