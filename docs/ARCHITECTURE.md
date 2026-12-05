@@ -25823,6 +25823,15 @@ and resident totals, admits the served proposals at 0 B per-rank tolerance, and
 runs the validated-frontier selector. The historical report retains the filenames
 and digests of its original producers. New campaigns can omit `recorded_producer`.
 
+`prismaquant/pact_campaign_plan.py` places an untied output head at the stage
+after the decoder layers when the Tessera producer admits that tensor. A head
+alias in `candidate_formats` or `fixed_wire_manifest` selects the exact
+checkpoint tensor. The planner rejects explicit selection if the head is tied,
+missing, ambiguous, pinned, fixed at BF16, or refused by the producer.
+The terminal block uses its own menu when present and the dense menu otherwise.
+A fixed Tessera head goes into the fixed frame roster. The planner checks decoder
+layer coverage separately. Export uses the checkpoint tensor name.
+
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins
 for each edition. Stage 3 keeps only the specified choices in each block menu

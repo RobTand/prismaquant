@@ -56,12 +56,24 @@ def wire_shard(spec, base, output, *, device="cuda"):
         _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation)
 
 
+def _dense_partitions(config, owner, runtime, rows):
+    from tessera.export_serving import construction_entry, output_partitions, partition_members, source_padding_rows
+
+    census = construction_entry(config["architectures"])
+    sizes = output_partitions(census, owner) if census else None
+    # The census lists ParallelLMHead separately from the Linear output sizes.
+    head = len(rows) == 1 and any(row["class"] == "ParallelLMHead" and row["prefix_pattern"] == runtime
+                                  for row in (census or {}).get("offered_non_linear", ()))
+    require(sizes or head, f"construction census lacks output partitions for {owner}")
+    members = list(rows)
+    return partition_members(owner, members, rows, sizes, padding_rows=source_padding_rows(owner, members, config))
+
+
 def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation):
     from safetensors import safe_open
     from tessera.cached_unit import make_unit_record
     from tessera.export import encode_linear_planes
     from tessera.export_serving import cached_input_identity, grid_for, packed_expert_weight
-    from tessera.export_serving import construction_entry, output_partitions, partition_members, source_padding_rows
     from tessera.wire_recipes import served_recipe
 
     source = Path(plan["model"])
@@ -78,10 +90,7 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
             with safe_open(source/source_map[key], framework="pt", device="cpu") as handle:
                 rows[key] = handle.get_slice(key).get_shape()[0]
         owner = plan["producer_modules"][block["module"]]
-        census = construction_entry(model["architectures"])
-        sizes = output_partitions(census, owner) if census else None
-        require(sizes, f"construction census lacks output partitions for {owner}")
-        parts = partition_members(owner, keys, rows, sizes, padding_rows=source_padding_rows(owner, keys, model))
+        parts = _dense_partitions(model, owner, plan["runtime_modules"][block["module"]], rows)
         for part in parts:
             require(not part.padding_rows, f"{owner} needs padded source wires")
             partitions[part.tensor].append(part)

@@ -8306,6 +8306,8 @@ pq_py_library(
         "//:prismaquant/footprint",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/memory_management",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/glm5_next",
         "//:prismaquant/model_runtime",
         "//:prismaquant/nvfp4_activation_contract",
         "//:prismaquant/pact_campaign",
@@ -8324,7 +8326,9 @@ pq_py_library(
         "//:prismaquant/pact_v2_binder",
         "//:prismaquant/pact_v2_cli",
         "//:prismaquant/pact_v2_promotion",
+        "//:prismaquant/pact_v2_schedule_builder",
         "//:prismaquant/select_validated_frontier",
+        "//:prismaquant/serving_profile_data",
         "//:prismaquant/streaming_model",
         "//:prismaquant/tessera_formats",
         "//:tools/__init__",
@@ -19454,6 +19458,9 @@ pq_py_test(
         "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
+    ],
+    data = [
+        "//:files/prismaquant/serving_profile_specs",
     ],
     timeout = "moderate",
 )

@@ -11700,6 +11700,7 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
+        ":prismaquant/output_head",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_v2_schedule_builder",
         ":prismaquant/serving_profile_data",

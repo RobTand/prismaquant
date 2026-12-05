@@ -311,6 +311,156 @@ def test_export_plan_uses_checkpoint_passthrough_and_contract_suffix(tmp_path):
         "model.ple.key_proj.weight":entry, "model.ple.value_proj.weight":entry, "model.indexer.weight":"PASSTHROUGH"}
 
 
+@pytest.fixture
+def head_campaign(tmp_path):
+    config = dict(model_type="glm5_next", architectures=["Glm5NextForConditionalGeneration"],
+                  num_hidden_layers=1, hidden_size=2048, vocab_size=512, tie_word_embeddings=False)
+    body = "model.language_model.layers.0.mlp.down_proj.weight"
+    tensors = {name: torch.zeros(rows, 2048, dtype=torch.bfloat16) for name, rows in (
+        (body, 256), ("lm_head.weight", 512), ("model.language_model.embed_tokens.weight", 512))}
+    body_fmt = "TESSERA_E4M3_K1_R1024"
+    head_fmt = "TESSERA_E4M3_K1_R1088"
+    spec = dict(model="model", lane="tessera", tensor_parallel=1,
+                candidate_formats={"dense": [body_fmt], "language_model.lm_head.weight": [head_fmt]})
+
+    def save_source():
+        write(tmp_path / "model", "config.json", codec.encoded(config))
+        save_file(tensors, tmp_path / "model/model.safetensors")
+
+    return config, body, tensors, spec, save_source
+
+
+@pytest.mark.parametrize("mode", ["selected", "fixed", "auto", "auto_tied", "tp", "unplaced", "unsupported_tp", "padded_tp"])
+def test_campaign_head_topology_and_export(tmp_path, monkeypatch, head_campaign, mode):
+    from prismaquant import pact_campaign_plan as planner
+    from prismaquant.pact_campaign_wire import _dense_partitions
+    from prismaquant.pact_v2_schedule_builder import ModelTopology
+    from prismaquant.serving_profile_data import TensorParallelSpec
+
+    config, body, tensors, spec, save_source = head_campaign
+    head, recipe = "lm_head.weight", "lm_head"
+    body_recipe = "model.layers.0.mlp.down_proj"
+    body_fmt, = spec["candidate_formats"]["dense"]
+    head_fmt, = spec["candidate_formats"]["language_model.lm_head.weight"]
+    if mode == "fixed":
+        del spec["candidate_formats"]["language_model.lm_head.weight"]
+        head_fmt = body_fmt
+        spec["fixed_wire_manifest"] = {"language_model.lm_head": head_fmt}
+    if mode in ("auto", "auto_tied"):
+        del spec["candidate_formats"]["language_model.lm_head.weight"]
+        head_fmt = body_fmt
+        head = "model.language_model.lm_head.weight"
+        tensors[head] = tensors.pop("lm_head.weight")
+        config["tie_word_embeddings"] = mode == "auto_tied"
+        surface = planner.tessera_surface()
+        quantizable = surface.quantizable
+
+        def classify(model):
+            shards, dense, packed, routed = quantizable(model)
+            return shards, dense | {head: (512, 2048)}, packed, routed
+
+        surface.quantizable = classify
+        monkeypatch.setattr(planner, "tessera_surface", lambda: surface)
+    if mode in ("tp", "unplaced", "unsupported_tp", "padded_tp"):
+        rules = [dict(kind="row", when={"prefix": body_recipe})]
+        if mode != "unplaced":
+            rules.append(dict(kind="column", when={"prefix": recipe}))
+        placement = TensorParallelSpec.from_dict(dict(world_size=2, rules=rules))
+        monkeypatch.setattr("prismaquant.serving_profile_data.load_serving_profile_metadata",
+                            lambda _: SimpleNamespace(tensor_parallel=placement))
+        spec.update(tensor_parallel=2, serving_profile="fixture",
+                    fixed_resident_by_rank=write(tmp_path, "resident.json", b"[0,0]"))
+        if mode == "unsupported_tp":
+            spec["candidate_formats"]["language_model.lm_head.weight"] = ["TESSERA_BF16_K1_R1024"]
+        if mode == "padded_tp":
+            config["vocab_size"] = 510
+            tensors[head] = tensors[head][:510]
+    save_source()
+    refusals = {"auto_tied": "must be untied", "unplaced": "needs TP column placement",
+                "unsupported_tp": "no contract-supported TP2 candidate for lm_head",
+                "padded_tp": "needs vocabulary padding at TP2"}
+    if mode in refusals:
+        with pytest.raises(ValueError, match=refusals[mode]):
+            planner.build_campaign_plan(spec, tmp_path, tmp_path)
+        assert not (tmp_path / "topology.json").exists()
+        return
+    planner.build_campaign_plan(spec, tmp_path, tmp_path)
+    topology = campaign_json((tmp_path / "topology.json").read_bytes())
+    plan = campaign_json((tmp_path / "plan_inputs.json").read_bytes())
+    parsed = ModelTopology.from_json(topology)
+    assert plan["source_keys"] == {body_recipe: body, recipe: head}
+    assert plan["producer_modules"][recipe] == head.removesuffix(".weight")
+    assert plan["runtime_modules"][recipe] == "language_model.lm_head"
+    assert plan["fixed_source_bytes"] == {"model.language_model.embed_tokens.weight": 2_097_152}
+    assert plan["total_unique_params"] == 2_621_440
+    selected_params = 524_288 if mode == "fixed" else 1_572_864
+    assert plan["quantizable_params"] == selected_params
+    assert plan["unquantizable_unique_params"] == 2_621_440 - selected_params
+    head_entry = {"grid": "E4M3", "q256": 1088 if mode in ("selected", "tp") else 1024}
+    if mode == "fixed":
+        assert [b.module for b in parsed.blocks] == [body_recipe]
+        assert topology["fixed_wire_manifest"] == {recipe: head_fmt}
+        assert plan["fixed_members"] == {recipe: [recipe]}
+        assert plan["fixed_entries"] == {head: head_entry}
+    else:
+        block = parsed.blocks[-1]
+        assert (block.layer_index, block.group_name, block.module) == (1, recipe, recipe)
+        assert tuple(block.members) == (recipe,)
+        assert (block.input_alias, block.operator_suffix) == (recipe, recipe)
+        assert block.candidate_formats == ((head_fmt, head_fmt),)
+        assert parsed.trace_edges() == [dict(edge_id="mlp.down_proj->lm_head", left=0, right=1, multiplicity=1)]
+    if mode == "tp":
+        assert plan["rank_shapes"] == {body_recipe: [256, 1024], recipe: [256, 2048]}
+    part, = _dense_partitions(config, plan["producer_modules"][recipe], plan["runtime_modules"][recipe], {head: 512})
+    assert (part.tensor, part.row_offset, part.source_rows, part.padding_rows) == (head, 0, 512, 0)
+
+    refs = {key: dict(path=f"{key}.json", sha256=file_sha256hex(tmp_path / f"{key}.json"))
+            for key in ("plan_inputs", "topology")}
+    assignment = {body_recipe: body_fmt} if mode == "fixed" else {body_recipe: body_fmt, recipe: head_fmt}
+    refs["assignment"] = write(tmp_path, "assignment.json", codec.encoded(assignment))
+    planner.export_plan(refs, tmp_path, tmp_path)
+    assert campaign_json((tmp_path / "plan.json").read_bytes()) == {body: {"grid": "E4M3", "q256": 1024}, head: head_entry}
+
+
+@pytest.mark.parametrize(("case", "message"), [
+    ("tied", "must be untied"), ("live_tied", "shares the input embeddings"), ("missing", "exactly one checkpoint tensor"),
+    ("ambiguous", "exactly one checkpoint tensor"), ("pinned", "is pinned"),
+    ("fixed_bf16", "is in fixed_bf16"), ("qwen4", "Tessera refused output head.*unsupported output head architecture"),
+    ("not_admitted", "did not admit the exact output head"),
+    ("body_gap", "block roster differs"), ("body_at_head", "block roster differs"),
+])
+def test_campaign_refuses_invalid_head_or_body_scope(tmp_path, monkeypatch, head_campaign, case, message):
+    from prismaquant.model_profiles.glm5_next import Glm5NextProfile
+    from prismaquant.pact_campaign_plan import build_campaign_plan
+
+    config, body, tensors, spec, save_source = head_campaign
+    if case == "tied":
+        config["tie_word_embeddings"] = True
+    elif case == "live_tied":
+        monkeypatch.setattr("prismaquant.pact_campaign_plan._registered_model_buffers", lambda *_: (set(), set(), True))
+    elif case == "missing":
+        del tensors["lm_head.weight"]
+    elif case == "ambiguous":
+        tensors["model.language_model.lm_head.weight"] = tensors["lm_head.weight"].clone()
+    elif case == "pinned":
+        monkeypatch.setattr(Glm5NextProfile, "pinned_names", lambda _: ("lm_head",))
+    elif case == "fixed_bf16":
+        spec["fixed_bf16"] = ["lm_head.*"]
+    elif case == "qwen4":
+        config.update(model_type="qwen4_exp", architectures=["Qwen4ExpForConditionalGeneration"])
+        spec["candidate_formats"]["lm_head"] = spec["candidate_formats"].pop("language_model.lm_head.weight")
+    elif case == "not_admitted":
+        tensors["model.language_model.lm_head.weight"] = tensors.pop("lm_head.weight")
+    elif case == "body_gap":
+        config["num_hidden_layers"] = 2
+    elif case == "body_at_head":
+        tensors[body.replace(".0.", ".1.")] = tensors[body].clone()
+    save_source()
+    with pytest.raises(ValueError, match=message):
+        build_campaign_plan(spec, tmp_path, tmp_path)
+    assert not (tmp_path / "topology.json").exists()
+
+
 @pytest.mark.parametrize("field", ["topology", "plan_inputs", "source_files", "fit_ids", "gate_ids", "image", "routing_traces"])
 def test_capture_receipt_binds_each_identity(tmp_path, field):
     from prismaquant.pact_campaign_io import captured_trace
