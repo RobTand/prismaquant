@@ -1,12 +1,15 @@
 """Read CPU tensor storage through private mappings of held files."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from inspect import signature
 import os
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from .contract_checks import strict_json_loads
+from .digests import SOURCE_SLICE_BLOCK_BYTES, bytes_sha256hex, chunks_sha256hex
 from .io_buffers import MemoryViewReader, private_file_view
 from .safetensors_header import read_descriptor_header
 
@@ -86,17 +89,166 @@ class _ShardSlice:
         return self._read(index)
 
 
-class DescriptorShardReader:
-    """PyTorch safetensors on a borrowed FD. Decoded tensors share one private mapping."""
+_EMPTY_MASK_AXIS = object()
+with torch.inference_mode(False):
+    _UNIT_PROXY = torch.empty(1, dtype=torch.uint8, device="cpu")
 
-    def __init__(self, fd, framework, device="cpu"):
+
+class _MetaIndexCapture(TorchDispatchMode):
+    """Let PyTorch parse slice syntax on a 1-byte CPU proxy while mirroring layout on meta."""
+
+    def __init__(self, proxy, meta):
+        super().__init__()
+        self._refs = [proxy]
+        self.mirrors = {id(proxy): meta}
+        self.captured = None
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if not args or not torch.is_tensor(args[0]) or id(args[0]) not in self.mirrors:
+            return func(*args, **(kwargs or {}))
+        if self.captured is not None:
+            raise RuntimeError("unexpected post-index operation on slice layout")
+        base = self.mirrors[id(args[0])]
+        if func is not torch.ops.aten.index.Tensor:
+            out_meta = func(base, *args[1:], **(kwargs or {}))
+            out_proxy = func(*args, **(kwargs or {}))
+            self._refs.append(out_proxy)
+            self.mirrors[id(out_proxy)] = out_meta
+            return out_proxy
+        raw_indices = args[1]
+        work, axis = base, 0
+        cpu_indices, meta_indices = [], []
+        for idx in raw_indices:
+            if idx is None:
+                cpu_indices.append(None)
+                meta_indices.append(None)
+                axis += 1
+                continue
+            if idx.device.type != "cpu":
+                idx = idx.cpu()
+            cpu_indices.append(idx)
+            if idx.dtype in (torch.bool, torch.uint8):
+                if idx.ndim == 0:
+                    work = work.unsqueeze(axis)
+                    axis += 1
+                    meta_indices.append(
+                        torch.empty((1 if bool(idx.item()) else 0,), dtype=torch.long, device="meta")
+                    )
+                else:
+                    if (axis + idx.ndim > work.ndim
+                            or tuple(idx.shape) != tuple(work.shape[axis:axis + idx.ndim])):
+                        raise IndexError(
+                            f"The shape of the mask {list(idx.shape)} does not match "
+                            f"the shape of the indexed tensor {list(work.shape)} at index {axis}"
+                        )
+                    axis += idx.ndim
+                    meta_idx = torch.empty(
+                        (int(idx.count_nonzero().item()),), dtype=torch.long, device="meta"
+                    )
+                    meta_indices.extend((meta_idx,) * idx.ndim)
+            elif idx.dtype in (torch.long, torch.int32):
+                axis += 1
+                meta_indices.append(torch.empty(idx.shape, dtype=torch.long, device="meta"))
+            else:
+                raise IndexError("tensors used as indices must be long, int, byte or bool tensors")
+        self.captured = (base.storage_offset(), base.shape, base.stride(), tuple(cpu_indices))
+        try:
+            out_meta = func(work, meta_indices)
+        except RuntimeError as err:
+            msg = str(err)
+            if "broadcast" in msg or "shape mismatch" in msg or "tensors used as indices" in msg:
+                raise IndexError(msg) from err
+            raise
+        out_proxy = _UNIT_PROXY.as_strided(out_meta.shape, (0,) * out_meta.ndim)
+        self._refs.append(out_proxy)
+        self.mirrors[id(out_proxy)] = out_meta
+        return out_proxy
+
+
+def _indexed_slice_offsets(base_offset, base_shape, base_strides, indices, output_shape):
+    """Validate index bounds in O(1) extra memory and compute offsets for non-empty indexed slices."""
+    empty = any(dim == 0 for dim in output_shape)
+    components = []
+    used = 0
+    for part in indices:
+        if part is None:
+            components.append(None)
+            used += 1
+        elif part.dtype in (torch.bool, torch.uint8):
+            if part.ndim == 0:
+                components.append(part)
+            else:
+                used += part.ndim
+                if empty:
+                    components.extend((_EMPTY_MASK_AXIS,) * part.ndim)
+                else:
+                    components.extend(part.nonzero(as_tuple=True))
+        else:
+            components.append(part)
+            used += 1
+    components.extend((None,) * (len(base_shape) - used))
+
+    # Validate bounds before deciding whether an empty output can skip coordinate construction.
+    axes = iter(zip(base_shape, base_strides, strict=True))
+    compact, offsets, keys = [], [], []
+    for part in components:
+        if part is None:
+            size, stride = next(axes)
+            if not empty:
+                compact.append(size)
+                offsets.append((range(size), stride))
+                keys.append(slice(None))
+        elif part is _EMPTY_MASK_AXIS:
+            next(axes)
+        elif part.dtype in (torch.bool, torch.uint8) and part.ndim == 0:
+            if not empty:
+                compact.append(1)
+                offsets.append(((0,), 0))
+                keys.append([0] if bool(part.item()) else [])
+        else:
+            size, stride = next(axes)
+            if part.numel():
+                lo, hi = int(part.amin().item()), int(part.amax().item())
+                if lo < -size or hi >= size:
+                    raise IndexError(f"index out of bounds for dimension with size {size}")
+            if not empty:
+                flat = part.reshape(-1).to(dtype=torch.long)
+                values = torch.where(flat < 0, flat + size, flat)
+                key = torch.arange(values.numel(), dtype=torch.long, device="cpu").reshape(part.shape)
+                compact.append(len(values))
+                offsets.append((values, stride))
+                keys.append(key)
+
+    if empty:
+        return None
+    with torch.inference_mode(False), torch.no_grad():
+        positions = torch.full(output_shape, base_offset, dtype=torch.long, device="cpu")
+        for axis, (values, stride) in enumerate(offsets):
+            if stride:
+                grid = (values if torch.is_tensor(values)
+                        else torch.as_tensor(values, dtype=torch.long, device="cpu")).reshape(
+                    (1,) * axis + (len(values),) + (1,) * (len(compact) - axis - 1))
+                positions.add_(grid.expand(compact)[tuple(keys)], alpha=stride)
+    return positions.numpy()
+
+
+class DescriptorShardReader:
+    """PyTorch safetensors on a borrowed FD with owned or private mapped storage."""
+
+    def __init__(self, fd, framework, device="cpu", *, own_cpu_bytes=True,
+                 verify_bytes: Callable[[str, str, int], None] | None = None):
         if framework not in ("pt", "pytorch"):
             raise ValueError("capture source requires a PyTorch safetensors reader")
 
         def decode(blob):
             return strict_json_loads(blob.decode("utf-8"), duplicate=ValueError, constant=ValueError)
 
-        header, base, size = read_descriptor_header(fd, loads=decode)
+        def record_digest(prefix, blob):
+            self.header_digest = chunks_sha256hex((prefix, blob)), len(prefix) + len(blob)
+
+        self._verify_bytes = verify_bytes
+        self._own_cpu_bytes = own_cpu_bytes
+        header, base, size = read_descriptor_header(fd, loads=decode, consume=record_digest)
         self._metadata = header.pop("__metadata__", None)
         if self._metadata is not None and (type(self._metadata) is not dict
                 or any(type(v) is not str for v in self._metadata.values())):
@@ -150,14 +302,103 @@ class DescriptorShardReader:
                 dtype = getattr(torch, "float8_e8m0fnu", None)
             if dtype is None:
                 raise ValueError(f"PyTorch cannot decode {code} with shape {shape}")
-        if start == end:
-            tensor = torch.empty(shape, dtype=dtype)
+        if self._own_cpu_bytes:
+            tensor = self._read_owned(name, index, start, end, dtype, shape)
+        elif start == end:
+            tensor = torch.empty(shape, dtype=dtype, device="cpu")
         else:
             # Torch retains self._mapping until the last storage alias dies; never call .release() on it.
             if self._mapping is None:
                 self._mapping = private_file_view(self._fd, self._size)
             tensor = torch.frombuffer(self._mapping, dtype=torch.uint8, offset=start, count=end - start)
             tensor = tensor.view(dtype).reshape(shape)
-        if index is not Ellipsis:
+        if not self._own_cpu_bytes and index is not Ellipsis:
             tensor = tensor[index]
         return tensor if self._device == "cpu" else tensor.to(self._device)
+
+    def _fill_tensor_bytes(self, view, offset):
+        while view:
+            moved = os.preadv(self._fd, [view[:16 * 1024**2]], offset)
+            if moved <= 0:
+                raise OSError("source shard ended before the tensor's bytes")
+            view = view[moved:]
+            offset += moved
+
+    def _read_owned(self, name, index, start, end, dtype, shape):
+        if index is Ellipsis:
+            raw = bytearray(end - start)
+            self._fill_tensor_bytes(memoryview(raw), start)
+            if self._verify_bytes is not None:
+                self._verify_bytes(name, bytes_sha256hex(raw), len(raw))
+        else:
+            raw, shape = self._read_owned_slice(name, index, start, end, dtype.itemsize, shape)
+        return (torch.frombuffer(raw, dtype=torch.uint8).view(dtype).reshape(shape)
+                if raw else torch.empty(shape, dtype=dtype, device="cpu"))
+
+    def _read_owned_slice(self, name, index, start, end, width, shape):
+        # Inference tensors omit the view metadata used to resolve basic indices.
+        with torch.inference_mode(False), torch.device("cpu"):
+            proxy = _UNIT_PROXY.as_strided(shape, (0,) * len(shape))
+            meta = torch.empty(shape, dtype=torch.uint8, device="meta")
+            capture = _MetaIndexCapture(proxy, meta)
+            with capture:
+                result = proxy[index]
+        selected = capture.mirrors[id(result)]
+        if capture.captured is None and selected.is_contiguous():
+            begin = selected.storage_offset() * width
+            raw = bytearray(selected.numel() * width)
+            if self._verify_bytes is None:
+                self._fill_tensor_bytes(memoryview(raw), start + begin)
+                return raw, selected.shape
+
+            def copy_chunk(chunk, offset):
+                first = max(begin, offset)
+                last = min(begin + len(raw), offset + len(chunk))
+                if first < last:
+                    memoryview(raw)[first - begin:last - begin] = chunk[first - offset:last - offset]
+        else:
+            import numpy as np
+
+            if capture.captured is None:
+                if selected.numel() == 0:
+                    positions = None
+                else:
+                    positions = np.full(selected.shape, selected.storage_offset(), dtype=np.int64)
+                    for axis, (size, stride) in enumerate(zip(selected.shape, selected.stride(), strict=True)):
+                        positions += (np.arange(size) * stride).reshape(
+                            (1,) * axis + (size,) + (1,) * (selected.ndim - axis - 1))
+            else:
+                positions = _indexed_slice_offsets(*capture.captured, selected.shape)
+            if positions is None:
+                raw = bytearray()
+
+                def copy_chunk(_chunk, _offset):
+                    pass
+            else:
+                positions = positions.ravel()
+                order = positions.argsort()
+                positions = positions[order]
+                raw = bytearray(len(positions) * width)
+                output = np.frombuffer(raw, dtype=np.uint8).reshape(-1, width)
+
+                def copy_chunk(chunk, offset):
+                    begin = offset // width
+                    lo, hi = positions.searchsorted((begin, begin + len(chunk) // width))
+                    block = np.frombuffer(chunk, dtype=np.uint8).reshape(-1, width)
+                    output[order[lo:hi]] = block[positions[lo:hi] - begin]
+
+        scratch = memoryview(bytearray(min(end - start, (SOURCE_SLICE_BLOCK_BYTES // width) * width)))
+
+        def selected_blocks():
+            for offset in range(0, end - start, len(scratch) or 1):
+                chunk = scratch[:end - start - offset]
+                self._fill_tensor_bytes(chunk, start + offset)
+                copy_chunk(chunk, offset)
+                yield chunk
+
+        if self._verify_bytes is not None:
+            self._verify_bytes(name, chunks_sha256hex(selected_blocks()), end - start)
+        else:
+            for _ in selected_blocks():
+                pass
+        return raw, selected.shape

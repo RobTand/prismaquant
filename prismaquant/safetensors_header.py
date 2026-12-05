@@ -41,7 +41,7 @@ def _read_shard_header(path: str) -> tuple[dict, int, int]:
         os.close(handle)
 
 
-def read_descriptor_header(handle, *, loads=json.loads):
+def read_descriptor_header(handle, *, loads=json.loads, consume=None):
     info = os.fstat(handle)
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("source shard is not a regular file")
@@ -56,4 +56,6 @@ def read_descriptor_header(handle, *, loads=json.loads):
     header = loads(blob)
     if type(header) is not dict:
         raise ValueError("source shard header is not an object")
+    if consume is not None:
+        consume(raw, blob)
     return header, 8 + header_bytes, info.st_size

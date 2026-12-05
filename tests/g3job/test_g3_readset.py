@@ -335,3 +335,185 @@ def test_authenticated_reads_use_the_declared_shard_and_borrow_its_descriptor(
     assert torch.equal(value, tensors[retained])
     assert verified["sha256"] == digest and verified["bytes_hashed"] == shard.stat().st_size
     assert reads.stats == dict(omitted_tensors=1, omitted_bytes=16, source_tensors=1, source_bytes=32)
+
+
+def _observe_pool_reads(monkeypatch, *paths):
+    import os
+    watched = [path.stat() for path in paths]
+    sizes = []
+    for read in (os.pread, os.preadv):
+        def observed(fd, *args, read=read):
+            result = read(fd, *args)
+            if any(os.path.samestat(os.fstat(fd), info) for info in watched):
+                sizes.append(len(result) if isinstance(result, bytes) else result)
+            return result
+        monkeypatch.setattr(os, read.__name__, observed)
+    return sizes
+
+
+def test_authenticated_g3_reader_checks_known_header_and_ignores_stale_entries(tmp_path, monkeypatch):
+    import os
+    import threading
+    from types import SimpleNamespace
+    import g3_source_reads
+    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+
+    model = tmp_path / "model"
+    model.mkdir()
+    shard = model / "model.safetensors"
+    save_file({"w": torch.arange(64).float().reshape(8, 8)}, shard)
+    raw = shard.read_bytes()
+    assert len(raw) == 328
+    digest = hashlib.sha256(raw).hexdigest()
+    identity = dict(source_files={shard.name: digest}, census_sha256="0" * 64)
+    reads = SimpleNamespace(
+        model=model,
+        entries={shard.name: {"stale": {}}},
+        omitted=set(),
+        lock=threading.Lock(),
+        stats={"omitted_tensors": 0, "omitted_bytes": 0, "source_tensors": 0, "source_bytes": 0},
+    )
+    with CaptureSourceAuthentication(model, identity, {}, manifest_sha256=None) as owner:
+        with g3_source_reads.SourceReads.open(reads, shard, framework="pt", source_authentication=owner) as reader:
+            assert reader.get_tensor("w")[7, 7].item() == 63.0
+        first = owner.receipt()
+        with g3_source_reads.SourceReads.open(reads, shard, framework="pt", source_authentication=owner) as reader:
+            assert list(reader.keys()) == ["w"]
+        second = owner.receipt()
+    assert second["payload_bytes_hashed"] - first["payload_bytes_hashed"] == 0
+    assert second["payload_bytes_verified"] - first["payload_bytes_verified"] == 72
+
+    pread = os.pread
+    owner = CaptureSourceAuthentication(model, identity, {}, manifest_sha256=None)
+    with g3_source_reads.SourceReads.open(reads, shard, framework="pt", source_authentication=owner) as reader:
+        assert reader.get_tensor("w")[7, 7].item() == 63.0
+
+    def altered_header(fd, size, offset):
+        data = pread(fd, size, offset)
+        return data.replace(b'"w"', b'"z"') if offset == 8 else data
+
+    monkeypatch.setattr(os, "pread", altered_header)
+    with pytest.raises(RuntimeError, match="content changed during consumption"):
+        with g3_source_reads.SourceReads.open(reads, shard, framework="pt", source_authentication=owner) as reader:
+            list(reader.keys())
+    with pytest.raises(RuntimeError, match="content changed during consumption"):
+        owner.close()
+
+
+@pytest.mark.parametrize("recording", [False, True], ids=["sealed", "recording"])
+@pytest.mark.parametrize("staged", [False, True], ids=["unstaged", "staged"])
+def test_strict_completion_checks_config_bytes(tmp_path, monkeypatch, recording, staged):
+    from staged_native_fixtures import bind, publish_inputs
+    from prismaquant import staged_tier_policy
+    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+
+    model = tmp_path / "model"
+    model.mkdir()
+    config = model / "config.json"
+    raw = b'{"model_type":"example"}'
+    config.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    declared = config if staged else tmp_path / "unrelated.json"
+    declared.write_bytes(raw)
+    resolver = bind(monkeypatch, publish_inputs(tmp_path, [declared]))
+    pool_reads = _observe_pool_reads(monkeypatch, config, declared)
+    identity = dict(source_files={config.name: digest}, census_sha256="0" * 64)
+    owner = (CaptureSourceAuthentication.recording(model, {}) if recording else
+             CaptureSourceAuthentication(model, identity, {}, manifest_sha256=None))
+    if staged:
+        with owner:
+            row, = owner.authenticate_complete_source()["verified_files"]
+        assert (row["name"], row["sha256"], row["bytes_verified"]) == (config.name, digest, len(raw))
+    else:
+        with pytest.raises(staged_tier_policy.TierPolicyRefused, match=r"whole-source-not-staged.*config\.json"):
+            with owner:
+                owner.authenticate_complete_source()
+    report = resolver.report()
+    assert sum(pool_reads) == report["bytes_from_pool"] == 0
+    assert report["bytes_from_stage"] == (len(raw) if staged else 0)
+    print(f"{recording=} {staged=} config_bytes={report['bytes_from_stage']} pool_bytes=0")
+
+
+@pytest.mark.parametrize("recording", [False, True], ids=["sealed", "recording"])
+def test_second_staged_lease_checks_header_without_reading_payload(tmp_path, monkeypatch, recording):
+    from staged_native_fixtures import bind, publish_inputs
+    from prismaquant import layer_streaming
+    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+
+    model = tmp_path / "model"
+    model.mkdir()
+    path = model / "model.safetensors"
+    weights = torch.arange(64).float().reshape(8, 8)
+    save_file({"w": weights}, path)
+    raw = path.read_bytes()
+    assert len(raw) == 328
+    resolver = bind(monkeypatch, publish_inputs(tmp_path, [path]))
+    pool_reads = _observe_pool_reads(monkeypatch, path)
+    identity = dict(source_files={path.name: hashlib.sha256(raw).hexdigest()}, census_sha256="0" * 64)
+    owner = (CaptureSourceAuthentication.recording(model, {}) if recording else
+             CaptureSourceAuthentication(model, identity, {}, manifest_sha256=None))
+    with owner:
+        with layer_streaming._source_safe_open(path, source_authentication=owner, framework="pt") as reader:
+            assert torch.equal(reader.get_tensor("w"), weights)
+        first = owner.receipt()["payload_bytes_verified"]
+        assert first == resolver.report()["bytes_from_stage"] == len(raw)
+        with layer_streaming._source_safe_open(path, source_authentication=owner, framework="pt") as reader:
+            assert reader.keys() == ["w"]
+        second = owner.authenticate_complete_source()["payload_bytes_verified"]
+    assert second - first == resolver.report()["bytes_from_stage"] - len(raw) == 72
+    assert sum(pool_reads) == resolver.report()["bytes_from_pool"] == 0
+    print(f"{recording=} staged_header_verified={second - first} pool_bytes=0")
+
+
+@pytest.mark.parametrize("first_read", [False, True], ids=["completion_only", "read_then_completion"])
+def test_stale_staged_shard_size_is_refused_on_read_and_completion(tmp_path, monkeypatch, first_read):
+    from staged_native_fixtures import bind, publish_inputs
+    from prismaquant import layer_streaming, staged_tier_policy
+    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+
+    model = tmp_path / "model"
+    model.mkdir()
+    path = model / "model.safetensors"
+    save_file({"w": torch.arange(64).float()}, path)
+    binding = publish_inputs(tmp_path, [path])
+    save_file({"w": torch.arange(128).float()}, path)
+    resolver = bind(monkeypatch, binding)
+    pool_reads = _observe_pool_reads(monkeypatch, path)
+    owner = CaptureSourceAuthentication.recording(model, {})
+    with pytest.raises((RuntimeError, staged_tier_policy.TierPolicyRefused)):
+        with owner:
+            if first_read:
+                with layer_streaming._source_safe_open(path, source_authentication=owner, framework="pt") as reader:
+                    reader.get_tensor("w")
+            owner.authenticate_complete_source()
+    for op in (owner.receipt, owner.close):
+        with pytest.raises(RuntimeError, match="verification failed"):
+            op()
+    assert sum(pool_reads) == resolver.report()["bytes_from_pool"] == 0
+
+
+@pytest.mark.parametrize("recording", [False, True], ids=["sealed", "recording"])
+@pytest.mark.parametrize("second", ["a", "b"])
+def test_multiple_staged_tensor_reads_on_one_lease_succeed(tmp_path, monkeypatch, recording, second):
+    import hashlib
+    from staged_native_fixtures import bind, publish_inputs
+    from prismaquant import layer_streaming
+    from prismaquant.tessera_calibration_cache import CaptureSourceAuthentication
+
+    model = tmp_path / "model"
+    model.mkdir()
+    path = model / "weights.safetensors"
+    a = torch.tensor([1, 3, 5], dtype=torch.int32)
+    b = torch.tensor([-7, 11], dtype=torch.int32)
+    save_file({"a": a, "b": b}, path)
+    resolver = bind(monkeypatch, publish_inputs(tmp_path, [path]))
+    pool_reads = _observe_pool_reads(monkeypatch, path)
+    identity = dict(source_files={path.name: hashlib.sha256(path.read_bytes()).hexdigest()}, census_sha256="0" * 64)
+    owner = (CaptureSourceAuthentication.recording(model, {}) if recording else
+             CaptureSourceAuthentication(model, identity, {}, manifest_sha256=None))
+    with owner:
+        with layer_streaming._source_safe_open(path, source_authentication=owner, framework="pt") as reader:
+            assert torch.equal(reader.get_tensor("a"), a)
+            assert torch.equal(reader.get_tensor(second), a if second == "a" else b)
+        owner.authenticate_complete_source()
+    assert sum(pool_reads) == resolver.report()["bytes_from_pool"] == 0

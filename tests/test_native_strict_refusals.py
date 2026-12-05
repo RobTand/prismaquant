@@ -117,6 +117,85 @@ def test_forked_shard_cannot_use_payload_but_keeps_known_header_metadata(tmp_pat
         assert resolver._windows == 0
 
 
+def test_staged_header_stays_unpublished_until_verification_finishes(tmp_path, monkeypatch):
+    import os
+    import threading
+    source, tensors = _shard(tmp_path)
+    raw = source.read_bytes()
+    header_end = int.from_bytes(raw[:8], 'little') + 8
+    resolver = bind(monkeypatch, publish_inputs(
+        tmp_path, [source], ranges={source: [(0, header_end), (header_end, len(raw))]}))
+    with staged_tier_policy_test_context('ssd'):
+        # Real fork mid-verification (single-threaded): child must not observe unverified keys.
+        with layer_streaming._source_safe_open(str(source), framework='pt') as reader:
+            verify = reader._verify_staged_span
+            child_status = []
+            def fork_during_verify(row, bounds, data):
+                assert bounds == (0, header_end)
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        reader.keys()
+                    except RuntimeError as exc:
+                        os._exit(0 if 'forked child' in str(exc) else 2)
+                    os._exit(3)
+                _, status = os.waitpid(pid, 0)
+                child_status.append(status)
+                return verify(row, bounds, data)
+            monkeypatch.setattr(reader, '_verify_staged_span', fork_during_verify)
+            assert set(reader.keys()) == set(tensors)
+            assert child_status == [0]
+        # Concurrent owner threads wait for parse and verification at both early and late boundaries.
+        orig_source_size = resolver.source_size
+        for pause in ('prefix', 'verify'):
+            entered, release, verified = threading.Event(), threading.Event(), threading.Event()
+            waiter_checked_owner, waiter_done = threading.Event(), threading.Event()
+            owner_result, waiter_result = {}, {}
+            with monkeypatch.context() as mp:
+                with layer_streaming._source_safe_open(str(source), framework='pt') as reader:
+                    verify = reader._verify_staged_span
+                    require_owner = reader._require_owner
+                    def gated_size(name, _pause=pause, _entered=entered, _release=release):
+                        if _pause == 'prefix':
+                            _entered.set()
+                            assert _release.wait(timeout=10.0)
+                        return orig_source_size(name)
+                    def gated_verify(row, bounds, data, _pause=pause, _entered=entered,
+                                     _release=release, _verified=verified, _verify=verify):
+                        assert bounds == (0, header_end)
+                        if _pause == 'verify':
+                            _entered.set()
+                            assert _release.wait(timeout=10.0)
+                        result = _verify(row, bounds, data)
+                        _verified.set()
+                        return result
+                    def observed_owner(op, _entered=entered, _checked=waiter_checked_owner, _req=require_owner):
+                        _req(op)
+                        if _entered.is_set() and op == 'header':
+                            _checked.set()
+                    mp.setattr(resolver, 'source_size', gated_size)
+                    mp.setattr(reader, '_verify_staged_span', gated_verify)
+                    mp.setattr(reader, '_require_owner', observed_owner)
+                    t1 = threading.Thread(target=lambda: owner_result.setdefault('keys', set(reader.keys())))
+                    t2 = threading.Thread(target=lambda: (
+                        waiter_result.update(keys=set(reader.keys()), verified=verified.is_set()),
+                        waiter_done.set()))
+                    try:
+                        t1.start()
+                        assert entered.wait(timeout=10.0)
+                        t2.start()
+                        assert waiter_checked_owner.wait(timeout=10.0)
+                        assert not waiter_done.is_set()
+                    finally:
+                        release.set()
+                    t1.join(timeout=10.0)
+                    t2.join(timeout=10.0)
+                    assert not t1.is_alive() and not t2.is_alive()
+                    assert owner_result == {'keys': set(tensors)}
+                    assert waiter_result == {'keys': set(tensors), 'verified': True}
+    assert resolver._windows == 0
+
+
 def test_explicit_offline_unstaged_read_preserves_known_bytes(tmp_path):
     payload = b'explicit-offline-known-input'
     source = tmp_path / 'offline'

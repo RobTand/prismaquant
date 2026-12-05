@@ -514,7 +514,8 @@ def load_source_weight(source_root: Path, qname: str) -> dict:
               "source key")
     shard_path = source_root / shard
     def decode_source(raw, observed, staged):
-        with os.fdopen(raw.dup_sealed_fd(), "rb") as held, DescriptorShardReader(held.fileno(), "pt") as handle:
+        with os.fdopen(raw.dup_sealed_fd(), "rb") as held, DescriptorShardReader(
+                held.fileno(), "pt", own_cpu_bytes=False) as handle:
             return handle.get_tensor(key), None
     tensor, observed = load_file(shard_path, shard_path.stat().st_size,
         binding=INPUT_DIGESTS.get(str(shard_path)), decode=decode_source, sealed=True)

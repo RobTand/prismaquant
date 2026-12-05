@@ -89,15 +89,18 @@ class _SourceOpen:
         self.descriptor = descriptor
         self.original = None
         self.header = reads.entries.get(os.path.relpath(path, reads.model))
-        if self.header is None:
-            if descriptor is None:
-                self.header = shard_header(path)
-            else:
-                reader = self._source_reader()
-                self.header = {}
-                for name in reader.keys():
-                    start, end, _, shape, code = reader.tensor_span(name)
-                    self.header[name] = dict(offset=start, bytes=end-start, dtype=_TYPES[code], shape=list(shape))
+        if descriptor is not None:
+            reader = self._source_reader()
+            self.header = {}
+            for name in reader.keys():
+                start, end, _, shape, code = reader.tensor_span(name)
+                self.header[name] = dict(offset=start, bytes=end-start, dtype=_TYPES[code], shape=list(shape))
+        elif self.header is None:
+            self.header = shard_header(path)
+
+    @property
+    def header_digest(self):
+        return self._source_reader().header_digest
 
     def _source_reader(self):
         if self.original is None:
