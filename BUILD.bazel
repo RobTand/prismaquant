@@ -5076,6 +5076,19 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_checkpoint_catalog",
+    srcs = [
+        "prismaquant/pact_checkpoint_catalog.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "experiments/kda_kernel_mode_receipt",
     srcs = [
         "experiments/kda_kernel_mode_receipt.py",
@@ -8922,6 +8935,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_jobs",
         ":prismaquant/pact_campaign_offload",
+        ":prismaquant/pact_campaign_package",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_probe",
         ":prismaquant/pact_campaign_receipt",
@@ -18933,6 +18947,29 @@ pq_py_library(
     name = "prismaquant/tessera_menu_modes",
     srcs = [
         "prismaquant/tessera_menu_modes.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_campaign_package",
+    srcs = [
+        "prismaquant/pact_campaign_package.py",
+    ],
+    data = [
+        "README.md",
+        "prismaquant/README.md",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/pact_campaign_io",
+        ":prismaquant/pact_campaign_offload",
+        ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_campaign_report",
+        ":prismaquant/pact_checkpoint_catalog",
+        ":prismaquant/source_read_plan",
+        ":prismaquant/tessera_formats",
+        "@pq_pip//tessera_quant",
     ],
 )
 

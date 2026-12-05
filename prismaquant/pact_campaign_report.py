@@ -365,3 +365,34 @@ def compare_variant_frontiers(variant_reports, base):
                for source in variants}
     return dict(schema="prismaquant.pact_campaign.variant_frontier_comparison.v1", stage0_2=shared,
                 variants=variants, matched_resident_budgets=budgets)
+
+
+def catalog_frontier(base, refs):
+    """Open a complete, already replayed single-card frontier and its physical menu."""
+    priced = read_pin(base, refs["prices"])
+    report = read_pin(base, refs["summary"])
+    root = pin(base, refs["summary"]).path.parent
+    track, = report["tracks"].values()
+    case = track["cases"][refs["case"]]
+    frontier = read_pin(root, case["frontier"])
+    schedule = read_pin(root, track["schedule"])
+    require(report.get("prices_sha256") == refs["prices"]["sha256"] and report["inputs"] == priced["inputs"]
+            and frontier["receipt_sha256"] == priced["inputs"]["receipt"]["sha256"]
+            and report["scope_digest"] == priced["scope_digest"] == frontier["scope_digest"] == schedule["scope_digest"]
+            and priced["schedule"]["sha256"] == track["schedule"]["sha256"] == frontier["schedule_sha256"],
+            "catalog frontier and prices have different provenance")
+    require(frontier["goal"] == "frontier" and frontier["complete"] is True and frontier["status"] == "complete"
+            and frontier["points"] and all(value is None for value in frontier["caps"].values()),
+            "catalog requires a complete, unconstrained Stage 3 frontier")
+    require(len(frontier["points"]) == len(case["points"]), "catalog frontier replay roster differs")
+    for point in frontier["points"]:
+        proof = read_pin(root, case["points"][point["point_id"]])
+        require(proof["verdict"] == "pass" and proof["point_id"] == point["point_id"]
+                and proof["frontier_sha256"] == case["frontier"]["sha256"]
+                and proof["replay_assignment_sha256"] == point["assignment_sha256"] == codec.sha256(point["assignment"])
+                and proof["manifest_wire_delta_bytes"] == 0 and proof["wire_bytes"] == point["wire_bytes"]
+                and proof["census_resident_delta_bytes"] == [0]
+                and proof["resident_by_rank"] == point["resident_by_rank"],
+                "catalog frontier point lacks a matching single-card replay")
+    require(track["allowed_formats"] == priced["allowed_formats"], "catalog edition formats differ")
+    return priced, schedule, frontier, _shared_catalog_pins(priced)

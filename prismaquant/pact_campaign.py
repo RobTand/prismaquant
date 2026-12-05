@@ -83,7 +83,7 @@ def main(argv=None):
     parser.add_argument("stage", choices=("wire-shard", "capture-routes", "capture-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
                                           "export-plan", "export-arm", "body-source", "arm-view", "price", "report",
-                                          "solve", "select", "replay", "compare-variants"))
+                                          "solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
@@ -130,6 +130,9 @@ def main(argv=None):
             elif args.stage == "compare-variants":
                 comparison = compare_variant_frontiers(spec["variants"], base)
                 write(staged, "variant_frontier_comparison.json", codec.encoded(comparison))
+            elif args.stage == "package":
+                from .pact_campaign_package import package_campaign
+                package_campaign(spec, base, staged)
             elif args.stage == "price":
                 price(spec, base, staged)
             elif args.stage == "export-arm":

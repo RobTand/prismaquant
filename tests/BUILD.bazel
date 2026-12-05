@@ -3371,6 +3371,27 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_pact_checkpoint_catalog",
+    path = "tests/test_pact_checkpoint_catalog.py",
+    library = ":test_pact_checkpoint_catalog_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_measure",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_overlay_cache_refusal_1129",
     path = "tests/test_overlay_cache_refusal_1129.py",
     library = ":test_overlay_cache_refusal_1129_lib",
@@ -44470,6 +44491,26 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pact_checkpoint_catalog_lib",
+    srcs = [
+        "test_pact_checkpoint_catalog.py",
+    ],
+    data = [
+        "//:README.md",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_checkpoint_catalog",
+        "@pq_pip//numpy",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+    ],
 )
 
 pq_py_test(

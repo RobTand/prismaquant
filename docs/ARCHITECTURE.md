@@ -26006,6 +26006,84 @@ in each other edition that fits its resident byte budget on every rank.
 Ties favor lower workload latency, then point ID. The exact deltas are target
 minus source, as rational strings.
 
+**PACT checkpoint catalog (#5869).** Run
+`python -m prismaquant.pact_campaign package SPEC OUT` after the Stage 3 reports.
+Give `variants` two entries, `blackwell` and `universal`. Each entry supplies
+the pinned `prices` and `summary` files and the name of a complete,
+unconstrained `case`. Both reports must use the same text-only TP1 census
+and Stage 0–2 inputs. Universal retains the Tessera-8 and Tessera-16 choices.
+The packager uses the existing replay proofs. Publication still requires the
+independent served validation and serving admission checks.
+
+Give `exports` a list of `checkpoint` directories and pinned `binding` files
+from `export-arm`. Together they must cover all measured block choices.
+Each pin contains `path` and `sha256`. Paths are relative to `SPEC`.
+Give `assets` a map from loader filenames to pins for the tokenizer and other
+model loader files. Give `optional_resident_bytes` the measured `vision` and
+`mtp` increments above the text-only census. Set an absent head's cost to
+zero. Count extra device storage that the enabled head needs in its increment.
+Give `flagship` the name of the tier to publish as `main`.
+The optional decimal `epsilon` defaults to `0.0005` B2 loss.
+
+The packager writes one deterministic safetensors file for each block and
+format. The output head uses an independent `lm-head-<format>.safetensors`
+file. The fixed base, vision and MTP each use dedicated files. The PLE files
+keep their input names and bytes and charge zero GPU resident bytes.
+The 70–90% card windows use the approved decimal GB steps. The grid clips
+at the first feasible and first minimum-loss point, deduplicates assignments,
+and prunes gains below epsilon. The card aliases use the best retained
+checkpoint within the low, midpoint and high budgets of each clipped window.
+Blackwell card aliases have no edition
+prefix. Universal aliases start with `universal-`. Vision adds `-vl` and MTP
+adds `-mtp` to a revision name. Whole-model bpp uses the source parameter
+count. Disk bytes count the selected safetensors files, including headers.
+
+`OUT/catalog` has all shard variants and the pinned metadata.
+`OUT/main` has only the flagship shards, loader metadata and assets, the
+README, and the two selection documents. Each tier directory has only its
+selected shards, loader metadata and assets. `OUT/upload-plan.json` lists the
+exact files to put on each Hugging Face revision. Dereference the staged links
+when uploading. Use each file list as a complete revision tree.
+Serve a named tier with `vllm serve REPO --revision TIER` on its admitted
+runtime. Use the serving command to configure speculative decoding for an MTP
+tier. The configuration and weight index omit the inactive optional weights.
+
+Run `python -m prismaquant.pact_checkpoint_catalog OUT select --budget 20
+--edition blackwell --kv-reserve 1 --output CHECKPOINT` to make a local
+checkpoint with symlinks. `--vision` and `--mtp` include those weights.
+Run `python -m prismaquant.pact_checkpoint_catalog OUT diff BEFORE AFTER`
+to read the added, removed and reused shard names and the disk byte delta.
+
+The Tessera pull integration uses these JSON schemas. All sizes are bytes.
+SHA-256 fields are lowercase hex digests of the exact file bytes.
+
+| Catalog path | Schema | Fields |
+|---|---|---|
+| `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v1` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `stage0_2` input digests, `flagship` tier name, and `tiers`. Each tier records `edition`, `vision`, `mtp`, `budget_bytes`, `resident_bytes`, `kv_headroom_bytes`, `disk_bytes`, `loss_ticks`, `payload_bpp`, `whole_model_resident_bpp` and `whole_model_disk_bpp`. |
+| `sensitivity.json` | `prismaquant.pact_checkpoint_catalog.sensitivity.v1` | `blocks` maps block IDs and formats to `[shard, wire_bytes, standalone_resident_bytes, loss_ticks]`. `shards` and `assets` map filenames to `{bytes, sha256}`. `components` maps `base`, `ple`, `vision` and `mtp` to `{shards, resident_bytes}`. The file gives `loss_scale`, `quantizable_params`, `total_unique_params` and `frontiers`. |
+| `manifests/serving.json` | `prismaquant.pact_checkpoint_catalog.serving.v1` | Common `config`, `quantization` and `manifest` templates. `shards` maps filenames to `{tensors, payload_bytes, passthrough_bytes, modules, groups}`. This larger file is necessary only to build a custom loader view. |
+
+Each edition's frontier is an array of
+`[resident_bytes, loss_ticks, format_indices_hex]`, ordered by increasing
+resident bytes and decreasing loss. Decode the hex as one unsigned byte per
+lexically sorted block. Each byte indexes that block's lexically sorted
+formats. The complete Stage 3 frontier yields an exact budget optimum.
+The resident projection keeps storage charges from the replay, including
+shared storage. Standalone block resident bytes include any shared storage
+used by that block. Do not sum them to recover the total.
+
+For `tessera pull`, resolve `catalog` to an immutable Hub commit before the
+first download. Verify the index and metadata against that commit and the
+two SHA-256 pins. Subtract the KV reserve and optional head costs from the
+budget. Binary-search the edition's resident column for the last fitting
+point. Fetch its shards, the selected component shards, and the loader assets
+with `huggingface_hub.hf_hub_download` at that commit. Verify each size and
+digest before symlinking from the Hub blob cache. Merge the selected shard
+recipes into `config.json`, `model.safetensors.index.json` and
+`tessera_serving_manifest.json`. Use Tessera's producer functions
+`checkpoint_quant_method` and `summarize_modules` for this step.
+Publish the directory after all files pass verification.
+
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
 Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.
