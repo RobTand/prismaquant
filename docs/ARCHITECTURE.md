@@ -25906,6 +25906,9 @@ If both fields declare the output head, they must use the same alias and format.
 Tessera maps the selected tensor to a `ParallelLMHead` in the construction census.
 The planner uses the producer's dense admission and vocabulary geometry checks
 for BF16, FP8, and NVFP4 at the requested TP degree.
+An image-bound head export writes one Tessera partition and merges it into
+the checkpoint. This supplies the serving image to Tessera's head admission
+check and binds the image in the export receipt.
 Head campaigns use canonical candidate names for the exact control across
 variable blocks and fixed Tessera frames. The plan checks whether mixed
 family counts can fit both a blocked and an alternating placement. For each

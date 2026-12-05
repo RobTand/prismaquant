@@ -220,11 +220,12 @@ def export_arm(spec, base, output):
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import measured_environment
     from .pact_campaign_io import qualified_image
-    from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
     plan = read_pin(base,spec["plan_inputs"])
     measured_environment(plan, spec, "serving")
-    require_pinned_tessera_runtime()
+    runtime_pin = load_tessera_serving_runtime_pin()
+    require_pinned_tessera_runtime(runtime_pin)
     if plan.get("environment"):
         qualified_image(plan, spec["image"])
     table = read_pin(base,spec["catalog"])
@@ -238,6 +239,8 @@ def export_arm(spec, base, output):
     require(hessian.sha256 == table["hessian_reference"]["sha256"] == file_sha256hex(hessian.path), "different fit capture")
     source = Path(spec["body_source"] if plan["shared_files"] else plan["model"])
     plan_path = output / ("body-plan.json" if plan["shared_files"] else "plan.json")
+    checkpoint = output / "checkpoint"
+    head_image = spec.get("image") if plan.get("output_head_tensor") else None
     cache_path = Path(spec["source_digest_cache"])
     cache_path.mkdir(exist_ok=True, parents=True)
     source_cache = SourceDigestCache(cache_path,source=source)
@@ -273,15 +276,22 @@ def export_arm(spec, base, output):
                 require(identity["unit"] not in units, "repeated producer unit")
                 units[identity["unit"]] = dict(file=target,blob_sha256=row["blob_sha256"],blob_bytes=row["blob_bytes"],identity=identity)
         manifest = write(directory,"manifest.json",codec.encoded(dict(schema=CACHE_SCHEMA,source=source_id,units=units)))
-        cmd = [sys.executable,"-m","tessera.export_serving",str(source),str(output/"checkpoint"),"--plan-json",str(plan_path),
+        destination = directory / "part" if head_image else checkpoint
+        cmd = [sys.executable,"-m","tessera.export_serving",str(source),str(destination),"--plan-json",str(plan_path),
                "--device","cpu","--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian.path),
                "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path),"--cached-intake-threads","1"]
+        if head_image:
+            cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image,
+                        "--fit-tp-size", str(plan["tensor_parallel"])))
         if ref := table["input_scales"]:
             scales = pin(base,ref)
             require(file_sha256hex(scales.path) == scales.sha256,"export input scales differ")
             cmd.extend(("--input-scales",str(scales.path)))
-        subprocess.run(cmd,check=True)
-    checkpoint = output / "checkpoint"
+        subprocess.run(cmd, check=True, env=os.environ | {"TESSERA_GIT": runtime_pin.producer_commit})
+        if head_image:
+            from tessera.serving_parts import merge_serving_parts
+
+            merge_serving_parts([destination], checkpoint, source, move=True, source_digest_cache=source_cache)
     configs = [campaign_json((p/"config.json").read_bytes()) for p in (source, checkpoint)]
     for config in configs:
         config.pop("quantization_config", None)
