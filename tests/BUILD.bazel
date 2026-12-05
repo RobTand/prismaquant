@@ -26168,7 +26168,6 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/footprint",
         "//:prismaquant/pipeline",
         ":test_run_pipeline_additivity_identity_audit_lib",
         ":test_run_pipeline_prepriced_override_lib",
@@ -47392,6 +47391,7 @@ pq_py_library(
         "//:prismaquant/digests",
         "//:prismaquant/export_native_compressed",
         "@pq_pip//pytest",
+        "@pq_pip//torch",
     ],
 )
 

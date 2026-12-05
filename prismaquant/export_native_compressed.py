@@ -80,7 +80,7 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 import torch
 import torch.nn as nn
-from .digests import DIRECT_ASCII_LAX, DIRECT_ASCII_SPACED_LAX, INSERTION_ASCII_INDENT2_LAX
+from .digests import DIRECT_ASCII_SPACED_LAX, INSERTION_ASCII_INDENT2_LAX
 from .cost_stage_checkpoint import atomic_write_bytes, unique_temp_suffix
 from safetensors.torch import save_file
 
@@ -110,12 +110,13 @@ from .layer_streaming import _build_source_dtype_map
 from .layer_config import (
     canonicalize_assignment as _canonicalize_assignment,
     canonicalize_format,
+    layer_config_entries,
     read_layer_config_json,
 )
 from .layer_config import (
     layer_config_metadata as _layer_config_metadata,
 )
-from .schemas import refuse_retired_codebook_format, validate_layer_config_payload
+from .schemas import refuse_retired_codebook_format
 from .export_output_safety import (
     prepare_fresh_export_directory,
     transactional_export_directory,
@@ -202,6 +203,8 @@ def _activation_index_fingerprint(index, cache_dir: Path) -> dict[str, object]:
     changing the activation cache or pointing at a different cache dir
     invalidates stale layer_NNN.pt files without reading tensor bytes.
     """
+    from .digests import DIRECT_ASCII_LAX
+
     paths = getattr(index, "_paths", {})
     rows = []
     for name, path in sorted(paths.items()):
@@ -283,7 +286,8 @@ def _production_cache_fingerprint(
     activation-scale summary so a stale export cache cannot be reused across
     production-cache changes.
     """
-    from prismaquant.digests import DIRECT_ASCII_LAX_DEFAULT_STR
+    from .digests import DIRECT_ASCII_LAX, DIRECT_ASCII_LAX_DEFAULT_STR, bytes_sha256hex
+    from .tensor_digests import tensor_payload_buffer
 
     weights = getattr(cache, "weights", {}) or {}
     cache_dir = getattr(cache, "cache_dir", None)
@@ -291,8 +295,9 @@ def _production_cache_fingerprint(
     for key in sorted(set(expected_keys)):
         value = weights.get(key)
         if isinstance(value, torch.Tensor):
-            rows.append([key[0], key[1], "tensor",
-                         list(value.shape), str(value.dtype)])
+            digest = bytes_sha256hex(tensor_payload_buffer(value.detach().cpu().contiguous()))
+            rows.append([key[0], key[1], "tensor", list(value.shape), str(value.dtype),
+                         digest])
             continue
         if value is None:
             rows.append([key[0], key[1], "missing"])
@@ -2410,14 +2415,18 @@ def materialize_tensors_streaming(
         hist[("head", fmt)] += 1
 
     if layer_range is None:
+        embedding = getattr(model, "get_input_embeddings", lambda: None)()
+        if embedding is None:
+            embedding = getattr(base_model, "embed_tokens", None)
+        if embedding is not None and not any(
+            f"{owner}.weight" in out for owner, module in model.named_modules(remove_duplicate=False)
+            if module is embedding
+        ):
+            raise ValueError("Model did not emit its input embedding weight")
         tied = config_declares_tied_embeddings(getattr(model, "config", None))
         for name, (key, fmt) in resident_linears.items():
-            if (tied and fmt == "BF16" and is_lm_head_name(key, profile)
+            if (embedding is not None and tied and fmt == "BF16" and is_lm_head_name(key, profile)
                     and f"{name}.weight" not in out):
-                embedding = model.get_input_embeddings()
-                if not any(f"{owner}.weight" in out for owner, module in model.named_modules()
-                           if module is embedding):
-                    raise ValueError(f"Tied output head {name} did not emit its input embedding weight")
                 continue
             suffixes = ["weight_packed" if fmt in {"NVFP4", "MXFP4"} else "weight"]
             if fmt != "BF16":
@@ -2787,7 +2796,8 @@ def materialize_tensors_streaming(
                 if not is_bf16:
                     if not _ALLOW_PACKED_EXPERT_RTN:
                         cached_3d = _read_cached_packed_expert(
-                            full, fmt, device=device, cache=active_cache)
+                            full, fmt, device=device, cache=active_cache,
+                            expected_shape=packed_param_src.shape)
                         if cached_3d is not None and active_cache is not None:
                             # The transient inline render is read exactly once
                             # per packed param — drop the CPU fp32 entry now
@@ -4161,6 +4171,8 @@ def _export_resume_fingerprint(
 
     fp_state = _render_lever_provenance()
     fp_state["layer_payload"] = "tensors_hist_do_no_harm_source_precision_v3"
+    from .digests import DIRECT_ASCII_LAX
+
     fp_state["input_global_scales_sha256"] = DIRECT_ASCII_LAX.sha256(_INPUT_GLOBAL_SCALES or {})
     fp_state["assignment_hash"] = DIRECT_ASCII_SPACED_LAX.sha256(assignment)[:16]
     fp_state["source_identity"] = build_source_checkpoint_identity(
@@ -4653,8 +4665,8 @@ def _main_impl(argv: Sequence[str] | None = None):
         ap.error("--layer-config is required unless --perturbed-x-dir is supplied")
 
     raw_recipe = read_layer_config_json(args.layer_config)
-    validate_layer_config_payload(raw_recipe, args.layer_config)
-    _native_head_key(raw_recipe, profile)
+    entries = layer_config_entries(raw_recipe, where=args.layer_config)
+    _native_head_key(entries, profile)
     from .research_cost_acceptance import enforce_research_export_acknowledgement
     enforce_research_export_acknowledgement(
         raw_recipe,
@@ -4700,7 +4712,7 @@ def _main_impl(argv: Sequence[str] | None = None):
 
     multimodal = profile.requires_multimodal_skeleton()
     model = _native_export_skeleton(args.model, multimodal=multimodal)
-    assignment = _canonicalize_assignment(raw_recipe, profile)
+    assignment = _canonicalize_assignment(entries, profile)
     sidecar_shapes = {}
     structural_passthrough = assignment_structure(
         args.model, model, profile, assignment, sidecar_shapes=sidecar_shapes,
@@ -5477,6 +5489,8 @@ def _apply_visual_recipe_quant(
     from .streaming_skeleton import visual_recipe_prefixes
 
     prefixes = visual_recipe_prefixes(profile)
+    expected = {owner: shape for owner, shape in (sidecar_shapes or {}).items()
+                if owner.startswith(prefixes)}
     out: dict[str, torch.Tensor] = {}
     touched = 0
     for key, tensor in src_extra.items():
@@ -5488,6 +5502,9 @@ def _apply_visual_recipe_quant(
             continue
         base = key[:-len(".weight")]
         owner = recipe_owner_name(base, profile)
+        shape = expected.pop(owner, tensor.shape)
+        if tensor.shape != shape:
+            raise ValueError(f"Visual Linear {owner} source shape {tuple(tensor.shape)} != {shape}")
         fmt = assignment.get(owner, assignment.get(base))
         if fmt is not None:
             fmt = _native_render_codec.canonical_export_format(fmt)
@@ -5495,8 +5512,7 @@ def _apply_visual_recipe_quant(
             out[key] = tensor
             continue
         compressed = _pack_production_cached_2d(
-            owner, fmt, device=device,
-            expected_shape=(sidecar_shapes or {}).get(owner, tensor.shape),
+            owner, fmt, device=device, expected_shape=shape,
         )
         if compressed is None and _PRODUCTION_WEIGHT_CACHE is not None:
             raise RuntimeError(f"Visual Linear {owner} @ {fmt} has no production-cache render")
@@ -5518,6 +5534,8 @@ def _apply_visual_recipe_quant(
         for suffix, t in compressed.items():
             out[f"{base}.{suffix}"] = t.cpu()
         touched += 1
+    if expected:
+        raise ValueError(f"Missing visual source weights for {sorted(expected)}")
     if touched:
         print(f"[export-stream] quantized {touched} visual Linear(s) "
               f"from recipe", flush=True)

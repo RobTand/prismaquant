@@ -1724,10 +1724,18 @@ PY
       --output-summary "${WORK_DIR}/artifacts/validated_frontier_selection.json" \
       2>&1 | tee "${WORK_DIR}/logs/validated_frontier_select.log"
 
-    python3 -m prismaquant.pipeline --assignment-kl "$VALIDATION_JSON" \
-      --assignment-path "${WORK_DIR}/artifacts/layer_config.json" \
-      --measurement-cache "$PROD_CACHE_RAW" \
-      --assignment-kl-mode bind --stage-settings "$STAGE_SETTINGS_PATH" >/dev/null
+    if [[ "$VALIDATED_FRONTIER_KL_SCOPE" == "full_sequence" ]]; then
+      FRONTIER_DRAW_DIGEST="$(python3 -m prismaquant.pipeline --calibration-hash \
+        "$MODEL_PATH" "$VALIDATED_FRONTIER_DATASET" "$VALIDATED_FRONTIER_NSAMPLES" \
+        "$VALIDATED_FRONTIER_SEQLEN" 42 --calibration-repeats "$VALIDATED_FRONTIER_CALIB_REPEATS" \
+        --calibration-skip-first "$VALIDATED_FRONTIER_CALIB_SKIP_FIRST")"
+      python3 -m prismaquant.pipeline --assignment-kl "$VALIDATION_JSON" \
+        --assignment-path "${WORK_DIR}/artifacts/layer_config.json" \
+        --measurement-cache "$PROD_CACHE_RAW" --measurement-cache-dir "$PROD_CACHE_DIR" \
+        --draw-digest "$FRONTIER_DRAW_DIGEST" \
+        --assignment-kl-mode bind --stage-settings "$STAGE_SETTINGS_PATH" >/dev/null
+      test -s "$VALIDATION_JSON.settings.json"
+    fi
 
     if [[ "$PRODUCTION_RECACHE" != "0" && "$PRODUCTION_RECACHE" != "false" && "$PRODUCTION_RECACHE" != "False" ]]; then
       SELECTED_DIGEST="$(python3 - "${WORK_DIR}/artifacts/layer_config.json" <<'PY'
@@ -1898,6 +1906,7 @@ if [[ "$COST_MODE" == "aura" && "$AURA_ADDITIVITY_GATE" != "0" \
     python3 -m prismaquant.pipeline --assignment-kl "$1" \
       --assignment-kl-mode "$2" --draw-digest "$AURA_DRAW_DIGEST" \
       --measurement-cache "$PRODUCTION_RENDER_COST_CACHE_PATH" \
+      --measurement-cache-dir "$PRODUCTION_RENDER_COST_CACHE_DIR" \
       --assignment-path "${WORK_DIR}/artifacts/layer_config.json" \
       --stage-settings "$STAGE_SETTINGS_PATH"
   }
@@ -1933,8 +1942,10 @@ if [[ "$COST_MODE" == "aura" && "$AURA_ADDITIVITY_GATE" != "0" \
         --dtype bf16 --device "$DEVICE" \
         --output "$AURA_ADDITIVITY_KL_JSON" \
         2>&1 | tee "${WORK_DIR}/logs/aura_additivity_kl.log"; then
-      read -r AURA_MEASURED_KL AURA_MEASURED_KL_STDERR <<<"$(aura_assignment_kl "$AURA_ADDITIVITY_KL_JSON" bind)"
-      [[ -n "$AURA_MEASURED_KL" ]] && AURA_MEASURED_SOURCE="aura_additivity_kl.json"
+      if AURA_KL_VALUES="$(aura_assignment_kl "$AURA_ADDITIVITY_KL_JSON" bind)"; then
+        read -r AURA_MEASURED_KL AURA_MEASURED_KL_STDERR <<<"$AURA_KL_VALUES"
+        AURA_MEASURED_SOURCE="aura_additivity_kl.json"
+      fi
     fi
   fi
   if [[ -n "$AURA_MEASURED_KL" ]]; then

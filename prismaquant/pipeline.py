@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from prismaquant.digests import (
-    DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, bytes_sha256hex, file_sha256hex)
+    DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex)
 from prismaquant.source_read_plan import read_safetensors_header
 from prismaquant.output_head import parse_allow_pinned
 
@@ -476,19 +476,27 @@ def _calibration_tokenizer(model: str):
         model, trust_remote_code=True, local_files_only=Path(model).exists())
 
 
-def calibration_draw_digest(model: str, source: str, samples: int, seqlen: int, seed: int) -> str:
-    from prismaquant.calibration_data import load_calibration
+def calibration_draw_digest(
+    model: str, source: str, samples: int, seqlen: int, seed: int, *,
+    repeats: int = 1, skip_first: int = 0,
+) -> str:
+    from prismaquant.calibration_data import (
+        CalibrationRequest, load_validation_calibration, validation_calibration_provenance,
+    )
     from prismaquant.perturbed_x_cache import calibration_data_hash
 
     tokenizer = _calibration_tokenizer(model)
+    request = CalibrationRequest(source, samples, seqlen, repeats, seed, skip_first, "train", 997)
     with redirect_stdout(sys.stderr):
-        ids = load_calibration(tokenizer, source, samples, seqlen, calib_seed=seed)
-    return calibration_data_hash(ids)
+        draw = load_validation_calibration(tokenizer, request)
+    return validation_calibration_provenance(
+        [calibration_data_hash(ids) for ids in draw.selection_repeats])["calib_hash"]
 
 
 def assignment_kl_measurement(
     record_path: str | Path, assignment_path: str | Path, document: Mapping[str, Any],
-    *, draw_digest: str | None, cache_path: str | Path, record: bool = False,
+    *, draw_digest: str | None, cache_path: str | Path,
+    cache_dir_override: str | Path | None = None, record: bool = False,
 ) -> tuple[float, float] | None:
     """Read a measurement bound to the current assignment, draw, and render cache."""
     path = Path(record_path)
@@ -507,33 +515,28 @@ def assignment_kl_measurement(
     if measured_draw != draw_digest:
         return None
 
+    from prismaquant.file_identity import read_production_cache_index
     from prismaquant.footprint import assignment_serialization_sha256
-    from prismaquant.file_identity import file_stat_signature
-    from prismaquant.layer_config import canonicalize_assignment, layer_config_entries, layer_config_metadata
+    from prismaquant.layer_config import (
+        canonicalize_assignment, layer_config_entries, layer_config_metadata,
+        verified_resolved_assignment_payload,
+    )
     from prismaquant.model_profiles import profile_from_config
     from prismaquant.output_head import assignment_profile_pins, checkpoint_config
     from prismaquant.recipe_names import recipe_owner_name
+    from prismaquant.streamed_model_identity import build_source_model_binding, validate_source_model_binding
 
     assignment_bytes = Path(assignment_path).read_bytes()
     assignment_payload = json.loads(assignment_bytes)
     entries = layer_config_entries(assignment_payload, where=str(assignment_path))
     results = payload.get("results", [])
-    cache_receipt = payload.get("production_cache")
-    if not isinstance(results, list) or not isinstance(cache_receipt, Mapping):
-        return None
-    cache_sha256 = file_sha256hex(cache_path)
-    if cache_receipt.get("sha256") != cache_sha256:
-        return None
-    backing_files = cache_receipt.get("backing_files")
-    if not isinstance(backing_files, Mapping) or any(
-        list(file_stat_signature(Path(name).stat())) != identity for name, identity in backing_files.items()
-    ):
+    if not isinstance(results, list):
         return None
     projection, missing = _stage_request_projection("assignment-kl", document, overrides={
         "ASSIGNMENT_DIGEST": bytes_sha256hex(assignment_bytes),
         "DRAW_DIGEST": draw_digest,
         "MEASUREMENT_DIGEST": bytes_sha256hex(record_bytes),
-        "MEASUREMENT_CACHE_DIGEST": cache_sha256,
+        "MEASUREMENT_CACHE_DIGEST": "",
     })
     if missing:
         raise ValueError(f"assignment KL binding lacks settings: {missing}")
@@ -547,26 +550,57 @@ def assignment_kl_measurement(
     pins = {recipe_owner_name(name, profile) for name in assignment_profile_pins(
         explicit_ignore, profile, layer_config_metadata(assignment_payload), allow_pinned=projection["ALLOW_PINNED"],
     )}
-    rows = [row for row in results if isinstance(row, Mapping)
-            and row.get("assignment_sha256") == assignment_digest and isinstance(row.get("profile_pins"), list)
-            and {recipe_owner_name(name, profile) for name in row["profile_pins"]} == pins]
-    if not rows:
-        return None
-    kl, stderr = rows[0].get("kl_mean"), rows[0].get("kl_stderr", 0.0)
-    if any(isinstance(value, bool) or not isinstance(value, (int, float))
-           or not math.isfinite(value) or value < 0 for value in (kl, stderr)):
-        return None
     manifest = Path(str(path) + ".settings.json")
     previous = _load_stage_manifest(manifest).get("stages", {}).get("assignment-kl") if manifest.is_file() else None
-    if record:
-        if previous and previous.get("MEASUREMENT_DIGEST") == projection["MEASUREMENT_DIGEST"]:
-            if previous != projection:
-                return None
-        else:
+    for row in results:
+        evidence = row.get("measurement_inputs") if isinstance(row, Mapping) else None
+        if not isinstance(evidence, Mapping) or evidence.get("draw_digest") != draw_digest:
+            continue
+        cache_sha256 = evidence.get("cache_sha256")
+        if not isinstance(cache_sha256, str) or len(cache_sha256) != 64:
+            continue
+        projection["MEASUREMENT_CACHE_DIGEST"] = cache_sha256
+        if previous != projection and (
+            not record or previous and previous.get("MEASUREMENT_DIGEST") == projection["MEASUREMENT_DIGEST"]
+        ):
+            continue
+        try:
+            resolved = verified_resolved_assignment_payload(row)
+            request = canonicalize_assignment(resolved["assignment"], profile)
+            effective = canonicalize_assignment(resolved.get("effective_assignment", request), profile)
+            request_digest = assignment_serialization_sha256(request)
+            effective_digest = assignment_serialization_sha256(effective)
+            if (request_digest != resolved.get("assignment_sha256")
+                    or request_digest != row.get("assignment_sha256")
+                    or effective_digest != resolved.get("effective_assignment_sha256")
+                    or assignment_digest not in (request_digest, effective_digest)
+                    or request.keys() != effective.keys()
+                    or any(effective[name] not in ("BF16", fmt) for name, fmt in request.items())
+                    or "profile_pins" not in resolved
+                    or {recipe_owner_name(name, profile) for name in assignment_profile_pins(
+                        None, profile, resolved)} != pins):
+                continue
+            cache, _ = read_production_cache_index(
+                cache_path, file_digest_sha256hex, expected_sha256=cache_sha256)
+            source = validate_source_model_binding(evidence.get("source_binding"))
+            cache.require_source_binding(source, where="assignment KL binding")
+            cache.bind_recipe_names(profile)
+            if cache_dir_override is not None:
+                cache.relocate(cache_dir_override)
+            if cache.assignment_file_digests(effective, {}) != evidence.get("render_files"):
+                continue
+            if build_source_model_binding(model, dtype=source["effective_dtype"]) != source:
+                continue
+        except (AttributeError, OSError, KeyError, TypeError, ValueError, RuntimeError):
+            continue
+        kl, stderr = row.get("kl_mean"), row.get("kl_stderr", 0.0)
+        if any(isinstance(value, bool) or not isinstance(value, (int, float))
+               or not math.isfinite(value) or value < 0 for value in (kl, stderr)):
+            continue
+        if record and previous != projection:
             _record_stage_settings(manifest, "assignment-kl", projection)
-    elif previous != projection:
-        return None
-    return float(kl), float(stderr)
+        return float(kl), float(stderr)
+    return None
 
 
 def frontier_request_digest(base: str | Path, candidate: str | Path, corpus: str | Path) -> str:
@@ -1863,8 +1897,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--assignment-kl")
     ap.add_argument("--assignment-path")
     ap.add_argument("--measurement-cache")
+    ap.add_argument("--measurement-cache-dir")
     ap.add_argument("--assignment-kl-mode", choices=("bind", "reuse"), default="reuse")
     ap.add_argument("--draw-digest")
+    ap.add_argument("--calibration-repeats", type=int, default=1)
+    ap.add_argument("--calibration-skip-first", type=int, default=0)
     ap.add_argument("--held-out-calibration-skip", action="store_true")
     ap.add_argument("--calibration-draw", nargs=3, type=int, action="append", default=[])
     ap.add_argument("--stage-settings", metavar="PATH", default=None,
@@ -1875,21 +1912,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.calibration_hash:
         model, source, samples, seqlen, seed = args.calibration_hash
-        print(calibration_draw_digest(model, source, int(samples), int(seqlen), int(seed)))
+        print(calibration_draw_digest(
+            model, source, int(samples), int(seqlen), int(seed),
+            repeats=args.calibration_repeats, skip_first=args.calibration_skip_first))
         return 0
 
     if args.assignment_kl:
+        bind = args.assignment_kl_mode == "bind"
         try:
             document = json.loads(Path(args.stage_settings).read_text())
             measured = assignment_kl_measurement(
                 args.assignment_kl, args.assignment_path, document,
                 draw_digest=args.draw_digest, cache_path=args.measurement_cache,
-                record=args.assignment_kl_mode == "bind")
+                cache_dir_override=args.measurement_cache_dir, record=bind)
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            print(f"[pipeline] additivity measurement has no matching binding: {exc}", file=sys.stderr)
-            return 0
+            print(f"[pipeline] KL measurement has no matching binding: {exc}", file=sys.stderr)
+            return int(bind)
         if measured is not None:
             print(*measured)
+        elif bind:
+            print("[pipeline] No KL row matches the assignment, draw, source and cache. Remeasure KL.",
+                  file=sys.stderr)
+            return 1
         return 0
 
     if args.held_out_calibration_skip:

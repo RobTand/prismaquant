@@ -89,8 +89,8 @@ from prismaquant.source_prefetch import (
     _available_memory_bytes,
     prefetch_safetensors_checkpoint,
 )
-from .digests import DIRECT_UTF8_STRICT, file_digest_sha256hex, text_sha256hex
-from .file_identity import file_stat_signature
+from .digests import DIRECT_UTF8_STRICT, file_digest_sha256hex
+from .file_identity import file_stat_signature, read_production_cache_index
 
 
 def _load_probe_stats(path: str | Path, *, calib_hashes_out: set | None = None) -> dict:
@@ -142,7 +142,7 @@ def _canonical_assignment(entries, path, base, profile, spellings):
 
 
 def _resolved_quantizable_population(payload, assignment, *, where):
-    metadata = layer_config_metadata(payload) or payload
+    metadata = dict(payload) | layer_config_metadata(payload)
     population = metadata.get("quantizable_population")
     if population is not None and metadata.get("assignment_sha256") != (
         assignment_serialization_sha256(assignment)
@@ -160,7 +160,7 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *
     entries = _assignment_entries(payload, path)
     budget = whole_artifact_budget_from_assignment_payload(payload, where=where, assignment=entries)
     assignment = _canonical_assignment(entries, path, base_assignment, profile, spellings)
-    population = _resolved_quantizable_population(payload, entries, where=where)
+    population = _resolved_quantizable_population(payload, assignment, where=where)
     digest = assignment_serialization_sha256(assignment)
     resolved = {"schema": RESOLVED_ASSIGNMENT_SCHEMA, "source_path": path,
                 "assignment": dict(sorted(assignment.items())), "assignment_sha256": digest}
@@ -492,17 +492,8 @@ def _git_provenance() -> dict[str, object]:
 
 
 def _calibration_provenance(calib_repeats: Sequence[torch.Tensor]) -> dict[str, object]:
-    repeat_hashes = [calibration_data_hash(ids) for ids in calib_repeats]
-    if not repeat_hashes:
-        combined = None
-    elif len(repeat_hashes) == 1:
-        combined = repeat_hashes[0]
-    else:
-        combined = text_sha256hex("\n".join(repeat_hashes))
-    return {
-        "calib_hash": combined,
-        "calib_repeat_hashes": repeat_hashes,
-    }
+    return calibration_data.validation_calibration_provenance(
+        [calibration_data_hash(ids) for ids in calib_repeats])
 
 
 def _upstream_calibration_hashes(payload: object) -> set[str]:
@@ -1343,6 +1334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         resolved["profile_pins"] = row["profile_pins"]
         if effective != assignment:
             resolved["effective_assignment"] = effective
+        resolved["effective_assignment_sha256"] = assignment_serialization_sha256(effective)
         row["resolved_assignment_payload_sha256"] = DIRECT_UTF8_STRICT.sha256(resolved)
         bpp_by_row[row_key] = _assignment_bpp_details(
             stats, effective, specs_by_name, profile=profile, head_formats=head_formats_by_row[row_key],
@@ -1355,13 +1347,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     assignments = effective_assignments
     native_source = source_model_decode_contract(args.model) is not None
     if args.production_weight_cache:
-        with Path(args.production_weight_cache).open("rb") as fh:
-            cache_stat = file_stat_signature(os.fstat(fh.fileno()))
-            cache_sha256 = file_digest_sha256hex(fh)
-            fh.seek(0)
-            production_cache = pickle.load(fh)
-            if cache_stat != file_stat_signature(os.fstat(fh.fileno())):
-                raise ValueError("Production cache changed while KL opened it")
+        production_cache, cache_sha256 = read_production_cache_index(
+            args.production_weight_cache, file_digest_sha256hex)
         expected_source_binding = build_source_model_binding(
             args.model, dtype=dtype, local_files_only=args.local_files_only,
         )
@@ -1666,12 +1653,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     flush=True,
                 )
 
-        cache_paths = set()
+        cache_files = {}
         if production_cache is not None:
+            for assignment, row in assignments:
+                row["measurement_inputs"] = {
+                    "draw_digest": calib_provenance["calib_hash"],
+                    "source_binding": expected_source_binding,
+                    "cache_sha256": cache_sha256,
+                    "render_files": production_cache.assignment_file_digests(assignment, cache_files),
+                }
             for assignment, _ in assignments:
-                files, _, _ = production_cache.assignment_file_paths(assignment, include_packed_experts=True)
-                cache_paths.update(files)
-        cache_files = {str(path): file_stat_signature(path.stat()) for path in sorted(cache_paths)}
+                production_cache.require_assignment_shapes(assignment, sidecar_shapes)
         if production_cache is not None and _strict_production_cache_enabled():
             # Fail-fast BEFORE any measurement: with the strict default
             # (M6), a cache missing required renders would otherwise abort
@@ -1679,7 +1671,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             # above, any REMAINING miss is a non-expert (or lazy-fill-disabled)
             # packed-expert gap — the hint distinguishes them.
             for _assignment, row in assignments:
-                production_cache.require_assignment_shapes(_assignment, sidecar_shapes)
                 _diag = _production_cache_assignment_diagnostics(
                     production_cache, _assignment)
                 if _diag and _diag.get("cache_miss_count"):
@@ -1872,7 +1863,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        if any(file_stat_signature(Path(path).stat()) != identity for path, identity in cache_files.items()):
+        if any(file_stat_signature(path.stat()) != signature
+               for path, (signature, _) in cache_files.items()):
             raise ValueError("Production cache backing files changed during KL")
         git = _git_provenance()
         out = {
@@ -1900,7 +1892,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "production_cache": {
                 "path": args.production_weight_cache,
                 "sha256": cache_sha256,
-                "backing_files": cache_files,
                 "cache_dir_override": args.production_cache_dir_override,
                 "lru_gb": float(args.production_cache_lru_gb),
                 "prefetch": args.production_cache_prefetch,

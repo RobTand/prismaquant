@@ -1,7 +1,7 @@
 import hashlib
 import json
 
-from prismaquant import digests, select_validated_frontier as selector
+from prismaquant import digests, layer_config, select_validated_frontier as selector
 from prismaquant.footprint import assignment_serialization_sha256
 from prismaquant.layer_config import RESOLVED_ASSIGNMENT_SCHEMA
 
@@ -34,7 +34,7 @@ def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypat
     owner_outputs = []
     hash_inputs = []
     real_text = digests.JsonProfile.text
-    real_hash = selector.text_sha256hex
+    real_hash = layer_config.text_sha256hex
 
     def record_text(self, value):
         text = real_text(self, value)
@@ -47,7 +47,7 @@ def test_resolved_assignment_payload_uses_direct_utf8_strict(tmp_path, monkeypat
         return real_hash(text)
 
     monkeypatch.setattr(digests.JsonProfile, "text", record_text)
-    monkeypatch.setattr(selector, "text_sha256hex", record_hash)
+    monkeypatch.setattr(layer_config, "text_sha256hex", record_hash)
     selector.main([
         "--validation-json", str(validation),
         "--mode", "best-kl",

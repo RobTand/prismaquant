@@ -107,6 +107,7 @@ from prismaquant.digests import (
     bytes_sha256hex,
     canonical_json,
     chunks_sha256hex,
+    file_digest_sha256hex,
     text_sha256hex,
 )
 from prismaquant.file_identity import file_stat_signature, _production_cache_files
@@ -1192,10 +1193,15 @@ class ProductionWeightCache:
         same cache key resolution as ``prefetch_assignment`` but intentionally
         does not call ``torch.load`` or create another rendered-weight cache.
         """
-        keys, missing = self.assignment_keys(assignment, include_packed_experts=include_packed_experts)
-        paths: list[Path] = []
+        files, missing, in_memory = self._assignment_file_sources(
+            assignment, include_packed_experts=include_packed_experts)
+        return list(dict.fromkeys(path.resolve() for path in files.values())), missing, in_memory
+
+    def _assignment_file_sources(self, assignment, *, include_packed_experts):
+        keys, missing = self.assignment_keys(
+            assignment, include_packed_experts=include_packed_experts)
+        files = {}
         in_memory: list[tuple[str, str]] = []
-        seen_paths: set[Path] = set()
         for key in keys:
             value = self.weights.get(key)
             if value is None:
@@ -1210,11 +1216,23 @@ class ProductionWeightCache:
                     in_memory.append(key)
                     continue
                 value = path_value
-            path = Path(self._path_for_value(value)).resolve()
-            if path not in seen_paths:
-                paths.append(path)
-                seen_paths.add(path)
-        return paths, missing, in_memory
+            files[key] = Path(self._path_for_value(value))
+        return files, missing, in_memory
+
+    def assignment_file_digests(self, assignment, observed):
+        """Bind each disk render key to bytes at its current cache location."""
+        files, _, _ = self._assignment_file_sources(assignment, include_packed_experts=True)
+        evidence = []
+        for (name, fmt), path in sorted(files.items()):
+            if path not in observed:
+                with path.open("rb") as stream:
+                    signature = file_stat_signature(os.fstat(stream.fileno()))
+                    digest = file_digest_sha256hex(stream)
+                    if signature != file_stat_signature(path.stat()):
+                        raise ValueError(f"Production cache render changed while hashing {path}")
+                observed[path] = signature, digest
+            evidence.append([name, fmt, observed[path][1]])
+        return evidence
 
     def prefetch_assignment_file_pages(
         self,

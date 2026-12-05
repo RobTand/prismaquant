@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from .contract_checks import strict_json_loads
+from .digests import DIRECT_UTF8_STRICT, text_sha256hex
 from .recipe_names import recipe_owner_entries, strip_weight_leaf as strip_weight
 from prismaquant.schemas import (
     LAYER_CONFIG_META_KEY, RECIPE_SERVING_FIELDS,
@@ -25,6 +26,7 @@ from prismaquant.schemas import (
 BODY_ASSIGNMENT_BPP_SCOPE = "body_assignment_tensor_payload"
 HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE = "body_and_head_assignment_tensor_payload"
 RESOLVED_ASSIGNMENT_SCHEMA = "prismaquant.validated_resolved_assignment.v2"
+VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA = "prismaquant.validated_frontier_assignment.v1"
 PACT_V2_ASSIGNMENT_SCHEMA = "prismaquant.pact_v2_assignment.v1"
 PACT_V2_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.v1"
 SERVED_VALIDATION_KEY = "pact_v2_served_validation"
@@ -39,6 +41,24 @@ def layer_config_metadata(payload: Mapping) -> dict:
     """Return the reserved metadata block of a layer_config payload."""
     meta = payload.get(LAYER_CONFIG_META_KEY) if isinstance(payload, Mapping) else None
     return dict(meta) if isinstance(meta, Mapping) else {}
+
+
+def require_bound_assignment_policy(row, resolved) -> None:
+    for field in ("profile_pins", "ignore", "explicit_ignore", "allow_pinned"):
+        if field in row and row[field] != resolved.get(field):
+            raise ValueError(f"Measured {field} is outside the verified assignment payload. Remeasure KL.")
+
+
+def verified_resolved_assignment_payload(row: Mapping) -> Mapping:
+    payload = row.get("resolved_assignment_payload")
+    if not isinstance(payload, Mapping):
+        raise ValueError("resolved measured assignment payload must be an object")
+    if row.get("resolved_assignment_payload_sha256") != text_sha256hex(DIRECT_UTF8_STRICT.text(payload)):
+        raise ValueError(
+            "resolved measured assignment payload does not match the identity bound to its KL result"
+        )
+    require_bound_assignment_policy(row, payload)
+    return payload
 
 
 def quantizable_population_counts(population: Mapping) -> tuple[int, int]:
@@ -368,7 +388,8 @@ def read_layer_config_json(path: str | Path):
 def layer_config_entries(payload, *, where: str) -> Mapping:
     if isinstance(payload, Mapping):
         validate_assignment_metadata_location(payload, where)
-        if payload.get("schema") == "prismaquant.allocator.pareto_assignment.v2":
+        if payload.get("schema") in ("prismaquant.allocator.pareto_assignment.v2",
+                                     VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA):
             payload = payload.get("assignment")
         else:
             payload = {key: value for key, value in payload.items() if key not in RECIPE_SERVING_FIELDS}

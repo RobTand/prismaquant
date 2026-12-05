@@ -1304,6 +1304,7 @@ def fill_production_weight_cache_streaming(
         log_prefix="[stream-prod-cache]",
     )
     try:
+        ctx.require_source_layer_coverage()
         ctx.begin_source_initialization_audit()
         model = ctx.model
         from prismaquant.model_profiles import (

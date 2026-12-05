@@ -22,12 +22,15 @@ from prismaquant.layer_config import (
     RECIPE_SERVING_FIELDS,
     RESOLVED_ASSIGNMENT_SCHEMA,
     SERVED_VALIDATION_KEY,
+    VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA,
     assignment_standing,
     assignment_standing_fields,
     canonicalize_format,
     is_layer_config_meta_key,
     layer_config_metadata,
     quantizable_population_counts,
+    require_bound_assignment_policy,
+    verified_resolved_assignment_payload,
 )
 from prismaquant.saturation_select import find_saturation_bpp
 from prismaquant.saturation_select import log_error_values as _log_error_values
@@ -37,7 +40,7 @@ from prismaquant.footprint import (
 )
 from .serving_scope_metadata import recipe_serving_metadata
 from .contract_checks import strict_json_loads
-from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, text_sha256hex
+from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT
 from .pact_v2_promotion import (
     ACCOUNTING_FIELDS, DECODE_METRICS, PACT_V2_PAYLOAD_BPP_SCOPE, canonical_decode_workload,
     frontier_observations, validated_pact_v2_receipt, whole_model_bpp,
@@ -225,13 +228,7 @@ def _assignment_from_payload(
 
 
 def _resolved_measured_assignment(row: Mapping) -> dict[str, str]:
-    payload = row.get("resolved_assignment_payload")
-    if not isinstance(payload, Mapping):
-        raise ValueError("resolved measured assignment payload must be an object")
-    if row.get("resolved_assignment_payload_sha256") != text_sha256hex(DIRECT_UTF8_STRICT.text(payload)):
-        raise ValueError(
-            "resolved measured assignment payload does not match the identity bound to its KL result"
-        )
+    payload = verified_resolved_assignment_payload(row)
     assignment = _assignment_from_payload(payload, where=f"resolved measured assignment {row.get('label')!r}")
     digest = assignment_serialization_sha256(assignment)
     if row.get("assignment_sha256") != digest or payload.get("assignment_sha256") != digest:
@@ -641,6 +638,8 @@ def _bind_served_row(row: Mapping, source) -> tuple[Mapping, bool]:
             _resolved_measured_assignment(row)
         elif receipt is not None:
             raise ValueError("PACT v2 frontier row requires a receipt and assignment SHA-256")
+        else:
+            require_bound_assignment_policy(row, {})
         message = "measured row cannot authenticate its Tessera serving scope; remeasure"
         try:
             bound = recipe_serving_metadata(resolved) if resolved is not None else {}
@@ -1455,6 +1454,7 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
     results = payload.get("results") if isinstance(payload, Mapping) else None
     if not isinstance(results, list):
         raise ValueError("--validation-json must contain a results list")
+    require_bound_assignment_policy(payload, {})
 
     tail_veto = None if args.tail_veto == "none" else args.tail_veto
     tail_eta_arg = args.tail_eta
@@ -1640,9 +1640,11 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
         else:
             carried["uniform_control"] = uniform_control_status
     selected_scope = selected.get("bpp_scope")
+    pin_policy = {"profile_pins": resolved_payload["profile_pins"]} if (
+        not served and resolved_payload and "profile_pins" in resolved_payload
+    ) else {}
     if not served:
-        if resolved_payload and "profile_pins" in resolved_payload:
-            carried["profile_pins"] = resolved_payload["profile_pins"]
+        carried.update(pin_policy)
         carried["selected_by"] = f"validated_frontier:{args.mode}"
         carried["selected_label"] = selected.get("label")
         carried["selected_achieved_bits"] = selected.get("bpp")
@@ -1653,10 +1655,11 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
             carried["whole_artifact_budget"] = dict(selected_budget)
         layer_config[LAYER_CONFIG_META_KEY] = carried
     assignment_payload = {
-        "schema": "prismaquant.validated_frontier_assignment.v1",
+        "schema": VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA,
         "selection_mode": args.mode,
         "selected": selected,
         "assignment": dict(sorted(assignment.items())),
+        **({LAYER_CONFIG_META_KEY: carried} if pin_policy else {}),
         **population_metadata,
         **({} if served else serving),
         **({

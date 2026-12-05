@@ -120,6 +120,22 @@ def test_untied_gemma_export_requires_head(tmp_path, untied_gemma4_source, head)
     assert not out.exists()
 
 
+def test_untied_export_requires_input_embedding(tmp_path, untied_gemma4_source):
+    from safetensors.torch import load_file, save_file
+
+    src, _ = untied_gemma4_source("lm_head")
+    shard = src / "model.safetensors"
+    tensors = load_file(shard)
+    del tensors["model.language_model.embed_tokens.weight"]
+    save_file(tensors, shard)
+    recipe = tmp_path / "recipe"
+    recipe.write_text('{"lm_head": "BF16"}')
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="input embedding weight"):
+        enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+    assert not out.exists()
+
+
 def test_gemma_teacher_refuses_missing_text_weight(tmp_path, untied_gemma4_source, monkeypatch):
     import pickle
 

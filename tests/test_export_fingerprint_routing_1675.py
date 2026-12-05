@@ -16,6 +16,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY / "src"))
@@ -81,3 +82,14 @@ def test_values_match_inline(tmp_path):
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()[:16]
     assert fp["n_files"] == 1
+
+
+def test_production_inline_fingerprint_changes_with_render_bytes(tmp_path):
+    cache = _cache(tmp_path)
+    key = ("m", "FP8_E4M3")
+    cache.weights = {key: torch.ones(4, 4, dtype=torch.bfloat16)}
+    before = export._production_cache_fingerprint(cache, [key])
+    cache.weights[key].zero_()
+    after = export._production_cache_fingerprint(cache, [key])
+    assert before["hash"] != after["hash"]
+    assert before["activation_max_abs_hash"] == after["activation_max_abs_hash"]

@@ -690,6 +690,35 @@ def test_selector_uses_validator_resolved_full_assignment_not_raw_delta(tmp_path
     assert set(emitted_layer) >= {body, visual}
 
 
+def test_frontier_refuses_unbound_ignore_and_emits_bound_policy(tmp_path):
+    assignment = {"model.layers.0.self_attn.q_proj": "FP8_E4M3", "lm_head": "FP8_E4M3"}
+    digest = assignment_serialization_sha256(assignment)
+    pins = ["lm_head.weight"]
+    validation, recipe, picked, summary = (tmp_path / name for name in ("kl", "recipe", "picked", "summary"))
+    resolved = {"schema": RESOLVED_ASSIGNMENT_SCHEMA, "assignment": assignment, "assignment_sha256": digest}
+    row = {
+        "label": "candidate", "path": str(tmp_path / "candidate"), "bpp": 8.25, "kl_mean": 0.01,
+        "bpp_scope": BODY_BPP,
+        "assignment_sha256": digest, "profile_pins": pins, "resolved_assignment_payload": resolved,
+        "resolved_assignment_payload_sha256": _canonical_payload_sha256(resolved),
+    }
+    validation.write_text(json.dumps({"results": [row]}))
+    args = _selector_args(validation, recipe, picked, summary)
+    with pytest.raises(ValueError, match="profile_pins.*outside"):
+        main(args)
+    assert not any(path.exists() for path in (recipe, picked, summary))
+
+    effective = assignment | {"lm_head": "BF16"}
+    resolved.update(profile_pins=pins, effective_assignment=effective,
+                    effective_assignment_sha256=assignment_serialization_sha256(effective))
+    row["resolved_assignment_payload_sha256"] = _canonical_payload_sha256(resolved)
+    validation.write_text(json.dumps({"results": [row]}))
+    assert main(args) == 0
+    assert json.loads(picked.read_text())["assignment"] == effective
+    for output in (recipe, picked):
+        assert json.loads(output.read_text())["__prismaquant__"]["profile_pins"] == pins
+
+
 @pytest.fixture
 def measured_head_row(tmp_path):
     source = tmp_path / "measured.json"

@@ -498,17 +498,20 @@ def test_streaming_cli_requires_scope_specific_inputs_and_cache_dirs():
         argparse.Namespace(**base3), ["NVFP4"], {}, torch.bfloat16) == 2
 
 
-def test_streaming_builder_refuses_missing_source_weight(tmp_path, lfm_source):
+@pytest.mark.parametrize("missing", ["0.self_attn.out_proj", "1.conv.out_proj"])
+def test_streaming_builder_refuses_missing_source_weight(tmp_path, lfm_source, missing):
     from safetensors.torch import save_file
 
     from prismaquant.streaming_production_cache import fill_production_weight_cache_streaming
 
     source, tensors = lfm_source
     owner = "model.layers.0.self_attn.out_proj"
-    del tensors[owner + ".weight"]
+    del tensors[f"model.layers.{missing}.weight"]
     save_file(tensors, source / "model.safetensors")
     activations = tmp_path / "activations"
     activations.mkdir()
+    torch.save({"inputs": torch.ones(4, 128), "name": owner},
+               activations / (owner.replace(".", "__") + ".pt"))
     cache_dir = tmp_path / "renders"
     with pytest.raises(RuntimeError, match=r"omitted source slots: .*out_proj.weight"):
         fill_production_weight_cache_streaming(
@@ -516,6 +519,7 @@ def test_streaming_builder_refuses_missing_source_weight(tmp_path, lfm_source):
             formats=["FP8_E4M3"], levers={}, cache_dir=cache_dir, device="cpu", skip_tokens=(),
         )
     assert not list(cache_dir.glob("*.pt"))
+    assert not (cache_dir / "render_identity.json").exists()
 
 
 # ---------------------------------------------------------------------------

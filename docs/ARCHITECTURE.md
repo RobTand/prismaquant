@@ -25331,14 +25331,29 @@ They record `body_assignment_tensor_payload` for body-only measurements.
 Frontier selection uses the KL result or verified PACT receipt for the
 denominator. It checks counted KL claims against the measured population when
 present. It requires remeasurement when the count cannot identify the scope.
-The resolved KL payload binds the effective assignment and profile pins.
-Frontier selection carries these pins and any measured BF16 passthroughs into
-the layer config. The validator checks budget stamps against the producer's
-owner names before it translates aliases. Text KL checks cached vision and
-MTP shapes against their model skeletons and includes those weights in bpp.
-Compressed-tensors export checks the same sidecar shapes before it writes
-shards. The native export resume manifest binds the resolved NVFP4 input
-global scales. It discards layer records from before this scale binding.
+The resolved KL payload binds the requested assignment, the effective
+assignment, and the profile pins. Frontier selection carries the measured
+pins and BF16 passthroughs into both recipe outputs. Receipts that record
+pins outside the verified payload require remeasurement. KL checks exact
+budget stamps against the producer's owner names and checks population stamps
+against the complete merged assignment.
+
+Each measured cache-backed row records its calibration draw digest, source
+checkpoint identity, cache index digest, and render shard digests by cache
+key. An in-place frontier merge preserves this evidence with its row.
+`pipeline --assignment-kl` accepts either measured assignment identity with
+the same pin policy. Binding and reuse check the current source checkpoint
+and resolve the render shards through the current `--measurement-cache-dir`
+override or the cache index. Full-sequence frontier selection recomputes
+the draw with its skip and repeat settings and requires a successful bind.
+
+Text KL checks supplied vision and MTP render shapes against their model
+skeletons even when missing entries permit fallback. These weights enter bpp.
+Native export checks the source visual weights and packed render shapes and
+requires the input embedding for tied and untied checkpoints. The resume
+manifest binds inline render bytes and resolved NVFP4 input global scales.
+The streaming cache builder checks source coverage for all body layers before
+it claims a render directory.
 Comparison rows must have the same scope and parameter count. The selector
 also accepts legacy comparisons in which all counts are absent.
 PACT promotion receipts and uniform controls carry their verified container payload denominator.
