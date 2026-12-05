@@ -10,7 +10,7 @@ from .campaign_container_spec import mount_paths_overlap, pact_container_environ
 from .campaign_container_spec import validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
-from .pact_campaign_roles import format_lane, validate_role_formats
+from .pact_campaign_roles import validate_role_formats
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, serving_cell_code, write
 
@@ -101,10 +101,12 @@ def require_placement(blocks, topology, layout, assignment, name):
     for block in blocks:
         formats = {unit: assignment[unit] for unit in block["members"]}
         menu = {fmt for _, fmt in block["candidate_formats"]}
-        require(set(formats.values()) <= menu, f"{name}: assignment outside {block['module']}")
-        validate_role_formats(formats)
+        choices = set(formats.values())
+        require(choices and choices <= menu, f"{name}: assignment outside {block['module']}")
+        if len(choices) > 1:
+            validate_role_formats(formats)
         menus.append({fmt.split("_R")[0] for fmt in menu})
-        families.append(format_lane(next(iter(formats.values())))[0])
+        families.append(next(iter(choices)).split("_R")[0])
     require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
     counts = Counter(families)
     fixed = Counter(fmt.split("_R")[0] for fmt in topology.get("fixed_wire_manifest", {}).values()
