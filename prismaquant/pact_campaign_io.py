@@ -1,4 +1,5 @@
 """Read pinned campaign inputs and write staged outputs."""
+from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 import os
@@ -140,10 +141,41 @@ def require_hessian_source(plan, expected, actual):
             "Hessian checkpoint differs from pinned source files")
 
 
-def placement_layout(families):
-    if len(set(families)) == 1:
+def _placement_layout(distinct, adjacent_repeat):
+    if distinct == 1:
         return "uniform"
-    return "alternating" if all(a != b for a,b in zip(families, families[1:])) else "blocked"
+    return "blocked" if adjacent_repeat else "alternating"
+
+
+def placement_layout(families):
+    return _placement_layout(len(set(families)), any(a == b for a, b in zip(families, families[1:])))
+
+
+def fit_placements(layouts, held_counts=None, *, counts=lambda case: case):
+    return [case for layout in ("blocked", "uniform") for case in layouts[layout]
+            if held_counts is None or counts(case) in held_counts]
+
+
+def placement_feasible(menus, fixed_formats):
+    choices = [{fmt.split("_R")[0] for fmt in menu} for menu in menus]
+    families = sorted({fmt.split("_R")[0] for fmt in fixed_formats}.union(*choices))
+    if len(families) <= 1:
+        return bool(choices)
+    if len(choices) < 3:
+        return False
+
+    # Keep only the prefix facts that can affect the final layout and counts.
+    states = {((0,) * len(families), -1, False)}
+    for menu in choices:
+        indices = [families.index(fmt) for fmt in menu]
+        states = {(counts[:i] + (counts[i] + 1,) + counts[i + 1:], i, repeat or last == i)
+                  for counts, last, repeat in states for i in indices}
+    layouts = defaultdict(set)
+    for counts, _, repeat in states:
+        # The same fixed frames contribute to both arms, so their counts cancel.
+        layout = _placement_layout(sum(n > 0 for n in counts), repeat)
+        layouts[layout].add(counts)
+    return bool(fit_placements(layouts, layouts["alternating"]))
 
 
 def campaign_label(value):

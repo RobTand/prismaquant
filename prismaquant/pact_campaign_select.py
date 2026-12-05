@@ -12,7 +12,8 @@ from .pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE, admit_served_pact_v2_p
 from .select_validated_frontier import main as select_frontier, parse_tail_eta
 
 
-def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, window_count, *, head=None, token_count=None):
+def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, window_count, *,
+                             head=None, token_count=None, scope=None, checks=None, image=None):
     from .pact_campaign_gold import kl_dispatch_counts
     from .pact_campaign_io import require
 
@@ -22,9 +23,8 @@ def verify_workload_dispatch(served, artifact, gate, expected, rank_operators, w
     if head:
         windows = (coverage or {}).get("kl_head", [])
         require(len(windows) == window_count, "incomplete KL head windows")
-        platforms = {launch[-1] for phase in expected.values() for rank in phase["ranks"] for launch in rank.values()}
         for ranks in windows:
-            observed, _ = kl_dispatch_counts(ranks, head, token_count, len(rank_operators), platforms)
+            observed, _ = kl_dispatch_counts(ranks, head, token_count, scope, checks, image=image)
             native += observed
         wanted["kl_head"] = windows
     require(coverage == wanted
@@ -178,10 +178,13 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 frontier = read_pin(stage3, case["frontier"])
                 require(frontier["receipt_sha256"] == receipt_ref["sha256"], f"{name}: different workload receipt")
                 phases = workload_phases(frontier, scope)
-            expected = workload_evidence(phases, protocol["gate_phases"], scope, labels, priced["cell_launch_agreement"])
+            checks = priced["cell_launch_agreement"]
+            expected = workload_evidence(phases, protocol["gate_phases"], scope, labels, checks)
             head = kl_head_module(modules, plan)
             token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
-            verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head, token_count=token_count)
+            verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
+                                     token_count=token_count, scope=scope, checks=checks,
+                                     image=inputs["image"] if head else None)
         if arm["kind"] == "uniform":
             assignment = read_pin(arm_dir, arm["assignment"])
             require(assignment.keys() == roles.keys(), f"{name}: control population differs")

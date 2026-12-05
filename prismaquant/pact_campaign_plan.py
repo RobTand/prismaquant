@@ -14,7 +14,7 @@ from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
 from .tessera_plan_writer import parse_entry
 
-from .pact_campaign_io import campaign_json, read_pin, require, role_digest, write
+from .pact_campaign_io import campaign_json, placement_feasible, read_pin, require, role_digest, write
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes
 
 
@@ -240,9 +240,6 @@ def build_campaign_plan(spec, base, output):
     head_aliases = output_head_aliases(profile)
     pinned_head = any(map(profile.is_pinned_name, head_aliases))
     declared = {name: name.removesuffix(".weight") for name in menus.keys() | manifest.keys()}
-    for name, stem in declared.items():
-        if stem in ("head", "lm_head") or stem.endswith(".lm_head"):
-            require(stem in head_aliases, f"unknown output head alias {name} for {profile.name}")
     explicit_head = any(stem in head_aliases for stem in declared.values())
     surface = tessera_surface()
     head_tensor = head_recipe = None
@@ -338,6 +335,24 @@ def build_campaign_plan(spec, base, output):
         require(min(s["layer"] for s in layouts.values()) == structure.pact.dense_layer_end,
                 "first routed checkpoint layer differs from the profile")
 
+    wrappers = {name: stem for name, stem in declared.items()
+                if stem not in head_aliases and (stem in ("head", "lm_head") or stem.endswith(".lm_head"))}
+    if wrappers:
+        body = {name.removesuffix(".weight"): profile.live_to_recipe_name(name.removesuffix(".weight"))
+                for name in dense if name != head_tensor}
+        body.update({producer_modules.get(group, group): group for group in groups if group != head_recipe})
+        body = {name: group for name, group in body.items() if group.startswith(layer_prefix)}
+        body |= {group: group for group in body.values()}
+        roles = {group.removeprefix(layer_prefix).split(".", 1)[1] for group in body.values()}
+        for name, stem in wrappers.items():
+            require(stem in body or stem in roles, f"unknown output head alias {name} for {profile.name}")
+        aliases = {name: body.get(stem, stem) for name, stem in wrappers.items()}
+        bound_menus, bound_manifest = ({aliases.get(name, name): value for name, value in mapping.items()}
+                                       for mapping in (menus, manifest))
+        require(len(bound_menus) == len(menus) and len(bound_manifest) == len(manifest),
+                "ambiguous decoder declarations in the campaign spec")
+        menus, manifest = bound_menus, bound_manifest
+
     fixed_entries, fixed_members = {}, {}
     require(manifest.keys() <= groups.keys(), "fixed frame absent from the checkpoint")
     rank_shapes = {}
@@ -363,7 +378,7 @@ def build_campaign_plan(spec, base, output):
             if set(members) != weights.keys():
                 raise ValueError(f"incomplete fused group {group}")
         category = "routed_moe" if group in layouts else "dense"
-        formats = menus.get(role, menus[category])
+        formats = menus.get(group, menus.get(role, menus[category]))
         if group in manifest:
             require(manifest[group] in entries, f"unknown fixed format for {group}")
             formats = [manifest[group]]
@@ -405,12 +420,10 @@ def build_campaign_plan(spec, base, output):
     ordered = [sorted(layers[i], key=lambda b: b.module) for i in range(count)]
     if count in layers:
         ordered.append(layers[count])
-    if head_recipe in manifest:
-        body = [block for layer in ordered for block in layer]
-        choices = {fmt.split("_R")[0] for block in body for _, fmt in block.candidate_formats}
-        families = choices | {fmt.split("_R")[0] for fmt in manifest.values()}
-        require(len(families) == 1 or len(body) > 1 and len(choices) > 1,
-                "fixed output head requires an alternating held-out placement for mixed families")
+    if head_recipe:
+        choices = [[fmt for _, fmt in block.candidate_formats] for layer in ordered for block in layer]
+        require(placement_feasible(choices, manifest.values()),
+                "output head requires an alternating held-out placement for mixed families")
     quantized_sources = set(source_keys.values()) | set(packed) | set(routed)
     fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
     # Count unique registered model parameters; serialized buffers remain in fixed_source_bytes.
@@ -422,8 +435,11 @@ def build_campaign_plan(spec, base, output):
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
     resident = (sum(fixed_source.values()) - shared.get("payload_bytes", 0),) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"]))
     require(len(resident) == degree and all(type(n) is int and n >= 0 for n in resident), "invalid rank placement")
+    fixed_wire = spec.get("fixed_wire", None if manifest else 0)
+    if "fixed_wire" in spec:
+        require(type(fixed_wire) is int and fixed_wire >= 0, "fixed_wire must be a nonnegative integer")
     topology = build_sequential_topology(ordered, lambda a, b: f"{a.group_name}->{b.group_name}",
-                                         fixed_resident=resident, fixed_wire_manifest=manifest, fixed_wire=spec.get("fixed_wire", 0))
+                                         fixed_resident=resident, fixed_wire_manifest=manifest, fixed_wire=fixed_wire)
     roster = write(output, "topology.json", codec.encoded(asdict(topology)))
     write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
         config_sha256=bytes_sha256hex(config_bytes), index_sha256=file_sha256hex(source_index) if source_index.exists() else None,

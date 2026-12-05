@@ -1,11 +1,12 @@
 """Measure full-vocabulary teacher KL and admit only reconciled vLLM rank censuses."""
 from collections import defaultdict
+from functools import lru_cache
 from math import exp, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_io import campaign_label, pin, pinned_snapshot, read_pin, require, write
+from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_snapshot, read_pin, require, write
 
 
 def kl_head_module(modules, plan):
@@ -32,15 +33,34 @@ def kl_chunk_rows(token_count):
     return [*(min(16, token_count - 1 - i) for i in range(0, token_count - 1, 16)), 1]
 
 
-def kl_dispatch_counts(ranks, head, token_count, degree, platforms):
-    from tessera.serving.scheme import launch_pairs, regime_of_m
+@lru_cache(maxsize=4)
+def kl_runtime_contract(commit, sha256):
+    from .lane_eligibility import cell_evidence_admits
+    from .tessera_runtime_contract import installed_runtime_snapshot
+
+    snapshot = installed_runtime_snapshot()
+    pin = snapshot.require_exact_pin()
+    require((commit, sha256) == (pin.commit, snapshot.sha256), "KL head runtime differs from the pinned contract")
+    admitted = {cell.id for cell in snapshot.eligibility.cells if cell_evidence_admits(cell)[0]}
+    contract = campaign_json(snapshot.raw)
+    lane = contract["lane_eligibility"]
+    lane["cells"] = [cell for cell in lane["cells"] if cell["id"] in admitted and not cell.get("predicates")]
+    return contract
+
+
+def kl_dispatch_counts(ranks, head, token_count, scope, checks, *, image=None):
+    from tessera.serving.scheme import regime_of_m
+    from .pact_campaign_prices import qualified_launch_agreement
 
     expected = {head[0]} if head else set()
     sizes = kl_chunk_rows(token_count)
+    degree = scope.tensor_parallel
     require([row["rank"] for row in ranks] == list(range(degree)), "incomplete KL head ranks")
+    if head:
+        labels = dispatch_labels({head[0]: head[1]["format"]}, degree)
     native = fallback = 0
-    for rank in ranks:
-        for chunk, m in zip(rank["dispatch"], sizes, strict=True):
+    for rank, row in enumerate(ranks):
+        for chunk, m in zip(row["dispatch"], sizes, strict=True):
             records = chunk["records"]
             fallback += chunk["fallback_dispatches"]
             require(chunk["fallback_dispatches"] == 0 and records.keys() == expected,
@@ -49,10 +69,25 @@ def kl_dispatch_counts(ranks, head, token_count, degree, platforms):
             for name, record in records.items():
                 info = head[1]
                 require_launch_geometry(name, info, record, m)
-                allowed = launch_pairs(info["family"], structure="dense", mode="resident", regime=regime_of_m(m),
-                                       platform=record["platform"])
-                require(record["state"] == "served" and record["reason"] is None and record["platform"] in platforms
-                        and (record["symbol"], record["decoder"]) in allowed, "unexpected KL head launch")
+                operator = labels[rank][name]
+                op = scope.operators[operator]
+                require(op.rank == rank and tuple(op.modules) == (name,) and op.structure == "dense"
+                        and (*op.role_rows, op.columns) == info["local_shape"]
+                        and op.candidate(op.reference_rungs[0]) == info["format"]
+                        and record["state"] == "served" and record["reason"] is None, "unexpected KL head launch")
+                measured = [p for p, shape in scope.phases.items() if shape.M == m]
+                if measured:
+                    require(all(workload_launch(op, checks[operator][p], p) == launch_identity(record)
+                                for p in measured), "KL head launch differs from qualified phase")
+                else:
+                    require(image and image.endswith("@" + scope.runtime_image_digest)
+                            and record["platform"] in {c["platform"] for c in checks[operator].values()},
+                            "KL head runtime differs from Stage 2")
+                    contract = kl_runtime_contract(scope.tessera_commit, scope.contract_sha256)
+                    agreement, problems = qualified_launch_agreement(
+                        contract, op, "kl_head", regime_of_m(m), record, image=image,
+                        execution_mode=scope.execution_mode)
+                    require(agreement["agrees"] is True and not problems, "unqualified KL head launch")
     return native, fallback
 
 
@@ -151,6 +186,15 @@ def dispatch_labels(formats, degree):
             for r in range(degree)]
 
 
+def launch_identity(record):
+    return [record[k] for k in ("symbol", "decoder", "contract", "platform")]
+
+
+def workload_launch(op, check, phase):
+    require(check["agreement"]["agrees"] is True and not check["problems"], "unqualified workload launch")
+    return [*op.launches[phase], op.activation_contract, check["platform"]]
+
+
 def workload_evidence(phases, gate_coords, scope, labels, checks):
     require(len(labels) == scope.tensor_parallel and all(labels), "incomplete workload ranks")
     evidence = {}
@@ -168,9 +212,8 @@ def workload_evidence(phases, gate_coords, scope, labels, checks):
             for name, operator in owners.items():
                 op = scope.operators[operator]
                 check = checks[operator][phase]
-                require(op.rank == rank and tuple(op.modules) == (name,) and check["agreement"]["agrees"] is True
-                        and not check["problems"], f"unqualified workload operator {operator}/{phase}")
-                records[operator] = [*op.launches[phase], op.activation_contract, check["platform"]]
+                require(op.rank == rank and tuple(op.modules) == (name,), f"unqualified workload operator {operator}/{phase}")
+                records[operator] = workload_launch(op, check, phase)
             ranks.append(records)
         evidence[phase] = dict(coordinates=coords, ranks=ranks)
     return evidence
@@ -187,8 +230,7 @@ def run_workload(phases, gate_coords, ids, scope, labels, checks, forward):
         ranks = []
         for rank, (row, owners) in enumerate(zip(rows, labels, strict=True)):
             require(row["rank"] == rank and row["records"].keys() == owners.keys(), "incomplete workload dispatch")
-            records = {owners[n]: [r[k] for k in ("symbol", "decoder", "contract", "platform")]
-                       for n,r in row["records"].items()}
+            records = {owners[n]: launch_identity(r) for n, r in row["records"].items()}
             ranks.append(records)
             platforms.update(r[-1] for r in records.values())
         coverage[phase] = dict(coordinates=coords, ranks=ranks)
@@ -270,7 +312,9 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
         scores = call("logits",tokens=tokens,destination=str(path),teacher=ref)
         if not teacher:
             ranks = [{k: v[k] for k in ("rank", "dispatch")} for v in scores]
-            observed, substituted = kl_dispatch_counts(ranks, head, len(tokens), scope.tensor_parallel, platforms)
+            observed, substituted = kl_dispatch_counts(
+                ranks, head, len(tokens), scope, priced["cell_launch_agreement"],
+                image=priced["inputs"]["image"] if head else None)
             native += observed
             fallback += substituted
             if head:

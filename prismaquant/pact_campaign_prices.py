@@ -12,6 +12,23 @@ from .pact_campaign_io import (
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
+def qualified_launch_agreement(contract, op, phase, regime, record, *, image, execution_mode):
+    from tessera.export_serving import PAYLOAD_FAMILY_BY_ROUTE
+    from tessera.serving.census import cell_launch_agreement
+    from tessera.serving.scheme import moe_census_symbol_base
+
+    name, = op.modules
+    rung, = set(op.reference_rungs)
+    cells = [c for c in contract["lane_eligibility"]["cells"]
+             if c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"]
+    return cell_launch_agreement(
+        {phase: {name: record}}, cells=cells, formats=contract["formats"], phase_regimes={phase: regime},
+        platform=record["platform"], rungs_by_module={name: rung}, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+        structure=op.structure, runtime_image=image, execution_mode=execution_mode,
+        activation_contract=op.activation_contract,
+        symbol_alias=moe_census_symbol_base if op.structure == "routed_moe" else None)
+
+
 def frame_identity(info, scales):
     return dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=scales)
 

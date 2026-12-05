@@ -25826,15 +25826,17 @@ and digests of its original producers. New campaigns can omit `recorded_producer
 `prismaquant/pact_campaign_plan.py` places an untied output head at the stage
 after the decoder layers when the Tessera producer admits that tensor. A head
 alias in `candidate_formats` or `fixed_wire_manifest` selects the exact
-checkpoint tensor. If both declare the head, they must use the same alias and
-format. The planner uses the profile's aliases and Tessera's
-producer checks for FP8 and unpadded vocabulary geometry at every TP degree.
-A fixed Tessera head goes into the fixed frame roster. If it adds a family
-and the variable blocks use a single family, planning rejects the campaign.
-Stage 2 records the identity of a lone variable block so Stage 3 can price it
-with zero edges. A whole trial includes the selected head. A prefix trial
-ends at its cut. Stage 4 checks and counts the head dispatch on each rank for
-each full-vocabulary logits chunk and includes those records in the served evidence.
+checkpoint tensor. Decoder roles and modules can also end in `.lm_head`.
+If both fields declare the output head, they must use the same alias and format.
+The planner uses Tessera's FP8 and vocabulary geometry checks at each TP degree.
+Campaigns with a selected or fixed head and mixed families need a fit placement
+and an alternating held-out placement with equal family counts.
+Stage 2 records a lone variable block so Stage 3 can price it with zero edges.
+Stage 3 sums the measured fixed frame bytes and checks any declared total.
+A whole trial includes the selected head. A prefix trial ends at its cut.
+Stage 4 checks each full-vocabulary logits chunk against the measured launch
+for its rank and geometry. For unmeasured geometry it checks the pinned Tessera cell.
+The served record includes those dispatches. Stage 5 repeats both checks.
 
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins

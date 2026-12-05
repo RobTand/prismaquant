@@ -2,11 +2,12 @@
 from collections import Counter, defaultdict
 from functools import lru_cache
 from math import ceil, isfinite, sqrt
+from operator import itemgetter
 from statistics import mean, stdev
 
 from .commingling_receipt import ComminglingScope, load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_campaign_io import campaign_label, campaign_json, placement_layout, pin, read_pin, require, write
+from .pact_campaign_io import campaign_label, campaign_json, fit_placements, placement_layout, pin, read_pin, require, write
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
 
@@ -339,11 +340,11 @@ def assemble_stage2(spec, base, output):
     checkpoint_rows=[]
     for (phase,families),layouts in checkpoints.items():
         mixed = len(families) > 1
-        fit = layouts["blocked"] + layouts["uniform"]
+        fit = fit_placements(layouts)
         require(fit and (not mixed or len(layouts["alternating"])==1), "missing warm or held-out placement")
         if mixed:
             held = layouts["alternating"]
-            fit = [case for case in fit if case[2] == held[0][2]]
+            fit = fit_placements(layouts, [held[0][2]], counts=itemgetter(2))
             require(fit, "held-out family counts differ")
         def residual(cases):
             corrected=[]

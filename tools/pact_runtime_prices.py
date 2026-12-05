@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from prismaquant.pact_campaign_io import require, serve_runtime_request
-from prismaquant.pact_campaign_prices import assemble_prices
+from prismaquant.pact_campaign_prices import assemble_prices, qualified_launch_agreement
 from tools.pact_runtime_scales import operative_scales
 
 
@@ -32,17 +32,8 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured
                and pair in cell_executes(c, q256=rung, entry=definition)]
     result = dict(current_dispatcher_supported=True, strict_qualified_cell_match=bool(matched), cell_ids=matched)
     if measured:
-        from tessera.serving.census import cell_launch_agreement
-
-        name, = op.modules
-        cells = [c for c in contract["lane_eligibility"]["cells"]
-                 if c["qualification"] == "device_qualified" and c["requires_plugin"] == "tessera"]
-        agreement, problems = cell_launch_agreement(
-            {phase: {name: record}}, cells=cells, formats=contract["formats"], phase_regimes={phase: regime},
-            platform=record["platform"], rungs_by_module={name: rung}, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
-            structure=op.structure, runtime_image=image, execution_mode=scope.execution_mode,
-            activation_contract=op.activation_contract,
-            symbol_alias=scheme.moe_census_symbol_base if op.structure == "routed_moe" else None)
+        agreement, problems = qualified_launch_agreement(contract, op, phase, regime, record,
+                                                          image=image, execution_mode=scope.execution_mode)
         result.update(agreement=agreement, problems=problems, platform=record["platform"], raw_launch=pair,
                       match_mode="literal_image_and_routed_alias" if op.structure == "routed_moe" else "literal_image_and_launch")
     return result
