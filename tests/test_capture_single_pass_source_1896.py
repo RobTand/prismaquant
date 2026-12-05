@@ -341,12 +341,16 @@ def test_slice_matches_torch_for_byte_mask_bool_list_nested_list_and_empty_index
     }, shard)
     identity = {'source_files': {shard.name: _digest(shard)}, 'census_sha256': '0' * 64}
     byte_vec = torch.tensor([2, 0, 3], dtype=torch.uint8)
+    bool_vec = torch.tensor([True, False, True])
     cases = (
         torch.tensor(1, dtype=torch.uint8),
         torch.tensor(0, dtype=torch.uint8),
         torch.tensor(2, dtype=torch.uint8),
         byte_vec,
         (byte_vec, slice(None), 1),
+        (bool_vec, torch.tensor(1)),
+        (torch.tensor(1, dtype=torch.int32), torch.tensor([True, True, False, False])),
+        (True, torch.tensor(-1, dtype=torch.int16)),
         [True, False, True],
         [[0, 2], [1, 2]],
         [[0, 1]] * 32,
@@ -355,8 +359,13 @@ def test_slice_matches_torch_for_byte_mask_bool_list_nested_list_and_empty_index
         (slice(None), range(2, 2)),
         [0.0, 2.0],
         [1, 2.0],
+        [1.99999999],
+        [-1.99999999],
+        [0, 1.99999999],
+        ((1.99999999, 0),),
         torch.tensor([1, 2], dtype=torch.int16).numpy(),
         torch.tensor([1, 0, 1], dtype=torch.uint8).numpy(),
+        list(torch.tensor([2, 0, 1], dtype=torch.uint8).numpy()),
     )
     with cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None) as owner:
         with owner.safe_open(safe_open, shard, framework='pt') as reader:
@@ -366,7 +375,8 @@ def test_slice_matches_torch_for_byte_mask_bool_list_nested_list_and_empty_index
                         assert torch.equal(reader.get_slice('w')[index], weights[index])
             idx = torch.zeros(131072, dtype=torch.long)
             mask = torch.ones(131072, dtype=torch.bool)
-            for tensor_name, selection in (('empty', idx), ('empty_mask', mask)):
+            byte_mask = torch.full((131072,), 2, dtype=torch.uint8)
+            for tensor_name, selection in (('empty', idx), ('empty_mask', mask), ('empty_mask', byte_mask)):
                 with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU],
                                             profile_memory=True) as profile:
                     tracemalloc.start()
@@ -380,10 +390,11 @@ def test_slice_matches_torch_for_byte_mask_bool_list_nested_list_and_empty_index
                 assert py_peak + native_bytes <= 64 * 1024
     for bad_index, exc_type in (
         (torch.tensor([1], dtype=torch.long), IndexError),
+        ((bool_vec, torch.tensor(9)), IndexError),
         ([[0, 1]] * 31, IndexError),
         (torch.tensor([1, 0, 1], dtype=torch.int8), IndexError),
         (torch.tensor([1, 1, 1], dtype=torch.int8), IndexError),
-        ((False, torch.tensor([True, False, True])), IndexError),
+        ((False, bool_vec), IndexError),
         (torch.tensor([0, 2], dtype=torch.int64).numpy()[::-1], ValueError),
     ):
         bad_owner = cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None)
