@@ -164,10 +164,7 @@ def test_a_naming_variant_must_declare_a_condition_and_a_map():
             "when": {"architectures": ["X"]}, "nameing": {}})
 
 
-def test_only_the_qwen3_5_and_qwen4_families_use_naming_variants():
-    """The DSv4 W8A16 handoff freezes `base.py` and `registry.py` because all
-    other profiles use their shipped specs without calling `for_config`.
-    """
+def test_profiles_with_naming_variants():
     import json
 
     from prismaquant.model_profiles.spec_documents import read_structure_document, structure_spec_ids
@@ -181,6 +178,7 @@ def test_only_the_qwen3_5_and_qwen4_families_use_naming_variants():
         if json.loads(document).get("naming_variants"):
             with_variants.append(f"{spec_id}.json")
     assert with_variants == [
+        "gemma4.json",
         "qwen3_5.json",
         "qwen3_5_dense.json",
         "qwen4_exp.json",
@@ -191,7 +189,7 @@ def test_specs_without_variants_are_returned_unchanged():
     """`for_config` is a no-op — identically `self` — without variants."""
     from prismaquant.model_profiles.structure import load_structure_spec
 
-    for spec_id in ("gemma4", "minimax_m2", "deepseek_v4"):
+    for spec_id in ("minimax_m2", "deepseek_v4"):
         spec = load_structure_spec(spec_id)
         if spec is None:
             continue

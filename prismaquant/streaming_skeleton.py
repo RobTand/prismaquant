@@ -7,6 +7,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import torch
+from torch import nn
+
+from .model_profiles.structure import structural_passthrough_tensors
+from .recipe_names import recipe_owner_name
 
 try:
     from accelerate import init_empty_weights
@@ -15,6 +19,84 @@ except ModuleNotFoundError:
     def init_empty_weights():
         with torch.device("meta"):
             yield
+
+
+def build_mtp_wrapper(config, profile) -> nn.Module:
+    inner = profile.build_mtp_module(getattr(config, "text_config", config))
+    if inner is None:
+        raise RuntimeError(f"profile {profile.name!r} declares MTP but does not build an MTP module")
+    wrapper = nn.Module()
+    wrapper.add_module("mtp", inner)
+    return wrapper
+
+
+def visual_recipe_prefixes(profile) -> tuple[str, ...]:
+    roots = getattr(profile, "visual_root_prefixes", tuple)()
+    return tuple(prefix + "." for root in roots or ("model.visual",)
+                 for prefix in (root, root.removeprefix("model.")))
+
+
+def require_source_shapes(expected, geometry, *, where):
+    """Check that the index supplies every expected slot at its live shape."""
+    missing = expected.keys() - geometry.keys()
+    if missing:
+        raise ValueError(f"{where} missing source slots: {sorted(missing)[:8]}")
+    for name, shape in expected.items():
+        actual = tuple(geometry[name].shape)
+        if actual != shape:
+            raise ValueError(f"{where} {name} source shape {actual} != {shape}")
+
+
+def assignment_structure(model_path, model, profile, assignment_names=None, *,
+                         sidecar_shapes=None, check_sidecar_sources=None) -> set[str]:
+    """Classify structural owners on the body, visual, and MTP skeletons."""
+    structural = set()
+
+    def under(prefixes):
+        roots = {prefix.rstrip(".") for prefix in prefixes}
+        return {name for name in assignment_names or ()
+                if name in roots or name.startswith(prefixes)}
+
+    def classify(skeleton, assigned, *, sidecar=False):
+        tensors = structural_passthrough_tensors(skeleton, profile)
+        fixed = {recipe_owner_name(name, profile) for name in tensors}
+        slots = {name: tuple(param.shape)
+                  for name, param in skeleton.named_parameters(remove_duplicate=False)
+                  if name not in tensors and recipe_owner_name(name, profile) in assigned}
+        shapes = {recipe_owner_name(name, profile): shape for name, shape in slots.items()}
+        missing = assigned - fixed - shapes.keys()
+        if missing:
+            raise ValueError(f"assigned auxiliary projection absent from model skeleton: {sorted(missing)}")
+        structural.update(fixed)
+        if sidecar and sidecar_shapes is not None:
+            sidecar_shapes.update(shapes)
+        return slots
+
+    resident = tuple(recipe_owner_name(prefix.rstrip("."), profile) + "."
+                     for prefix in profile.head_resident_extra_prefixes(model))
+    classify(model, under(resident))
+    visual_prefixes = visual_recipe_prefixes(profile)
+    visual = under(visual_prefixes)
+    mtp = under(("mtp.",))
+    classify_mtp = profile.has_mtp() and (mtp or assignment_names is None)
+    if mtp and not classify_mtp:
+        raise ValueError(f"assigned auxiliary projection absent from model profile: {sorted(mtp)}")
+    if visual or classify_mtp:
+        config = load_streaming_auto_config(model_path, model_path, trust_remote_code=profile.trust_remote_code)
+        if visual:
+            has_visual = any(name.startswith(visual_prefixes) for name, _ in model.named_modules())
+            visual_model = model if has_visual else build_streaming_skeleton(
+                config, multimodal=True, log_prefix="[assignment-structure]")
+            slots = classify(visual_model, visual, sidecar=True)
+            if check_sidecar_sources is not None:
+                check_sidecar_sources(visual_model, slots, visual_prefixes)
+        if classify_mtp:
+            with torch.device("meta"):
+                wrapper = build_mtp_wrapper(config, profile)
+                classify(wrapper, mtp, sidecar=True)
+                if check_sidecar_sources is not None and mtp:
+                    check_sidecar_sources(wrapper.mtp, None, (profile.mtp_source_prefix(),))
+    return structural
 
 
 @contextmanager
@@ -295,6 +377,7 @@ def _skeleton_config_and_class(config, *, multimodal: bool,
 def load_streaming_auto_config(source_model: str, staged_model: str, *,
                                local_files_only: bool = False, trust_remote_code: bool = True):
     """Keep stock HF config loading behind one streaming input boundary."""
+    from .checkpoint_read_scope import bound_checkpoint_for
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     from transformers import AutoConfig
@@ -302,6 +385,13 @@ def load_streaming_auto_config(source_model: str, staged_model: str, *,
     options = {"local_files_only": True} if local_files_only else {}
     from prismaquant.staged_tier_policy import active_policy
 
+    config_path = Path(source_model) / "config.json"
+    owner = bound_checkpoint_for(config_path)
+    if owner is not None:
+        staged_config = Path(staged_model) / "config.json"
+        raw = (owner.metadata["config.json"] if bound_checkpoint_for(staged_config) is owner
+               else staged_config.read_bytes())
+        return load_streaming_config_from_bytes(staged_model, raw, trust_remote_code=trust_remote_code)
     if active_policy() is None or Path(source_model).resolve() != Path(staged_model).resolve():
         return AutoConfig.from_pretrained(
             staged_model, trust_remote_code=trust_remote_code, **options)
@@ -309,12 +399,13 @@ def load_streaming_auto_config(source_model: str, staged_model: str, *,
     from prismaquant.staged_whole_file import read_staged_source_metadata_bytes
 
     raw = read_staged_source_metadata_bytes(
-        Path(source_model) / "config.json", label="streaming AutoConfig input")
+        config_path, label="streaming AutoConfig input")
     return load_streaming_config_from_bytes(source_model, raw)
 
 
-def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None):
+def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None, trust_remote_code=False):
     """The existing stock AutoConfig adapter over verified config bytes."""
+    from .checkpoint_read_scope import require_single_checkpoint_config
     from prismaquant.model_runtime import initialize_model_runtime
     initialize_model_runtime()
     from transformers import AutoConfig
@@ -323,10 +414,9 @@ def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None):
     if not isinstance(raw, bytes):
         raise ValueError("streaming AutoConfig requires immutable config bytes")
     config_dict = json.loads(raw)
-    if config_dict.get("configuration_files"):
-        raise RuntimeError("undeclared configuration-file indirection is unsupported")
+    require_single_checkpoint_config(config_dict)
     auto_map = config_dict.get("auto_map", {})
-    if isinstance(auto_map, dict) and auto_map.get("AutoConfig"):
+    if not trust_remote_code and isinstance(auto_map, dict) and auto_map.get("AutoConfig"):
         raise RuntimeError("undeclared dynamic AutoConfig execution is unsupported")
 
     if reserve_bytes is not None:
@@ -335,7 +425,7 @@ def load_streaming_config_from_bytes(source_model, raw, *, reserve_bytes=None):
         config.write(raw)
         config.flush()
         return AutoConfig.from_pretrained(
-            source_model, trust_remote_code=False, local_files_only=True,
+            source_model, trust_remote_code=trust_remote_code, local_files_only=True,
             _configuration_file=config.name)
 
 

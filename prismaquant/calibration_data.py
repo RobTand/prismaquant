@@ -13,7 +13,7 @@ import stat
 
 import torch
 
-from .digests import bytes_sha256hex
+from .digests import bytes_sha256hex, text_sha256hex
 from .source_read_plan import safetensors_prefix_length
 
 
@@ -599,6 +599,11 @@ class CalibrationRequest:
 class CalibrationDraw:
     selection_repeats: tuple[torch.Tensor, ...]
     fit_ids: torch.Tensor | None = None
+
+
+def validation_calibration_provenance(repeat_hashes: Sequence[str]) -> dict[str, object]:
+    combined = text_sha256hex("\n".join(repeat_hashes)) if len(repeat_hashes) > 1 else next(iter(repeat_hashes), None)
+    return {"calib_hash": combined, "calib_repeat_hashes": list(repeat_hashes)}
 
 
 def load_validation_calibration(tokenizer, request: CalibrationRequest) -> CalibrationDraw:

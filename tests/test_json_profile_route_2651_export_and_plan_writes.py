@@ -36,15 +36,17 @@ def _export_writes(root, monkeypatch):
     source.mkdir()
     (source / "config.json").write_text(json.dumps({
         "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
-        "vision_config": {"num_hidden_layers": 1},
+        "vision_config": {"num_hidden_layers": 1, "hidden_size": 32, "head_dim": 16,
+                          "num_attention_heads": 2, "num_key_value_heads": 2},
     }))
-    vision = "model.vision_tower.vision_model.encoder.layers.0.attn.qkv"
+    vision = "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear"
     save_file({vision + ".weight": torch.ones(32, 32, dtype=torch.bfloat16) / 64},
               str(source / "model.safetensors"))
     recipe = root / "layer_config.json"
     recipe.write_text(json.dumps({vision: "FP8_E4M3"}))
     output = root / "export"
-    # Replace the text-body GPU sweep. Keep the export writes on CPU.
+    # Replace text-model setup and the GPU sweep. Keep the export writes on CPU.
+    monkeypatch.setattr(exporter, "_native_export_skeleton", lambda *a, **k: torch.nn.Module())
     monkeypatch.setattr(exporter, "materialize_tensors_streaming", lambda *a, **k: ({}, {}))
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *a, **k: torch.device("cpu"))
     monkeypatch.setattr(exporter, "_ALLOCATOR_TARGET_PROFILE", "research")

@@ -55,27 +55,17 @@ Fused-sibling groups, the dense-FFN ``w13`` (= w1 + w3) fusion, and the
 (``{qkv_proj: [q,k,v], w13: [w1,w3], in_proj: [in_proj]}``) — no
 hand-coded patterns to drift.
 
-Pins: the tied embedding (``embed_tokens`` / ``lm_head``), every RMSNorm
-(``operator_norm``, ``ffn_norm``, ``q_layernorm``, ``k_layernorm``,
-``embedding_norm``), the depthwise ``conv.conv`` Conv1d (stateful, not a
-Linear), the tiny MoE router ``feed_forward.gate``, and the F32
-``feed_forward.expert_bias`` routing-correction buffer
-(``use_expert_bias=True``; vLLM loads it as
-``gate.e_score_correction_bias``).
+The profile pins the MoE router ``feed_forward.gate`` and the two mixer
+Linears ``conv.in_proj`` and ``conv.out_proj``. Stock vLLM v0.26.0 creates
+``ShortConv`` without a quantization config. Compressed-tensors load failed
+with ``KeyError`` for ``short_conv.out_proj.input_global_scale``. Stock vLLM v0.28
+passes ``quant_config`` to ``ShortConv`` and its ``out_proj`` Linear.
+The 2026-09-06 Tessera run refused strict cell qualification for
+``short_conv.out_proj``. Cached export with ``--cached-units`` refuses the
+three row slices of ``short_conv.in_proj``.
 
-The short-conv mixer Linears ``conv.in_proj`` / ``conv.out_proj`` are also
-pinned (BF16 passthrough). vLLM builds the mixer via
-``ShortConv(... prefix=".conv")`` WITHOUT a ``quant_config``
-(vllm/model_executor/models/lfm2_moe.py), so those Linears are always
-unquantized at serving time — emitting compressed-tensors scales for them
-makes the artifact fail to load (``KeyError: …short_conv.out_proj.
-input_global_scale``). Pinning keeps the export aligned with what vLLM can
-actually consume. They are a small share of params (the MoE experts hold
-~93%), so the bpp cost is negligible.
-
-Text-only family: no multimodal umbrella and no MTP head, so
-``live_to_recipe_name`` / ``source_tensor_name`` are identity and
-``has_mtp`` stays False.
+This text-only family has no MTP head. Checkpoint and HF live names match.
+The profile also maps the vLLM ``short_conv`` spelling to the recipe name.
 """
 from __future__ import annotations
 
@@ -130,8 +120,7 @@ class Lfm2MoeProfile(ModelProfile):
             mapped = mapped.replace(".conv.", ".short_conv.")
         return mapped
 
-    # `source_tensor_name`, `export_tensor_name`, and `live_to_recipe_name`
-    # all stay identity (inherited): LFM2.5 is text-only with a flat
+    # Source and export tensor names stay identical. LFM2.5 has a flat
     # `model.layers.X.*` tree and no `language_model` infix. The export
     # path emits recipe-form keys (`...conv.in_proj`, `...experts.E.w1`);
     # vLLM's own `load_weights` applies the `.conv.` -> `.short_conv.` and
@@ -145,7 +134,6 @@ class Lfm2MoeProfile(ModelProfile):
     #   - packed_experts.projection_splits: gate_up_proj -> [w1, w3],
     #                                        down_proj    -> [w2]
     #   - per_expert_regex matching ...experts.E.(w1|w2|w3)
-    #   - pins for embed/lm_head/all norms/conv.conv/gate/expert_bias
     # No further overrides are required.
 
     # ------------------------------------------------------------

@@ -48,7 +48,11 @@ def test_qwen4_wrapper_uses_the_runtime_hyper_connection_and_qsa_names():
                                        source, profile=p)
     ignore = set(config["ignore"])
     for side in ("attn", "mlp"):
-        assert "language_model." + block + side + "_hyper_connection.input_mix_weight_down_block_inject" in ignore
+        owner = "language_model." + block + side + "_hyper_connection.input_mix_weight_down_block_inject"
+        assert owner in ignore
+        assert p.is_pinned_name(owner + ".weight")
+        assert not p.is_pinned_name(owner + "_extra")
+        assert not p.is_pinned_name(owner, pins=(side + "_hyper_connection.block_inject_weight",))
     assert "language_model.model.hyper_connection_mixer.input_mix_weight_down" in ignore
     assert "language_model." + attn + "indexer.index_qk_proj" in ignore
     assert "language_model." + attn + "qkv_proj" not in ignore

@@ -53,6 +53,7 @@ from .activation_cache_io import (
 )
 from .digests import DIRECT_ASCII_STRICT
 from .file_identity import file_stat_signature
+from .recipe_names import recipe_owner_name
 from .tensor_digests import tensor_hash_update as _tensor_hash_update
 
 _SHARED_FROZEN_WEIGHT_FORMAT_CACHE: OrderedDict[
@@ -1880,7 +1881,7 @@ def _check_resumed_render_score_policies(
 
 
 def production_cache_priced_input_global_scales(
-    cache, *, where: str = "ProductionWeightCache",
+    cache, *, profile=None, where: str = "ProductionWeightCache",
 ) -> dict[str, float]:
     """The static G each unit's retained render score was priced at.
 
@@ -1910,6 +1911,7 @@ def production_cache_priced_input_global_scales(
         if priced is None:
             continue
         qname, priced_value, _max_abs, _policy, priced_quantizer = priced
+        qname = recipe_owner_name(qname, profile)
         # The measurement side of the same refusal: a KL hook about to measure
         # against these costs reads them through here, so the arithmetic check
         # belongs on this path too, not only on resume.
@@ -1959,17 +1961,8 @@ class PerturbedActivationCache:
         # for the convention note (we store max_abs directly; the export's
         # vLLM-facing metadata is derived via
         # native_render_codec.nvfp4_input_global_scale_from_max_abs).
-        if production_weight_cache is not None and (
-            production_weight_cache.activation_max_abs
-            or production_weight_cache.activation_scales
-        ):
-            src = (
-                production_weight_cache.activation_max_abs
-                or production_weight_cache.activation_scales
-            )
-            self._activation_scales: dict[str, float] = dict(src)
-        else:
-            self._activation_scales = {}
+        self._activation_scales = ({} if production_weight_cache is None
+                                   else production_weight_cache.recipe_activation_max_abs(profile))
         # #227: the maximum above says what the unit's activations reach; it
         # does NOT say which input-global-scale policy the cache's costs were
         # priced under, and the same maximum prices G=6/amax or G=448*6/amax.
@@ -1981,6 +1974,7 @@ class PerturbedActivationCache:
             self._priced_input_global_scales = (
                 production_cache_priced_input_global_scales(
                     production_weight_cache,
+                    profile=profile,
                     where="assignment-KL hooks",
                 )
             )
@@ -2086,7 +2080,9 @@ class PerturbedActivationCache:
                 reason="frozen weight cache fill",
             )
             production = (
-                self._production_weight_cache.get(param_plan.name, fmt)
+                self._production_weight_cache.get(
+                    param_plan.name, fmt, expected_shape=param.shape,
+                )
                 if self._production_weight_cache is not None
                 else None
             )
@@ -2362,7 +2358,7 @@ class PerturbedActivationCache:
             if q is None and self._production_weight_cache is not None:
                 fmt_canon = fr.canonical_format_name(param_plan.spec.name)
                 production = self._production_weight_cache.get(
-                    param_plan.name, fmt_canon,
+                    param_plan.name, fmt_canon, expected_shape=param.shape,
                 )
                 if production is not None:
                     q = production.to(

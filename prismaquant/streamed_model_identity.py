@@ -7,13 +7,16 @@ import os
 from pathlib import Path
 import re
 
+from .contract_checks import checkpoint_index_json, strict_json_loads
+from .file_identity import file_stat_signature
+
 from prismaquant.dev_mode import dev_mode_enabled, dev_stamp, dev_warning, seal_check
-from .digests import DIRECT_ASCII_LAX, DIRECT_UTF8_INDENT2_STRICT, SafetensorsSpanDigests, file_sha256hex
+from .digests import DIRECT_ASCII_LAX, DIRECT_UTF8_INDENT2_STRICT, SafetensorsSpanDigests, file_digest_sha256hex, file_sha256hex
 from .streamed_identity_cache import (
     STREAMED_MODEL_IDENTITY_CACHE_SCHEMA, STREAMED_MODEL_IDENTITY_SCHEMA,
     TENSOR_INDEX_ORIGIN,
     _CLIENT_LOCAL_DEVICE_FILESYSTEMS, _FINGERPRINT_FIELDS, _MOUNTINFO, _REUSE_FINGERPRINT_FIELDS,
-    _local_checkpoint_shards, _mount_filesystem_type, _read_streamed_model_identity_cache,
+    _local_checkpoint_shards, indexed_checkpoint_tensors, _mount_filesystem_type, _read_streamed_model_identity_cache,
     _well_formed_fingerprint, device_number_is_client_local, stat_fingerprint,
     stat_fingerprint_reuse, stat_fingerprint_reusable, validate_streamed_model_identity,
 )
@@ -119,7 +122,8 @@ def _read_source_checkpoint_digest_cache(
     return reusable
 
 
-canonical_fingerprint_key = DIRECT_ASCII_LAX.text
+def canonical_fingerprint_key(fingerprint):
+    return DIRECT_ASCII_LAX.text(fingerprint)
 
 
 def portable_fingerprint_key(fingerprint: dict[str, object]) -> str:
@@ -335,7 +339,8 @@ def build_source_checkpoint_identity(
     # by an LFS hash; naming shards by that would make the SAME checkpoint
     # reached through a snapshot and through a plain directory two different
     # sources. Recover the in-checkpoint spelling from the directory listing.
-    name_by_resolved: dict[str, str] = {}
+    name_by_resolved = {str((root / name).resolve()): name
+                        for name in sorted(set((checkpoint_weight_map or {}).values()))}
     if root.is_dir():
         for entry in root.rglob("*.safetensors"):
             try:
@@ -505,19 +510,16 @@ def source_model_decode_contract(original_checkpoint_root: str | Path) -> str | 
     through to an HF load because their quantization metadata is incomplete.
     No tensor payload is read here.
     """
-    from .source_read_plan import live_weight_map, read_safetensors_header
+    from .source_read_plan import live_weight_map
 
     root = Path(original_checkpoint_root)
-    raw, shards = _local_checkpoint_shards(root)
-    if raw is None or shards is None:
+    raw, _ = _local_checkpoint_shards(root, loads=checkpoint_index_json)
+    if raw is None:
         return None
-    headers = {
-        str(path.resolve()): read_safetensors_header(str(path))[0]
-        for path in shards
-    }
+    headers = checkpoint_shard_headers(root, raw)
 
     def row(shard, name):
-        value = headers[str(Path(shard).resolve())].get(name)
+        value = headers[Path(shard).name].get(name)
         if not isinstance(value, dict):
             raise ValueError(f"source header {shard} is missing tensor {name!r}")
         return value
@@ -570,6 +572,112 @@ def source_model_decode_contract(original_checkpoint_root: str | Path) -> str | 
             name, shape, tuple(row(scale_shard, scale_name).get("shape", ())), block,
         )
     return NATIVE_FP8_SOURCE_DECODE
+
+
+def render_file_digest(path: Path, observed: dict) -> str:
+    """Hash an open cache file and record the identity used for the read."""
+    if path not in observed:
+        entry = file_stat_signature(path.lstat())
+        with path.open("rb") as stream:
+            signature = file_stat_signature(os.fstat(stream.fileno()))
+            digest = file_digest_sha256hex(stream)
+        observed[path] = ((entry, signature), digest)
+        require_render_files_unchanged({path: observed[path]})
+    return observed[path][1]
+
+
+def require_render_files_unchanged(observed: dict) -> None:
+    for path, (signature, _) in observed.items():
+        if (file_stat_signature(path.lstat()), file_stat_signature(path.stat())) != signature:
+            raise ValueError(f"Cache file changed during render or replay: {path}")
+
+
+def read_production_cache_index(path, digest_file=file_digest_sha256hex, *, expected_sha256=None):
+    """Read a trusted cache index and verify the bytes of the open file."""
+    import pickle
+
+    path = Path(path)
+    with path.open("rb") as stream:
+        signature = stat_fingerprint(path, os.fstat(stream.fileno()))
+        digest = digest_file(stream)
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise ValueError("Production cache index SHA-256 differs from the KL receipt")
+        stream.seek(0)
+        cache = pickle.load(stream)
+        if signature != stat_fingerprint(path, path.stat()):
+            raise ValueError("Production cache index changed while it was open")
+    return cache, digest
+
+
+def indexed_source_geometry(model_path, prefixes):
+    from .source_read_plan import source_geometry
+
+    return source_geometry({
+        str(shard): [(key, key) for key in keys]
+        for shard, keys in indexed_checkpoint_tensors(model_path, prefixes).items()
+    }, {})
+
+
+def checkpoint_shard_headers(root, weight_map):
+    """Require exact agreement between each shard header and the index."""
+    from .source_read_plan import read_safetensors_header
+
+    by_shard = {}
+    for key, name in weight_map.items():
+        by_shard.setdefault(name, set()).add(key)
+    headers = {}
+    for name, owned in by_shard.items():
+        path = Path(root) / name
+        header, _, _ = read_safetensors_header(
+            str(path), loads=lambda raw: strict_json_loads(raw, duplicate=lambda key: ValueError(
+                f"{path}: duplicate safetensors header key {key!r}")))
+        actual = header.keys() - {"__metadata__"}
+        if owned != actual:
+            raise ValueError(
+                f"{path}: checkpoint shard ownership mismatch. "
+                f"Missing keys: {sorted(owned - actual)[:8]}. "
+                f"Unowned keys: {sorted(actual - owned)[:8]}.")
+        headers[name] = header
+    return headers
+
+
+def checkpoint_read_fence(root: str | Path, *, weight_map=None) -> dict:
+    """Record the directory entries and files used by checkpoint loaders."""
+    root = Path(root)
+    def signature(path):
+        return stat_fingerprint(path, path.lstat()), stat_fingerprint(path, path.stat())
+
+    paths = {root, *root.glob("*.py")}
+    paths.update(root / name for name in SOURCE_CHECKPOINT_METADATA_FILES
+                 if (root / name).exists())
+    fence = {path: signature(path) for path in paths}
+    if weight_map is None:
+        weight_map, _ = _local_checkpoint_shards(root, loads=checkpoint_index_json)
+        if weight_map:
+            checkpoint_shard_headers(root, weight_map)
+    if not weight_map:
+        raise ValueError(f"Checkpoint has no indexed safetensors under {root}")
+    fence.update({root / name: signature(root / name) for name in set(weight_map.values())})
+    require_checkpoint_read_fence(fence)
+    return fence
+
+
+def require_checkpoint_read_fence(fence: dict) -> None:
+    """Refuse changes to a checkpoint entry or its target during a load."""
+    for path, expected in fence.items():
+        try:
+            actual = (stat_fingerprint(path, path.lstat()), stat_fingerprint(path, path.stat()))
+        except OSError as exc:
+            raise ValueError(f"Checkpoint source changed during load: {path}") from exc
+        if actual != expected:
+            raise ValueError(f"Checkpoint source changed during load: {path}")
+
+
+def authorized_staged_weight_map(staged, original):
+    staged_map, _ = _local_checkpoint_shards(staged, loads=checkpoint_index_json)
+    if not staged_map or any(original.get(key) != shard for key, shard in staged_map.items()):
+        raise ValueError("Staged checkpoint index is not a subset of the verified original index")
+    return staged_map
 
 
 def build_source_model_binding(

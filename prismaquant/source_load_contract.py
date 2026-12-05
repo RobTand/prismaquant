@@ -4,6 +4,13 @@ _INITIALIZATION_CONTRACT_ATTRIBUTE = "_prismaquant_pretrained_initialization_con
 MTP_LAYER_INITIALIZATION_SCHEMA = "prismaquant.mtp_layer_initialization.v1"
 
 
+def require_complete_pretrained_load(loading, *, where):
+    incomplete = {key: sorted(loading[key], key=str)[:8]
+                  for key in ("missing_keys", "mismatched_keys", "error_msgs") if loading[key]}
+    if incomplete:
+        raise ValueError(f"{where} did not load the source model weights: {incomplete}")
+
+
 def clear_pretrained_initialization_contract(model):
     """Retire an earlier completion before checkpoint finalization starts."""
     model.__dict__.pop(_INITIALIZATION_CONTRACT_ATTRIBUTE, None)

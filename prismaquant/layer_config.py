@@ -12,6 +12,9 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 
+from .contract_checks import strict_json_loads
+from .digests import DIRECT_UTF8_STRICT, is_sha256hex, text_sha256hex
+from .recipe_names import recipe_owner_entries, strip_weight_leaf as strip_weight
 from prismaquant.schemas import (
     LAYER_CONFIG_META_KEY, RECIPE_SERVING_FIELDS,
     refuse_retired_codebook_format,
@@ -20,18 +23,16 @@ from prismaquant.schemas import (
 )
 
 
-def strip_weight(name: str) -> str:
-    """Normalize tensor names to module qnames."""
-    return name[:-len(".weight")] if name.endswith(".weight") else name
-
-
 BODY_ASSIGNMENT_BPP_SCOPE = "body_assignment_tensor_payload"
 HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE = "body_and_head_assignment_tensor_payload"
 RESOLVED_ASSIGNMENT_SCHEMA = "prismaquant.validated_resolved_assignment.v2"
+VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA = "prismaquant.validated_frontier_assignment.v1"
 PACT_V2_ASSIGNMENT_SCHEMA = "prismaquant.pact_v2_assignment.v1"
 PACT_V2_SERVED_VALIDATION_SCHEMA = "prismaquant.pact_v2_served_validation.v1"
 SERVED_VALIDATION_KEY = "pact_v2_served_validation"
 PACT_V2_RECEIPT_PIN = "served_validation_receipt_sha256"
+_KL_SCOPE_FIELDS = ("kl_scope", "token_scope", "eval_protocol", "evaluation_protocol",
+                    "measurement_protocol", "measurement_purpose")
 
 
 def is_layer_config_meta_key(name: str) -> bool:
@@ -42,6 +43,79 @@ def layer_config_metadata(payload: Mapping) -> dict:
     """Return the reserved metadata block of a layer_config payload."""
     meta = payload.get(LAYER_CONFIG_META_KEY) if isinstance(payload, Mapping) else None
     return dict(meta) if isinstance(meta, Mapping) else {}
+
+
+def require_bound_assignment_policy(row, resolved) -> None:
+    for field in ("profile_pins", "ignore", "explicit_ignore", "allow_pinned", "measurement_inputs"):
+        if field in row and row[field] != resolved.get(field):
+            raise ValueError(f"Measured {field} is outside the verified assignment payload. Remeasure KL.")
+
+
+def verified_resolved_assignment_payload(row: Mapping) -> Mapping:
+    payload = row.get("resolved_assignment_payload")
+    if not isinstance(payload, Mapping):
+        raise ValueError("resolved measured assignment payload must be an object")
+    if row.get("resolved_assignment_payload_sha256") != text_sha256hex(DIRECT_UTF8_STRICT.text(payload)):
+        raise ValueError(
+            "resolved measured assignment payload does not match the identity bound to its KL result"
+        )
+    require_bound_assignment_policy(row, payload)
+    return payload
+
+
+def kl_measurement_scope(receipt):
+    calibration = receipt.get("calibration", {})
+    if not isinstance(calibration, Mapping):
+        raise ValueError("Invalid KL calibration header")
+    scope = {key: calibration.get(key, receipt.get(key)) for key in _KL_SCOPE_FIELDS}
+    if any(key in receipt and receipt[key] != value for key, value in scope.items()):
+        raise ValueError("Conflicting KL measurement scope in receipt header")
+    return scope
+
+
+def row_matches_kl_scope(row, scope, evidence=None):
+    if not isinstance(row, Mapping) or scope["kl_scope"] not in ("full_sequence", "last_token"):
+        return False
+    if evidence is None:
+        evidence = row.get("measurement_inputs", {})
+    return (isinstance(evidence, Mapping)
+            and all(row.get(key) == value and evidence.get(key, value) == value
+                    for key, value in scope.items()))
+
+
+def require_common_kl_input_binding(rows, *, expected_draw=None, expected_scope=None):
+    common = None
+    digests = {}
+    for inputs in rows:
+        if expected_draw is not None and not (isinstance(expected_draw, str) and expected_draw):
+            raise ValueError("Frontier row lacks a source and render binding for its calibration draw. Remeasure KL.")
+        if (not isinstance(inputs, Mapping) or not isinstance(inputs.get("source_binding"), Mapping)
+                or not is_sha256hex(inputs.get("cache_sha256"))
+                or not isinstance(inputs.get("render_files"), list)):
+            raise ValueError("Frontier row lacks a source and render binding. Remeasure KL.")
+        draw = inputs.get("draw_digest")
+        scope = inputs.get("kl_scope")
+        if not isinstance(draw, str) or not draw or scope not in ("full_sequence", "last_token"):
+            raise ValueError("Frontier row lacks a calibration draw and KL scope binding. Remeasure KL.")
+        if expected_draw is not None and draw != expected_draw:
+            raise ValueError("Frontier row lacks a source and render binding for its calibration draw. Remeasure KL.")
+        if expected_scope is not None and any(inputs.get(key, value) != value for key, value in expected_scope.items()):
+            raise ValueError("Frontier row differs from its measurement scope. Remeasure KL.")
+        binding = (inputs["source_binding"], inputs["cache_sha256"], draw, scope, inputs.get("measurement_purpose"))
+        if common is None:
+            common = binding
+        elif binding != common:
+            raise ValueError(
+                "Frontier comparison requires a common checkpoint binding, calibration draw, KL scope, "
+                "and production cache digest. Remeasure KL.")
+        for render in inputs["render_files"]:
+            if (not isinstance(render, list) or len(render) != 3
+                    or not all(isinstance(value, str) and value for value in render[:2])
+                    or not is_sha256hex(render[2])):
+                raise ValueError("Invalid frontier render binding. Remeasure KL.")
+            unit, fmt, digest = render
+            if digests.setdefault((unit, fmt), digest) != digest:
+                raise ValueError(f"Conflicting disk render digests for {unit} at {fmt}. Remeasure KL.")
 
 
 def quantizable_population_counts(population: Mapping) -> tuple[int, int]:
@@ -351,24 +425,28 @@ def canonicalize_format(entry: dict | str | int) -> str:
     raise ValueError(f"unsupported scheme: {entry!r}")
 
 
-def canonicalize_assignment(raw: Mapping) -> dict[str, str]:
-    return {
-        strip_weight(str(name)): canonicalize_format(entry)
+def canonicalize_assignment(raw: Mapping, profile=None) -> dict[str, str]:
+    return recipe_owner_entries({
+        name: canonicalize_format(entry)
         for name, entry in raw.items()
         if not is_layer_config_meta_key(name)
-    }
+    }, profile, where="layer config")
 
 
 def load_assignment(path: str | Path) -> dict[str, str]:
     """Read a flat layer config or a Pareto v2 assignment envelope."""
-    path = Path(path)
-    return canonicalize_assignment(layer_config_entries(json.loads(path.read_text()), where=str(path)))
+    return canonicalize_assignment(layer_config_entries(read_layer_config_json(path), where=str(path)))
+
+
+def read_layer_config_json(path: str | Path):
+    return strict_json_loads(Path(path).read_text(), duplicate=lambda key: ValueError(f"duplicate JSON key {key!r}"))
 
 
 def layer_config_entries(payload, *, where: str) -> Mapping:
     if isinstance(payload, Mapping):
         validate_assignment_metadata_location(payload, where)
-        if payload.get("schema") == "prismaquant.allocator.pareto_assignment.v2":
+        if payload.get("schema") in ("prismaquant.allocator.pareto_assignment.v2",
+                                     VALIDATED_FRONTIER_ASSIGNMENT_SCHEMA):
             payload = payload.get("assignment")
         else:
             payload = {key: value for key, value in payload.items() if key not in RECIPE_SERVING_FIELDS}

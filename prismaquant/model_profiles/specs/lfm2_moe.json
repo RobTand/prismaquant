@@ -20,7 +20,12 @@
     "promote_inner_model_type": false
   },
   "naming": {
-    "live_to_recipe": [],
+    "live_to_recipe": [
+      {
+        "regex": "(^|\\.)short_conv\\.",
+        "replace": "\\1conv."
+      }
+    ],
     "recipe_to_source": [],
     "recipe_to_vllm": [
       {
@@ -56,17 +61,10 @@
   "moe": {
     "per_expert_regex": "re:^model[.]layers[.][0-9]+[.]feed_forward[.]experts[.][0-9]+[.](w1|w2|w3)$"
   },
+  "_comment": "Tessera export_setup refuses the 32 x 2048 LFM2.5-8B-A1B router. See the pin audit in docs/ARCHITECTURE.md.",
   "pinned_names": [
-    "model.embed_tokens",
-    "model.embedding_norm",
-    "operator_norm",
-    "ffn_norm",
-    "self_attn.q_layernorm",
-    "self_attn.k_layernorm",
-    "conv.conv",
     "conv.in_proj",
     "conv.out_proj",
-    "feed_forward.gate",
-    "feed_forward.expert_bias"
+    "feed_forward.gate"
   ]
 }

@@ -307,11 +307,13 @@ def test_streamed_producer_stamps_original_file_source_once(tmp_path, monkeypatc
 
     root, model = _source(tmp_path)
     returned = pwc.ProductionWeightCache(weights={}, levers={}, metadata={})
-    closed = []
+    events = []
     context = SimpleNamespace(
         model=model, layers_prefix="layers.", num_layers=0,
         install=lambda *args: None, unload=lambda *args: None,
-        shutdown=lambda: closed.append(True),
+        require_source_layer_coverage=lambda: events.append("coverage"),
+        begin_source_initialization_audit=lambda: events.append("audit"),
+        shutdown=lambda: events.append("shutdown"),
     )
     monkeypatch.setattr(streaming, "_build_streaming_context", lambda *args, **kwargs: context)
     monkeypatch.setattr(streaming, "run_streaming_render", lambda *args, **kwargs: returned)
@@ -321,6 +323,6 @@ def test_streamed_producer_stamps_original_file_source_once(tmp_path, monkeypatc
         formats=["FP8_E4M3"], levers={}, cache_dir=tmp_path / "cache",
         device="cpu", dtype=torch.float32,
     )
-    assert closed == [True]
+    assert events == ["coverage", "audit", "shutdown"]
     assert result.metadata["source_binding"] == _binding(root)
     result.require_source_binding(_binding(root), where="streamed attachment")

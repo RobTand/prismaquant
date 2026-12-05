@@ -41,7 +41,10 @@ def _build(directory, model_dir, assignment, dtype):
     def load_model(path, **kwargs):
         model = _TinyChain().eval()
         model.load_state_dict(load_file(str(Path(path) / "model.safetensors")), assign=True)
-        return model.to(dtype=kwargs["torch_dtype"])
+        assert kwargs["output_loading_info"] is True
+        return model.to(dtype=kwargs["torch_dtype"]), {
+            "missing_keys": [], "mismatched_keys": [], "error_msgs": [],
+        }
 
     output = directory / "cache.pkl"
     with pytest.MonkeyPatch.context() as patch:
@@ -137,7 +140,12 @@ def _check_independent_attachment(tmp_path, monkeypatch, case, cache_source, *, 
     expected_source = model_dir if case == "hf_id" else attach_source
 
     def detect_profile(path):
-        assert Path(path) == Path(expected_source)
+        from prismaquant.checkpoint_read_scope import bound_checkpoint_for
+
+        assert Path(path).resolve() == Path(expected_source).resolve()
+        source = bound_checkpoint_for(Path(path) / "config.json")
+        assert source.metadata["config.json"] == (Path(expected_source) / "config.json").read_bytes()
+        assert source.weight_map == dict.fromkeys(("embed.weight", "l1.weight", "l2.weight"), "model.safetensors")
         return DefaultProfile()
 
     monkeypatch.setattr(model_profiles, "detect_profile", detect_profile)
@@ -146,6 +154,11 @@ def _check_independent_attachment(tmp_path, monkeypatch, case, cache_source, *, 
     argv = ["--model", str(attach_source), "--production-weight-cache", str(produced),
             "--production-cache-lru-gb", "0"]
     if validation:
+        from prismaquant import streaming_skeleton
+
+        monkeypatch.setattr(streaming_skeleton, "load_streaming_auto_config", lambda *a, **k: None)
+        monkeypatch.setattr(streaming_skeleton, "build_streaming_skeleton", lambda *a, **k: _TinyChain())
+
         def validated_source(path):
             assert Path(path) == Path(expected_source)
             raise _ReachedAttachment

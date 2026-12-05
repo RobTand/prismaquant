@@ -31,28 +31,17 @@ def stage_request():
 
 def run_shell(tmp_path):
     guard = section("require_stage_settings() {", "# CB / GGUF col-weights")
-    loop = section("      VAK_PART_FILES=()", '      python3 - "$VALIDATION_JSON"')
-    body = guard + "\nVAK_COMMON_ARGS=()\nVALIDATED_ASSIGNMENT_ARGS=(--assignment " + shlex.quote(
+    loop = section("      VAK_PART_FILES=()", "      # Lazy expert fill")
+    body = guard + "\nVALIDATED_ASSIGNMENT_ARGS=(--assignment " + shlex.quote(
         f"row={tmp_path / 'assignment.json'}") + ")\n" + loop
     env = dict(os.environ, VAK_PART_DIR=str(tmp_path), WORK_DIR=str(tmp_path),
                STAGE_SETTINGS_PATH=str(tmp_path / "stage_settings.json"),
-               PROBE_PATH=str(tmp_path / "probe.pkl"), COST_PATH=str(tmp_path / "cost.pkl"),
-               PROD_CACHE_RAW=str(tmp_path / "cache.pkl"),
+               FRONTIER_DRAW_DIGEST="a" * 32,
                VALIDATED_FRONTIER_DATASET=str(tmp_path / "corpus.txt"))
     env["AUDIT_PYTHON"] = sys.executable
-    env["AUDIT_CALLS"] = str(tmp_path / "calls.txt")
-    wrapper = r'''
-set -euo pipefail
-python3() {
-  if [[ "${1:-}" == "-m" && ( "${2:-}" == "prismaquant.validate_assignments_kl" || "${2:-}" == "prismaquant.aura_cost" ) ]]; then
-    printf '%s\n' "$*" >> "$AUDIT_CALLS"
-    return 0
-  fi
-  "$AUDIT_PYTHON" "$@"
-}
-'''
-    return subprocess.run(["bash", "-c", wrapper + body], env=env,
-                          text=True, capture_output=True)
+    wrapper = 'set -euo pipefail\npython3() { "$AUDIT_PYTHON" "$@"; }\n'
+    return subprocess.run(["bash", "-c", wrapper + body + 'printf "%s\\n" "${VAK_PART_FILES[@]}"'],
+                          env=env, text=True, capture_output=True)
 
 
 
@@ -96,7 +85,6 @@ def _measure_point(tmp_path, shape):
     assignment.write_text(json.dumps(candidate_payload, indent=2, sort_keys=True) + "\n")
     corpus = tmp_path / "corpus.txt"
     corpus.write_bytes(b"calibration text\n")
-    point = tmp_path / "vak_row.json"
     from prismaquant.production_weight_cache import ProductionWeightCache
     probe, costs, cache = (tmp_path / name for name in ("probe.pkl", "cost.pkl", "cache.pkl"))
     probe.write_bytes(pickle.dumps({"stats": {}}))
@@ -104,8 +92,7 @@ def _measure_point(tmp_path, shape):
     cache.write_bytes(pickle.dumps(ProductionWeightCache(weights={}, levers={}, metadata={})))
     first = run_shell(tmp_path)
     assert first.returncode == 0, first.stderr
-    point.write_text(json.dumps({"results": [{"label": "row"}]}))
-    (tmp_path / "calls.txt").unlink()
+    Path(first.stdout.splitlines()[-1]).write_text(json.dumps({"results": [{"label": "row"}]}))
     return tmp_path
 
 
@@ -129,6 +116,7 @@ REUSE_CHANGES = [
 ] + [("pareto-v2", "wrapper-metadata"), ("pareto-v2", "nested-metadata")])
 def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change, measured_point):
     shutil.copytree(measured_point(shape), tmp_path, dirs_exist_ok=True)
+    original, = (path for path in tmp_path.glob("vak_row_*.json") if not path.name.endswith(".settings.json"))
     base = tmp_path / "artifacts/layer_config.json"
     base_payload = json.loads(base.read_text())
     assignment = tmp_path / "assignment.json"
@@ -163,15 +151,17 @@ def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change, m
         payload.metadata["lazy_expert_renders"] = 1
         cache.write_bytes(pickle.dumps(payload))
     result = run_shell(tmp_path)
-    assert not (tmp_path / "calls.txt").exists()
-    if change in {"changed-candidate", "changed-base", "changed-corpus"}:
-        assert result.returncode == 2, (result.stdout, result.stderr)
-        assert "DIFFERENT settings" in result.stdout + result.stderr
-    elif change == "nested-metadata":
-        assert result.returncode != 0
-        assert "assignment: __prismaquant__ belongs outside the assignment" in result.stderr
+    assert result.returncode == 0, result.stderr
+    selected = Path(result.stdout.splitlines()[-1])
+    if change in {"unchanged", "rewritten-metadata"}:
+        assert selected == original and selected.is_file()
     else:
-        assert result.returncode == 0, result.stderr
+        assert selected != original and not selected.exists()
+    if change == "nested-metadata":
+        from prismaquant.layer_config import layer_config_entries
+
+        with pytest.raises(ValueError, match="__prismaquant__ belongs outside the assignment"):
+            layer_config_entries(candidate_payload, where=str(assignment))
 
 
 def test_assignment_reader_refuses_nonexportable_selection_request(tmp_path):

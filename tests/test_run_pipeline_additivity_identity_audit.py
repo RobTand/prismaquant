@@ -25,13 +25,48 @@ def stage_request():
     from prismaquant.pipeline import STAGE_SETTINGS_KEYS
 
     return {source: "unchanged" for keys in STAGE_SETTINGS_KEYS.values()
-            for _, source in keys}
+            for _, source in keys if source != "IGNORE"}
+
+
+def write_measurement(values, assignment_path, output, *, kl=0.125, stderr=0.01):
+    from prismaquant.digests import DIRECT_UTF8_STRICT, file_digest_sha256hex
+    from prismaquant.streamed_model_identity import read_production_cache_index
+    from prismaquant.footprint import assignment_serialization_sha256
+    from prismaquant.layer_config import RESOLVED_ASSIGNMENT_SCHEMA, load_assignment
+
+    assignment = load_assignment(assignment_path)
+    digest = assignment_serialization_sha256(assignment)
+    cache, cache_digest = read_production_cache_index(
+        values["PRODUCTION_RENDER_COST_CACHE_PATH"], file_digest_sha256hex)
+    draw = values["AUDIT_DRAW_HASH"]
+    evidence = {
+        "draw_digest": draw, "kl_scope": "full_sequence", "cache_sha256": cache_digest,
+        "source_binding": cache.metadata["source_binding"],
+        "render_files": cache.assignment_file_digests(assignment, {}),
+    }
+    resolved = {
+        "schema": RESOLVED_ASSIGNMENT_SCHEMA, "assignment": assignment,
+        "assignment_sha256": digest, "effective_assignment_sha256": digest, "profile_pins": [],
+        "measurement_inputs": evidence,
+    }
+    Path(output).write_text(json.dumps({
+        "model": values["MODEL_PATH"],
+        "production_cache": {"sha256": cache_digest, "path": str(values["PRODUCTION_RENDER_COST_CACHE_PATH"])},
+        "calibration": {"calib_hash": draw, "kl_scope": "full_sequence"},
+        "results": [{
+            "label": "selected", "kl_scope": "full_sequence", "kl_mean": kl, "kl_stderr": stderr, "profile_pins": [],
+            "assignment_sha256": digest, "resolved_assignment_payload": resolved,
+            "resolved_assignment_payload_sha256": DIRECT_UTF8_STRICT.sha256(resolved),
+            "measurement_inputs": evidence,
+        }],
+    }))
 
 
 def run_shell(tmp_path, body, values):
     env = dict(os.environ, **{key: str(value) for key, value in values.items()})
     env["AUDIT_PYTHON"] = sys.executable
     env["AUDIT_CALLS"] = str(tmp_path / "calls.txt")
+    env["AUDIT_HELPER"] = __file__
     wrapper = r'''
 set -euo pipefail
 python3() {
@@ -39,18 +74,13 @@ python3() {
     printf '%s\n' "$*" >> "$AUDIT_CALLS"
     if [[ "${AUDIT_VALIDATE_FAIL:-0}" == "1" ]]; then return 1; fi
     "$AUDIT_PYTHON" - "$@" <<'PYSTUB'
-import json, sys
-from pathlib import Path
-args = sys.argv[1:]
-from prismaquant.layer_config import load_assignment
-from prismaquant.footprint import assignment_serialization_sha256
 import os
-assignment = load_assignment(args[args.index("--base-assignment") + 1])
-Path(args[args.index("--output") + 1]).write_text(json.dumps({
-    "calibration": {"calib_hash": os.environ["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
-    "results": [{"label": "selected", "kl_mean": 0.75, "kl_stderr": 0.02,
-                 "assignment_sha256": assignment_serialization_sha256(assignment)}]
-}))
+import runpy
+import sys
+args = sys.argv
+write = runpy.run_path(os.environ["AUDIT_HELPER"])["write_measurement"]
+write(os.environ, args[args.index("--base-assignment") + 1],
+      args[args.index("--output") + 1], kl=0.75, stderr=0.02)
 PYSTUB
     return 0
   fi
@@ -105,14 +135,19 @@ def test_additivity_remeasures_old_single_assignment(tmp_path, fails):
     result = run_shell(tmp_path, block + '\nprintf "AUDIT_RESULT=%s" "$AURA_MEASURED_KL"', values)
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "calls.txt").exists(), "The report reused an old single-assignment KL."
+    assert "--allow-pinned conv.out_proj" in (tmp_path / "calls.txt").read_text()
     assert result.stdout.endswith("AUDIT_RESULT=" + ("" if fails else "0.75"))
 
 
-def measurement_environment(tmp_path, *, real_calibration=False):
+def measurement_environment(tmp_path, *, real_calibration=False, model=None):
+    import pickle
     import torch
+    from safetensors.torch import save_file
     from prismaquant.pipeline import stage_settings_document
     from prismaquant.calibration_data import load_calibration
     from prismaquant.perturbed_x_cache import calibration_data_hash
+    from prismaquant.production_weight_cache import ProductionWeightCache
+    from prismaquant.streamed_model_identity import build_source_model_binding
 
     class Tokenizer:
         eos_token_id = 0
@@ -128,7 +163,11 @@ def measurement_environment(tmp_path, *, real_calibration=False):
     corpus = tmp_path / "corpus.jsonl"
     corpus.write_text("".join(
         json.dumps({"text": " ".join(map(str, row))}) + "\n" for row in rows))
-    model = "unused"
+    model = model or tmp_path / "checkpoint"
+    if not model.exists():
+        model.mkdir()
+        (model / "config.json").write_text('{"model_type": "test"}')
+    save_file({"q.weight": torch.ones(2, 2)}, str(model / "model.safetensors"))
     if real_calibration:
         from tokenizers import Tokenizer as FastTokenizer
         from tokenizers.models import WordLevel
@@ -137,21 +176,26 @@ def measurement_environment(tmp_path, *, real_calibration=False):
 
         tokenizer = FastTokenizer(WordLevel({str(i): i for i in range(rows[-1][-1] + 1)}))
         tokenizer.pre_tokenizer = WhitespaceSplit()
-        model = str(tmp_path / "tokenizer")
-        PreTrainedTokenizerFast(tokenizer_object=tokenizer).save_pretrained(model)
+        PreTrainedTokenizerFast(tokenizer_object=tokenizer).save_pretrained(str(model))
     cache = artifacts / "cache.pkl"
-    cache.write_bytes(b"cache")
-    settings = dict(stage_request(), MODEL_PATH=model, FORMATS="FP8_DYNAMIC")
+    render = artifacts / "render.pt"
+    torch.save(torch.ones(2, 2), render)
+    cache.write_bytes(pickle.dumps(ProductionWeightCache(
+        weights={("q", "FP8_E4M3"): render.name}, cache_dir=str(artifacts), levers={},
+        metadata={"source_binding": build_source_model_binding(model, dtype=torch.bfloat16)},
+    )))
+    settings = dict(stage_request(), MODEL_PATH=str(model), FORMATS="FP8_DYNAMIC", ALLOW_PINNED="conv.out_proj")
     request = artifacts / "stage_settings.json"
     request.write_text(json.dumps(stage_settings_document(settings)))
     draw_hash = calibration_data_hash(load_calibration(Tokenizer(), str(corpus), 8, 128))
     return {
         "WORK_DIR": tmp_path, "STAGE_SETTINGS_PATH": request,
         "SELECTION_MODE": "surrogate", "AURA_ADDITIVITY_GATE": "measure",
-        "MODEL_PATH": model, "PROBE_PATH": cache, "COST_PATH": cache,
+        "MODEL_PATH": str(model), "PROBE_PATH": cache, "COST_PATH": cache,
         "FORMATS": "FP8_DYNAMIC", "DATASET": corpus, "AURA_COST_NSAMPLES": 8,
         "AURA_COST_SEQLEN": 128, "AURA_COST_CALIB_SEED": 42, "DEVICE": "cuda",
         "PRODUCTION_RENDER_COST_CACHE_PATH": cache, "PRODUCTION_RENDER_COST_CACHE_DIR": artifacts,
+        "ALLOW_PINNED": "conv.out_proj",
         "AUDIT_DRAW_HASH": draw_hash, "AUDIT_REAL_CALIBRATION": int(real_calibration),
     }, settings
 
@@ -160,17 +204,12 @@ def measurement_environment(tmp_path, *, real_calibration=False):
 def test_bound_assignment_and_draw_reuses_measurement(tmp_path, record_name):
     from prismaquant import pipeline
     from prismaquant.digests import file_sha256hex
-    from prismaquant.footprint import assignment_serialization_sha256
 
     values, settings = measurement_environment(
         tmp_path, real_calibration=record_name == "validated_frontier_kl.json")
     assignment = tmp_path / "artifacts/layer_config.json"
     record = tmp_path / "artifacts" / record_name
-    record.write_text(json.dumps({
-        "calibration": {"calib_hash": values["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
-        "results": [{"label": "selected", "kl_mean": 0.125, "kl_stderr": 0.01,
-                     "assignment_sha256": assignment_serialization_sha256({"q": "FP8_DYNAMIC"})}],
-    }))
+    write_measurement(values, assignment, record)
     projection, missing = pipeline.stage_settings_projection(
         "assignment-kl", dict(settings,
             ASSIGNMENT_DIGEST=file_sha256hex(assignment),
@@ -188,19 +227,22 @@ def test_bound_assignment_and_draw_reuses_measurement(tmp_path, record_name):
     assert result.stdout.endswith("AUDIT_RESULT=0.125")
 
 
-@pytest.mark.parametrize("drift", ["assignment_bytes", "draw", "result_bytes", "cache", "render"])
+@pytest.mark.parametrize("drift", [
+    "assignment_bytes", "draw", "result_bytes", "cache", "backing", "override",
+    "symlink", "source", "render", "pins",
+])
 def test_bound_record_rejects_changed_inputs(tmp_path, drift):
     from prismaquant import pipeline
-    from prismaquant.footprint import assignment_serialization_sha256
 
     values, settings = measurement_environment(tmp_path)
     assignment = tmp_path / "artifacts/layer_config.json"
     record = tmp_path / "artifacts/aura_additivity_kl.json"
-    record.write_text(json.dumps({
-        "calibration": {"calib_hash": values["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
-        "results": [{"label": "selected", "kl_mean": 0.125, "kl_stderr": 0.01,
-                     "assignment_sha256": assignment_serialization_sha256({"q": "FP8_DYNAMIC"})}],
-    }))
+    backing = assignment.parent / "render.pt"
+    if drift == "symlink":
+        original = backing.with_name("original.pt")
+        backing.rename(original)
+        backing.symlink_to(original)
+    write_measurement(values, assignment, record)
     document = pipeline.stage_settings_document(settings)
     kwargs = dict(draw_digest=values["AUDIT_DRAW_HASH"], cache_path=values["PRODUCTION_RENDER_COST_CACHE_PATH"])
     assert pipeline.assignment_kl_measurement(record, assignment, document, record=True, **kwargs) == (0.125, 0.01)
@@ -212,10 +254,88 @@ def test_bound_record_rejects_changed_inputs(tmp_path, drift):
         record.write_text(record.read_text() + "\n")
     elif drift == "cache":
         Path(values["PRODUCTION_RENDER_COST_CACHE_PATH"]).write_bytes(b"new-cache")
+    elif drift == "backing":
+        replacement = tmp_path / "replacement.pt"
+        replacement.write_bytes(b"replaced")
+        replacement.replace(backing)
+    elif drift == "override":
+        override = tmp_path / "other-renders"
+        override.mkdir()
+        (override / backing.name).write_bytes(b"different render")
+        kwargs["cache_dir_override"] = override
+    elif drift == "symlink":
+        replacement = tmp_path / "replacement.pt"
+        replacement.write_bytes(b"different render")
+        new_link = backing.with_name("new-link.pt")
+        new_link.symlink_to(replacement)
+        new_link.replace(backing)
+    elif drift == "source":
+        import torch
+        from safetensors.torch import save_file
+
+        save_file({"q.weight": torch.zeros(2, 2)},
+                  Path(values["MODEL_PATH"]) / "model.safetensors")
     else:
-        settings["PRISMAQUANT_GPTQ_DAMP"] = "new-render"
+        settings["ALLOW_PINNED" if drift == "pins" else "PRISMAQUANT_GPTQ_DAMP"] = "changed"
         document = pipeline.stage_settings_document(settings)
     assert pipeline.assignment_kl_measurement(record, assignment, document, **kwargs) is None
+    if drift != "result_bytes":
+        assert pipeline.assignment_kl_measurement(record, assignment, document, record=True, **kwargs) is None
+
+
+def test_frontier_rechecks_losing_disk_render(tmp_path):
+    import torch
+    from prismaquant import pipeline
+
+    values, _ = measurement_environment(tmp_path)
+    root = tmp_path / "artifacts"
+    control, candidate = root / "control.json", root / "candidate.json"
+    fixed = root / "fixed.json"
+    fixed.write_text('{"q":"BF16"}')
+    write_measurement(values, fixed, control, kl=0.1)
+    write_measurement(values, root / "layer_config.json", candidate, kl=0.5)
+    paths = [control, candidate]
+    args = (values["MODEL_PATH"], values["PRODUCTION_RENDER_COST_CACHE_PATH"],
+            root, values["AUDIT_DRAW_HASH"], "full_sequence")
+    assert pipeline.stale_frontier_measurements(paths, *args) == []
+    torch.save(torch.zeros(2, 2), root / "render.pt")
+    assert pipeline.stale_frontier_measurements(paths, *args) == [candidate]
+
+
+@pytest.mark.parametrize("field", [
+    "kl_scope", "token_scope", "eval_protocol", "cache_sha256", "source_binding", "render_files", "draw_digest",
+])
+def test_frontier_merge_refuses_incompatible_inputs(tmp_path, field):
+    from prismaquant import pipeline
+    from prismaquant.digests import DIRECT_UTF8_STRICT
+
+    values, _ = measurement_environment(tmp_path)
+    root = tmp_path / "artifacts"
+    first, second = root / "first.json", root / "second.json"
+    write_measurement(values, root / "layer_config.json", first)
+    receipt = json.loads(first.read_text())
+    second.write_text(json.dumps(receipt))
+    assert len(pipeline.merge_frontier_measurements([first, second])["results"]) == 2
+    if field in ("cache_sha256", "source_binding", "render_files", "draw_digest"):
+        row = receipt["results"][0]
+        resolved = row["resolved_assignment_payload"]
+        inputs = resolved["measurement_inputs"]
+        inputs[field] = {
+            "cache_sha256": "a" * 64,
+            "source_binding": dict(inputs["source_binding"], effective_dtype="torch.float32"),
+            "render_files": [[unit, fmt, "a" * 64] for unit, fmt, _ in inputs["render_files"]],
+            "draw_digest": "f" * 32,
+        }[field]
+        row["measurement_inputs"] = inputs
+        row["resolved_assignment_payload_sha256"] = DIRECT_UTF8_STRICT.sha256(resolved)
+    else:
+        receipt["calibration"][field] = "other"
+    second.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="scope|incompatible|common checkpoint binding|Conflicting disk render digests|calibration draw"):
+        pipeline.merge_frontier_measurements([first, second])
+    if field == "draw_digest":
+        with pytest.raises(ValueError, match="calibration draw"):
+            pipeline.merge_frontier_measurements([second])
 
 
 @pytest.fixture
@@ -297,8 +417,10 @@ def test_additivity_request_runs_real_validator_intake(
     monkeypatch.setattr(validator, "detect_profile_with_warning", lambda *a, **k: None)
     monkeypatch.setattr(validator, "stage_multimodal", lambda path: (path, None))
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: Tokenizer())
-    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
-                        lambda *a, **k: torch.nn.Linear(32, 32, bias=False))
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **k: None)
+    monkeypatch.setattr(validator, "load_bound_causal_lm",
+                        lambda *a, **k: (torch.nn.Linear(32, 32, bias=False),
+                                         {"missing_keys": [], "mismatched_keys": [], "error_msgs": []}))
     monkeypatch.setattr(validator, "prefetch_safetensors_checkpoint", lambda *a, **k: {})
     monkeypatch.setattr(validator, "cache_reference_log_probs", lambda *a, **k: None)
     monkeypatch.setattr(validator, "_measure_inplace_assignment_kl",

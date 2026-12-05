@@ -85,6 +85,14 @@
   ],
   "fused_groups": [
     {
+      "target": "attn_hyper_connection.input_mix_weight_down_block_inject",
+      "members": ["attn_hyper_connection.input_mix_weight_down", "attn_hyper_connection.block_inject_weight"]
+    },
+    {
+      "target": "mlp_hyper_connection.input_mix_weight_down_block_inject",
+      "members": ["mlp_hyper_connection.input_mix_weight_down", "mlp_hyper_connection.block_inject_weight"]
+    },
+    {
       "target": "ple.kv_proj",
       "members": ["ple.key_proj", "ple.value_proj"]
     },

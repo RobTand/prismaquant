@@ -19212,9 +19212,9 @@ checkpoint loader under BF16 execution.
 Gate: `tests/test_streaming_buffer_precision.py` and native GLM source parity.
 
 Re-stamped (2026-09-07, `fix/glm-streaming-campaign`) for **GLM live KDA
-pin aliases**. The profile's existing immutable attention scope also names
-`self_attn.forget_gate.f_a_proj` and `f_b_proj`, the live spellings produced by
-checkpoint conversion. Both source and live names remain pinned.
+pin aliases**. Checkpoint conversion puts `f_a_proj` and `f_b_proj` under
+`self_attn.forget_gate`. The profile accepts both spellings. The current
+profile stores the recipe spelling and maps the live spelling before matching.
 Gate: `tests/test_glm5_next_pinned_names.py`.
 
 Re-stamped (2026-09-07, `perf/joint-prepare-single-read`) for **verified
@@ -23995,7 +23995,16 @@ Reserved `__prismaquant__` metadata does not enter either digest.
 A timer-only allocator rewrite permits frontier point reuse
 (`pipeline.frontier_request_digest`, `layer_config.load_assignment`).
 The point settings bind draw geometry and render options.
-The frontier-cache guard owns the cache-build identity.
+The frontier cache, production cache, and both recache guards bind the
+normalized `ALLOW_PINNED` tokens. A change in the pin policy requires a new cache.
+Standalone `validate_assignments_kl --ignore` uses the exact passthrough list,
+as native export does. With no `--ignore` option, KL uses the profile pins
+that remain after `--allow-pinned`, or the recipe's default pin policy.
+KL receipts record the passthrough list and hash the canonical assignment.
+`assignment-kl` checks that list before it binds or reuses a measurement.
+For an explicit ignore list, the binding request supplies comma-separated `IGNORE`.
+The causal LM forward excludes MTP sidecars. Artifact bpp and cache diagnostics
+include the assigned MTP projections.
 Probe provenance, cost provenance and cache-index metadata do not enter the point digest.
 An assignment or corpus change prevents reuse.
 A point without the request binding requires a rebuild
@@ -24633,6 +24642,9 @@ Backfill does not attest inherited rows as new measurements
 The advisory additivity report reuses only a bound full-sequence result.
 Its binding covers the exact assignment, actual calibration draw hash, result bytes,
 cache index bytes and render settings.
+The validator records the digest of the production cache index it loaded and
+the file identities of backing renders. The report checks both on each bind
+or reuse.
 A matching frontier or single-assignment result can supply the measurement.
 On a miss, `measure` calls KL on the configured AURA draw.
 This call passes `--measurement-purpose additivity`.
@@ -25332,6 +25344,29 @@ They record `body_assignment_tensor_payload` for body-only measurements.
 Frontier selection uses the KL result or verified PACT receipt for the
 denominator. It checks counted KL claims against the measured population when
 present. It requires remeasurement when the count cannot identify the scope.
+The resolved KL payload binds the requested assignment, the effective
+assignment, and the profile pins. Frontier selection carries the measured
+pins and BF16 passthroughs into both recipe outputs. Receipts that record
+pins outside the verified payload require remeasurement. KL checks exact
+budget stamps against the producer's owner names and checks population stamps
+against the complete merged assignment.
+
+Each measured cache-backed row records its calibration draw digest, source
+checkpoint identity, cache index digest, and render shard digests by cache
+key. An in-place frontier merge preserves this evidence with its row.
+`pipeline --assignment-kl` accepts either measured assignment identity with
+the same pin policy. Binding and reuse check the current source checkpoint
+and resolve the render shards through the current `--measurement-cache-dir`
+override or the cache index. Full-sequence frontier selection recomputes
+the draw with its skip and repeat settings and requires a successful bind.
+
+Text KL checks supplied vision and MTP render shapes against their model
+skeletons even when missing entries permit fallback. These weights enter bpp.
+Native export checks the source visual weights and packed render shapes and
+requires the input embedding for tied and untied checkpoints. The resume
+manifest binds inline render bytes and resolved NVFP4 input global scales.
+The streaming cache builder checks source coverage for all body layers before
+it claims a render directory.
 Comparison rows must have the same scope and parameter count. The selector
 also accepts legacy comparisons in which all counts are absent.
 PACT promotion receipts and uniform controls carry their verified container payload denominator.
@@ -32899,7 +32934,7 @@ spellings, and the rule that a group is pinned whole or not at all.
 no `supported_lanes` **on purpose** — each is a statement about what a serving runtime does, and
 principle 14 refuses an unattested one; they are owed once a class exists to attest them, and
 until then `require_lane_supported` refuses the arch rather than guessing. `glm5_next` declares
-both, and its large `pinned_names` list is a principle-9 gate input recorded against vLLM PR
+both, and its `pinned_names` list is a principle-9 gate input recorded against vLLM PR
 #53906 (`ZJY0516/vllm@933876c`), which builds only routed experts, shared experts and dense
 MLPs with a `quant_config`; that citation must be re-attested against a pinned release before
 export. Its `default_serving_profile` is its own
@@ -33080,6 +33115,73 @@ non-floating or ≤1-D tensors → exclude with reasons, remaining `nn.Linear`
 weights → decide. **A matmul-fed node no rule matches fails the walk** with
 the node named and the op cited (einsum equations included). Reasons are
 first-class output for the shipcard, not log prose.
+
+The pin audit in #5827 leaves three specs with explicit names.
+
+| Profile | Pins | Reason |
+| --- | --- | --- |
+| `lfm2_moe` | 3 | Tessera export refuses the MoE router. The two `ShortConv` Linears have the constraints below. |
+| `glm5_next` | 18 | KDA, MLA, and indexer Linears lack stock compressed-tensors routes. Tessera's selective constructor has a separate census. The stock router and the draft `eh_proj` also lack stock quantization routes. |
+| `qwen4_exp` | 10 | The shared expert gate and eight hyper-connection Linears take no quantization config in the reference vLLM source. QSA can fold the indexer Linear into QKV when their quantization methods match. The pinned Tessera contract has no Qwen4 construction census. |
+
+Cached native export and KL validation verify safetensors on open file
+descriptors. They read tensor ranges from those same descriptors. Both paths
+reject `configuration_files` in the verified config before publication. Text-only
+KL staging can omit keys from a verified original shard, including when text
+and visual tensors share it. The staged index must preserve the original shard
+owner for each retained key. Native export verifies each lazy activation read
+against its fingerprint before it decodes the file. Frontier merge and
+selection require ordinary KL rows to share one checkpoint binding and
+production cache digest. Each shared disk render key must have the same
+content digest in all rows that use it.
+
+The LFM2.5-8B-A1B router has 32 experts and a hidden size of 2048.
+Its `feed_forward.gate.weight` has shape 32 × 2048.
+Stock vLLM v0.28.0 passes `quant_config` to its `ReplicatedLinear`.
+The stock FP8 block shape check applies to split or merged outputs.
+The 32-row replicated output does not trigger that check.
+Tessera `export_setup` refuses this weight as an unsupported router before encoding.
+The router test in `tests/test_tessera_export_setup.py` exercises this refusal.
+
+Stock vLLM v0.26.0 creates `ShortConv` without `quant_config`.
+Compressed-tensors load failed with `KeyError` for `short_conv.out_proj.input_global_scale`.
+Stock vLLM v0.28 passes `quant_config` to `ShortConv` and its `out_proj` Linear.
+The 2026-09-06 Tessera run refused strict cell qualification for `short_conv.out_proj`.
+[Strict check log](/mnt/shared/tessera-measurements/mixed-lfm-237-2026-09-06/serve-03/strict-check.log)
+Cached export with `--cached-units` refuses the three row slices of `short_conv.in_proj`.
+
+`ModelProfile.is_pinned_name` checks the raw module name and the recipe name.
+Both names can include a trailing `.weight`. GLM's KDA forget projections
+use this lookup to share one pin per projection across both spellings.
+Both production cache builders use these names for explicit skip lists.
+An explicit empty list clears the skips. A declared fused runtime owner
+inherits a pin when each of its source members is pinned.
+Native export and KL validation resolve recipes, probe stats, and cache keys to the same owners.
+They refuse multiple names for one owner in a recipe or probe stats, and for one render in the cache.
+Both classify visual and MTP tensors by the module that owns them. Structural tensors keep their source precision.
+The pipeline passes `ALLOW_PINNED` to KL as `--allow-pinned`. Replay, cache lookup, and bpp use the resolved pins.
+Each validation result records those pins in `profile_pins`.
+The pipeline binds cached KL results to `ALLOW_PINNED` before reuse.
+Before ranking, the pipeline verifies each frontier row against the checkpoint,
+calibration draw, measurement scope, and render cache. It checks file identities
+again after the last row and measures stale rows again.
+The selector checks the scope of each assignment-KL row. It reads the binding
+from the verified payload. Both selected recipes carry the checkpoint and render identities.
+Native export requires that binding for a validated selection.
+Native export loads the bound checkpoint from a private verified copy.
+It verifies serialized render bytes before it decodes them.
+It checks exact persistent sidecar keys in the source and in the export.
+Strict KL checks assigned visual and MTP sources before it loads the teacher.
+Indexed shards must contain exactly the tensor keys that the index assigns them.
+The pipeline measures a recached selection with the recached renders before export.
+KL loads passthrough weights at source precision. Mixed-dtype Linears, convolutions, and norms return the activation dtype.
+Native FP8 export requires declared 128 × 128 blocks and a scale grid that matches the weight shape.
+Runtime-native readers use `weight_scale_inv`. Compressed-tensors uses `weight_scale`.
+Gemma 4 keeps its per-layer input embedding, projection, and projection norm resident.
+Export checks the weight of each enabled resident projection and the sidecars of quantized resident Linears.
+An assignment that names a disabled auxiliary projection fails before export.
+The Gemma 4 text-only target uses `model.*`. The conditional generation target uses `language_model.model.*`.
+The split expert loader packs both layouts into their corresponding live expert parameters.
 
 Two implementation facts are load-bearing and measured (torch 2.11):
 `data_ptr()` is 0 for every meta storage, so identity keys on the

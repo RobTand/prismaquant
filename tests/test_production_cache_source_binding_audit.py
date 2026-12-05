@@ -33,7 +33,9 @@ def test_guarded_dense_resume_binds_source_before_direct_export(
     def load_model(path, **kwargs):
         model = _TinyChain().eval()
         model.load_state_dict(load_file(str(checkpoint)))
-        return model.to(dtype=kwargs["torch_dtype"])
+        return model.to(dtype=kwargs["torch_dtype"]), {
+            "missing_keys": [], "mismatched_keys": [], "error_msgs": [],
+        }
 
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
     monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", load_model)

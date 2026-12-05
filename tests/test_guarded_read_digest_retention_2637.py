@@ -66,10 +66,12 @@ MANIFEST_SOURCE_BLOBS = {
 # In #5764 the served activation switch moves. The three guarded functions match the base.
 # In #5794 the render-score readers move here. The three guarded functions match the base.
 # In #2010 digests.py adds SOURCE_SLICE_BLOCK_BYTES and slice-hashing helpers; all six guarded callers are unchanged.
+# In #5827 recipe ownership changes. The guarded digest functions match the base.
+# R9 checks render shapes before replay. The guarded digest functions are unchanged.
 CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('6a3372f27ad5113d0aa03891bea609ccdf964a72',
                                         '3eedab034bd837bc1c8ef66393f3a741c0ffc1cb7be73f6b83027adfdc4ed536'),
- 'prismaquant/perturbed_x_cache.py': ('db9a9fa840119f940dba8c3a06155e7730a3d8d8',
-                                      'fba1913cd77fb9698c1ff86c3b87d5a72b54f66659286c6f14f5e279bd387dbe'),
+ 'prismaquant/perturbed_x_cache.py': ('fd045106919142fc9e42478cdfabc81c16961f3a',
+                                      'd8f76c48ccc954b06c7dbe65af0c59404637d88d60011fde23208e90d29ce235'),
  'prismaquant/digests.py': ('46c531112a31b13d14ada9932c3bb4eb7039a872',
                             'c0972548cf4196313282af8e2f28ce8c09840f4a380da48a4d8a34a33d9ae233'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',

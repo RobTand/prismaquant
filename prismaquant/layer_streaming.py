@@ -25,6 +25,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait as wait_futures
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import wraps
 from pathlib import Path
 
 import torch
@@ -32,6 +33,7 @@ import torch.nn as nn
 
 from .io_spans import mem_available_bytes
 from .mxfp4_widen import E2M1_VALUES
+from .recipe_names import recipe_owner_name
 from .source_read_plan import (
     declared_expert_dtype_covers,
     declared_fp4_expert_dtype,
@@ -115,7 +117,11 @@ def _source_safe_open(path, *, source_authentication=None, **kwargs):
         return _original_source_reader(source_authentication, path, kwargs)
     opener = staged_shard_opener(path, safe_open)
     if source_authentication is None:
-        return opener(path, **kwargs)
+        from .checkpoint_read_scope import bound_checkpoint_for
+
+        source_authentication = bound_checkpoint_for(path)
+        if source_authentication is None:
+            return opener(path, **kwargs)
     return source_authentication.safe_open(opener, path, **kwargs)
 
 
@@ -232,6 +238,104 @@ def _build_weight_map(model_path: str, *,
         raw, model_path,
         live_name if live_name is not None else
         (lambda ck: profile.checkpoint_to_live_name(ck, multimodal=multimodal)))
+
+
+_SAFETENSORS_DTYPE_TO_TORCH = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+}
+
+
+def _build_source_dtype_map(
+    model_to_shard: dict[str, str],
+    model_to_ckpt: dict[str, str],
+) -> dict[str, torch.dtype]:
+    """Return live tensor qname -> dtype from source safetensors metadata."""
+    by_shard: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for model_name, shard in model_to_shard.items():
+        by_shard[shard].append((model_name, model_to_ckpt[model_name]))
+
+    out: dict[str, torch.dtype] = {}
+    for shard, pairs in by_shard.items():
+        with _source_safe_open(shard, framework="pt") as f:
+            keys = set(f.keys())
+            for model_name, ckpt_name in pairs:
+                if ckpt_name not in keys:
+                    continue
+                label = f.get_slice(ckpt_name).get_dtype()
+                dtype = _SAFETENSORS_DTYPE_TO_TORCH.get(label)
+                if dtype is not None:
+                    out[model_name] = dtype
+    return out
+
+
+def _align_replay_input(module):
+    forward = module.forward
+
+    @wraps(forward)
+    def aligned(input):
+        weight, bias = module.weight, module.bias
+        dtype = weight.dtype if bias is None else torch.promote_types(weight.dtype, bias.dtype)
+        value = input.to(dtype)
+        if bias is None or weight.dtype == bias.dtype:
+            output = forward(value)
+        elif isinstance(module, nn.Linear):
+            output = torch.nn.functional.linear(value, weight.to(dtype), bias.to(dtype))
+        else:
+            output = module._conv_forward(value, weight.to(dtype), bias.to(dtype))
+        return output.to(input.dtype)
+
+    module.forward = aligned
+
+
+def _replay_norm_output(_module, args, kwargs, output):
+    value = args[0] if args else next(iter(kwargs.values()))
+    return output.to(value.dtype)
+
+
+@torch.no_grad()
+def restore_replay_source_dtypes(model, model_path, profile, *, compute_dtype, authorized_keys=None):
+    """Restore exact floating-point source values after a uniform Transformers load."""
+    try:
+        shards, keys = _build_weight_map(model_path, multimodal=True, profile=profile)
+    except FileNotFoundError:
+        return
+    if authorized_keys is not None:
+        shards = {name: path for name, path in shards.items() if keys[name] in authorized_keys}
+    tensors = dict(model.named_parameters(remove_duplicate=False))
+    tensors.update(model.named_buffers(remove_duplicate=False))
+    owners = {recipe_owner_name(name, profile): name for name in tensors}
+    by_shard = defaultdict(list)
+    for name, source_dtype in _build_source_dtype_map(shards, keys).items():
+        live = name if name in tensors else owners.get(recipe_owner_name(name, profile))
+        value = tensors.get(live)
+        if (value is not None and value.is_floating_point()
+                and value.dtype != source_dtype and source_dtype in (torch.bfloat16, torch.float16, torch.float32, torch.float64)):
+            if value.is_meta:
+                raise ValueError(f"KL replay requires resident storage to restore the source dtype of {live}")
+            by_shard[shards[name]].append((keys[name], live, value))
+    restored = set()
+    for shard, entries in by_shard.items():
+        with _source_safe_open(shard, framework="pt") as source:
+            for key, live, value in entries:
+                tensor = source.get_tensor(key)
+                if tensor.shape != value.shape:
+                    raise ValueError(f"KL replay source shape differs from the loaded shape of {live}")
+                value.data = tensor.to(value.device)
+                restored.add(id(value))
+    for module in model.modules():
+        if isinstance(module, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+            if module.weight.dtype != compute_dtype or (module.bias is not None and module.bias.dtype != compute_dtype):
+                _align_replay_input(module)
+        elif isinstance(module, nn.Embedding) and module.weight.dtype != compute_dtype:
+            module.register_forward_hook(lambda _module, _inputs, output: output.to(compute_dtype))
+        elif type(module).__name__.endswith("Norm"):
+            if any(id(value) in restored for value in (*module.parameters(recurse=False), *module.buffers(recurse=False))):
+                module.register_forward_hook(_replay_norm_output, with_kwargs=True)
 
 
 def construction_multimodal(profile, multimodal: bool) -> bool:
@@ -1096,6 +1200,7 @@ def _materialize(model: nn.Module, prefixes: list[str],
                  device: torch.device, dtype: torch.dtype,
                  fp8_scale_inv_map: dict[str, tuple[str, str]] | None = None,
                  *, source_authentication=None, observe_source_read=nullcontext,
+                 source_dtypes: dict[str, torch.dtype] | None = None,
                  ) -> int:
     """Load all tensors whose model-side name starts with any prefix in
     `prefixes` onto `device`, with parameters as `dtype` and buffers in their declared dtype. Uses the checkpoint-side key to
@@ -1111,6 +1216,7 @@ def _materialize(model: nn.Module, prefixes: list[str],
     if original:
         source_authentication.require_material_device(device)
     buffer_dtypes = _model_tensor_dtypes(model, dtype)
+    buffer_dtypes.update(source_dtypes or {})
     # The one selection every declared readset is built from (PQ #1095).
     by_shard = select_source_tensors(model_to_shard, model_to_ckpt, prefixes)
     # Collect loaded tensors first so we can batch the scale-read pass.
@@ -1169,6 +1275,7 @@ def _pack_per_expert_into_packed(
     parent_for_projection,
     projection_names_for,
     live_param_shape,
+    resolve_live_param=str,
 ) -> int:
     """Copy per-expert checkpoint tensors into their final packed 3D params.
 
@@ -1203,7 +1310,7 @@ def _pack_per_expert_into_packed(
         parent = parent_for_projection(proj)
         if parent is None:
             continue
-        packed_full = f"{experts_path}.{parent}"
+        packed_full = resolve_live_param(f"{experts_path}.{parent}")
         if live_param_shape(packed_full) is None:
             continue
         by_projection = groups[packed_full][int(idx_str)]
@@ -1503,6 +1610,7 @@ def _build_expert_packer(model: nn.Module, weight_ckpt: dict[str, str]):
     }
     if not live_shapes:
         return None  # live module is per-expert too — no gap to bridge
+    live_names = {prof.live_to_recipe_name(name): name for name in live_shapes}
 
     def _packer(out):
         _pack_per_expert_into_packed(
@@ -1511,6 +1619,7 @@ def _build_expert_packer(model: nn.Module, weight_ckpt: dict[str, str]):
             parent_for_projection=prof.packed_expert_parent_for_projection,
             projection_names_for=prof.packed_expert_projection_names,
             live_param_shape=live_shapes.get,
+            resolve_live_param=lambda name: live_names.get(prof.live_to_recipe_name(name), name),
         )
 
     return _packer
@@ -1522,6 +1631,7 @@ def fill_packed_experts_from_source(
     profile=None,
     *,
     progress: bool = False,
+    missing: set[str] | None = None,
 ) -> int:
     """Fill zero-initialized packed-expert params from the source per-expert
     safetensors.
@@ -1591,9 +1701,9 @@ def fill_packed_experts_from_source(
     for qname, mod in model.named_modules():
         if not _is_packed_experts_module(mod, prof):
             continue
-        # Skip when already populated — never disturb a correct load.
         live_params = {
             pn: getattr(mod, pn) for pn in packed_names if hasattr(mod, pn)
+            and (missing is None or f"{qname}.{pn}" in missing)
         }
         if not live_params:
             continue
@@ -1601,7 +1711,7 @@ def fill_packed_experts_from_source(
         p0 = live_params[any_pname]
         if p0.is_meta:
             continue
-        if float(p0.detach().abs().max().item()) > 0.0:
+        if missing is None and float(p0.detach().abs().max().item()) > 0.0:
             continue  # already loaded non-zero
 
         # Source prefix for this module's per-expert tensors.
@@ -1641,6 +1751,8 @@ def fill_packed_experts_from_source(
                 continue
             with torch.no_grad():
                 p.data.copy_(t.to(device=p.device, dtype=p.dtype))
+            if missing is not None:
+                missing.remove(f"{qname}.{pn}")
             filled += 1
         del out
     if progress and filled:
@@ -3227,7 +3339,4 @@ def _head_prefixes(root: nn.Module, base_prefix: str) -> list[str]:
             prefixes.append(f"{p}hc_head.")
         elif hasattr(root, "hc_head"):
             prefixes.append("hc_head.")
-    # Some models put per-layer embeddings inputs (layer_scalar on Gemma 4,
-    # per_layer_embeddings on multimodal umbrellas) at top level too —
-    # not relevant to causal LM text-only path; skip.
     return prefixes

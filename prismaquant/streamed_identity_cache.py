@@ -39,7 +39,7 @@ def stat_fingerprint(path: str | Path, observed: os.stat_result) -> dict[str, ob
 
 
 def _local_checkpoint_shards(
-    source_model: str | Path,
+    source_model: str | Path, *, loads=json.loads,
 ) -> tuple[dict[str, str] | None, list[Path] | None]:
     """Resolve the exact safetensors file set consumed by a local checkpoint.
 
@@ -58,7 +58,7 @@ def _local_checkpoint_shards(
         try:
             from .staged_whole_file import read_source_metadata_text
 
-            payload = json.loads(read_source_metadata_text(
+            payload = loads(read_source_metadata_text(
                 index_path, label="checkpoint index", encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError(
@@ -103,10 +103,11 @@ def _local_checkpoint_shards(
         return dict(sorted(canonical_map.items())), shard_paths
     single = root / "model.safetensors"
     if single.is_file():
-        from safetensors import SafetensorError, safe_open
+        from safetensors import SafetensorError
+        from .checkpoint_read_scope import open_checkpoint_shard
 
         try:
-            with safe_open(str(single), framework="pt", device="cpu") as handle:
+            with open_checkpoint_shard(str(single), framework="pt", device="cpu") as handle:
                 tensor_names = list(handle.keys())
         except (OSError, SafetensorError) as exc:
             raise RuntimeError(
@@ -120,6 +121,16 @@ def _local_checkpoint_shards(
             )
         return {name: single.name for name in sorted(tensor_names)}, [single.resolve()]
     return None, None
+
+
+def indexed_checkpoint_tensors(root: str | Path, prefixes: tuple[str, ...] = ("",)):
+    """Group checkpoint keys by the shard selected in the index."""
+    weight_map, _ = _local_checkpoint_shards(root)
+    by_shard = {}
+    for name, shard in (weight_map or {}).items():
+        if name.startswith(prefixes):
+            by_shard.setdefault(Path(root) / shard, []).append(name)
+    return by_shard
 
 
 #: The stat fields that prove the bytes did not change. ``device`` is

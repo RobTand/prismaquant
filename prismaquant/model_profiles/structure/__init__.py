@@ -18,6 +18,7 @@ from typing import Any
 import torch.nn as nn
 
 from ...contract_checks import _optional_str
+from ...recipe_names import recipe_owner_entries, recipe_owner_name
 from ..spec_documents import read_structure_document, structure_spec_ids
 
 
@@ -638,10 +639,8 @@ class ModelStructureSpec:
     ) -> "ModelStructureSpec":
         """Return the spec specialized to one checkpoint's declared config.
 
-        Variants are consulted in declaration order; the first whose `when`
-        claims the config wins.  With no variants — every spec but
-        `qwen3_5_dense` today — this is `self`, so the specialization is a
-        no-op everywhere it is not explicitly declared.
+        The first variant whose `when` claims the config wins.
+        Specs without a matching variant return `self`.
         """
         if not self.naming_variants:
             return self
@@ -953,6 +952,37 @@ def _assert_unique(label: str, values: Iterable[str]) -> None:
     if dupes:
         sample = ", ".join(sorted(dupes)[:5])
         raise ValueError(f"model graph has duplicate {label}: {sample}")
+
+
+def structural_passthrough_tensors(model: nn.Module, profile) -> set[str]:
+    """Return live tensor names outside the Linear and packed expert weights."""
+    packed_names = set(profile.packed_expert_param_names())
+    modules = dict(model.named_modules())
+    names = {name for name, _ in model.named_buffers(remove_duplicate=False)}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        qname, attr = _split_param_name(name)
+        role = _infer_role(attr, tuple(param.shape), qname, modules.get(qname), packed_names)
+        if role not in {"linear_weight", "packed_expert_weight"}:
+            names.add(name)
+    return names
+
+
+def recipe_keeps_source(name, profile, *, structural_passthrough=(), pins=None) -> bool:
+    if structural_passthrough and recipe_owner_name(name, profile) in structural_passthrough:
+        return True
+    match_pin = getattr(profile, "is_pinned_name", None)
+    return bool(match_pin and (match_pin(name) if pins is None else match_pin(name, pins=pins)))
+
+
+def resolve_effective_assignment(
+    assignment: Mapping[str, str], profile, *, structural_passthrough=(), pins=None, normalize_names=True,
+) -> tuple[dict[str, str], set[str]]:
+    """Resolve recipe aliases and keep immutable tensors at source precision."""
+    canonical = recipe_owner_entries(assignment, profile, where="assignment")
+    entries = canonical if normalize_names else assignment
+    immutable = {name for name in entries if recipe_keeps_source(
+        name, profile, structural_passthrough=structural_passthrough, pins=pins)}
+    return dict(entries, **dict.fromkeys(immutable, "BF16")), immutable
 
 
 def _split_param_name(full_name: str) -> tuple[str, str]:

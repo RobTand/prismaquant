@@ -29,7 +29,7 @@ from torch import nn  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
 
 from prismaquant import export_native_compressed as export  # noqa: E402
-from prismaquant import sensitivity_probe, streaming_model  # noqa: E402
+from prismaquant import sensitivity_probe, streaming_model, streaming_skeleton  # noqa: E402
 from prismaquant.streamed_model_identity import build_source_checkpoint_identity  # noqa: E402
 
 # Two FP32 values inside one BF16 ulp at 0.5, as in test_export_buffer_*: a
@@ -88,7 +88,7 @@ def _exporter(tmp_path, monkeypatch):
         AutoConfig, "from_pretrained", lambda *a, **kw: SimpleNamespace())
     monkeypatch.setattr(sensitivity_probe, "stage_text_only", lambda p: p)
     monkeypatch.setattr(
-        streaming_model, "_skeleton_config_and_class",
+        streaming_skeleton, "_skeleton_config_and_class",
         lambda config, **kw: (config, Skeleton))
     monkeypatch.setattr(streaming_model, "_init_rotary_inplace", lambda *a: None)
     monkeypatch.setattr(export, "_PRODUCTION_WEIGHT_CACHE", None)
@@ -248,6 +248,14 @@ def _fingerprint(source: Path, **overrides):
 def test_fingerprint_binds_requested_dtype(unchanged_source):
     assert (_fingerprint(unchanged_source)["requested_dtype"]
             != _fingerprint(unchanged_source, dtype=torch.float16)["requested_dtype"])
+
+
+def test_changed_input_global_scale_refuses_replay(warm_export, monkeypatch):
+    run, _, cache, _ = warm_export
+    monkeypatch.setattr(export, "_INPUT_GLOBAL_SCALES", {"model.layers.0.proj": 3.0})
+    replays = []
+    run(cache, replay_log=replays)
+    assert replays == []
 
 
 def test_fingerprint_binds_declared_buffer_dtypes(unchanged_source):

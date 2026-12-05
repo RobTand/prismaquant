@@ -8,6 +8,8 @@ from zipfile import ZipFile
 
 import pytest
 
+from frontier_receipt_fixtures import fixture_kl_receipt
+
 from prismaquant import allocator, pact_v2_cli, prefill_frontier as frontier, select_validated_frontier as selector
 from prismaquant import validate_assignments_kl as validator
 from prismaquant.digests import DIRECT_ASCII_STRICT, DIRECT_UTF8_STRICT, bytes_sha256hex
@@ -254,7 +256,7 @@ def select_measured_row(root, row):
         row, kl, bpp, kl_scope="full_sequence", mode="hooks", replay_runs=[{"repeat": 0}],
         read_gb_per_token={"value": None, "source": None, "reason": "fixture has no model"},
     )
-    validation = pin(root, "validation", {"results": [measured]})
+    validation = pin(root, "validation", fixture_kl_receipt({"results": [measured]}, kl_scope="full_sequence"))
     return selector.main(["--validation-json", str(validation.path), "--mode", "best-kl",
                           "--output-layer-config", str(root / "selected.json"), "--output-summary", str(root / "summary.json"),
                           "--output-assignment", str(root / "assignment.json")])
@@ -310,7 +312,7 @@ def test_selector_refuses_measured_v2_assignment_before_and_after_source_removal
     assert destination.read_bytes() == original and not (menu.root / "assignment.json").exists()
 
 
-def test_resolved_assignment_binds_unscoped_measurement_without_source(tmp_path, monkeypatch):
+def test_resolved_assignment_replays_without_source_recipe(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     source = Path("legacy.json")
     source.write_text(json.dumps({"assignment": {"β": "nvfp4"}, LAYER_CONFIG_META_KEY: {"run": "legacy"}}))

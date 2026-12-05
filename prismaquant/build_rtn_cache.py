@@ -108,11 +108,13 @@ def stage_multimodal(model_path: str):
     Returns (staged_path, cleanup_path).  If no staging needed,
     returns (model_path, None).
     """
+    from .staged_whole_file import read_source_metadata_text
+    from .checkpoint_read_scope import bound_checkpoint_for
+
     src_cfg_path = Path(model_path) / "config.json"
     if not src_cfg_path.exists():
         return model_path, None
-    with open(src_cfg_path) as f:
-        cfg = json.load(f)
+    cfg = json.loads(read_source_metadata_text(src_cfg_path, label="text-only KL config"))
 
     needs_staging = (
         "vision_config" in cfg
@@ -194,57 +196,37 @@ def stage_multimodal(model_path: str):
 
     staged = str(_mk_stage_dir("rtn_staged_"))
 
-    # --- Remap safetensors index: strip language_model prefix, drop vision ---
-    idx_path = Path(model_path) / "model.safetensors.index.json"
-    if idx_path.exists():
-        with open(idx_path) as f:
-            idx = json.load(f)
-
-        # Detect the prefix pattern used for the language model
-        # Common patterns: "model.language_model." (Qwen3.5, Gemma4)
-        lm_prefix = None
-        for name in idx["weight_map"]:
-            if "language_model." in name:
-                # e.g. "model.language_model.layers.0..." → prefix is "model.language_model."
-                lm_prefix = name[:name.index("language_model.")]  + "language_model."
-                break
-
-        if lm_prefix:
-            new_weight_map = {}
-            for name, shard in idx["weight_map"].items():
-                if name.startswith(lm_prefix):
-                    # model.language_model.layers.0.X → model.layers.0.X
-                    new_name = "model." + name[len(lm_prefix):]
-                    new_weight_map[new_name] = shard
-                elif "vision" not in name and "visual" not in name and "embed_vision" not in name:
-                    # Keep non-vision, non-language_model tensors (e.g. lm_head)
-                    new_weight_map[name] = shard
-            idx["weight_map"] = new_weight_map
-
-            # Write remapped index
-            with open(Path(staged) / "model.safetensors.index.json", "w") as f:
-                digests.INSERTION_ASCII_INDENT2_LAX.dump(idx, f)
-
-            # Symlink everything EXCEPT config.json and the index
-            for p in Path(model_path).iterdir():
-                if p.name in ("config.json", "model.safetensors.index.json"):
-                    continue
-                (Path(staged) / p.name).symlink_to(p.resolve())
-        else:
-            # No language_model prefix — just symlink everything
-            for p in Path(model_path).iterdir():
-                if p.name == "config.json":
-                    continue
-                (Path(staged) / p.name).symlink_to(p.resolve())
-    else:
-        for p in Path(model_path).iterdir():
-            if p.name == "config.json":
-                continue
+    index = "model.safetensors.index.json"
+    idx_path = Path(model_path) / index
+    owner = bound_checkpoint_for(src_cfg_path)
+    if owner is not None or idx_path.is_file():
+        idx = json.loads(read_source_metadata_text(idx_path, label="text-only KL index")) if idx_path.is_file() else {}
+        if owner is not None:
+            idx["weight_map"] = owner.weight_map
+        idx["weight_map"] = {name: shard for name, shard in idx["weight_map"].items()
+                             if not any(part in name for part in ("vision", "visual", "embed_audio", "audio_tower"))}
+        with (Path(staged) / index).open("w") as file:
+            digests.INSERTION_ASCII_INDENT2_LAX.dump(idx, file)
+    for p in Path(model_path).iterdir():
+        if p.name not in ("config.json", index):
             (Path(staged) / p.name).symlink_to(p.resolve())
 
     with open(Path(staged) / "config.json", "w") as f:
         digests.INSERTION_ASCII_INDENT2_LAX.dump(cfg, f)
     return staged, staged
+
+
+def staged_causal_lm_key_mapping(source, staged):
+    """Map the stored tensor names when loading the flattened text config."""
+    if Path(source) == Path(staged):
+        return None
+    from .output_head import checkpoint_config
+
+    config = checkpoint_config(source)
+    if "text_config" in config or "vision_config" in config:
+        return {r"^(?:model\.)?language_model\.lm_head\.": "lm_head.",
+                r"^(?:model\.)?language_model\.": "model."}
+    return None
 
 
 # Minimal skip list: ONLY things that are genuinely not weight matrices.
@@ -495,9 +477,15 @@ def main():
                     offload_folder=str(Path(args.cache_dir) / "resident-source-offload"),
                     resource_check=CaptureMemoryGuard(device).check,
                 )
-            return AutoModelForCausalLM.from_pretrained(
+            from .source_load_contract import require_complete_pretrained_load
+
+            model, loading = AutoModelForCausalLM.from_pretrained(
                 staged, torch_dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True,
+                key_mapping=staged_causal_lm_key_mapping(source_root, staged),
+                output_loading_info=True,
             )
+            require_complete_pretrained_load(loading, where="RTN cache")
+            return model
 
         model = load_model()
         tokenizer = AutoTokenizer.from_pretrained(staged, trust_remote_code=True)
