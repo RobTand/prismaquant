@@ -26036,7 +26036,11 @@ directory — and for `stage2`/`stage4` binds unset `VLLM_RPC_BASE_PATH` to a
 short private `/tmp` directory so `AF_UNIX` sockets stay within Linux path
 limits — resetting and
 restoring `tempfile.tempdir` on exit so containerized stages never write to a
-read-only checkout or leak scratch into published outputs. The terminal block selects the untied
+read-only checkout or leak scratch into published outputs. On CUDA Spark hosts,
+`campaign_capture_guard` splits the CPU cgroup cap from the device envelope
+(`total_memory - max(host_floor + margin, total_memory // 8)`) while keeping the
+unified physical `MemAvailable` floor enforced over CPU + device reservations,
+and resident-source layer admission scopes transient bounds to active windows. The terminal block selects the untied
 `lm_head.weight` and has its own dense menu. The plan lists checkpoint-name `PASSTHROUGH`
 entries. `export-plan` expands an assignment into a producer plan.
 Stage 2 supplies physical execution order and unique resident storage by rank.

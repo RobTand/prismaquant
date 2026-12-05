@@ -25,7 +25,7 @@ from .file_identity import file_stat_signature
 from .exact_activation_contract import activation_cache_filename
 from .pact_campaign_io import INDEX, campaign_fit_draw, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
 from .pact_campaign_plan import producer_blocks
-from .pact_campaign_probe import block_projections, native_teacher, projection_taps
+from .pact_campaign_probe import block_projections, campaign_capture_guard, native_teacher, projection_taps
 from .source_read_plan import read_artifact_header
 from .streaming_initialization import _prefix_layer_index
 from .staged_tier_policy import policy_is_active
@@ -115,10 +115,19 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard):
     config = getattr(model, "config", None)
     text_config = getattr(config, "text_config", config)
     vocab = getattr(text_config, "vocab_size", 0) or getattr(getattr(model, "lm_head", None), "out_features", 0)
+    from .memory_management import reserve_allocation
+
     forward_workspace = 4 * fit.shape[1] * max(int(vocab), widest)
-    retained = sum(4 * cols * (cols + max_rows) for cols in widths.values())
-    guard.check("before fit Hessian pass",
-                reserve_bytes=retained + 4 * widest * (2 * widest + fit.shape[1]) + forward_workspace)
+    hessian_bytes = sum(4 * cols * cols for cols in widths.values())
+    prefix_bytes = sum(4 * cols * max_rows for cols in widths.values())
+    workspace_bytes = 4 * widest * (2 * widest + fit.shape[1]) + forward_workspace
+    if fit.is_cuda:
+        reserve_allocation(guard.check, "before fit Hessian pass",
+                           cpu_bytes=prefix_bytes,
+                           device_bytes=hessian_bytes + workspace_bytes)
+    else:
+        guard.check("before fit Hessian pass",
+                    reserve_bytes=hessian_bytes + prefix_bytes + workspace_bytes)
 
     def observe(names, x, weights, out):
         require(all(x.shape[-1] == w.shape[1] for w in weights), f"capture input width differs for {names}")
@@ -190,8 +199,6 @@ def _publish_fit_reference(output, final_output, *, spec, calibration, counts, i
 
 
 def capture_hessians(spec, base, output, *, final_output, device="cuda"):
-    from .memory_management import CaptureMemoryGuard
-
     require_spark_host()
     require(not policy_is_active(), "resident Hessian capture requires direct authenticated shard reads")
     plan = read_pin(base, spec["plan_inputs"])
@@ -202,7 +209,7 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
     require(all(type(v) is int and v > 0 for v in (width, max_rows)), "invalid layers_per_pass or max_act_rows")
     fit, calibration = campaign_fit_draw(plan, spec, base)
     fit = fit.to(device=device, dtype=torch.long)
-    guard = CaptureMemoryGuard(fit.device)
+    guard = campaign_capture_guard(fit.device)
     source = Path(plan["model"])
     lease = SourceSnapshot(source, lambda path: file_stat_signature(path.stat()))
     for path in cache.capture_source_files(source):

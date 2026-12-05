@@ -3156,3 +3156,56 @@ def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monk
     finally:
         readonly_cwd.chmod(0o755)
         no_search_home.chmod(0o755)
+
+
+def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, monkeypatch):
+    from prismaquant import memory_management
+    from prismaquant.pact_campaign_probe import campaign_capture_guard
+
+    cgroup = tmp_path / "cgroup"
+    (cgroup / "job").mkdir(parents=True)
+    # Match Spark GB10 75% per-job cgroup cap (90.375 GiB) on a 120.5 GiB UMA box.
+    gb10_total = 129_386_000_000
+    (cgroup / "job" / "memory.max").write_text(str(97_039_495_168))
+    (cgroup / "job" / "memory.current").write_text(str(2_740_363_264))
+    (cgroup / "job" / "memory.stat").write_text("file 397721600\ninactive_file 397721600\n")
+    membership = tmp_path / "proc-cgroup"
+    membership.write_text("0::/job\n")
+
+    real_guard = memory_management.CaptureMemoryGuard
+    monkeypatch.setattr(
+        memory_management,
+        "CaptureMemoryGuard",
+        lambda dev, *a, **kw: real_guard(dev, *a, cgroup_root=cgroup, membership=membership, **kw),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(total_memory=gb10_total))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev: 2_100_000_000)
+
+    avail = [118_000_000_000]
+    monkeypatch.setattr(memory_management, "_host_memory_info", lambda: (avail[0], gb10_total))
+
+    cpu_guard = campaign_capture_guard("cpu")
+    assert not cpu_guard.separate_reservations and cpu_guard.device_bytes is None
+
+    cuda_guard = campaign_capture_guard("cuda")
+    expected_device = gb10_total - max(
+        memory_management.DEFAULT_HOST_FLOOR_BYTES + real_guard.MARGIN_BYTES,
+        gb10_total // 8,
+    )
+    assert cuda_guard.separate_reservations and cuda_guard.device_bytes == expected_device
+    # Admits Qwen4-35B-A3B layer-0 split reservation (7.0 GB CPU + 80.2 GB GPU) cleanly.
+    memory_management.reserve_allocation(
+        cuda_guard.check, "resident_source:before_layer:0", cpu_bytes=7_000_000_000, device_bytes=80_200_000_000
+    )
+    # Still fails closed when device envelope is exceeded.
+    with pytest.raises(RuntimeError, match="capture device memory refusal"):
+        memory_management.reserve_allocation(
+            cuda_guard.check, "too-much-gpu", cpu_bytes=1_000_000, device_bytes=expected_device
+        )
+    # Still fails closed when unified physical host memory is insufficient.
+    avail[0] = 60_000_000_000
+    cuda_guard_low = campaign_capture_guard("cuda")
+    with pytest.raises(RuntimeError, match="capture physical memory refusal"):
+        memory_management.reserve_allocation(
+            cuda_guard_low.check, "too-low-host", cpu_bytes=7_000_000_000, device_bytes=80_200_000_000
+        )
