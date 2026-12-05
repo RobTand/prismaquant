@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from .pact_campaign_io import (
-    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, pin, read_pin, require, require_spark_host,
+    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, read_pin, require, require_spark_host,
     runtime_command, write,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
@@ -237,7 +237,8 @@ def main(argv=None):
     try:
         if args.stage in SPARK_STAGES:
             require_spark_host()
-        spec = campaign_json(args.spec.read_bytes())
+        raw = args.spec.read_bytes()
+        spec = campaign_solve_json(raw, stage=args.stage) if args.stage in ("solve", "replay", "jobs") else campaign_json(raw)
         base = args.spec.resolve().parent
         output = args.output.absolute()
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -280,7 +281,7 @@ def main(argv=None):
             elif args.stage == "report":
                 _stage_attr("report_campaign")(spec, base, staged)
             elif args.stage == "compare-variants":
-                comparison = _stage_attr("compare_variant_frontiers")(spec["variants"], base)
+                comparison = _stage_attr("compare_variant_frontiers")(spec["variants"], base, tier_by_variant=spec.get("tier_by_variant"))
                 write(staged, "variant_frontier_comparison.json", codec.encoded(comparison))
             elif args.stage == "package":
                 from .pact_campaign_package import package_campaign

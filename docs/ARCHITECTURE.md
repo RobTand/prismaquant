@@ -25828,6 +25828,14 @@ The frontier's `latency_selection` records the rational budget, both point IDs, 
 Replay uses the original budget and verifies the complete frontier bytes. A stopped search supplies no selection.
 GB10 served A/B qualification remains pending for #5792. No measured speed improvement is claimed.
 
+For a balanced selection, set `--pact-balanced-loss-weight` or `--pact-balanced-latency-weight`.
+The other weight defaults to one. For `workload_ms`, the pinned workload sets the decode and prefill weights.
+The selector scales loss and workload ticks to their ranges on the complete frontier.
+It minimizes their weighted sum with exact fractions. A constant axis contributes zero.
+The optional `--pact-max-loss-rel` and `--pact-max-latency-rel` limit each increase relative to its own optimum.
+Campaigns preserve decimal weights and tolerances in `balanced_selection` through job publication and replay.
+Replay verifies the selected point, both optimum points, and the score.
+
 The results distinguish a complete solution, infeasibility, missing coverage and a search limit. A limit returns no points.
 The default limits allow 100,000 retained states and 8,000,000 transitions across menu construction, family-set coverage and search.
 With uniform peaks and two varying resources, a Fenwick sweep checks dominance in three dimensions, including loss.
@@ -26005,6 +26013,14 @@ and a zero tolerance are different policies.
 in each other edition that fits its resident byte budget on every rank.
 Ties favor lower workload latency, then point ID. The exact deltas are target
 minus source, as rational strings.
+Each matched row reports isolated, site, boundary, and checkpoint latency changes.
+The last three components give the commingling change. Their sum with isolated latency must reproduce the workload ticks exactly.
+The family count includes variable block formats and fixed Tessera wire frames. Stock norms and embeddings contribute no wire family.
+For fixed Tessera frames, the receipt must pin at least one producer manifest. Each manifest must match the byte count and format of every fixed frame.
+When the plan binds fixed frames to a topology digest, the price inputs must pin that topology.
+If supplied, `allowed_formats` must match those formats and agree across the price inputs, prices, and report.
+The `a16`, `fp8`, and `blackwell` tiers admit one, two, and three precision families.
+The registry maps hardware names to these menus. Serving still requires the pinned runtime evidence.
 
 **PACT checkpoint catalog (#5869).** Run
 `python -m prismaquant.pact_campaign package SPEC OUT` after the Stage 3 reports.

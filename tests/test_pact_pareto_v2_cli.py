@@ -417,3 +417,67 @@ def test_cli_exits_2_on_non_object_physical_schedule_root(menu, capsys, root_val
     with pytest.raises(SystemExit) as exc:
         pact_v2_cli.main(["--output", str(out), *argv])
     assert exc.value.code == 2 and "physical schedule must be a JSON object" in capsys.readouterr().err and not out.exists()
+
+
+def test_balanced_workload_spec():
+    from prismaquant.pact_v2_binder import balanced_workload_spec
+
+    spec = balanced_workload_spec(1, 128, decode_weight=2, prefill_weight=3, unit="token")
+    assert asdict(spec) == dict(unit="token", denominator=5, phases=((1, 2), (128, 3)), decode_only=False)
+    for change in (dict(decode_m=True), dict(prefill_m=1), dict(prefill_m=0), dict(decode_weight=1.5),
+                   dict(prefill_weight=0), dict(decode_weight=-1), dict(unit="bad")):
+        with pytest.raises(ValueError):
+            balanced_workload_spec(**(dict(decode_m=1, prefill_m=2) | change))
+
+
+def test_balanced_cli_solve_and_replay(menu, capsys):
+    from prismaquant.pact_v2_binder import BalancedSelectionPolicy, balanced_workload_spec
+
+    inputs, argv = cli_inputs(menu, goal="frontier", spec=balanced_workload_spec(1, 2048), objective="workload_ms")
+    output = menu.root / "frontier.json"
+    proposal = menu.root / "proposal.json"
+    flags = ["--pact-balanced-latency-weight", "3", "--pact-max-latency-rel", "1", "--pact-max-loss-rel", "2"]
+    own = ["--output", str(output)]
+    replay = ["--frontier", str(output), "--layer-config", str(proposal)]
+    assert pact_v2_cli.main(own + argv + flags) == 0
+    balanced = solve_and_publish_v2(**inputs, balanced_selection=BalancedSelectionPolicy(1, 3, 2, 1))
+    assert output.read_bytes() == DIRECT_ASCII_STRICT.encoded(balanced)
+    selection = balanced["latency_selection"]
+    assert (selection["rule"], selection["loss_weight"], selection["latency_weight"]) == (
+        "balanced_workload_loss_v1", "1/4", "3/4")
+    points = {p["point_id"]: p for p in balanced["points"]}
+    chosen = points[balanced["selected_point_id"]]
+    assert selection["selected_point_id"] == chosen["point_id"]
+    for anchor, prefix in (("pure_loss_point_id", "delta_"), ("pure_latency_point_id", "delta_vs_fastest_")):
+        for key in ("loss", "workload_ticks", "wire_bytes"):
+            assert selection[prefix + key] == chosen[key] - points[selection[anchor]][key]
+    assert pact_v2_cli.replay_main(replay + argv + flags) == 0
+    assert load_assignment(proposal) == chosen["assignment"]
+    proposal.unlink()
+    for changes in (dict(latency_selection=selection | {"loss_weight": "1/3"}),
+                    dict(selected_point_id=next(pid for pid in points if pid != chosen["point_id"]))):
+        output.write_bytes(DIRECT_ASCII_STRICT.encoded(balanced | changes))
+        with pytest.raises(SystemExit):
+            pact_v2_cli.replay_main(replay + argv + flags)
+        assert "frontier replay differs" in capsys.readouterr().err and not proposal.exists()
+    for bad in (["--pact-max-latency-rel", "0"], ["--pact-balanced-loss-weight", "0"],
+                ["--pact-balanced-latency-weight", "-1"], ["--pact-balanced-loss-weight", "2", "--pact-goal", "optimum"]):
+        with pytest.raises(SystemExit):
+            pact_v2_cli.main(own + argv + bad)
+    for tolerance in ({"max_loss_rel": 0}, {"caps": replace(inputs["caps"], max_loss_rel=0)}):
+        with pytest.raises(ValueError, match="separate max_loss_rel"):
+            solve_and_publish_v2(**(inputs | tolerance), balanced_selection=BalancedSelectionPolicy())
+    assert pact_v2_cli.main(own + argv) == 0
+    legacy = balanced.copy()
+    del legacy["latency_selection"]
+    legacy["selected_point_id"] = None
+    assert output.read_bytes() == DIRECT_ASCII_STRICT.encoded(legacy)
+
+
+def test_balanced_requires_positive_active_timings(tmp_path):
+    from prismaquant.pact_v2_binder import BalancedSelectionPolicy
+    from tests.pact_v2_fixtures import historical_frontier_inputs
+
+    document = solve_and_publish_v2(**historical_frontier_inputs(tmp_path), balanced_selection=BalancedSelectionPolicy())
+    assert document["status"] == "coverage_error" and not document["points"]
+    assert "positive active phase timings" in document["first_refusal"]

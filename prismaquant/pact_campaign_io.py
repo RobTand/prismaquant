@@ -1,14 +1,16 @@
 """Read pinned campaign inputs and write staged outputs."""
+from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 import os
 import re
 import socket
 
+from .commingling_receipt import exact_receipt_json
 from .contract_checks import strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
 from .pact_exact_v2 import Limits
-from .pact_v2_binder import PinnedFile, WorkloadCaps, WorkloadSpec
+from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, WorkloadSpec
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
 
@@ -38,6 +40,27 @@ def require_spark_host():
 def campaign_json(raw):
     return strict_json_loads(raw, duplicate=lambda k: ValueError(f"duplicate field {k}"),
                              constant=lambda k: ValueError(f"invalid number {k}"))
+
+
+def campaign_solve_json(raw, *, stage="solve"):
+    """Retain decimal tokens only in the balanced policy of each solve case."""
+    doc = campaign_json(raw)
+    if stage == "jobs" and doc["stage"] != "solve":
+        return doc
+    section = {"jobs": "measurement", "replay": "solve", "solved": "inputs", "solve": None}[stage]
+
+    def cases(document):
+        return (document[section] if section else document).get("cases", {})
+
+    rows = cases(doc)
+    fields = [(name, key) for name, case in rows.items()
+              if isinstance(policy := case.get("balanced_selection"), dict)
+              for key, value in policy.items() if isinstance(value, float)]
+    if fields:
+        exact = cases(exact_receipt_json(raw))
+        for name, key in fields:
+            rows[name]["balanced_selection"][key] = str(exact[name]["balanced_selection"][key])
+    return doc
 
 
 def recorded_wave2c(recipe):
@@ -73,10 +96,15 @@ def read_pin(root, record):
 
 
 def campaign_case_inputs(spec, case, *, receipt, schedule, scope):
+    policy = case.get("balanced_selection")
+    require(policy is None or isinstance(policy, Mapping), "balanced_selection must be a mapping")
+    if policy is not None:
+        policy = BalancedSelectionPolicy(**{k: str(v) if isinstance(v, float) else v for k, v in policy.items()})
     return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=scope["execution_mode"],
                 goal=spec["goal"], limits=Limits(**spec["limits"]), backend=spec.get("backend", "python"),
                 workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
-                objective=case["objective"], max_loss_rel=case.get("max_loss_rel"))
+                objective=case["objective"], max_loss_rel=case.get("max_loss_rel"),
+                **({"balanced_selection": policy} if policy is not None else {}))
 
 
 def source_model_accounting(plan):
