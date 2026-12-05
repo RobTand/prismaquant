@@ -443,9 +443,11 @@ class CaptureSourceAuthentication:
     material. Automatic campaigns refuse until an enforced original-generation
     provider is qualified (Refs #2010). No sealed roster exists to compare
     against, so the first payload read of a file binds the source by hashing
-    it through the held descriptor — or through verified whole-file staged
-    extents under strict tier policy — and records the digest; a declared
-    producer digest is compared through the central seal policy. Held-descriptor
+    it through the held descriptor — or, under strict tier policy, through a
+    verified whole-file staged extent when no expected digest is known yet (a
+    declared producer or adopted digest also admits a matching partial staged
+    extent) — and records the digest; a declared producer digest is compared
+    through the central seal policy. Held-descriptor
     hashing leaves clean pages cached for subsequent tensor reads; kernel
     reclamation can still cause physical rereads. :meth:`release_retained_pages`
     drops a file's pages after its last consumer, and

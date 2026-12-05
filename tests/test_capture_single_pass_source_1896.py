@@ -334,14 +334,29 @@ def test_slice_matches_torch_for_byte_mask_bool_list_nested_list_and_empty_index
 
     weights = torch.arange(60, dtype=torch.float32).reshape(3, 4, 5)
     shard = tmp_path / 'slices.safetensors'
-    save_file({'w': weights, 'empty': torch.empty((1, 0), dtype=torch.float32)}, shard)
+    save_file({
+        'w': weights,
+        'empty': torch.empty((1, 0), dtype=torch.float32),
+        'empty_mask': torch.empty((131072, 0), dtype=torch.float32),
+    }, shard)
     identity = {'source_files': {shard.name: _digest(shard)}, 'census_sha256': '0' * 64}
+    byte_vec = torch.tensor([2, 0, 3], dtype=torch.uint8)
     cases = (
         torch.tensor(1, dtype=torch.uint8),
         torch.tensor(0, dtype=torch.uint8),
+        torch.tensor(2, dtype=torch.uint8),
+        byte_vec,
+        (byte_vec, slice(None), 1),
         [True, False, True],
         [[0, 2], [1, 2]],
+        [[0, 1]] * 32,
         [],
+        range(0),
+        (slice(None), range(2, 2)),
+        [0.0, 2.0],
+        [1, 2.0],
+        torch.tensor([1, 2], dtype=torch.int16).numpy(),
+        torch.tensor([1, 0, 1], dtype=torch.uint8).numpy(),
     )
     with cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None) as owner:
         with owner.safe_open(safe_open, shard, framework='pt') as reader:
@@ -350,23 +365,34 @@ def test_slice_matches_torch_for_byte_mask_bool_list_nested_list_and_empty_index
                     for index in cases:
                         assert torch.equal(reader.get_slice('w')[index], weights[index])
             idx = torch.zeros(131072, dtype=torch.long)
-            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU],
-                                        profile_memory=True) as profile:
-                tracemalloc.start()
-                try:
-                    empty_out = reader.get_slice('empty')[idx]
-                    _, py_peak = tracemalloc.get_traced_memory()
-                finally:
-                    tracemalloc.stop()
-            native_bytes = sum(max(0, e.self_cpu_memory_usage) for e in profile.events())
-            assert list(empty_out.shape) == [131072, 0]
-            assert py_peak + native_bytes <= 64 * 1024
-    bad_owner = cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None)
-    with pytest.raises(IndexError):
-        with bad_owner.safe_open(safe_open, shard, framework='pt') as reader:
-            reader.get_slice('empty')[torch.tensor([1], dtype=torch.long)]
-    with pytest.raises(RuntimeError, match='verification failed'):
-        bad_owner.close()
+            mask = torch.ones(131072, dtype=torch.bool)
+            for tensor_name, selection in (('empty', idx), ('empty_mask', mask)):
+                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU],
+                                            profile_memory=True) as profile:
+                    tracemalloc.start()
+                    try:
+                        empty_out = reader.get_slice(tensor_name)[selection]
+                        _, py_peak = tracemalloc.get_traced_memory()
+                    finally:
+                        tracemalloc.stop()
+                native_bytes = sum(max(0, e.self_cpu_memory_usage) for e in profile.events())
+                assert list(empty_out.shape) == [131072, 0]
+                assert py_peak + native_bytes <= 64 * 1024
+    for bad_index, exc_type in (
+        (torch.tensor([1], dtype=torch.long), IndexError),
+        ([[0, 1]] * 31, IndexError),
+        (torch.tensor([1, 0, 1], dtype=torch.int8), IndexError),
+        (torch.tensor([1, 1, 1], dtype=torch.int8), IndexError),
+        ((False, torch.tensor([True, False, True])), IndexError),
+        (torch.tensor([0, 2], dtype=torch.int64).numpy()[::-1], ValueError),
+    ):
+        bad_owner = cc.CaptureSourceAuthentication(tmp_path, identity, {}, manifest_sha256=None)
+        target = 'empty' if torch.is_tensor(bad_index) and bad_index.dtype == torch.long else 'w'
+        with pytest.raises(exc_type):
+            with bad_owner.safe_open(safe_open, shard, framework='pt') as reader:
+                reader.get_slice(target)[bad_index]
+        with pytest.raises(RuntimeError, match='verification failed'):
+            bad_owner.close()
 
 
 @pytest.mark.parametrize('operation', ['get_shape', 'get_dtype'])

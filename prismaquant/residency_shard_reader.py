@@ -520,17 +520,19 @@ class StagedShardReader:
         start, end, _, _, entry, _ = row
         count = len(raw)
         header = None
+        verified_whole = False
         if bounds == (start, end):
             require_staged_span_digest(raw, entry['sha256'])
+            verified_whole = start == 0 and end == self._declared_size
         elif start in self._extent_indexes:
             require_staged_span_digest(raw, self._extent_indexes[start].get(bounds))
         else:
             self._extent_indexes[start] = self._index_staged_extent(row, bounds, raw)
             header = self._extent_headers.pop(start, None)
             count = entry['bytes']
+            verified_whole = start == 0 and end == self._declared_size
         if self._verified_extent is not None:
-            self._verified_extent(entry['source_sha256'], count,
-                                  whole=start == 0 and end == self._declared_size)
+            self._verified_extent(entry['source_sha256'], count, whole=verified_whole)
             if header is not None and not self._extent_headers:
                 self._verified_header(self._header_digest[0])
 

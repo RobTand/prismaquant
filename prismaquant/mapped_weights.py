@@ -89,13 +89,16 @@ class _ShardSlice:
         return self._read(index)
 
 
+_EMPTY_MASK_AXIS = object()
+
+
 def _normalize_slice_index(index):
     """Normalize a PyTorch slice index once for both meta layout and offset calculation."""
     import numpy as np
 
     if isinstance(index, tuple):
         parts = index
-    elif isinstance(index, list) and any(
+    elif isinstance(index, list) and len(index) < 32 and any(
         isinstance(item, (slice, list, tuple, range, np.ndarray, torch.Tensor))
         or item is None or item is Ellipsis
         for item in index
@@ -106,51 +109,154 @@ def _normalize_slice_index(index):
 
     normalized = []
     for part in parts:
-        if isinstance(part, (list, tuple, range, np.ndarray, bool)):
+        if isinstance(part, bool):
+            part = torch.tensor(part, dtype=torch.bool, device="cpu")
+        elif isinstance(part, range):
+            part = torch.tensor(part, dtype=torch.long, device="cpu")
+        elif isinstance(part, (list, tuple)):
             tensor = torch.as_tensor(part, device="cpu")
-            if isinstance(part, (list, tuple)) and tensor.numel() == 0 and tensor.dtype.is_floating_point:
+            if tensor.dtype.is_complex:
+                raise TypeError("'complex' object cannot be interpreted as an integer")
+            if tensor.dtype != torch.bool:
                 tensor = tensor.to(dtype=torch.long)
             part = tensor
-        elif torch.is_tensor(part) and part.device.type != "cpu":
-            part = part.cpu()
+        elif isinstance(part, np.ndarray):
+            tensor = torch.from_numpy(part)
+            if tensor.dtype == torch.uint8:
+                tensor = tensor.bool()
+            elif tensor.dtype != torch.bool:
+                tensor = tensor.to(dtype=torch.long)
+            part = tensor
+        elif torch.is_tensor(part):
+            if part.device.type != "cpu":
+                part = part.cpu()
+            if part.dtype == torch.uint8:
+                part = part.bool()
+            elif part.dtype not in (torch.long, torch.int32, torch.bool):
+                if (part.ndim == 0 and not part.dtype.is_floating_point
+                        and not part.dtype.is_complex):
+                    part = part.to(dtype=torch.long)
+                else:
+                    raise IndexError(
+                        "tensors used as indices must be long, int, byte or bool tensors"
+                    )
         normalized.append(part)
     return tuple(normalized)
 
 
+def _select_meta(layout, parts):
+    try:
+        return layout[parts]
+    except RuntimeError as err:
+        msg = str(err)
+        if ("broadcast" in msg or "shape mismatch" in msg
+                or "tensors used as indices" in msg):
+            raise IndexError(msg) from err
+        raise
+
+
+def _meta_slice_layout(parts, shape):
+    """Resolve output shape and basic-view layout on meta tensors without expanding bool masks."""
+    has_mask = any(torch.is_tensor(part) and part.dtype == torch.bool for part in parts)
+    if not has_mask:
+        with torch.inference_mode(False):
+            layout = torch.empty(shape, dtype=torch.uint8, device="meta")
+            return layout.stride(), _select_meta(layout, parts)
+
+    used = sum(
+        part.ndim if torch.is_tensor(part) and part.dtype == torch.bool else 1
+        for part in parts
+        if part is not None and part is not Ellipsis
+    )
+    if used > len(shape):
+        raise IndexError(f"too many indices for tensor of dimension {len(shape)}")
+
+    axis = 0
+    expanded = False
+    meta_shape, meta_parts = [], []
+    for part in parts:
+        if part is None:
+            meta_parts.append(None)
+        elif part is Ellipsis:
+            if not expanded:
+                span = len(shape) - used
+                meta_shape.extend(shape[axis:axis + span])
+                axis += span
+                expanded = True
+            meta_parts.append(Ellipsis)
+        elif torch.is_tensor(part) and part.dtype == torch.bool:
+            if part.ndim == 0:
+                meta_shape.append(1)
+                meta_parts.append(torch.empty((1 if bool(part.item()) else 0,),
+                                              dtype=torch.long, device="meta"))
+            else:
+                expected = shape[axis:axis + part.ndim]
+                if tuple(part.shape) != expected:
+                    raise IndexError(
+                        f"The shape of the mask {list(part.shape)} does not match "
+                        f"the shape of the indexed tensor {list(shape)} at index {axis}"
+                    )
+                meta_shape.extend(expected)
+                axis += part.ndim
+                idx = torch.empty((int(part.count_nonzero().item()),), dtype=torch.long, device="meta")
+                meta_parts.extend((idx,) * part.ndim)
+        else:
+            meta_shape.append(shape[axis])
+            axis += 1
+            meta_parts.append(
+                torch.empty(part.shape, dtype=part.dtype, device="meta")
+                if torch.is_tensor(part) else part
+            )
+    meta_shape.extend(shape[axis:])
+
+    with torch.inference_mode(False):
+        layout = torch.empty(shape, dtype=torch.uint8, device="meta")
+        meta_layout = torch.empty(tuple(meta_shape), dtype=torch.uint8, device="meta")
+        return layout.stride(), _select_meta(meta_layout, tuple(meta_parts))
+
+
 def _compact_slice_offsets(parts, shape, strides, output_shape):
     """Validate index bounds in O(1) extra memory and compute offsets for non-empty slices."""
+    empty = any(dim == 0 for dim in output_shape)
     components = []
     for part in parts:
-        if torch.is_tensor(part) and part.dtype in (torch.bool, torch.uint8) and part.ndim:
-            components.extend(part.nonzero(as_tuple=True))
+        if torch.is_tensor(part) and part.dtype == torch.bool and part.ndim:
+            if empty:
+                components.extend((_EMPTY_MASK_AXIS,) * part.ndim)
+            else:
+                components.extend(part.nonzero(as_tuple=True))
             continue
         components.append(part)
     used = sum(part is not None and part is not Ellipsis and
-               not (torch.is_tensor(part) and part.ndim == 0 and part.dtype in (torch.bool, torch.uint8))
+               not (torch.is_tensor(part) and part.ndim == 0 and part.dtype == torch.bool)
                for part in components)
     if not any(part is Ellipsis for part in components):
         components.append(Ellipsis)
 
     # Validate bounds before deciding whether an empty output can skip coordinate construction.
-    empty = any(dim == 0 for dim in output_shape)
     axes = iter(zip(shape, strides, strict=True))
+    expanded = False
     compact, offsets, keys = [], [], []
     for part in components:
         if part is Ellipsis:
-            for _ in range(len(shape) - used):
-                size, stride = next(axes)
-                if not empty:
-                    compact.append(size)
-                    offsets.append((range(size), stride))
-                    keys.append(slice(None))
+            if not expanded:
+                expanded = True
+                for _ in range(len(shape) - used):
+                    size, stride = next(axes)
+                    if not empty:
+                        compact.append(size)
+                        offsets.append((range(size), stride))
+                        keys.append(slice(None))
         elif part is None:
             if not empty:
                 keys.append(None)
-        elif torch.is_tensor(part) and part.ndim == 0 and part.dtype in (torch.bool, torch.uint8):
+        elif torch.is_tensor(part) and part.ndim == 0 and part.dtype == torch.bool:
             if not empty:
                 compact.append(1)
                 offsets.append(((0,), 0))
                 keys.append([0] if bool(part.item()) else [])
+        elif part is _EMPTY_MASK_AXIS:
+            next(axes)
         else:
             size, stride = next(axes)
             if isinstance(part, slice):
@@ -294,9 +400,7 @@ class DescriptorShardReader:
     def _read_owned_slice(self, name, index, start, end, width, shape):
         parts = _normalize_slice_index(index)
         # Inference tensors omit the view metadata used to resolve basic indices.
-        with torch.inference_mode(False):
-            layout = torch.empty(shape, dtype=torch.uint8, device="meta")
-            selected = layout[parts]
+        strides, selected = _meta_slice_layout(parts, shape)
         if selected._base is not None and selected.is_contiguous():
             begin = selected.storage_offset() * width
             raw = bytearray(selected.numel() * width)
@@ -321,7 +425,7 @@ class DescriptorShardReader:
                         positions += (np.arange(size) * stride).reshape(
                             (1,) * axis + (size,) + (1,) * (selected.ndim - axis - 1))
             else:
-                positions = _compact_slice_offsets(parts, shape, layout.stride(), selected.shape)
+                positions = _compact_slice_offsets(parts, shape, strides, selected.shape)
             if positions is None:
                 raw = bytearray()
 
