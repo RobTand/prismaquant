@@ -28,7 +28,8 @@ def _stats(n_params: int = 256) -> dict:
     }
 
 
-def test_assignment_bpp_excludes_pinned_and_auxiliary_entries():
+@pytest.mark.parametrize("visual_format", ["BF16", "NVFP4"])
+def test_assignment_bpp_excludes_pinned_and_auxiliary_entries(visual_format):
     stats = {
         "model.layers.0.mlp.down_proj": _stats(),
         "mtp.layers.0.mlp.down_proj": _stats(),
@@ -38,7 +39,7 @@ def test_assignment_bpp_excludes_pinned_and_auxiliary_entries():
     assignment = {
         "model.layers.0.mlp.down_proj": "NVFP4",
         "mtp.layers.0.mlp.down_proj": "BF16",
-        "model.visual.blocks.0.mlp.fc1": "BF16",
+        "model.visual.blocks.0.mlp.fc1": visual_format,
         "model.layers.0.mlp.router": "BF16",
     }
     specs = {name: fr.get_format(name) for name in ("NVFP4", "BF16")}
@@ -63,50 +64,12 @@ def test_assignment_bpp_excludes_pinned_and_auxiliary_entries():
     assert details["excluded_entries"] == 3
 
 
-def test_assignment_bpp_excludes_auxiliary_entries_even_when_quantized():
-    stats = {
-        "model.layers.0.mlp.down_proj": _stats(),
-        "model.visual.blocks.0.mlp.fc1": _stats(),
-    }
-    assignment = {
-        "model.layers.0.mlp.down_proj": "NVFP4",
-        "model.visual.blocks.0.mlp.fc1": "NVFP4",
-    }
-    specs = {name: fr.get_format(name) for name in ("NVFP4", "BF16")}
-
-    details = _assignment_bpp_details(
-        stats,
-        assignment,
-        specs,
-        profile=_Profile(),
-    )
-
-    expected = (
-        8.0
-        * (
-            fr.get_format("NVFP4").memory_bytes_for_shape((16, 16))
-            + 8  # fp32 weight_global_scale + input_global_scale
-        )
-        / 256.0
-    )
-    assert details["bpp"] == expected
-    assert details["quantizable_entries"] == 1
-    assert details["excluded_entries"] == 1
-
-
 def test_bpp_exclusion_is_profile_driven_not_bf16_default():
     profile = _Profile()
-
-    assert not _profile_excludes_bpp_name(
-        "model.layers.0.mlp.down_proj", "BF16", profile,
-    )
-    assert not _profile_excludes_bpp_name(
-        "model.layers.0.mlp.down_proj", "NVFP4", profile,
-    )
-    assert _profile_excludes_bpp_name("model.layers.0.mlp.router", "BF16", profile)
-    assert _profile_excludes_bpp_name(
-        "model.visual.blocks.0.mlp.fc1", "NVFP4", profile,
-    )
+    for fmt in ("BF16", "NVFP4"):
+        assert not _profile_excludes_bpp_name("model.layers.0.mlp.down_proj", fmt, profile)
+        assert _profile_excludes_bpp_name("model.layers.0.mlp.router", fmt, profile)
+        assert _profile_excludes_bpp_name("model.visual.blocks.0.mlp.fc1", fmt, profile)
 
 
 def test_selectable_bf16_head_counts_once_in_validator_bpp():
@@ -129,11 +92,14 @@ def test_selectable_bf16_head_counts_once_in_validator_bpp():
 
 
 @pytest.mark.parametrize("has_immutable_stats", [False, True])
-def test_lfm_bpp_excludes_non_linear_tensors(tmp_path, has_immutable_stats):
+def test_lfm_bpp_and_cache_exclude_immutable_tensors(tmp_path, has_immutable_stats, monkeypatch):
+    import torch
     from transformers import Lfm2MoeConfig
 
+    from prismaquant import validate_assignments_kl as kl
     from prismaquant.model_profiles.lfm2_moe import Lfm2MoeProfile
-    from prismaquant.validate_assignments_kl import _structural_bpp_exclusions
+    from prismaquant.model_profiles.structure import resolve_effective_assignment
+    from prismaquant.production_weight_cache import ProductionWeightCache
 
     Lfm2MoeConfig(
         vocab_size=128, hidden_size=128, intermediate_size=256, num_hidden_layers=2,
@@ -141,26 +107,33 @@ def test_lfm_bpp_excludes_non_linear_tensors(tmp_path, has_immutable_stats):
         num_attention_heads=4, num_key_value_heads=2, layer_types=["full_attention", "conv"],
     ).save_pretrained(tmp_path)
     profile = Lfm2MoeProfile()
-    structural = _structural_bpp_exclusions(str(tmp_path), profile)
+    structural = kl._structural_bpp_exclusions(str(tmp_path), profile)
     linear = "model.layers.0.self_attn.out_proj"
     immutable = (
         "model.embed_tokens", "model.embedding_norm", "model.layers.0.operator_norm",
         "model.layers.0.ffn_norm", "model.layers.0.self_attn.q_layernorm",
         "model.layers.0.self_attn.k_layernorm", "model.layers.1.conv.conv",
         "model.layers.1.feed_forward.expert_bias",
+        "model.layers.1.conv.in_proj", "model.layers.1.conv.out_proj",
     )
     stats = {linear: {"n_params": 16384, "in_features": 128, "out_features": 128}}
     if has_immutable_stats:
         stats.update(dict.fromkeys(immutable, stats[linear]))
-    assignment = {**dict.fromkeys(immutable, "BF16"), linear: "FP8_E4M3"}
+    assignment, excluded = resolve_effective_assignment(
+        dict.fromkeys((*immutable, linear), "FP8_E4M3"), profile,
+        structural_passthrough=structural, normalize_names=False)
+    cache = ProductionWeightCache(weights={(linear, "FP8_E4M3"): torch.zeros(128, 128)}, levers={})
+    monkeypatch.setenv("PRISMAQUANT_STRICT_PRODUCTION_CACHE", "1")
+    diagnostics = kl._production_cache_assignment_diagnostics(cache, assignment)
+    assert (diagnostics["strict"], diagnostics["required_entries"], diagnostics["cache_miss_count"]) == (True, 1, 0)
     specs = {fmt: fr.get_format(fmt) for fmt in ("BF16", "FP8_E4M3")}
     details = _assignment_bpp_details(
-        stats, assignment, specs, profile=profile, structural_passthrough=structural)
+        stats, assignment, specs, profile=profile, structural_passthrough=excluded)
     assert (details["bpp"], details["quantizable_entries"], details["quantizable_params"]) == (8.25, 1, 16384)
     assert details["excluded_entries"] == (len(immutable) if has_immutable_stats else 0)
     del stats[linear]
     with pytest.raises(ValueError, match=r"missing probe stats for 1 mutable.*self_attn.out_proj"):
-        _assignment_bpp_details(stats, assignment, specs, profile=profile, structural_passthrough=structural)
+        _assignment_bpp_details(stats, assignment, specs, profile=profile, structural_passthrough=excluded)
 
 
 def test_kl_repeat_summary_reports_stderr_and_ucb():

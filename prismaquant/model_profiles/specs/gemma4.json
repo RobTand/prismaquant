@@ -111,6 +111,23 @@
       }
     ]
   },
+  "naming_variants": [
+    {
+      "when": {"architectures": ["Gemma4ForCausalLM"]},
+      "naming": {
+        "recipe_to_source": [
+          {"strip_prefix": "model.language_model.", "add_prefix": "model."},
+          {"regex": "(\\.layers\\.\\d+)\\.experts(?=\\.|$)", "replace": "\\1.moe.experts"}
+        ],
+        "recipe_to_vllm": [
+          {"exact": "lm_head", "replace": "lm_head", "stop": true},
+          {"strip_prefix": "model.language_model.", "add_prefix": "model."},
+          {"regex": "(\\.layers\\.\\d+)\\.experts(?=\\.|$)", "replace": "\\1.moe.experts"},
+          {"prefix": "model.", "replace": "model."}
+        ]
+      }
+    }
+  ],
   "fused_groups": [
     {
       "target": "self_attn.qkv_proj",

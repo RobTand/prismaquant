@@ -43,12 +43,9 @@ class Gemma4Profile(ModelProfile):
         return "gemma4"
 
     def vllm_architecture_class(self) -> str:
-        # `Gemma4ForConditionalGeneration` exposes the full multimodal
-        # prefix map (vision_tower, audio_tower, embed_vision,
-        # embed_audio, language_model). Auto-derived
-        # `fused_sibling_group` and `to_vllm_internal_name` inherit
-        # from base — no overrides needed.
-        return "Gemma4ForConditionalGeneration"
+        return next((arch for arch in self.declared_architectures()
+                     if arch in {"Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"}),
+                    "Gemma4ForConditionalGeneration")
 
     # `on_disk_expert_qname` intentionally NOT overridden: vLLM's
     # `Gemma4TextModel.load_weights` already runs a substring remap

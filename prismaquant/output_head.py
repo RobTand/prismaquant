@@ -60,6 +60,18 @@ def is_lm_head_name(name: object, profile) -> bool:
     return str(name).removesuffix(".weight") in output_head_aliases(profile)
 
 
+def assignment_profile_pins(explicit_ignore, profile, allocator_meta) -> set[str]:
+    """Read profile pins and the historical recipe's output head policy."""
+    if explicit_ignore is not None:
+        return set(explicit_ignore)
+    meta = allocator_meta or {}
+    mode = str(meta.get("lm_head_mode") or "")
+    fmt = str(meta.get("lm_head_format") or "BF16").strip().upper()
+    lift_head = mode == "dp" or (mode == "fixed" and fmt != "BF16")
+    return {name.removesuffix(".weight") for name in profile.pinned_names()
+            if not (lift_head and is_lm_head_name(name, profile))}
+
+
 def source_head_shards(model_path, profile) -> dict[str, list[str]]:
     """Read the source inventory for the exact output-head aliases."""
     src = Path(model_path)

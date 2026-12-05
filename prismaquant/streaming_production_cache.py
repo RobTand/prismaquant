@@ -89,7 +89,9 @@ def _skip_dense_qname(qname: str, profile, skip_tokens: Sequence[str] | None) ->
     if profile is None:
         return any(token in qname.split(".") or qname.endswith("." + token) or qname == token
                    for token in skip_tokens or ())
-    if profile.is_pinned_name(qname, pins=skip_tokens):
+    from .model_profiles.structure import recipe_keeps_source
+
+    if recipe_keeps_source(qname, profile, pins=skip_tokens):
         return True
     parts = set(qname.split(".")) | set(profile.live_to_recipe_name(qname).split("."))
     return not parts.isdisjoint(skip_tokens or ())

@@ -87,6 +87,7 @@ from safetensors.torch import save_file
 from . import io_spans
 from . import name_projection
 from . import nvfp4_activation_contract as _nvfp4_activation_contract
+from .output_head import assignment_profile_pins as _bf16_passthrough_for_assignment
 from .output_head import is_lm_head_name, native_output_head_formats, output_head_aliases
 from prismaquant.source_format_contracts import PASSTHROUGH_SOURCE_REQUIREMENTS
 from prismaquant.allocator_candidates import (
@@ -986,27 +987,6 @@ def _allocator_target_profile_for_audit(profile) -> str | None:
     if profile is None and requested is None:
         return None
     return resolve_target_profile(profile, requested)
-
-
-def _bf16_passthrough_for_assignment(
-    explicit_ignore: Sequence[str] | None,
-    profile,
-    allocator_meta: Mapping[str, object] | None,
-) -> set[str]:
-    """Read remaining profile pins and historical assignment metadata."""
-    if explicit_ignore is not None:
-        return {str(name) for name in explicit_ignore}
-
-    from .fixed_head import remaining_profile_pins
-
-    meta = dict(allocator_meta or {})
-    mode = str(meta.get("lm_head_mode") or "")
-    fmt = str(meta.get("lm_head_format") or "BF16")
-    lift_head = mode == "dp" or (
-        mode == "fixed" and _native_render_codec.canonical_export_format(fmt) != "BF16"
-    )
-    return {name for name in remaining_profile_pins(profile)
-            if not (lift_head and is_lm_head_name(name, profile))}
 
 
 def _bf16_upgrade_audit(
@@ -2196,32 +2176,17 @@ def _build_fp8_source_map(
     return out
 
 
-def _recipe_name_for_live_qname(qname: str, profile) -> str:
-    if profile is None:
-        return qname
-    mapper = getattr(profile, "live_to_recipe_name", None)
-    if not callable(mapper):
-        return qname
-    try:
-        return str(mapper(qname))
-    except Exception:
-        return qname
+def _resolved_linear_export_format(recipe_fmt: str | None, *, keeps_source: bool, source_fp8: bool) -> str:
+    fmt = _native_render_codec.canonical_export_format(recipe_fmt or "BF16")
+    if keeps_source or fmt == "BF16":
+        return "FP8_SOURCE" if source_fp8 else "BF16"
+    return fmt
 
 
-def _fp8_source_passthrough_recipe_keys(
-    fp8_source_map: dict[str, tuple[str, str]],
-    source_dtype_by_name: dict[str, torch.dtype],
-    profile,
-) -> set[str]:
-    """Return recipe keys that can be emitted as source-native FP8 bytes."""
-    out: set[str] = set()
-    for live_base in fp8_source_map:
-        source_weight_key = f"{live_base}.weight"
-        source_weight_dtype = source_dtype_by_name.get(source_weight_key)
-        if source_weight_dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
-            continue
-        out.add(_recipe_name_for_live_qname(live_base, profile))
-    return out
+def _has_scaled_fp8_weight(name: str, scales: Mapping, source_dtypes: Mapping) -> bool:
+    return name in scales and source_dtypes.get(f"{name}.weight") in (
+        torch.float8_e4m3fn, torch.float8_e5m2,
+    )
 
 
 def _fp8_source_config_overlay(
@@ -2240,21 +2205,21 @@ def _fp8_source_config_overlay(
     describe those emitted bytes as FP8_SOURCE instead of putting the same
     names in ignore.
     """
-    fp8_source_map = _build_fp8_source_map(model_path, profile=profile)
+    fp8_source_map = _build_fp8_source_map(
+        model_path, profile=profile, multimodal=profile.requires_multimodal_skeleton())
     if not fp8_source_map:
         return dict(assignment), set(bf16_passthrough), set()
 
     from .layer_streaming import _build_weight_map
 
-    weight_shard, weight_ckpt = _build_weight_map(model_path)
+    weight_shard, weight_ckpt = _build_weight_map(
+        model_path, multimodal=profile.requires_multimodal_skeleton())
     source_dtype_by_name = _build_source_dtype_map(weight_shard, weight_ckpt)
-    source_recipe_keys = _fp8_source_passthrough_recipe_keys(
-        fp8_source_map,
-        source_dtype_by_name,
-        profile,
-    ) - structural_passthrough
-    if not source_recipe_keys:
-        return dict(assignment), set(bf16_passthrough), set()
+    source_recipe_keys = {
+        profile.live_to_recipe_name(name)
+        for name in fp8_source_map
+        if _has_scaled_fp8_weight(name, fp8_source_map, source_dtype_by_name)
+    } - structural_passthrough
 
     config_assignment = dict(assignment)
     overrides: set[str] = set()
@@ -2277,12 +2242,9 @@ def _fp8_source_config_overlay(
         if head_key is not None and is_lm_head_name(recipe_key, profile):
             recipe_key = head_key
         recipe_fmt = config_assignment.get(recipe_key)
-        fmt = (
-            _native_render_codec.canonical_export_format(recipe_fmt)
-            if recipe_fmt is not None
-            else None
-        )
-        if fmt is None or fmt == "BF16" or recipe_key in bf16_passthrough:
+        if recipe_fmt != "FP8_SOURCE" and _resolved_linear_export_format(
+            recipe_fmt, keeps_source=recipe_key in bf16_passthrough, source_fp8=True,
+        ) == "FP8_SOURCE":
             config_assignment[recipe_key] = "FP8_SOURCE"
             overrides.add(recipe_key)
 
@@ -2339,7 +2301,7 @@ def materialize_tensors_streaming(
         _resolve_base_prefix,
         _unload,
     )
-    from .model_profiles.structure import structural_passthrough_tensors
+    from .model_profiles.structure import recipe_keeps_source, structural_passthrough_tensors
     from .streaming_model import _init_rotary_inplace, read_ahead_source_files
     read_ahead_seen: set = set()
 
@@ -2389,15 +2351,26 @@ def materialize_tensors_streaming(
         name: value.dtype
         for name, value in model.named_buffers(remove_duplicate=False)
     }
-    passthrough_dtypes = {
-        name: source_dtype_by_name[name]
-        for name in structural_passthrough_tensors(model, profile)
-        if name in source_dtype_by_name
-    }
-    passthrough_dtypes.update({
-        name: dtype for name, dtype in source_dtype_by_name.items()
-        if profile.live_to_recipe_name(name).removesuffix(".weight") in bf16_passthrough
-    })
+    structural_tensors = structural_passthrough_tensors(model, profile)
+    head_key = _native_head_key(assignment, profile)
+    head_ignored = any(is_lm_head_name(name, profile) for name in bf16_passthrough)
+
+    def recipe_key_for(live_name: str) -> str:
+        name = profile.live_to_recipe_name(live_name)
+        return head_key if head_key is not None and is_lm_head_name(name, profile) else name
+
+    def keeps_source(live_name: str, key: str) -> bool:
+        return (f"{live_name}.weight" in structural_tensors
+                or (head_ignored and is_lm_head_name(key, profile))
+                or recipe_keeps_source(key, profile, pins=bf16_passthrough))
+
+    passthrough_dtypes = {}
+    for name, source_dtype in source_dtype_by_name.items():
+        live_name = name.removesuffix(".weight")
+        key = recipe_key_for(live_name)
+        if (name in structural_tensors or keeps_source(live_name, key)
+                or _native_render_codec.canonical_export_format(assignment.get(key, "BF16")) == "BF16"):
+            passthrough_dtypes[name] = source_dtype
     declared_buffer_dtypes.update(passthrough_dtypes)
     # Per-expert -> packed-3D bridge for checkpoints that ship MoE experts
     # unfused while the live module is packed (driven by the model profile;
@@ -2450,20 +2423,48 @@ def materialize_tensors_streaming(
     # (quantize_2d for non-passthrough formats, probe Fisher, cost
     # RTN) then operates on the real weight values instead of scaled-
     # by-hidden-factor codes. Empty dict for BF16-native checkpoints.
-    fp8_scale_inv_map = _build_fp8_scale_inv_map(model_path)
+    fp8_scale_inv_map = _build_fp8_scale_inv_map(
+        model_path, multimodal=multimodal_skeleton, profile=profile)
     if fp8_scale_inv_map:
         print(f"[export-stream] fp8 scale_inv map: "
               f"{len(fp8_scale_inv_map)} weights will be dequanted "
               f"inline at layer-load", flush=True)
 
-    # FP8_SOURCE passthrough-emit map: keyed by live base name (no
-    # `.weight` suffix), used by the `fmt == 'FP8_SOURCE'` emit branch
-    # to copy source fp8 + scale_inv bytes verbatim into the output.
-    # Distinct key format from the loader-side dequant map above.
-    fp8_source_map = _build_fp8_source_map(model_path, profile=profile)
-    if fp8_source_map:
-        print(f"[export-stream] fp8 source-emit map: {len(fp8_source_map)} "
-              f"Linears available for FP8_SOURCE passthrough", flush=True)
+    fp8_source_map = {name.removesuffix(".weight"): scale
+                      for name, scale in fp8_scale_inv_map.items()}
+
+    def linear_format(live_name: str, key: str) -> str:
+        return _resolved_linear_export_format(
+            assignment.get(key), keeps_source=keeps_source(live_name, key),
+            source_fp8=_has_scaled_fp8_weight(live_name, fp8_source_map, source_dtype_by_name)
+            and f"{live_name}.weight" not in structural_tensors,
+        )
+
+    def fp8_scale_suffix(name: str) -> str:
+        return "weight_scale_inv" if profile.runtime_loads_source_fp8(name) else "weight_scale"
+
+    def emit_source_fp8(name: str) -> None:
+        from safetensors import safe_open
+
+        weight_name = f"{name}.weight"
+        if not _has_scaled_fp8_weight(name, fp8_source_map, source_dtype_by_name):
+            raise RuntimeError(f"FP8_SOURCE requires a source FP8 weight and scale for {name}")
+        scale_shard, scale_key = fp8_source_map[name]
+        weight_shard_path = weight_shard[weight_name]
+        with safe_open(weight_shard_path, framework="pt") as shard:
+            weight = shard.get_tensor(weight_ckpt[weight_name])
+            scale = shard.get_tensor(scale_key) if scale_shard == weight_shard_path else None
+        if scale is None:
+            with safe_open(scale_shard, framework="pt") as shard:
+                scale = shard.get_tensor(scale_key)
+        if weight.dtype != torch.float8_e4m3fn:
+            raise RuntimeError(f"FP8_SOURCE requires E4M3 weight for {name}, got {weight.dtype}")
+        out[weight_name] = weight.contiguous()
+        # Alternate source scale encodings (e.g. DeepSeek .scale) use the
+        # existing FP32 conversion for compressed-tensors.
+        out[f"{name}.{fp8_scale_suffix(name)}"] = (
+            scale if scale_key.endswith(".weight_scale_inv") else scale.float()
+        ).contiguous()
 
     # Materialize head (embed + norm + lm_head). These are in the
     # safetensors and get populated via `set_module_tensor_to_device`.
@@ -2492,29 +2493,20 @@ def materialize_tensors_streaming(
     # Emit resident tensors at source precision unless the recipe assigns
     # their Linear weight or the output head to a quantized format.
     t_head = time.time()
-    head_key = _native_head_key(assignment, profile)
-    head_ignored = any(is_lm_head_name(name, profile) for name in bf16_passthrough)
-
-    def _emit_head_param(full_qname: str, param: nn.Parameter):
-        key = None
-        live_name, _, attr = full_qname.rpartition(".")
-        if attr == "weight":
-            recipe_name = profile.live_to_recipe_name(live_name)
-            if is_lm_head_name(recipe_name, profile):
-                key = None if head_ignored else head_key
-            elif recipe_name in assignment and isinstance(model.get_submodule(live_name), nn.Linear):
-                key = recipe_name
-        fmt = _native_render_codec.canonical_export_format(
-            assignment.get(key, "BF16") if key not in bf16_passthrough else "BF16")
+    resident_linears = {
+        name: (key, linear_format(name, key))
+        for name, module in model.named_modules()
+        if isinstance(module, nn.Linear) and f"{name}.".startswith(tuple(head_pfxs))
+        for key in (recipe_key_for(name),)
+    }
+    for name, param in model.named_parameters():
+        if param.is_meta or name.startswith(layers_prefix):
+            continue
+        live_name, _, attr = name.rpartition(".")
+        key, fmt = resident_linears.get(live_name, (live_name, "BF16")) if attr == "weight" else (live_name, "BF16")
         if fmt == "FP8_SOURCE":
-            raise NotImplementedError(
-                f"[export-stream] FP8_SOURCE not wired for head params "
-                f"(at {full_qname}). Native-FP8 checkpoints (MiniMax, "
-                f"DeepSeek) keep lm_head/embed/norm in BF16 — the "
-                f"allocator's passthrough-integrity filter should reject "
-                f"FP8_SOURCE for these. If a future model ships FP8 "
-                f"head weights, add the passthrough path here.")
-        if fmt != "BF16":
+            emit_source_fp8(live_name)
+        elif fmt != "BF16":
             compressed = _pack_production_cached_2d(
                 key, fmt, nvfp4_global_real_override=None, device=device,
             )
@@ -2527,23 +2519,25 @@ def materialize_tensors_streaming(
                     input_global_scale_override=_native_render_codec.resolve_nvfp4_input_global_scale(target=key, calibrated_scales=_INPUT_GLOBAL_SCALES),
                     levers=_export_render_options(),
                 )
-            for suffix, t in compressed.items():
-                out_key = _compressed_tensor_key(full_qname.removesuffix(".weight"), suffix)
-                out[out_key] = t.cpu()
-            hist[("head", fmt)] += 1
+            for suffix, tensor in compressed.items():
+                out[_compressed_tensor_key(live_name, suffix)] = tensor.cpu()
         else:
-            out[full_qname], label = _passthrough_tensor(
-                full_qname, param, source_dtype_by_name)
+            out[name], label = _passthrough_tensor(name, param, source_dtype_by_name)
             hist[("head_passthrough", label)] += 1
+            continue
+        hist[("head", fmt)] += 1
 
-    for name, p in model.named_parameters():
-        if not p.is_meta and not name.startswith(layers_prefix):
-            _emit_head_param(name, p)
-
-    if layer_range is None and head_key is not None and not head_ignored and assignment[head_key] != "BF16":
-        head_name = profile.live_output_head_name()
-        if not {f"{head_name}.weight", f"{head_name}.weight_scale"} <= out.keys():
-            raise ValueError(f"quantized output head {head_key} did not emit its weight and scale")
+    if layer_range is None:
+        for name, (key, fmt) in resident_linears.items():
+            if fmt == "BF16":
+                continue
+            suffixes = [fp8_scale_suffix(name) if fmt == "FP8_SOURCE" else "weight_scale"]
+            suffixes.append("weight_packed" if fmt in {"NVFP4", "MXFP4"} else "weight")
+            if fmt == "NVFP4":
+                suffixes.extend(("weight_global_scale", "input_global_scale"))
+            missing = {f"{name}.{suffix}" for suffix in suffixes} - out.keys()
+            if missing:
+                raise ValueError(f"quantized resident Linear {key} did not emit {sorted(missing)}")
 
     for mod_name, mod in model.named_modules():
         non_persistent = getattr(mod, "_non_persistent_buffers_set", set())
@@ -2684,97 +2678,24 @@ def materialize_tensors_streaming(
             full = f"{layer_qname}.{sub_name}"
             emit_full = full
 
-            recipe_key = profile.live_to_recipe_name(full)
+            recipe_key = recipe_key_for(full)
             recipe_fmt = assignment.get(recipe_key)
-            fmt = _native_render_codec.canonical_export_format(recipe_fmt) if recipe_fmt is not None else None
-            source_weight_key = f"{full}.weight"
-            source_weight_dtype = source_dtype_by_name.get(source_weight_key)
-            source_is_fp8_scaled = (
-                source_weight_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-                and source_weight_key in fp8_scale_inv_map
-            )
-            if (source_is_fp8_scaled
-                    and (fmt is None
-                         or fmt == "BF16"
-                         or recipe_key in bf16_passthrough)):
-                fmt = "FP8_SOURCE"
-            if fmt is None:
-                # No assignment -> source-dtype passthrough.
-                if not mod.weight.is_meta:
-                    out[f"{emit_full}.weight"], label = _passthrough_tensor(
-                        source_weight_key, mod.weight, source_dtype_by_name)
-                    if mod.bias is not None and not mod.bias.is_meta:
-                        out[f"{emit_full}.bias"], _ = _passthrough_tensor(
-                            f"{full}.bias", mod.bias, source_dtype_by_name)
-                    hist[("linear", label)] += 1
-                    covered.add(full)
-                continue
-
-            if fmt == "BF16" or recipe_key in bf16_passthrough:
-                out[f"{emit_full}.weight"], label = _passthrough_tensor(
-                    source_weight_key, mod.weight, source_dtype_by_name)
-                if mod.bias is not None:
-                    out[f"{emit_full}.bias"], _ = _passthrough_tensor(
-                        f"{full}.bias", mod.bias, source_dtype_by_name)
-                hist[("linear", label)] += 1
-                covered.add(full)
-                continue
-
+            fmt = linear_format(full, recipe_key)
             if fmt == "FP8_SOURCE":
-                # Passthrough: copy source `.weight` (fp8_e4m3fn) and
-                # `.weight_scale_inv` (fp32, 128×128 block) verbatim.
-                # The live model holds a BF16 dequant of the source
-                # tensor — skip it and go back to the safetensors.
-                scale_entry = fp8_source_map.get(full)
-                weight_ckpt_key = weight_ckpt.get(f"{full}.weight")
-                weight_shard_path = weight_shard.get(f"{full}.weight")
-                if (scale_entry is None or weight_ckpt_key is None
-                        or weight_shard_path is None):
-                    raise RuntimeError(
-                        f"[export-stream] FP8_SOURCE assigned to {full} "
-                        f"but source is missing `.weight_scale_inv` "
-                        f"(scale={scale_entry}, weight_shard="
-                        f"{weight_shard_path}). The allocator's "
-                        f"passthrough-integrity filter should have "
-                        f"prevented this — source manifest is out of "
-                        f"sync with the actual checkpoint.")
-                scale_shard, scale_ckpt_key = scale_entry
-                from safetensors import safe_open
-                with safe_open(weight_shard_path, framework="pt") as sf:
-                    w_fp8 = sf.get_tensor(weight_ckpt_key)
-                    # Common case: scale lives in the same shard. Avoid
-                    # a second `safe_open` when we can satisfy both
-                    # reads from one file handle.
-                    if scale_shard == weight_shard_path:
-                        w_scale = sf.get_tensor(scale_ckpt_key)
-                    else:
-                        w_scale = None
-                if w_scale is None:
-                    with safe_open(scale_shard, framework="pt") as sf:
-                        w_scale = sf.get_tensor(scale_ckpt_key)
-                # Sanity check: source dtype must be fp8_e4m3fn; scale
-                # must be fp32. Any deviation means the FP8_SOURCE
-                # format is being misapplied.
-                if w_fp8.dtype != torch.float8_e4m3fn:
-                    raise RuntimeError(
-                        f"[export-stream] FP8_SOURCE: expected "
-                        f"fp8_e4m3fn at {weight_ckpt_key}, got "
-                        f"{w_fp8.dtype}")
-                out[f"{emit_full}.weight"] = w_fp8.cpu().contiguous()
-                # Runtime-pinned modules (e.g. GLM MLA attention
-                # projections) are dequantized by the serving runtime at
-                # load, keyed on the SOURCE scale name
-                # (`weight_scale_inv`); everything else serves through
-                # compressed-tensors and gets the CT name.
-                scale_key = ("weight_scale_inv"
-                             if profile.runtime_loads_source_fp8(full)
-                             else "weight_scale")
-                out[f"{emit_full}.{scale_key}"] = w_scale.to(
-                    torch.float32).cpu().contiguous()
+                emit_source_fp8(full)
+                label = fmt
+            elif fmt == "BF16":
+                if recipe_fmt is None and mod.weight.is_meta:
+                    continue
+                out[f"{emit_full}.weight"], label = _passthrough_tensor(
+                    f"{full}.weight", mod.weight, source_dtype_by_name)
+            else:
+                label = None
+            if label is not None:
                 if mod.bias is not None and not mod.bias.is_meta:
                     out[f"{emit_full}.bias"], _ = _passthrough_tensor(
                         f"{full}.bias", mod.bias, source_dtype_by_name)
-                hist[("linear", "FP8_SOURCE")] += 1
+                hist[("linear", label)] += 1
                 covered.add(full)
                 continue
 
@@ -4346,7 +4267,7 @@ def _export_resume_fingerprint(
     from prismaquant.streamed_model_identity import build_source_checkpoint_identity
 
     fp_state = _render_lever_provenance()
-    fp_state["layer_payload"] = "tensors_hist_do_no_harm_v1"
+    fp_state["layer_payload"] = "tensors_hist_do_no_harm_source_precision_v2"
     fp_state["assignment_hash"] = DIRECT_ASCII_SPACED_LAX.sha256(assignment)[:16]
     fp_state["source_identity"] = build_source_checkpoint_identity(
         model_path,
@@ -4846,7 +4767,10 @@ def _main_impl(argv: Sequence[str] | None = None):
         acknowledged=args.allow_research_cost_selection,
         where="export_native_compressed",
     )
-    from .model_profiles.structure import structural_passthrough_tensors
+    from .model_profiles.structure import (
+        resolve_effective_assignment,
+        structural_passthrough_recipe_names,
+    )
 
     _allocator_meta = _layer_config_metadata(raw_recipe)
     if _allocator_meta.get("target_profile"):
@@ -4856,10 +4780,7 @@ def _main_impl(argv: Sequence[str] | None = None):
     multimodal = profile.requires_multimodal_skeleton()
     model = _native_export_skeleton(args.model, multimodal=multimodal)
     assignment = _canonicalize_assignment(raw_recipe)
-    structural_passthrough = {
-        profile.live_to_recipe_name(name).removesuffix(".weight")
-        for name in structural_passthrough_tensors(model, profile)
-    } - output_head_aliases(profile)
+    structural_passthrough = structural_passthrough_recipe_names(model, profile) - output_head_aliases(profile)
     visual_prefixes = _visual_prefixes(profile)
     visual_names = {name for name in assignment if name.startswith(visual_prefixes)}
     if visual_names:
@@ -4874,17 +4795,18 @@ def _main_impl(argv: Sequence[str] | None = None):
     if profile.has_mtp() and any(name.startswith("mtp.") for name in assignment):
         with torch.device("meta"):
             mtp = _build_mtp_export_wrapper(args.model, profile)
-        structural_passthrough.update(name.removesuffix(".weight")
-                                      for name in structural_passthrough_tensors(mtp, profile))
+        structural_passthrough.update(structural_passthrough_recipe_names(mtp, profile))
         del mtp
-    bf16_passthrough = _bf16_passthrough_for_assignment(args.ignore, profile, _allocator_meta)
-    pinned_assignment = {name for name in assignment
-                         if profile.is_pinned_name(name, pins=bf16_passthrough)}
-    bf16_passthrough.update(pinned_assignment | (structural_passthrough & assignment.keys()))
+    bf16_passthrough = {profile.live_to_recipe_name(name.removesuffix(".weight"))
+                        for name in _bf16_passthrough_for_assignment(args.ignore, profile, _allocator_meta)}
     head_key = _native_head_key(assignment, profile)
     if head_key is not None and any(is_lm_head_name(name, profile) for name in bf16_passthrough):
         bf16_passthrough.add(head_key)
-    assignment.update(dict.fromkeys(bf16_passthrough & assignment.keys(), "BF16"))
+    assignment, immutable = resolve_effective_assignment(
+        assignment, profile, structural_passthrough=structural_passthrough, pins=bf16_passthrough,
+    )
+    bf16_passthrough.update(immutable)
+    head_key = _native_head_key(assignment, profile)
     assignment, runtime_coerced = _coerce_runtime_legal_assignment(args.model, assignment, profile)
 
     dtype = torch.bfloat16

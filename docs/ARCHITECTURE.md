@@ -32979,12 +32979,16 @@ use this lookup to share one pin per projection across both spellings.
 Both production cache builders use these names for explicit skip lists.
 An explicit empty list clears the skips. A declared fused runtime owner
 inherits a pin when each of its source members is pinned.
-Native export resolves pins and classifies visual and MTP module ownership
-before it checks the production cache. The tensor writer and the config
-writer use the resulting assignment. Immutable MTP tensors keep their
-source dtype. Gemma 4 keeps its per-layer input embedding, projection,
-and projection norm resident with the head. Export can quantize the
-projection when the effective recipe assigns it a quantized format.
+Native export and KL validation resolve recipe aliases and pins before they
+check the production cache. Replay and bpp use the effective assignment.
+Export classifies visual and MTP module ownership and reads passthrough
+tensors at source precision, including pins omitted from the recipe.
+Decoder and resident Linears use the same source FP8 weight and scale copy.
+Runtime-native readers use `weight_scale_inv`. Compressed-tensors uses `weight_scale`.
+Gemma 4 keeps its per-layer input embedding, projection, and projection norm
+resident. Export requires the weight and sidecars for a quantized resident Linear.
+The Gemma 4 text-only target uses `model.*`. The conditional generation target
+uses `language_model.model.*`.
 
 Two implementation facts are load-bearing and measured (torch 2.11):
 `data_ptr()` is 0 for every meta storage, so identity keys on the

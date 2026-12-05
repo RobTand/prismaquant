@@ -98,22 +98,10 @@ def lfm_source(tmp_path, monkeypatch):
     return src, source
 
 
-def test_lfm_streaming_export_preserves_final_norm(tmp_path, lfm_source):
-    from safetensors.torch import load_file
-
-    src, source = lfm_source
-    recipe, out = tmp_path / "recipe.json", tmp_path / "export"
-    recipe.write_text('{"model.layers.0.self_attn.out_proj": "FP8_E4M3"}')
-    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
-    written = {key: value for shard in out.glob("*.safetensors")
-               for key, value in load_file(shard).items()}
-    name = "model.embedding_norm.weight"
-    assert written[name].dtype == source[name].dtype
-    assert torch.equal(written[name].view(torch.uint8), source[name].view(torch.uint8))
-
-
-@pytest.mark.parametrize("ignore", [(), ("--ignore", "conv.in_proj", "conv.out_proj")])
-def test_lfm_streaming_export_ignores_immutable_assignments(tmp_path, lfm_source, ignore):
+@pytest.mark.parametrize("ignore,explicit", [
+    ((), False), ((), True), (("--ignore", "conv.in_proj", "conv.out_proj"), True),
+])
+def test_lfm_streaming_export_ignores_immutable_assignments(tmp_path, lfm_source, ignore, explicit):
     from safetensors.torch import load_file
 
     src, source = lfm_source
@@ -122,7 +110,8 @@ def test_lfm_streaming_export_ignores_immutable_assignments(tmp_path, lfm_source
     norm = "model.embedding_norm"
     linear = "model.layers.0.self_attn.out_proj"
     pins = ("model.layers.1.conv.in_proj", "model.layers.1.conv.out_proj")
-    recipe.write_text(json.dumps(dict.fromkeys((embedding, norm, linear, *pins), "FP8_E4M3")))
+    assignment = dict.fromkeys((embedding, norm, linear, *(pins if explicit else ())), "FP8_E4M3")
+    recipe.write_text(json.dumps(assignment))
     enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out), *ignore])
     written = {key: value for shard in out.glob("*.safetensors")
                for key, value in load_file(shard).items()}
@@ -140,7 +129,7 @@ def test_lfm_streaming_export_ignores_immutable_assignments(tmp_path, lfm_source
     assert {embedding, norm} <= set(config["ignore"])
     assert {pin.replace(".conv.", ".short_conv.") for pin in pins} <= set(config["ignore"])
     manifest = json.loads((out / "mixed_native_manifest.json").read_text())
-    assert manifest["bf16_audit"]["counts"] == {"passthrough_or_immutable": 4}
+    assert manifest["bf16_audit"]["counts"] == {"passthrough_or_immutable": 4 if explicit else 2}
 
 
 def test_qwen_vl_export_keeps_visual_embedding_and_mtp_norm(tmp_path, monkeypatch):
@@ -236,30 +225,63 @@ def untied_gemma4_source(tmp_path, monkeypatch, request):
 
 
 @pytest.mark.parametrize("untied_gemma4_source", [128], indirect=True)
-def test_gemma4_exports_per_layer_input_head(tmp_path, untied_gemma4_source):
-    from safetensors.torch import load_file
+@pytest.mark.parametrize("case", ["recipe", "checkpoint", "text", "fp32", "source_fp8", "missing"])
+def test_gemma4_exports_per_layer_input_head(tmp_path, untied_gemma4_source, case):
+    from safetensors.torch import load_file, save_file
 
     src, _ = untied_gemma4_source("lm_head")
     source = load_file(src / "model.safetensors")
     recipe, out = tmp_path / "recipe.json", tmp_path / "export"
-    projection = "model.per_layer_model_projection"
+    name = "model.per_layer_model_projection"
+    disk = name.replace("model.", "model.language_model.", 1)
+    cfg_path = src / "config.json"
+    cfg = json.loads(cfg_path.read_text())
+    if case == "text":
+        cfg = dict(cfg["text_config"], architectures=["Gemma4ForCausalLM"])
+        source = {n.replace("model.language_model.", "model.", 1): value for n, value in source.items()}
+        disk = name
+    weight = disk + ".weight"
+    if case == "fp32":
+        source[weight] = torch.full_like(source[weight], 0.123456, dtype=torch.float32)
+    if case == "source_fp8":
+        cfg["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+        source[weight] = torch.full_like(source[weight], 2, dtype=torch.float8_e4m3fn)
+        source[disk + ".weight_scale_inv"] = torch.full((1, 1), 3.0)
+    if case == "missing":
+        del source[weight]
+    cfg_path.write_text(json.dumps(cfg))
+    save_file(source, src / "model.safetensors")
     immutable = ("model.embed_tokens_per_layer", "model.per_layer_projection_norm")
-    recipe.write_text(json.dumps(dict.fromkeys((projection, *immutable), "FP8_E4M3")))
-    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+    projection_format = "BF16" if case in {"fp32", "source_fp8"} else "FP8_E4M3"
+    body = "model.layers.0.self_attn.o_proj"
+    recipe.write_text(json.dumps({**dict.fromkeys((*immutable, body), "FP8_E4M3"),
+                                  (disk if case == "checkpoint" else name): projection_format}))
+    args = ["--model", str(src), "--layer-config", str(recipe), "--output", str(out)]
+    if case == "missing":
+        with pytest.raises(ValueError, match="quantized resident Linear.*per_layer_model_projection"):
+            enc.main(args)
+        assert not out.exists()
+        return
+    enc.main(args)
     written = load_file(out / "model.safetensors")
     quant = json.loads((out / "config.json").read_text())["quantization_config"]
-    assert {t for group in quant["config_groups"].values() for t in group["targets"]} == {
-        "re:^language_model[.]model[.]per_layer_model_projection$",
-    }
-    for name, exported in zip(immutable, ("model.embed_tokens_per_layer", "model.language_model.per_layer_projection_norm")):
-        original = source[name.replace("model.", "model.language_model.", 1) + ".weight"]
-        actual = written[exported + ".weight"]
-        assert actual.dtype == original.dtype
-        assert torch.equal(actual.view(torch.uint8), original.view(torch.uint8))
+    prefix = "" if case == "text" else "language_model[.]"
+    targets = {t for group in quant["config_groups"].values() for t in group["targets"]}
+    assert targets == {f"re:^{prefix}{base.replace('.', '[.]')}$" for base in (name, body)
+                       if base != name or case != "fp32"}
+    for name, exported in zip(immutable, ("model.embed_tokens_per_layer", disk.replace("model_projection", "projection_norm"))):
+        original = source[(name if case == "text" else name.replace("model.", "model.language_model.", 1)) + ".weight"]
+        torch.testing.assert_close(written[exported + ".weight"], original, rtol=0, atol=0)
         assert exported + ".weight_scale" not in written
-    disk_projection = "model.language_model.per_layer_model_projection"
-    assert written[disk_projection + ".weight"].dtype == torch.float8_e4m3fn
-    assert disk_projection + ".weight_scale" in written
+    if case in {"fp32", "source_fp8"}:
+        assert written[weight].dtype == source[weight].dtype
+        assert torch.equal(written[weight].view(torch.uint8), source[weight].view(torch.uint8))
+    if case == "source_fp8":
+        torch.testing.assert_close(written[disk + ".weight_scale"], source[disk + ".weight_scale_inv"])
+    else:
+        assert (disk + ".weight_scale" in written) is (case != "fp32")
+        if case != "fp32":
+            assert written[weight].dtype == torch.float8_e4m3fn
 
 
 @pytest.mark.parametrize("head,fmt,ignore,source_head,cache_heads", [

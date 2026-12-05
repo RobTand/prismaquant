@@ -55,6 +55,12 @@ from prismaquant.layer_config import (
 )
 from prismaquant.serving_scope_metadata import recipe_serving_metadata
 from prismaquant.model_profiles import detect_profile_with_warning
+from prismaquant.model_profiles.structure import (
+    recipe_keeps_source,
+    resolve_effective_assignment,
+    structural_passthrough_recipe_names,
+)
+from .output_head import assignment_profile_pins, output_head_aliases
 from prismaquant.footprint import (
     assignment_serialization_sha256,
     whole_artifact_budget_from_assignment_payload,
@@ -156,6 +162,8 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *
     if population is not None:
         row["quantizable_population"] = resolved["quantizable_population"] = population
     row.update(metadata)
+    row.update({key: value for key, value in layer_config_metadata(payload).items()
+                if key in {"lm_head_mode", "lm_head_format"}})
     resolved.update(metadata)
     standing = [*base_standing, *assignment_standing(payload)]
     if standing:
@@ -204,13 +212,12 @@ def _measured_assignment_row(row, kl_summary, bpp_details, *, read_gb_per_token,
     }
 
 
-def _profile_excludes_bpp_name(name: str, fmt: str, profile) -> bool:
+def _profile_excludes_bpp_name(name: str, fmt: str, profile, *, structural_passthrough=()) -> bool:
     del fmt
+    if recipe_keeps_source(name, profile, structural_passthrough=structural_passthrough):
+        return True
     if profile is None:
         return False
-    is_pinned = getattr(profile, "is_pinned_name", None)
-    if callable(is_pinned) and bool(is_pinned(name)):
-        return True
     embedding_name = getattr(profile, "embedding_name", None)
     if callable(embedding_name) and name.removesuffix(".weight") == embedding_name():
         return True
@@ -226,14 +233,12 @@ def _profile_excludes_bpp_name(name: str, fmt: str, profile) -> bool:
 
 
 def _structural_bpp_exclusions(model_path: str, profile) -> set[str]:
-    from .model_profiles.structure import structural_passthrough_tensors
     from .streaming_skeleton import build_streaming_skeleton, load_streaming_auto_config
 
     config = load_streaming_auto_config(model_path, model_path, trust_remote_code=profile.trust_remote_code)
     model = build_streaming_skeleton(config, multimodal=profile.requires_multimodal_skeleton(),
                                      log_prefix="[validate-kl]")
-    return {profile.live_to_recipe_name(name).removesuffix(".weight")
-            for name in structural_passthrough_tensors(model, profile)}
+    return structural_passthrough_recipe_names(model, profile)
 
 
 def _assignment_bpp_details(
@@ -253,8 +258,7 @@ def _assignment_bpp_details(
             if fmt != "BF16" and fmt not in head_formats:
                 raise ValueError(f"{where}: {name} has no output head route for {fmt}")
             return not head_formats
-        return (name.removesuffix(".weight") in structural_passthrough
-                or _profile_excludes_bpp_name(name, fmt, profile))
+        return _profile_excludes_bpp_name(name, fmt, profile, structural_passthrough=structural_passthrough)
 
     names = [name for name, fmt in assignment.items() if not excluded(name, fmt)]
     missing = [name for name in names if name not in stats]
@@ -1276,20 +1280,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     ))
     profile = detect_profile_with_warning(args.model, entrypoint="validate-kl")
     head_formats_by_row = {}
-    bpp_by_row = {}
     for assignment, row in assignments:
         head_formats_by_row[row["label"], row["path"]] = fr.output_head_formats(
             args.model, profile, tessera_scope=row.get("tessera_serving_scope"), assignment=assignment,
             **({"export_container": row["export_container"]} if "export_container" in row else {}),
         )
-    structural_passthrough = _structural_bpp_exclusions(args.model, profile) if profile else frozenset()
+    structural_passthrough = _structural_bpp_exclusions(args.model, profile) if profile else set()
+    structural_passthrough -= output_head_aliases(profile)
+    bpp_by_row = {}
+    effective_assignments = []
     for assignment, row in assignments:
-        bpp_by_row[row["label"], row["path"]] = _assignment_bpp_details(
-            stats, assignment, specs_by_name, profile=profile,
-            head_formats=head_formats_by_row[row["label"], row["path"]],
-            structural_passthrough=structural_passthrough,
+        row_key = row["label"], row["path"]
+        pins = assignment_profile_pins(None, profile, row) if profile else None
+        effective, immutable = resolve_effective_assignment(
+            assignment, profile, structural_passthrough=structural_passthrough, pins=pins,
+            normalize_names=False,
+        )
+        bpp_by_row[row_key] = _assignment_bpp_details(
+            stats, effective, specs_by_name, profile=profile, head_formats=head_formats_by_row[row_key],
+            structural_passthrough=immutable,
             where=f"assignment {row['label']!r} ({row['path']})",
         )
+        effective_assignments.append((effective, row))
+    assignments = effective_assignments
     native_source = source_model_decode_contract(args.model) is not None
     if args.production_weight_cache:
         with Path(args.production_weight_cache).open("rb") as fh:
