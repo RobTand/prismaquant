@@ -44,7 +44,11 @@ def resolve_activation_contract(family: str, operator: str | None = None) -> str
 
 
 def grid_activation_contract(grid: str, operator: str | None = None) -> str:
-    return resolve_activation_contract(_GRID_FAMILIES[grid], operator)
+    return resolve_activation_contract(grid_weight_family(grid), operator)
+
+
+def grid_weight_family(grid: str) -> str:
+    return _GRID_FAMILIES[grid]
 
 
 def requires_input_global_scale(operator: str) -> bool:

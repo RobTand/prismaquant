@@ -7,7 +7,7 @@ from itertools import groupby
 from math import prod
 import re
 
-from .activation_operators import candidate_format
+from .activation_operators import candidate_format, grid_weight_family
 from .source_read_plan import read_artifact_header
 from .lane_declarations import load_lane_spec
 from .model_profiles import detect_profile
@@ -549,10 +549,11 @@ def launch_shape(info, roles, shapes):
 
 def manifest_format(info):
     from tessera.metadata import ROUTES
-    from tessera.export_serving import PAYLOAD_FAMILY_BY_ROUTE
 
-    contract = info.get("activation_contract") or ROUTES[info["family"]]["activation_contract"]
-    family = PAYLOAD_FAMILY_BY_ROUTE[info["family"]]
+    route = ROUTES[info["family"]]
+    contract = info.get("activation_contract") or route["activation_contract"]
+    grid, = route["grids"]
+    family = grid_weight_family(grid)
     fmt, = {candidate_format(f"{family}_R{r['q256']}", contract) for r in info["roles"]}
     return fmt, contract
 

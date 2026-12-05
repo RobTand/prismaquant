@@ -2,6 +2,8 @@
 
 from dataclasses import asdict, replace
 from itertools import combinations, product
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -9,6 +11,8 @@ import torch
 from safetensors import safe_open
 from safetensors.numpy import save_file
 from safetensors.torch import save_file as save_torch_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
 from prismaquant import pact_campaign
 from prismaquant.commingling_receipt import ComminglingScope
@@ -16,7 +20,7 @@ from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, f
 from prismaquant.pact_campaign_io import campaign_json, write
 from prismaquant.pact_campaign_report import catalog_frontier, report_campaign
 from prismaquant.pact_checkpoint_catalog import (
-    CONFIG, INDEX, MANIFEST, MTP_HEAD_ERROR, SCHEMA, SENSITIVITY, SERVING, UPLOAD_PLAN, WEIGHT_INDEX,
+    CONFIG, INDEX, MANIFEST, MTP_HEAD_ERROR, REVISION_README, SCHEMA, SENSITIVITY, SERVING, UPLOAD_PLAN, WEIGHT_INDEX,
     CheckpointCatalog, gb_bytes, main, required_engine_args, tier_grid, verify_revision_trees,
 )
 from prismaquant.pact_v2_binder import BlockOption, OperatorUse, TraceEdge
@@ -26,7 +30,7 @@ from tests.pact_v2_fixtures import BF, D, FP4, FP8, P, census_row, one_block, op
 FORMATS = (FP4 + "_R896", FP8 + "_R1024", BF + "_R1024")
 BODY = "model.language_model.layers.0.mlp.experts"
 HEAD = "language_model.lm_head"
-EXPERTS = (BODY + ".0.gate_proj", BODY + ".0.up_proj")
+EXPERTS = tuple(BODY + ".0." + role for role in ("gate_proj", "up_proj", "down_proj"))
 FIXED = "model.language_model.embed_tokens.weight"
 VISION = "model.visual.proj.weight"
 MTP = "mtp.proj.weight"
@@ -46,10 +50,10 @@ def _replace(root, path, doc):
 def _prices(module, fmt):
     i = FORMATS.index(fmt)
     increments = (0, 500_000_000, 1_200_000_000) if module == BODY else (0, 300_000_000, 1_500_000_000)
-    return 2 + i, increments[i] + 500_000_000, (19, 8, 0)[i]
+    return 2 + i + (module == BODY), increments[i] + 500_000_000, (19, 8, 0)[i]
 
 
-def _reports(root, put, plan, topology, source, members):
+def _reports(root, put, plan, topology, source, members, frames, wires, fixed_head):
     receipt = receipt_fixture(root)
     scope = receipt["scope"]
     scope.update(profile_sha256=plan["sha256"], structure="routed_moe",
@@ -58,7 +62,17 @@ def _reports(root, put, plan, topology, source, members):
     stock = "stock/fixed"
     scope["operators"][stock] = op_row("stock", FIXED, (FIXED,), (1024,))
     records = [census_row(0, "fixed", fixed, [(stock, FIXED, "weight")])]
-    wires, b2, frames, options = {}, {}, {}, {}
+    fixed_frames, stock_owners, fixed_families = {}, [(stock, FIXED)], ()
+    if fixed_head:
+        wire, resident, _ = _prices(HEAD, FORMATS[2])
+        label = f"{FORMATS[2]}/{HEAD}"
+        scope["operators"][label] = op_row(BF, HEAD, (HEAD,), (1024,))
+        records.append(census_row(0, "head", resident, [(label, HEAD, "weight")]))
+        fixed += resident
+        fixed_frames[HEAD] = wire
+        stock_owners.append((label, HEAD))
+        fixed_families = (BF,)
+    b2, options = {}, {}
     for module, units in members.items():
         options[module] = {}
         for fmt, family, rung in zip(FORMATS, (FP4, FP8, BF), (896, 1024, 1024), strict=True):
@@ -69,9 +83,7 @@ def _reports(root, put, plan, topology, source, members):
             records.append(census_row(0, key, resident, [(key, module, "weight")]))
             options[module][fmt] = BlockOption(dict.fromkeys(units, fmt), loss, wire, {D: 1, P: 1},
                                                 (OperatorUse(key, module, units),), (resident,), (0,), (0,))
-            frames[key] = dict(container_bytes=wire, projections={})
             for i, unit in enumerate(units):
-                wires.setdefault(fmt, {})[unit] = dict(blob_sha256=codec.sha256([fmt, unit]))
                 b2.setdefault(unit, {})[fmt] = dict(b2=loss if i == 0 else 0, wire_sha256="a" * 64)
     for phase, size in product(scope["phases"], (1, 2)):
         for families in combinations((BF, FP4, FP8), size):
@@ -99,14 +111,15 @@ def _reports(root, put, plan, topology, source, members):
         dest = root / edition
         schedules = tuple(tuple(row[fmt] for fmt in menu) for row in options.values())
         schedule = asdict(one_block(root, receipt, schedules[0][0], blocks=schedules, fixed_resident=(fixed,),
+                                    fixed_wire=sum(fixed_frames.values()), fixed_families=fixed_families,
                                     edges=dict.fromkeys(scope["phases"], edges)).schedule)
         schedule_ref = write(dest, "schedule.json", codec.encoded(schedule))
         allowed = {"allowed_formats": menu} if edition == "universal" else {}
         quant_params = sum(len(units) * 4 for units in members.values())
         prices = write(dest, "prices.json", codec.encoded(dict(
             inputs=shared | allowed, input_directory=str(root), scope_digest=scope_digest, schedule=schedule_ref,
-            members=members, quantizable_params=quant_params, fixed_frames={}, frames=frames,
-            stock=[[stock, FIXED]], shared_bf16_bytes=4, uniform_endpoints={}, cell_launch_agreement={},
+            members=members, quantizable_params=quant_params, fixed_frames=fixed_frames, frames=frames,
+            stock=stock_owners, shared_bf16_bytes=4, uniform_endpoints={}, cell_launch_agreement={},
             decode_once="0", **allowed)))
         pact_campaign.solve_campaign(dict(scope=shared["scope"], receipt=shared["receipt"], schedule=schedule_ref,
                                           cases={"full": case}, goal="frontier", limits={}), root, dest, schedule_base=dest)
@@ -118,39 +131,48 @@ def _reports(root, put, plan, topology, source, members):
                                  summary=dict(path=str(summary.relative_to(root)), sha256=file_sha256hex(summary)))
         if baseline is None:
             baseline = _json(dest / "full/frontier.json")["points"][0]
-    return editions, wires, baseline, scope_digest
+    return editions, baseline, scope_digest
 
 
-def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False):
+def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
+                   pure_text=False):
     def put(name, value):
         return write(root, name, codec.encoded(value))
 
     # This fixture uses the Python solver. Exercise the same receipt and publication code.
     monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
-    members = {BODY: EXPERTS} if passthrough or tied else {BODY: EXPERTS, HEAD: (HEAD,)}
+    members = {BODY: EXPERTS} if passthrough or tied or fixed_head else {BODY: EXPERTS, HEAD: (HEAD,)}
+    fixed_members = {HEAD: (HEAD,)} if fixed_head else {}
     source = put("source.json", {"original.safetensors": "a" * 64})
     ple = root / "ngram-00001.safetensors"
     save_torch_file({PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}, ple)
-    topology = put("topology.json", dict(blocks=[dict(module=m, members=units) for m, units in members.items()],
-                                         fixed_wire_manifest={}))
-    architecture = "Qwen4MoeForConditionalGeneration"
+    topology = put("topology.json", dict(blocks=[dict(module=m, members=units, candidate_formats=[(f, f) for f in FORMATS])
+                                                for m, units in members.items()],
+                                         fixed_wire_manifest={HEAD: FORMATS[2]} if fixed_head else {}))
+    architecture = "Qwen3ForCausalLM" if pure_text else "Qwen4MoeForConditionalGeneration"
+    optional = {} if pure_text else {VISION: 10, MTP: 14}
     quant_params = sum(len(units) * 4 for units in members.values())
     first_fixed = 4 if not passthrough else 8
-    plan = put("plan.json", dict(topology_sha256=topology["sha256"], total_unique_params=quant_params + first_fixed + 14,
+    plan = put("plan.json", dict(topology_sha256=topology["sha256"],
+                                 total_unique_params=quant_params + first_fixed + sum(optional.values()) // 2 + 4 * fixed_head + 2,
                                  quantizable_params=quant_params, tensor_parallel=1, architectures=[architecture],
                                  engine_options=dict(language_model_only=True), output_head_tensor=None if tied else "lm_head.weight",
                                  shared_files=dict(files={ple.name: dict(source=str(ple), sha256=file_sha256hex(ple))},
-                                                   weight_map={PLE: ple.name}), fixed_members={}, expert_units={},
-                                 fixed_source_bytes={VISION: 10, MTP: 14}, source_keys={
+                                                   weight_map={PLE: ple.name}), fixed_members=fixed_members, expert_units={},
+                                 fixed_source_bytes=optional, source_keys={
                                      u: "lm_head.weight" if u == HEAD else u + ".weight"
-                                     for units in members.values() for u in units}, stacks={}))
-    editions, wires, baseline, scope_digest = _reports(root, put, plan, topology, source, members)
-    arms = []
-    for i, fmt in enumerate(FORMATS):
+                                     for units in (members | fixed_members).values() for u in units}, stacks={}))
+    wires = {fmt: {unit: dict(blob_sha256=codec.sha256([fmt, unit]))
+                   for units in (members | fixed_members).values() for unit in units}
+             for fmt in FORMATS}
+    arms, frames = [], {}
+    for i, arm_format in enumerate(FORMATS):
         dest = root / f"arm-{i}"
         dest.mkdir()
         modules, tensors, groups = {}, {}, {}
-        for module, units in members.items():
+        for module, units in (members | fixed_members).items():
+            fmt = FORMATS[2] if module in fixed_members else arm_format
+            format_index = FORMATS.index(fmt)
             frame = _prices(module, fmt)[0]
             is_routed = module == BODY
             roles = []
@@ -159,58 +181,87 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                             q256=int(fmt.split("_R")[1]), cached_blob_sha256=wires[fmt][unit]["blob_sha256"])
                 wire = unit + ".wire" if is_routed else module + ".wire_bytes"
                 if is_routed:
-                    payload = 1 if j == 0 else frame - 1
-                    role.update(wire=wire, source_tensor=BODY + ".gate_up_proj", group="w13")
+                    payload = frame - len(units) + 1 if j == 0 else 1
+                    role.update(wire=wire, source_tensor=BODY + (".gate_up_proj" if j < 2 else ".down_proj"),
+                                group="w13" if j < 2 else "w2")
                 else:
                     payload = frame
-                tensors[wire] = np.full(payload, i + 1, dtype=np.uint8)
-                if i == 0:
+                tensors[wire] = np.full(payload, format_index + 1, dtype=np.uint8)
+                if format_index == 0:
+                    scale = (0.5, 0.75, 0.25)[j] if is_routed else 0.5
                     scale_name = unit + (".input_global_scale" if is_routed else ".trellis_input_global_scale")
                     if not (missing_scale and unit == EXPERTS[1]):
-                        tensors[scale_name] = np.array([0.5], dtype=np.float32)
+                        tensors[scale_name] = np.array([scale], dtype=np.float32)
                     if is_routed:
-                        role["input_global_scale"] = 0.5
+                        role["input_global_scale"] = scale
                 roles.append(role)
-            route = ("TESSERA_NVFP4", "TESSERA_FP8", "TESSERA_BF16")[i]
+            route = ("TESSERA_NVFP4", "TESSERA_FP8", "TESSERA_BF16")[format_index]
             structure = "routed_moe" if is_routed else "dense"
             modules[module] = dict(family=route, structure=structure, roles=roles, wire_bytes=frame,
                                    container_bytes=frame, resident_bytes_resident_mode=frame)
-            if i == 0 and not is_routed:
+            if is_routed:
+                modules[module]["source_layout"] = "out_first"
+            if format_index == 0 and not is_routed:
                 modules[module]["input_global_scale"] = 0.5
             groups[module] = dict(format="TESSERA", targets=[module], scheme=dict(family=route, structure=structure))
-        tensors.update({FIXED: np.arange(4, dtype=np.float16).reshape(2, 2),
-                        VISION: np.arange(5, dtype=np.float16), MTP: np.arange(7, dtype=np.float16)})
+            scales = (dict(w13=0.5, w2=0.25) if is_routed else dict(dense=0.5)) if format_index == 0 else None
+            frames[f"{fmt}/{module}"] = dict(container_bytes=frame, projections={}, roles_sha256=codec.sha256(roles),
+                                           operative_scales=scales)
+        tensors[FIXED] = np.arange(4, dtype=np.float16).reshape(2, 2)
+        tensors.update({key: np.arange(size // 2, dtype=np.float16) for key, size in optional.items()})
         if passthrough:
             tensors["lm_head.weight"] = np.zeros((2, 2), dtype=np.float16)
         save_file(tensors, dest / "model.safetensors")
-        conf = put(f"arm-{i}/{CONFIG}", dict(architectures=[architecture], language_model_only=False,
-                   vision_config=dict(model_type="qwen4_moe_vision"),
-                   text_config=dict(tie_word_embeddings=tied, mtp_num_hidden_layers=1,
-                                    mtp=dict(num_hidden_layers=1, layer_types=["full_attention"])),
+        head_config = {} if pure_text else dict(
+            vision_config=dict(model_type="qwen4_moe_vision"),
+            text_config=dict(tie_word_embeddings=tied, mtp_num_hidden_layers=1,
+                             mtp=dict(num_hidden_layers=1, layer_types=["full_attention"])))
+        conf = put(f"arm-{i}/{CONFIG}", dict(architectures=[architecture], language_model_only=False, **head_config,
                    quantization_config=dict(quant_method="tessera", format="mixed-precision", config_groups=groups, ignore=[])))
         gate = dict(contract="tessera/serving/runtime_contract.json", contract_version=81, construction_census={},
                     allow_unserveable=False, allow_unrouted=False, passthrough_unrouted=False,
                     unserveable_overrides=[], unrouted=[], research_selected_decoder_only=[],
                     geometry=dict(attested_modules=1, unattested_modules=[], row_sliced_modules=[]))
+        sealed = {} if passthrough or tied else dict(
+            export_identity=dict(options={"require_lane": [], "target_platform": "sm_100"}), merged_from=[{"index": 0}])
         manifest = put(f"arm-{i}/{MANIFEST}", dict(
             modules=modules, source="/scratch/body-src", git="47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea",
-            export_identity=dict(options={"require_lane": []}), requires_lanes=[], serving_gate=gate,
+            target_platform="sm_100", requires_lanes=[], serving_gate=gate,
             routed_moe=dict(reason="fixture routed stack", modules=[], packed_source_tensors=1, unpacked_source_tensors=0),
-            vllm_fp4_predicate=dict(attested={"build": "fixture"}), totals=dict(per_rank={"tp_size": 1})))
+            vllm_fp4_predicate=dict(attested={"build": "fixture"}), totals=dict(per_rank={"tp_size": 1}), **sealed))
         binding = put(f"arm-{i}/binding.json", dict(plan_inputs_sha256=plan["sha256"], source_files_sha256=source["sha256"],
                       config_sha256=conf["sha256"], manifest_sha256=manifest["sha256"], body_index_sha256=None,
                       tensors=dict.fromkeys(tensors, "model.safetensors"),
                       files={"model.safetensors": file_sha256hex(dest / "model.safetensors")}))
         arms.append(dict(checkpoint=dest.name, binding=binding))
+    editions, baseline, scope_digest = _reports(root, put, plan, topology, source, members, frames, wires, fixed_head)
     resident = baseline["resident_by_rank"][0]
+    binding = dict(basis="unique_cuda_resident_tensors", scope_digest=scope_digest,
+                   plan_inputs_sha256=plan["sha256"], source_files_sha256=source["sha256"])
+    body = census_row(0, "body", resident, [("stock", "body", "weight")])
+
+    def measure(component, size):
+        backings = [body] + ([census_row(0, component, size, [("stock", component, "weight")])] if size else [])
+        return put(f"{component or 'baseline'}-census.json", dict(
+            **binding, body_assignment_sha256=baseline["assignment_sha256"], component=component, rank=0,
+            backings=backings, resident_cuda_bytes=resident + size))
+
+    baseline_ref = measure(None, 0)
     costs = {key: put(f"{key}-residency.json", dict(
-        schema=f"{SCHEMA}.optional_residency.v1", component=key, basis="unique_cuda_resident_tensors",
-        scope_digest=scope_digest, plan_inputs_sha256=plan["sha256"], source_files_sha256=source["sha256"],
-        baseline_assignment_sha256=baseline["assignment_sha256"], baseline_resident_bytes=resident,
-        enabled_resident_bytes=resident + size)) if size else None
-             for key, size in (("vision", 10), ("mtp", 22 if passthrough or tied else 0))}
-    assets = {name: put(name, {}) for name in ("tokenizer.json", "tokenizer_config.json")}
-    return dict(variants=editions, exports=arms, flagship="blackwell-min-vl", assets=assets, optional_resident_bytes=costs)
+        schema=f"{SCHEMA}.optional_residency.v1", component=key, **binding,
+        baseline_assignment_sha256=baseline["assignment_sha256"], baseline_census=baseline_ref,
+        enabled_census=measure(key, size))) if size else None
+             for key, size in (("vision", 0 if pure_text else 10), ("mtp", 22 if passthrough or tied else 0))}
+    tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "test": 1}, unk_token="[UNK]"))
+    assets = dict([
+        ("tokenizer.json", write(root, "tokenizer.json", tokenizer.to_str().encode())),
+        ("tokenizer_config.json", put("tokenizer_config.json", dict(tokenizer_class="TokenizersBackend"))),
+        ("preprocessor_config.json", put("preprocessor_config.json", dict(image_processor_type="Qwen2VLImageProcessor"))),
+        ("processor_config.json", put("processor_config.json", dict(processor_class="Qwen2VLProcessor"))),
+        ("video_preprocessor_config.json", put("video_preprocessor_config.json", dict(video_processor_type="Qwen3VLVideoProcessor"))),
+    ])
+    flagship = "blackwell-min" if pure_text else "blackwell-min-vl"
+    return dict(variants=editions, exports=arms, flagship=flagship, assets=assets, optional_resident_bytes=costs)
 
 
 def _package(root, spec, name="hf"):
@@ -226,7 +277,9 @@ def _open(root):
 
 def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_path, monkeypatch, capsys):
     spec = _make_campaign(tmp_path, monkeypatch)
+    imports = {name for name in sys.modules if name.startswith("tessera.serving")}
     root = _package(tmp_path, spec)
+    assert {name for name in sys.modules if name.startswith("tessera.serving")} == imports
     catalog = root / "catalog"
     opened = _open(root)
     choice = opened.select(gb_bytes("19"), "blackwell")
@@ -236,11 +289,19 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
     assert "lm-head-tessera_e4m3_k1_r1024.safetensors" in choice.shards
     upload = verify_revision_trees(root)
     assert upload == _json(root / UPLOAD_PLAN)["revisions"]
-    assert {INDEX, SENSITIVITY, "README.md"} <= upload["main"].keys()
+    assert {INDEX, SENSITIVITY, REVISION_README} <= upload["main"].keys()
     assert SERVING in upload["catalog"] and SERVING not in upload["main"]
     assert opened.index["tiers"]["blackwell-min-vl"]["required_engine_args"] == []
-    assert opened.index["tiers"]["blackwell-min"]["required_engine_args"] == ["--language-model-only"]
-    assert "--language-model-only" in (root / "main/README.md").read_text()
+    assert opened.index["tiers"]["blackwell-min-vl"]["native_revision"] == "blackwell-min-vl"
+    text_only = opened.index["tiers"]["blackwell-min"]
+    assert text_only["required_engine_args"] == ["--language-model-only"] and text_only["native_revision"] is None
+    assert "blackwell-min" not in upload and "vision-00001.safetensors" in upload["catalog"]
+    for name in (CONFIG, WEIGHT_INDEX, MANIFEST):
+        assert (root / "main" / name).samefile(root / "blackwell-min-vl" / name)
+    fmt = opened.table["formats"].index(FORMATS[0])
+    _, shard, wire, resident, loss = next(row for row in opened.table["blocks"][BODY] if row[0] == fmt)
+    assert (sorted(opened.shards)[shard], wire, resident, loss) == ("block-001-01.safetensors", 3, 500_000_000, 19)
+    assert "--language-model-only" in (root / "main" / REVISION_README).read_text()
     assert set(opened.tier_diff("blackwell-min", "main")["added"]) == {"vision-00001.safetensors"}
     assert "mtp-00001.safetensors" in upload["catalog"]
     assert not any(name.endswith("-mtp") for name in upload)
@@ -262,8 +323,11 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
         fetched.append(name)
         return catalog / name
 
-    opened.materialize(choice, fetch, dest)
-    assert set(fetched) == {SERVING, "tokenizer.json", "tokenizer_config.json", *choice.shards}
+    with pytest.raises(ValueError, match="acknowledge required engine arguments"):
+        opened.materialize(choice, fetch, dest)
+    assert not fetched
+    opened.materialize(choice, fetch, dest, acknowledge_engine_args=True)
+    assert set(fetched) == {SERVING, *spec["assets"], *choice.shards}
     config = _json(dest / CONFIG)
     assert config["architectures"] == ["Qwen4MoeForConditionalGeneration"] and config["vision_config"]
     assert "language_model_only" not in config
@@ -281,17 +345,17 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
     assert manifest["requires_lanes"] == original["requires_lanes"]
     assert manifest["routed_moe"] == dict(disposition="quantized", reason="fixture routed stack", modules=[],
                                           packed_source_tensors=1, unpacked_source_tensors=0, quantized_stacks=[BODY],
-                                          quantized_source_tensors=1, quantized_logical_units=2)
+                                          quantized_source_tensors=2, quantized_logical_units=3)
     assert manifest["vllm_fp4_predicate"]["format"] == config["quantization_config"]["format"]
     assert manifest["vllm_fp4_predicate"]["quant_method"] == config["quantization_config"]["quant_method"]
     assert manifest["vllm_fp4_predicate"]["vllm_is_nvfp4_quantized"] is False
     assert manifest["totals"]["checkpoint_bytes"] == disk
-    assert manifest["totals"]["per_rank"]["ranks"][0]["items"]["routed_moe_resident_mode_bytes"] == 3
+    assert manifest["totals"]["per_rank"]["ranks"][0]["items"]["routed_moe_resident_mode_bytes"] == 4
     with safe_open(dest / weights["weight_map"][FIXED], framework="np") as handle:
         np.testing.assert_array_equal(handle.get_tensor(FIXED), [[0, 1], [2, 3]])
     info = opened.describe(choice)
     assert (info["payload_bpp"], info["whole_model_disk_bpp"], info["whole_model_resident_bpp"]) == (
-        8 * 6 / 12, 8 * disk / 30, 8 * gb_bytes("18.8") / 16)
+        8 * 7 / 16, 8 * disk / 34, 8 * gb_bytes("18.8") / 20)
     for edition, menu in (("blackwell", FORMATS), ("universal", FORMATS[1:])):
         for budget in range(gb_bytes("18"), gb_bytes("21"), gb_bytes("0.1")):
             feasible = []
@@ -310,6 +374,10 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
 
     main([str(root), "verify"])
     assert "Verified" in capsys.readouterr().out
+    main([str(root), "select", "--vram-budget", "19", "--edition", "blackwell", "--no-vision"])
+    selected = campaign_json(capsys.readouterr().out)
+    assert selected["resident_bytes"] == gb_bytes("18.8")
+    assert selected["required_engine_args"] == ["--language-model-only"]
     stale = root / "main/stale.json"
     stale.touch()
     with pytest.raises(ValueError, match="file roster"):
@@ -317,6 +385,7 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
     stale.unlink()
     cfg = root / "main" / CONFIG
     original = cfg.read_bytes()
+    cfg.unlink()
     cfg.write_bytes(original.replace(b"Qwen4Moe", b"Qwen4Foo"))
     with pytest.raises(ValueError, match="file identity"):
         verify_revision_trees(root)
@@ -329,7 +398,7 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
     damaged.unlink()
     damaged.write_bytes(b"damaged")
     with pytest.raises(ValueError, match="identity"):
-        opened.materialize(choice, catalog.joinpath, tmp_path / "corrupt")
+        opened.materialize(choice, catalog.joinpath, tmp_path / "corrupt", acknowledge_engine_args=True)
     assert not (tmp_path / "corrupt").exists()
     assert (dest / choice.shards[0]).stat().st_size > 7
 
@@ -341,37 +410,63 @@ def test_mtp_accepts_passthrough_or_tied_head(tmp_path, monkeypatch, tied):
     for vision, mtp in product((False, True), repeat=2):
         choice = catalog.select(gb_bytes("21"), "blackwell", vision=vision, mtp=mtp)
         desc = catalog.describe(choice)
-        assert desc["resident_params"] == (12 if tied else 16) + (5 if vision else 0) + (7 if mtp else 0)
+        assert desc["resident_params"] == (16 if tied else 20) + (5 if vision else 0) + (7 if mtp else 0)
         assert choice.resident_bytes == gb_bytes("18.7") + 10 * vision + 22 * mtp
         name = "blackwell-max" + "-vl" * vision + "-mtp" * mtp
-        maps = _json(root / name / WEIGHT_INDEX)["weight_map"]
+        dest = tmp_path / name
+        assert (root / name).exists() == (vision and not mtp)
+        catalog.materialize(choice, (root / "catalog").joinpath, dest, acknowledge_engine_args=True)
+        args = ([] if vision else ["--language-model-only"]) + (
+            ["--speculative-config", '{"method":"mtp","num_speculative_tokens":1}'] if mtp else [])
+        assert desc["required_engine_args"] == _json(dest / MANIFEST)["required_engine_args"] == args
+        maps = _json(dest / WEIGHT_INDEX)["weight_map"]
         assert (MTP in maps) == mtp and (VISION in maps) == vision
         assert ("lm_head.weight" in maps) is not tied
-        assert _json(root / name / CONFIG)["text_config"]["mtp"]["num_hidden_layers"] == int(mtp)
+        assert _json(dest / CONFIG)["text_config"]["mtp"]["num_hidden_layers"] == int(mtp)
     assert required_engine_args(dict(architectures=["Qwen3ForCausalLM"]), False) == ()
 
 
 @pytest.mark.parametrize("case, error", [
     ("zero-flag", "zero engine arguments"), ("mtp", MTP_HEAD_ERROR.split(".")[0]),
+    ("mtp-flagship", "zero engine arguments"), ("universal-as-blackwell", "Blackwell format menu differs"),
     ("empty-assets", "required loader assets"), ("no-scale", "input_global_scale"),
+    ("invalid-tokenizer", "invalid tokenizer.json"), ("invalid-tokenizer-config", "invalid tokenizer_class"),
+    ("missing-processor", "missing required loader asset preprocessor_config.json"),
     ("scope", "resident receipt scope differs"), ("under-floor", "below its passthrough payload"),
+    ("wrong-assignment", "census scope or body assignment differs"), ("forged-total", "total differs from unique backings"),
     ("changed-arm", "file identity"),
 ])
 def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
-    spec = _make_campaign(tmp_path, monkeypatch, missing_scale=case == "no-scale")
+    spec = _make_campaign(tmp_path, monkeypatch, missing_scale=case == "no-scale", passthrough=case == "mtp-flagship")
     if case == "zero-flag":
         spec["flagship"] = "blackwell-min"
-    elif case == "mtp":
+    elif case in ("mtp", "mtp-flagship"):
         spec["flagship"] = "blackwell-min-vl-mtp"
+    elif case == "universal-as-blackwell":
+        spec["variants"]["blackwell"] = spec["variants"]["universal"]
     elif case == "empty-assets":
         spec["assets"] = {}
-    elif case in ("scope", "under-floor"):
+    elif case in ("invalid-tokenizer", "invalid-tokenizer-config"):
+        name = "tokenizer_config.json" if case.endswith("config") else "tokenizer.json"
+        spec["assets"][name] = _replace(tmp_path, name, {})
+    elif case == "missing-processor":
+        del spec["assets"]["preprocessor_config.json"]
+    elif case in ("scope", "under-floor", "wrong-assignment", "forged-total"):
         ref = spec["optional_resident_bytes"]["vision"]
         receipt = _json(tmp_path / ref["path"])
         if case == "scope":
             receipt["scope_digest"] = "b" * 64
         else:
-            receipt["enabled_resident_bytes"] = receipt["baseline_resident_bytes"] + 1
+            census_ref = receipt["enabled_census"]
+            census = _json(tmp_path / census_ref["path"])
+            if case == "wrong-assignment":
+                census["body_assignment_sha256"] = "a" * 64
+            elif case == "forged-total":
+                census["resident_cuda_bytes"] += 1
+            else:
+                census["resident_cuda_bytes"] -= 9
+                census["backings"][-1]["byte_count"] = 1
+            receipt["enabled_census"] = _replace(tmp_path, census_ref["path"], census)
         spec["optional_resident_bytes"]["vision"] = _replace(tmp_path, ref["path"], receipt)
     elif case == "changed-arm":
         arm = tmp_path / "arm-0/model.safetensors"
@@ -380,6 +475,71 @@ def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
         _package(tmp_path, spec)
     assert error in capsys.readouterr().err
     assert not (tmp_path / "hf").exists()
+
+
+@pytest.mark.parametrize("module, fmt, key, value", [
+    (HEAD, FORMATS[0], "operative_scales", {"dense": 1.0}),
+    (BODY, FORMATS[0], "operative_scales", {"w13": 1.0, "w2": 0.25}),
+    (HEAD, FORMATS[2], "roles_sha256", "0" * 64),
+])
+def test_package_binds_frame_identity_to_prices(tmp_path, monkeypatch, capsys, module, fmt, key, value):
+    fixed_head = fmt == FORMATS[2]
+    spec = _make_campaign(tmp_path, monkeypatch, fixed_head=fixed_head)
+    if fixed_head:
+        root = _package(tmp_path, spec, name="valid-fixed")
+        assert _json(root / "main" / WEIGHT_INDEX)["weight_map"][HEAD + ".wire_bytes"] == "lm-head-tessera_bf16_k1_r1024.safetensors"
+    for refs in spec["variants"].values():
+        prices = _json(tmp_path / refs["prices"]["path"])
+        prices["frames"][f"{fmt}/{module}"][key] = value
+        refs["prices"] = _replace(tmp_path, refs["prices"]["path"], prices)
+        summary = _json(tmp_path / refs["summary"]["path"])
+        summary["prices_sha256"] = refs["prices"]["sha256"]
+        refs["summary"] = _replace(tmp_path, refs["summary"]["path"], summary)
+    with pytest.raises(SystemExit, match="2"):
+        _package(tmp_path, spec)
+    assert f"export frame identity differs from prices at {module}/{fmt}" in capsys.readouterr().err
+    assert not (tmp_path / "hf").exists()
+
+
+def test_pure_text_tier_is_a_native_revision(tmp_path, monkeypatch):
+    spec = _make_campaign(tmp_path, monkeypatch, pure_text=True)
+    root = _package(tmp_path, spec)
+    upload = verify_revision_trees(root)
+    assert "blackwell-min" in upload
+    assert "vision-00001.safetensors" not in upload["catalog"]
+    assert _json(root / "main" / MANIFEST)["required_engine_args"] == []
+
+
+@pytest.mark.parametrize("case, error", [
+    ("symlink", "regular file"), ("empty", "requires main and catalog"),
+    ("main", "missing required files in revision main"), ("catalog", "missing required files in revision catalog"),
+])
+def test_verify_requires_regular_plan_and_loader_roster(tmp_path, case, error):
+    plan = tmp_path / UPLOAD_PLAN
+    if case == "symlink":
+        target = tmp_path / "elsewhere.json"
+        target.write_text("{}")
+        plan.symlink_to(target)
+    else:
+        revisions = {name: {} for name in ("main", "catalog")} if case != "empty" else {}
+        if case == "main":
+            revisions["catalog"] = dict.fromkeys((INDEX, SENSITIVITY, SERVING), {})
+        elif case == "catalog":
+            revisions["main"] = dict.fromkeys((CONFIG, WEIGHT_INDEX, MANIFEST, INDEX, SENSITIVITY, REVISION_README), {})
+        _replace(tmp_path, UPLOAD_PLAN, dict(schema=f"{SCHEMA}.upload.v1", revisions=revisions))
+    with pytest.raises(ValueError, match=error):
+        verify_revision_trees(tmp_path)
+
+
+def test_catalog_import_keeps_serving_stack_unloaded():
+    subprocess.run([sys.executable, "-c", """
+import sys
+import prismaquant.pact_checkpoint_catalog
+import prismaquant.pact_campaign_package
+
+loaded = {name for name in sys.modules if name.startswith("tessera.serving")}
+assert not loaded, loaded
+"""], check=True, timeout=30)
 
 
 @pytest.mark.parametrize("tamper", ["resident", "truncate", "census"])

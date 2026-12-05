@@ -24,12 +24,15 @@ SERVING = "manifests/serving.json"
 CONFIG = "config.json"
 WEIGHT_INDEX = "model.safetensors.index.json"
 MANIFEST = "tessera_serving_manifest.json"
+LOADER_FILES = (CONFIG, WEIGHT_INDEX, MANIFEST)
+REVISION_README = "README" + ".md"
 UPLOAD_PLAN = "upload-plan.json"
 EDITIONS = ("blackwell", "universal")
 HEADS = ("vision", "mtp")
 QWEN_VL = {"Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"}
 MTP_HEAD_ERROR = "The pinned MTP draft loader needs passthrough lm_head.weight or tied embeddings. Tessera wire heads need draft-loader support."
 MTP_COUNTS = ("mtp_num_hidden_layers", "num_mtp_layers", "num_nextn_predict_layers")
+MTP_ENGINE_ARGS = ("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}')
 CHECK = Contract()
 require = CHECK.require
 FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@+-]*")
@@ -63,8 +66,8 @@ def encode_block_menus(blocks, shards):
     by_format = {fmt: i for i, fmt in enumerate(formats)}
     by_shard = {shard: i for i, shard in enumerate(sorted(shards))}
     return dict(formats=formats, blocks={
-        block: [[by_format[fmt], by_shard[name], wire, loss]
-                for fmt, (name, wire, loss) in sorted(menu.items())]
+        block: [[by_format[fmt], by_shard[name], wire, resident, loss]
+                for fmt, (name, wire, resident, loss) in sorted(menu.items())]
         for block, menu in blocks.items()
     })
 
@@ -95,7 +98,15 @@ def freeze_file(source, destination, digest, size=None):
 
 def verify_revision_trees(output):
     """Verify all local revision rosters and file bytes against the upload plan."""
-    revisions = _checked_json((output / UPLOAD_PLAN).read_bytes(), None, "upload")["revisions"]
+    plan = output / UPLOAD_PLAN
+    require(not plan.is_symlink() and plan.is_file(), "upload-plan.json must be a regular file")
+    revisions = _checked_json(plan.read_bytes(), None, "upload")["revisions"]
+    require({"main", "catalog"} <= revisions.keys(), "upload plan requires main and catalog revisions")
+    for name, files in revisions.items():
+        required = {INDEX, SENSITIVITY, SERVING} if name == "catalog" else set(LOADER_FILES)
+        if name == "main":
+            required.update((REVISION_README, INDEX, SENSITIVITY))
+        require(required <= files.keys(), f"missing required files in revision {name}")
     require({p.name for p in output.iterdir()} == revisions.keys() | {UPLOAD_PLAN}, "revision roster differs")
     digests = {}
     for name, files in revisions.items():
@@ -133,19 +144,22 @@ def _mtp_fields(config):
 
 
 def available_heads(config):
-    return bool(config.get("vision_config")), _mtp_fields(config)[2]
+    if "vision_config" in config:
+        require(isinstance(config["vision_config"], dict) and config["vision_config"], "invalid vision_config")
+    return "vision_config" in config, _mtp_fields(config)[2]
 
 
-def required_engine_args(config, vision):
+def required_engine_args(config, vision, mtp=False):
     architectures = set(config["architectures"])
-    if architectures & QWEN_VL or config.get("vision_config"):
-        require(config.get("vision_config"), "vision architecture has no vision_config")
+    speculative = MTP_ENGINE_ARGS if mtp else ()
+    if architectures & QWEN_VL or "vision_config" in config:
+        require(available_heads(config)[0], "vision architecture has no vision_config")
         require(vision or architectures and architectures <= QWEN_VL,
                 "text-only loading has no verified engine argument for this vision architecture")
-        return () if vision else ("--language-model-only",)
+        return speculative if vision else ("--language-model-only", *speculative)
     require(architectures and all(name.endswith("ForCausalLM") for name in architectures),
             "checkpoint architecture has no verified text-only loader")
-    return ()
+    return speculative
 
 
 def mtp_head_error(config, tensors):
@@ -211,10 +225,10 @@ class CheckpointCatalog:
         for _, entries in sorted(blocks.items()):
             menu = []
             previous = -1
-            for fmt, shard, wire, loss in entries:
+            for fmt, shard, wire, resident, loss in entries:
                 require(type(fmt) is int and previous < fmt < len(formats)
                         and type(shard) is int and 0 <= shard < len(names), "invalid block menu indexes")
-                menu.append((formats[fmt], (names[shard], wire, loss)))
+                menu.append((formats[fmt], (names[shard], wire, resident, loss)))
                 previous = fmt
             menus.append(tuple(menu))
         self.menus = tuple(menus)
@@ -238,9 +252,9 @@ class CheckpointCatalog:
         require(self.components["ple"]["resident_bytes"] == 0, "host PLE has GPU resident bytes")
         for menu in self.menus:
             require(0 < len(menu) <= 256, "invalid block menu")
-            for _, (shard, wire, loss) in menu:
+            for _, (shard, wire, resident, loss) in menu:
                 refs.append(shard)
-                for value in (wire, loss):
+                for value in (wire, resident, loss):
                     require(type(value) is int and value >= 0, "invalid block price")
         require(len(refs) == len(self.shards) and set(refs) == self.shards.keys(), "invalid shard ownership")
         for name, record in (self.shards | self.table["assets"]).items():
@@ -248,8 +262,9 @@ class CheckpointCatalog:
             CHECK.sha256(record["sha256"], where=name)
             CHECK.integer(record["bytes"], where=name, minimum=1)
         require(not (self.shards.keys() & self.table["assets"].keys()), "loader asset collides with a shard")
-        require({"tokenizer_config.json", "tokenizer.json"} <= self.table["assets"].keys(),
-                "loader assets need tokenizer_config.json and tokenizer.json")
+        assets = self.table["assets"]
+        require("tokenizer_config.json" in assets and bool(assets.keys() & {"tokenizer.json", "tiktoken.model"}),
+                "loader assets need a tokenizer config and vocabulary")
         self.resident = {}
         size = (len(blocks) * self.choice_width + 7) // 8
         encoded_choice_length = 4 * ((size + 2) // 3)
@@ -290,7 +305,7 @@ class CheckpointCatalog:
             choice = packed & mask
             packed >>= self.choice_width
             require(choice < len(menu), "frontier references a missing format")
-            fmt, (shard, nbytes, ticks) = menu[choice]
+            fmt, (shard, nbytes, _, ticks) = menu[choice]
             require(edition != "universal" or not fmt.startswith("TESSERA_E2M1_"), "Universal frontier contains Tessera-4")
             formats.append(fmt)
             shards.append(shard)
@@ -299,8 +314,9 @@ class CheckpointCatalog:
         require(assigned_loss == loss, "frontier loss differs from the selected prices")
         for part in [self.components["base"], self.components["ple"], *heads]:
             shards.extend(part["shards"])
+        args = (() if vision else self.text_engine_args) + (MTP_ENGINE_ARGS if mtp else ())
         return CheckpointChoice(edition, tuple(formats), tuple(sorted(shards)), resident + extra, loss,
-                                wire, cap, kv_reserve_bytes, vision, mtp, () if vision else self.text_engine_args)
+                                wire, cap, kv_reserve_bytes, vision, mtp, args)
 
     def describe(self, choice, *, card_bytes=None):
         disk = sum(self.shards[name]["bytes"] for name in choice.shards)
@@ -328,8 +344,10 @@ class CheckpointCatalog:
                     byte_delta=sum(self.shards[n]["bytes"] for n in added)
                     - sum(self.shards[n]["bytes"] for n in removed))
 
-    def materialize(self, choice, fetch, output):
+    def materialize(self, choice, fetch, output, *, acknowledge_engine_args=False):
         """Fetch catalog files with fetch(name), then publish a complete local checkpoint."""
+        require(not choice.required_engine_args or acknowledge_engine_args is True,
+                f"acknowledge required engine arguments: {' '.join(choice.required_engine_args)}")
         recipe = _checked_json(Path(fetch(SERVING)).read_bytes(), self.index["serving_sha256"], "serving")
         with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
             stage = Path(tmp)
@@ -343,8 +361,9 @@ class CheckpointCatalog:
         return dict(self.table["assets"], **{name: self.shards[name] for name in choice.shards})
 
     def write_checkpoint(self, choice, recipe, output):
-        from tessera.metadata import fp4_predicate_record
-        from tessera.serving_parts import checkpoint_quant_method, dense_static_scale_bytes, per_rank_fit_items, summarize_modules
+        from tessera.metadata import fp4_predicate_record, module_activation_contract, requires_input_global_scale
+
+        from .activation_operators import checkpoint_method
 
         config = component_config(recipe["config"], vision=choice.vision, mtp=choice.mtp)
         modules, groups, mapping = {}, {}, {}
@@ -359,20 +378,21 @@ class CheckpointCatalog:
             groups.update(row["groups"])
             mapping.update(dict.fromkeys(tensors, name))
             passthrough += row["passthrough_bytes"]
-        args = required_engine_args(config, choice.vision)
-        require(args == choice.required_engine_args, "checkpoint engine arguments differ")
         if choice.mtp and (refusal := mtp_head_error(config, mapping)):
             raise ValueError(refusal)
+        args = required_engine_args(config, choice.vision, choice.mtp)
+        require(args == choice.required_engine_args, "checkpoint engine arguments differ")
         selected = set(choice.shards)
         for key, enabled in zip(HEADS, (choice.vision, choice.mtp), strict=True):
             names = set(self.components[key]["shards"])
             require((bool(names) and names <= selected) if enabled else names.isdisjoint(selected),
                     f"selected {key} shard roster differs")
         require(set(mapping.values()) == selected, "checkpoint shard roster differs")
-        method = checkpoint_quant_method(groups)
+        method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
+                                   for name, g in groups.items())
         config["quantization_config"] = recipe["quantization"] | dict(quant_method=method, config_groups=groups)
         checkpoint_size = sum(self.shards[name]["bytes"] for name in selected)
-        totals = summarize_modules(modules, passthrough, checkpoint_size)
+        totals = _manifest_totals(modules, passthrough, checkpoint_size)
         evidence = recipe["manifest"]
         routed = {name: row for name, row in modules.items() if row.get("structure") == "routed_moe"}
         moe = evidence["routed_moe"]
@@ -380,10 +400,15 @@ class CheckpointCatalog:
         if evidence["per_rank"]:
             counts, _, _ = _mtp_fields(config)
             layers = counts[0][0][counts[0][1]] if counts else 0
-            totals["per_rank"] = per_rank_fit_items(
-                tp_size=1, routed_bytes_by_rank=[sum(row["resident_bytes_resident_mode"] for row in routed.values())],
-                dense_static_scale_bytes=dense_static_scale_bytes(modules, backend=evidence["pricing_backend"]),
-                mtp_duplicate_bytes=recipe["mtp_duplicate_bytes"] if choice.mtp else 0, mtp_layers=layers)
+            items = dict(
+                routed_moe_resident_mode_bytes=sum(row["resident_bytes_resident_mode"] for row in routed.values()),
+                dense_static_input_scale_bytes=4 * sum(
+                    requires_input_global_scale(module_activation_contract(row["family"], row, name))
+                    for name, row in modules.items() if name not in routed and evidence["pricing_backend"] == "cuda"),
+                mtp_draft_embed_head_duplicate_bytes=recipe["mtp_duplicate_bytes"] if choice.mtp else 0)
+            totals["per_rank"] = dict(tp_size=1, mtp_draft_layers=layers,
+                                      ranks=[dict(rank=0, items=items, total_bytes=sum(items.values()))],
+                                      note="These line items exclude other dense tensors and passthrough tensors.")
         manifest = {key: evidence[key] for key in ("git", "source", "serving_gate", "requires_lanes")}
         manifest.update(modules=modules, totals=totals, catalog_sha256=codec.sha256(self.index),
                         optional_heads=dict(vision=choice.vision, mtp=choice.mtp), required_engine_args=list(args),
@@ -397,6 +422,28 @@ class CheckpointCatalog:
                           (MANIFEST, manifest)):
             with (output / name).open("xb") as handle:
                 handle.write(codec.encoded(doc))
+
+
+def _manifest_totals(modules, passthrough, checkpoint_size):
+    def summarize(rows):
+        roles = [role for module in rows for role in module["roles"]]
+        params = sum(role["rows"] * role["cols"] for role in roles)
+        wire = sum(row["wire_bytes"] for row in rows)
+        resident = sum(row["resident_bytes_resident_mode"] for row in rows)
+        return dict(modules=len(rows), units=len(roles), quantized_params=params, wire_bytes=wire,
+                    wire_bpp=8 * wire / params if params else None, resident_mode_bytes=resident,
+                    resident_mode_bpp=8 * resident / params if params else None)
+
+    rows = modules.values()
+    totals = summarize(rows)
+    disk = sum(row.get("checkpoint_tensor_bytes", row["container_bytes"]) for row in rows)
+    params = totals["quantized_params"]
+    return totals | dict(
+        on_disk_bytes=disk, on_disk_bpp=8 * disk / params if params else None,
+        by_family={family: summarize([row for row in rows if row["family"] == family])
+                   for family in sorted({row["family"] for row in rows})},
+        passthrough_bytes=passthrough, checkpoint_bytes=checkpoint_size,
+        streamed_mode_note="Dense streamed storage depends on the reader. Routed WINDOW classes require resident mode.")
 
 
 def _budget_label(size):
@@ -446,12 +493,13 @@ def main(argv=None):
     parser.add_argument("repository", type=Path, help="local staged repository")
     command = parser.add_subparsers(dest="command", required=True)
     select = command.add_parser("select")
-    select.add_argument("--budget", required=True)
+    select.add_argument("--budget", "--vram-budget", required=True)
     select.add_argument("--edition", choices=EDITIONS, required=True)
     select.add_argument("--vision", action=argparse.BooleanOptionalAction, default=False)
     select.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=False)
     select.add_argument("--kv-reserve", default="0")
     select.add_argument("--output", type=Path)
+    select.add_argument("--acknowledge-engine-args", action="store_true")
     diff = command.add_parser("diff")
     diff.add_argument("before")
     diff.add_argument("after")
@@ -471,7 +519,8 @@ def main(argv=None):
             result = catalog.describe(choice)
             result["shards"] = {name: catalog.shards[name] for name in choice.shards}
             if args.output is not None:
-                catalog.materialize(choice, root.joinpath, args.output)
+                catalog.materialize(choice, root.joinpath, args.output,
+                                    acknowledge_engine_args=args.acknowledge_engine_args)
         print(codec.encoded(result).decode("ascii"))
     except (KeyError, TypeError, ValueError, OSError) as exc:
         parser.exit(2, f"{parser.prog}: {exc}\n")
