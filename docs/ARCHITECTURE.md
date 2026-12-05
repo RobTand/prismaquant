@@ -25877,9 +25877,12 @@ They use the serving image's Python package and native extensions, with `PYTHONP
 They check the file digest and require qualified cells for the exact image whose evidence admits them.
 For cells with a serving code stamp, they check the installed source digest and require a matching `/opt/tessera/commit` marker.
 Without a code stamp, they require the installed contract and `TESSERA_GIT` to match the tracked pin.
-Stage 2 checks the runtime identity and any serving image in the plan before it publishes the receipt pin.
-All current price runs require evidence from qualified cells for every measured launch.
-Gold and Stage 5 check saved launches against the pinned contract for the priced image.
+Stage 2 checks the runtime identity and admits the measured image for the architecture in the pinned plan before it publishes the receipt pin.
+Current pricing, Gold and Stage 5 repeat the plan image check. The construction census fallback requires one declared kernel build across the matched cells.
+Both current pricing modes group producer slices by source role and check each operator and launch against the plan's rank placement.
+Pricing fixed frames requires a topology. Gold and Stage 5 check saved launches against the pinned contract for the priced image.
+Before promotion, Stage 5 derives the serving target and unit contexts from the verified image, workload platform, execution mode and deployed manifest.
+It checks those fields and the Hessian metadata against the served arm.
 Stage 3 solves the caps in order in one process. The campaign invokes the mounted
 `tools.pact_runtime_*` commands for vLLM measurements, rank-local wire cuts, routed
 scale reductions and launch checks. Each adapter returns the SHA-256 of its complete request.

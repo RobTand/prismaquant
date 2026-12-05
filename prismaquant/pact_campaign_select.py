@@ -42,7 +42,7 @@ def uniform_control_standing(served_formats, allowed_formats, *, historical, nam
 
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
-    from .pact_campaign_gold import matches_serving_scope
+    from .pact_campaign_gold import campaign_export_metadata, matches_serving_scope
     from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_bytes, read_pin, read_tensors, require, write
 
     from .pact_campaign_io import (
@@ -156,7 +156,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 require(any(e["format_by_block"] == candidates and e["wire_bytes"] == artifact["wire_bytes"]
                             and e["resident_by_rank"] == resident for e in priced["uniform_endpoints"].values()),
                         f"{name}: control differs from measured uniform endpoint")
-            else:
+            elif historical:
                 require(arm.get("tessera_serving_scope"), f"{name}: missing serving scope")
         require(arm["kind"] in ("pact", "uniform"), f"{name}: unknown arm kind")
         served = arm
@@ -194,6 +194,15 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
             verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
                                      token_count=token_count, scope=scope, launches=launches, image=image, table=table)
+            if arm["kind"] == "pact":
+                platforms = {record[-1] for phase in expected.values() for rank in phase["ranks"] for record in rank.values()}
+                require(len(platforms) == 1, f"{name}: expected one workload platform")
+                export = campaign_export_metadata(scope, image=image, platform=platforms.pop(),
+                                                  modules=modules, assignment=measured, manifest=manifest)
+                require(arm.get("tessera_serving_scope") == export["tessera_serving_scope"],
+                        f"{name}: serving scope differs from the verified workload")
+                require(arm.get("hessian") == export.get("tessera_hessian"),
+                        f"{name}: Hessian differs from the deployed manifest")
         if arm["kind"] == "uniform":
             assignment = read_pin(arm_dir, arm["assignment"])
             require(assignment.keys() == roles.keys(), f"{name}: control population differs")

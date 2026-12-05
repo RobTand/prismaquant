@@ -528,7 +528,9 @@ def manifest_format(info):
 def deployed(plan, topo, manifest):
     """Bind producer module and role names to profile units in producer order."""
 
-    expected = {b["module"]: b["members"] for b in topo["blocks"]}
+    require(topo is not None or not plan["fixed_members"], "fixed frames require a topology")
+    expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
+    fixed = topo["fixed_wire_manifest"] if topo is not None else {}
     by_roster = {tuple(members):m for m,members in (expected | plan["fixed_members"]).items()}
     source_keys = {v: k for k,v in plan["source_keys"].items()}
     source_keys.update({v["tensor"]: k for k,v in plan["expert_units"].items()})
@@ -536,7 +538,7 @@ def deployed(plan, topo, manifest):
     for native, info in manifest["modules"].items():
         roles = [source_keys[r["tensor"]] for r in info["roles"]]
         grouped = list(dict.fromkeys(roles))
-        module = by_roster[tuple(grouped)]
+        module = native if topo is None else by_roster[tuple(grouped)]
         require(module not in modules, "ambiguous producer module")
         fmt, contract = manifest_format(info)
         source_roles = []
@@ -561,9 +563,10 @@ def deployed(plan, topo, manifest):
         require(len(source_roles) == len(grouped), f"interleaved source rows at {module}")
         modules[module] = info | dict(source_module=native, member_order=grouped, source_roles=source_roles,
                                       format=fmt, contract=contract)
-        if module in expected:
+        if topo is None or module in expected:
             assignment.update(dict.fromkeys(grouped, fmt))
         else:
-            require(fmt == topo["fixed_wire_manifest"][module], f"wrong fixed format for {module}")
-    require(modules.keys() == expected.keys() | topo["fixed_wire_manifest"].keys(), "incomplete export roster")
+            require(fmt == fixed[module], f"wrong fixed format for {module}")
+    if topo is not None:
+        require(modules.keys() == expected.keys() | fixed.keys(), "incomplete export roster")
     return modules, assignment

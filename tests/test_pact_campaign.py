@@ -18,7 +18,7 @@ from prismaquant.digests import DIRECT_ASCII_STRICT as codec, canonical_json_sha
 from prismaquant.lane_eligibility import ServingContext
 from prismaquant.pact_campaign import main as campaign_main
 from prismaquant.pact_campaign_gold import run_workload, score_window, workload_launches
-from prismaquant.pact_campaign_io import campaign_json, qualified_image, read_pin, require_campaign_runtime, write
+from prismaquant.pact_campaign_io import campaign_json, qualified_image, read_pin, require_campaign_runtime, role_digest, write
 from prismaquant.pact_campaign_jobs import jobs
 from prismaquant.pact_campaign_offload import arm_view, bind_export, body_source
 from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan, shared_files
@@ -44,6 +44,16 @@ QWEN4_ARCH = "Qwen4MoeForConditionalGeneration"
 BF16_LAUNCH = ("tessera::fused_window_dense", "native_fused_window_dense_bf16")
 REFUSED_DENSE_FP8 = ("tessera::fused_window_dense", "native_fused_window_dense_e4m3mma")
 REFUSED_ROUTED_FP8 = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma")
+QKVZ_UNITS = tuple("model.layers.1.linear_attn.in_proj_" + suffix for suffix in ("qkv", "z"))
+QKVZ = QKVZ_UNITS[0] + "z"
+
+
+def qkvz_roles():
+    qkv, z = QKVZ_UNITS
+    return [dict(tensor=k + ".weight", rows=rows, row_offset=offset, source_rows=total,
+                 cols=2048, padding_rows=0, q256=1024, cached_blob_sha256=seal*64)
+            for k, rows, offset, total, seal in ((qkv, 2048, 0, 8192, "a"), (qkv, 2048, 2048, 8192, "b"),
+                                                 (qkv, 4096, 4096, 8192, "c"), (z, 4096, 0, 4096, "d"))]
 
 
 def test_qwen4_plan_serves_all_candidates_only_on_its_pinned_image():
@@ -165,7 +175,7 @@ def test_workload_launch_accepts_only_the_modular_moe_backend_alias():
 
 @pytest.mark.parametrize("case", [
     "installed_contract", "supplied_contract", "legacy_commit", "foreign_image",
-    "pinned_plan", "unpinned_plan", "missing_plan",
+    "pinned_plan", "unpinned_plan", "missing_plan", "absent_architecture",
 ])
 def test_pricing_refuses_runtime_identity_before_pricing_blocks(tmp_path, monkeypatch, put, case):
     from prismaquant import pact_campaign_prices
@@ -187,6 +197,8 @@ def test_pricing_refuses_runtime_identity_before_pricing_blocks(tmp_path, monkey
     elif case == "foreign_image":
         image = "unrelated.example/image@" + image.rpartition("@")[2]
     plan_doc = {"architectures": [QWEN4_ARCH]}
+    if case == "absent_architecture":
+        plan_doc.pop("architectures")
     if case == "pinned_plan":
         plan_doc["environment"] = {"serving": {"image": QWEN4_IMAGE}}
     plan = put("plan", plan_doc)
@@ -208,31 +220,47 @@ def test_pricing_refuses_runtime_identity_before_pricing_blocks(tmp_path, monkey
         message = {"legacy_commit": "serving code differs", "foreign_image": "no qualified Tessera cell",
                    "pinned_plan": "serving image differs from the campaign plan",
                    "unpinned_plan": "serving image differs from the construction census",
+                   "absent_architecture": "requires a non-empty architectures list",
                    "missing_plan": "current prices require the Stage 2 plan"}[case]
     with pytest.raises(error, match=message):
         assemble_prices(spec, tmp_path, tmp_path/"prices", None, None)
     assert not (tmp_path/"prices").exists()
 
 
-@pytest.mark.parametrize(("architecture", "image"), [
-    ("Glm5NextForConditionalGeneration", GLM_IMAGE),
-    ("Lfm2MoeForCausalLM", LFM_IMAGE),
-    ("Qwen3ForCausalLM", QWEN3_IMAGE),
+@pytest.mark.parametrize(("architecture", "image", "count"), [
+    ("Glm5NextForConditionalGeneration", GLM_IMAGE, 8),
+    ("Lfm2MoeForCausalLM", LFM_IMAGE, 8),
+    ("Qwen3ForCausalLM", QWEN3_IMAGE, 2),
 ])
-def test_campaign_accepts_the_qualified_image_for_its_construction_census(architecture, image):
+def test_campaign_accepts_the_qualified_image_for_its_construction_census(architecture, image, count):
     from prismaquant.pact_campaign_io import serving_cell_code
 
-    assert serving_cell_code(qualified_image({"architectures": [architecture]}, image)) == ("", "")
+    cells = qualified_image({"architectures": [architecture]}, image)
+    assert len(cells) == count
+    assert serving_cell_code(cells) == ("", "")
 
 
-def test_legacy_construction_census_requires_one_kernel_build():
+@pytest.mark.parametrize("absent", [False, True])
+def test_legacy_construction_census_requires_one_kernel_build(absent):
     contract = campaign_json(installed_runtime_snapshot().raw)
     plan = {"architectures": ["Lfm2MoeForCausalLM"]}
     cells = qualified_image(plan, LFM_IMAGE, contract=contract)
     assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 38
-    cells[0]["runtime"]["kernel_build"] = "different-toolchain"
+    if absent:
+        for cell in cells:
+            del cell["runtime"]["kernel_build"]
+    else:
+        cells[0]["runtime"]["kernel_build"] = "different-toolchain"
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
         qualified_image(plan, LFM_IMAGE, contract=contract)
+
+
+@pytest.mark.parametrize("architectures", [None, [], "Qwen3ForCausalLM", [" "], [False]])
+def test_current_plan_requires_architecture_names(architectures):
+    from prismaquant.pact_campaign_io import require_plan_serving_image
+
+    with pytest.raises(ValueError, match="requires a non-empty architectures list"):
+        require_plan_serving_image({"architectures": architectures}, QWEN3_IMAGE)
 
 
 @pytest.mark.parametrize(("change", "refusal"), [
@@ -607,6 +635,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
                                     "singleton", "singleton_omitted", "singleton_wrong", "pricing", "stamped",
                                     "stamped_missing", "stamped_source", "stamped_commit", "stamped_contract",
                                     "foreign_plan_image", "explicit_plan_image", "matching_plan_image", "foreign_architecture",
+                                    "absent_architecture", "rank_valid-1", "rank_rows-1", "rank_columns-1", "slices-1",
                                     "unplanned-1", "later_bad-1", "wrong_shape-1", "streamed-1", "wrong_contract-1", "sampled-1",
                                     *(f"{case}-{batch}" for case in ("pricing", "body", "head") for batch in (1, 2))])
 def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, change, monkeypatch, put):
@@ -614,25 +643,33 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     from prismaquant.pact_campaign_receipt import assemble_stage2
     from prismaquant.tessera_runtime_contract import contract_path
     case, _, batch = change.partition("-")
+    sliced = case == "slices"
+    rank_geometry = case.startswith("rank_")
+    left = QKVZ if sliced else "qkv"
     right = "lm_head" if case == "sampled" else "out"
-    order = ["qkv", right]
+    order = [left, right]
     unplanned_fault = case in ("later_bad", "wrong_shape", "streamed", "wrong_contract")
     launch_test = bool(batch)
-    stamped = change.startswith("stamped") or case == "unplanned"
+    stamped = change.startswith("stamped") or case == "unplanned" or sliced
     batch, width = (int(batch), 16) if launch_test else (1, 1)
     family, route, activation, launch = (
         (FP8, "TESSERA_FP8", "fp8_per_token_dynamic", ["tessera::window_gemm_dense", "native_window_gemm"])
         if launch_test else (BF, "TESSERA_BF16", "bf16_unquantized", ["bf16.kernel", "resident"]))
     if case == "unplanned":
         launch = list(REFUSED_DENSE_FP8)
-    image = QWEN3_IMAGE if unplanned_fault else QWEN4_IMAGE if stamped else GLM_IMAGE
-    fmt = family + "_R1024"
-    sampled_head = launch_test and case != "unplanned" and not unplanned_fault
-    source_keys = {"qkv": "qkv.weight", right: GLM_HEAD if sampled_head else right + ".weight"}
+    if sliced:
+        activation = "e4m3_per_row_unfloored_t2"
+        launch = ["tessera::fused_window_dense_t2", "native_fused_window_dense_e4m3mma_t2"]
+    image = QWEN3_IMAGE if unplanned_fault or rank_geometry else QWEN4_IMAGE if stamped else GLM_IMAGE
+    fmt = family + "_R1024" + ("@" + activation if sliced else "")
+    sampled_head = launch_test and image == GLM_IMAGE
+    members = {left: list(QKVZ_UNITS) if sliced else [left], right: [right]}
+    source_keys = {unit: unit + ".weight" for unit in members[left]}
+    source_keys[right] = GLM_HEAD if sampled_head else right + ".weight"
     fixed = {"qkv": fmt} if change.startswith("singleton") else {}
     variable = [n for n in order if n not in fixed]
-    alias = lambda n: n if case == "sampled" or unplanned_fault else "input"
-    topo = put("topology.json", dict(blocks=[dict(layer_index=0, input_alias=alias(n), module=n, members=[n],
+    alias = lambda n: n if case == "sampled" or unplanned_fault or rank_geometry or sliced else "input"
+    topo = put("topology.json", dict(blocks=[dict(layer_index=0, input_alias=alias(n), module=n, members=members[n],
         operator_suffix=n, group_name=n, candidate_formats=[[fmt, fmt]]) for n in variable], edges=[],
         fixed_wire_manifest=fixed, fixed_wire={"singleton": 81, "singleton_omitted": None}.get(change, 0)))
     routed = change.endswith("_capture")
@@ -640,11 +677,14 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     plan_image = {"foreign_plan_image": QWEN4_IMAGE, "explicit_plan_image": QWEN4_IMAGE,
                   "matching_plan_image": GLM_IMAGE}.get(change)
     plan_doc = dict(tensor_parallel=2, topology_sha256=topo["sha256"], stacks=stacks,
-                    source_keys=source_keys, expert_units={}, fixed_members={n:[n] for n in fixed}, rank_shapes={})
+                    source_keys=source_keys, expert_units={}, fixed_members={n:[n] for n in fixed},
+                    rank_shapes={left: [512, 1024]} if rank_geometry else {})
     if plan_image:
         plan_doc["environment"] = {"serving": {"image": plan_image}}
-    if change == "foreign_architecture":
-        plan_doc["architectures"] = [QWEN4_ARCH]
+    if change != "absent_architecture":
+        plan_doc["architectures"] = [{QWEN3_IMAGE: "Qwen3ForCausalLM",
+            GLM_IMAGE: "Glm5NextForConditionalGeneration", QWEN4_IMAGE: QWEN4_ARCH}[
+                QWEN4_IMAGE if change == "foreign_architecture" else image]]
     plan = put("plan.json", plan_doc)
     def tokens(name, rows):
         metadata = {}
@@ -658,8 +698,11 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     fit = tokens("fit", [[17]*width, [18]*width])
     gate = tokens("gate", [[18], [17]] if change == "overlap" else [[23]*width, [24]*width])
     source_files = put("files", {"model.safetensors":"1"*64})
-    modules = {n: dict(family=route, container_bytes=81+2*i, roles=[dict(tensor=source_keys[n],
-        rows=1024, cols=1024, q256=1024, cached_blob_sha256="a"*64)]) for i,n in enumerate(order)}
+    modules = {n: dict(family=route, activation_contract=activation, container_bytes=81+2*i, roles=[dict(
+        tensor=source_keys[members[n][0]], rows=1024, cols=1024, q256=1024, cached_blob_sha256="a"*64)])
+        for i,n in enumerate(order)}
+    if sliced:
+        modules[left]["roles"] = qkvz_roles()
     manifest = put("manifest", dict(modules=modules, totals={"on_disk_bytes":164}))
     contract = write(tmp_path, "contract", contract_path().read_bytes())
     legacy_commit = installed_runtime_snapshot().require_exact_pin().commit
@@ -683,16 +726,22 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     for rank in range(2):
         ops, backings, records = {}, [], {}
         prefix = f"rank{rank}/" if rank else ""
-        for n,size in [("qkv",100+rank),(right,121+rank),("norm",8)]:
+        for n,size in [(left,100+rank),(right,121+rank),("norm",8)]:
             key = prefix + (f"{fmt}/{n}" if n != "norm" else "stock")
             if n != "norm":
-                ops[key] = op_row(family,n,[n],[1024],rank=rank,alias=alias(n)) | {"launches":{"decode":launch}}
-                head = source_keys[n] == GLM_HEAD
+                rows, cols = [1024], 1024
+                if n == left and rank_geometry:
+                    rows, cols = [1024 if case == "rank_rows" else 512], 4096 if case == "rank_columns" else 1024
+                if n == left and sliced:
+                    rows, cols = [8192, 4096], 2048
+                ops[key] = op_row(family,n,members[n],[1024]*len(rows),rank=rank,alias=alias(n)) | dict(
+                    role_rows=rows, columns=cols, activation_contract=activation, launches={"decode":launch})
+                head = n == right and sampled_head
                 m = batch if head else batch*width
                 if rank == 1 and case == ("head" if head else "body"):
                     m = 8
                 records[n] = dict(zip(("symbol", "decoder"), launch), kind="dense", platform="sm_121",
-                                  contract=activation, policy=route+":resident", shape=f"M{m}:N1024:K1024",
+                                  contract=activation, policy=route+":resident", shape=f"M{m}:N{sum(rows)}:K{cols}",
                                   state="served", reason=None)
             backings.append(dict(rank=rank,backing=n,byte_count=size,owners=[dict(operator=key,module=n,tensor="weight")]))
         if case == "wrong_shape":
@@ -724,7 +773,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
             sample = dict(phase="decode",rep=i,order=variable)
             for side,delta in (("A",-0.01),("B",0.01)):
                 x = 1.0+i/100
-                sample[side] = dict(left=dict(qkv=x),right={right: .875},isolated={"qkv": x, right: 1.},
+                sample[side] = dict(left={left: x},right={right: .875},isolated={left: x, right: 1.},
                                     joined={right: x+1.5+rank/8+delta},whole=x+1.75+rank/4+delta)
                 if fixed:
                     sample[side].update(left={}, right={}, joined={}, isolated={"out": 1.})
@@ -764,6 +813,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                "foreign_capture":"capture.*topology",
                "foreign_plan_image":"image differs from the campaign plan",
                "explicit_plan_image":"image differs from the campaign plan",
+               "absent_architecture":"requires a non-empty architectures list",
                "foreign_architecture":"image differs from the construction census"}.get(change)
     if change.startswith("stamped_"):
         refusal = "runtime contract differs" if change == "stamped_contract" else "serving code differs"
@@ -783,11 +833,20 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     assert sorted((b["rank"],b["byte_count"]) for b in receipt["resident_inventory"]) == [
         (0,8),(0,100),(0,121),(1,8),(1,101),(1,122)]
     if launch_test or fixed or change in ("pricing", "stamped"):
-        catalog = put("catalog", {"catalog":{fmt:{n:dict(blob_sha256="a"*64, source_wire_sha256="b"*64) for n in order}}})
+        catalog_units = {n:dict(blob_sha256="a"*64, source_wire_sha256="b"*64) for n in order}
+        b2_units = {n:{fmt:dict(b2=i, shape=[1024,1024], wire_sha256="b"*64)} for i,n in enumerate(variable)}
+        if sliced:
+            del catalog_units[left], b2_units[left]
+            for unit, rows, seals in zip(QKVZ_UNITS, (8192, 4096), ("abc", "d"), strict=True):
+                digests = [seal*64 for seal in seals]
+                records = [dict(blob_sha256=d, source_wire_sha256=d) for d in digests]
+                catalog_units[unit] = records if len(records) > 1 else records[0]
+                b2_units[unit] = {fmt: dict(b2=1, shape=[rows, 2048], wire_sha256=role_digest(digests))}
+        catalog = put("catalog", {"catalog": {fmt: catalog_units}})
         b2 = put("b2", dict(plan_inputs_sha256=plan["sha256"], weights_sha256="1"*64, routing_traces_sha256=None,
             fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=width,
             token_scope="fixture", probe_distribution="fixture", temperature=1, components=[],
-            per_unit={n:{fmt:dict(b2=i, shape=[1024,1024], wire_sha256="b"*64)} for i,n in enumerate(variable)}))
+            per_unit=b2_units))
         price_spec = dict(plan_inputs=plan, topology=topo, receipt=file_pin(out/"commingling_penalties.json"),
             scope=put("scope", receipt["scope"]), catalog=catalog, sensitivity=[b2], runtime_contract=contract,
             image=image, trial_evidence="trace")
@@ -800,6 +859,13 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
             refusal = ("wrong native launch geometry or contract"
                        if case in ("wrong_shape", "streamed", "wrong_contract") else "unqualified measured launch")
         qualify = launch_agreement if launch_test else lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}
+        if rank_geometry and case != "rank_valid":
+            refusal = "rank geometry differs"
+        if rank_geometry or sliced or case == "sampled":
+            unplanned = {k:v for k,v in price_spec.items() if k != "topology"} | {"candidate_formats": {"dense": [fmt]}}
+            with pytest.raises(ValueError, match=refusal) if refusal else nullcontext():
+                assemble_prices(unplanned, tmp_path, tmp_path/"unplanned", qualify, lambda info: None)
+            assert (tmp_path/"unplanned/schedule.json").is_file() == (refusal is None)
         with pytest.raises(ValueError, match=refusal) if refusal else nullcontext():
             assemble_prices(price_spec, tmp_path, tmp_path/"prices", qualify, lambda info: None)
         if refusal:
@@ -813,15 +879,14 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
             assert (tmp_path/"prices/schedule.json").is_file()
             assert all(check["decode"]["agreement"]["agrees"] is True
                        for check in priced["cell_launch_agreement"].values())
-        if case == "sampled":
-            unplanned = dict(price_spec, candidate_formats={"dense": [fmt]})
-            del unplanned["topology"]
-            assemble_prices(unplanned, tmp_path, tmp_path/"unplanned", qualify, lambda info: None)
+        if rank_geometry or sliced or case == "sampled":
             result = campaign_json((tmp_path/"unplanned/prices.json").read_bytes())
+            assert result["members"][left] == members[left]
+            assert result["uniform_endpoints"] == priced["uniform_endpoints"]
+        if case == "sampled":
             checks = result["cell_launch_agreement"]
             for key in (f"{fmt}/lm_head", f"rank1/{fmt}/lm_head"):
                 assert checks[key]["decode"]["agreement"]["phases"]["decode"]["regime"] == "decode"
-            assert result["uniform_endpoints"] == priced["uniform_endpoints"]
         assert priced["uniform_endpoints"]["uniform"] == dict(
             wire_bytes=164, resident_by_rank=[229, 231], format_by_block=dict.fromkeys(variable, fmt))
         if fixed:
@@ -1346,20 +1411,14 @@ def test_full_vocab_observes_head_dispatches_on_each_rank(tmp_path, change):
 def test_deployed_qkvz_keeps_physical_wires_and_prices_the_two_checkpoint_projections():
     from prismaquant.pact_campaign_plan import deployed
 
-    qkv, z = ("model.layers.1.linear_attn.in_proj_" + suffix for suffix in ("qkv", "z"))
-    owner = qkv + "z"
-    plan = dict(source_keys={k: k + ".weight" for k in (qkv, z)}, expert_units={}, fixed_members={})
-    topology = dict(blocks=[dict(module=owner, members=[qkv, z])], fixed_wire_manifest={})
-    roles = [
-        dict(tensor=k + ".weight", rows=rows, row_offset=offset, source_rows=total,
-             cols=2048, padding_rows=0, q256=1024, cached_blob_sha256=seal*64)
-        for k, rows, offset, total, seal in ((qkv, 2048, 0, 8192, "a"), (qkv, 2048, 2048, 8192, "b"),
-                                            (qkv, 4096, 4096, 8192, "c"), (z, 4096, 0, 4096, "d"))]
-    manifest = dict(modules={owner: dict(roles=roles, family="TESSERA_FP8", activation_contract="e4m3_per_row_unfloored_t2")})
+    plan = dict(source_keys={k: k + ".weight" for k in QKVZ_UNITS}, expert_units={}, fixed_members={})
+    topology = dict(blocks=[dict(module=QKVZ, members=list(QKVZ_UNITS))], fixed_wire_manifest={})
+    roles = qkvz_roles()
+    manifest = dict(modules={QKVZ: dict(roles=roles, family="TESSERA_FP8", activation_contract="e4m3_per_row_unfloored_t2")})
     modules, assignment = deployed(plan, topology, manifest)
-    assert set(assignment) == {qkv, z}
-    assert [r["rows"] for r in modules[owner]["roles"]] == [2048, 2048, 4096, 4096]
-    assert [r["rows"] for r in modules[owner]["source_roles"]] == [8192, 4096]
+    assert set(assignment) == set(QKVZ_UNITS)
+    assert [r["rows"] for r in modules[QKVZ]["roles"]] == [2048, 2048, 4096, 4096]
+    assert [r["rows"] for r in modules[QKVZ]["source_roles"]] == [8192, 4096]
     roles[1]["row_offset"] = 0
     with pytest.raises(ValueError, match="invalid exported dense slices"):
         deployed(plan, topology, manifest)
@@ -2095,7 +2154,8 @@ def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, m
 @pytest.mark.parametrize(("historical", "stamped", "scenario"), [
     (False, False, "body"), (True, False, "body"), (False, True, "body"), (False, False, "head"),
     (False, True, "dense"), (False, True, "routed_moe"),
-    (False, False, "pinned_plan"), (False, False, "unpinned_plan"),
+    (False, False, "pinned_plan"), (False, False, "unpinned_plan"), (False, False, "absent_architecture"),
+    (False, True, "target_decode"), (False, True, "target_prefill"), (False, True, "hessian"),
 ])
 def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkeypatch, historical, stamped, scenario, put):
     import json
@@ -2107,14 +2167,24 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     scope = receipt["scope"]
     head = scenario == "head"
     stale = scenario in ("dense", "routed_moe")
+    routed = scenario == "target_prefill"
+    foreign_target = scenario.startswith("target_")
     family, route, activation, pair = (FP8, "TESSERA_FP8", "fp8_per_token_dynamic", REFUSED_DENSE_FP8) if head else (
         BF, "TESSERA_BF16", "bf16_unquantized", BF16_LAUNCH)
-    assignment = {"q": family + "_R1024"}
+    if routed:
+        family, route, activation = FP8, "TESSERA_FP8", "e4m3_per_row_unfloored_t2"
+        pair = ("tessera::routed_regdirect_classes", "native_routed_regdirect_e4m3_t2")
+        scope.update(structure="routed_moe", routing_trace_sha256="b"*64, routing_histogram={"0": 1})
+    assignment = {"q": family + "_R1024" + ("@" + activation if routed else "")}
     operator = assignment["q"] + "/q"
-    scope["operators"] = {operator: op_row(family, "q", ["q"], [1024]) | {
-        "role_rows": [8], "columns": 8, "launches": dict.fromkeys(scope["phases"], pair)}}
     scope["phases"] = {"generation": dict(M=1, batch_size=1, context_length=1),
                       "prompt": dict(M=18, batch_size=1, context_length=18)}
+    if foreign_target:
+        scope["phases"].pop("generation" if routed else "prompt")
+        scope["fixed_launches"] = dict.fromkeys(scope["phases"], [])
+    scope["operators"] = {operator: op_row(family, "q", ["q"], [1024]) | dict(
+        structure=scope["structure"], activation_contract=activation, role_rows=[8], columns=8,
+        launches=dict.fromkeys(scope["phases"], pair))}
     stale_key = FP8 + "_R1024/q"
     if stale:
         stale_pair = REFUSED_DENSE_FP8 if scenario == "dense" else REFUSED_ROUTED_FP8
@@ -2127,9 +2197,9 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     tensor = GLM_HEAD if head else "q.weight"
     plan_doc = {"topology_sha256": topology["sha256"], "source_keys": {"q": tensor},
                 "fixed_members": {}, "expert_units": {}, "rank_shapes": {}}
-    foreign_plan = scenario in ("pinned_plan", "unpinned_plan")
-    if foreign_plan:
-        plan_doc["architectures"] = [QWEN4_ARCH]
+    foreign_plan = scenario in ("pinned_plan", "unpinned_plan", "absent_architecture")
+    if scenario != "absent_architecture":
+        plan_doc["architectures"] = [QWEN4_ARCH if foreign_plan or stamped else "Glm5NextForConditionalGeneration"]
     if scenario == "pinned_plan":
         plan_doc["environment"] = {"serving": {"image": QWEN4_IMAGE}}
     plan = put("plan", plan_doc)
@@ -2155,8 +2225,14 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     common = dict(verdict="pass", runtime=runtime, stage2_scope_digest=digest)
     teacher = put("teacher", common | dict(kind="teacher", model_sha256=scope["checkpoint_sha256"],
                   metrics=metrics, teacher_logits={"sha256":"a"*64}))
-    manifest = put("manifest", dict(modules={"q": dict(family=route,
-                    roles=[{"q256": 1024, "rows": 8, "cols": 8, "tensor": tensor}])}))
+    info = dict(family=route, activation_contract=activation, roles=[dict(q256=1024, rows=8, cols=8, tensor=tensor)])
+    if routed:
+        info["source_layout"] = "expert_fixture"
+    manifest_doc = {"modules": {"q": info}}
+    hessian = {"supplied": False} if scenario == "hessian" else None
+    if hessian:
+        manifest_doc["tessera_hessian"] = hessian
+    manifest = put("manifest", manifest_doc)
     identity = (["dense"] if head else []) + [*pair, activation, "sm_121"]
     phases = {p: {"coordinates": coords,
                   "ranks": [{operator: identity}]}
@@ -2177,7 +2253,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     resident = put("resident", dict(resident_bytes=8, resident_delta_bytes=0,
                                     backings=[dict(rank=0, backing="q", byte_count=8)]))
     control = common | dict(kind="uniform", arm_name="control", artifact=artifact,
-              assignment=put("assignment", assignment), native_dispatches=10 if head else 4, fallback_dispatches=0,
+              assignment=put("assignment", assignment), native_dispatches=len(phases) + 2 + 6*head, fallback_dispatches=0,
               unmatched_or_missing_native_dispatches=0, resident_bytes=8, resident_delta_bytes=0, resident=resident,
               metrics=metrics | dict(nll_per_sample=[0.,0.], kl_per_sample=[0.,0.], kl_mean=0., kl_stderr=0.,
                                      kl_p95=0., kl_p99=0., kl_max=0., kl_tail_domain="sequence", ppl=1.))
@@ -2196,6 +2272,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     output = tmp_path / "selection"
     if stale or foreign_plan:
         refusal = {"pinned_plan": "serving image differs from the campaign plan",
+                   "absent_architecture": "requires a non-empty architectures list",
                    "unpinned_plan": "serving image differs from the construction census"}.get(
                        scenario, "unqualified workload launch")
         gold_spec = dict(kind="uniform", image=image, prices=prices, gate_ids=gate, receipt=receipt_ref,
@@ -2233,14 +2310,27 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
             selection.select(spec, tmp_path, output)
     dispatch_sha = codec.sha256(dispatch)
     spec["arms"] = [put("bound-control", control | {"workload_dispatch_sha256": dispatch_sha})]
-    served = put("served", dict(live_resident_bytes=[8], native_dispatches=control["native_dispatches"], workload_dispatch_sha256=dispatch_sha,
-                              scope_digest=digest, assignment_sha256=artifact["assignment_sha256"]))
-    spec["arms"].append(put("pact", control | dict(kind="pact", arm_name="pact",
-        replay={"case": "fixture", "point_id": "point"}, promotion_receipt=served, tessera_serving_scope={"fixture": 1})))
+    target = dict(platform="sm_121", runtime_image=image, execution_mode="eager", residency="resident")
+    export_scope = dict(target=target, by_unit={"q": target | {"structure": scope["structure"]}})
+    served = dict(live_resident_bytes=[8], native_dispatches=control["native_dispatches"], workload_dispatch_sha256=dispatch_sha,
+                  scope_digest=digest, assignment_sha256=artifact["assignment_sha256"])
+    pact = control | dict(kind="pact", arm_name="pact", replay={"case": "fixture", "point_id": "point"},
+                          tessera_serving_scope=export_scope, hessian=hessian)
+    spec["arms"].append(put("pact", pact | {"promotion_receipt": put("served", served)}))
     frontier = put("frontier", dict(receipt_sha256=receipt_ref["sha256"], scope_digest=digest,
         phase_labels=list(phases), workload={"phases": [[shape["M"], 1] for shape in scope["phases"].values()]}))
     spec["frontier_summary"] = put("pact-solved", dict(inputs={"schedule": schedule}, cases={"fixture": {
         "points": {"point": {"proposal": control["assignment"]}}, "frontier": frontier}}))
+    if foreign_target or hessian:
+        wrong_target = target | {"runtime_image": GLM_IMAGE}
+        wrong_scope = dict(target=wrong_target, by_unit={"q": wrong_target | {"structure": scope["structure"]}})
+        export = {"tessera_serving_scope": wrong_scope if foreign_target else export_scope}
+        wrong = pact | {"tessera_serving_scope": export["tessera_serving_scope"], "hessian": None}
+        wrong["promotion_receipt"] = put("wrong-served", served | {"export_metadata_sha256": codec.sha256(export)})
+        refusal = "serving scope differs from the verified workload" if foreign_target else "Hessian differs from the deployed manifest"
+        with pytest.raises(ValueError, match=refusal):
+            selection.select(spec | {"arms": [spec["arms"][0], put("wrong-pact", wrong)]}, tmp_path, output)
+        assert not output.exists()
     replay = {"scope": spec["scope"], "select": {k: spec[k] for k in ("arms", "teacher", "mode")},
               "price": {"image": image, "runtime_contract": contract}}
     monkeypatch.setattr(pact_campaign_io, "recorded_wave2c", lambda value: value is replay)

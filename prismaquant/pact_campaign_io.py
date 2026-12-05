@@ -272,11 +272,14 @@ def require_campaign_runtime(commit, digest, source, image_digest, *, image=None
     return table, cells, contract, image
 
 
-def require_plan_serving_image(plan, image, *, contract):
+def require_plan_serving_image(plan, image, *, contract=None):
+    architectures = plan.get("architectures")
+    require(isinstance(architectures, list) and architectures
+            and all(isinstance(name, str) and name.strip() for name in architectures),
+            "campaign plan requires a non-empty architectures list")
     pinned = ((plan.get("environment") or {}).get("serving") or {}).get("image")
     require(pinned in (None, image), "serving image differs from the campaign plan")
-    if "architectures" in plan:
-        qualified_image(plan, image, contract=contract)
+    qualified_image(plan, image, contract=contract)
 
 
 def qualified_image(plan, image, *, contract=None):
@@ -298,8 +301,10 @@ def qualified_image(plan, image, *, contract=None):
     vllm, build = source.get("vllm"), source.get("kernel_build")
     matching = [cell for cell in admitted if vllm and cell["runtime"].get("vllm") == vllm
                 and (build is None or cell["runtime"].get("kernel_build") == build)]
+    declared = cells[0]["runtime"].get("kernel_build")
     require(len(matching) == len(cells) and all(c["runtime"]["image"] == image for c in matching)
-            and len({c["runtime"].get("kernel_build") for c in matching}) == 1, mismatch)
+            and isinstance(declared, str) and declared.strip()
+            and all(c["runtime"].get("kernel_build") == declared for c in matching), mismatch)
     return cells
 
 
