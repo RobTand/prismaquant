@@ -104,12 +104,43 @@ def test_lfm_streaming_export_ignores_immutable_assignments(tmp_path, lfm_source
     assert manifest["bf16_audit"]["counts"] == {"passthrough_or_immutable": 4 if explicit else 2}
 
 
-def test_qwen_vl_export_keeps_visual_embedding_and_mtp_norm(tmp_path, monkeypatch):
+@pytest.mark.parametrize("missing", [False, True])
+def test_native_export_implicit_tie_requires_input_embedding(tmp_path, lfm_source, missing):
+    from safetensors.torch import load_file, save_file
+
+    src, source = lfm_source
+    config_path = src / "config.json"
+    config = json.loads(config_path.read_text())
+    config.pop("tie_word_embeddings", None)
+    config_path.write_text(json.dumps(config))
+    out, recipe = tmp_path / "export", tmp_path / "recipe.json"
+    recipe.write_text('{"model.layers.0.self_attn.out_proj": "FP8_E4M3"}')
+    argv = ["--model", str(src), "--layer-config", str(recipe), "--output", str(out)]
+    embedding = "model.embed_tokens.weight"
+    if missing:
+        del source[embedding]
+        save_file(source, src / "model.safetensors")
+        with pytest.raises(ValueError, match="did not emit its input embedding weight"):
+            enc.main(argv)
+        assert not (out / "config.json").exists()
+    else:
+        enc.main(argv)
+        written = load_file(out / "model.safetensors")
+        assert torch.equal(written[embedding], source[embedding])
+        assert "lm_head.weight" not in written
+
+
+@pytest.mark.parametrize("bad", [None, "mtp", "model.visual", "mtp.fc", "model.visual.blocks.0.attn.proj"])
+def test_qwen_vl_export_keeps_visual_embedding_and_mtp_norm(tmp_path, monkeypatch, bad):
+    import pickle
+
     from safetensors.torch import load_file, save_file
     from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
     from prismaquant import gpu_guard
     from prismaquant.model_profiles import detect_profile
+    from prismaquant.production_weight_cache import ProductionWeightCache
+    from prismaquant.streamed_model_identity import build_source_model_binding
 
     src, out, recipe = (tmp_path / name for name in ("source", "export", "recipe.json"))
     src.mkdir()
@@ -135,9 +166,31 @@ def test_qwen_vl_export_keeps_visual_embedding_and_mtp_norm(tmp_path, monkeypatc
     }))
     immutable = ("model.visual.pos_embed", "mtp.norm")
     linears = ("model.visual.blocks.0.attn.proj", "mtp.fc")
-    recipe.write_text(json.dumps(dict.fromkeys((*immutable, *linears), "FP8_E4M3")))
+    assignment = dict.fromkeys((*immutable, *linears), "FP8_E4M3")
+    if bad is not None:
+        assignment[bad] = "FP8_E4M3"
+    recipe.write_text(json.dumps(assignment))
     monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *_: torch.device("cpu"))
-    enc.main(["--model", str(src), "--layer-config", str(recipe), "--output", str(out)])
+    argv = ["--model", str(src), "--layer-config", str(recipe), "--output", str(out)]
+    if bad in linears:
+        path = tmp_path / "cache.pkl"
+        cache = ProductionWeightCache(
+            weights={(name, "FP8_E4M3"): (torch.ones((1, 1)) if name == bad else source[name + ".weight"])
+                     for name in linears},
+            levers=NativeRenderLevers.resolve().record(),
+            metadata={"source_binding": build_source_model_binding(src, dtype=torch.bfloat16)},
+        )
+        path.write_bytes(pickle.dumps(cache))
+        with pytest.raises(ValueError, match="render shape mismatch"):
+            enc.main([*argv, "--production-weight-cache", str(path)])
+        assert not out.exists()
+        return
+    if bad is not None:
+        with pytest.raises(ValueError, match="auxiliary projection absent"):
+            enc.main(argv)
+        assert not out.exists()
+        return
+    enc.main(argv)
     written = load_file(out / "model.safetensors")
     quant = json.loads((out / "config.json").read_text())["quantization_config"]
     targets = {target for group in quant["config_groups"].values() for target in group["targets"]}

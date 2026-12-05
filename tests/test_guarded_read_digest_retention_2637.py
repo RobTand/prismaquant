@@ -65,10 +65,11 @@ MANIFEST_SOURCE_BLOBS = {
 # In #5761 only the aligned buffer changes owner. The guarded digest functions match the base.
 # In #5764 the served activation switch moves. The three guarded functions match the base.
 # In #5794 the render-score readers move here. The three guarded functions match the base.
+# In #5827 recipe ownership changes. The guarded digest functions match the base.
 CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('6a3372f27ad5113d0aa03891bea609ccdf964a72',
                                         '3eedab034bd837bc1c8ef66393f3a741c0ffc1cb7be73f6b83027adfdc4ed536'),
- 'prismaquant/perturbed_x_cache.py': ('db9a9fa840119f940dba8c3a06155e7730a3d8d8',
-                                      'fba1913cd77fb9698c1ff86c3b87d5a72b54f66659286c6f14f5e279bd387dbe'),
+ 'prismaquant/perturbed_x_cache.py': ('ba050362ac8efb8cce02ad9c9e161c79381d92e1',
+                                      '71aa94a7182070c143513ced1fed4469b8c4f87e689e24075caf6bc04181ded7'),
  'prismaquant/digests.py': ('5741954a507145c068e888879fa6a9972e0a1f0b',
                             'f3fb08e46eb1f003438ec35bcc920f970723a4bcbf0f89314146575448096e3e'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',

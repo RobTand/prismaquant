@@ -39,7 +39,9 @@ def _fixture(tmp_path, monkeypatch, *, alias):
     save_file(model.state_dict(), str(model_dir / "model.safetensors"))
     calibration = torch.arange(8, dtype=torch.long).reshape(2, 4) % VOCAB
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: object())
-    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *args, **kwargs: model)
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *args, **kwargs: (model, {
+        "missing_keys": [], "mismatched_keys": [], "error_msgs": [],
+    }))
     monkeypatch.setattr(builder, "detect_profile_with_warning", lambda *args, **kwargs: profile)
     monkeypatch.setattr(builder, "require_cuda_hot_path", lambda *args: torch.device("cpu"))
     monkeypatch.setattr(builder, "_load_cache_calibration", lambda *args: calibration)

@@ -43,6 +43,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from native_export_fixtures import lfm_source
 
 # Scratch root for the subprocess render (never /tmp — it is cleared on OOM).
 _SCRATCH_ROOT = "/home/rob/dq-runs"
@@ -495,6 +496,26 @@ def test_streaming_cli_requires_scope_specific_inputs_and_cache_dirs():
     base3 = dict(base2, render_layer_config="/nonexistent/lc.json")
     assert _run_streaming(
         argparse.Namespace(**base3), ["NVFP4"], {}, torch.bfloat16) == 2
+
+
+def test_streaming_builder_refuses_missing_source_weight(tmp_path, lfm_source):
+    from safetensors.torch import save_file
+
+    from prismaquant.streaming_production_cache import fill_production_weight_cache_streaming
+
+    source, tensors = lfm_source
+    owner = "model.layers.0.self_attn.out_proj"
+    del tensors[owner + ".weight"]
+    save_file(tensors, source / "model.safetensors")
+    activations = tmp_path / "activations"
+    activations.mkdir()
+    cache_dir = tmp_path / "renders"
+    with pytest.raises(RuntimeError, match=r"omitted source slots: .*out_proj.weight"):
+        fill_production_weight_cache_streaming(
+            str(source), render_assignment={owner: "FP8_E4M3"}, activation_cache_dir=activations,
+            formats=["FP8_E4M3"], levers={}, cache_dir=cache_dir, device="cpu", skip_tokens=(),
+        )
+    assert not list(cache_dir.glob("*.pt"))
 
 
 # ---------------------------------------------------------------------------

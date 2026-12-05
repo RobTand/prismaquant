@@ -24585,6 +24585,9 @@ Backfill does not attest inherited rows as new measurements
 The advisory additivity report reuses only a bound full-sequence result.
 Its binding covers the exact assignment, actual calibration draw hash, result bytes,
 cache index bytes and render settings.
+The validator records the digest of the production cache index it loaded and
+the file identities of backing renders. The report checks both on each bind
+or reuse.
 A matching frontier or single-assignment result can supply the measurement.
 On a miss, `measure` calls KL on the configured AURA draw.
 This call passes `--measurement-purpose additivity`.
@@ -25284,6 +25287,14 @@ They record `body_assignment_tensor_payload` for body-only measurements.
 Frontier selection uses the KL result or verified PACT receipt for the
 denominator. It checks counted KL claims against the measured population when
 present. It requires remeasurement when the count cannot identify the scope.
+The resolved KL payload binds the effective assignment and profile pins.
+Frontier selection carries these pins and any measured BF16 passthroughs into
+the layer config. The validator checks budget stamps against the producer's
+owner names before it translates aliases. Text KL checks cached vision and
+MTP shapes against their model skeletons and includes those weights in bpp.
+Compressed-tensors export checks the same sidecar shapes before it writes
+shards. The native export resume manifest binds the resolved NVFP4 input
+global scales. It discards layer records from before this scale binding.
 Comparison rows must have the same scope and parameter count. The selector
 also accepts legacy comparisons in which all counts are absent.
 PACT promotion receipts and uniform controls carry their verified container payload denominator.

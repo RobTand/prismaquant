@@ -472,10 +472,15 @@ def main():
                     offload_folder=str(Path(args.cache_dir) / "resident-source-offload"),
                     resource_check=CaptureMemoryGuard(device).check,
                 )
-            return AutoModelForCausalLM.from_pretrained(
+            from .source_load_contract import require_complete_pretrained_load
+
+            model, loading = AutoModelForCausalLM.from_pretrained(
                 staged, torch_dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True,
                 key_mapping=staged_causal_lm_key_mapping(source_root, staged),
+                output_loading_info=True,
             )
+            require_complete_pretrained_load(loading, where="RTN cache")
+            return model
 
         model = load_model()
         tokenizer = AutoTokenizer.from_pretrained(staged, trust_remote_code=True)

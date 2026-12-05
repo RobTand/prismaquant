@@ -89,7 +89,8 @@ from prismaquant.source_prefetch import (
     _available_memory_bytes,
     prefetch_safetensors_checkpoint,
 )
-from .digests import DIRECT_UTF8_STRICT, text_sha256hex
+from .digests import DIRECT_UTF8_STRICT, file_digest_sha256hex, text_sha256hex
+from .file_identity import file_stat_signature
 
 
 def _load_probe_stats(path: str | Path, *, calib_hashes_out: set | None = None) -> dict:
@@ -118,15 +119,22 @@ def load_assignment_json(path: str | Path, base: Mapping[str, str] | None = None
                                  {name: canonicalize_format(fmt) for name, fmt in (base or {}).items()})
 
 
-def _assignment_from_json(payload, path, base=None, *, profile=None, spellings=None) -> dict[str, str]:
+def _assignment_entries(payload, path) -> dict[str, str]:
     if not isinstance(payload, Mapping):
         raise ValueError(f"unsupported assignment JSON shape: {path}")
     raw = payload.get("assignment")
     if not isinstance(raw, Mapping):
         raw = payload
     metadata = RECIPE_SERVING_FIELDS | assignment_standing_fields(payload).keys() if raw is payload else ()
-    entries = {str(k): canonicalize_format(v) for k, v in raw.items()
-               if not is_layer_config_meta_key(k) and k not in metadata}
+    return {str(k): canonicalize_format(v) for k, v in raw.items()
+            if not is_layer_config_meta_key(k) and k not in metadata}
+
+
+def _assignment_from_json(payload, path, base=None, *, profile=None, spellings=None) -> dict[str, str]:
+    return _canonical_assignment(_assignment_entries(payload, path), path, base, profile, spellings)
+
+
+def _canonical_assignment(entries, path, base, profile, spellings):
     owners = recipe_owner_entries(entries, profile, where=str(path))
     if spellings is not None:
         spellings.update((recipe_owner_name(name, profile), name) for name in entries)
@@ -149,9 +157,10 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *
     payload = _load_json(path)
     where = f"assignment {label!r} ({path})"
     metadata = recipe_serving_metadata(payload, base=base_metadata, where=where)
-    assignment = _assignment_from_json(payload, path, base_assignment, profile=profile, spellings=spellings)
-    budget = whole_artifact_budget_from_assignment_payload(payload, where=where, assignment=assignment)
-    population = _resolved_quantizable_population(payload, assignment, where=where)
+    entries = _assignment_entries(payload, path)
+    budget = whole_artifact_budget_from_assignment_payload(payload, where=where, assignment=entries)
+    assignment = _canonical_assignment(entries, path, base_assignment, profile, spellings)
+    population = _resolved_quantizable_population(payload, entries, where=where)
     digest = assignment_serialization_sha256(assignment)
     resolved = {"schema": RESOLVED_ASSIGNMENT_SCHEMA, "source_path": path,
                 "assignment": dict(sorted(assignment.items())), "assignment_sha256": digest}
@@ -161,14 +170,16 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *
         "changed_vs_base": sum(base_assignment.get(name) != fmt for name, fmt in assignment.items()),
     }
     if budget is not None:
-        resolved["whole_artifact_budget"] = dict(budget)
+        if set(assignment) != {recipe_owner_name(name, profile) for name in entries}:
+            raise ValueError(f"{where}: the base assignment adds owners to the priced assignment")
+        resolved["whole_artifact_budget"] = dict(budget, selection_assignment_sha256=digest)
         row["whole_artifact_upper_bound_bytes"] = int(budget["selection_whole_artifact_upper_bound_bytes"])
         row["artifact_byte_scope"] = "selection_upper_bound_tensor_payload_plus_operator_non_tensor_reserve"
     if population is not None:
         row["quantizable_population"] = resolved["quantizable_population"] = population
     row.update(metadata)
     row.update({key: value for key, value in layer_config_metadata(payload).items()
-                if key in {"lm_head_mode", "lm_head_format"}})
+                if key in {"lm_head_mode", "lm_head_format", "profile_pins"}})
     resolved.update(metadata)
     standing = [*base_standing, *assignment_standing(payload)]
     if standing:
@@ -245,13 +256,13 @@ def _profile_excludes_bpp_name(name: str, fmt: str, profile, *, structural_passt
     return False
 
 
-def _structural_bpp_exclusions(model_path: str, profile, assignment_names=None) -> set[str]:
+def _structural_bpp_exclusions(model_path: str, profile, assignment_names=None, *, sidecar_shapes=None) -> set[str]:
     from .streaming_skeleton import assignment_structure, build_streaming_skeleton, load_streaming_auto_config
 
     config = load_streaming_auto_config(model_path, model_path, trust_remote_code=profile.trust_remote_code)
     model = build_streaming_skeleton(config, multimodal=profile.requires_multimodal_skeleton(),
                                      log_prefix="[validate-kl]")
-    return assignment_structure(model_path, model, profile, assignment_names)
+    return assignment_structure(model_path, model, profile, assignment_names, sidecar_shapes=sidecar_shapes)
 
 
 def _assignment_bpp_details(
@@ -740,7 +751,7 @@ def _persist_lazy_expert_renders(
     cache_path: str,
     *,
     pristine_cache_dir: object = "__unset__",
-) -> None:
+) -> str:
     """M4: make lazily-rendered packed-expert entries durable.
 
     The gap-fill registers new ``(qname, fmt)`` keys only on the in-memory
@@ -775,9 +786,12 @@ def _persist_lazy_expert_renders(
     try:
         path = Path(cache_path)
         tmp = path.with_name(f"{path.name}.m4fill.{os.getpid()}.tmp")
-        with tmp.open("wb") as fh:
+        with tmp.open("w+b") as fh:
             pickle.dump(production_cache, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            fh.seek(0)
+            digest = file_digest_sha256hex(fh)
         tmp.replace(path)
+        return digest
     finally:
         for attr, value in saved.items():
             setattr(production_cache, attr, value)
@@ -1311,7 +1325,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.model, profile, tessera_scope=row.get("tessera_serving_scope"), assignment=assignment,
             **({"export_container": row["export_container"]} if "export_container" in row else {}),
         )
-    structural_passthrough = _structural_bpp_exclusions(args.model, profile, assignment_names) if profile else set()
+    sidecar_shapes = {}
+    structural_passthrough = _structural_bpp_exclusions(
+        args.model, profile, assignment_names, sidecar_shapes=sidecar_shapes,
+    ) if profile else set()
     structural_passthrough -= output_head_aliases(profile)
     bpp_by_row = {}
     effective_assignments = []
@@ -1322,6 +1339,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         effective, immutable = resolve_effective_assignment(
             assignment, profile, structural_passthrough=structural_passthrough, pins=pins,
         )
+        resolved = row["resolved_assignment_payload"]
+        resolved["profile_pins"] = row["profile_pins"]
+        if effective != assignment:
+            resolved["effective_assignment"] = effective
+        row["resolved_assignment_payload_sha256"] = DIRECT_UTF8_STRICT.sha256(resolved)
         bpp_by_row[row_key] = _assignment_bpp_details(
             stats, effective, specs_by_name, profile=profile, head_formats=head_formats_by_row[row_key],
             structural_passthrough=immutable,
@@ -1334,7 +1356,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     native_source = source_model_decode_contract(args.model) is not None
     if args.production_weight_cache:
         with Path(args.production_weight_cache).open("rb") as fh:
+            cache_stat = file_stat_signature(os.fstat(fh.fileno()))
+            cache_sha256 = file_digest_sha256hex(fh)
+            fh.seek(0)
             production_cache = pickle.load(fh)
+            if cache_stat != file_stat_signature(os.fstat(fh.fileno())):
+                raise ValueError("Production cache changed while KL opened it")
         expected_source_binding = build_source_model_binding(
             args.model, dtype=dtype, local_files_only=args.local_files_only,
         )
@@ -1456,10 +1483,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 model, loading = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
                 if device.type == "cuda":
                     model.to(device)
-            incomplete = {key: sorted(loading[key], key=str)[:8]
-                          for key in ("missing_keys", "mismatched_keys", "error_msgs") if loading[key]}
-            if incomplete:
-                raise ValueError(f"KL teacher did not load the source model weights: {incomplete}")
+            from .source_load_contract import require_complete_pretrained_load
+
+            require_complete_pretrained_load(loading, where="KL teacher")
             if not args.device_map and device.type != "cuda":
                 model.to(device)
         from .layer_streaming import restore_replay_source_dtypes
@@ -1629,7 +1655,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # invisible to recache/export (they resolve via the pickled
                 # weights dict), which would make a selected FP8-expert point
                 # unshippable. Failing here aborts pre-KL, not mid-KL.
-                _persist_lazy_expert_renders(
+                cache_sha256 = _persist_lazy_expert_renders(
                     production_cache, args.production_weight_cache,
                     pristine_cache_dir=pristine_cache_dir)
                 print(
@@ -1640,6 +1666,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     flush=True,
                 )
 
+        cache_paths = set()
+        if production_cache is not None:
+            for assignment, _ in assignments:
+                files, _, _ = production_cache.assignment_file_paths(assignment, include_packed_experts=True)
+                cache_paths.update(files)
+        cache_files = {str(path): file_stat_signature(path.stat()) for path in sorted(cache_paths)}
         if production_cache is not None and _strict_production_cache_enabled():
             # Fail-fast BEFORE any measurement: with the strict default
             # (M6), a cache missing required renders would otherwise abort
@@ -1647,6 +1679,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             # above, any REMAINING miss is a non-expert (or lazy-fill-disabled)
             # packed-expert gap — the hint distinguishes them.
             for _assignment, row in assignments:
+                production_cache.require_assignment_shapes(_assignment, sidecar_shapes)
                 _diag = _production_cache_assignment_diagnostics(
                     production_cache, _assignment)
                 if _diag and _diag.get("cache_miss_count"):
@@ -1692,9 +1725,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         results = []
         for assignment, row in assignments:
             label, path = row["label"], row["path"]
-            replay_assignment = assignment
-            if profile is not None and profile.has_mtp() and getattr(model, "mtp", None) is None:
-                replay_assignment = {name: fmt for name, fmt in assignment.items() if not name.startswith("mtp.")}
+            replay_assignment = {name: fmt for name, fmt in assignment.items() if name not in sidecar_shapes}
             torch.cuda.empty_cache() if torch.cuda.is_available() else None
             prefetch_stats = None
             cache_diagnostics = _production_cache_assignment_diagnostics(
@@ -1841,6 +1872,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
+        if any(file_stat_signature(Path(path).stat()) != identity for path, identity in cache_files.items()):
+            raise ValueError("Production cache backing files changed during KL")
         git = _git_provenance()
         out = {
             "model": args.model,
@@ -1866,6 +1899,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "assignment_materialization": materialization_mode,
             "production_cache": {
                 "path": args.production_weight_cache,
+                "sha256": cache_sha256,
+                "backing_files": cache_files,
                 "cache_dir_override": args.production_cache_dir_override,
                 "lru_gb": float(args.production_cache_lru_gb),
                 "prefetch": args.production_cache_prefetch,

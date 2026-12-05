@@ -80,7 +80,7 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 import torch
 import torch.nn as nn
-from .digests import DIRECT_ASCII_SPACED_LAX, INSERTION_ASCII_INDENT2_LAX
+from .digests import DIRECT_ASCII_LAX, DIRECT_ASCII_SPACED_LAX, INSERTION_ASCII_INDENT2_LAX
 from .cost_stage_checkpoint import atomic_write_bytes, unique_temp_suffix
 from safetensors.torch import save_file
 
@@ -90,7 +90,7 @@ from .recipe_names import recipe_owner_name
 from . import nvfp4_activation_contract as _nvfp4_activation_contract
 from .output_head import assignment_profile_pins as _bf16_passthrough_for_assignment
 from .output_head import (
-    checkpoint_config, config_declares_tied_embeddings, is_lm_head_name,
+    config_declares_tied_embeddings, is_lm_head_name,
     native_output_head_formats, output_head_aliases,
 )
 from prismaquant.source_format_contracts import PASSTHROUGH_SOURCE_REQUIREMENTS
@@ -202,8 +202,6 @@ def _activation_index_fingerprint(index, cache_dir: Path) -> dict[str, object]:
     changing the activation cache or pointing at a different cache dir
     invalidates stale layer_NNN.pt files without reading tensor bytes.
     """
-    from prismaquant.digests import DIRECT_ASCII_LAX
-
     paths = getattr(index, "_paths", {})
     rows = []
     for name, path in sorted(paths.items()):
@@ -285,10 +283,7 @@ def _production_cache_fingerprint(
     activation-scale summary so a stale export cache cannot be reused across
     production-cache changes.
     """
-    from prismaquant.digests import (
-        DIRECT_ASCII_LAX,
-        DIRECT_ASCII_LAX_DEFAULT_STR,
-    )
+    from prismaquant.digests import DIRECT_ASCII_LAX_DEFAULT_STR
 
     weights = getattr(cache, "weights", {}) or {}
     cache_dir = getattr(cache, "cache_dir", None)
@@ -1241,6 +1236,7 @@ def _pack_production_cached_2d(
     *,
     nvfp4_global_real_override: torch.Tensor | None = None,
     device: torch.device | None = None,
+    expected_shape=None,
 ) -> dict[str, torch.Tensor] | None:
     """Pack a pre-rendered production weight for export.
 
@@ -1263,7 +1259,7 @@ def _pack_production_cached_2d(
     key = _production_cache_lookup_key(linear_name, cache_fmt)
     if key is None:
         return None
-    w = cache.get(key[0], key[1])
+    w = cache.get(key[0], key[1], expected_shape=expected_shape)
     if w is None:
         return None
     if (
@@ -1352,6 +1348,7 @@ def _read_cached_packed_expert(
     *,
     device: torch.device | None = None,
     cache: "ProductionWeightCache | None" = None,
+    expected_shape=None,
 ) -> torch.Tensor | None:
     """Return the GPTQ-rendered 3-D dequant ``[E, out, in]`` for a packed-MoE
     expert tensor from the production cache, or ``None`` if absent.
@@ -1375,7 +1372,7 @@ def _read_cached_packed_expert(
         cache = _PRODUCTION_WEIGHT_CACHE
     if cache is None:
         return None
-    w = cache.get(experts_param_name, str(fmt).upper())
+    w = cache.get(experts_param_name, str(fmt).upper(), expected_shape=expected_shape)
     if w is None:
         return None
     target_device = device or torch.device("cpu")
@@ -2393,6 +2390,7 @@ def materialize_tensors_streaming(
         elif fmt != "BF16":
             compressed = _pack_production_cached_2d(
                 key, fmt, nvfp4_global_real_override=None, device=device,
+                expected_shape=param.shape,
             )
             if compressed is None:
                 compressed = _native_render_codec.quantize_2d(
@@ -2412,9 +2410,14 @@ def materialize_tensors_streaming(
         hist[("head", fmt)] += 1
 
     if layer_range is None:
-        tied = config_declares_tied_embeddings(checkpoint_config(model_path))
+        tied = config_declares_tied_embeddings(getattr(model, "config", None))
         for name, (key, fmt) in resident_linears.items():
-            if tied and fmt == "BF16" and is_lm_head_name(key, profile):
+            if (tied and fmt == "BF16" and is_lm_head_name(key, profile)
+                    and f"{name}.weight" not in out):
+                embedding = model.get_input_embeddings()
+                if not any(f"{owner}.weight" in out for owner, module in model.named_modules()
+                           if module is embedding):
+                    raise ValueError(f"Tied output head {name} did not emit its input embedding weight")
                 continue
             suffixes = ["weight_packed" if fmt in {"NVFP4", "MXFP4"} else "weight"]
             if fmt != "BF16":
@@ -2592,6 +2595,7 @@ def materialize_tensors_streaming(
                 recipe_fmt if recipe_fmt is not None else fmt,
                 nvfp4_global_real_override=override,
                 device=device,
+                expected_shape=mod.weight.shape,
             )
             if cached_compressed is not None:
                 for suffix, t in cached_compressed.items():
@@ -3098,6 +3102,7 @@ def _materialize_tensors_inmemory(
             fmt,
             nvfp4_global_real_override=joint,
             device=mod.weight.device,
+            expected_shape=mod.weight.shape,
         )
         if compressed is None and _PRODUCTION_WEIGHT_CACHE is not None:
             raise RuntimeError(
@@ -3187,7 +3192,8 @@ def _materialize_tensors_inmemory(
             if not is_bf16:
                 if not _ALLOW_PACKED_EXPERT_RTN:
                     cached_3d = _read_cached_packed_expert(
-                        full_name, fmt, cache=active_cache)
+                        full_name, fmt, cache=active_cache,
+                        expected_shape=packed_param_src.shape)
                 if cached_3d is None:
                     if _INLINE_EXPERT_GPTQ and not _ALLOW_PACKED_EXPERT_RTN:
                         raise RuntimeError(
@@ -4154,7 +4160,8 @@ def _export_resume_fingerprint(
     from prismaquant.streamed_model_identity import build_source_checkpoint_identity
 
     fp_state = _render_lever_provenance()
-    fp_state["layer_payload"] = "tensors_hist_do_no_harm_source_precision_v2"
+    fp_state["layer_payload"] = "tensors_hist_do_no_harm_source_precision_v3"
+    fp_state["input_global_scales_sha256"] = DIRECT_ASCII_LAX.sha256(_INPUT_GLOBAL_SCALES or {})
     fp_state["assignment_hash"] = DIRECT_ASCII_SPACED_LAX.sha256(assignment)[:16]
     fp_state["source_identity"] = build_source_checkpoint_identity(
         model_path,
@@ -4177,6 +4184,7 @@ _EXPORT_RESUME_REQUIRED_KEYS = (
     "requested_dtype",
     "declared_buffer_dtypes",
     "assignment_hash",
+    "input_global_scales_sha256",
 )
 
 
@@ -4693,7 +4701,10 @@ def _main_impl(argv: Sequence[str] | None = None):
     multimodal = profile.requires_multimodal_skeleton()
     model = _native_export_skeleton(args.model, multimodal=multimodal)
     assignment = _canonicalize_assignment(raw_recipe, profile)
-    structural_passthrough = assignment_structure(args.model, model, profile, assignment) - output_head_aliases(profile)
+    sidecar_shapes = {}
+    structural_passthrough = assignment_structure(
+        args.model, model, profile, assignment, sidecar_shapes=sidecar_shapes,
+    ) - output_head_aliases(profile)
     bf16_passthrough = {recipe_owner_name(name, profile)
                         for name in _bf16_passthrough_for_assignment(args.ignore, profile, _allocator_meta)}
     head_key = _native_head_key(assignment, profile)
@@ -4742,6 +4753,7 @@ def _main_impl(argv: Sequence[str] | None = None):
             production_cache,
             expected_keys,
         )
+        production_cache.require_assignment_shapes(assignment, sidecar_shapes)
         print(
             "[export-stream] production-weight-cache direct path: "
             f"{len(expected_keys)} entries, "
@@ -4990,7 +5002,7 @@ def _main_impl(argv: Sequence[str] | None = None):
         # the explicit uniform control. Emit both through the same codec;
         # the profile owns which source namespaces contain visual Linears.
         src_extra = _apply_visual_recipe_quant(
-            src_extra, assignment, profile=profile, device=device)
+            src_extra, assignment, profile=profile, device=device, sidecar_shapes=sidecar_shapes)
 
         writer.add_tensors(mtp_tensors)
         writer.add_tensors(src_extra)
@@ -5445,6 +5457,7 @@ def _apply_visual_recipe_quant(
     *,
     profile: "ModelProfile | None" = None,
     device: torch.device = torch.device("cpu"),
+    sidecar_shapes=None,
 ) -> dict[str, torch.Tensor]:
     """Rewrite visual-encoder `.weight` entries in `src_extra` under the
     recipe's per-Linear format assignment.
@@ -5474,22 +5487,29 @@ def _apply_visual_recipe_quant(
             out[key] = tensor
             continue
         base = key[:-len(".weight")]
-        fmt = assignment.get(recipe_owner_name(base, profile), assignment.get(base))
+        owner = recipe_owner_name(base, profile)
+        fmt = assignment.get(owner, assignment.get(base))
         if fmt is not None:
             fmt = _native_render_codec.canonical_export_format(fmt)
         if fmt is None or fmt == "BF16":
             out[key] = tensor
             continue
-        weight = tensor.to(device=device, dtype=torch.float32)
+        compressed = _pack_production_cached_2d(
+            owner, fmt, device=device,
+            expected_shape=(sidecar_shapes or {}).get(owner, tensor.shape),
+        )
+        if compressed is None and _PRODUCTION_WEIGHT_CACHE is not None:
+            raise RuntimeError(f"Visual Linear {owner} @ {fmt} has no production-cache render")
         try:
-            compressed = _native_render_codec.quantize_2d(
-                weight, fmt,
-                nvfp4_global_real_override=None,
-                linear_name=base,
-                cached_activations=(_CACHED_ACTIVATIONS.get(base) if _CACHED_ACTIVATIONS is not None else None),
-                input_global_scale_override=_native_render_codec.resolve_nvfp4_input_global_scale(target=base, calibrated_scales=_INPUT_GLOBAL_SCALES),
-                levers=_export_render_options(),
-            )
+            if compressed is None:
+                compressed = _native_render_codec.quantize_2d(
+                    tensor.to(device=device, dtype=torch.float32), fmt,
+                    nvfp4_global_real_override=None,
+                    linear_name=base,
+                    cached_activations=(_CACHED_ACTIVATIONS.get(base) if _CACHED_ACTIVATIONS is not None else None),
+                    input_global_scale_override=_native_render_codec.resolve_nvfp4_input_global_scale(target=base, calibrated_scales=_INPUT_GLOBAL_SCALES),
+                    levers=_export_render_options(),
+                )
         except Exception as e:
             raise RuntimeError(
                 f"[export-stream] visual quant failed for {base} ({fmt}); "

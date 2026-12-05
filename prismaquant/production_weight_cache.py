@@ -1182,6 +1182,8 @@ class ProductionWeightCache:
     def assignment_file_paths(
         self,
         assignment: Mapping[str, str],
+        *,
+        include_packed_experts: bool = False,
     ) -> tuple[list[Path], list[tuple[str, str]], list[tuple[str, str]]]:
         """Return disk files backing an assignment without loading tensors.
 
@@ -1190,7 +1192,7 @@ class ProductionWeightCache:
         same cache key resolution as ``prefetch_assignment`` but intentionally
         does not call ``torch.load`` or create another rendered-weight cache.
         """
-        keys, missing = self.assignment_keys(assignment)
+        keys, missing = self.assignment_keys(assignment, include_packed_experts=include_packed_experts)
         paths: list[Path] = []
         in_memory: list[tuple[str, str]] = []
         seen_paths: set[Path] = set()
@@ -1778,10 +1780,16 @@ class ProductionWeightCache:
             self.file_load_receipt(key, loaded)
         return loaded
 
-    def get(self, name: str, fmt: str, *, resident_only=False) -> torch.Tensor | None:
+    def get(self, name: str, fmt: str, *, resident_only=False, expected_shape=None) -> torch.Tensor | None:
         key = self.resolve_key(name, fmt)
         if key is not None:
-            return self._resolve_to_tensor(key, resident_only=resident_only)
+            tensor = self._resolve_to_tensor(key, resident_only=resident_only)
+            if tensor is not None and expected_shape is not None and tensor.shape != expected_shape:
+                raise ValueError(
+                    f"Production cache render shape mismatch for {name}@{fmt}: "
+                    f"{tuple(tensor.shape)} != {tuple(expected_shape)}"
+                )
+            return tensor
         if resident_only:
             raise RuntimeError(f'PWC missing cache entry: {name}@{fmt}')
         return None
@@ -1789,6 +1797,12 @@ class ProductionWeightCache:
     def get_resident(self, name: str, fmt: str) -> torch.Tensor:
         """Return a resident tensor with CB/receipt guards; never load a file."""
         return self.get(name, fmt, resident_only=True)
+
+    def require_assignment_shapes(self, assignment, shapes) -> None:
+        for name in sorted(assignment.keys() & shapes.keys()):
+            fmt = assignment[name]
+            if fmt != "BF16":
+                self.get(name, fmt, expected_shape=shapes[name])
 
     def relocate(self, new_cache_dir: str | Path) -> None:
         """Point the cache at a new on-disk directory of .pt shards.

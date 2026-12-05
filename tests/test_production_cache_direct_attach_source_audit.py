@@ -41,7 +41,10 @@ def _build(directory, model_dir, assignment, dtype):
     def load_model(path, **kwargs):
         model = _TinyChain().eval()
         model.load_state_dict(load_file(str(Path(path) / "model.safetensors")), assign=True)
-        return model.to(dtype=kwargs["torch_dtype"])
+        assert kwargs["output_loading_info"] is True
+        return model.to(dtype=kwargs["torch_dtype"]), {
+            "missing_keys": [], "mismatched_keys": [], "error_msgs": [],
+        }
 
     output = directory / "cache.pkl"
     with pytest.MonkeyPatch.context() as patch:

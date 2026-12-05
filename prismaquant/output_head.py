@@ -79,13 +79,20 @@ def remaining_profile_pins(profile, *, allow_pinned=None) -> tuple[str, ...]:
 
 def assignment_profile_pins(explicit_ignore, profile, allocator_meta, *, allow_pinned=None) -> set[str]:
     """Read profile pins and the historical recipe's output head policy."""
+    meta = allocator_meta or {}
+    if "profile_pins" in meta:
+        pins = meta["profile_pins"]
+        if not isinstance(pins, list) or any(not isinstance(pin, str) or not pin for pin in pins):
+            raise ValueError("Recipe profile_pins must contain nonempty strings")
+        if explicit_ignore is not None and set(explicit_ignore) != set(pins):
+            raise ValueError("Explicit ignore differs from the measured profile pins")
+        return set(pins)
     if explicit_ignore is not None:
         return set(explicit_ignore)
     if profile is None:
         return set()
     if allow_pinned is not None:
         return set(remaining_profile_pins(profile, allow_pinned=allow_pinned))
-    meta = allocator_meta or {}
     mode = str(meta.get("lm_head_mode") or "")
     fmt = str(meta.get("lm_head_format") or "BF16").strip().upper()
     lift_head = mode == "dp" or (mode == "fixed" and fmt != "BF16")

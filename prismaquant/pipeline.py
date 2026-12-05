@@ -490,7 +490,7 @@ def assignment_kl_measurement(
     record_path: str | Path, assignment_path: str | Path, document: Mapping[str, Any],
     *, draw_digest: str | None, cache_path: str | Path, record: bool = False,
 ) -> tuple[float, float] | None:
-    """Read only a measurement bound to these assignment, draw and result bytes."""
+    """Read a measurement bound to the current assignment, draw, and render cache."""
     path = Path(record_path)
     if not path.is_file():
         return None
@@ -504,34 +504,45 @@ def assignment_kl_measurement(
     measured_draw = calibration.get("calib_hash")
     if calibration.get("kl_scope") != "full_sequence" or not measured_draw:
         return None
-    if record and draw_digest is None:
-        draw_digest = measured_draw
     if measured_draw != draw_digest:
         return None
 
     from prismaquant.footprint import assignment_serialization_sha256
-    from prismaquant.layer_config import canonicalize_assignment, layer_config_metadata
+    from prismaquant.file_identity import file_stat_signature
+    from prismaquant.layer_config import canonicalize_assignment, layer_config_entries, layer_config_metadata
     from prismaquant.model_profiles import profile_from_config
     from prismaquant.output_head import assignment_profile_pins, checkpoint_config
     from prismaquant.recipe_names import recipe_owner_name
-    from prismaquant.schemas import validate_layer_config_payload
 
     assignment_bytes = Path(assignment_path).read_bytes()
     assignment_payload = json.loads(assignment_bytes)
-    validate_layer_config_payload(assignment_payload, str(assignment_path))
+    entries = layer_config_entries(assignment_payload, where=str(assignment_path))
     results = payload.get("results", [])
-    if not isinstance(results, list):
+    cache_receipt = payload.get("production_cache")
+    if not isinstance(results, list) or not isinstance(cache_receipt, Mapping):
+        return None
+    cache_sha256 = file_sha256hex(cache_path)
+    if cache_receipt.get("sha256") != cache_sha256:
+        return None
+    backing_files = cache_receipt.get("backing_files")
+    if not isinstance(backing_files, Mapping) or any(
+        list(file_stat_signature(Path(name).stat())) != identity for name, identity in backing_files.items()
+    ):
         return None
     projection, missing = _stage_request_projection("assignment-kl", document, overrides={
         "ASSIGNMENT_DIGEST": bytes_sha256hex(assignment_bytes),
         "DRAW_DIGEST": draw_digest,
         "MEASUREMENT_DIGEST": bytes_sha256hex(record_bytes),
-        "MEASUREMENT_CACHE_DIGEST": file_sha256hex(cache_path),
+        "MEASUREMENT_CACHE_DIGEST": cache_sha256,
     })
     if missing:
         raise ValueError(f"assignment KL binding lacks settings: {missing}")
-    profile = profile_from_config(checkpoint_config(projection["MODEL_PATH"]))
-    assignment_digest = assignment_serialization_sha256(canonicalize_assignment(assignment_payload, profile))
+    measured_model = payload.get("model")
+    model = Path(projection["MODEL_PATH"]).resolve()
+    if not isinstance(measured_model, str) or Path(measured_model).resolve() != model:
+        return None
+    profile = profile_from_config(checkpoint_config(model))
+    assignment_digest = assignment_serialization_sha256(canonicalize_assignment(entries, profile))
     explicit_ignore = parse_allow_pinned(projection["IGNORE"]) if "IGNORE" in projection else None
     pins = {recipe_owner_name(name, profile) for name in assignment_profile_pins(
         explicit_ignore, profile, layer_config_metadata(assignment_payload), allow_pinned=projection["ALLOW_PINNED"],
@@ -546,10 +557,14 @@ def assignment_kl_measurement(
            or not math.isfinite(value) or value < 0 for value in (kl, stderr)):
         return None
     manifest = Path(str(path) + ".settings.json")
+    previous = _load_stage_manifest(manifest).get("stages", {}).get("assignment-kl") if manifest.is_file() else None
     if record:
-        _record_stage_settings(manifest, "assignment-kl", projection)
-    elif (not manifest.is_file()
-          or _load_stage_manifest(manifest).get("stages", {}).get("assignment-kl") != projection):
+        if previous and previous.get("MEASUREMENT_DIGEST") == projection["MEASUREMENT_DIGEST"]:
+            if previous != projection:
+                return None
+        else:
+            _record_stage_settings(manifest, "assignment-kl", projection)
+    elif previous != projection:
         return None
     return float(kl), float(stderr)
 

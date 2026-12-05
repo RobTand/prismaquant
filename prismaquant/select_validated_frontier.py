@@ -1545,7 +1545,12 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
     resolved_payload = selected.get("resolved_assignment_payload")
     served = PACT_V2_RECEIPT_PIN in selected
     selected_payload = dict(resolved_payload) if isinstance(resolved_payload, Mapping) else source_cache[selected["path"]]
-    assignment = _assignment_from_payload(selected_payload, where=selected["path"], flat=served)
+    input_assignment = _assignment_from_payload(selected_payload, where=selected["path"], flat=served)
+    effective = selected_payload.get("effective_assignment") if resolved_payload and not served else None
+    assignment = input_assignment if effective is None else _assignment_from_payload(effective, where=selected["path"], flat=True)
+    if (assignment.keys() != input_assignment.keys()
+            or any(fmt not in ("BF16", input_assignment[name]) for name, fmt in assignment.items())):
+        raise ValueError("Measured effective assignment differs from its input beyond passthroughs")
     # A rate-axis pick (#117) is a candidate until a byte-matched uniform arm
     # corroborates it. The validated frontier re-ranks the allocator's own
     # Pareto rows and carries no uniform arm, so no input to this stage can
@@ -1617,6 +1622,7 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
     carried.pop("whole_artifact_budget", None)
     carried.pop("quantizable_population", None)
     carried.pop("assignment_sha256", None)
+    carried.pop("profile_pins", None)
     carried.pop("selected_achieved_bits_scope", None)
     carried.pop("selected_bpp_quantizable_params", None)
     population = None if served else (resolved_payload or selected).get("quantizable_population")
@@ -1635,6 +1641,8 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
             carried["uniform_control"] = uniform_control_status
     selected_scope = selected.get("bpp_scope")
     if not served:
+        if resolved_payload and "profile_pins" in resolved_payload:
+            carried["profile_pins"] = resolved_payload["profile_pins"]
         carried["selected_by"] = f"validated_frontier:{args.mode}"
         carried["selected_label"] = selected.get("label")
         carried["selected_achieved_bits"] = selected.get("bpp")

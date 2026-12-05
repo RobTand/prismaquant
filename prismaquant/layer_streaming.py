@@ -1629,6 +1629,7 @@ def fill_packed_experts_from_source(
     profile=None,
     *,
     progress: bool = False,
+    missing: set[str] | None = None,
 ) -> int:
     """Fill zero-initialized packed-expert params from the source per-expert
     safetensors.
@@ -1698,9 +1699,9 @@ def fill_packed_experts_from_source(
     for qname, mod in model.named_modules():
         if not _is_packed_experts_module(mod, prof):
             continue
-        # Skip when already populated — never disturb a correct load.
         live_params = {
             pn: getattr(mod, pn) for pn in packed_names if hasattr(mod, pn)
+            and (missing is None or f"{qname}.{pn}" in missing)
         }
         if not live_params:
             continue
@@ -1708,7 +1709,7 @@ def fill_packed_experts_from_source(
         p0 = live_params[any_pname]
         if p0.is_meta:
             continue
-        if float(p0.detach().abs().max().item()) > 0.0:
+        if missing is None and float(p0.detach().abs().max().item()) > 0.0:
             continue  # already loaded non-zero
 
         # Source prefix for this module's per-expert tensors.
@@ -1748,6 +1749,8 @@ def fill_packed_experts_from_source(
                 continue
             with torch.no_grad():
                 p.data.copy_(t.to(device=p.device, dtype=p.dtype))
+            if missing is not None:
+                missing.remove(f"{qname}.{pn}")
             filled += 1
         del out
     if progress and filled:

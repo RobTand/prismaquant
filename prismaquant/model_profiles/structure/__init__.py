@@ -967,10 +967,6 @@ def structural_passthrough_tensors(model: nn.Module, profile) -> set[str]:
     return names
 
 
-def structural_passthrough_recipe_names(model: nn.Module, profile) -> set[str]:
-    return {recipe_owner_name(name, profile) for name in structural_passthrough_tensors(model, profile)}
-
-
 def recipe_keeps_source(name, profile, *, structural_passthrough=(), pins=None) -> bool:
     if structural_passthrough and recipe_owner_name(name, profile) in structural_passthrough:
         return True

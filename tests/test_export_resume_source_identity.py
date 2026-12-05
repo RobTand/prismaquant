@@ -250,6 +250,14 @@ def test_fingerprint_binds_requested_dtype(unchanged_source):
             != _fingerprint(unchanged_source, dtype=torch.float16)["requested_dtype"])
 
 
+def test_changed_input_global_scale_refuses_replay(warm_export, monkeypatch):
+    run, _, cache, _ = warm_export
+    monkeypatch.setattr(export, "_INPUT_GLOBAL_SCALES", {"model.layers.0.proj": 3.0})
+    replays = []
+    run(cache, replay_log=replays)
+    assert replays == []
+
+
 def test_fingerprint_binds_declared_buffer_dtypes(unchanged_source):
     narrowed = _fingerprint(
         unchanged_source,

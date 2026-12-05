@@ -674,6 +674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "key_mapping": staged_causal_lm_key_mapping(args.model, staged),
             "trust_remote_code": True,
             "local_files_only": local_only,
+            "output_loading_info": True,
         }
         if device.type == "cuda":
             load_kwargs["device_map"] = "cuda"
@@ -690,16 +691,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             try:
-                model = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
+                model, loading = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
             except ValueError as exc:
                 if "requires `accelerate`" not in str(exc) and "requires accelerate" not in str(exc):
                     raise
                 load_kwargs.pop("device_map", None)
-                model = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
+                model, loading = AutoModelForCausalLM.from_pretrained(staged, **load_kwargs)
                 model.to(device)
             if device.type != "cuda":
                 model.to(device)
-        model.eval()
         profile = detect_profile_with_warning(
             args.model,
             entrypoint="build-prod-cache",
@@ -712,7 +712,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         # No-op when experts already loaded correctly.
         from .layer_streaming import fill_packed_experts_from_source
         if not native_source:
-            fill_packed_experts_from_source(model, args.model, profile, progress=True)
+            from .source_load_contract import require_complete_pretrained_load
+
+            missing = set(loading["missing_keys"])
+            fill_packed_experts_from_source(model, args.model, profile, progress=True, missing=missing)
+            require_complete_pretrained_load(dict(loading, missing_keys=missing), where="Production cache")
+        model.eval()
         from .streaming_production_cache import _skip_dense_qname
 
         qnames: list[str] = []

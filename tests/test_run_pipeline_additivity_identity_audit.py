@@ -44,9 +44,13 @@ from pathlib import Path
 args = sys.argv[1:]
 from prismaquant.layer_config import load_assignment
 from prismaquant.footprint import assignment_serialization_sha256
+from prismaquant.digests import file_sha256hex
 import os
 assignment = load_assignment(args[args.index("--base-assignment") + 1])
 Path(args[args.index("--output") + 1]).write_text(json.dumps({
+    "model": args[args.index("--model") + 1],
+    "production_cache": {"sha256": file_sha256hex(args[args.index("--production-weight-cache") + 1]),
+                         "backing_files": {}},
     "calibration": {"calib_hash": os.environ["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
     "results": [{"label": "selected", "kl_mean": 0.75, "kl_stderr": 0.02, "profile_pins": [],
                  "assignment_sha256": assignment_serialization_sha256(assignment)}]
@@ -169,6 +173,9 @@ def test_bound_assignment_and_draw_reuses_measurement(tmp_path, record_name):
     assignment = tmp_path / "artifacts/layer_config.json"
     record = tmp_path / "artifacts" / record_name
     record.write_text(json.dumps({
+        "model": values["MODEL_PATH"],
+        "production_cache": {"sha256": file_sha256hex(values["PRODUCTION_RENDER_COST_CACHE_PATH"]),
+                             "backing_files": {}},
         "calibration": {"calib_hash": values["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
         "results": [{"label": "selected", "kl_mean": 0.125, "kl_stderr": 0.01, "profile_pins": [],
                      "assignment_sha256": assignment_serialization_sha256({"q": "FP8_DYNAMIC"})}],
@@ -190,15 +197,22 @@ def test_bound_assignment_and_draw_reuses_measurement(tmp_path, record_name):
     assert result.stdout.endswith("AUDIT_RESULT=0.125")
 
 
-@pytest.mark.parametrize("drift", ["assignment_bytes", "draw", "result_bytes", "cache", "render", "pins"])
+@pytest.mark.parametrize("drift", ["assignment_bytes", "draw", "result_bytes", "cache", "backing", "render", "pins"])
 def test_bound_record_rejects_changed_inputs(tmp_path, drift):
     from prismaquant import pipeline
+    from prismaquant.digests import file_sha256hex
+    from prismaquant.file_identity import file_stat_signature
     from prismaquant.footprint import assignment_serialization_sha256
 
     values, settings = measurement_environment(tmp_path)
     assignment = tmp_path / "artifacts/layer_config.json"
     record = tmp_path / "artifacts/aura_additivity_kl.json"
+    backing = tmp_path / "render.pt"
+    backing.write_bytes(b"measured")
     record.write_text(json.dumps({
+        "model": values["MODEL_PATH"],
+        "production_cache": {"sha256": file_sha256hex(values["PRODUCTION_RENDER_COST_CACHE_PATH"]),
+                             "backing_files": {str(backing): file_stat_signature(backing.stat())}},
         "calibration": {"calib_hash": values["AUDIT_DRAW_HASH"], "kl_scope": "full_sequence"},
         "results": [{"label": "selected", "kl_mean": 0.125, "kl_stderr": 0.01, "profile_pins": [],
                      "assignment_sha256": assignment_serialization_sha256({"q": "FP8_DYNAMIC"})}],
@@ -214,10 +228,16 @@ def test_bound_record_rejects_changed_inputs(tmp_path, drift):
         record.write_text(record.read_text() + "\n")
     elif drift == "cache":
         Path(values["PRODUCTION_RENDER_COST_CACHE_PATH"]).write_bytes(b"new-cache")
+    elif drift == "backing":
+        replacement = tmp_path / "replacement.pt"
+        replacement.write_bytes(b"replaced")
+        replacement.replace(backing)
     else:
         settings["ALLOW_PINNED" if drift == "pins" else "PRISMAQUANT_GPTQ_DAMP"] = "changed"
         document = pipeline.stage_settings_document(settings)
     assert pipeline.assignment_kl_measurement(record, assignment, document, **kwargs) is None
+    if drift != "result_bytes":
+        assert pipeline.assignment_kl_measurement(record, assignment, document, record=True, **kwargs) is None
 
 
 @pytest.fixture

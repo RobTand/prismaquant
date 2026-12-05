@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from .model_profiles.structure import structural_passthrough_recipe_names
+from .model_profiles.structure import structural_passthrough_tensors
 from .recipe_names import recipe_owner_name
 
 try:
@@ -36,29 +36,34 @@ def visual_recipe_prefixes(profile) -> tuple[str, ...]:
                  for prefix in (root, root.removeprefix("model.")))
 
 
-def assignment_structure(model_path, model, profile, assignment_names=None) -> set[str]:
+def assignment_structure(model_path, model, profile, assignment_names=None, *, sidecar_shapes=None) -> set[str]:
     """Classify structural owners on the body, visual, and MTP skeletons."""
-    structural = structural_passthrough_recipe_names(model, profile)
-    visual_prefixes = visual_recipe_prefixes(profile)
-    visual = {name for name in assignment_names or () if name.startswith(visual_prefixes)}
-    mtp = {name for name in assignment_names or () if name.startswith("mtp.")}
-    resident_prefixes = tuple(recipe_owner_name(prefix.rstrip("."), profile)
-                              for prefix in profile.head_resident_extra_prefixes(model))
-    resident_children = tuple(root + "." for root in resident_prefixes)
-    resident = {name for name in assignment_names or ()
-                if name in resident_prefixes or name.startswith(resident_children)}
+    structural = set()
 
-    def classify(skeleton, assigned):
-        names = structural_passthrough_recipe_names(skeleton, profile)
-        modules = {recipe_owner_name(name, profile) for name, module in skeleton.named_modules()
-                   if isinstance(module, nn.Linear)}
-        missing = assigned - names - modules
+    def under(prefixes):
+        roots = {prefix.rstrip(".") for prefix in prefixes}
+        return {name for name in assignment_names or ()
+                if name in roots or name.startswith(prefixes)}
+
+    def classify(skeleton, assigned, *, sidecar=False):
+        tensors = structural_passthrough_tensors(skeleton, profile)
+        fixed = {recipe_owner_name(name, profile) for name in tensors}
+        shapes = {owner: tuple(param.shape)
+                  for name, param in skeleton.named_parameters(remove_duplicate=False)
+                  if name not in tensors and (owner := recipe_owner_name(name, profile)) in assigned}
+        missing = assigned - fixed - shapes.keys()
         if missing:
             raise ValueError(f"assigned auxiliary projection absent from model skeleton: {sorted(missing)}")
-        structural.update(names)
+        structural.update(fixed)
+        if sidecar and sidecar_shapes is not None:
+            sidecar_shapes.update(shapes)
 
-    if resident:
-        classify(model, resident)
+    resident = tuple(recipe_owner_name(prefix.rstrip("."), profile) + "."
+                     for prefix in profile.head_resident_extra_prefixes(model))
+    classify(model, under(resident))
+    visual_prefixes = visual_recipe_prefixes(profile)
+    visual = under(visual_prefixes)
+    mtp = under(("mtp.",))
     classify_mtp = profile.has_mtp() and (mtp or assignment_names is None)
     if mtp and not classify_mtp:
         raise ValueError(f"assigned auxiliary projection absent from model profile: {sorted(mtp)}")
@@ -68,10 +73,10 @@ def assignment_structure(model_path, model, profile, assignment_names=None) -> s
             has_visual = any(name.startswith(visual_prefixes) for name, _ in model.named_modules())
             visual_model = model if has_visual else build_streaming_skeleton(
                 config, multimodal=True, log_prefix="[assignment-structure]")
-            classify(visual_model, visual)
+            classify(visual_model, visual, sidecar=True)
         if classify_mtp:
             with torch.device("meta"):
-                classify(build_mtp_wrapper(config, profile), mtp)
+                classify(build_mtp_wrapper(config, profile), mtp, sidecar=True)
     return structural
 
 
