@@ -86,11 +86,13 @@ def _nonbf16_assignment(render_assignment: Mapping[str, str]) -> dict[str, str]:
 
 
 def _skip_dense_qname(qname: str, profile, skip_tokens: Sequence[str] | None) -> bool:
-    if skip_tokens is None:
-        return profile is not None and profile.is_pinned_name(qname)
-    parts = qname.split(".")
-    return any(token in parts or qname.endswith("." + token) or qname == token
-               for token in skip_tokens)
+    if profile is None:
+        return any(token in qname.split(".") or qname.endswith("." + token) or qname == token
+                   for token in skip_tokens or ())
+    if profile.is_pinned_name(qname, pins=skip_tokens):
+        return True
+    parts = set(qname.split(".")) | set(profile.live_to_recipe_name(qname).split("."))
+    return not parts.isdisjoint(skip_tokens or ())
 
 
 def _eligible_dense_qname_modules(
