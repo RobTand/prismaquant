@@ -54,9 +54,10 @@ runs. Each selected Bazel test needs its own fresh execution and a passing
 summary. Test shards set `--noremote_accept_cached` and `--nouse_action_cache`,
 so neither the remote cache nor a recycled runner's local action cache can
 serve a test. Neither flag changes the action digest, so the fresh result fills
-the remote cache entry that the queue gate reads. Each selected build target must build. The hosted lane must pass
-with the exact file assignment. If a run does not finish, or the command is
-interrupted, the command cancels its unfinished BuildBuddy runs.
+the remote cache entry that the queue gate reads. Each selected build target
+must build. The hosted lane must pass with the exact file assignment. If a run
+does not finish, or the command is interrupted, the command cancels its
+unfinished BuildBuddy runs.
 
 The command writes `receipt.json`, the planner output, and the run logs. Use
 `--output` to name a new output directory. The default directory is under

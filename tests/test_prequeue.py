@@ -129,7 +129,7 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
         # A recycled runner's local action cache must not stand in for that execution (#5856).
         assert {'--noremote_accept_cached', '--nouse_action_cache', *gate_test_flags} <= set(test[1])
         assert '--nocache_test_results' not in test[1]
-        assert build[0] == 'build' and build[1][-1] == library
+        assert build[0] == 'build' and build[1][-1] == library and '--nouse_action_cache' not in build[1]
         assert json.loads(exception[1][-1]) == assignment
 
 
