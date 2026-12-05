@@ -119,7 +119,6 @@
   },
   "passthrough_prefixes": ["model.visual.", "mtp."],
   "pinned_names": [
-    "lm_head",
     "mlp.shared_expert_gate",
     "self_attn.indexer.index_qk_proj",
     "attn_hyper_connection.input_mix_weight_down",

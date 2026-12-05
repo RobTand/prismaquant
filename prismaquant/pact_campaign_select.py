@@ -6,9 +6,9 @@ from pathlib import Path
 from statistics import mean, stdev
 
 from .commingling_receipt import ComminglingScope
-from .digests import DIRECT_ASCII_STRICT as codec
+from .digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_STRICT as codec
 from .footprint import assignment_serialization_sha256
-from .pact_v2_promotion import admit_served_pact_v2_proposal, build_validated_frontier_row
+from .pact_v2_promotion import PACT_V2_PAYLOAD_BPP_SCOPE, admit_served_pact_v2_proposal, build_validated_frontier_row
 from .select_validated_frontier import main as select_frontier, parse_tail_eta
 
 
@@ -30,7 +30,7 @@ def uniform_control_standing(served_formats, allowed_formats, *, historical, nam
 
 def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     from .kl_measurement import summarize_per_sequence_kl
-    from .pact_campaign_io import campaign_label, pin, read_pin, require, write
+    from .pact_campaign_io import campaign_json, campaign_label, pin, read_pin, require, write
 
     from .pact_campaign_io import recorded_wave2c, require_spark_host
     if spec.get("fill_control") is not None:
@@ -63,6 +63,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     roles = {unit: op.structure for op in scope.operators.values() for module in op.modules
              if module in priced["members"] for unit in priced["members"][module]}
     rows, arms = {}, {}
+    controls = []
     promoted = 0
     for ref in spec["arms"]:
         arm = read_pin(base, ref)
@@ -111,6 +112,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 f"{name}: quantizable bits-per-parameter basis differs")
         row = {"label": name, "bpp": artifact["payload_bpp"], "kl": metrics["kl_mean"],
                **{key: metrics[key] for key in ("kl_stderr", "kl_max", "kl_p95", "kl_p99", "ppl")}}
+        if not historical:
+            row["quantizable_params"] = artifact["quantizable_params"]
         if "plan_inputs" in priced["inputs"]:
             measured = read_pin(arm_dir, arm["assignment"])
             require(measured.keys() == roles.keys() and artifact["assignment_sha256"] == codec.sha256(measured),
@@ -179,7 +182,9 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             digest = assignment_serialization_sha256(assignment)
             require(artifact["assignment_sha256"] == codec.sha256(assignment),
                     f"{name}: control export differs")
-            rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest}
+            rows[name] = row | {"path": str(pin(arm_dir, arm["assignment"]).path), "assignment_sha256": digest,
+                                "bpp_scope": PACT_V2_PAYLOAD_BPP_SCOPE}
+            controls.append(rows[name])
             continue
         path = output / name / "admitted.json"
         path.parent.mkdir(parents=True)
@@ -190,7 +195,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             expected_exported_wire_sha256=artifact["exported_wire_sha256"], max_resident_delta_bytes=0,
             tessera_hessian=arm.get("hessian"), tessera_serving_scope=arm.get("tessera_serving_scope"))
         admitted = build_validated_frontier_row(path, label=name, expected_receipt_sha256=receipt["sha256"])
-        require(all(admitted[key] == value for key, value in row.items()), f"{name}: served metrics differ")
+        require(all(admitted.get(key) == value for key, value in row.items()), f"{name}: served metrics differ")
         rows[name] = admitted | {"path": str(path.relative_to(output))}
         promoted += 1
     require(0 < promoted < len(rows), "supply a served PACT point and a measured control")
@@ -201,12 +206,19 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     if ack := spec.get("acknowledge_outstanding_uniform_control"):
         flags += ["--acknowledge-outstanding-uniform-control", ack]
     with chdir(output):
-        if select_frontier(flags, _recorded_wave2c=historical):
+        if select_frontier(flags, _campaign_controls=controls, _recorded_wave2c=historical):
             raise ValueError("frontier selection failed")
+    summary_path = output / "selection.json"
+    if historical:
+        summary = campaign_json(summary_path.read_bytes())
+        for point in (summary["selected"], summary["practical_knee"], *summary["frontier"]):
+            for key in ("bpp_scope", "quantizable_bpp", "whole_model_disk_bpp", "whole_model_disk_bpp_reason",
+                        "whole_model_resident_bpp", "whole_model_resident_bpp_reason"):
+                point.pop(key, None)
+        summary_path.write_text(DIRECT_ASCII_INDENT2_LAX.text(summary) + "\n")
 
     if closure := spec.get("fill_control"):
         from .pact_campaign_control import fill_control
-        from .pact_campaign_io import campaign_json
 
-        selected = campaign_json((output / "selection.json").read_bytes())["selected"]["label"]
+        selected = campaign_json(summary_path.read_bytes())["selected"]["label"]
         fill_control(closure, base, output, selected, arms)

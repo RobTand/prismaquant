@@ -28,11 +28,6 @@
 # mtp.* tensors are measured in the same pass as the body and land in
 # the same probe/cost pickles. No separate MTP stages.
 #
-# LM_HEAD_FORMAT=BF16 is the historical default. A measured non-BF16 value
-# (the native production rung is FP8_E4M3) is fixed outside body bpp/DP but
-# inside exact artifact-byte accounting. ALLOW_PINNED=lm_head remains the
-# separate research mode in which the allocator chooses the head format.
-
 set -euo pipefail
 
 MODEL_PATH="$(realpath -e -- "${MODEL_PATH:?Set MODEL_PATH to the source HF model directory}")"
@@ -215,16 +210,7 @@ export FLA_CONFIG_DIR="${FLA_CONFIG_DIR:-$PIPELINE_SCRIPT_DIR/fla_configs/gb10}"
 # in-tree launch script is bit-identical.
 : "${TARGET_PROFILE:=}"
 : "${TARGET_PROFILE_DEFAULT:=vllm_packed_moe}"
-# ALLOW_PINNED forwards `allocator --allow-pinned`: comma-separated qname
-# substrings whose profile pin is lifted so the DP places them by budget-value
-# instead of force-excluding them at BF16. Empty (the default) is the historical
-# behaviour exactly. This exists because the flag was reachable only by driving
-# the allocator by hand, and a pinned lm_head is not a small rounding error on a
-# card-sized artifact: on Qwen3.8-27B its BF16 span is 2.543 GB, i.e. 20% of a
-# 13.0 GB whole-artifact budget. The allocator still enforces the flag's own
-# preconditions (a cost row and probe n_params for the name) and refuses rather
-# than silently allocating a name it cannot price; and profile pins that exist
-# for a SERVING reason are documented as not overridable there.
+# ALLOW_PINNED forwards non-head profile pin lifts to the allocator.
 : "${ALLOW_PINNED:=}"
 
 # -----------------------------------------------------------------------
@@ -452,38 +438,39 @@ PY
 # via the existing RTN math at export time.
 : "${VISUAL_FORMAT:=BF16}"
 : "${MTP_FORMAT:=BF16}"
-# Fixed output-head format. BF16 is byte-for-byte historical behavior.
-# FP8_E4M3 is the native compressed-tensors production rung validated by the
-# terminal-head experiment; unlike ALLOW_PINNED=lm_head it is auxiliary to the
-# body DP/bpp and contributes only to the exact whole-artifact byte ledger.
-: "${LM_HEAD_FORMAT:=BF16}"
+# An explicit prepriced input is immutable caller data, not a cache to rebuild.
+# Validate before probe/GPU work and keep the allocator's original input path.
+PREPRICED_COST_REPORT=""
+if [[ -n "${COST_PATH_OVERRIDE:-}" ]]; then
+  PREPRICED_COST_REPORT="${WORK_DIR}/artifacts/prepriced_cost_input.json"
+  if ! python3 -m prismaquant.prepriced_cost \
+      --path "$COST_PATH_OVERRIDE" --cost-mode "$COST_MODE" \
+      --model "$MODEL_PATH" --report "$PREPRICED_COST_REPORT"; then
+    exit 2
+  fi
+fi
 
-# Resolve the head policy once so allocator, production-cache fill, and export
-# cannot disagree about a profile pin. The Python helper also lifts every
-# source/live alias of one structural head (e.g. DeepSeek's head/lm_head pair)
-# while leaving unrelated profile pins intact.
-if ! LM_HEAD_POLICY_TEXT="$(
+if ! FORMAT_POLICY_TEXT="$(
   PQ_ALLOW_PINNED="$ALLOW_PINNED" \
-  PQ_LM_HEAD_FORMAT="$LM_HEAD_FORMAT" \
+  PQ_EXPORT_CONTAINER="$EXPORT_CONTAINER" \
   PQ_BODY_FORMATS="$FORMATS" \
-  PQ_COST_PATH_OVERRIDE="${COST_PATH_OVERRIDE:-}" \
+  PQ_PREPRICED_COST_REPORT="$PREPRICED_COST_REPORT" \
   python3 - --target-profile "${TARGET_PROFILE_RESOLVED:-}" "${TESSERA_SCOPE_ARGS[@]}" <<'PY'
 import argparse
+import json
+from pathlib import Path
 import os
 import sys
 
 from prismaquant import format_registry as fr
-from prismaquant.fixed_head import (
-    allow_pinned_lifts_lm_head,
-    remaining_profile_pins,
-)
+from prismaquant.fixed_head import remaining_profile_pins
+from prismaquant.output_head import native_output_head_formats
 from prismaquant.model_profiles import detect_profile
 from prismaquant.serving_profiles import load_serving_profile
 from prismaquant.tessera_lane import is_tessera_format_name
 from prismaquant.tessera_serving_scope import (
     add_serving_scope_arguments,
     serving_target_from_args,
-    unit_structure_from_profile,
 )
 
 profile = detect_profile(os.environ["MODEL_PATH"])
@@ -497,35 +484,6 @@ try:
 except (OSError, ValueError) as exc:
     print(f"[pipeline] ERROR: invalid Tessera serving target: {exc}", file=sys.stderr)
     raise SystemExit(2) from None
-try:
-    canonical = fr.get_format(os.environ["PQ_LM_HEAD_FORMAT"]).name
-except Exception as exc:
-    print(f"[pipeline] ERROR: invalid LM_HEAD_FORMAT: {exc}", file=sys.stderr)
-    raise SystemExit(2) from None
-head_context = None
-if target is not None and is_tessera_format_name(canonical):
-    head_context = {"lm_head": target.context(unit_structure_from_profile("lm_head", profile))}
-if not fr.format_is_producer_eligible(canonical, **(
-        {"context_by_unit": head_context} if head_context is not None else {})):
-    print(
-        f"[pipeline] ERROR: LM_HEAD_FORMAT={canonical} is reader-only and "
-        "cannot enter a new artifact.",
-        file=sys.stderr,
-    )
-    raise SystemExit(2)
-allow = os.environ.get("PQ_ALLOW_PINNED", "")
-dp_unpinned = allow_pinned_lifts_lm_head(profile, allow)
-fixed_quantized = canonical != "BF16"
-if fixed_quantized and dp_unpinned:
-    print(
-        "[pipeline] ERROR: LM_HEAD_FORMAT fixes lm_head outside the body DP, "
-        "while ALLOW_PINNED asks the DP to choose it. Drop ALLOW_PINNED for "
-        "the fixed production recipe, or leave LM_HEAD_FORMAT=BF16 for the "
-        "research/DP path.",
-        file=sys.stderr,
-    )
-    raise SystemExit(2)
-
 formats = []
 seen = set()
 for raw in os.environ["PQ_BODY_FORMATS"].split(","):
@@ -536,7 +494,7 @@ for raw in os.environ["PQ_BODY_FORMATS"].split(","):
         # This is a token, never a shape-free FormatSpec. Its cost columns and
         # per-unit admission are resolved by the allocator. The separate cost
         # override stage-graph repair is tracked in PrismaQuant #184.
-        if not os.environ.get("PQ_COST_PATH_OVERRIDE"):
+        if not os.environ["PQ_PREPRICED_COST_REPORT"]:
             print("[pipeline] ERROR: TESSERA menu token requires COST_PATH_OVERRIDE", file=sys.stderr)
             raise SystemExit(2)
         if value not in seen:
@@ -565,60 +523,47 @@ for raw in os.environ["PQ_BODY_FORMATS"].split(","):
     if fmt not in seen:
         seen.add(fmt)
         formats.append(value)
-if fixed_quantized and canonical not in seen:
-    formats.append(canonical)
+container = os.environ["PQ_EXPORT_CONTAINER"]
+head_formats = ()
+if container == "compressed-tensors" and getattr(serving_profile.export_lane, "id", None) == "compressed_tensors":
+    head_formats = native_output_head_formats(os.environ["MODEL_PATH"], profile)
+elif container == "tessera" and target is not None:
+    from prismaquant.tessera_menu import tessera_output_head_formats
 
-print(canonical)
-print("1" if fixed_quantized else "0")
-print("1" if dp_unpinned else "0")
-print("1" if fixed_quantized or dp_unpinned else "0")
+    report = os.environ["PQ_PREPRICED_COST_REPORT"]
+    tp_degree = json.loads(Path(report).read_text())["tp_degree"] if report else 1
+    head_formats = tessera_output_head_formats(
+        os.environ["MODEL_PATH"], profile, target.context("dense"), tensor_parallel=tp_degree,
+    )
 print(",".join(formats))
-if target is not None:
-    print(target.platform)
-for pin in remaining_profile_pins(
-    profile,
-    allow_pinned=allow,
-    fixed_lm_head_quantized=fixed_quantized,
-):
+print(",".join(sorted(head_formats)))
+print(target.platform if target is not None else "-")
+for pin in remaining_profile_pins(profile, allow_pinned=os.environ["PQ_ALLOW_PINNED"]):
     print(pin)
 PY
 )"; then
-  echo "[pipeline] ERROR: failed to resolve fixed/unpinned lm_head policy." >&2
+  echo "[pipeline] ERROR: failed to resolve the format menu." >&2
   exit 2
 fi
-mapfile -t LM_HEAD_POLICY_LINES <<<"$LM_HEAD_POLICY_TEXT"
-if (( ${#LM_HEAD_POLICY_LINES[@]} < 5 )); then
-  echo "[pipeline] ERROR: lm_head policy resolver returned an incomplete result." >&2
+mapfile -t FORMAT_POLICY_LINES <<<"$FORMAT_POLICY_TEXT"
+if (( ${#FORMAT_POLICY_LINES[@]} < 3 )); then
+  echo "[pipeline] ERROR: format resolver returned an incomplete result." >&2
   exit 2
 fi
-LM_HEAD_FORMAT_CANONICAL="${LM_HEAD_POLICY_LINES[0]}"
-LM_HEAD_FIXED_QUANTIZED="${LM_HEAD_POLICY_LINES[1]}"
-LM_HEAD_DP_UNPINNED="${LM_HEAD_POLICY_LINES[2]}"
-LM_HEAD_RENDER_ACTIVE="${LM_HEAD_POLICY_LINES[3]}"
-COST_FORMATS="${LM_HEAD_POLICY_LINES[4]}"
+COST_FORMATS="${FORMAT_POLICY_LINES[0]}"
+OUTPUT_HEAD_FORMATS="${FORMAT_POLICY_LINES[1]}"
 TESSERA_RESOLVED_PLATFORM=""
 TESSERA_SCOPE_RESIDENCY=""
 TESSERA_SCOPE_TARGET_PROFILE=""
 if [[ ${#TESSERA_SCOPE_ARGS[@]} -gt 0 ]]; then
-  if (( ${#LM_HEAD_POLICY_LINES[@]} < 6 )); then
-    echo "[pipeline] ERROR: scoped policy resolver omitted the resolved Tessera platform." >&2
-    exit 2
-  fi
-  TESSERA_RESOLVED_PLATFORM="${LM_HEAD_POLICY_LINES[5]}"
+  TESSERA_RESOLVED_PLATFORM="${FORMAT_POLICY_LINES[2]}"
   TESSERA_SCOPE_RESIDENCY="$TESSERA_SERVE_MODE"
   TESSERA_SCOPE_TARGET_PROFILE="$TARGET_PROFILE_RESOLVED"
-  REMAINING_PROFILE_PINS=("${LM_HEAD_POLICY_LINES[@]:6}")
-else
-  REMAINING_PROFILE_PINS=("${LM_HEAD_POLICY_LINES[@]:5}")
 fi
-
-LM_HEAD_BASE_COST_ARGS=(--no-include-lm-head)
-if [[ "$LM_HEAD_RENDER_ACTIVE" == "1" ]]; then
-  LM_HEAD_BASE_COST_ARGS=(--include-lm-head)
-fi
-LM_HEAD_AURA_ARGS=()
-if [[ "$LM_HEAD_DP_UNPINNED" == "1" ]]; then
-  LM_HEAD_AURA_ARGS=(--include-lm-head)
+REMAINING_PROFILE_PINS=("${FORMAT_POLICY_LINES[@]:3}")
+PROBE_HEAD_ARGS=(--no-include-lm-head)
+if [[ -n "$OUTPUT_HEAD_FORMATS" ]]; then
+  PROBE_HEAD_ARGS=(--include-lm-head)
 fi
 PRODUCTION_CACHE_PIN_ARGS=(--skip-qnames "${REMAINING_PROFILE_PINS[@]}")
 EXPORT_PIN_ARGS=(--ignore "${REMAINING_PROFILE_PINS[@]}")
@@ -904,18 +849,8 @@ case "$COST_MODE" in
     ;;
 esac
 
-# An explicit prepriced input is immutable caller data, not a cache to rebuild.
-# Validate before probe/GPU work and keep the allocator's original input path.
-PREPRICED_COST_REPORT=""
-if [[ -n "${COST_PATH_OVERRIDE:-}" ]]; then
-  PREPRICED_COST_REPORT="${WORK_DIR}/artifacts/prepriced_cost_input.json"
-  if ! python3 -m prismaquant.prepriced_cost \
-      --path "$COST_PATH_OVERRIDE" --cost-mode "$COST_MODE" \
-      --model "$MODEL_PATH" --report "$PREPRICED_COST_REPORT"; then
-    exit 2
-  fi
-  COST_PATH="$COST_PATH_OVERRIDE"
-fi
+[[ -z "$PREPRICED_COST_REPORT" ]] || COST_PATH="$COST_PATH_OVERRIDE"
+
 
 case "${HADAMARD_DUQUANT:-}" in
   0|false|False|FALSE|no|No|NO|"") ;;
@@ -976,7 +911,6 @@ echo "  FORMATS=$FORMATS  TARGET_BITS=$TARGET_BITS"
 echo "  TARGET_DISK_GB=${TARGET_DISK_GB:-<unset>}  EXPORT_CONTAINER=$EXPORT_CONTAINER"
 echo "  TARGET_PROFILE=${TARGET_PROFILE:-<unset, spec-resolved>} -> $TARGET_PROFILE_RESOLVED (default $TARGET_PROFILE_DEFAULT)"
 echo "  ALLOW_PINNED=${ALLOW_PINNED:-<none>}"
-echo "  LM_HEAD_FORMAT=$LM_HEAD_FORMAT -> $LM_HEAD_FORMAT_CANONICAL  fixed_quantized=$LM_HEAD_FIXED_QUANTIZED dp_unpinned=$LM_HEAD_DP_UNPINNED"
 echo "  COST_FORMATS=$COST_FORMATS  remaining_profile_pins=${REMAINING_PROFILE_PINS[*]:-<none>}"
 echo "  NSAMPLES=$NSAMPLES SEQLEN=$SEQLEN"
 echo "  PREFETCH_LOOKAHEAD=$PREFETCH_LOOKAHEAD PREFETCH_WORKERS=$PREFETCH_WORKERS"
@@ -1064,11 +998,9 @@ STAGE_SETTINGS_ENV=(
   "SEQLEN=$SEQLEN"
   "FORMATS=$FORMATS"
   "COST_FORMATS=$COST_FORMATS"
+  "OUTPUT_HEAD_FORMATS=$OUTPUT_HEAD_FORMATS"
   "TARGET_BITS=$TARGET_BITS"
   "ALLOW_PINNED=$ALLOW_PINNED"
-  "LM_HEAD_FORMAT=$LM_HEAD_FORMAT_CANONICAL"
-  "LM_HEAD_RENDER_ACTIVE=$LM_HEAD_RENDER_ACTIVE"
-  "LM_HEAD_DP_UNPINNED=$LM_HEAD_DP_UNPINNED"
   "ACTIVATION_ROWS_LIMIT=$ACTIVATION_ROWS_LIMIT"
   # Equals probe_statistics.ACT_ROW_SELECTION (test_keyed_act_rows.py).
   "ACT_ROW_SELECTION=blake2b64-fixed-key-fmix32x2-prp-global-row-v1"
@@ -1321,6 +1253,7 @@ if [[ ! -f "${PROBE_PATH}" ]]; then
     --prefetch-workers "$PREFETCH_WORKERS" \
     --prefetch-min-available-gb "$PREFETCH_MIN_AVAILABLE_GB" \
     --activation-rows-limit "$ACTIVATION_ROWS_LIMIT" \
+    "${PROBE_HEAD_ARGS[@]}" \
     2>&1 | tee "${WORK_DIR}/logs/probe.log"
 else
   echo "[pipeline] [1/4] probe.pkl exists, skipping"
@@ -1357,7 +1290,7 @@ if [[ "$BASE_COST_REUSABLE" == "0" ]]; then
     --device "$DEVICE" --dtype bf16 \
     --mode batched --chunk-size 256 \
     --skip-missing-activations \
-    "${LM_HEAD_BASE_COST_ARGS[@]}" \
+    "${PROBE_HEAD_ARGS[@]}" \
     2>&1 | tee "${WORK_DIR}/logs/cost.log"
 else
   echo "[pipeline] [2/4] baseline cost exists, skipping"
@@ -1414,7 +1347,6 @@ if [[ "$COST_MODE" == "aura" ]]; then
       --dataset "$DATASET" \
       --min-free-gib "$AURA_COST_MIN_FREE_GIB" \
       --allow-packed-expert-omission \
-      "${LM_HEAD_AURA_ARGS[@]+"${LM_HEAD_AURA_ARGS[@]}"}" \
       2>&1 | tee "${WORK_DIR}/logs/aura_cost.log"
   else
     echo "[pipeline] [2c/4] AURA cost exists, skipping"
@@ -1586,7 +1518,7 @@ python3 -m prismaquant.allocator \
   "${ALLOCATOR_SERVE_ARGS[@]+"${ALLOCATOR_SERVE_ARGS[@]}"}" \
   --pareto-targets "$PARETO_TARGETS" \
   --visual-format "$VISUAL_FORMAT" \
-  --lm-head-format "$LM_HEAD_FORMAT_CANONICAL" \
+  --export-container "$EXPORT_CONTAINER" \
   --mtp-format "$MTP_FORMAT" \
   --layer-config "${WORK_DIR}/artifacts/layer_config.json" \
   --pareto-csv "${WORK_DIR}/artifacts/pareto.csv" \
@@ -1654,6 +1586,7 @@ PY
         --disable "$PRODUCTION_CACHE_DISABLE_LEVERS" \
         --cache-dir "$PROD_CACHE_DIR" \
         --render-scope format-menu \
+        --render-layer-config "${WORK_DIR}/artifacts/layer_config.json" \
         --render-packed-experts \
         2>&1 | tee "${WORK_DIR}/logs/production_cache_frontier.log"
     else

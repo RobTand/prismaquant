@@ -12,7 +12,7 @@ from prismaquant import select_validated_frontier as selector
 from prismaquant import tessera_export_lane as exporter
 from prismaquant import validate_assignments_kl as validator
 from prismaquant.footprint import assignment_serialization_sha256
-from prismaquant.layer_config import prefill_frontier_replay_claim
+from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE, prefill_frontier_replay_claim
 from prismaquant.tessera_serving_scope import ServingTarget
 
 META = "__prismaquant__"
@@ -131,12 +131,14 @@ def test_served_metrics_reach_saturation_and_r9(tmp_path, served, replayed):
                        **{PIN: _sha(args["served_validation_receipt"].read_bytes())}, **METRICS)
     measured, = selector.measured_rows([row | {"last_token_kl": 0, "bpp": 1, "kl_max": .01}])
     assert {k: measured[k] for k in METRICS} == METRICS
-    legacy_path = tmp_path / "legacy.json"
-    legacy = {"model.legacy": "BF16"}
-    legacy_path.write_bytes(_canonical(legacy))
-    identity = dict(path=str(legacy_path), assignment_sha256=assignment_serialization_sha256(legacy))
-    rows = [row, dict(label="tail-loss", bpp=5, kl=.028, kl_max=.60, **identity),
-            dict(label="control", bpp=6.5, kl=.030, kl_stderr=.002, kl_max=.14, **identity)]
+    rows = [row]
+    for label, bpp, kl, kl_max in (("tail-loss", 5, .028, .60), ("control", 6.5, .030, .14)):
+        comparison = tmp_path / label
+        comparison.mkdir()
+        metrics = dict(payload_bpp=bpp, full_vocab_kl_mean=kl, kl_tail=receipt["kl_tail"] | {"kl_max": kl_max})
+        inputs = _write_inputs(comparison, proposal, receipt | metrics, frontier)
+        promotion.admit_served_pact_v2_proposal(**inputs)
+        rows.append(_frontier_row(inputs, label=label))
     expected = ["served", "control"]
     assert [r["label"] for r in selector.measured_frontier(rows, tail_veto="kl_max")] == expected
     selected, frontier = selector.select_frontier_point(rows, mode="saturation", tail_veto="kl_max")
@@ -237,7 +239,8 @@ def test_both_clis_keep_receipt_and_export_standing(tmp_path, served, monkeypatc
     selected = {name for name, fmt in assigned.items() if fmt != "BF16"}
     runtime_sha256 = _preflight_fixture(tmp_path, monkeypatch, assigned)
     supplied = dict(tessera_hessian={"supplied": False}, tessera_serving_scope={
-        "target": TARGET, "by_unit": {name: TARGET | {"structure": "dense"} for name in selected},
+        "target": TARGET, "tp_degree": 2,
+        "by_unit": {name: TARGET | {"structure": "dense"} for name in selected},
     })
     served[1].update(runtime_contract_sha256=runtime_sha256, export_metadata_sha256=_sha(_canonical(supplied)))
     args = _write_inputs(tmp_path, *served) | {"expected_runtime_contract_sha256": runtime_sha256}
@@ -291,7 +294,10 @@ def test_both_clis_keep_receipt_and_export_standing(tmp_path, served, monkeypatc
     ({"tessera_hessian": {"supplied": 0}}, "tessera_hessian.supplied must be a boolean"),
     ({"tessera_hessian": {"supplied": True}}, "tessera_hessian requires a bound fit capture"),
     ({"tessera_hessian": {"supplied": False, "unknown": 1}}, "tessera_hessian contains unknown fields"),
-    ({"tessera_serving_scope": {"target": TARGET, "by_unit": {}}}, "tessera_serving_scope omits a selected unit"),
+    ({"tessera_serving_scope": {"target": TARGET, "by_unit": {}, "tp_degree": 2}},
+     "tessera_serving_scope omits a selected unit"),
+    ({"tessera_serving_scope": {"target": TARGET, "by_unit": {}, "tp_degree": 4}},
+     "tessera_serving_scope TP degree differs from the served rank count"),
 ])
 def test_receipt_pin_does_not_replace_export_schema_checks(tmp_path, served, supplied, error):
     served[1]["export_metadata_sha256"] = _sha(_canonical(supplied))
@@ -299,6 +305,25 @@ def test_receipt_pin_does_not_replace_export_schema_checks(tmp_path, served, sup
     with pytest.raises(ValueError, match=error):
         promotion.admit_served_pact_v2_proposal(**args, **supplied)
     assert not args["output"].exists()
+
+
+@pytest.mark.parametrize("tp_degree", [None, 1, 2])
+def test_export_scope_rank_count_matches_served_world(tmp_path, served, tp_degree):
+    proposal, receipt, frontier = served
+    scope = {"target": TARGET, "by_unit": {
+        name: ServingTarget(**TARGET).context("dense").as_dict() for name in ASSIGNMENT
+    }}
+    if tp_degree is not None:
+        scope["tp_degree"] = tp_degree
+    receipt["export_metadata_sha256"] = _sha(_canonical({"tessera_serving_scope": scope}))
+    args = _write_inputs(tmp_path, proposal, receipt, frontier)
+    if tp_degree == 2:
+        output = promotion.admit_served_pact_v2_proposal(**args, tessera_serving_scope=scope)
+        assert json.loads(output.read_bytes())[META]["tessera_serving_scope"] == scope
+    else:
+        with pytest.raises(ValueError, match="TP degree differs from the served rank count"):
+            promotion.admit_served_pact_v2_proposal(**args, tessera_serving_scope=scope)
+        assert not args["output"].exists()
 
 
 def test_export_metadata_must_be_pinned_and_explicit(tmp_path, served):
@@ -520,7 +545,7 @@ def test_legacy_resolved_assignment_survives_source_replacement(tmp_path, served
     _, row = validator._resolved_assignment_row("legacy", str(path), {}, ())
     path.unlink()
     promotion.admit_served_pact_v2_proposal(**args)
-    row |= {"kl": .21, "bpp": 8}
+    row |= {"kl": .21, "bpp": 8, "bpp_scope": BODY_ASSIGNMENT_BPP_SCOPE}
     picked, _ = selector.select_frontier_point([row])
     assert picked["kl"] == .21 and picked["resolved_assignment_payload"]["assignment"] == legacy
     with pytest.raises(ValueError, match="payload does not match the identity"):
@@ -555,7 +580,8 @@ def test_unreadable_legacy_row_cannot_set_the_kl_budget(tmp_path):
     assignment = {"model.legacy": "BF16"}
     path.write_bytes(_canonical(assignment))
     valid = dict(path=str(path), assignment_sha256=assignment_serialization_sha256(assignment),
-                 bpp=8, kl=.1, decode_workload="B8", decode_tok_per_j=20, kl_max=.2)
+                 bpp=8, bpp_scope=BODY_ASSIGNMENT_BPP_SCOPE, kl=.1,
+                 decode_workload="B8", decode_tok_per_j=20, kl_max=.2)
     low = dict(path=str(tmp_path / "unreadable.json"), bpp=4, kl=.001, decode_workload="B8",
                decode_tok_per_j=5, kl_max=.1)
     options = dict(mode="best-tok-per-j", max_kl_delta=.01, tail_veto="kl_max")

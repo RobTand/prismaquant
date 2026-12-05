@@ -77,7 +77,7 @@ def test_full_gamut_walk_claims_each_real_visual_and_merger_operand(tmp_path, ca
         node = f'{name}.weight'
         assert result.edges_for(node), f'{node} was not used by the traced graph'
         assert result.claims[node].disposition == 'decide'
-    assert result.claims['lm_head.weight'].disposition == 'pin'
+    assert result.claims['lm_head.weight'].disposition == 'decide'
     assert result.claims['model.layers.0.mlp.up_proj.weight'].disposition == 'decide'
     if mtp:
         assert result.claims[f'{mtp}.weight'].disposition == 'exclude'
@@ -104,7 +104,7 @@ def test_default_discovery_scope_remains_the_explicit_text_artifact_control(tmp_
     assert result.ok and explicit.ok
     assert result.claims == explicit.claims
     assert result.claims[f'{visual[0]}.weight'].disposition == 'exclude'
-    assert result.claims['lm_head.weight'].disposition == 'pin'
+    assert result.claims['lm_head.weight'].disposition == 'decide'
     if mtp:
         assert result.claims[f'{mtp}.weight'].disposition == 'exclude'
 
@@ -154,7 +154,7 @@ def test_cli_records_scope_and_keeps_the_independent_gate(tmp_path, monkeypatch,
     # Legacy Qwen scope excludes the block tower, not its non-block mergers.
     # The opt-in must not quietly change that existing default control.
     expected_visual = visual if include_visual else visual[1:]
-    assert report['gate']['claims_by_disposition']['decide'] == 1 + len(expected_visual)
+    assert report['gate']['claims_by_disposition']['decide'] == 2 + len(expected_visual)
 
 
 @pytest.mark.parametrize('override', [None, 'trace override cannot admit GLM vision'])
@@ -169,7 +169,7 @@ def test_full_gamut_cli_does_not_waive_the_profile_priceability_gate(tmp_path, m
     report = json.loads(out.read_text())
     assert report['context']['claim_scope'] == 'full_gamut'
     assert report['gate']['refused'] is True
-    assert report['gate']['claims_by_disposition']['decide'] == 1 + len(visual)
+    assert report['gate']['claims_by_disposition']['decide'] == 2 + len(visual)
     assert report['gate']['refusal_kinds'] == ['decided_but_unpriced_node']
     assert {item['node'] for item in report['gate']['decided_but_unpriced_nodes']} == {
         f'{name}.weight' for name in visual}

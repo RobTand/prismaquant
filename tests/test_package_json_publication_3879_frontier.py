@@ -7,8 +7,15 @@ import pytest
 from prismaquant import select_validated_frontier as frontier
 from prismaquant.digests import DIRECT_UTF8_LAX, JsonProfile
 from prismaquant.footprint import assignment_serialization_sha256
+from prismaquant.layer_config import BODY_ASSIGNMENT_BPP_SCOPE
 
 LAYER = b'''{
+  "__prismaquant__": {
+    "selected_achieved_bits": 16.0,
+    "selected_achieved_bits_scope": "body_assignment_tensor_payload",
+    "selected_by": "validated_frontier:best-kl",
+    "selected_label": "fixture-\\u2603"
+  },
   "model.layers.0.mlp.caf\\u00e9": {
     "act_bits": 16,
     "act_data_type": "float",
@@ -162,6 +169,8 @@ RICH_SUMMARY = (
 def _with_model_bpp(snapshot):
     for indent in (b"    ", b"      "):
         field = b"\n" + indent
+        snapshot = snapshot.replace(field + b'"bpp": 16.0,', field + b'"bpp": 16.0,'
+                                    + field + b'"bpp_scope": "body_assignment_tensor_payload",')
         snapshot = snapshot.replace(field + b'"surrogate_basis":',
                                     field + b'"quantizable_bpp": 16.0,' + field + b'"surrogate_basis":')
         for last in (b'"surrogate_loss": null', b'"tolerance": 5e-05'):
@@ -209,6 +218,7 @@ def test_frontier_publication_profile_calls(
     inputs = {
         "validation.json": {"results": [{
             "label": "fixture-☃", "path": "candidate.json", "bpp": 16.0,
+            "bpp_scope": BODY_ASSIGNMENT_BPP_SCOPE,
             "last_token_kl": 0.01, "format_counts": {"BF16": 1},
             "assignment_sha256": digest, "mse": mse,
         }]},

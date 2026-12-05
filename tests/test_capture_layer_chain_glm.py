@@ -428,6 +428,9 @@ def test_chain_quantum_empty_range_scope_rules():
     assert chain.quantum_range_requires_units(full, 0, 1)
     assert chain.quantum_range_requires_units(selected, 2, 3)
     assert not chain.quantum_range_requires_units(selected, 0, 1)
+    terminal = {"unit_scope": "selected", "units": {"lm_head": [64, 64]}}
+    assert not chain.quantum_range_requires_units(terminal, 0, 1, terminal_names=("lm_head",))
+    assert chain.quantum_range_requires_units(terminal, 1, 2, terminal_names=("lm_head",), last=True)
     unparsable = {"unit_scope": "selected", "units": {"a": [4, 4]}}
     with pytest.raises(chain.CaptureChainRefused):
         chain.quantum_range_requires_units(unparsable, 0, 1)

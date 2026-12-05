@@ -574,3 +574,86 @@ def test_shared_capture_policy_refuses_other_routes_before_loading(extra, tmp_pa
     assert caught.value.code == 2
     assert '--streaming-capture-policy requires --streaming and --capture-calibration-out' in capsys.readouterr().err
     assert not (tmp_path/'cache').exists()
+
+
+@pytest.mark.parametrize("admit_head", [True, False])
+def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
+        tmp_path, monkeypatch, admit_head, legacy_capture_mechanism):
+    import json
+
+    from prismaquant import tessera_campaign as campaign
+    from prismaquant.autoscale import streamed_calibration_resources
+    from test_glm5_next_streamed_forward_parity import _build_model, _tiny_config
+
+    torch.manual_seed(5827)
+    config = _tiny_config()
+    config.text_config.hidden_size = 256
+    config.text_config.mlp_layer_types = ["dense", "dense"]
+    config.vision_config.out_hidden_size = 256
+    source = tmp_path / "source"
+    write_original_layout_checkpoint(_build_model(type(config).from_dict(config.to_dict())), source)
+    monkeypatch.setenv("PRISMAQUANT_TMPDIR", str(tmp_path / "staging"))
+    tokens = [torch.arange(257).remainder(126).add(2).reshape(1, -1)]
+    monkeypatch.setattr(campaign, "_calibration_tokens", lambda *_: (tokens, "terminal head draw"))
+    common = ["--model", str(source), "--out", str(tmp_path / "unused.pkl"),
+              "--menu-mode", "research", "--nsamples", "1", "--seqlen", "257",
+              "--max-act-rows", "7", "--attention-implementation", "eager", "--streaming",
+              "--streaming-cache-headroom-gb", "0"]
+    if admit_head:
+        common += ["--tessera-platform", "sm_121", "--tessera-residency", "resident",
+                   "--tessera-execution-mode", "eager", "--tessera-runtime-image",
+                   "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14"]
+    census, root = tmp_path / "census.json", tmp_path / "capture"
+    assert campaign.main([*common, "--cache-dir", str(tmp_path / "census-cache"),
+                          "--census-out", str(census)]) == 0
+    payload = json.loads(census.read_text())
+    counts = payload["counts"]
+    assert counts.get("lm_head") == (257 if admit_head else None)
+    resources = streamed_calibration_resources(
+        source, unit_shapes=payload["unit_shapes"], counts=counts, nsamples=1, seqlen=257,
+        max_act_rows=7, cache_slots=2, prefetch_workers=1, headroom_gb=0,
+        capture_policy="shared-inputs-bounded-v1")
+    assert resources["input_groups"].get("lm_head") == (["lm_head"] if admit_head else None)
+    assert campaign.main([*common, "--cache-dir", str(tmp_path / "capture-cache"),
+                          "--calibration-census", str(census), "--capture-calibration-out", str(root),
+                          "--streaming-capture-policy", "shared-inputs-bounded-v1"]) == 0
+    entries = json.loads((root / "capture_manifest.json").read_text())["entries"]
+    assert set(entries) == set(counts)
+    if admit_head:
+        head = torch.load(root / entries["lm_head"]["path"], weights_only=True)
+        assert head["inputs"].shape == (7, 256) and torch.count_nonzero(head["inputs"]) > 0
+        assert head["hessian"].shape == (256, 256) and head["hessian"].trace() > 0
+    import math
+    import pickle
+
+    selection = tmp_path / "head-selection.json"
+    selection.write_text(json.dumps(dict(
+        schema=campaign_selection.UNITS_SCHEMA, model=str(source), layer_stride=1,
+        groups=[dict(key="u:lm_head", members=["lm_head"])],
+    )))
+    manifest = root / "capture_manifest.json"
+    from prismaquant import tessera_calibration_cache as capture
+
+    for policy in ("whole-layer-v1", "selected-tensors-v1") if admit_head else ("whole-layer-v1",):
+        out = tmp_path / f"{policy}.pkl"
+        argv = [*common, "--out", str(out), "--cache-dir", str(tmp_path / policy),
+                "--units", str(selection), "--calibration-census", str(census),
+                "--calibration-cache", str(manifest), "--calibration-cache-sha256", capture.sha256(manifest),
+                "--source-snapshot-policy", policy, "--max-rounds", "1"]
+        if not admit_head:
+            with pytest.raises(RuntimeError, match=r"lm_head"):
+                campaign.main(argv)
+            assert not out.exists()
+            continue
+        assert campaign.main(argv) == 0
+        costs = pickle.loads(out.read_bytes())
+        assert set(costs["costs"]) == {"lm_head"}
+        head_cost = costs["costs"]["lm_head"]["TESSERA_E4M3_K1_R1024"]
+        assert 0 < head_cost["output_mse"] < math.inf
+        assert head_cost["output_mse_measured"] is True
+        preparation = costs["provenance"]["selected_source_preparation"]
+        assert preparation["layers"] == [] and preparation["terminal_units"] == ["lm_head"]
+        assert preparation["resident_bytes"] == config.text_config.vocab_size * 256 * 2
+        assert preparation["resources"]["phases"]["source_preparation"]["source_window_bytes"] == 0
+        if policy == "selected-tensors-v1":
+            assert preparation["source_tensor_keys"] == ["lm_head.weight"]

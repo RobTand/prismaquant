@@ -21,7 +21,7 @@ def _legacy_selection(tmp_path, replacement, identity, *, artifact_bytes=None):
         "results": [{
             "label": "legacy",
             "path": str(candidate),
-            "bpp": 4.0,
+            "bpp": 4.0, "bpp_scope": "body_assignment_tensor_payload",
             "last_token_kl": 0.01,
             **identity,
             **({"whole_artifact_upper_bound_bytes": artifact_bytes}

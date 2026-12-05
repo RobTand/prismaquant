@@ -207,62 +207,38 @@ def _v2_env(**overrides) -> dict:
 # --------------------------------------------------------------------------
 
 
-def test_lm_head_policy_resolver_failure_fires(scratch):
-    """The resolver's own failure arm, exercised through the real heredoc."""
+def test_format_policy_resolver_failure_fires(scratch):
     block = extract_block(
-        "if ! LM_HEAD_POLICY_TEXT=",
-        "failed to resolve fixed/unpinned lm_head policy.",
+        "if ! FORMAT_POLICY_TEXT=",
+        "failed to resolve the format menu.",
     )
-
-    # `detect_profile` refuses a path that does not exist, so the negative
-    # control needs a real directory. Its config matches no registered
-    # profile, which is the DefaultProfile fallback this gate expects.
-    model_dir = scratch / "lm-head-policy-model"
-    model_dir.mkdir(parents=True, exist_ok=True)
+    model_dir = scratch / "format-policy-model"
+    model_dir.mkdir()
     (model_dir / "config.json").write_text(
-        '{"model_type": "not_a_registered_arch", "architectures": []}'
+        '{"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}'
     )
 
-    def status(lm_head_format: str, model_path: str | None = None) -> int:
+    def status(formats, model_path=model_dir):
         return run_block(
             block,
-            {
-                "MODEL_PATH": model_path or str(model_dir),
-                "ALLOW_PINNED": "",
-                "LM_HEAD_FORMAT": lm_head_format,
-                "FORMATS": "NVFP4,FP8_DYNAMIC,BF16",
-            },
+            {"MODEL_PATH": str(model_path), "ALLOW_PINNED": "", "FORMATS": formats,
+             "EXPORT_CONTAINER": "compressed-tensors", "TARGET_PROFILE_RESOLVED": "vllm_packed_moe",
+             "PREPRICED_COST_REPORT": ""},
+            preamble="TESSERA_SCOPE_ARGS=()",
         )
 
+    assert status("NVFP4,FP8_DYNAMIC,BF16") == PASSED
     assert status("NOT_A_REAL_FORMAT") == FIRED
-    assert status("") == FIRED
-    assert status("BF16") == PASSED
-    assert status("NVFP4") == PASSED
-
-    # A typo'd MODEL_PATH must now reach this gate rather than sailing through
-    # profile detection on default structure assumptions.
-    assert status("BF16", model_path="/nonexistent/model/path") == FIRED
+    assert status("BF16", model_path=scratch / "missing") == FIRED
 
 
-def test_lm_head_policy_incomplete_result_fires():
-    """The ``< 5`` arity check on the resolver's parsed output.
-
-    The array is fabricated in the preamble, so this covers the predicate,
-    not the ``mapfile`` that feeds it.
-    """
+def test_format_policy_incomplete_result_fires():
     block = extract_block(
-        "if (( ${#LM_HEAD_POLICY_LINES[@]} < 5 )); then",
-        "lm_head policy resolver returned an incomplete result.",
+        "if (( ${#FORMAT_POLICY_LINES[@]} < 3 )); then",
+        "format resolver returned an incomplete result.",
     )
-
-    def status(count: int) -> int:
-        items = " ".join(f"line{i}" for i in range(count))
-        return run_block(block, {}, preamble=f"LM_HEAD_POLICY_LINES=({items})")
-
-    assert status(0) == FIRED
-    assert status(4) == FIRED
-    assert status(5) == PASSED
-    assert status(6) == PASSED
+    assert run_block(block, {}, preamble="FORMAT_POLICY_LINES=(BF16 '')") == FIRED
+    assert run_block(block, {}, preamble="FORMAT_POLICY_LINES=(BF16 '' '-')") == PASSED
 
 
 # --------------------------------------------------------------------------
@@ -347,3 +323,29 @@ def test_gate_subprocess_has_bounded_native_threads():
         'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS',
         'NUMEXPR_NUM_THREADS', 'TORCHINDUCTOR_COMPILE_THREADS', 'MAX_JOBS'))
     assert run_block('if [[ ' + condition + ' ]]; then :; else exit 2; fi', {}) == PASSED
+
+
+@pytest.mark.parametrize("tp_degree,expected", [(1, "--include-lm-head"), (4, "--no-include-lm-head")])
+def test_probe_menu_uses_the_prepriced_tp_degree(tmp_path, tp_degree, expected):
+    import json
+    import torch
+    from safetensors.torch import save_file
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"],
+        "vocab_size": 64, "hidden_size": 256, "tie_word_embeddings": False,
+    }))
+    save_file({"lm_head.weight": torch.zeros((64, 256), dtype=torch.bfloat16)},
+              tmp_path / "model.safetensors")
+    report = tmp_path / "prepriced.json"
+    report.write_text(json.dumps({"tp_degree": tp_degree}))
+    script = _script_path().read_text()
+    block = script[script.index("if ! FORMAT_POLICY_TEXT="):script.index("EXPORT_PIN_ARGS=(--ignore")]
+    block += f'\n[[ "${{PROBE_HEAD_ARGS[0]}}" == "{expected}" ]]'
+    image = "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14"
+    assert run_block(block, {
+        "MODEL_PATH": str(tmp_path), "ALLOW_PINNED": "", "EXPORT_CONTAINER": "tessera",
+        "FORMATS": "TESSERA", "PREPRICED_COST_REPORT": str(report),
+        "TESSERA_SERVE_MODE": "resident", "TARGET_PROFILE_RESOLVED": "research",
+    }, preamble=f"TESSERA_SCOPE_ARGS=(--tessera-platform sm_121 --tessera-execution-mode eager "
+                f"--tessera-residency resident --tessera-runtime-image {image})") == PASSED

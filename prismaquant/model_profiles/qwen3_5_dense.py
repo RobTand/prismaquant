@@ -25,6 +25,9 @@ from .qwen3_5 import Qwen3_5Profile
 
 class Qwen3_5DenseProfile(Qwen3_5Profile):
 
+    compressed_tensors_head_architectures = frozenset((
+        "Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration",
+    ))
     # Detection priority (lower = consulted first): must precede Qwen3_5Profile — the dense arch is a subset of the 3.5/3.6 family.
     priority = 100
 

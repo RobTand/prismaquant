@@ -1,4 +1,4 @@
-"""Explicit head lifts use the existing scoped roster; defaults stay pinned."""
+"""The campaign includes an output head only when the pinned lane admits it."""
 import json
 from types import SimpleNamespace
 
@@ -25,62 +25,39 @@ _GLM_LINEARS = (
 )
 
 
-@pytest.mark.parametrize('only', [False, True])
-def test_explicit_glm_head_lift_is_recorded_as_a_scoped_unit(only):
+@pytest.mark.parametrize("admitted", [False, True])
+def test_glm_head_roster_uses_lane_admission(admitted):
     profile = Glm5NextProfile()
-    roster = tc.campaign_roster(_GLM_LINEARS, profile, allow_pinned='lm_head',
-                                pinned_roster_only=only)
-    assert roster.lifted == ('lm_head',)
-    assert set(roster.dense) == ({'lm_head'} if only else
-                                set((*_DENSE, *_SHARED, 'lm_head')))
-    assert all('embed' not in name for name in roster.dense)
-    assert profile.is_pinned_name('lm_head'), 'the profile itself must not be unpinned'
+    roster = tc.campaign_roster(_GLM_LINEARS, profile, head_admitted=admitted)
+    assert roster.lifted == ()
+    assert set(roster.dense) == set((*_DENSE, *_SHARED)) | ({"lm_head"} if admitted else set())
+    assert not profile.is_pinned_name("lm_head")
 
 
-@pytest.mark.parametrize('token', ['head', 'lm_head', 'language_model.lm_head'])
-def test_head_alias_lift_matches_the_existing_cache_and_allocator_policy(token):
-    profile = SimpleNamespace(
-        lm_head_name=lambda: 'head', probe_linear_exclude_extra=lambda: None,
-        is_pinned_name=lambda name: name in ('head', 'router'))
-    roster = tc.campaign_roster(['body', 'head', 'embed_tokens', 'router'], profile,
-                                allow_pinned=token, pinned_roster_only=True)
-    assert roster.dense == roster.lifted == ('head',)
-    assert roster.pinned == ('router',)
-
-
-def test_head_census_binds_the_lift_and_refuses_body_scope(tmp_path):
+def test_non_head_lift_keeps_its_census_scope(tmp_path):
     profile = Glm5NextProfile()
-    roster = tc.campaign_roster(_GLM_LINEARS, profile, allow_pinned='lm_head',
-                                pinned_roster_only=True)
+    name, = _linears(0, "self_attn", "q_proj")
+    roster = tc.campaign_roster(_GLM_LINEARS, profile, allow_pinned=name,
+                                pinned_roster_only=True, head_admitted=True)
+    assert roster.dense == roster.lifted == (name,)
     body = SimpleNamespace(model="m", nsamples=4, seqlen=8, seed=0, layer_stride=1,
                            allow_pinned=None, pinned_roster_only=False, calibration_input_receipt=None)
-    args = SimpleNamespace(**dict(vars(body), allow_pinned='lm_head', pinned_roster_only=True))
+    args = SimpleNamespace(**dict(vars(body), allow_pinned=name, pinned_roster_only=True))
     payload = tc.calibration_census(
-        {"u": 3}, {"u": 1.0}, args=args, groups={"u": ["u"]}, dense_targets=["u"],
-        expert_targets=[], shapes={"u": (2, 2)}, identity={"text_sha256": "t", "fit_ids_sha256": "f"},
+        {name: 3}, {name: 1.0}, args=args, groups={name: [name]}, dense_targets=[name],
+        expert_targets=[], shapes={name: (2, 2)}, identity={"text_sha256": "t", "fit_ids_sha256": "f"},
         pinned_roster=tc.pinned_roster_block(args, roster))
-    path = tmp_path / 'census.json'
+    path = tmp_path / "census.json"
     path.write_text(json.dumps(payload))
-    assert payload['pinned_roster']['lifted'] == ['lm_head']
+    assert payload["pinned_roster"]["lifted"] == [name]
     tc.load_calibration_census(path, request=args)
-    with pytest.raises(RuntimeError, match='must be the same scope'):
+    with pytest.raises(RuntimeError, match="must be the same scope"):
         tc.load_calibration_census(path, request=body)
 
 
-def test_an_explicit_head_token_still_refuses_if_the_head_is_absent():
-    with pytest.raises(ValueError, match='lift no profile-pinned Linear'):
-        tc.campaign_roster(['model.layers.0.mlp.down_proj'], Glm5NextProfile(),
-                           allow_pinned='lm_head', pinned_roster_only=True)
-
-
-def test_unset_head_alias_roster_remains_the_previous_roster():
-    profile = SimpleNamespace(
-        lm_head_name=lambda: 'head', probe_linear_exclude_extra=lambda: None,
-        is_pinned_name=lambda name: name in ('head', 'router'))
-    roster = tc.campaign_roster(['body', 'lm_head', 'head', 'embed_tokens', 'router'], profile)
-    assert roster.dense == ('body',)
-    assert roster.pinned == ('head', 'router')
-    assert roster.lifted == ()
+def test_a_head_token_cannot_lift_any_unit():
+    with pytest.raises(ValueError, match="lift no profile-pinned Linear"):
+        tc.campaign_roster(_GLM_LINEARS, Glm5NextProfile(), allow_pinned="lm_head")
 
 
 def test_current_producer_body_plan_still_refuses_a_quantized_head(tmp_path):

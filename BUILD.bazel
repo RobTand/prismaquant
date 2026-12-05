@@ -70,7 +70,8 @@ pq_py_library(
         "prismaquant/tied_embeddings.py",
     ],
     deps = [
-        "@pq_pip//safetensors",
+        ":prismaquant/__init__",
+        ":prismaquant/output_head",
     ],
 )
 
@@ -1032,6 +1033,7 @@ pq_py_library(
         ":prismaquant/layer_config",
         ":prismaquant/pact_v2_promotion",
         ":prismaquant/saturation_select",
+        ":prismaquant/serving_scope_metadata",
     ],
 )
 
@@ -1223,6 +1225,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/lane_declarations",
         ":prismaquant/lane_spec",
+        ":prismaquant/output_head",
         ":prismaquant/stock_formats",
     ],
 )
@@ -3195,6 +3198,7 @@ pq_py_library(
         ":prismaquant/lane_spec",
         ":prismaquant/research_cost_acceptance",
         ":prismaquant/schemas",
+        ":prismaquant/serving_scope_metadata",
         ":prismaquant/shipcard",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_production_cache",
@@ -5373,6 +5377,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
         ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/output_head",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/production_weight_cache",
         ":prismaquant/qnames",
@@ -6635,6 +6640,10 @@ pq_py_library(
     srcs = [
         "prismaquant/fixed_head.py",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/output_head",
+    ],
 )
 
 pq_py_library(
@@ -7031,6 +7040,7 @@ pq_py_library(
         ":prismaquant/glm_source_derivative",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/base",
+        ":prismaquant/output_head",
         ":prismaquant/walk_claims",
     ],
 )
@@ -7674,6 +7684,7 @@ pq_py_library(
         ":prismaquant/calibration_data",
         ":prismaquant/format_registry",
         ":prismaquant/gpu_guard",
+        ":prismaquant/layer_config",
         ":prismaquant/layer_streaming",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/__init__",
@@ -7682,11 +7693,11 @@ pq_py_library(
         ":prismaquant/mtp_production_cache",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/probe_inventory",
-        ":prismaquant/production_recache",
         ":prismaquant/production_weight_cache",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
         ":prismaquant/streaming_production_cache",
+        ":prismaquant/tessera_serving_scope",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -7815,6 +7826,16 @@ pq_py_library(
         ":archive/gridbook_lane_2026-09-02/tools/dsv4_ldlq_cost_campaign",
         ":prismaquant/__init__",
         ":tools/__init__",
+        "@pq_pip//safetensors",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/output_head",
+    srcs = [
+        "prismaquant/output_head.py",
+    ],
+    deps = [
         "@pq_pip//safetensors",
     ],
 )
@@ -8361,6 +8382,7 @@ pq_py_library(
         ":prismaquant/native_render_codec",
         ":prismaquant/native_render_levers",
         ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/output_head",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/probe_inventory",
         ":prismaquant/render_cache_paths",
@@ -10036,6 +10058,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
         ":prismaquant/layer_config",
+        ":prismaquant/output_head",
         ":prismaquant/tessera_runtime_contract",
         ":prismaquant/tessera_serving_scope",
         "@pq_pip//tessera_quant",
@@ -10067,12 +10090,12 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
+        ":prismaquant/output_head",
         ":prismaquant/schemas",
         ":prismaquant/sensitivity_probe",
         ":prismaquant/serving_profiles",
         ":prismaquant/source_format_contracts",
         ":prismaquant/streaming_model",
-        ":prismaquant/tied_embeddings",
         "@pq_pip//accelerate",
         "@pq_pip//transformers",
     ],
@@ -10316,6 +10339,7 @@ pq_py_library(
         ":prismaquant/native_render_codec",
         ":prismaquant/native_render_levers",
         ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/output_head",
         ":prismaquant/probe_inventory",
         ":prismaquant/production_weight_cache",
         ":prismaquant/qnames",
@@ -10968,6 +10992,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/name_projection",
         ":prismaquant/nvfp4_activation_contract",
+        ":prismaquant/output_head",
         ":prismaquant/serving_profiles",
         ":prismaquant/shipcard",
         ":prismaquant/source_prefetch",
@@ -11274,6 +11299,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/output_head",
         ":prismaquant/source_read_plan",
     ],
 )
@@ -12619,6 +12645,7 @@ pq_py_library(
         ":prismaquant/model_profiles/default",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/native_row_admission",
+        ":prismaquant/output_head",
         ":prismaquant/pact_baseline",
         ":prismaquant/pact_hull",
         ":prismaquant/priced_cell",
@@ -12630,9 +12657,9 @@ pq_py_library(
         ":prismaquant/serve_constraints",
         ":prismaquant/serve_dispatch_table",
         ":prismaquant/serving_profiles",
+        ":prismaquant/serving_scope_metadata",
         ":prismaquant/shape_runtime_prices",
         ":prismaquant/source_format_contracts",
-        ":prismaquant/tied_embeddings",
         ":prismaquant/visual_linears",
     ],
 )
@@ -14418,6 +14445,7 @@ pq_py_library(
         ":prismaquant/name_projection",
         ":prismaquant/native_render_codec",
         ":prismaquant/native_render_levers",
+        ":prismaquant/output_head",
         ":prismaquant/probe_inventory",
         ":prismaquant/production_weight_cache",
         ":prismaquant/render_cache_paths",
@@ -14442,6 +14470,7 @@ pq_py_library(
         ":prismaquant/joint_aura_rows",
         ":prismaquant/lane_eligibility",
         ":prismaquant/measured_runtime_prices",
+        ":prismaquant/output_head",
         ":prismaquant/schemas",
         ":prismaquant/shape_runtime_prices",
         ":prismaquant/tessera_formats",
@@ -15084,6 +15113,19 @@ pq_py_library(
     deps = [
         "//tests:fixtures/pq3017/native-v2/native_probe",
         "//tests:fixtures/pq3017/run2/native_probe",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/serving_scope_metadata",
+    srcs = [
+        "prismaquant/serving_scope_metadata.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/lane_declarations",
+        ":prismaquant/lane_eligibility",
+        ":prismaquant/schemas",
     ],
 )
 
@@ -16517,6 +16559,7 @@ pq_py_library(
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
         ":prismaquant/model_runtime",
+        ":prismaquant/output_head",
         ":prismaquant/per_row_pricing",
         ":prismaquant/perturbed_x_cache",
         ":prismaquant/priced_cell",
@@ -16524,6 +16567,7 @@ pq_py_library(
         ":prismaquant/read_traffic",
         ":prismaquant/schemas",
         ":prismaquant/select_validated_frontier",
+        ":prismaquant/serving_scope_metadata",
         ":prismaquant/source_prefetch",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/streaming_model",
@@ -17729,7 +17773,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/lane_eligibility",
+        ":prismaquant/serving_scope_metadata",
     ],
 )
 
@@ -18352,6 +18398,7 @@ pq_py_library(
         ":prismaquant/lane_declarations",
         ":prismaquant/lane_eligibility",
         ":prismaquant/layer_config",
+        ":prismaquant/output_head",
         ":prismaquant/pact_quality_types",
         ":prismaquant/rung_allowability",
         ":prismaquant/serving_profile_data",

@@ -115,3 +115,31 @@ def test_rate_sources_preserve_valid_or_absent_claims(tmp_path, source, value):
     claim = allocator_achieved_bpp(recipe)
     assert claim['value'] == value
     assert claim['cross_check']['verdict'] == 'not_applicable'
+
+
+@pytest.mark.parametrize("head", [False, True])
+@pytest.mark.parametrize("with_population", [False, True])
+def test_counted_shipcard_requires_positive_integer_denominator(tmp_path, head, with_population):
+    scope = "body_and_head_assignment_tensor_payload" if head else "body_assignment_tensor_payload"
+    claim = {"value": 4.75, "scope": scope,
+             "quantizable_params": 512 if head else 256}
+    build = {"achieved_bpp": claim}
+    if with_population:
+        build["quantizable_population"] = {"body": {"params": 256}, "head": {"params": 256, "mode": "selectable"}}
+    card = open_shipcard(tmp_path, build=build)
+    assert verify(card, required=[]) == []
+    for bad in (-1, 0, True, 256.0, "256"):
+        tampered = build | {"achieved_bpp": claim | {"quantizable_params": bad}}
+        with pytest.raises(ValueError, match="quantizable_params must be a positive integer"):
+            open_shipcard(tmp_path, build=tampered)
+        assert any("quantizable_params must be a positive integer" in problem
+                   for problem in verify(card | {"build": tampered}, required=[]))
+        if with_population:
+            population = build["quantizable_population"]
+            for part in ("body", "head"):
+                bad_population = population | {part: population[part] | {"params": bad}}
+                tampered = build | {"quantizable_population": bad_population}
+                with pytest.raises(ValueError, match="invalid quantizable population counts"):
+                    open_shipcard(tmp_path, build=tampered)
+                assert "invalid quantizable population counts" in verify(
+                    card | {"build": tampered}, required=[])

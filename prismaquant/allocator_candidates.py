@@ -1509,6 +1509,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                      allowability_tensor_parallel: int = 1,
                      pricing_policy: priced_cell.CostPricingPolicy | None = None,
                      quality_resolver: QualityResolver | None = None,
+                     formats_by_unit: Mapping[str, Collection[str]] | None = None,
                      ) -> CandidateBuild:
     """Build runtime-legal format candidates for every measured Linear.
 
@@ -1554,6 +1555,7 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
     admission_cache: dict[tuple, object] = {}
     quality_waits: dict[str, list[str]] = {}
     quality_gaps: dict[str, QualityGap] = {}
+    formats_by_unit = formats_by_unit or {}
     for name, s in stats.items():
         if name not in costs:
             continue
@@ -1590,7 +1592,12 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                 "refusing to build allocator candidates"
             )
         cands = []
+        allowed_formats = formats_by_unit.get(name)
         for spec in formats:
+            if allowed_formats is not None and spec.name not in allowed_formats:
+                if mask_records is not None:
+                    mask_records.append(dict(qname=name, format=spec.name, reason="output_head_route"))
+                continue
             quality = _resolved_quality(quality_resolver, name, spec.name)
             if isinstance(quality, QualityGap):
                 if mask_records is not None:

@@ -32,6 +32,7 @@ from .base import ModelProfile
 class LagunaProfile(ModelProfile):
 
     # Detection priority (lower = consulted first): disjoint.
+    compressed_tensors_head_architectures = frozenset(("LagunaForCausalLM",))
     priority = 190
     """poolside Laguna family (Laguna-S/XS 2.x)."""
 

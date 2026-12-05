@@ -43,12 +43,17 @@ from prismaquant.calibration_data import (
 )
 from prismaquant.gpu_guard import require_cuda_hot_path
 from prismaquant.layer_config import (
+    BODY_ASSIGNMENT_BPP_SCOPE,
+    HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE,
+    RECIPE_SERVING_FIELDS,
+    RESOLVED_ASSIGNMENT_SCHEMA,
     assignment_standing,
     assignment_standing_fields,
     canonicalize_format,
     is_layer_config_meta_key,
     layer_config_metadata,
 )
+from prismaquant.serving_scope_metadata import recipe_serving_metadata
 from prismaquant.model_profiles import detect_profile_with_warning
 from prismaquant.footprint import (
     assignment_serialization_sha256,
@@ -111,10 +116,10 @@ def _assignment_from_json(payload, path, base=None) -> dict[str, str]:
     raw = payload.get("assignment")
     if not isinstance(raw, Mapping):
         raw = payload
-    standing = assignment_standing_fields(payload) if raw is payload else {}
+    metadata = RECIPE_SERVING_FIELDS | assignment_standing_fields(payload).keys() if raw is payload else ()
     merged = {str(k): canonicalize_format(v) for k, v in (base or {}).items()}
     merged.update((str(k), canonicalize_format(v)) for k, v in raw.items()
-                  if not is_layer_config_meta_key(k) and k not in standing)
+                  if not is_layer_config_meta_key(k) and k not in metadata)
     return merged
 
 
@@ -128,15 +133,16 @@ def _resolved_quantizable_population(payload, assignment, *, where):
     return population
 
 
-def _resolved_assignment_row(label, path: str, base_assignment, base_standing):
+def _resolved_assignment_row(label, path: str, base_assignment, base_standing, *, base_metadata=None):
     """Bind the measured assignment and its source claims to the same file read."""
     payload = _load_json(path)
-    assignment = _assignment_from_json(payload, path, base_assignment)
     where = f"assignment {label!r} ({path})"
+    metadata = recipe_serving_metadata(payload, base=base_metadata, where=where)
+    assignment = _assignment_from_json(payload, path, base_assignment)
     budget = whole_artifact_budget_from_assignment_payload(payload, where=where, assignment=assignment)
     population = _resolved_quantizable_population(payload, assignment, where=where)
     digest = assignment_serialization_sha256(assignment)
-    resolved = {"schema": "prismaquant.validated_resolved_assignment.v1", "source_path": path,
+    resolved = {"schema": RESOLVED_ASSIGNMENT_SCHEMA, "source_path": path,
                 "assignment": dict(sorted(assignment.items())), "assignment_sha256": digest}
     row = {
         "label": label, "path": path, "assignment_hash": assignment_hash(assignment), "assignment_sha256": digest,
@@ -149,6 +155,8 @@ def _resolved_assignment_row(label, path: str, base_assignment, base_standing):
         row["artifact_byte_scope"] = "selection_upper_bound_tensor_payload_plus_operator_non_tensor_reserve"
     if population is not None:
         row["quantizable_population"] = resolved["quantizable_population"] = population
+    row.update(metadata)
+    resolved.update(metadata)
     standing = [*base_standing, *assignment_standing(payload)]
     if standing:
         resolved["source_standing"] = standing
@@ -167,20 +175,30 @@ def _parse_labeled_path(value: str) -> tuple[str, Path]:
 
 def _validation_assignments(base_path, candidates):
     payload = _load_json(base_path)
+    metadata = recipe_serving_metadata(payload, where=f"base assignment ({base_path})")
     base = _assignment_from_json(payload, base_path)
     standing = list(assignment_standing(payload))
-    return base, [_resolved_assignment_row(label, str(path), base, standing)
+    return base, [_resolved_assignment_row(label, str(path), base, standing, base_metadata=metadata)
                   for label, path in map(_parse_labeled_path, candidates)]
 
 
 def _measured_assignment_row(row, kl_summary, bpp_details, *, read_gb_per_token, kl_scope, mode, replay_runs):
     """Add the measured rates, KL and replay details to the resolved input row."""
+    count = bpp_details["quantizable_params"]
+    if count > 0 and "quantizable_population" not in row:
+        head = bpp_details.get("head_params", 0)
+        population = {"body": {"params": count - head}, "head": (
+            {"params": head, "mode": "selectable"} if head else {"mode": "fixed"})}
+        resolved = row["resolved_assignment_payload"] | {"quantizable_population": population}
+        row = {**row, "quantizable_population": population, "resolved_assignment_payload": resolved,
+               "resolved_assignment_payload_sha256": DIRECT_UTF8_STRICT.sha256(resolved)}
     return {
         **row, **kl_summary,
         "bpp": float(bpp_details["bpp"]),
+        "bpp_scope": bpp_details["scope"],
         "bpp_quantizable_entries": int(bpp_details["quantizable_entries"]),
         "bpp_excluded_entries": int(bpp_details["excluded_entries"]),
-        "bpp_quantizable_params": int(bpp_details["quantizable_params"]),
+        "bpp_quantizable_params": int(count),
         "read_gb_per_token": read_gb_per_token, "kl_scope": kl_scope,
         "assignment_materialization": mode, "replay": {"mode": mode, "repeats": replay_runs},
     }
@@ -210,12 +228,19 @@ def _assignment_bpp_details(
     specs_by_name: Mapping[str, fr.FormatSpec],
     *,
     profile=None,
+    head_formats: frozenset[str] | None = None,
     where: str = "assignment bpp",
-) -> dict[str, float | int]:
-    names = [
-        name for name, fmt in assignment.items()
-        if not _profile_excludes_bpp_name(str(name), str(fmt), profile)
-    ]
+) -> dict[str, float | int | str]:
+    from .output_head import is_lm_head_name
+
+    def excluded(name, fmt):
+        if head_formats is not None and is_lm_head_name(name, profile):
+            if fmt != "BF16" and fmt not in head_formats:
+                raise ValueError(f"{where}: {name} has no output head route for {fmt}")
+            return not head_formats
+        return _profile_excludes_bpp_name(str(name), str(fmt), profile)
+
+    names = [name for name, fmt in assignment.items() if not excluded(name, fmt)]
     missing = [name for name in names if name not in stats]
     if missing:
         raise ValueError(
@@ -223,15 +248,20 @@ def _assignment_bpp_details(
             f"tensor(s), sample={missing[:8]}. Rebuild the probe stats to cover "
             "the full mutable assignment before reporting bpp.")
     total_params = sum(int(stats[name].get("n_params", 0) or 0) for name in names)
+    head_params = sum(int(stats[name].get("n_params", 0) or 0) for name in names
+                      if is_lm_head_name(name, profile))
+    scope = HEAD_INCLUSIVE_ASSIGNMENT_BPP_SCOPE if head_params else BODY_ASSIGNMENT_BPP_SCOPE
     if total_params <= 0:
         return {
             "bpp": 0.0,
+            "scope": BODY_ASSIGNMENT_BPP_SCOPE,
             "quantizable_entries": 0,
             "excluded_entries": sum(1 for name in assignment if name in stats),
             "quantizable_params": 0,
         }
     filtered_assignment = {name: assignment[name] for name in names}
     return {
+        "scope": scope,
         "bpp": assignment_bit_total(
             stats,
             filtered_assignment,
@@ -241,9 +271,10 @@ def _assignment_bpp_details(
         "quantizable_entries": len(names),
         "excluded_entries": sum(
             1 for name, fmt in assignment.items()
-            if name in stats and _profile_excludes_bpp_name(str(name), str(fmt), profile)
+            if name in stats and name not in filtered_assignment
         ),
         "quantizable_params": total_params,
+        **({"head_params": head_params} if head_params else {}),
     }
 
 
@@ -1237,6 +1268,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.model = str(resolve_source_checkpoint_path(
         args.model, local_files_only=args.local_files_only,
     ))
+    profile = detect_profile_with_warning(args.model, entrypoint="validate-kl")
+    bpp_by_row = {}
+    for assignment, row in assignments:
+        head_formats = fr.output_head_formats(
+            args.model, profile, tessera_scope=row.get("tessera_serving_scope"), assignment=assignment,
+            **({"export_container": row["export_container"]} if "export_container" in row else {}),
+        )
+        bpp_by_row[row["label"], row["path"]] = _assignment_bpp_details(
+            stats, assignment, specs_by_name, profile=profile, head_formats=head_formats,
+            where=f"assignment {row['label']!r} ({row['path']})",
+        )
     native_source = source_model_decode_contract(args.model) is not None
     if args.production_weight_cache:
         with Path(args.production_weight_cache).open("rb") as fh:
@@ -1269,15 +1311,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise RuntimeError(
             "validate_assignments_kl requires a CUDA-resident model. CPU/offload "
             f"device_map={args.device_map!r} is not allowed."
-        )
-    profile = detect_profile_with_warning(
-        args.model,
-        entrypoint="validate-kl",
-    )
-    for assignment, row in assignments:
-        _assignment_bpp_details(
-            stats, assignment, specs_by_name, profile=profile,
-            where=f"assignment {row['label']!r} ({row['path']})",
         )
     staged, cleanup = stage_multimodal(args.model)
     if args.work_dir:
@@ -1370,6 +1403,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     model.to(device)
             if not args.device_map and device.type != "cuda":
                 model.to(device)
+        from .output_head import output_head_shares_storage
+
+        if output_head_shares_storage(model):
+            for assignment, row in assignments:
+                bpp_by_row[row["label"], row["path"]] = _assignment_bpp_details(
+                    stats, assignment, specs_by_name, profile=profile, head_formats=frozenset(),
+                    where=f"assignment {row['label']!r} ({row['path']})",
+                )
         model.eval()
         model_device = next(model.parameters()).device
         materialization_mode = args.assignment_materialization
@@ -1700,13 +1741,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 nll_per_sample_repeats=nll_per_sample_repeats,
             )
             kl = float(kl_summary["kl_mean"])
-            bpp_details = _assignment_bpp_details(
-                stats,
-                assignment,
-                specs_by_name,
-                profile=profile,
-                where=f"assignment {label!r} ({path})",
-            )
+            bpp_details = bpp_by_row[row["label"], row["path"]]
             result = _measured_assignment_row(
                 row, kl_summary, bpp_details, kl_scope=args.kl_scope, mode=materialization_mode, replay_runs=replay_runs,
                 read_gb_per_token=read_traffic.assignment_read_traffic_claim(

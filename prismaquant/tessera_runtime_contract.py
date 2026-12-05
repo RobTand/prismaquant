@@ -2699,6 +2699,21 @@ def pinned_tensor_parallel_limits() -> Mapping[str, int]:
         return _parse_contract_bytes(raw, str(path), pin.producer_commit).max_world_size
 
 
+def tp_world_admission(family: str, degree: int, limits: Mapping[str, int] | None,
+                       *, refusal: str = "") -> tuple[bool, str]:
+    if degree <= 1:
+        return True, ""
+    if limits is None:
+        return False, f"tp_unattested: {refusal}"
+    ceiling = limits.get(family)
+    if ceiling is None:
+        return False, f"tp_unattested: the pinned contract's closed-world tensor_parallel block does not list {family}"
+    if degree > ceiling:
+        return False, (f"tp{degree}_unattested: the pinned contract attests {family} up to world size {ceiling}; "
+                       f"no world_size_receipt covers {family} at world size {degree}")
+    return True, ""
+
+
 def published_tensor_parallel_axes(
     path: str, sha: str,
 ) -> Mapping[str, Mapping[str, str]]:

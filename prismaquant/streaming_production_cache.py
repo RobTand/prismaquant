@@ -1013,6 +1013,7 @@ def run_streaming_render(
     unload=None,
     set_priority=None,
     progress: bool = True,
+    head_formats: frozenset[str] | None = None,
 ) -> ProductionWeightCache:
     """Layer-by-layer render loop over a (streaming or resident) model.
 
@@ -1077,6 +1078,10 @@ def run_streaming_render(
         render_formats_by_qname = {
             qname: menu for qname in dense_modules if menu
         }
+    from .output_head import filter_output_head_render_menu
+
+    render_formats_by_qname = filter_output_head_render_menu(
+        render_formats_by_qname, model, profile, head_formats, strict=render_scope == "assignment")
     # #2219: the streaming fill writes dense shards under mangled leaves and
     # bypasses the resident fill's render-identity build (where the dense
     # path's own refusal lives), so refuse a colliding dense coordinate set
@@ -1164,8 +1169,7 @@ def run_streaming_render(
 
     for L in range(start, stop):
         _process_layer(L)
-    # Head / root-level Linears (rare — lm_head is normally pinned-skipped) are
-    # resident throughout; render them last with no install.
+    # Root-level Linears are resident throughout. Render them last.
     if start == 0:
         _process_layer(None)
 
@@ -1246,6 +1250,7 @@ def fill_production_weight_cache_streaming(
     device: torch.device | str = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     skip_tokens: Sequence[str] | None = None,
+    head_formats: frozenset[str] | None = None,
     expert_render_mode: str = "batched",
     expert_module_token_budget: int = 32768,
     max_rows_per_expert: int = 2048,
@@ -1323,6 +1328,7 @@ def fill_production_weight_cache_streaming(
             cache_dir_path=cache_dir_path,
             profile=profile,
             skip_tokens=skip_tokens,
+            head_formats=head_formats,
             device=device,
             expert_render_mode=expert_render_mode,
             expert_module_token_budget=expert_module_token_budget,

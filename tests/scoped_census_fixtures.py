@@ -39,8 +39,8 @@ def _launch(image):
             "local_id": "fixture", "refused": False, "reason": "pinned", "fix": None}
 
 
-def fixture(tmp_path, monkeypatch, *, structure="routed_moe", image=IMAGE):
-    owner = OWNER if structure == "routed_moe" else "model.layers.0.self_attn.o_proj"
+def fixture(tmp_path, monkeypatch, *, structure="routed_moe", image=IMAGE, owner=None):
+    owner = owner or (OWNER if structure == "routed_moe" else "model.layers.0.self_attn.o_proj")
     target = {"platform": "sm_121", "runtime_image": image,
               "execution_mode": "eager", "residency": "resident"}
     context = {**target, "structure": structure}

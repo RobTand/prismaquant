@@ -353,6 +353,40 @@ def test_allocator_stamps_the_mtp_selection_outside_body_bpp(tmp_path, monkeypat
             assert got[meta_key][field] == body[meta_key][field]
 
 
+@pytest.mark.parametrize("mtp_tp", [None, 1, 2])
+def test_allocator_resolves_one_tp_world_for_body_and_mtp(tmp_path, monkeypatch, publication, mtp_tp):
+    from prismaquant import allocator, glm_mtp_selection
+    from tests.test_allocator_output_pin_1304 import _stock_inputs
+
+    _allocator_attestation_fixture(monkeypatch)
+    argv = [*_stock_inputs(tmp_path), *allowability_cli_args(publication)]
+    cost_path = tmp_path / "cost.pkl"
+    costs = pickle.loads(cost_path.read_bytes())
+    costs["provenance"] = {"tp_degree": 2}
+    cost_path.write_bytes(pickle.dumps(costs))
+    payload, constants = _write_payload(tmp_path, _payload())
+    argv += ["--mtp-joint-cost", str(payload), "--mtp-serve-constants", str(constants),
+             "--mtp-byte-budget", str(_bytes(R1024, "BF16"))]
+    if mtp_tp is not None:
+        argv += ["--mtp-tensor-parallel", str(mtp_tp)]
+    output = tmp_path / "layer_config.json"
+    if mtp_tp == 1:
+        with pytest.raises(ValueError, match="conflicting.*TP degrees"):
+            allocator.main(argv)
+        assert not output.exists()
+        return
+
+    select = glm_mtp_selection.select_mtp_rungs
+
+    def observe(*args, **kwargs):
+        assert kwargs["allowability_tensor_parallel"] == 2
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(glm_mtp_selection, "select_mtp_rungs", observe)
+    allocator.main(argv)
+    assert json.loads(output.read_text())["__prismaquant__"]["mtp_selection"]["rung"] == f"routed={R1024}|shared=BF16"
+
+
 def test_allocator_refuses_an_mtp_name_the_body_assigned(tmp_path):
     from tests.test_allocator_output_pin_1304 import _stock_inputs
 

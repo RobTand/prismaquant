@@ -1,112 +1,131 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
-from prismaquant.fixed_head import (
-    allow_pinned_lifts_lm_head,
-    is_lm_head_name,
-    remaining_profile_pins,
-)
+import pytest
+from safetensors.torch import save_file
+import torch
+
+from prismaquant.output_head import is_lm_head_name, native_output_head_formats
+from prismaquant.model_profiles import detect_profile
+from prismaquant.model_profiles.deepseek_v4 import DeepseekV4Profile
+from prismaquant.model_profiles.structure import load_structure_spec
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PROFILE_SPECS = ROOT / "prismaquant" / "model_profiles" / "specs"
 
 
-class _AliasedHeadProfile:
+def test_profiles_leave_the_output_head_unpinned():
+    specs = {p.stem: load_structure_spec(p.stem) for p in PROFILE_SPECS.glob("*.json")}
+    assert len(specs) == 11
+    assert {name for name, spec in specs.items() if spec.pinned_names} == {
+        "glm5_next", "lfm2_moe", "qwen4_exp",
+    }
+    for spec in specs.values():
+        assert not {"lm_head", "head"}.intersection(spec.pinned_names)
+
+
+def test_deepseek_names_only_the_root_head():
+    profile = DeepseekV4Profile()
+    assert is_lm_head_name("head.weight", profile)
+    assert is_lm_head_name("lm_head", profile)
+    assert not is_lm_head_name("mtp.2.markov_head.head.weight", profile)
+
+
+@pytest.mark.parametrize("model_type,architectures,tied,admitted", [
+    ("qwen3", ["Qwen3ForCausalLM"], False, True),
+    ("qwen3", ["Qwen3MoeForCausalLM"], False, True),
+    ("qwen3", ["DFlashDraftModel"], False, False),
+    ("qwen3", ["Qwen3ForCausalLM", "DFlashDraftModel"], False, False),
+    ("qwen3", None, False, False),
+    ("qwen3", ["Qwen3ForCausalLM"], None, False),
+    ("qwen3", ["Qwen3ForCausalLM"], True, False),
+    ("lfm2_moe", ["Lfm2MoeForCausalLM"], False, False),
+])
+def test_native_head_admission_checks_the_checkpoint(tmp_path, model_type, architectures, tied, admitted):
+    from prismaquant.output_head import independent_output_head
+
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": model_type,
+        **({"architectures": architectures} if architectures is not None else {}),
+        **({"tie_word_embeddings": tied} if tied is not None else {}),
+    }))
+    save_file({"lm_head.weight": torch.zeros((64, 32), dtype=torch.bfloat16)},
+              tmp_path / "model.safetensors")
+    profile = detect_profile(str(tmp_path))
+    assert profile.name == model_type
+    assert (independent_output_head(tmp_path, profile) is not None) == (tied is False)
+    expected = {"FP8_E4M3", "BF16"} if admitted else frozenset()
+    assert native_output_head_formats(tmp_path, profile) == expected
+
+
+@pytest.mark.parametrize("text", [{}, {"tie_word_embeddings": False}])
+def test_native_wrapper_needs_an_explicitly_untied_text_head(tmp_path, text):
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
+        "tie_word_embeddings": False, "text_config": text,
+    }))
+    save_file({"lm_head.weight": torch.zeros(64, 32)}, tmp_path / "model.safetensors")
+    expected = {"FP8_E4M3", "BF16"} if text else frozenset()
+    assert native_output_head_formats(tmp_path, detect_profile(str(tmp_path))) == expected
+
+
+def test_cache_filters_the_head_menu_and_rejects_a_tied_render():
+    from prismaquant.output_head import filter_output_head_render_menu
+    from prismaquant.model_profiles.qwen3 import Qwen3Profile
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(64, 32)
+            self.lm_head = torch.nn.Linear(32, 64, bias=False)
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+    model = Model()
+    profile = Qwen3Profile()
+    menu = {"lm_head": ("NVFP4", "FP8_E4M3"), "model.layers.0.mlp.down_proj": ("NVFP4",)}
+    admitted = frozenset(("FP8_E4M3", "BF16"))
+    assert filter_output_head_render_menu(menu, model, profile, admitted, strict=False) == {
+        "lm_head": ("FP8_E4M3",), "model.layers.0.mlp.down_proj": ("NVFP4",),
+    }
+    model.lm_head.weight = torch.nn.Parameter(model.embed.weight.detach())
+    with pytest.raises(ValueError, match="output head format has no serving route"):
+        filter_output_head_render_menu({"lm_head": ("FP8_E4M3",)}, model, profile, admitted, strict=True)
+
+
+class _LegacyProfile(DeepseekV4Profile):
     def pinned_names(self):
         return ("lm_head", "head", "router")
 
-    def lm_head_name(self):
-        return "head"
 
+def test_exporter_reads_historical_head_metadata():
+    from prismaquant.export_native_compressed import _bf16_passthrough_for_assignment
 
-def test_fixed_head_lifts_all_head_aliases_but_not_other_profile_pins():
-    profile = _AliasedHeadProfile()
-
-    assert is_lm_head_name("language_model.lm_head", profile)
-    assert is_lm_head_name("head.weight", profile)
-    assert not is_lm_head_name("router", profile)
-    assert remaining_profile_pins(
-        profile,
-        fixed_lm_head_quantized=True,
-    ) == ("router",)
-
-
-def test_allow_pinned_head_is_the_independent_dp_policy():
-    profile = _AliasedHeadProfile()
-
-    assert allow_pinned_lifts_lm_head(profile, "language_model.lm_head")
-    assert remaining_profile_pins(
-        profile,
-        allow_pinned="lm_head",
-    ) == ("router",)
-    assert remaining_profile_pins(
-        profile,
-        allow_pinned="router",
-    ) == ("lm_head", "head")
-
-
-def test_exporter_metadata_does_not_reforce_fixed_or_dp_head_to_bf16():
-    from prismaquant.export_native_compressed import (
-        _bf16_passthrough_for_assignment,
-    )
-
-    profile = _AliasedHeadProfile()
-    assert _bf16_passthrough_for_assignment(None, profile, {}) == {
-        "lm_head", "head", "router"
-    }
+    profile = _LegacyProfile()
+    assert _bf16_passthrough_for_assignment(None, profile, {}) == {"lm_head", "head", "router"}
     assert _bf16_passthrough_for_assignment(
-        None,
-        profile,
-        {"lm_head_mode": "fixed", "lm_head_format": "FP8_E4M3"},
+        None, profile, {"lm_head_mode": "fixed", "lm_head_format": "FP8_E4M3"},
     ) == {"router"}
     assert _bf16_passthrough_for_assignment(
-        None,
-        profile,
-        {"lm_head_mode": "dp", "lm_head_format": "BF16"},
+        None, profile, {"lm_head_mode": "dp", "lm_head_format": "BF16"},
     ) == {"router"}
-    # An explicit exporter override remains authoritative.
     assert _bf16_passthrough_for_assignment(
-        ["head", "router"],
-        profile,
-        {"lm_head_mode": "fixed", "lm_head_format": "FP8_E4M3"},
+        ["head", "router"], profile, {"lm_head_mode": "fixed", "lm_head_format": "FP8_E4M3"},
     ) == {"head", "router"}
 
 
-def test_run_pipeline_wires_head_policy_to_every_native_cache_and_export():
-    script = (ROOT / "prismaquant" / "run-pipeline.sh").read_text()
-
-    assert ': "${LM_HEAD_FORMAT:=BF16}"' in script
-    assert '--lm-head-format "$LM_HEAD_FORMAT_CANONICAL"' in script
-    assert 'LM_HEAD_BASE_COST_ARGS=(--include-lm-head)' in script
-    assert 'LM_HEAD_AURA_ARGS=(--include-lm-head)' in script
-    assert 'EXPORT_PIN_ARGS=(--ignore "${REMAINING_PROFILE_PINS[@]}")' in script
-    assert '"${EXPORT_PIN_ARGS[@]}"' in script
-
-    _, *builds = script.split("python3 -m prismaquant.build_production_cache \\")
-    assert len(builds) == 3
-    for build in builds:
-        block = build.partition("2>&1 | tee")[0]
-        assert '"${PRODUCTION_CACHE_PIN_ARGS[@]}"' in block
-        assert '--activation-cache-dir "${WORK_DIR}/act"' in block
-
-
-def test_head_policy_is_part_of_persisted_cost_and_cache_identity():
+def test_stage_identity_binds_the_resolved_head_menu():
     from prismaquant.pipeline import STAGE_SETTINGS_KEYS
 
-    affected = {
-        "base-cost",
-        "aura-cost",
-        "aura-hybrid-cost",
-        "frontier-cache",
-        "frontier-recache",
-        "production-cache-recached",
-        "production-cache-raw",
-    }
-    for stage in affected:
+    for stage in ("probe", "base-cost", "aura-cost", "aura-hybrid-cost", "frontier-cache",
+                  "frontier-recache", "production-cache-recached", "production-cache-raw"):
         sources = {source for _manifest, source in STAGE_SETTINGS_KEYS[stage]}
-        assert {
-            "LM_HEAD_FORMAT",
-            "LM_HEAD_RENDER_ACTIVE",
-            "LM_HEAD_DP_UNPINNED",
-        } <= sources
+        assert "OUTPUT_HEAD_FORMATS" in sources
+        assert "LM_HEAD_FORMAT" not in sources

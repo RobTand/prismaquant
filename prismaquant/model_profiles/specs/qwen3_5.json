@@ -174,5 +174,5 @@
     "per_expert_mtp_regex": "re:^mtp[.]layers[.][0-9]+[.]mlp[.]experts[.][0-9]+[.](gate|up|down)_proj$"
   },
   "passthrough_prefixes": ["model.visual.", "mtp."],
-  "pinned_names": ["lm_head"]
+  "pinned_names": []
 }

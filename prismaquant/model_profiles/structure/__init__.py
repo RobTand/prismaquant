@@ -505,7 +505,7 @@ class ModelStructureSpec:
     probe_skip_module_class_names: tuple[str, ...] = ()
     probe_grouped_module_class_names: tuple[str, ...] = ()
     passthrough_prefixes: tuple[str, ...] = ()
-    pinned_names: tuple[str, ...] = ("lm_head",)
+    pinned_names: tuple[str, ...] = ()
     stage_text_only_strip_keys: tuple[str, ...] | None = None
     stage_text_only_promote_inner_model_type: bool | None = None
     body_layer_prefix: str | None = None
@@ -608,7 +608,7 @@ class ModelStructureSpec:
             passthrough_prefixes=tuple(
                 str(v) for v in payload.get("passthrough_prefixes", ())
             ),
-            pinned_names=tuple(str(v) for v in payload.get("pinned_names", ("lm_head",))),
+            pinned_names=tuple(str(v) for v in payload.get("pinned_names", ())),
             stage_text_only_strip_keys=_optional_str_tuple(
                 staging.get("text_only_strip_keys")
                 if "text_only_strip_keys" in staging else None

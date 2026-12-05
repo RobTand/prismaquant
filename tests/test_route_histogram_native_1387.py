@@ -447,6 +447,7 @@ def _run_selector(tmp_path, meta):
     validation = tmp_path / "validation.json"
     validation.write_text(json.dumps({"results": [{
         "label": "alloc_4.0", "path": str(assignment_path), "bpp": 4.0,
+        "bpp_scope": "body_assignment_tensor_payload",
         "last_token_kl": 0.02,
         "assignment_sha256": assignment_serialization_sha256(assignment),
         "format_counts": {"NVFP4": 1, "BF16": 1},

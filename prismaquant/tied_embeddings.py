@@ -45,99 +45,28 @@ Detection is from the *config declaration* (`tie_word_embeddings`, at the
 top level or in `text_config`), and the alias is only asserted when the
 declaration is combined with the absence of a head tensor in the index —
 a declared-tied checkpoint that nonetheless ships `lm_head.weight` has an
-independent head and is treated as untied here.
+separate source tensor. Selection still excludes it if the config declares a tie.
 """
 from __future__ import annotations
 
-import json
-import os
-from pathlib import Path
-from typing import Any
+from .output_head import (
+    checkpoint_config,
+    config_declares_tied_embeddings as config_declares_tied_embeddings,
+    source_head_shards as source_head_shards,
+)
 
 
 __all__ = [
     "config_declares_tied_embeddings",
-    "source_has_lm_head_tensor",
     "lm_head_is_tied_alias",
     "resolve_tied_output_embedding",
 ]
 
 
-def _cfg_sections(cfg: Any) -> list[Any]:
-    """The config and its text sub-config (VL wrappers declare the tie on
-    both, but some declare it only on the text config)."""
-    out = [cfg]
-    if isinstance(cfg, dict):
-        sub = cfg.get("text_config")
-    else:
-        sub = getattr(cfg, "text_config", None)
-    if sub is not None:
-        out.append(sub)
-    return out
-
-
-def config_declares_tied_embeddings(cfg: Any) -> bool:
-    """True when `tie_word_embeddings` is declared on the config or on its
-    `text_config`. Accepts an HF config object or the raw config dict."""
-    for section in _cfg_sections(cfg):
-        if isinstance(section, dict):
-            value = section.get("tie_word_embeddings")
-        else:
-            value = getattr(section, "tie_word_embeddings", None)
-        if bool(value):
-            return True
-    return False
-
-
-def _source_tensor_keys(model_path: str) -> set[str]:
-    """Every tensor key in the source checkpoint, from the safetensors
-    index when present, else from the shard headers."""
-    src = Path(model_path)
-    idx_path = src / "model.safetensors.index.json"
-    if idx_path.exists():
-        with open(idx_path) as f:
-            return set(json.load(f).get("weight_map", {}))
-    keys: set[str] = set()
-    from safetensors import safe_open
-    for name in sorted(os.listdir(src)):
-        if not name.endswith(".safetensors"):
-            continue
-        with safe_open(str(src / name), framework="pt") as sf:
-            keys.update(sf.keys())
-    return keys
-
-
-def source_has_lm_head_tensor(model_path: str, lm_head_name: str) -> bool:
-    """True when the checkpoint ships an independent head weight.
-
-    Matches the profile-declared head name either exactly or as a suffix
-    component, so a wrapper prefix (`model.language_model.lm_head.weight`)
-    counts the same as the bare `lm_head.weight`.
-    """
-    target = f"{lm_head_name}.weight"
-    for key in _source_tensor_keys(model_path):
-        if key == target or key.endswith("." + target):
-            return True
-    return False
-
-
 def lm_head_is_tied_alias(model_path: str, *, profile) -> bool:
-    """True when this checkpoint's LM head is an alias of the embedding.
-
-    The precise condition: the config declares `tie_word_embeddings` AND
-    the source ships no head tensor of its own. Such a head has no source
-    bytes to re-encode and shares storage with the (non-quantizable)
-    embedding, so it must be excluded from cost measurement and from the
-    allocator's budget.
-    """
-    try:
-        with open(Path(model_path) / "config.json") as f:
-            cfg = json.load(f)
-    except (OSError, ValueError):
-        return False
-    if not config_declares_tied_embeddings(cfg):
-        return False
-    return not source_has_lm_head_tensor(model_path, profile.lm_head_name())
+    """True when a declared tie supplies an output head absent from the source."""
+    return (config_declares_tied_embeddings(checkpoint_config(model_path))
+            and not source_head_shards(model_path, profile))
 
 
 def _module_qname(root, target) -> str:

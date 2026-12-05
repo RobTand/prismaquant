@@ -759,7 +759,7 @@ class StreamingContext:
         from .layer_streaming import selected_weight_source_keys
         return self._configure_selected_source_keys(
             lambda: selected_weight_source_keys(names, profile, self.weight_ckpt),
-            allowed_layers=None)
+            allowed_layers=None, profile=profile)
 
     def configure_selected_source_tensors(self, keys, *, layers):
         """Select exact declared body tensor keys for an isolated source replay.
@@ -772,7 +772,7 @@ class StreamingContext:
         return self._configure_selected_source_keys(lambda: keys,
                                                      allowed_layers=tuple(layers))
 
-    def _configure_selected_source_keys(self, selection, *, allowed_layers):
+    def _configure_selected_source_keys(self, selection, *, allowed_layers, profile=None):
         """Authenticate and estimate the complete selection before committing."""
         if not getattr(self, 'source_snapshot_only', False):
             raise RuntimeError('selected snapshot requires a source-only context')
@@ -797,6 +797,9 @@ class StreamingContext:
                 layer, dot, rest = suffix.partition('.')
                 if (suffix == key or not dot or not rest or not layer.isdigit()
                         or int(layer) not in source_layers):
+                    if (profile is not None and not self.source_scope
+                            and key == profile.live_output_head_name() + '.weight'):
+                        continue
                     raise RuntimeError(f'selected source tensor is outside the body layer allowlist: {key}')
             keys = tuple(sorted(keys))
             # Build the complete transition before committing any source state.

@@ -28,7 +28,7 @@ from prismaquant.tessera_serving_scope import (
 from tools import reselect_mtp_fixed as cli
 
 
-def _case(tmp_path, monkeypatch):
+def _case(tmp_path, monkeypatch, *, body_tp=1, mtp_tp=1):
     import test_glm_mtp_priced_wires_1413 as prices
     import test_tessera_expert_projection as projection
     from test_glm_mtp_selection import CONSTANTS
@@ -64,7 +64,7 @@ def _case(tmp_path, monkeypatch):
             for name, fmt in assignment.items()}
     body["__prismaquant__"] = {
         "target_profile": "vllm_packed_moe",
-        "tessera_serving_scope": scope_provenance(target, contexts),
+        "tessera_serving_scope": scope_provenance(target, contexts, tp_degree=body_tp),
         "serving_lane_provenance": selection_serving_lane_provenance(
             assignment, target_profile="vllm_packed_moe", context_by_unit=contexts),
         "assignment_payload_bits_total": 8 * 1_000_000,
@@ -94,9 +94,26 @@ def _case(tmp_path, monkeypatch):
             "--output", str(output), "--tessera-platform", target.platform,
             "--tessera-runtime-image", target.runtime_image,
             "--tessera-execution-mode", target.execution_mode,
-            "--tessera-residency", target.residency]
+            "--tessera-residency", target.residency, "--mtp-tensor-parallel", str(mtp_tp)]
     monkeypatch.setattr(sys, "argv", argv)
     return cost, original, alternate, output
+
+
+@pytest.mark.parametrize("mtp_tp", [1, 2])
+def test_reselect_binds_mtp_to_body_tp(tmp_path, monkeypatch, capsys, mtp_tp):
+    _, _, _, output = _case(tmp_path, monkeypatch, body_tp=2, mtp_tp=mtp_tp)
+    if mtp_tp == 1:
+        with pytest.raises(SystemExit) as error:
+            cli.main()
+        assert error.value.code == 2
+        assert "--mtp-tensor-parallel differs from the body TP degree" in capsys.readouterr().err
+        assert not output.exists()
+    else:
+        assert cli.main() == 0
+        scope = json.loads(output.read_bytes())["__prismaquant__"]["tessera_serving_scope"]
+        assert scope["tp_degree"] == 2
+        assert "model.layers.0.feed_forward.w1" in scope["by_unit"]
+        assert any(name.startswith("model.layers.45.") for name in scope["by_unit"])
 
 
 def _replace_after_checked_read(monkeypatch, cost, replacement):

@@ -109,10 +109,6 @@ class _ToyProfile(ModelProfile):
                 return f"{stem}.{fused}" if stem else fused
         return None
 
-    def pinned_names(self) -> tuple[str, ...]:
-        return ("lm_head",)
-
-
 @pytest.fixture(scope="module")
 def graph():
     return build_model_graph(_ToyModel(), _ToyProfile())
@@ -131,11 +127,11 @@ def _bf16_sources(graph) -> dict[str, str]:
 # Coverage + the standard exceptions
 # ---------------------------------------------------------------------------
 
-def test_uniform_covers_every_quantizable_linear_and_never_the_pinned_head(
+def test_uniform_covers_every_quantizable_linear_and_omits_refused_head(
         graph, profile):
     result = build_uniform_assignment(
         graph, "NVFP4", profile=profile, target_profile="research",
-        source_kinds=_bf16_sources(graph))
+        source_kinds=_bf16_sources(graph), head_formats=frozenset())
 
     # layer 0 (7) + layer 1 (7) = 14 assigned; layer 2's incomplete qkv group
     # (q/k) is omitted, its o_proj/mlp are not.
@@ -145,6 +141,17 @@ def test_uniform_covers_every_quantizable_linear_and_never_the_pinned_head(
     assert result.assignment["model.layers.0.self_attn.q_proj"] == "NVFP4"
     assert result.assignment["model.layers.1.mlp.up_proj"] == "NVFP4"
     assert result.achieved_bits == pytest.approx(4.5)
+
+
+def test_uniform_control_includes_admitted_head_when_it_falls_back_to_bf16(graph, profile):
+    result = build_uniform_assignment(
+        graph, "NVFP4", profile=profile, target_profile="research",
+        source_kinds=_bf16_sources(graph), head_formats=frozenset(("FP8_E4M3", "BF16")),
+    )
+
+    assert result.assignment["lm_head"] == "BF16"
+    assert result.params_by_format["BF16"] == 64 * HIDDEN
+    assert "lm_head" not in result.excluded
 
 
 def test_incomplete_fused_group_is_omitted_whole(graph, profile):
@@ -165,10 +172,10 @@ def test_tied_lm_head_names_are_omitted(graph, profile):
     result = build_uniform_assignment(
         graph, "NVFP4", profile=profile, target_profile="research",
         source_kinds=_bf16_sources(graph),
-        tied_head_names=["model.layers.0.mlp.down_proj"])
+        tied_head_names=["lm_head"])
 
-    assert "model.layers.0.mlp.down_proj" not in result.assignment
-    assert result.excluded["model.layers.0.mlp.down_proj"] == "tied_lm_head"
+    assert "lm_head" not in result.assignment
+    assert result.excluded["lm_head"] == "tied_lm_head"
 
 
 # ---------------------------------------------------------------------------

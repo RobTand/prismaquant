@@ -36,6 +36,7 @@ _DIGEST_FIELDS = (
 )
 _TAIL_FIELDS = frozenset({"kl_p95", "kl_p99", "kl_max"})
 _METRICS = {"bpp": "payload_bpp", "kl": "full_vocab_kl_mean", "kl_stderr": "full_vocab_kl_stderr", "ppl": "ppl"}
+PACT_V2_PAYLOAD_BPP_SCOPE = "tsrfuse1_quantizable_container_bytes"
 DECODE_METRICS = ("itl_p50_ms", "itl_p95_ms", "decode_tok_s", "decode_tok_per_j")
 WHOLE_MODEL_COUNTS = ("total_unique_params", "total_disk_bytes", "total_resident_bytes")
 ACCOUNTING_COUNTS = ("wire_bytes", "quantizable_params", "unquantizable_unique_params", "fixed_resident_bytes")
@@ -284,10 +285,13 @@ def _validate_export_metadata(export: dict, receipt: PactV2ServedValidation, ass
     if "tessera_hessian" in export:
         _validate_tessera_hessian(export["tessera_hessian"], selected)
     if "tessera_serving_scope" in export:
-        from .tessera_serving_scope import ServingTarget
+        from .tessera_serving_scope import ServingTarget, serving_scope_tp_degree
 
-        scope = _check.exact_mapping(export["tessera_serving_scope"], keys=frozenset({"target", "by_unit"}),
-                                     where="tessera_serving_scope")
+        scope = _check.mapping(export["tessera_serving_scope"], where="tessera_serving_scope")
+        _check.require(set(scope) - {"tp_degree"} == {"target", "by_unit"},
+                       "invalid tessera_serving_scope fields")
+        _check.require(serving_scope_tp_degree(scope) == len(receipt.live_resident_bytes),
+                       "tessera_serving_scope TP degree differs from the served rank count")
         try:
             target = ServingTarget(**_check.mapping(scope["target"], where="tessera_serving_scope.target"))
         except TypeError as exc:

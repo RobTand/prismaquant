@@ -293,15 +293,6 @@ _CB_SERIALIZATION_SETTINGS: tuple[str, ...] = (
     "PRISMAQUANT_CB_ENCODE_TIER",
 )
 
-# A head policy changes both the qname census rendered into a menu cache and
-# whether AURA measures that row or the hybrid cost backfills it. Keep these
-# axes on every persisted cost/cache stage that can contain lm_head.
-_HEAD_SETTINGS: tuple[str, ...] = (
-    "LM_HEAD_FORMAT",
-    "LM_HEAD_RENDER_ACTIVE",
-    "LM_HEAD_DP_UNPINNED",
-)
-
 # Scoped Tessera exports carry explicit runtime input in the plan identity.
 # These fields are absent from legacy unscoped manifests, preserving reuse of
 # existing plans. The endpoint, not this projection, refuses incomplete input.
@@ -333,7 +324,7 @@ _AURA_COST_SETTINGS = _key_pairs(
         "AURA_COST_PROBE_MICROBATCH",
         "AURA_COST_STREAMING",
         "AURA_COST_CHECKPOINT_DIR",
-        *_HEAD_SETTINGS,
+        "OUTPUT_HEAD_FORMATS",
         *_RENDER_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     )
@@ -346,12 +337,12 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     # ACT_ROW_SELECTION names the rule that picks the act/ rows the probe
     # writes and base-cost reads, so a WORK_DIR with random act/ refuses.
     "probe": _key_pairs(
-        "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN", "ACT_ROW_SELECTION",
+        "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN", "ACT_ROW_SELECTION", "OUTPUT_HEAD_FORMATS",
     ),
     # Per-(Linear, format) baseline error. Adds FORMATS.
     "base-cost": _key_pairs(
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN", "ACT_ROW_SELECTION",
-        "FORMATS<-COST_FORMATS", *_HEAD_SETTINGS,
+        "FORMATS<-COST_FORMATS", "OUTPUT_HEAD_FORMATS",
         *_CB_SERIALIZATION_SETTINGS,
     ),
     "aura-cost": _AURA_COST_SETTINGS,
@@ -371,20 +362,20 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     "frontier-cache": _key_pairs(
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN",
         "FORMATS<-CACHE_FORMATS",
-        *_HEAD_SETTINGS,
+        "OUTPUT_HEAD_FORMATS",
         *_RENDER_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
     "frontier-recache": _key_pairs(
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN",
-        *_HEAD_SETTINGS,
+        "OUTPUT_HEAD_FORMATS",
         *_RENDER_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
     "production-cache-recached": _key_pairs(
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN", "FORMATS", "TARGET_BITS",
         "ASSIGNMENT_DIGEST",
-        *_HEAD_SETTINGS,
+        "OUTPUT_HEAD_FORMATS",
         *_RENDER_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
@@ -392,7 +383,7 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
         "MODEL_PATH", "DATASET", "NSAMPLES", "SEQLEN",
         "FORMATS<-CACHE_FORMATS", "ASSIGNMENT_DIGEST",
         "RENDER_SCOPE<-PRODUCTION_CACHE_RENDER_SCOPE",
-        *_HEAD_SETTINGS,
+        "OUTPUT_HEAD_FORMATS",
         *_RENDER_SETTINGS,
         *_CB_SERIALIZATION_SETTINGS,
     ),
@@ -411,7 +402,7 @@ STAGE_SETTINGS_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "assignment-kl": _key_pairs(
         "MODEL_PATH", "FORMATS", "ASSIGNMENT_DIGEST", "DRAW_DIGEST", "MEASUREMENT_DIGEST", "MEASUREMENT_CACHE_DIGEST",
-        *_HEAD_SETTINGS, *_RENDER_SETTINGS, *_CB_SERIALIZATION_SETTINGS,
+        "OUTPUT_HEAD_FORMATS", *_RENDER_SETTINGS, *_CB_SERIALIZATION_SETTINGS,
     ),
     # --- GGUF lane ---------------------------------------------------------
     # llama.cpp's converter reads only the checkpoint.

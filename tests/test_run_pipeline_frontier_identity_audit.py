@@ -126,7 +126,7 @@ REUSE_CHANGES = [
 
 @pytest.mark.parametrize(("shape", "change"), [
     (shape, change) for shape in ("flat", "pareto-v2") for change in REUSE_CHANGES
-] + [("pareto-v2", "wrapper-metadata")])
+] + [("pareto-v2", "wrapper-metadata"), ("pareto-v2", "nested-metadata")])
 def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change, measured_point):
     shutil.copytree(measured_point(shape), tmp_path, dirs_exist_ok=True)
     base = tmp_path / "artifacts/layer_config.json"
@@ -146,8 +146,9 @@ def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change, m
         base.write_text(json.dumps(base_payload))
     if change == "changed-corpus":
         corpus.write_bytes(b"Calibration text\n")
-    if change == "candidate-metadata":
-        candidate_assignment["__prismaquant__"] = {
+    if change in {"candidate-metadata", "nested-metadata"}:
+        metadata_owner = candidate_assignment if change == "nested-metadata" else candidate_payload
+        metadata_owner["__prismaquant__"] = {
             "solve_diagnostics": {"4.75": {"solver_seconds": 2.0}},
         }
         assignment.write_text(json.dumps(candidate_payload))
@@ -162,13 +163,15 @@ def test_inplace_point_reuse_binds_current_assignment(tmp_path, shape, change, m
         payload.metadata["lazy_expert_renders"] = 1
         cache.write_bytes(pickle.dumps(payload))
     result = run_shell(tmp_path)
+    assert not (tmp_path / "calls.txt").exists()
     if change in {"changed-candidate", "changed-base", "changed-corpus"}:
         assert result.returncode == 2, (result.stdout, result.stderr)
         assert "DIFFERENT settings" in result.stdout + result.stderr
-        assert not (tmp_path / "calls.txt").exists()
+    elif change == "nested-metadata":
+        assert result.returncode != 0
+        assert "assignment: __prismaquant__ belongs outside the assignment" in result.stderr
     else:
         assert result.returncode == 0, result.stderr
-        assert not (tmp_path / "calls.txt").exists()
 
 
 def test_assignment_reader_refuses_nonexportable_selection_request(tmp_path):
