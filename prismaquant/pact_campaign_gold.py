@@ -289,6 +289,7 @@ def matches_serving_scope(runtime, scope):
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
                *, contract_raw):
     import numpy as np
+    import torch
 
     from .kl_measurement import summarize_per_sequence_kl
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
@@ -298,9 +299,13 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     require(plan.get("tensor_parallel") == scope.tensor_parallel, "Gold plan differs from tensor parallel degree")
     require(matches_serving_scope(runtime, scope) and runtime["flags"] == scope.runtime_flags, "different Stage 2 runtime")
     teacher = spec["kind"] == "teacher"
-    ids = read_tensors(base, spec["gate_ids"])["input_ids"].tolist()
+    gate_ids = read_tensors(base, spec["gate_ids"])["input_ids"]
+    require(gate_ids.ndim == 2 and gate_ids.shape[0] >= 2 and gate_ids.shape[1] > 1, "need at least two gate windows")
+    if teacher:
+        require(gate_ids.dtype in (torch.int32, torch.int64) and int(gate_ids.min()) >= 0,
+                "invalid teacher gate_ids dtype or negative token")
+    ids = gate_ids.tolist()
     gate = spec["gate_ids"]["sha256"]
-    require(len(ids) >= 2 and all(len(row) > 1 for row in ids), "need at least two gate windows")
     receipt_pin = spec["receipt"]
     stage2 = read_pin(base, receipt_pin)
     if teacher:
@@ -393,6 +398,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             kl.append(value["kl"])
     if teacher:
         positions, vocab = windows[0]["shape"]
+        require(int(gate_ids.max()) < vocab, "teacher gate_ids token outside vocabulary")
         teacher_ref = write(output, "teacher_logits.json", codec.encoded(dict(
             windows=windows, gate_ids_sha256=gate, scope_digest=scope.digest(), model_sha256=scope.checkpoint_sha256,
             shape=[len(windows), positions, vocab], vocab_size=vocab, stored_dtype="float64",

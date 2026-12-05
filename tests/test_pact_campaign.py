@@ -1647,11 +1647,11 @@ def capture_gold_teacher(tmp_path, put):
 
     receipt = receipt_fixture(tmp_path)
     receipt["scope"]["operators"] = {BF + "_R1024/q": op_row(BF, "q", ["q"], [1024])}
-    gate = write(tmp_path, "gate.safetensors", save({"input_ids": torch.tensor([[0, 1, 0], [1, 0, 2]])}))
-    spec = dict(kind="teacher", arm="teacher", gate_ids=gate,
-                source_files=put("source.json", {"model.safetensors": receipt["scope"]["checkpoint_sha256"]}))
-
-    def capture(*, model="Qwen/Qwen4-35B-A3B", dtype="bfloat16", shape=(2, 3), stored_dtype="float64"):
+    def capture(*, model="Qwen/Qwen4-35B-A3B", dtype="bfloat16", shape=(2, 3), stored_dtype="float64",
+                gate_rows=((0, 1, 0), (1, 0, 2)), gate_dtype=torch.int64):
+        gate = write(tmp_path, "gate.safetensors", save({"input_ids": torch.tensor(gate_rows, dtype=gate_dtype)}))
+        spec = dict(kind="teacher", arm="teacher", gate_ids=gate,
+                    source_files=put("source.json", {"model.safetensors": receipt["scope"]["checkpoint_sha256"]}))
         flags = {"engine_options": codec.text({"dtype": dtype})}
         receipt["scope"]["runtime_flags"] = flags
         scope = ComminglingScope.parse(receipt["scope"])
@@ -1697,6 +1697,9 @@ def test_gold_teacher_manifest_has_served_kl_metadata(capture_gold_teacher):
     ({"model": ""}, "teacher model"),
     ({"model": 1}, "teacher model"),
     ({"dtype": "float16"}, "BF16 teacher dtype"),
+    ({"gate_dtype": torch.int16}, "teacher gate_ids dtype"),
+    ({"gate_rows": ((-1, 1, 0), (1, 0, 2))}, "teacher gate_ids dtype or negative token"),
+    ({"gate_rows": ((0, 1, 3), (1, 0, 2))}, "token outside vocabulary"),
     ({"shape": (1, 3)}, "teacher window shape"),
     ({"shape": (2, 4)}, "teacher window shape"),
     ({"stored_dtype": "float32"}, "teacher window dtype"),
@@ -1705,6 +1708,7 @@ def test_gold_teacher_refuses_invalid_metadata(tmp_path, capture_gold_teacher, o
     with pytest.raises(ValueError, match=error):
         capture_gold_teacher(**options)
     assert not (tmp_path / "gold" / "teacher_logits.json").exists()
+    assert not (tmp_path / "gold" / "arm.json").exists()
 
 
 @pytest.mark.fleet_data
@@ -1720,7 +1724,7 @@ def test_pinned_served_kl_reads_gold_teacher(capture_gold_teacher):
     loader = module_from_spec(spec)
     spec.loader.exec_module(loader)
 
-    manifest_path, gate_path, scope = capture_gold_teacher()
+    manifest_path, gate_path, scope = capture_gold_teacher(gate_dtype=torch.int32)
     ids, _, teacher, records = loader.load_corpus(manifest_path, gate_path)
     assert ids == [[0, 1, 0], [1, 0, 2]]
     assert (teacher["model"], teacher["dtype"], teacher["vocab_size"], teacher["model_sha256"]) == (
