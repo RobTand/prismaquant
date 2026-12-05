@@ -10,7 +10,7 @@ from .pact_campaign_io import (
     campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c,
     require, require_spark_host, role_digest, source_model_accounting, wire_roles, write,
 )
-from .pact_campaign_plan import deployed
+from .pact_campaign_plan import deployed, manifest_format
 from .pact_platform_tiers import PLATFORM_TIERS, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, WorkloadSpec, replay_pareto_v2
 from .pact_v2_cli import replay_proposal_bytes
@@ -107,6 +107,8 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
     require(frames.keys() == fixed.keys(), "fixed frame roster differs from schedule")
     require(schedule.fixed_wire == sum(frames.values()), "price schedule fixed wire differs")
     topology = None
+    if "topology_sha256" in plan and (fixed or plan.get("fixed_members")):
+        require("topology" in prices["inputs"], "fixed frames require pinned topology")
     if "topology" in prices["inputs"]:
         topology_ref = prices["inputs"]["topology"]
         topology = read_pin(Path(prices["input_directory"]), topology_ref)
@@ -116,13 +118,18 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
                 "price topology differs from plan")
         topology = topology | {"fixed_wire_manifest": fixed}
     if fixed:
-        for name, ref in receipt.evidence.items():
-            if name.startswith("manifest/"):
-                manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
-                modules = deployed(plan, topology, manifest)[0] if plan and topology is not None else manifest["modules"]
-                for module, size in frames.items():
-                    actual = modules.get(module, {}).get("container_bytes")
-                    require(type(actual) is int and actual == size, f"{name}: manifest bytes differ for {module}")
+        manifests = {k: ref for k, ref in receipt.evidence.items() if k.startswith("manifest/")}
+        require(manifests, "fixed frames require pinned producer manifest evidence")
+        for name, ref in manifests.items():
+            manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
+            mapped = deployed(plan, topology, manifest)[0] if plan and topology is not None else {}
+            for module, expected in fixed.items():
+                source = mapped[module]["source_module"] if mapped else module
+                info = manifest["modules"].get(source, {})
+                size = info.get("container_bytes")
+                require(type(size) is int and size == frames[module], f"{name}: manifest bytes differ for {module}")
+                fmt = manifest_format(info)[0] if "family" in info else info.get("format")
+                require(info.get("format", fmt) == fmt == expected, f"{name}: manifest format differs for {module}")
     return set(fixed.values()).union(fmt for menu in schedule.blocks for option in menu for fmt in option.assignment.values())
 
 

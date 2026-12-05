@@ -26016,6 +26016,8 @@ minus source, as rational strings.
 Each matched row reports isolated, site, boundary, and checkpoint latency changes.
 The last three components give the commingling change. Their sum with isolated latency must reproduce the workload ticks exactly.
 The family count includes variable block formats and fixed Tessera wire frames. Stock norms and embeddings contribute no wire family.
+For fixed Tessera frames, the receipt must pin at least one producer manifest. Each manifest must match the byte count and format of every fixed frame.
+When the plan binds fixed frames to a topology digest, the price inputs must pin that topology.
 If supplied, `allowed_formats` must match those formats and agree across the price inputs, prices, and report.
 The `a16`, `fp8`, and `blackwell` tiers admit one, two, and three precision families.
 The registry maps hardware names to these menus. Serving still requires the pinned runtime evidence.

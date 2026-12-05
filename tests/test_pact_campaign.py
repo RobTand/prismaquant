@@ -2776,7 +2776,8 @@ def test_routed_scale_refuses_another_campaign_reply(monkeypatch):
         read(5)
 
 
-@pytest.mark.parametrize("change", ["none", "buffer", "plan_count", "truncated", "failed", "mixing", "fixed_menu", "fixed_roster"])
+@pytest.mark.parametrize("change", ["none", "buffer", "plan_count", "truncated", "failed", "mixing", "fixed_menu", "fixed_roster",
+                                    "missing_manifest", "missing_topology", "wrong_manifest_format"])
 def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_path, monkeypatch, change, put):
     from dataclasses import asdict
 
@@ -2865,9 +2866,10 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         b2[fmt] = {"wire_sha256": "b" * 64, "b2": loss}
         frames[key] = dict(container_bytes=wire, projections={})
 
+    two_fixed_frames = change in ("fixed_roster", "missing_manifest", "missing_topology", "wrong_manifest_format")
     fixed_owners, fixed_frames, fixed_formats = [], {}, {}
     fixed_modules = {"y": (BF, 3072, 30)} if change == "fixed_menu" else {}
-    if change == "fixed_roster":
+    if two_fixed_frames:
         fixed_modules = {"y": (BF, 3072, 20), "z": (FP4, 896, 30)}
     for module, (family, rung, size) in fixed_modules.items():
         fixed_formats[module] = f"{family}_R{rung}"
@@ -2881,7 +2883,13 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         for phase in (D, P):
             receipt["checkpoint_rows"].append(dict(phase=phase, active_set=sorted([*fixed_families, FP8]), price=price(0)))
         menu = [opt for opt in menu if opt.assignment["x"].startswith(FP8)]
-    if change == "fixed_roster":
+    if change == "fixed_menu":
+        # A topology-free receipt uses the producer's module names directly.
+        plan_pin = put("legacy-wire-plan.json", {k: v for k, v in plan.items() if k != "topology_sha256"})
+        scope["profile_sha256"] = plan_pin["sha256"]
+        receipt["evidence"]["manifest/arm"] = put("arm.json", {"modules": {
+            "y": dict(family="TESSERA_BF16", roles=[dict(q256=3072)], container_bytes=30)}})
+    if two_fixed_frames:
         topo = dict(blocks=[dict(module="x", members=["x"])], fixed_wire_manifest=fixed_formats | {"norm": "PASSTHROUGH"})
         topo_pin = put("wire-topology.json", topo)
         plan_pin = put("wire-plan.json", plan | dict(topology_sha256=topo_pin["sha256"],
@@ -2906,7 +2914,7 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         schedule["fixed_launches"] = {p: {"head": ["stock", "head"]} for p in (D, P)}
     shared = {k: put(f"{k}.json", data) for k, data in dict(receipt=receipt, scope=scope, catalog={"catalog": catalog}).items()}
     shared["sensitivity"] = [put("b2.json", {"per_unit": {"x": b2}})]
-    if change == "fixed_roster":
+    if two_fixed_frames:
         shared["topology"] = topo_pin
     full = list(catalog)
     universal = full[1:]
@@ -2943,6 +2951,13 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
         def rejects(spec, other, prices, report, filename, error):
             output = tmp_path / spec["track"]
             report_dir = output / "report"
+            inputs = prices["inputs"]
+            if inputs["receipt"] != shared["receipt"]:
+                solve = read_pin(output, spec["solved"])["inputs"] | {"receipt": inputs["receipt"]}
+                solve_dir = output / (filename + "-solve")
+                pact_campaign.solve_campaign(solve, tmp_path, solve_dir, schedule_base=output)
+                solved = file_pin(solve_dir / "stage3_frontier_summary.json")
+                spec, report = spec | {"solved": solved}, report | {"solved": solved}
             price_pin = write(output, filename, codec.encoded(prices))
             with pytest.raises(ValueError, match=error):
                 report_campaign(spec | {"prices": price_pin}, output, output/"rejected")
@@ -2952,17 +2967,42 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
             with pytest.raises(ValueError, match=error):
                 compare_variant_frontiers({"other": other, "forged": forged}, tmp_path)
 
-        if change == "fixed_roster":
+        if two_fixed_frames:
             assert [v["family_count"] for v in comparison["variants"].values()] == [3, 3]
             prices = read_pin(tmp_path, implicit["prices"])
             report = read_pin(tmp_path, implicit["summary"])
-            for filename, sizes, error in (("missing.json", {"y": 50}, "fixed frame roster"),
-                                           ("swapped.json", {"y": 30, "z": 20}, "manifest.*bytes")):
-                rejects(implicit_spec, explicit, prices | {"fixed_frames": sizes}, report, filename, error)
-            wrong = put("wrong-topology.json", topo | {"fixed_wire_manifest": {"y": fixed_formats["y"]}})
-            inputs = prices["inputs"] | {"topology": wrong}
-            rejects(implicit_spec, explicit, prices | {"inputs": inputs}, report | {"inputs": inputs},
-                    "wrong-roster.json", "fixed frame formats differ from topology")
+            if change == "fixed_roster":
+                for filename, sizes, error in (("missing.json", {"y": 50}, "fixed frame roster"),
+                                               ("swapped.json", {"y": 30, "z": 20}, "manifest.*bytes")):
+                    rejects(implicit_spec, explicit, prices | {"fixed_frames": sizes}, report, filename, error)
+                wrong = put("wrong-topology.json", topo | {"fixed_wire_manifest": {"y": fixed_formats["y"]}})
+                inputs = prices["inputs"] | {"topology": wrong}
+                rejects(implicit_spec, explicit, prices | {"inputs": inputs}, report | {"inputs": inputs},
+                        "wrong-roster.json", "fixed frame formats differ from topology")
+                return
+            evidence = receipt["evidence"].copy()
+            del evidence["manifest/arm"]
+            if change == "missing_manifest":
+                missing = put("missing-manifest.json", receipt | {"evidence": evidence})
+                inputs = prices["inputs"] | {"receipt": missing}
+                rejects(implicit_spec, explicit, prices | {"inputs": inputs, "fixed_frames": {"y": 30, "z": 20}},
+                        report | {"inputs": inputs}, "unverified-sizes.json", "fixed frames require pinned producer manifest evidence")
+                return
+
+            native = {key.removeprefix("producer."): info for key, info in modules.items()}
+            labeled = {m: {"format": fmt, "container_bytes": fixed_frames[m]} for m, fmt in fixed_formats.items()}
+            evidence["manifest/arm"] = put("native.json", {"modules": native | labeled})
+            bad = native | {"z": native["z"] | {"family": "TESSERA_FP8"}}
+            evidence["manifest/other"] = put("wrong-family.json", {"modules": bad})
+            conflict = put("conflicting-manifests.json", receipt | {"evidence": evidence})
+            inputs = {k: v for k, v in prices["inputs"].items() if k != "topology"} | {"receipt": conflict}
+            if change == "missing_topology":
+                rejects(implicit_spec, explicit, prices | {"inputs": inputs}, report | {"inputs": inputs},
+                        "omitted-topology.json", "fixed frames require pinned topology")
+                return
+            legacy = {k: v for k, v in inputs.items() if k != "plan_inputs"}
+            rejects(implicit_spec, explicit, prices | {"inputs": legacy}, report | {"inputs": legacy},
+                    "raw-manifest.json", "manifest/other: manifest format differs for z")
             return
         assert [v["family_count"] for v in comparison["variants"].values()] == [2, 2]
         row, = comparison["matched_resident_budgets"]["implicit"]["explicit"]["decode"]
