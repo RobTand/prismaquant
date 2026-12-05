@@ -6,14 +6,13 @@ from prismaquant.pact_campaign_prices import assemble_prices
 from tools.pact_runtime_scales import operative_scales
 
 
-def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False):
+def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured=False, m=None):
     from tessera.serving import scheme
     from tessera.export_serving import PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung
     from tessera.serving.contract import cell_executes, cell_matches_runtime
 
     route = next(r for r, family in PAYLOAD_FAMILY_BY_ROUTE.items() if family == op.family)
-    m = scope.phases[phase].M
-    regime = scheme.regime_of_m(m)
+    regime = scheme.regime_of_m(scope.phases[phase].M if m is None else m)
     pair = record["symbol"], record["decoder"]
     require(op.launches[phase] == pair and record["state"] == "served" and record["reason"] is None,
             f"unserved or different launch for {phase}/{fmt}")

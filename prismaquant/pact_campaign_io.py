@@ -140,10 +140,37 @@ def require_hessian_source(plan, expected, actual):
             "Hessian checkpoint differs from pinned source files")
 
 
-def placement_layout(families):
-    if len(set(families)) == 1:
+def _placement_layout(distinct, adjacent_repeat):
+    if distinct == 1:
         return "uniform"
-    return "alternating" if all(a != b for a,b in zip(families, families[1:])) else "blocked"
+    return "blocked" if adjacent_repeat else "alternating"
+
+
+def placement_layout(families):
+    return _placement_layout(len(set(families)), any(a == b for a, b in zip(families, families[1:])))
+
+
+def fit_placements(layouts, held_counts=None, *, counts=lambda case: case):
+    return [case for layout in ("blocked", "uniform") for case in layouts[layout]
+            if held_counts is None or counts(case) in held_counts]
+
+
+def placement_feasible(menus, *, counts=None):
+    families = sorted(set().union(*menus))
+    if len(families) <= 1:
+        return bool(menus)
+
+    # Before the trace, count families across every block without assuming adjacency.
+    target = tuple(counts.get(family, 0) for family in families) if counts is not None else None
+    states = {((0,) * len(families), -1, False)}
+    for menu in menus:
+        indices = [families.index(fmt) for fmt in menu]
+        states = {(used[:i] + (used[i] + 1,) + used[i + 1:],
+                   i if target else -1, bool(target) and (repeat or last == i))
+                  for used, last, repeat in states for i in indices if target is None or used[i] < target[i]}
+    if target is None:
+        return any(1 < max(used) <= (len(menus) + 1) // 2 for used, _, _ in states)
+    return {repeat for used, _, repeat in states if used == target} == {False, True}
 
 
 def campaign_label(value):

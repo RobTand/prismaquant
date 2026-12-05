@@ -62,13 +62,15 @@ def test_native_head_admission_checks_the_checkpoint(tmp_path, model_type, archi
 
 
 @pytest.mark.parametrize("text", [{}, {"tie_word_embeddings": False}])
-def test_native_wrapper_needs_an_explicitly_untied_text_head(tmp_path, text):
+@pytest.mark.parametrize("nested", [False, True])
+def test_native_wrapper_needs_an_exact_untied_text_head(tmp_path, text, nested):
     (tmp_path / "config.json").write_text(json.dumps({
         "model_type": "gemma4", "architectures": ["Gemma4ForConditionalGeneration"],
         "tie_word_embeddings": False, "text_config": text,
     }))
-    save_file({"lm_head.weight": torch.zeros(64, 32)}, tmp_path / "model.safetensors")
-    expected = {"FP8_E4M3", "BF16"} if text else frozenset()
+    key = "model.language_model.lm_head.weight" if nested else "lm_head.weight"
+    save_file({key: torch.zeros(64, 32)}, tmp_path / "model.safetensors")
+    expected = {"FP8_E4M3", "BF16"} if text and not nested else frozenset()
     assert native_output_head_formats(tmp_path, detect_profile(str(tmp_path))) == expected
 
 
