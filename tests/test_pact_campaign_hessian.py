@@ -235,12 +235,13 @@ def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reaso
         assert teacher.calls == 0
 
 
-def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path):
+def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path, monkeypatch):
     import sys
+    from prismaquant import row_embedding
     from prismaquant.row_embedding import RowEmbedding
 
     shard = tmp_path / "ngram.safetensors"
-    table = torch.arange(1024 * 128, dtype=torch.bfloat16).reshape(1024, 128)
+    table = torch.arange(2048 * 128, dtype=torch.bfloat16).reshape(2048, 128)
     shard.write_bytes(save({"ngram.shard_0.weight": table}))
 
     cfg = SimpleNamespace(
@@ -267,15 +268,18 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path):
         def __init__(self):
             super().__init__()
             self.config = cfg
-            self.ngram = RowEmbedding((1024, 128), [(shard, "ngram.shard_0.weight")],
+            self.ngram = RowEmbedding((2048, 128), [(shard, "ngram.shard_0.weight")],
                                       device="cpu", dtype=torch.bfloat16)
             self.lm_head = torch.nn.Linear(2048, 32, bias=False)
             self.calls = 0
 
         def forward(self, input_ids, use_cache=False):
             self.calls += 1
+            # Spaced even row IDs (0, 2, ..., 2046) force 1,024 separate scattered pread spans.
             base = input_ids.reshape(-1, 1) * 16
-            ids = (base + torch.arange(16, dtype=torch.long)).reshape(input_ids.shape[0], input_ids.shape[1], 16)
+            ids = ((base + torch.arange(16, dtype=torch.long)) * 2).reshape(
+                input_ids.shape[0], input_ids.shape[1], 16
+            )
             rows = self.ngram(ids).reshape(input_ids.shape[0], input_ids.shape[1], 2048).float()
             return SimpleNamespace(logits=self.lm_head(rows))
 
@@ -297,6 +301,15 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path):
                                  SimpleNamespace(check=check))
         return grams, recorded
 
+    pread_calls = []
+    real_pread = row_embedding._pread_into
+
+    def counting_pread(fd, buf, offset):
+        pread_calls.append((len(buf), offset))
+        return real_pread(fd, buf, offset)
+
+    monkeypatch.setattr(row_embedding, "_pread_into", counting_pread)
+
     fit = _SimulatedCudaFit(torch.arange(64, dtype=torch.long).reshape(1, 64))
     _, base_recorded = run_recording(_BaselineHeadTeacher(), fit)
     assert len(base_recorded) == 1
@@ -307,14 +320,15 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path):
     grams, row_recorded = run_recording(teacher, fit)
     assert ("lm_head",) in grams and grams[("lm_head",)].count == 64
     assert teacher.calls == 1
+    assert len(pread_calls) == 1024
     assert len(row_recorded) == 1
     label, row_cpu, row_device = row_recorded[0]
     assert label == "before fit Hessian pass"
 
-    # Measure live scattered span + tolist footprint for 1024 unique non-contiguous rows.
+    # Measure live scattered span + tolist footprint for the worst-case unique row count.
     lookups = 3 * 8
     ids_count = 64 * lookups
-    unique_rows = 1024
+    unique_rows = min(2048, ids_count)
     scattered = [(i, i + 1, i * 512) for i in range(unique_rows)]
     unique_list = list(range(unique_rows))
     measured_span_bytes = (
@@ -326,7 +340,7 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path):
     assert row_cpu - base_cpu >= expected_cpu_tensors + measured_span_bytes
     assert row_device - base_device >= expected_device_extra
 
-    # Repeated-row table (num_embeddings=2): span + row buffers are < 2 KiB, isolating CPU index charges.
+    # Repeated-row table (num_embeddings=2): isolates torch.unique sort + host unique-index peak.
     small_shard = tmp_path / "ngram_small.safetensors"
     small_shard.write_bytes(save({"ngram.shard_0.weight": table[:2].contiguous()}))
     small_teacher = _Qwen4HeadTeacher()
@@ -341,7 +355,7 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path):
     )
     _, small_recorded = run_recording(small_teacher, fit)
     _, small_cpu, small_device = small_recorded[0]
-    assert small_cpu - base_cpu >= 2 * 128 * 2 + (2 * ids_count + 2) * 8
+    assert small_cpu - base_cpu >= 5 * ids_count * 8 + 2 * 8
     assert small_device - base_device >= (2 + ids_count) * 128 * 2 + ids_count * 8
 
     def refuse_tight_cpu(label, *, reserve_bytes=0, reserve_device_bytes=0):
