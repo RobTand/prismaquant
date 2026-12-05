@@ -20,7 +20,7 @@
     },
     "row_binding": {
       "path": "/ram/prewarm/Qwen4-35B-A3B-c06f0c19/ngram/row-binding.json",
-      "sha256": "25dab44c50f958856ad84c59bbaadd63582aab5480a952a33f55842e91b6a110"
+      "sha256": "199750addc91f9fe0b706f821d0581b9d0501e920eced6904df600826347fa0e"
     }
   },
   "fixed_bf16": [
