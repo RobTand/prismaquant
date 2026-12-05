@@ -486,7 +486,8 @@ def build_campaign_plan(spec, base, output):
 def _checked_export_entry(entry, fmt, location):
     family, contract, q256 = format_lane(fmt)
     grid = entry["grid"]
-    require(grid_weight_family(grid) == family and type(entry["q256"]) is int and entry["q256"] == q256
+    require("unit_q256" not in entry and grid_weight_family(grid) == family
+            and type(entry["q256"]) is int and entry["q256"] == q256
             and grid_activation_contract(grid, entry.get("activation_contract")) == contract,
             f"plan entry differs from the assigned format at {location}")
     return entry

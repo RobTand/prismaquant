@@ -56,6 +56,7 @@ def _edition_prices(prices, schedule, edition):
 def _project_frontier(frontier, members, blocks, allowed, loss_scale, fixed_wire, width):
     candidates = []
     expected_units = {unit for units in members.values() for unit in units}
+    indexes = {block: {fmt: i for i, fmt in enumerate(sorted(menu))} for block, menu in blocks.items()}
     for point in frontier["points"]:
         assignment = point["assignment"]
         require(assignment.keys() == expected_units, "frontier point has an incomplete block assignment")
@@ -64,7 +65,7 @@ def _project_frontier(frontier, members, blocks, allowed, loss_scale, fixed_wire
         for block, menu in blocks.items():
             fmt = block_format_key({unit: assignment[unit] for unit in members[block]})
             require(fmt in allowed[block], "frontier format is outside its edition menu")
-            indices.append(sorted(menu).index(fmt))
+            indices.append(indexes[block][fmt])
             _, nbytes, _, ticks = menu[fmt]
             wire += nbytes
             loss += ticks
