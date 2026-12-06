@@ -268,177 +268,43 @@ def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reaso
         assert teacher.calls == 0
 
 
-def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
-    from tessera import hessian_capture
-    from tessera.errors import GrammarError
+@pytest.fixture
+def zero_route_capture(tmp_path, monkeypatch):
+    fit_fixture(tmp_path, monkeypatch, "zero", 2)
+    out = tmp_path / "out"
+    pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
+    return out / "hessian_capture.references.json"
+
+
+def test_zero_routes_at_tessera_publication(zero_route_capture):
     from tessera.compensate import regularize_hessian
+    from tessera.errors import GrammarError
     from tessera.export import ActivationSource
     from prismaquant.tessera_reuse_authority import CANONICAL_CAPTURE
 
-    fit_fixture(tmp_path, monkeypatch, "zero", 2)
-    out = tmp_path / "out"
-    argv = ["capture-hessians", str(tmp_path / "spec.json"), str(out)]
-    write_reference = stage.cache.write_hessian_reference
-    def check_omission(path, descriptor):
-        commitments = {name: identity for name, identity in descriptor["hessians"].items()
-                       if descriptor["counts"][name] > 0}
-        digest = hessian_capture.capture_sha256_from_units(descriptor["provenance"],
-            {name: identity["sha256"] for name, identity in commitments.items()})
-        subset = descriptor | dict(hessians=commitments, capture_sha256=digest,
-                                   rows=[dict(units=sorted(commitments), capture_sha256=digest)])
-        with pytest.raises(GrammarError, match="counts/roster differ"):
-            write_reference(path, subset)
-        write_reference(path, descriptor)
-    monkeypatch.setattr(stage.cache, "write_hessian_reference", check_omission)
-    with pytest.raises(SystemExit) as err:
-        pact_campaign.main(argv)
-    assert err.value.code == 2 and "counts/roster differ" in capsys.readouterr().err
-    assert not out.exists()
-
-    # Exercise the proposed census and payload rules in Tessera's reader.
-    monkeypatch.setattr(stage.cache, "write_hessian_reference", write_reference)
-    import inspect
-    import textwrap
-    def patch_reader(*patches):
-        from contextlib import closing
-        from itertools import chain, repeat
-        import struct
-        import torch
-        from tessera.export import ActivationSource
-        from prismaquant.digests import DIRECT_ASCII_SPACED_STRICT, chunks_sha256hex
-
-        def zero_max_abs(value):
-            if type(value) is int:
-                return value == 0
-            return (type(value) is float and
-                    struct.unpack(">Q", struct.pack(">d", value))[0] & 0x7FFFFFFFFFFFFFFF == 0)
-
-        class RoundedZero(float):
-            pass
-
-        def census_float(token):
-            value = float(token)
-            if zero_max_abs(value) and any(d in "123456789" for d in token.lower().partition("e")[0]):
-                return RoundedZero(value)
-            return value
-
-        def require_zero_gram(gram, message):
-            if bool(torch.any(gram.resolve_neg().view(torch.int32))):
-                raise hessian_capture.GrammarError(message)
-
-        def checked_commitment(reader, name):
-            item = reader._document['hessians'][name]
-            if reader._document['counts'][name] == 0:
-                columns = reader._canonical['identity']['units'][name][1]
-                header = DIRECT_ASCII_SPACED_STRICT.encoded(dict(dtype='torch.float32', shape=[columns]*2))
-                blocks, rest = divmod(4*columns**2, 65536)
-                digest = chunks_sha256hex(chain((header, b'\0'), repeat(bytes(65536), blocks), (bytes(rest),)))
-                if item['sha256'] != digest:
-                    raise hessian_capture.GrammarError(f'{name}: zero-count Hessian commitment requires +0.0')
-            return item
-
-        def refit_diagonal(H, captured):
-            h = H.diagonal()
-            dtype = {torch.float32: torch.int32, torch.float64: torch.int64,
-                     torch.float16: torch.int16, torch.bfloat16: torch.int16}.get(captured.dtype)
-            bits = (H if dtype is None else captured).contiguous().view(dtype or torch.int32)
-            return h / h.mean() if (bits & torch.iinfo(bits.dtype).max).any() else torch.ones_like(h)
-
-        helpers = dict(zero_max_abs=zero_max_abs, census_float=census_float, closing=closing,
-                       require_zero_gram=require_zero_gram, checked_commitment=checked_commitment,
-                       refit_diagonal=refit_diagonal)
-        for method, *changes in patches:
-            owner = ActivationSource if method == "for_unit" else hessian_capture.ReferenceHessians
-            original = getattr(owner, method)
-            source = textwrap.dedent(inspect.getsource(original))
-            for old, new in changes:
-                assert source.count(old) == 1
-                source = source.replace(old, new)
-            namespace = {}
-            exec(source, original.__globals__ | helpers, namespace)
-            monkeypatch.setattr(owner, method, namespace[method])
-
-    patch_reader(
-        ("__init__", ("p['census']['sha256'])", "p['census']['sha256'], parse_float=census_float)")),
-        ("_metadata", ("cap, expected=None):", "cap, expected=None, *, parse_float=None):"),
-         ("object_pairs_hook=_pairs)", "object_pairs_hook=_pairs, parse_float=parse_float)")),
-        ("_validate",
-        ("p['counts'] != census.get('counts') or",
-         "not isinstance(census.get('counts'), dict) or\n"
-         "            not all(type(n) is int and n >= 0\n"
-         "                    for counts in (p['counts'], census['counts']) for n in counts.values()) or\n"
-         "            p['counts'] != census['counts'] or"),
-        ("            not all(_positive(n) for n in p['counts'].values()) or\n", ""),
-        ("    provenance = p['provenance']", "    for name, count in p['counts'].items():\n"
-         "        if count == 0 and not zero_max_abs(census['max_abs'][name]):\n"
-         "            raise GrammarError('nonzero census maximum at zero count')\n    provenance = p['provenance']"),
-        ("        paths.add(path)", "        paths.add(path)\n"
-         "        if p['counts'][name] == 0:\n"
-         "            with closing(_HeldFile(path, cap=self._policy['max_file_bytes'])) as held:\n"
-         "                if 4*shape[1]**2 > held.stat.st_size:\n"
-         "                    raise GrammarError(f'{name}: zero-count Hessian width exceeds its canonical file size')")),
-        ("committed_units", ("{name:item['sha256'] for name,item in self._document['hessians'].items()}",
-         "{name: checked_commitment(self, name)['sha256'] for name in self._document['hessians']}")),
-        ("commitment", ("item = self._document['hessians'][name]", "item = checked_commitment(self, name)")))
-    patch_reader(
-        ("_read_and_verify", ("        if self._resident is not None:",
-         "        resident = self._resident is not None\n"
-         "        count = self._document['counts'][name]\n"
-         "        if resident and (count > 0 or name in self._verified):"),
-         ("payload['max_abs'] != self._census['max_abs'][name] or\n"
-          "                    not math.isfinite(float(payload['max_abs']))",
-          "(not zero_max_abs(payload['max_abs']) if count == 0 else\n"
-          "                     payload['max_abs'] != self._census['max_abs'][name] or\n"
-          "                     not math.isfinite(float(payload['max_abs'])))"),
-         ("            # Detach the returned H",
-          "            if count == 0:\n"
-          "                require_zero_gram(H, 'nonzero capture statistics at zero count')\n"
-          "            # Detach the returned H"),
-         ("            return result, expected['sha256']",
-          "            if resident:\n"
-          "                return self._resident_unit(name, expected), None\n"
-          "            return result, expected['sha256']")),
-        ("_resident_unit", ("    if name not in self._resident_finite:",
-         "    if self._document['counts'][name] == 0:\n"
-         "        require_zero_gram(H, 'resident Hessian must contain only +0.0 at zero count')\n"
-         "    elif name not in self._resident_finite:")),
-        ("for_unit", ("    H = H.to(device=device, dtype=torch.float32)",
-         "    captured = H\n    H = H.to(device=device, dtype=torch.float32)"),
-         ('        h = H.diagonal()\n        kwargs["refit_metric"] = (h / h.mean()).pow(alpha)',
-          '        kwargs["refit_metric"] = refit_diagonal(H, captured).pow(alpha)'),
-         ('        h = H.diagonal()\n        kwargs["refit_metric_trailing"] = (h / h.mean()).pow(alpha)',
-          '        kwargs["refit_metric_trailing"] = refit_diagonal(H, captured).pow(alpha)')))
-    pact_campaign.main(argv)
-    census = campaign_json((out / "census.json").read_bytes())
-    manifest = campaign_json((out / "capture_manifest.json").read_bytes())
+    ref = zero_route_capture
+    descriptor = campaign_json(ref.read_bytes())
+    census = read_pin(ref.parent, descriptor["census"])
+    manifest = read_pin(ref.parent, descriptor["canonical_capture"])
     zeros = {f"model.language_model.layers.{layer}.mlp.experts.1.{role}" for layer in range(2)
              for role in ("gate_proj", "up_proj", "down_proj")}
     assert {name for name, count in census["counts"].items() if count == 0} == zeros
     assert manifest["identity"]["unrouted_experts"] == sorted(zeros)
-    zero = min(zeros)
-    ref = out / "hessian_capture.references.json"
-    descriptor = campaign_json(ref.read_bytes())
-    for value in (False, 0.0):
-        counts = census["counts"] | {zero: value}
-        suffix = type(value).__name__ + ".json"
-        bad_census = write(out, "invalid-census-" + suffix, codec.encoded(census | dict(counts=counts)))
-        identity = manifest["identity"] | dict(census_sha256=bad_census["sha256"])
-        bad_manifest = write(out, "invalid-manifest-" + suffix, codec.encoded(manifest | dict(identity=identity)))
-        with pytest.raises(GrammarError, match="counts/roster differ"):
-            write_reference(out / "invalid-reference.json", descriptor | dict(
-                census=dict(path=str(out / bad_census["path"]), sha256=bad_census["sha256"]),
-                canonical_capture=dict(path=str(out / bad_manifest["path"]), sha256=bad_manifest["sha256"])))
-    load = load_hessian_descriptors(monkeypatch)
     with stage.cache.open_hessian_reference(ref) as owner:
+        assert owner.counts == census["counts"]
+        assert set(owner.committed_units()) == set(census["counts"])
         for name in zeros:
-            path = out / manifest["entries"][name]["path"]
-            payload = load(path, weights_only=True)
+            payload = torch.load(ref.parent / manifest["entries"][name]["path"], weights_only=True)
             x, h = stage.cache._validate_tensors(name, payload, census, 2)
             assert x.shape == (0, 2) and x.dtype == torch.float32
-            assert torch.equal(h, torch.zeros(2, 2)) and payload["max_abs"] == 0.0
-            assert torch.equal(owner[name], h)
-            assert torch.equal(regularize_hessian(h, count=owner.counts[name]), 1.025 * torch.eye(2))
+            assert not h.view(torch.int32).any() and payload["max_abs"] == 0.0
+            assert owner.commitment(name) == descriptor["hessians"][name]
+            gram = owner[name]
+            assert torch.equal(gram, h)
+            assert torch.equal(regularize_hessian(gram, count=owner.counts[name]), 1.025 * torch.eye(2))
         resident = {name: owner[name] for name in owner}
+
+    zero = min(zeros)
     for gram, valid in ((torch.zeros(2, 2), True), (torch.eye(2), False), (-torch.zeros(2, 2), False)):
         activation = ActivationSource.from_capture(ref, canonical_capture=CANONICAL_CAPTURE,
             refit_objective="hessian", ldlq_sigma=None, ldlq_block=2,
@@ -455,30 +321,86 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
         with activation.hessians:
             assert torch.equal(activation.for_unit(zero + ".weight", 2, "cpu")["refit_metric"], torch.ones(2))
 
+
+def test_subset_reference_keeps_the_full_census(zero_route_capture):
+    from tessera.errors import GrammarError
+    from tessera.hessian_capture import capture_sha256_from_units
+
+    ref = zero_route_capture
+    descriptor = campaign_json(ref.read_bytes())
+    counts = descriptor["counts"]
+    commitments = {name: item for name, item in descriptor["hessians"].items() if counts[name] > 0}
+    digest = capture_sha256_from_units(descriptor["provenance"],
+                                       {name: item["sha256"] for name, item in commitments.items()})
+    subset = descriptor | dict(hessians=commitments, capture_sha256=digest,
+                               rows=[dict(units=sorted(commitments), capture_sha256=digest)])
+    path = ref.with_name("subset.references.json")
+    assert stage.cache.write_hessian_reference(path, subset) == digest
+    with stage.cache.open_hessian_reference(path) as owner:
+        assert set(owner) == set(commitments) < set(counts)
+        assert owner.counts == counts
+    with pytest.raises(GrammarError, match="counts/roster differ"):
+        stage.cache.write_hessian_reference(path, subset | dict(counts={k: counts[k] for k in commitments}))
+
+
+def test_zero_route_count_requires_an_integer(zero_route_capture):
+    from tessera.errors import GrammarError
+
+    ref = zero_route_capture
+    out = ref.parent
+    descriptor = campaign_json(ref.read_bytes())
+    census = read_pin(out, descriptor["census"])
+    manifest = read_pin(out, descriptor["canonical_capture"])
+    zero = manifest["identity"]["unrouted_experts"][0]
+    for value in (False, 0.0, -1):
+        counts = census["counts"] | {zero: value}
+        suffix = type(value).__name__
+        bad_census = write(out, "c-" + suffix, codec.encoded(census | dict(counts=counts)))
+        identity = manifest["identity"] | dict(census_sha256=bad_census["sha256"])
+        bad_manifest = write(out, "m-" + suffix, codec.encoded(manifest | dict(identity=identity)))
+        with pytest.raises(GrammarError, match="counts/roster differ"):
+            stage.cache.write_hessian_reference(out / "invalid-reference.json", descriptor | dict(
+                counts=counts, census=dict(path=str(out / bad_census["path"]), sha256=bad_census["sha256"]),
+                canonical_capture=dict(path=str(out / bad_manifest["path"]), sha256=bad_manifest["sha256"])))
+
+
+@pytest.mark.parametrize("value", [1.0, -0.0], ids=["nonzero", "negative-zero"])
+def test_zero_route_refuses_malformed_statistics(tmp_path, monkeypatch, capsys, value):
+    from tessera.errors import GrammarError
+
+    fit_fixture(tmp_path, monkeypatch, "zero", 2)
     native = stage._FitGram.host_tensors
-    maximum = 7.0
+    maximum = 0.0
+
     def malformed(gram):
         h, x, max_abs = native(gram)
-        return (torch.eye(gram.cols), x, maximum) if gram.count == 0 else (h, x, max_abs)
+        if gram.count == 0:
+            h[0, 0] = value
+            return h, x, maximum
+        return h, x, max_abs
+
     monkeypatch.setattr(stage._FitGram, "host_tensors", malformed)
     bad = tmp_path / "bad"
-    argv[-1] = str(bad)
+    argv = ["capture-hessians", str(tmp_path / "spec.json"), str(bad)]
     with pytest.raises(SystemExit) as err:
         pact_campaign.main(argv)
     assert err.value.code == 2 and "nonzero statistics" in capsys.readouterr().err and not bad.exists()
 
+    # Feed malformed census and tensor values to the independent Tessera checks.
+    maximum = 7.0
     monkeypatch.setattr(stage.cache, "require_zero_capture_statistics", lambda *_: None)
     with pytest.raises(SystemExit) as err:
         pact_campaign.main(argv)
-    assert err.value.code == 2 and "nonzero census maximum" in capsys.readouterr().err and not bad.exists()
+    assert err.value.code == 2 and "census max_abs must be zero" in capsys.readouterr().err and not bad.exists()
     maximum = 0.0
     pact_campaign.main(argv)
     with stage.cache.open_hessian_reference(bad / "hessian_capture.references.json") as owner:
-        with pytest.raises(GrammarError, match="commitment"):
+        zero = next(name for name, count in owner.counts.items() if count == 0)
+        with pytest.raises(GrammarError, match="zero-count Hessian commitment"):
             owner.commitment(zero)
-        with pytest.raises(GrammarError, match="commitment"):
+        with pytest.raises(GrammarError, match="zero-count Hessian commitment"):
             owner.committed_units()
-        with pytest.raises(GrammarError, match="nonzero capture statistics"):
+        with pytest.raises(GrammarError, match="consumed Hessian must contain only"):
             owner[zero]
 
 

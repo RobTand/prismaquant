@@ -26211,7 +26211,7 @@ A routed expert with no fit tokens has an empty input tensor, a zero Gram, and a
 The manifest binds the experts with zero routes. The cache verifies their exact checkpoint names and shapes.
 It validates the whole safetensors layout on the descriptor used to check the shard digest.
 A dense projection without fit rows fails the capture.
-The pinned Tessera reference reader refuses a zero census count.
+The campaign commits every projection, including unrouted experts. The pinned Tessera reader accepts their zero counts and verifies that each committed Gram contains only float32 positive zeros.
 The shared I/O pool writes one completed group of layers while the GPU computes the next.
 Pin the resulting `hessian_capture.references.json` using `hessian_capture.pin.json` for `wire-shard` and `export-arm`.
 The wire producer checks the checkpoint file digests, fit file digest, window shape, and routed receipt and trace pins.
