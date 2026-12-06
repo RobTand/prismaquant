@@ -25,24 +25,8 @@ def _parse_contract(payload: dict) -> runtime.TesseraContract:
     return runtime._parse(payload, commit="fixture", sha="fixture", path="fixture")
 
 def _gfx1201_bf16_cell(payload: dict) -> dict:
-    base = deepcopy(next(c for c in payload["lane_eligibility"]["cells"]
-                         if c["family"] == "TESSERA_BF16_K1" and c["structure"] == "dense" and c["regime"] == "decode"))
-    base.update(
-        id="tessera_bf16_k1_dense_gfx1201_decode_resident", platform="gfx1201",
-        rungs_q256=[1024], run_tables=[[4]], arithmetic_identity="gfx1201.wmma.rne.v1:bf16",
-        runtime={"image": "registry.local/rocm/vllm@sha256:" + "a" * 64,
-                 "execution_modes": ["eager"], "vllm": "0.18.0", "torch": "2.10.0+rocm"},
-    )
-    base["evidence"]["arithmetic"] = {
-        "receipt": "docs/measurements/numerics/gfx1201_bf16_summary.json",
-        "sha256": "1" * 64, "scope": lane.ARITHMETIC_SCOPE,
-        "silicon_receipt": {
-            "schema": "tessera.rdna-wmma-arith-receipt.v1",
-            "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
-            "receipt": "docs/measurements/numerics/gfx1201_wmma_live.json", "sha256": "2" * 64,
-        },
-    }
-    return base
+    return next(c for c in payload["lane_eligibility"]["cells"] if
+                c["id"] == "tessera_bf16_k1_dense_gfx1201_decode_resident")
 
 def _regdirect_payload(payload: dict) -> tuple[dict, dict]:
     cell = deepcopy(next(c for c in payload["lane_eligibility"]["cells"]
@@ -60,7 +44,7 @@ def test_current_pin_retains_arithmetic_identities_and_publishes_rdna_extensions
     require_pinned_tessera_runtime()
     payload = _installed_payload()
     contract, table, pin = _parse_contract(payload), _parse_table(payload), load_tessera_serving_runtime_pin()
-    assert contract.contract_version == 81 and len(contract.cells) == 38 and len(contract.native_extensions) == 11
+    assert contract.contract_version == 83 and len(contract.cells) == 54 and len(contract.native_extensions) == 11
     runtime.require_pin_native_extensions_match_contract(contract, pin)
     assert {
         "tessera_regdirect_routed", "tessera_two_term_fp8_quant",
@@ -187,7 +171,7 @@ def test_v76_regdirect_t2_in_plugin_launch_admits_and_blocks_bypasses(monkeypatc
     (lambda p: p["gfx1201"]["arithmetic_identities"].pop("TESSERA_BF16_K1"), "must name every format family"),
     (lambda p: p["gfx1151"]["arithmetic_identities"].__setitem__("TESSERA_BF16_K1", ["gfx1201.wmma.rne.v1:bf16"]), "distinct arithmetic identities"),
     (lambda p: p["gfx1201"]["arithmetic_identities"].__setitem__("TESSERA_BF16_K1", ["gfx1201.wmma.rne.v1:bf16"] * 2), "distinct arithmetic identities"),
-    (lambda p: p["gfx1201"]["arithmetic_identities"].__setitem__("TESSERA_E4M3_K1", ["gfx1201.wmma.rne.v1:fp8_fp8"]), "unbacked family"),
+    (lambda p: p["gfx1151"]["arithmetic_identities"].__setitem__("TESSERA_E4M3_K1", ["gfx1151.wmma.ones_complement.v1:fp8_fp8"]), "unbacked family"),
 ])
 def test_v78_platform_arithmetic_identities_and_arch_key_refusals(mutation, match):
     payload = _installed_payload()
@@ -234,7 +218,6 @@ def test_v78_producer_valid_sm121_arithmetic_drift_null_and_space_receipt():
 def test_v78_non_sm121_cell_requires_arithmetic_identity_and_silicon_receipt():
     payload = _installed_payload()
     cell = _gfx1201_bf16_cell(payload)
-    payload["lane_eligibility"]["cells"].append(cell)
     parsed = next(c for c in _parse_table(payload).cells if c.id == cell["id"])
     assert parsed.arithmetic_identity == "gfx1201.wmma.rne.v1:bf16" and parsed.as_dict()["arithmetic_identity"] == "gfx1201.wmma.rne.v1:bf16"
     assert parsed.evidence.arithmetic is not None and parsed.evidence.arithmetic.silicon_receipt.schema == "tessera.rdna-wmma-arith-receipt.v1"
@@ -250,7 +233,6 @@ def test_v78_non_sm121_cell_requires_arithmetic_identity_and_silicon_receipt():
     ):
         broken = _installed_payload()
         mutated = _gfx1201_bf16_cell(broken)
-        broken["lane_eligibility"]["cells"].append(mutated)
         mutate(mutated, broken)
         with pytest.raises(lane.LaneEligibilityError, match=match):
             _parse_table(broken)

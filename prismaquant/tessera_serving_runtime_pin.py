@@ -385,13 +385,13 @@ TESSERA_SERVING_RUNTIME_CONTRACT_SHA256_PENDING = "PENDING_TESSERA_CONTRACT_SHA2
 #: and tessera.activation-quantizer.v3 row_terms_v1 vectors for sm_121 and
 #: bare-metal ROCm gfx1151/gfx1201 (v72-v75), and marks fused_module
 #: activation_contract shared (v74). Native extension rows are unchanged.
-#: Contract v81 adds 20 image-bound Qwen4 cells and four RDNA libraries.
+#: Contract v83 extends the Qwen4 rung ladders and records gfx1201 KL evidence.
 TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (
-    "47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea"
+    "84f0ebf9f435f10452ed1fa8c0b570a7a091baba"
 )
 TESSERA_SERVING_RUNTIME_PINNED_VERSION = "0.1.0"
 TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
-    "a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0"
+    "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06"
 )
 #: The v3 split (#1561).  ``TESSERA_SERVING_RUNTIME_PINNED_COMMIT`` above is
 #: the SERVING commit; the producer commit and the serving code digest are
@@ -401,7 +401,7 @@ TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
 #: which names the venv; ``tests/test_tessera_serving_code_identity.py``
 #: enforces that, because this module imports nothing from the package.
 TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT = (
-    "47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea"
+    "84f0ebf9f435f10452ed1fa8c0b570a7a091baba"
 )
 TESSERA_SERVING_RUNTIME_PINNED_SERVING_SOURCE_SHA256: str | None = None
 

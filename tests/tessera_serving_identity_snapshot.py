@@ -112,7 +112,7 @@ def _unit_routes(table) -> list[dict]:
                         residency=residency,
                         runtime_image=cell.runtime_image or None,
                         execution_mode=mode if cell.runtime_image else None,
-                        activation_contract=cell.activation_contract if cell.runtime_exact_image_only else None)
+                        activation_contract=cell.activation_contract if cell.runtime_exact_image_only or cell.platform == "gfx1201" else None)
                     routes.append({
                         "cell": cell.id, "rung": rung, "residency": residency,
                         "execution_mode": mode, "route": route.as_dict(),
@@ -142,7 +142,7 @@ def _dev_answer() -> dict:
                         platform=cell.platform, structure=cell.structure,
                         residency=residency, runtime_image=cell.runtime_image,
                         execution_mode=mode,
-                        activation_contract=cell.activation_contract if cell.runtime_exact_image_only else None)
+                        activation_contract=cell.activation_contract if cell.runtime_exact_image_only or cell.platform == "gfx1201" else None)
                     admitted.append({
                         "cell": cell.id, "rate_q256": rate,
                         "residency": residency, "execution_mode": mode,

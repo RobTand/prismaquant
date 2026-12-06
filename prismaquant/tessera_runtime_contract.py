@@ -448,15 +448,15 @@ TESSERA_DEV_PIN_ENV = "PRISMAQUANT_TESSERA_DEV_PIN"
 #: cell run_tables [[7]] (v71), moves activation_quantizers to v3 with sm_121
 #: and bare-metal ROCm gfx1151/gfx1201 row_terms_v1 vectors (v72-v75), and marks
 #: fused_module activation_contract shared (v74).
-#: Contract v81 adds 20 image-bound Qwen4 cells and four RDNA libraries.
-TESSERA_DEV_PIN_COMMIT = "47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea"
+#: Contract v83 extends the Qwen4 rung ladders and records gfx1201 KL evidence.
+TESSERA_DEV_PIN_COMMIT = "84f0ebf9f435f10452ed1fa8c0b570a7a091baba"
 
 #: sha256 of ``tessera/serving/runtime_contract.json`` at that commit -- the
 #: bytes a human read when the answer below was accepted.  Recorded, and
 #: compared into provenance against the bytes this run read, so prose-only
 #: drift is visible; it is not the refusal.
 TESSERA_DEV_PIN_CONTRACT_SHA256 = (
-    "a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0"
+    "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06"
 )
 
 #: Reviewed admission values, separate from the installed runtime's identity.

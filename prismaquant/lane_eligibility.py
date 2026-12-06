@@ -685,7 +685,7 @@ def cell_matches_serving_context(
         cell.platform == context.platform
         and cell.structure == context.structure
         and context.residency in cell.residency_modes
-        and (context.kernel_build is None or cell_kernel_build(cell) == context.kernel_build)
+        and (context.kernel_build is None or cell.runtime_kernel_build == context.kernel_build)
         and (cell.runtime_image == context.runtime_image
              or (context.kernel_build is not None
                  and not getattr(cell, "runtime_exact_image_only", False)))
@@ -1905,6 +1905,23 @@ def parse_lane_claims(native_extensions: Any, where: str) -> tuple[LaneClaim, ..
     return tuple(claims)
 
 
+def _launch_lane_decoder(symbol: str, decoder: str) -> str:
+    """Resolve RDNA custom ops to the decoder of their published extension lane."""
+    if not (symbol.startswith("tessera::rdna_regdirect_") or decoder.startswith("native_rdna_regdirect_")):
+        return decoder
+    from tessera import rdna_regdirect_launch as rdna
+
+    pair = (symbol, decoder)
+    if pair in (rdna.RDNA_DENSE_BF16_PAIR, rdna.RDNA_ROUTED_BF16_PAIR):
+        return rdna.RDNA_ROUTED_BF16_PAIR[1]
+    if pair in (rdna.RDNA_DENSE_FP8_PAIR, rdna.RDNA_ROUTED_FP8_PAIR,
+                rdna.RDNA_DENSE_FP8_T2_PAIR, rdna.RDNA_ROUTED_FP8_T2_PAIR):
+        return rdna.RDNA_ROUTED_FP8_PAIR[1]
+    if pair in (rdna.RDNA_DENSE_A4_PAIR, rdna.RDNA_ROUTED_A4_PAIR):
+        return rdna.RDNA_ROUTED_A4_PAIR[1]
+    raise LaneEligibilityError(f"unknown RDNA register-direct launch {pair!r}")
+
+
 def lane_claim_for_cell(cell: Any, lanes: Sequence[LaneClaim]) -> LaneClaim | None:
     """The first lane-bearing claim among this cell's launches, or ``None``.
 
@@ -1919,11 +1936,7 @@ def lane_claim_for_cell(cell: Any, lanes: Sequence[LaneClaim]) -> LaneClaim | No
     contract publishes no wire predicate for it, and inventing one here would
     be the second copy this module exists to refuse.
     """
-    decoders = {decoder for _symbol, decoder in getattr(cell, "executes", ())}
-    for claim in lanes:
-        if claim.requires is not None and claim.decoder in decoders:
-            return claim
-    return None
+    return next(iter(lane_claims_for_cell(cell, lanes)), None)
 
 
 def lane_claims_for_cell(cell: Any, lanes: Sequence[LaneClaim]
@@ -1934,7 +1947,7 @@ def lane_claims_for_cell(cell: Any, lanes: Sequence[LaneClaim]
     this answers through WHICH lanes, because since Tessera contract v42 a
     cell can launch through a lane and beside it (PQ #1274).
     """
-    decoders = {decoder for _symbol, decoder in getattr(cell, "executes", ())}
+    decoders = {_launch_lane_decoder(*pair) for pair in getattr(cell, "executes", ())}
     return tuple(claim for claim in lanes
                  if claim.requires is not None and claim.decoder in decoders)
 
@@ -2046,7 +2059,7 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
 
     def head(claim: LaneClaim) -> str:
         launches = sorted(symbol for symbol, decoder in executes
-                          if decoder == claim.decoder)
+                          if _launch_lane_decoder(symbol, decoder) == claim.decoder)
         return (
             f"cell {cell_id!r} launches {launches} through the "
             f"{claim.extension!r} lane (decoder {claim.decoder!r}), whose "
@@ -2084,7 +2097,7 @@ def cell_rung_launches(cell: Any, rate_q256: int | None, lanes: Sequence[LaneCla
             refused_decoders.add(claim.decoder)
             refused.append(f"{head(claim)} for {family} R{rate_q256} fails: "
                            + "; ".join(refusals))
-    launches = tuple(pair for pair in executes if pair[1] not in refused_decoders)
+    launches = tuple(pair for pair in executes if _launch_lane_decoder(*pair) not in refused_decoders)
     if launches:
         return True, "", launches
     return False, (
@@ -4137,6 +4150,18 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
                             f"{symbol!r} outside its resident routed "
                             f"TESSERA_E4M3_K1 {expected_activation!r} scope on "
                             f"{regdirect_platform!r}")
+                    continue
+                if symbol.startswith("tessera::rdna_regdirect_") or decoder.startswith("native_rdna_regdirect_"):
+                    from tessera import rdna_regdirect_launch as rdna
+
+                    lane = _launch_lane_decoder(symbol, decoder)
+                    prefix = {rdna.RDNA_ROUTED_BF16_PAIR[1]: rdna.RDNA_REGDIRECT_BF16_MODULE_PREFIX,
+                              rdna.RDNA_ROUTED_FP8_PAIR[1]: rdna.RDNA_REGDIRECT_E4M3_MODULE_PREFIX,
+                              rdna.RDNA_ROUTED_A4_PAIR[1]: rdna.RDNA_REGDIRECT_A4_MODULE_PREFIX}[lane]
+                    owner = lane_claims_by_ext.get(prefix)
+                    if (cell.platform not in rdna.RDNA_REGDIRECT_PLATFORMS
+                            or owner is None or owner.decoder != lane or owner.requires is None):
+                        raise LaneEligibilityError(f"{cell.id}: RDNA launch requires {prefix!r} on an RDNA platform")
                     continue
                 prefix, sep, _rest = symbol.partition("::")
                 if not sep:

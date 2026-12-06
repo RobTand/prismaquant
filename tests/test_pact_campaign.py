@@ -117,7 +117,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
         cell_id = cell["id"].split("_runtime_")[0] + "_runtime_" + canonical_json_sha256(scope, where="runtime")
         duplicates.append(cell | {"id": cell_id, "runtime": runtime})
     variant = contract | {"lane_eligibility": lane | {"cells": lane["cells"] + duplicates}}
-    assert len(variant["lane_eligibility"]["cells"]) == 58
+    assert len(variant["lane_eligibility"]["cells"]) == 74
     with pytest.raises(ValueError, match="differs from the construction census"):
         qualified_image(qwen4, mirror, contract=variant)
 
@@ -125,7 +125,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
     cell = next(c for c in admitted if c["structure"] == "dense"
                 and c["activation_contract"] == "e4m3_per_row_unfloored_t2")
     cell["runtime"]["kernel_build"] = "different-toolchain"
-    assert len(lane["cells"]) == 38
+    assert len(lane["cells"]) == 54
     with pytest.raises(ValueError, match="differs from the construction census"):
         qualified_image(qwen4, QWEN4_IMAGE, contract=contract)
 
@@ -263,7 +263,7 @@ def test_legacy_construction_census_requires_one_kernel_build(absent):
     contract = campaign_json(installed_runtime_snapshot().raw)
     plan = {"architectures": ["Lfm2MoeForCausalLM"]}
     cells = qualified_image(plan, LFM_IMAGE, contract=contract)
-    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 38
+    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 54
     if absent:
         for cell in cells:
             del cell["runtime"]["kernel_build"]
@@ -385,7 +385,7 @@ def file_pin(path, *, base=None):
     return dict(path=str(path if base is None else path.relative_to(base)), sha256=file_sha256hex(path))
 
 
-@pytest.mark.parametrize("stage", ["wire-shard", "export-arm", "stage2", "stage4"])
+@pytest.mark.parametrize("stage", ["capture-hessians", "wire-shard", "export-arm", "stage2", "stage4"])
 def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaign_checkout, put):
     from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
     from tests.container_admission import ADMISSION
@@ -407,7 +407,7 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
         return podman_command(data, row["argv"][6:] if argv is None else argv, cwd=str(cwd), image_id="sha256:"+"a"*64,
                               admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
                               cidfile=tmp_path/"cid")
-    producer = stage in ("wire-shard", "export-arm")
+    producer = stage in ("capture-hessians", "wire-shard", "export-arm")
     root = tmp_path / "pins" / load_tessera_serving_runtime_pin().producer_commit / "src"
     contract = root / "tessera/serving/runtime_contract.json"
     source, target = (root, "/tessera-producer") if producer else (contract, "/run/prismaquant/tessera_runtime_contract.json")
@@ -430,6 +430,7 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
     assert f"type=bind,src={source},dst={target},readonly" in argv
     assert ("PYTHONPATH=/workspace:/tessera-producer" if producer else "PYTHONPATH=/workspace") in argv
     assert ("TESSERA_SERVE_MODE=resident" in argv) == (not producer)
+    assert ("FLA_CACHE_MODE=strict" in argv) == (stage == "capture-hessians")
     assert any("dst=/tessera-producer" in arg for arg in argv) == producer
     with pytest.raises(RuntimeError, match="PYTHONPATH"):
         command(launch | {"env": launch["env"] | {"PYTHONPATH": launch["env"]["PYTHONPATH"] + ":/other"}})
@@ -2186,6 +2187,7 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
             assert launch["env"]["PYTHONPATH"] == "/workspace" and argv[5] == "--"
             assert launch["env"]["FLA_CACHE_MODE"] == "strict"
             assert "FLA_CONFIG_DIR" not in launch["env"]
+            assert all(m["target"] != "/tessera-producer" for m in launch["container"]["mounts"])
             argv = argv[6:]
         else:
             assert row["gpus"] == 0
@@ -2751,7 +2753,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         dispatch["kl_head"] = [[dict(rank=0, dispatch=chunks)]] * 2
     if head and not static:
         v80 = tmp_path / "installed-v80.json"
-        v80.write_bytes(snapshot.raw.replace(b'"contract_version": 81', b'"contract_version": 80'))
+        v80.write_bytes(codec.encoded(campaign_json(snapshot.raw) | {"contract_version": 80}))
         monkeypatch.setattr("prismaquant.tessera_runtime_contract.contract_path", lambda: v80)
         assert installed_runtime_snapshot().sha256 != snapshot.sha256
     artifact = dict(manifest=manifest, container_bytes={"q":wire_bytes}, wire_bytes=wire_bytes, quantizable_params=params,
@@ -3632,6 +3634,12 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
     jobs(spec, tmp_path, out, out)
     rows = campaign_json((out / "jobs.json").read_bytes())
     payloads = [read_pin(out, row["spec"]) for row in rows]
+    for row in rows:
+        launch = campaign_json(row["argv"][4].encode())
+        assert launch["env"]["PYTHONPATH"] == "/workspace:/tessera-producer"
+        assert launch["env"]["FLA_CACHE_MODE"] == "strict"
+        producer, = (mount for mount in launch["container"]["mounts"] if mount["target"] == "/tessera-producer")
+        assert producer["readonly"] and Path(producer["source"]).is_relative_to(tmp_path / "pins")
     if width == "omitted":
         assert [row["name"] for row in rows] == [f"b2-{b}-{s}-{e}" for b, s, e in bounds]
         assert [{k: payload[k] for k in part} for payload, part in zip(payloads, parts, strict=True)] == parts
