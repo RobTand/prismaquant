@@ -10,8 +10,8 @@ from struct import unpack
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex
 from .pact_campaign_roles import (
-    block_format_key, censused_head_owner, manifest_role_formats, optional_component, require_distinct_block_owners, routed_rungs,
-    validate_serving_targets,
+    block_format_key, censused_head_owner, modeled_roles_digest, module_role_formats, optional_component,
+    require_distinct_block_owners, routed_rungs, validate_serving_targets,
 )
 from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -49,8 +49,6 @@ def tensor_parts(checkpoint, mapping, keys, headers):
 
 
 def frame_identity(info, scales, *, modeled=False):
-    from .pact_campaign_mixed import modeled_roles_digest
-
     digest = modeled_roles_digest if modeled else codec.sha256
     return dict(roles_sha256=digest(info["roles"]), operative_scales=scales)
 
@@ -160,7 +158,7 @@ def verify_manifest_formats(filename, row, expected, mixed_formats):
     units = row["role_units"] if mixed else {tensor: tensor.removesuffix(".weight") for tensor in tensors}
     require(units.keys() == tensors and len(set(units.values())) == len(tensors),
             f"role unit roster differs in shard {filename}")
-    formats, _ = manifest_role_formats(module, units)
+    formats, _ = module_role_formats(module, units)
     require(block_format_key(formats) == expected and (not mixed or min(formats.values()) == mixed_formats[expected]),
             f"frame format differs in shard {filename}")
     return dict(role_formats_sha256=expected, role_units=units) if mixed else {}

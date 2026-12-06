@@ -173,7 +173,20 @@ def validate_role_formats(role_formats, *, matrix=None):
             raise ValueError("NVFP4 experts disagree on their rate schedule")
 
 
-def manifest_role_formats(module, unit_by_tensor):
+_ROLE_FIELDS = ("tensor", "role", "rows", "cols", "row_offset", "source_rows", "padding_rows",
+                "expert", "group", "source_tensor", "source_slice", "source_layout")
+
+
+def role_shape(role):
+    return {k: role[k] for k in _ROLE_FIELDS if k in role}
+
+
+def modeled_roles_digest(roles):
+    return codec.sha256([role_shape(r) | {k: r[k] for k in
+        ("q256", "cached_blob_sha256", "blob_bytes", "wire", "storage_expert") if k in r} for r in roles])
+
+
+def module_role_formats(module, unit_by_tensor):
     """Bind manifest roles to their canonical assignment units."""
     from tessera.metadata import ROUTES, module_activation_contract
 

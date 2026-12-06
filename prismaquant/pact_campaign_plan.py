@@ -19,7 +19,7 @@ from .tessera_export_surface import tessera_surface
 
 from .pact_campaign_io import campaign_json, placement_feasible, read_pin, require, role_digest, write
 from .pact_campaign_roles import (
-    censused_head_owner, format_lane, manifest_role_formats as module_role_formats, optional_component, require_distinct_block_owners,
+    censused_head_owner, format_lane, module_role_formats, optional_component, require_distinct_block_owners,
     resolve_platform_tier, tier_admits,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes, is_sha256hex

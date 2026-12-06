@@ -211,18 +211,19 @@ def test_package_keeps_the_serving_runtime_outside_the_dependency_boundary():
         return name == 'tessera.serving' or name.startswith('tessera.serving.')
 
     loader_imports = {
-        (_ROOT / "prismaquant/pact_checkpoint_files.py", "verified_module_tensors"):
+        "prismaquant.pact_checkpoint_files.verified_module_tensors":
             ("tessera.serving.scheme", ("validate_tessera_scheme",)),
-        (_ROOT / "prismaquant/pact_campaign_roles.py", "validate_serving_targets"):
+        "prismaquant.pact_campaign_roles.validate_serving_targets":
             ("tessera.serving.contract", ("construction_entry", "vllm_module_name")),
     }
     violations = []
     for path in sorted((_ROOT / 'prismaquant').rglob('*.py')):
+        module = ".".join(path.relative_to(_ROOT).with_suffix("").parts)
         tree = ast.parse(path.read_text())
         allowed = {
             node for fn in tree.body if isinstance(fn, ast.FunctionDef)
             for node in fn.body if isinstance(node, ast.ImportFrom)
-            and loader_imports.get((path, fn.name)) == (node.module, tuple(alias.name for alias in node.names))
+            and loader_imports.get(f"{module}.{fn.name}") == (node.module, tuple(alias.name for alias in node.names))
         }
         for node in ast.walk(tree):
             if node in allowed:
