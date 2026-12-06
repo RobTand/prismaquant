@@ -179,3 +179,64 @@ graph = json.loads(Path(sys.argv[1]).read_text())
 assert "prismaquant/driver.py" in graph["edges"]["prismaquant/serving_profiles.py"]
 print("Changed profile loader retains all data-derived imports")
 PY
+
+# Run the serving-profile proof corpus of tests/test_bazel_build_files.py, and
+# edits of the live source, through both generators.
+python3 -B - "$rust" "$receipt/profiles" "$fixture-profiles" <<'PY'
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, ".")
+spec = importlib.util.spec_from_file_location("corpus", "tests/test_bazel_build_files.py")
+corpus = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(corpus)
+rust, receipt, root = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+receipt.mkdir(parents=True)
+live = Path("prismaquant/serving_profiles.py").read_text()
+table, field = "_LEGACY_RUNTIME_VALIDATORS = {\n", '"codec_formats_from"'
+assert live.count(table) == 1 and live.count(field) == 1
+live_spec = json.dumps({"display": "pkg.display", "export_lane": {"codec_formats_from": ["pkg.codec:F"]},
+                        "shape_rules": [{"formats_from": ["pkg.shape:F"]}]})
+proved = {"prismaquant/runtime_shape_validators.py", "pkg/codec.py", "pkg/shape.py"}
+live_cases = {
+    "live": (live, proved),
+    "comment": (live + "# A comment changes no proof.\n", proved),
+    "new legacy module": (live.replace(table, table + '    "new": "pkg.legacy:check",\n'), proved | {"pkg/legacy.py"}),
+    # An unproved source imports every dotted spec value and no table module.
+    "renamed field": (live.replace(field, '"codec_formats_source"'), {"pkg/codec.py", "pkg/shape.py", "pkg/display.py"}),
+    # Python imports a proved table module without the test-side filter; compare the bytes only.
+    "test-side legacy module": (live.replace(table, table + '    "test": "tests.helper:check",\n'), None),
+}
+cases = [
+    *((f"proved {i}", source, corpus.PROFILE_SPEC) for i, source in enumerate(corpus.PROVED_PROFILE_LOADERS)),
+    *((f"unproven {i}", source, corpus.PROFILE_SPEC) for i, source in enumerate(corpus.UNPROVEN_PROFILE_LOADERS)),
+    *((f"malformed {i}", corpus.PROFILE_LOADER, spec) for i, spec in enumerate(corpus.MALFORMED_PROFILE_SPECS)),
+    *((name, source, live_spec) for name, (source, _) in live_cases.items()),
+]
+names = f"{corpus.PROFILE_MODULES} {corpus.PROFILE_DECOYS}".split()
+for number, (label, source, spec) in enumerate(cases):
+    case = root / str(number)
+    files = {"tools/ci/gate_durations.json": '{"files":{}}', "prismaquant/runtime_shape_validators.py": "",
+             "tests/helper.py": "",
+             "prismaquant/serving_profiles.py": source, "prismaquant/serving_profile_specs/test.json": spec,
+             **{f"pkg/{name}.py": "" for name in names}}
+    for path, text in files.items():
+        (case / path).parent.mkdir(parents=True, exist_ok=True)
+        (case / path).write_text(text)
+    subprocess.run(["git", "-C", str(case), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(case), "add", "."], check=True)
+    results = []
+    for engine, command in (("python", ["python3", "-B", "tools/bazel/build_files.py"]), ("rust", [rust])):
+        graph = receipt / f"{number}.{engine}.json"
+        run = subprocess.run([*command, "--root", str(case), "--graph-json", str(graph)], capture_output=True)
+        results.append((run.returncode, run.stdout, run.stderr, graph.read_bytes()))
+    assert results[0] == results[1], f"{label}: Python and Rust differ"
+    edges = set(json.loads(results[0][3])["edges"].get("prismaquant/serving_profiles.py", ()))
+    if live_cases.get(label, (None, None))[1] is not None:
+        assert edges == live_cases[label][1], (label, sorted(edges))
+    print(f"{label}\t{' '.join(sorted(edges))}")
+print(f"Serving-profile proof parity passed for {len(cases)} cases")
+PY
