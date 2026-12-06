@@ -9342,13 +9342,11 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
-        ":prismaquant/digests",
         ":prismaquant/fused_tuple_pruner",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_block",
         ":prismaquant/tessera_formats",
         "@pq_pip//tessera_quant",
-        "@pq_pip//torch",
     ],
 )
 

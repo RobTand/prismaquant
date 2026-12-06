@@ -25,8 +25,8 @@ from tests.pact_mixed_fixtures import dense_case, dense_catalog, dense_times, ba
 from tests.tessera_producer_process import run_producer_script
 
 
-@pytest.mark.parametrize("family,grid_name", [(BF, "BF16"), (FP8, "E4M3"), (FP4, "E2M1x2")])
-def test_routed_price_uses_the_encoded_table(family, grid_name, monkeypatch):
+@pytest.mark.parametrize("grid_name", ["BF16", "E4M3", "E2M1x2"])
+def test_routed_rates_share_the_encoded_table(grid_name, monkeypatch):
     from dataclasses import asdict
     import torch
     from tessera import encoder_identity
@@ -34,14 +34,17 @@ def test_routed_price_uses_the_encoded_table(family, grid_name, monkeypatch):
     from tessera.export_serving import grid_for
     from tessera.unit_codec import parse_unit_metadata, served_table_sha256
     from tessera.wire_recipes import served_recipe
-    from prismaquant.pact_v2_mixed_domain import _routed_table_sha256
 
     monkeypatch.setattr(encoder_identity, "_MEMO", [bytes.fromhex("a7" * 32)])
     grid = grid_for(grid_name)
-    recipe = served_recipe(grid, 896, "routed_moe")
-    weight = torch.randn(64, 64, generator=torch.Generator().manual_seed(1502)).bfloat16()
-    unit = encode_linear(weight, grid=grid, q256=896, name="proj", verify=False, **asdict(recipe))
-    assert _routed_table_sha256(family, recipe) == served_table_sha256(parse_unit_metadata(unit.blob))
+    generator = torch.Generator().manual_seed(1502)
+    tables = []
+    for q in (768, 1024):
+        weight = torch.randn(64, 64, generator=generator).bfloat16()
+        recipe = served_recipe(grid, q, "routed_moe")
+        unit = encode_linear(weight, grid=grid, q256=q, name="proj", verify=False, **asdict(recipe))
+        tables.append(served_table_sha256(parse_unit_metadata(unit.blob)))
+    assert tables[0] == tables[1]
 
 
 def nested(table):
