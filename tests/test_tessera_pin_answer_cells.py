@@ -154,13 +154,17 @@ def test_the_projection_keeps_positional_columns_and_optional_launch_scopes(monk
     parsed = {cell.id: cell for cell in contract.load_tessera_contract().cells}
     for row in rows:
         offset = int("launch_scopes" in row[13])
-        assert len(row) == 18 + offset
         cell = parsed[row[0]]
-        fields = {"image", "execution_modes", "kernel_build"}
+        assert len(row) == 18 + offset + bool(cell.arithmetic_identity)
+        if cell.arithmetic_identity:
+            assert row[-1] == {"arithmetic_identity": cell.arithmetic_identity}
+        fields = {"image", "execution_modes"}
+        if cell.runtime_kernel_build:
+            fields.add("kernel_build")
         if cell.runtime_exact_image_only:
             fields |= {"exact_image_only", "must_understand"}
         assert isinstance(row[13 + offset], dict) and set(row[13 + offset]) == fields
-        assert len(row[16 + offset]) == 7, row[0]
+        assert len(row[16 + offset]) == 7 + (cell.evidence.arithmetic is not None), row[0]
         assert row[17 + offset] == {
             "run_tables": [list(table) for table in sorted(cell.run_tables)],
             "covered_rungs_q256": sorted(cell.covered_rungs_q256),

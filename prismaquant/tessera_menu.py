@@ -115,7 +115,6 @@ from .tessera_formats import (
     scale_plane_name,
     tessera_serving_route,
     tessera_served_wire_recipe,
-    tessera_wire_recipe,
     Q256_UNIT,
 )
 from .tessera_wire_plan import (
@@ -657,7 +656,7 @@ def tessera_output_head_formats(model_path, profile, context, *,
     tp_facts = _tensor_parallel_facts(snapshot) if tensor_parallel > 1 else None
     admitted = set()
     for name in contract_attested_rung_names(snapshot):
-        parsed = parse_tessera_format_name(name)
+        parsed = parse_tessera_format_name(name, structure=context.structure)
         if parsed is None:
             continue
         family, rung = parsed
@@ -711,9 +710,10 @@ def _route_admission(
     """
     from .activation_operators import candidate_activation
     from .lane_eligibility import LaneEligibilityError, candidate_serving_context
-    from .tessera_wire_plan import tessera_rung_is_serialisable
+    from .tessera_wire_plan import family_grid_is_serialisable
 
-    parsed = parse_tessera_format_name(name)
+    structure = serving_context.structure if serving_context else None
+    parsed = parse_tessera_format_name(name, structure=structure)
     if parsed is None:
         raise TesseraMenuError(f"{name!r} is not a Tessera format name")
     family, rung = parsed
@@ -746,9 +746,9 @@ def _route_admission(
             if allowability_scope["recipe"] != served.to_config():
                 measured_reason = "allowability recipe differs from the served wire"
         measured_allowable = not measured_reason
-    recipe = tessera_wire_recipe(family, rung)
+    recipe = tessera_served_wire_recipe(family, rung, structure=structure, refuse_unattested=False)
     route = tessera_serving_route(family, recipe, rung)
-    serialisable = tessera_rung_is_serialisable(name)
+    serialisable = family_grid_is_serialisable(family)
 
     from .tessera_runtime_contract import TesseraContract
 
@@ -887,7 +887,7 @@ def tessera_resolved_serving_lane(
     """
     from .serving_profile_data import ResolvedServingLane, serving_runtime_version
 
-    if parse_tessera_format_name(name) is None:
+    if parse_tessera_format_name(name, structure=serving_context.structure if serving_context else None) is None:
         return None
     admission = (route_admission(name, serving_context=serving_context)
                  if serving_context is not None else route_admission(name))

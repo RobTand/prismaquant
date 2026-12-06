@@ -1,44 +1,4 @@
-"""The AMD Tessera profiles: a derived menu, and an export that fails closed.
-
-Rob's ruling is that the RDNA3.5 (Strix Halo, ``gfx1151``) lane is Tessera-16
-WnA16 only.  The interesting part is WHERE that lives.  It is not a rule in
-these profiles: a hardcoded format ban is what principle 1 vetoes, and it would
-go stale the day the runtime backs one more family.  It is the pinned
-contract's own ``executes: null`` for the two quantized families on that device
--- a measured platform fact, which is principle 9's carve-out and the one thing
-allowed to remove a rung.  So the profiles declare no ``format_rules`` at all,
-and what this module asserts is that the menu the platform derives EQUALS the
-set of families the contract backs there.  A contract that later backs E4M3 on
-``gfx1151`` widens the menu with no edit to either profile, and this test
-follows it.
-
-The second half is the part a reader is most likely to get wrong, and contract
-v24 is what made it concrete. The contract says BOTH AMD platforms EXECUTE
-``bf16_unquantized`` for ``TESSERA_BF16_K1``. That was never a receipt, and
-this side does not treat it as one -- backing is permission to PRICE, a cell is
-permission to ship. The history, stated because both halves have now held:
-
-* v24 gave ``gfx1201`` (RDNA4) two ``TESSERA_BF16_K1`` dense cells at rung
-  ``q256 = 1792``, the first attested AMD route; the v31 withdrawals
-  (Tessera #538 and the A4 retirement, absorbed by the 2026-09-19 pin) took
-  them back with the rest of the non-``E2M1_K2`` dense roster, and the
-  platform's ``serve_image`` returned to ``null`` with them.
-* ``gfx1151`` (Strix Halo) has never shipped a cell, and answers ``:no_cell``
-  for every family including the backed one. Since v31 ``gfx1201`` answers
-  exactly the same. Nobody here owns the hardware;
-  ``docs/strix-halo-tester-protocol.md`` in the Tessera tree is what a receipt
-  must satisfy.
-
-Each answer is asserted twice, through both resolvers, because neither alone
-says it: ``ServingLaneSpec.route_status_for``, which speaks the ``no_cell``
-vocabulary, and ``tessera_render.tessera_attesting_cells``, the predicate
-behind ``tessera_menu.route_admission`` and therefore the path production runs.
-Since #537 both resolve the pinned contract themselves -- the tracked serving
-pin plus the ``runtime_contract.json`` it names -- so no fixture hands either
-one a table, and the answers below are the ones the pinned runtime gives.
-Each has its own sm_121 control, so ``unattested`` here is never allowed to
-mean "nothing was read".
-"""
+"""The AMD research profiles read per-platform menus and matched cells from the pin."""
 from __future__ import annotations
 
 import json
@@ -163,7 +123,8 @@ def test_the_menu_equals_the_families_the_contract_backs_there(
         if platform_backs(family, profile.target_platform)
     }
     assert derived == _backed_by_contract(packaged, platform)
-    assert derived == {"TESSERA_BF16_K1"}, sorted(derived)
+    expected = {"TESSERA_BF16_K1"} if platform == "gfx1151" else set(_families(packaged))
+    assert derived == expected
 
 
 @pytest.mark.parametrize("profile_id,platform", sorted(AMD_PROFILES.items()))
@@ -213,43 +174,17 @@ def test_every_family_resolves_unattested_no_cell_on_gfx1151(pinned_table, packa
         assert flags == ()
 
 
-def test_gfx1201_ships_no_cell_and_answers_no_cell_for_every_family(pinned_table, packaged):
-    """Since the v31 withdrawals, ``gfx1201`` answers like ``gfx1151``.
-
-    Contract v24 attested the first AMD route here (two ``TESSERA_BF16_K1``
-    dense cells at ``q256 = 1792``); v31 withdrew them with the rest of the
-    non-``E2M1_K2`` dense roster (Tessera #538 and the A4 retirement), so the
-    platform is declared and backs ``bf16_unquantized`` for pricing, but no
-    cell ships and every family answers ``unattested``/``no_cell`` -- the
-    same backing-is-not-a-receipt refusal the gfx1151 tests above carry.
-    """
-    cells = _cells_on(packaged, "gfx1201")
-    assert not cells, [c["id"] for c in cells]
-    lane = _tessera_lane(packaged)
-    for family in _families(packaged):
-        status, flags, source = lane.route_status_for(
-            _rung_name(packaged, family), platform="gfx1201")
-        assert status == ROUTE_STATUS_UNATTESTED, (family, status, source)
-        assert source == f"serving_runtime_contract:{_version(packaged)}:no_cell", (
-            family, source)
-        assert flags == ()
+@pytest.mark.parametrize("name", ["TESSERA_BF16_K1_R1024", "TESSERA_E4M3_K1_R1024", "TESSERA_E2M1_K2_R896"])
+def test_gfx1201_resolves_the_measured_rungs(pinned_table, packaged, name):
+    status, flags, _ = _tessera_lane(packaged).route_status_for(name, platform="gfx1201")
+    assert status == "backed_with_serve_flag"
+    assert flags == ("TESSERA_SERVE_MODE=resident",)
 
 
 def test_an_unlisted_bf16_rung_on_gfx1201_is_still_unattested(pinned_table, packaged):
-    """A cell attests a rung, not a family on a device.
-
-    The control for the test above, on the shape that carried cells until
-    v31: the refusal that must bite is ``no_cell`` -- the platform ships no
-    cell for the family at ANY rung, which is a different token from
-    ``rung_not_listed`` precisely so a reader can tell which fact was
-    absent.
-    """
-    lane = _tessera_lane(packaged)
-    status, flags, source = lane.route_status_for(
-        "TESSERA_BF16_K1_R1024", platform="gfx1201")
-    assert status == ROUTE_STATUS_UNATTESTED, (status, source)
-    assert source == f"serving_runtime_contract:{_version(packaged)}:no_cell", source
-    assert flags == ()
+    status, flags, source = _tessera_lane(packaged).route_status_for("TESSERA_BF16_K1_R1792", platform="gfx1201")
+    assert status == ROUTE_STATUS_UNATTESTED and flags == ()
+    assert source == f"serving_runtime_contract:{_version(packaged)}:rung_not_listed"
 
 
 def test_the_same_lane_still_attests_the_sm121_cells(pinned_table, packaged):
@@ -309,32 +244,19 @@ def test_the_live_seam_finds_no_attesting_cell_on_gfx1151(packaged):
                     family, structure)
 
 
-def test_the_live_seam_finds_no_attesting_cell_on_gfx1201_either(packaged):
-    """The same fact through the path production actually runs.
-
-    ``tessera_render.tessera_attesting_cells`` is the match predicate behind
-    ``tessera_menu.route_admission`` -- the one seam that reads a serving
-    contract on Tessera's behalf -- and it resolves the pinned table itself.
-    Until the v31 withdrawals this test found the two ``TESSERA_BF16_K1``
-    cells here under the platform's OWN ROCm image; the withdrawal removed
-    them and returned ``serve_image`` to ``null``, so ``gfx1201`` now reads
-    exactly like ``gfx1151`` above: lend it the release's default image and
-    still get nothing, which is the stronger statement -- the absence is the
-    absence of a cell, not of an image.
-    """
+def test_gfx1201_attests_the_rocm_image_and_refuses_the_default_image(packaged):
+    from dataclasses import replace
     from prismaquant.lane_eligibility import ServingContext
 
-    image = str(packaged["versions"]["default_serve_image"])
-    assert packaged["lane_eligibility"]["platforms"]["gfx1201"][
-        "serve_image"] is None
-    for family in _families(packaged):
-        for structure in ("dense", "routed_moe"):
-            context = ServingContext(
-                platform="gfx1201", structure=structure, residency="resident",
-                runtime_image=image, execution_mode="eager")
-            assert tr.tessera_attesting_cells(
-                _rung_name(packaged, family), serving_context=context) == (), (
-                    family, structure)
+    rocm = packaged["lane_eligibility"]["platforms"]["gfx1201"]["serve_image"]
+    assert rocm.endswith("@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000")
+    for structure in ("dense", "routed_moe"):
+        context = ServingContext(platform="gfx1201", structure=structure, residency="resident",
+                                 runtime_image=rocm, execution_mode="eager")
+        name = "TESSERA_BF16_K1_R1024"
+        assert {cell.regime for cell in tr.tessera_attesting_cells(name, serving_context=context)} == {"decode", "batch"}
+        foreign = replace(context, runtime_image=packaged["versions"]["default_serve_image"])
+        assert tr.tessera_attesting_cells(name, serving_context=foreign) == ()
 
 
 def test_the_live_seam_still_attests_a_sm121_rung(packaged):
@@ -368,19 +290,10 @@ def test_the_contract_declares_gfx1151_and_ships_no_cell_for_it(packaged):
     assert lane_block["platforms"]["gfx1151"]["serve_image"] is None
 
 
-def test_gfx1201_declares_the_platform_ships_no_cell_and_no_serve_image(packaged):
-    """Stated once, because the gfx1201 halves above depend on it.
-
-    v10's rule reads both ways: a platform's ``serve_image`` is a digest iff
-    it has at least one cell.  At v23 ``gfx1201`` had no cell and ``null``;
-    v24 gave it both halves at once; the v31 withdrawals took both halves
-    back together -- two cells and the ROCm digest went, and the platform
-    entry is the pre-v24 shape again.
-    """
-    lane_block = packaged["lane_eligibility"]
-    assert "gfx1201" in lane_block["platforms"]
-    assert not _cells_on(packaged, "gfx1201"), [c["id"] for c in _cells_on(packaged, "gfx1201")]
-    assert lane_block["platforms"]["gfx1201"]["serve_image"] is None
-    # The AMD lane is Tessera-16 only, and a cell does not change that: the
-    # platform's ``executes`` map is what prices, and it did not move at v24.
-    assert _backed_by_contract(packaged, "gfx1201") == {"TESSERA_BF16_K1"}
+def test_gfx1201_publishes_kl_for_prefill_and_route_evidence_for_decode(packaged):
+    cells = _cells_on(packaged, "gfx1201")
+    assert len(cells) == 16
+    for regime, grade in (("batch", "kl_full_vocab"), ("decode", "route_only")):
+        rows = [c for c in cells if c["regime"] == regime]
+        assert len(rows) == 8
+        assert {c["evidence"]["grade"] for c in rows} == {grade}

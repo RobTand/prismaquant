@@ -91,22 +91,22 @@ def _fresh_cache():
 # ---------------------------------------------------------------------------
 # The measured answer
 # ---------------------------------------------------------------------------
-def _cell_groups() -> dict[tuple[str, str, str, int], list[Mapping]]:
+def _cell_groups() -> dict[tuple[str, str, str, str, int], list[Mapping]]:
     """Cells keyed the way the resolver filters them.
 
-    The lane answer is per (platform, family, structure, rung), and the pinned
+    The lane answer is per (platform, family, structure, activation, rung), and the pinned
     contract ships several cells per key (one per regime, one per residency).
     ``route_status_for`` ranks the covering cells and reports the best one, so
     the census below is grouped the same way rather than asserted cell by cell.
     """
-    groups: dict[tuple[str, str, str, int], list[Mapping]] = {}
+    groups: dict[tuple[str, str, str, str, int], list[Mapping]] = {}
     for cell in _cells():
         rungs = [int(r) for r in (cell.get("rungs_q256") or cell.get("rungs") or ())]
         assert rungs, cell["id"]
         for rung in rungs:
             groups.setdefault(
                 (str(cell["platform"]), str(cell["family"]),
-                 str(cell["structure"]), rung), []).append(cell)
+                 str(cell["structure"]), str(cell["activation_contract"]), rung), []).append(cell)
     return groups
 
 
@@ -122,9 +122,9 @@ def test_every_pinned_cell_resolves_to_its_declared_route():
     groups = _cell_groups()
     assert groups, "the pinned contract ships no eligibility cells"
     version = _pin_version()
-    for (platform, family, structure, rung), cells in sorted(groups.items()):
+    for (platform, family, structure, operator, rung), cells in sorted(groups.items()):
         status, _flags, source = _lane((structure,)).route_status_for(
-            _name_at(family, rung), platform=platform)
+            f"{_name_at(family, rung)}@{operator}", platform=platform)
         statuses = {str(c["route_status"]) for c in cells}
         assert status in statuses, (platform, family, rung, status, source)
         assert source in {f"serving_runtime_contract:{version}:{c['id']}" for c in cells}, source
@@ -135,9 +135,9 @@ def test_the_sm121_control_lane_is_natively_backed():
     """The issue's acceptance case, stated on its own so a regression is legible."""
     sm121 = [k for k in _cell_groups() if k[0] == "sm_121"]
     assert sm121, "the pinned contract ships no sm_121 cell"
-    for _platform, family, structure, rung in sorted(sm121):
+    for _platform, family, structure, operator, rung in sorted(sm121):
         status, _flags, source = _lane((structure,)).route_status_for(
-            _name_at(family, rung), platform="sm_121")
+            f"{_name_at(family, rung)}@{operator}", platform="sm_121")
         assert status in NATIVE_STATUSES, (family, rung, status, source)
         assert "absent" not in source, source
 
@@ -155,18 +155,18 @@ def test_the_published_formats_come_off_the_same_pinned_file():
     """
     from prismaquant.lane_eligibility import load_eligibility_table
     table = load_eligibility_table(contract_path=contract_path())
-    for platform, family, structure, _rung in sorted(_cell_groups()):
+    for platform, family, structure, operator, _rung in sorted(_cell_groups()):
         if platform != "sm_121":
             continue
         attested = {r for c in table.cells
                     if c.platform == platform and c.family == family
-                    and c.structure == structure for r in c.covered_rates}
+                    and c.structure == structure and c.activation_contract == operator for r in c.covered_rates}
         lo, hi = (int(v) for v in _format_row(family)["reader_rate_range_q256"])
         spare = next((r for r in range(lo, hi + 1) if r not in attested), None)
         if spare is None:  # a family the runtime reads at exactly one rate
             continue
         status, _flags, source = _lane((structure,)).route_status_for(
-            _name_at(family, spare), platform="sm_121")
+            f"{_name_at(family, spare)}@{operator}", platform="sm_121")
         assert status == ROUTE_STATUS_UNATTESTED, (family, spare, source)
         assert source == (
             f"serving_runtime_contract:{_pin_version()}:rung_not_listed"), source

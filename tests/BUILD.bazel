@@ -11650,7 +11650,6 @@ pq_py_library(
         "//:prismaquant/serving_profiles",
         "//:prismaquant/tessera_menu",
         "//:prismaquant/tessera_render",
-        "//:prismaquant/tessera_wire_plan",
         ":tessera_metadata_fixture",
         "@pq_pip//pytest",
     ],

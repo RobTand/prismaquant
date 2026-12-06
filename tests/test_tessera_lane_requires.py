@@ -444,7 +444,9 @@ def _assert_current_plan(cell, rung, table):
 
 def test_the_pinned_lane_gated_cells_check_the_producer_plan(table):
     gated = [cell for cell in table.cells if lane.lane_claim_for_cell(cell, table.lanes)]
-    assert {cell.id for cell in gated if not cell.runtime_exact_image_only} == FUSED_ROUTED_CELLS
+    assert {cell.id for cell in gated if cell.platform == "sm_121"
+            and not cell.runtime_exact_image_only} == FUSED_ROUTED_CELLS
+    assert len([cell for cell in gated if cell.platform == "gfx1201"]) == 16
     assert {(cell.family, cell.structure, cell.activation_contract, cell.regime)
             for cell in gated if cell.runtime_exact_image_only} == {
         (family, "routed_moe", operator, regime)
@@ -459,7 +461,7 @@ def test_the_pinned_lane_gated_cells_check_the_producer_plan(table):
 
 def test_lane_gated_cells_on_a_synthetic_table_check_the_producer_plan(payload):
     table = _table(_gated_carrier(payload))
-    gated = {cell.id for cell in table.cells if not cell.runtime_exact_image_only
+    gated = {cell.id for cell in table.cells if cell.platform == "sm_121" and not cell.runtime_exact_image_only
              and lane.lane_claim_for_cell(cell, table.lanes) is not None}
     assert gated == {GATED_CARRIER} | FUSED_ROUTED_CELLS
     for cell_id in gated:

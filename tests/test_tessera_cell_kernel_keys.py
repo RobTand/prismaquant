@@ -1,4 +1,5 @@
 """The producer uses kernel build and module kind for cell scope."""
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -56,7 +57,7 @@ def test_development_projection_and_review_answer_keep_the_build_name():
                for row in answer["cells"] for value in row)
 
 
-def test_legacy_compatibility_key_selects_its_historical_cell():
+def test_legacy_compatibility_key_is_not_a_published_kernel_build():
     cell = SimpleNamespace(id="historical_cell", platform="sm_121", structure="dense",
         residency_modes=("resident",), execution_modes=("eager",),
         runtime_image="example/old@sha256:" + "a" * 64, runtime_kernel_build="",
@@ -64,7 +65,8 @@ def test_legacy_compatibility_key_selects_its_historical_cell():
     key = lane.cell_key_compatibility([cell])[cell.id]
     context = lane.ServingContext(platform=cell.platform, structure=cell.structure,
         residency="resident", runtime_image=cell.runtime_image, execution_mode="eager", kernel_build=key[0])
-    assert lane.cell_matches_serving_context(cell, context, serving_source_sha256=None)
+    assert not lane.cell_matches_serving_context(cell, context, serving_source_sha256=None)
+    assert lane.cell_matches_serving_context(cell, replace(context, kernel_build=None), serving_source_sha256=None)
 
 
 def test_image_only_scope_cannot_overlap_across_build_names():

@@ -64,7 +64,7 @@ def test_current_pin_retains_arithmetic_identities_and_publishes_rdna_extensions
         table.platform_arithmetic_identities("UNKNOWN_FAMILY", "sm_121")
 
 
-def test_v81_qwen4_cells_bind_image_and_keep_the_smoke_gate():
+def test_qwen4_cells_bind_image_and_keep_the_smoke_gate():
     snapshot = runtime.installed_runtime_snapshot()
     pin = snapshot.require_exact_pin()
     assert pin.serving_source_sha256 is None
@@ -93,6 +93,39 @@ def test_v81_qwen4_cells_bind_image_and_keep_the_smoke_gate():
             refused.add((cell.activation_contract, cell.structure, cell.regime))
     assert refused == {("fp8_per_token_dynamic", structure, regime)
                        for structure in ("dense", "routed_moe") for regime in ("batch", "decode")}
+
+
+def test_v83_qwen4_measured_rungs_and_mixed_fused_receipt():
+    payload = _installed_payload()
+    assert _parse_contract(payload).fused_module.mixed_rung_receipt
+    cells = [cell for cell in _parse_table(payload).cells if cell.runtime_exact_image_only]
+    ladders = {
+        ("TESSERA_BF16_K1", "bf16_unquantized"): (range(256, 3585, 128), range(256, 2049, 128)),
+        ("TESSERA_E4M3_K1", FP8_T2): (set(range(256, 2049, 128)) | {1088}, (512, 768, 1024, 1280)),
+        ("TESSERA_E2M1_K2", "e2m1_group16_ue4m3_dynamic_t2"): (range(128, 1025, 64), range(128, 1025, 64)),
+    }
+    for (family, operator), (dense, routed) in ladders.items():
+        for structure, rungs in (("dense", dense), ("routed_moe", routed)):
+            pair = [c for c in cells if (c.family, c.activation_contract, c.structure) == (family, operator, structure)]
+            assert {c.regime for c in pair} == {"decode", "batch"}
+            assert all(set(c.rungs_q256) == set(rungs) for c in pair)
+
+
+def test_v83_rdna_fp8_t2_checks_the_extension_predicate_and_exact_launch_pair():
+    payload = _installed_payload()
+    cell = next(c for c in payload["lane_eligibility"]["cells"] if c["platform"] == "gfx1201"
+                and c["activation_contract"] == FP8_T2 and c["structure"] == "dense")
+    table = _parse_table(payload)
+    parsed = next(c for c in table.cells if c.id == cell["id"])
+    assert [claim.extension for claim in lane.lane_claims_for_cell(parsed, table.lanes)] == ["tessera_rdna_regdirect_e4m3_"]
+    assert lane.cell_rung_launches(parsed, 1024, table.lanes)[2] == (
+        ("tessera::rdna_regdirect_dense_e4m3_t2", "native_rdna_regdirect_dense_e4m3_t2"),)
+    owner = next(row for row in payload["native_extensions"] if row["module_name_prefix"] == "tessera_rdna_regdirect_e4m3_")
+    owner["lane"]["requires"].update(column_rates=[1], column_rates_routed_moe=[1])
+    assert not lane.cell_rung_launches(parsed, 1024, _parse_table(payload).lanes)[0]
+    cell["executes"][0]["decoder"] = "native_rdna_regdirect_dense_e4m3"
+    with pytest.raises(lane.LaneEligibilityError, match="unknown RDNA register-direct launch"):
+        _parse_table(payload)
 
 
 def test_v76_regdirect_t2_in_plugin_launch_admits_and_blocks_bypasses(monkeypatch):
@@ -171,7 +204,7 @@ def test_v76_regdirect_t2_in_plugin_launch_admits_and_blocks_bypasses(monkeypatc
     (lambda p: p["gfx1201"]["arithmetic_identities"].pop("TESSERA_BF16_K1"), "must name every format family"),
     (lambda p: p["gfx1151"]["arithmetic_identities"].__setitem__("TESSERA_BF16_K1", ["gfx1201.wmma.rne.v1:bf16"]), "distinct arithmetic identities"),
     (lambda p: p["gfx1201"]["arithmetic_identities"].__setitem__("TESSERA_BF16_K1", ["gfx1201.wmma.rne.v1:bf16"] * 2), "distinct arithmetic identities"),
-    (lambda p: p["gfx1151"]["arithmetic_identities"].__setitem__("TESSERA_E4M3_K1", ["gfx1151.wmma.ones_complement.v1:fp8_fp8"]), "unbacked family"),
+    (lambda p: p["gfx1151"]["arithmetic_identities"].__setitem__("TESSERA_E4M3_K1", ["gfx1151.wmma.ones_complement.v1:f16"]), "unbacked family"),
 ])
 def test_v78_platform_arithmetic_identities_and_arch_key_refusals(mutation, match):
     payload = _installed_payload()

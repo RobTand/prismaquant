@@ -1650,7 +1650,9 @@ def tessera_group_option_name(family: str, index: int) -> str:
     return key if operator is None else f"{key}@{operator}"
 
 
-def parse_tessera_format_name(name: object, *, structure: str | None = None) -> "tuple[TesseraFamily, int] | None":
+def parse_tessera_format_name(
+    name: object, *, structure: str | None = None, recipe: WireRecipe | None = None,
+) -> "tuple[TesseraFamily, int] | None":
     """Split ``TESSERA_E2M1_K2_R896`` into family and rung, or return None.
 
     Returns None rather than raising for anything that is not Tessera-shaped,
@@ -1670,7 +1672,8 @@ def parse_tessera_format_name(name: object, *, structure: str | None = None) -> 
     operator = candidate_activation(name)
     if operator is not None:
         resolve_activation_contract(spec.name, operator)
-    recipe = tessera_served_wire_recipe(spec, rung, structure=structure, refuse_unattested=False) if structure is not None else None
+    if recipe is None and structure is not None:
+        recipe = tessera_served_wire_recipe(spec, rung, structure=structure, refuse_unattested=False)
     return (spec, validate_body_rate_q256(spec, rung, recipe=recipe))
 
 
@@ -1872,9 +1875,8 @@ def format_promotion_class(fmt: object) -> str:
        ``allocator_solver`` promote a unit onto one decoder; it is not a claim
        that the rate is free, and callers must not read it as one.
 
-       Principle 9's export gate still decides whether such an assignment
-       ships, and ``mixed_rung_receipt`` is ``false``: no vLLM serve has
-       covered a mixed-rung module, only a decode identity.
+       The export gate reads the pinned contract's ``mixed_rung_receipt``
+       before it admits a mixed-rung assignment.
     """
     if not isinstance(fmt, str):
         return str(fmt)
