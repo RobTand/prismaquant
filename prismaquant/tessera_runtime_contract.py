@@ -956,6 +956,7 @@ def contract_answer(contract: "TesseraContract") -> dict:
                        for scope in cell.launch_rungs_q256) else [])
             + ([{"image": cell.runtime_image,
                    "execution_modes": sorted(cell.execution_modes),
+                   "max_world_size": cell.max_world_size,
                    **({"kernel_build": cell.runtime_kernel_build} if cell.runtime_kernel_build else {}),
                    **({"graph_mode": cell.graph_mode} if cell.graph_mode != "none" else {}),
                    **cell.runtime_image_policy()}]
@@ -2597,10 +2598,8 @@ def _parse_world_size_receipts(
 
     Contract v29 (Tessera #517) raised ``max_world_size`` above 1 and, in the
     same bump, published the served run that covers it.  This reads only the
-    numbers the ceiling rests on: which world the run served and which units it
-    executed.  The images, flags, route traces and the single-rank KL table
-    beside them are the publisher's evidence for a human, not values this side
-    decides on, so they are neither read nor projected into the answer.
+    family ceiling and the units executed. The lane reader also checks the
+    receipt scope when it derives the ceiling for each cell.
     """
     rows = tp.get("world_size_receipts", ())
     where_block = f"{path}.tensor_parallel.world_size_receipts"
@@ -2609,7 +2608,7 @@ def _parse_world_size_receipts(
     receipts: dict[str, tuple[int, frozenset[str]]] = {}
     for i, row in enumerate(rows):
         where = f"{where_block}[{i}]"
-        _admit(row, where, required=("id", "world_size", "executed_units"))
+        _admit(row, where, required=("id", "world_size", "executed_units"), optional=("platform", "serves"))
         receipt_id = str(_require(row, "id", where))
         if receipt_id in receipts:
             raise TesseraContractError(
@@ -2682,7 +2681,7 @@ def published_tensor_parallel_limits(path: str, sha: str) -> Mapping[str, int]:
     return _published_tensor_parallel(path, sha)[0]
 
 
-def pinned_tensor_parallel_limits() -> Mapping[str, int]:
+def pinned_tensor_parallel_limits(*, table_sha256: str | None = None) -> Mapping[str, int]:
     """The closed-world TP limits of the exact installed serving pin."""
     from importlib.resources import as_file
     from .tessera_serving_runtime_pin import (
@@ -2692,13 +2691,16 @@ def pinned_tensor_parallel_limits() -> Mapping[str, int]:
     pin = load_tessera_serving_runtime_pin()
     with as_file(contract_path()) as path:
         raw = path.read_bytes()
+        sha = bytes_sha256hex(raw)
+        if table_sha256 is not None and sha != table_sha256:
+            raise TesseraContractError("matched cells differ from the installed tensor-parallel contract")
         require_exact_tessera_runtime_pin(
-            pin, installed_contract_sha256=bytes_sha256hex(raw))
+            pin, installed_contract_sha256=sha)
         return _parse_contract_bytes(raw, str(path), pin.producer_commit).max_world_size
 
 
 def tp_world_admission(family: str, degree: int, limits: Mapping[str, int] | None,
-                       *, refusal: str = "") -> tuple[bool, str]:
+                       *, refusal: str = "", regimes=None) -> tuple[bool, str]:
     if degree <= 1:
         return True, ""
     if limits is None:
@@ -2706,6 +2708,8 @@ def tp_world_admission(family: str, degree: int, limits: Mapping[str, int] | Non
     ceiling = limits.get(family)
     if ceiling is None:
         return False, f"tp_unattested: the pinned contract's closed-world tensor_parallel block does not list {family}"
+    if regimes is not None:
+        ceiling = min(ceiling, min((r.max_world_size for r in regimes), default=1))
     if degree > ceiling:
         return False, (f"tp{degree}_unattested: the pinned contract attests {family} up to world size {ceiling}; "
                        f"no world_size_receipt covers {family} at world size {degree}")
@@ -2984,6 +2988,7 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
     _validate_stock_kernel_overrides(kernel_overrides, payload, path)
     activation_metadata = _parse_activation_metadata(payload, path, contract_version)
 
+    world, loader_axes = _parse_tensor_parallel(payload, path)
     lane = _require(payload, "lane_eligibility", path)
     if not isinstance(lane, Mapping):
         raise TesseraContractError(f"{path}.lane_eligibility must be an object")
@@ -3015,8 +3020,6 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
                 "Pass structural facts through admission before accepting "
                 "predicated cells."
             )
-
-    world, loader_axes = _parse_tensor_parallel(payload, path)
 
     fused = _parse_fused_module(payload, path)
 

@@ -158,7 +158,7 @@ def test_the_projection_keeps_positional_columns_and_optional_launch_scopes(monk
         assert len(row) == 18 + offset + bool(cell.arithmetic_identity)
         if cell.arithmetic_identity:
             assert row[-1] == {"arithmetic_identity": cell.arithmetic_identity}
-        fields = {"image", "execution_modes"}
+        fields = {"image", "execution_modes", "max_world_size"}
         if cell.runtime_kernel_build:
             fields.add("kernel_build")
         if cell.runtime_exact_image_only:

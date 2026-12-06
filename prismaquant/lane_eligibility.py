@@ -2354,6 +2354,7 @@ class EligibilityCell:
     #: Optional per-platform arithmetic identity (Tessera contract v78, #1841).
     #: Empty when a legacy sm_121 cell omits it.
     arithmetic_identity: str = ""
+    max_world_size: int = 1
 
     @classmethod
     def from_dict(
@@ -2368,6 +2369,7 @@ class EligibilityCell:
         run_tables: tuple[tuple[int, ...], ...] | None = None,
         allowable: Mapping[int, tuple[int, ...]] | None = None,
         legacy_activation_contract: str = "",
+        max_world_size: int = 1,
     ) -> "EligibilityCell":
         if not isinstance(payload, Mapping):
             raise LaneEligibilityError(f"{where} must be a JSON object")
@@ -2549,6 +2551,7 @@ class EligibilityCell:
             graph_mode=raw_runtime.get("graph_mode", "none"),
             legacy_activation_contract=legacy_activation_contract,
             arithmetic_identity=arithmetic_identity,
+            max_world_size=max_world_size,
         )
 
     @property
@@ -3029,6 +3032,7 @@ class RegimeRoute:
     #: reproduce them.
     evidence_attribution: str = ""
     evidence_artifact: EvidenceArtifact | None = None
+    max_world_size: int = 1
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -3346,6 +3350,7 @@ def resolve_unit_route(
             regime=regime,
             route_status=best.route_status,
             cell_id=best.id,
+            max_world_size=best.max_world_size,
             requires_serve_flags=best.requires_serve_flags,
             requires_plugins=(
                 (best.requires_plugin,) if best.requires_plugin else ()),
@@ -3488,7 +3493,7 @@ class NativeRungVerdict:
 
     kind: Literal["native", "table_absent", "rung_unpublished", "family_unpublished",
                   "legacy_scope", "context_missing", "evidence", "lane_requirements",
-                  "regime_population", "cell_missing", "pin", "activation_mismatch"]
+                  "regime_population", "cell_missing", "pin", "activation_mismatch", "world_size"]
     reason: str = ""
     cells: tuple[EligibilityCell, ...] = ()
     rate_q256: int | None = None
@@ -3615,7 +3620,7 @@ def eligibility_table_from_contract(
         block, contract.get("formats", ()), version, commit, sha256,
         native_extensions=contract.get("native_extensions"),
         activation_axis=contract_version >= 72,
-        contract_version=contract_version)
+        contract_version=contract_version, tensor_parallel=contract.get("tensor_parallel"))
 
 
 def _copy_lane_view(value, cells):
@@ -3884,9 +3889,30 @@ def _published_families(formats: Any) -> tuple[frozenset[str], frozenset[str]]:
     return frozenset(families), frozenset(trellis)
 
 
+def cell_max_world_size(cell, tensor_parallel, legacy_activation) -> int:
+    """Return the largest serving world covered by this cell's receipt."""
+    if not tensor_parallel or not isinstance(cell, Mapping):
+        return 1
+    family = cell.get("family")
+    unit = next((u for u in tensor_parallel.get("units", ()) if u["unit"] == family), None)
+    if not unit or unit["max_world_size"] <= 1 or not unit.get("world_size_receipt"):
+        return 1
+    receipt = next((r for r in tensor_parallel.get("world_size_receipts", ())
+                    if r["id"] == unit["world_size_receipt"]), None)
+    runtime = cell.get("runtime") or {}
+    if (not receipt or receipt.get("platform") != cell.get("platform")
+            or family not in receipt.get("executed_units", ())
+            or cell.get("activation_contract", legacy_activation) != legacy_activation
+            or runtime.get("graph_mode", "none") != "none"
+            or (runtime.get("exact_image_only") and
+                not any(s.get("image") == runtime.get("image") for s in receipt.get("serves", ())))):
+        return 1
+    return min(unit["max_world_size"], receipt["world_size"])
+
+
 def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
                  *, native_extensions: Any, activation_axis: bool = False,
-                 contract_version: int = 0) -> EligibilityTable:
+                 contract_version: int = 0, tensor_parallel: Mapping | None = None) -> EligibilityTable:
     """Read a ``lane_eligibility`` block beside the ``native_extensions`` it launches through.
 
     ``native_extensions`` is the contract's own table, or ``None`` when the
@@ -4001,7 +4027,8 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
             residency_modes=family_modes.get(family, ()),
             covered_rungs_q256=covered, run_tables=tables,
             allowable=allowable.get(family),
-            legacy_activation_contract=contracts_by_family.get(family) or ""))
+            legacy_activation_contract=contracts_by_family.get(family) or "",
+            max_world_size=cell_max_world_size(cell, tensor_parallel, contracts_by_family.get(family))))
     cells = tuple(cells)
 
     for cell in cells:

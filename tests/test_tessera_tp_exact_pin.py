@@ -60,6 +60,43 @@ def test_tp2_menu_keeps_only_the_same_scoped_native_rungs(pinned_payload):
         parallel_kind=menu.PARALLEL_COLUMN) == []
 
 
+@pytest.mark.parametrize("dev_pin", [False, True])
+@pytest.mark.parametrize("platform,exact,two_term,ceiling", [
+    ("gfx1201", True, True, 1),
+    ("sm_121", True, True, 1),
+    ("sm_121", True, False, 1),
+    ("sm_121", False, False, 2),
+])
+def test_fp8_dense_r1024_admission_uses_the_matched_cells(
+        pinned_payload, monkeypatch, dev_pin, platform, exact, two_term, ceiling):
+    if dev_pin:
+        monkeypatch.setenv(runtime.TESSERA_DEV_PIN_ENV, runtime.TESSERA_DEV_PIN_COMMIT)
+    operator = "e4m3_per_row_unfloored_t2" if two_term else "fp8_per_token_dynamic"
+    cell = next(c for c in pinned_payload["lane_eligibility"]["cells"]
+                if c["structure"] == "dense" and c["platform"] == platform and c["activation_contract"] == operator
+                and (platform != "sm_121" or bool(c["runtime"].get("exact_image_only")) == exact))
+    context = ServingContext(platform, "dense", "resident", cell["runtime"]["image"], "eager")
+    name = "TESSERA_E4M3_K1_R1024" + ("@" + operator if two_term else "")
+    for degree in (1, 2):
+        admission = menu.route_admission(name, serving_context=context, tp_degree=degree)
+        assert admission.max_world_size == ceiling
+        assert admission.admits(menu.MENU_ATTESTED) is (degree <= ceiling)
+
+
+def test_world_receipt_requires_same_platform_graph_and_exact_image(pinned_payload):
+    from prismaquant.lane_eligibility import cell_max_world_size
+
+    tp = pinned_payload["tensor_parallel"]
+    receipt = next(r for r in tp["world_size_receipts"] if r["id"] == "glm53_a4_stub_tp2_sm121")
+    cell = next(c for c in pinned_payload["lane_eligibility"]["cells"] if c["id"] == "tessera_e4m3_k1_dense_sm121_decode")
+    legacy = cell["activation_contract"]
+    exact = cell["runtime"] | {"exact_image_only": True, "image": receipt["serves"][0]["image"]}
+    assert cell_max_world_size(cell | {"runtime": exact}, tp, legacy) == 2
+    assert cell_max_world_size(cell | {"platform": "gfx1201", "runtime": exact}, tp, legacy) == 1
+    assert cell_max_world_size(cell | {"runtime": exact | {"graph_mode": "full_replay"}}, tp, legacy) == 1
+    assert cell_max_world_size(cell | {"runtime": exact | {"image": cell["runtime"]["image"]}}, tp, legacy) == 1
+
+
 def test_tp_fallback_refuses_answer_equivalent_unpinned_bytes(
         pinned_payload, monkeypatch, tmp_path):
     changed = {**pinned_payload,

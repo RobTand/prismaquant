@@ -247,7 +247,7 @@ def _profile_allows_format(
 
 
 def candidate_rung_admission(name, *, target_profile=None, serving_context=None,
-                             rung_allowability=None, allowability_scope=None):
+                             rung_allowability=None, allowability_scope=None, tp_degree=1):
     """One lane seam for body, auxiliary and final-assignment allowance.
 
     An omitted scope keeps the historical whole-table query.
@@ -258,6 +258,8 @@ def candidate_rung_admission(name, *, target_profile=None, serving_context=None,
         return None
     from .lane_spec import family_hook
     scope = {} if serving_context is None else {"serving_context": serving_context}
+    if tp_degree > 1:
+        scope["tp_degree"] = tp_degree
     production = not load_serving_profile(target_profile).emulation_only
     if rung_allowability is not None or production:
         scope.update(allowability=rung_allowability, require_allowability=production)
@@ -268,7 +270,7 @@ def candidate_rung_admission(name, *, target_profile=None, serving_context=None,
 
 def require_assignment_rung_allowability(assignment, *, target_profile,
                                         context_by_unit=None, rung_allowability=None,
-                                        allowability_scope_by_unit=None):
+                                        allowability_scope_by_unit=None, tp_degree=1):
     """Fixed units and serving promotion cannot introduce a withheld rung.
 
     V3 assignments require their actual unit scope. Legacy whole-table
@@ -294,7 +296,7 @@ def require_assignment_rung_allowability(assignment, *, target_profile,
         checked.add(key)
         admission = candidate_rung_admission(fmt, target_profile=target_profile,
             serving_context=context, rung_allowability=rung_allowability,
-            allowability_scope=unit_scope)
+            allowability_scope=unit_scope, tp_degree=tp_degree)
         if admission is None:
             continue
         family = fr.format_family_of(fr.canonical_format_name(fmt))
@@ -1684,7 +1686,8 @@ def build_candidates(stats: dict, costs: dict, formats: list[fr.FormatSpec],
                 if cache_key not in admission_cache:
                     admission_cache[cache_key] = candidate_rung_admission(
                         spec.name, target_profile=target_profile, serving_context=serving_context,
-                        rung_allowability=rung_allowability, allowability_scope=unit_scope)
+                        rung_allowability=rung_allowability, allowability_scope=unit_scope,
+                        tp_degree=allowability_tensor_parallel)
                 admission = admission_cache[cache_key]
                 if (
                     (production_allocation or rung_allowability is not None

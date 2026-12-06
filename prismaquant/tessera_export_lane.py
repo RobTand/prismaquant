@@ -1448,7 +1448,7 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
         attested = {**(projection["geometry"] if projection is not None else {}),
                     **(mtp_projection["geometry"] if mtp_projection is not None else {})}
         formats = load_published_formats(contract_path=path)
-        limits = pinned_tensor_parallel_limits() if tp_degree > 1 and selected else None
+        limits = pinned_tensor_parallel_limits(table_sha256=table.contract_sha256) if tp_degree > 1 and selected else None
         routes = {}
         admitted_research: dict[str, dict] = {}
         for name, fmt in sorted(selected.items()):
@@ -1486,9 +1486,6 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                 # aggregation remains the producer's job, not a local guess.
                 role_split=False, in_features=columns, out_features=rows,
                 published_formats=formats)
-            legal, reason = tp_world_admission(facts.payload_family, tp_degree, limits)
-            if not legal:
-                raise TesseraExportLaneError(f"{name}: {reason}")
             if name not in attested:
                 predicated = [cell.id for cell in table.cells
                               if cell.family == facts.payload_family and cell.covers_rung(facts)
@@ -1500,6 +1497,9 @@ def require_assignment_scope(model_path: str | Path, assignment_path: str | Path
                         "executed-unit projection; source-member dimensions do not attest "
                         "a fused execution shape")
             route = resolve_unit_route(facts, table, **target.as_dict(), activation_contract=operator)
+            legal, reason = tp_world_admission(facts.payload_family, tp_degree, limits, regimes=route.regimes)
+            if not legal:
+                raise TesseraExportLaneError(f"{name}: {reason}")
             if (route.route_status not in (ROUTE_STATUS_BACKED, ROUTE_STATUS_BACKED_WITH_SERVE_FLAG)
                     or any(row.qualification != QUALIFICATION_DEVICE_QUALIFIED for row in route.regimes)):
                 if not admit_research_routes:

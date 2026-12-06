@@ -10848,7 +10848,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -10917,7 +10918,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -10989,7 +10991,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
-      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130",
+      "max_world_size": 1
      },
      "0.30.1rc1.dev336+gaf5b4857e.d20260929",
      "2.13.0+cu130",
@@ -11626,6 +11629,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -15118,7 +15122,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
-      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130",
+      "max_world_size": 1
      },
      "0.30.1rc1.dev336+gaf5b4857e.d20260929",
      "2.13.0+cu130",
@@ -15757,6 +15762,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -19244,7 +19250,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -19313,7 +19320,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -19381,7 +19389,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
-      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130",
+      "max_world_size": 1
      },
      "0.30.1rc1.dev336+gaf5b4857e.d20260929",
      "2.13.0+cu130",
@@ -19476,6 +19485,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -21386,7 +21396,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
-      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130",
+      "max_world_size": 1
      },
      "0.30.1rc1.dev336+gaf5b4857e.d20260929",
      "2.13.0+cu130",
@@ -21483,6 +21494,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -23392,7 +23404,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -23461,7 +23474,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -23529,7 +23543,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
-      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130",
+      "max_world_size": 1
      },
      "0.28.1rc1.dev397+gfd4a15126.d20260904",
      "2.13.0+cu130",
@@ -23624,6 +23639,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -24651,6 +24667,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -24720,7 +24737,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
-      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130",
+      "max_world_size": 1
      },
      "0.28.1rc1.dev397+gfd4a15126.d20260904",
      "2.13.0+cu130",
@@ -24817,6 +24835,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -25844,6 +25863,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -25912,7 +25932,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -25981,7 +26002,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -26049,7 +26071,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
-      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130",
+      "max_world_size": 1
      },
      "0.28.1rc1.dev397+gfd4a15126.d20260904",
      "2.13.0+cu130",
@@ -26144,6 +26167,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -27171,6 +27195,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -27240,7 +27265,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
-      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130",
+      "max_world_size": 1
      },
      "0.28.1rc1.dev397+gfd4a15126.d20260904",
      "2.13.0+cu130",
@@ -27337,6 +27363,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -28364,6 +28391,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -28432,7 +28460,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -28501,7 +28530,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -28570,7 +28600,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -28637,7 +28668,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -28714,7 +28746,8 @@
        "eager"
       ],
       "image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
-      "kernel_build": "legacy-toolchain/0.28.0/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.28.0/2.13.0+cu130",
+      "max_world_size": 2
      },
      "0.28.0",
      "2.13.0+cu130",
@@ -28795,7 +28828,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
-      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130",
+      "max_world_size": 2
      },
      "0.28.1rc1.dev397+gfd4a15126.d20260904",
      "2.13.0+cu130",
@@ -30733,6 +30767,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -32654,7 +32689,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
-      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130",
+      "max_world_size": 2
      },
      "0.30.1rc1.dev336+gaf5b4857e.d20260929",
      "2.13.0+cu130",
@@ -33241,6 +33277,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -33578,7 +33615,8 @@
        "eager"
       ],
       "image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
-      "kernel_build": "legacy-toolchain/0.28.0/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.28.0/2.13.0+cu130",
+      "max_world_size": 2
      },
      "0.28.0",
      "2.13.0+cu130",
@@ -33661,7 +33699,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
-      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130",
+      "max_world_size": 2
      },
      "0.28.1rc1.dev397+gfd4a15126.d20260904",
      "2.13.0+cu130",
@@ -35601,6 +35640,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -37522,7 +37562,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
-      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130",
+      "max_world_size": 2
      },
      "0.30.1rc1.dev336+gaf5b4857e.d20260929",
      "2.13.0+cu130",
@@ -38111,6 +38152,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -38438,7 +38480,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -38507,7 +38550,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -38576,7 +38620,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -38643,7 +38688,8 @@
       "execution_modes": [
        "eager"
       ],
-      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "max_world_size": 1
      },
      "0.30.0.dev0",
      "2.11.0+rocm7.2.4.git5fbd98f3",
@@ -38784,7 +38830,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
-      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130",
+      "max_world_size": 2
      },
      "0.28.1rc1.dev397+gfd4a15126.d20260904",
      "2.13.0+cu130",
@@ -39379,6 +39426,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -39477,7 +39525,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
-      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130",
+      "max_world_size": 2
      },
      "0.30.1rc1.dev336+gaf5b4857e.d20260929",
      "2.13.0+cu130",
@@ -40064,6 +40113,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -40465,7 +40515,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
-      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130",
+      "max_world_size": 2
      },
      "0.28.1rc1.dev397+gfd4a15126.d20260904",
      "2.13.0+cu130",
@@ -41062,6 +41113,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
@@ -41160,7 +41212,8 @@
        "eager"
       ],
       "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
-      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130"
+      "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130",
+      "max_world_size": 2
      },
      "0.30.1rc1.dev336+gaf5b4857e.d20260929",
      "2.13.0+cu130",
@@ -41749,6 +41802,7 @@
       ],
       "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
       "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+      "max_world_size": 1,
       "must_understand": [
        "exact_image_only"
       ]
