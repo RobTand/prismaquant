@@ -26405,8 +26405,19 @@ source range. Each slice uses its parent's Hessian and the runtime scale.
 Stage 1 reconstructs each native projection in row order for B2. Prices bind
 the ordered slice digests for fixed and variable frames. Stage 4 checks the physical frame. The exporter
 requires Tessera's per-slice cached-unit API for this path.
-The `jobs` command emits a `wire-shard` job per block or contiguous expert
-shard in the qualified serving image. For TP greater than one, a single runtime
+By default, the `jobs` command emits one `wire-shard` job per block or contiguous expert shard in the qualified serving image.
+A positive `layers_per_shard` groups dense blocks by layer range under `work_dir/wire-bundles`.
+The untied output head follows the decoder layers. Each MoE shard keeps its own job.
+A bundle verifies its checkpoint and fit capture once. Stage 1 reads each original shard receipt through the bundle pin.
+The producer loads one stacked expert tensor at a time. It prepares each unit's scale planes and input identities together.
+Within each chunk, Tessera encodes roles with the same shape and LDL schedule at one format.
+One background writer checks and writes the role blobs. It accepts up to 32 outstanding writes and 256 MiB of blobs.
+A larger blob runs alone. The producer waits for all writes before it publishes the shard catalog.
+CPU Flux run `f6nE6Njt6X9` compared three formats against the serial encoder at `6695eaf0a`.
+Across three formats, the dense fixture used six calls for nine role encodes. The routed fixture used twelve calls for eighteen role encodes.
+Both produced the same wire, catalog, and pin bytes. The run used `compare.sh` in `/mnt/shared/flux-jobs/pq5911-0AlpqLXj`.
+The `compare/` directory contains the CPU profiles and the Netdata samples.
+For TP greater than one, a single runtime
 command reads the shard's role blobs, checks their digests, and returns the byte
 count for each role on each rank. The wire job checks the construction census for
 each dense owner. The serving image must have qualified Tessera cells that name its full reference.

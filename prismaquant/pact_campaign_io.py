@@ -221,6 +221,10 @@ def campaign_label(value):
     return value
 
 
+def shard_suffix(shard):
+    return f"{campaign_label(shard['block'])}-{shard['start']}-{shard['end']}"
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
