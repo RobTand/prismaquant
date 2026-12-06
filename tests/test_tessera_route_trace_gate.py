@@ -230,6 +230,8 @@ def test_the_packaged_contract_prices_m44e1_as_served():
     }
     expected_executes["sm_121"]["TESSERA_E4M3_K1"] += ("e4m3_per_row_unfloored_t2",)
     expected_executes["sm_121"]["TESSERA_E2M1_K2"] += ("e2m1_group16_ue4m3_dynamic_t2",)
+    expected_executes["gfx1201"]["TESSERA_E4M3_K1"] = ("fp8_per_token_dynamic", "e4m3_per_row_unfloored_t2")
+    expected_executes["gfx1201"]["TESSERA_E2M1_K2"] = ("e2m1_group16_ue4m3_static",)
     assert executes == expected_executes
     verdict = gate.compare_route_traces(
         _traces(), expected_ranks=2, config=_config(), platform="sm_121",

@@ -106,12 +106,10 @@ def test_every_family_on_every_declared_platform():
     assert seen_backed and seen_unbacked, (seen_backed, seen_unbacked)
 
 
-def test_the_amd_lane_is_tessera_16_only():
-    """Rob's ruling, and the contract states it as a measured platform fact."""
+def test_the_amd_platforms_price_their_qualified_families():
     executes = _executes()
-    for amd in ("gfx1151", "gfx1201"):
-        backed = {f for f, c in executes[amd].items() if c is not None}
-        assert backed == {"TESSERA_BF16_K1"}, (amd, sorted(backed))
+    assert {f for f, c in executes["gfx1151"].items() if c is not None} == {"TESSERA_BF16_K1"}
+    assert {f for f, c in executes["gfx1201"].items() if c is not None} == set(FAMILIES)
     assert not {f for f, c in executes["sm_121"].items() if c is None}
 
 

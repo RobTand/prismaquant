@@ -2781,16 +2781,17 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The producer and serving pin is `47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea` under schema v2.
-Contract v81 uses lane schema v12, has 38 cells, and has SHA-256
-`a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0`.
+The producer and serving pin is `4313b26ba64b188c0c4d5dd30287507788f64b48` under schema v2.
+Contract v83 uses lane schema v12, has 54 cells, and has SHA-256
+`0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
 PrismaQuant admits dense and routed units within those cells.
 Tessera #1719 removes the routed E2M1 start-state requirement. Whole TP1 units pass the lane predicate.
 Receipt-bound launches retain their measured scope: IMG-N routed E4M3 decode/batch cells scope `executes` to `native_routed_window_classes_e4m3mma` at `R896`, `R928`, `R1024`, and `R1088` (v70).
 BF16 covers dense R769-R1279 and routed R1024 on IMG-N `5be13705` at TP1 only.
 The five measured BF16 dense rungs are 832, 880, 960, 1024, and 1088.
-E4M3 keeps its TP2 ceiling. IMG-G routed R768 uses the v66 class-launch receipt.
+The E4M3 TP2 receipt covers legacy activation on `sm_121` with graph mode `none`.
+An exact-image cell also requires its own image in the receipt. The Qwen4 and gfx1201 FP8 T2 cells admit TP1 only. IMG-G routed R768 uses the v66 class-launch receipt.
 PQ2471 grants narrow to BF16 TP1 and E4M3 TP2. They add no new rung or image.
 Contract v72–v78 also publish `activation_operators` (four `T=1`/`T=2` operators), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2), `fused_module.fields.activation_contract = "shared"`, `tessera.activation-quantizer.v3` `row_terms_v1` attestations for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`, Order 6C routed FP8 `T=2` native extensions (`tessera_regdirect_routed*.so`, `tessera_two_term_fp8_quant*.so`; v76), below-`sm_89` FP16 E4M3 Triton stamps (`native_window_gemm_f16`, `native_window_moe_compact_f16`; v77), and per-`(platform, family)` `arithmetic_identities` plus cell `arithmetic_identity` and `evidence.arithmetic.silicon_receipt` enforcement for non-`sm_121` cells (v78, #1841). Contract v79 adds four RDNA register-direct HIP libraries.
 All 11 published `native_extensions` rows and all three published stock kernel and activation override library matchers (`tessera_mla_prefill_*.so`, `tessera_mhc_fused_*.so`, `tessera_multi_term_nvfp4*.so`) are transcribed into `tessera_serving_runtime_pin.json` and tracked by `tools/serve_fingerprint.py`.
@@ -2805,7 +2806,11 @@ Contract v80 publishes the Qwen4 text-body construction census with `selected_ta
 Body cell lookup uses the serving cell table.
 If the census image differs, output-head admission matches the census vLLM version and any kernel build the census records.
 The matched cells must cover one image and share one recorded kernel build.
-Contract v81 adds 20 image-bound Qwen4 cells. The evidence gate refuses four legacy FP8 cells whose smoke status is `repetitive`.
+Contract v82 adds 16 resident, eager cells on gfx1201. Eight carry full-vocabulary KL in v83.
+Contract v83 expands 12 of the 20 exact-image Qwen4 cells across their measured rungs.
+The v83 routed rates for each LUT family use one canonical table recipe. PACT mixed-domain pricing checks the recipes and charges one shared table across projections and experts.
+Uniform-anchor byte totals must agree with the measured resident census before PACT prices a mixed assignment.
+The Qwen4 TP1 receipts cover mixed-rung fused modules and untied ParallelLMHead routes. The evidence gate refuses four legacy FP8 cells whose smoke status is `repetitive`.
 See PQ #5774 and Tessera #2531.
 
 
@@ -25954,8 +25959,8 @@ The restricted CLI and Python entry points require a Spark host. Container jobs 
 Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
 Each row declares the PACT stage and mounts the checkout read-only at `/workspace`.
 The launcher checks the stage command and its two path operands. It checks the checkout against the commit that Flux admitted.
-Capture jobs and Stage 1 use the capture image with `PYTHONPATH=/workspace`.
-`wire-shard` and `export-arm` mount the pinned Tessera producer source read-only at `/tessera-producer`.
+All capture stages use the capture image with strict FLA caching. `capture-routes` uses `PYTHONPATH=/workspace`.
+`capture-hessians`, `stage1`, `wire-shard`, and `export-arm` mount the pinned Tessera producer source read-only at `/tessera-producer`.
 The launcher checks the full tree against the provisioned manifest and verifies the contract digest. The provisioner uses the same full tree check, including bytecode files.
 It sets `PYTHONPATH=/workspace:/tessera-producer` for these jobs.
 Stage 2 and Stage 4 mount the pinned contract file read-only at `/run/prismaquant/tessera_runtime_contract.json`.
@@ -26171,7 +26176,7 @@ forward and a serving image for the qualified vLLM cells. Job generation
 requires the capture image digest for Stage 0. Later measurement stages require both image digests and the qualified serving image. Each job checks its launch digest.
 The capture job also checks the pinned Transformers, Torch and FLA versions.
 Qwen4 uses the verified `qwen4-5774-capture` image by its registry digest.
-The plan names the v81 cells' serving image by its manifest digest
+The plan names the v83 cells' serving image by its manifest digest
 `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`.
 The image carries the Qwen4 component-boundary mapper patch in
 `vllm/model_executor/models/qwen3_5.py`, approved in Tessera #2425.
@@ -26206,7 +26211,7 @@ A routed expert with no fit tokens has an empty input tensor, a zero Gram, and a
 The manifest binds the experts with zero routes. The cache verifies their exact checkpoint names and shapes.
 It validates the whole safetensors layout on the descriptor used to check the shard digest.
 A dense projection without fit rows fails the capture.
-The pinned Tessera reference reader refuses a zero census count.
+The campaign commits every projection, including unrouted experts. The pinned Tessera reader accepts their zero counts and verifies that each committed Gram contains only float32 positive zeros.
 The shared I/O pool writes one completed group of layers while the GPU computes the next.
 Pin the resulting `hessian_capture.references.json` using `hessian_capture.pin.json` for `wire-shard` and `export-arm`.
 The wire producer checks the checkpoint file digests, fit file digest, window shape, and routed receipt and trace pins.
@@ -31041,7 +31046,7 @@ checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
 digests (#5807). The fill reads and hashes the shards through an open checkpoint
 snapshot. It refuses a symlink at the checkpoint root or a weight manifest
-that differs from the shard bytes. At the pinned Tessera commit `47c9d81b1`,
+that differs from the shard bytes. At the pinned Tessera commit `4313b26ba`,
 `tools/tessera_route_census.py` emits `checkpoint_identity` after the
 checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight

@@ -50,7 +50,8 @@ def _v44(payload):
         requires.pop(FIELD)
         requires["column_rates"] = [4]
     block = payload["lane_eligibility"]
-    block["cells"] = [cell for cell in block["cells"] if not cell["runtime"].get("exact_image_only")]
+    block["cells"] = [cell for cell in block["cells"] if cell["platform"] == "sm_121"
+                      and not cell["runtime"].get("exact_image_only")]
     payload["native_extensions"] = [
         row for row in payload["native_extensions"]
         if row["module_name_prefix"] != FUSED_LANES[2]

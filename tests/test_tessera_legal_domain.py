@@ -328,7 +328,8 @@ def test_native_qualification_is_exactly_the_reviewed_primary_cells(native_quali
              if cell[2] in domain.PRIMARY_FAMILIES]
     assert cells and all(cell[8] == 'device_qualified' for cell in cells)
     expected = {(cell[2], rate, cell[3]) for cell in cells
-                for rate in set(cell[5]) | set(cell[-1]["covered_rungs_q256"])}
+                for field in cell if isinstance(field, dict) and "covered_rungs_q256" in field
+                for rate in set(cell[5]) | set(field["covered_rungs_q256"])}
     primary = {t for t in native_qualification if t[0] in domain.PRIMARY_FAMILIES}
     assert primary == expected
     assert (E2, 896, "routed_moe") in native_qualification

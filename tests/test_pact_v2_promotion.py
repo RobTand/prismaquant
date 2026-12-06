@@ -25,7 +25,7 @@ PIN = "served_validation_receipt_sha256"
 REFUSAL = "proposal-only PACT frontiers require served validation before selection"
 ASSIGNMENT = {f"model.layers.{i}.mlp.down_proj": "TESSERA_E4M3_K1_R1024" for i in (0, 1)}
 METRICS = dict(bpp=4.25, kl=.031, kl_stderr=.002, ppl=7.5, kl_p95=.08, kl_p99=.12, kl_max=.16)
-TARGET = dict(platform="sm_121", runtime_image="example/vllm@sha256:" + "8" * 64,
+TARGET = dict(platform="sm_121", runtime_image="vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
               execution_mode="eager", residency="resident")
 
 
@@ -209,30 +209,14 @@ def test_promotion_refuses_unscoped_metrics_and_contradictory_totals(tmp_path, s
 
 
 def _preflight_fixture(tmp_path, monkeypatch, names):
-    contract = tmp_path / "runtime_contract.json"
-    family = "TESSERA_E4M3_K1"
-    cells = [dict(id=f"dense_{regime}", platform=TARGET["platform"], family=family, structure="dense", regime=regime,
-                  rungs_q256=[1024], activation_contract="fp8_per_token_dynamic", route_status="backed_with_serve_flag",
-                  qualification="device_qualified", requires_plugin="tessera", predicates=[],
-                  requires_serve_flags=["TESSERA_SERVE_MODE=resident"],
-                  executes=[dict(symbol="torch.bmm", decoder="torch_window")],
-                  runtime=dict(image=TARGET["runtime_image"], execution_modes=["eager"])) for regime in ("decode", "batch")]
-    contract.write_bytes(_canonical({
-        "formats": [dict(family=family, kind="tessera_wire", name_pattern=family + "_R{k}",
-                         reader_rate_range_q256=[256, 2048], residency_modes=["resident"])],
-        "lane_eligibility": dict(schema="tessera.lane-eligibility.v5", platforms={TARGET["platform"]: {}},
-                                 regimes=["decode", "batch"], structures=["dense"], cells=cells),
-    }))
-    monkeypatch.setattr(exporter, "packaged_contract_path", lambda: contract)
-    for gate in ("require_executes_derived_from_contract", "require_producer_tools", "require_producer_repo_is_pinned"):
+    for gate in ("require_producer_tools", "require_producer_repo_is_pinned"):
         monkeypatch.setattr(exporter, gate, tuple)
-    monkeypatch.setattr(exporter, "require_release_pin", lambda: None)
     (tmp_path / "config.json").write_text('{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}')
     size = 64 * 64 * 2
     header = _canonical({name + ".weight": dict(dtype="BF16", shape=[64, 64], data_offsets=[i * size, (i + 1) * size])
                          for i, name in enumerate(names)})
     (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + bytes(len(names) * size))
-    return _sha(contract.read_bytes())
+    return _sha(exporter.packaged_contract_path().read_bytes())
 
 
 @pytest.mark.parametrize("served", [False, True], ids=["uniform", "mixed"], indirect=True)
@@ -281,7 +265,8 @@ def test_both_clis_keep_receipt_and_export_standing(tmp_path, served, monkeypatc
     assert preflight["serving_target"] == TARGET
     assert set(preflight["selected_serving_scope"]["by_unit"]) == selected
     for route in preflight["selected_serving_scope"]["by_unit"].values():
-        assert {item["cell_id"] for item in route["regime_routes"]} == {"dense_decode", "dense_batch"}
+        assert {item["cell_id"] for item in route["regime_routes"]} == {
+            "tessera_e4m3_k1_dense_sm121_decode", "tessera_e4m3_k1_dense_sm121_batch"}
     from prismaquant.digests import canonical_json_sha256
     scope = supplied["tessera_serving_scope"]
     assert preflight["build"]["tessera_serving_scope_sha256"] == canonical_json_sha256(scope, where="scope")

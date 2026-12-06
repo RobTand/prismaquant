@@ -365,9 +365,9 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                                   {head:{"roles":role_rows[head,1024]}}, plan, QWEN4_IMAGE)
     sealed_scope = ComminglingScope.parse(rec["scope"])
     assert captured_price_check(checks,snapshot.eligibility,sealed_scope,head_key,D,1024,record,QWEN4_IMAGE,1)["agreement"]["agrees"]
-    checks[head_key][D][fmt(2560)] = checks[head_key][D][fmt(1024)]
+    checks[head_key][D][fmt(3712)] = checks[head_key][D][fmt(1024)]
     with pytest.raises(ValueError,match="qualified launch"):
-        captured_price_check(checks,snapshot.eligibility,sealed_scope,head_key,D,2560,record,QWEN4_IMAGE,1)
+        captured_price_check(checks,snapshot.eligibility,sealed_scope,head_key,D,3712,record,QWEN4_IMAGE,1)
     request = dict(plan_inputs=inputs, topology=topology, receipt=receipt_ref, scope=put("scope", rec["scope"]),
         catalog=put("catalog", {"catalog":catalog}), trial_evidence="trace", platform_tier="blackwell",
         sensitivity=[put("b2", dict(per_unit=b2, plan_inputs_sha256=inputs["sha256"], weights_sha256=shard["sha256"],

@@ -174,7 +174,7 @@ def _head_formats(formats, entries, shape, degree, owner, context):
         try:
             require_head_candidate(entry["grid"], entry["q256"], entry.get("activation_contract"), owner, shape,
                                    tp_degree=degree, context=context)
-            verdict = snapshot_rung_admission(fmt, snapshot, serving_context=context)
+            verdict = snapshot_rung_admission(fmt, snapshot, serving_context=context, tp_degree=degree)
             require(verdict.admitted, verdict.reason)
         except ValueError as exc:
             refusals.append(str(exc))

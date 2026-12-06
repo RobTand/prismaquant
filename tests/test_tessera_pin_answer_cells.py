@@ -84,22 +84,9 @@ def test_the_answers_cells_are_the_documents_cells(lane_table):
 
 
 def test_the_answer_names_the_platform_every_cell_was_measured_on(lane_table):
-    """Why the platform column is load-bearing rather than decorative.
-
-    Before contract v24 every cell was ``sm_121`` and the column could have
-    been dropped without any row becoming ambiguous. It could not between
-    v24 and v31, when the document published cells on two platforms. The
-    v31 withdrawals (Tessera #538 and the A4 retirement, absorbed by the
-    2026-09-19 pin) emptied ``gfx1201`` again, so today the roster is
-    ``sm_121``-only -- and the column stays because a roster keyed on the
-    id alone is a roster whose reader cannot say WHERE a row was measured,
-    which is exactly the ambiguity that returns the day a second platform
-    ships a cell. The assert is therefore the honest one for a
-    single-platform roster: the answer's platform set is non-empty and is
-    the document's own, no more and no less.
-    """
+    """Both the sm_121 and gfx1201 cells must retain their measured platform."""
     platforms = {str(row[1]) for row in contract.TESSERA_DEV_PIN_ANSWER["cells"]}
-    assert platforms, sorted(platforms)
+    assert platforms == {"sm_121", "gfx1201"}
     declared = set(lane_table["platforms"])
     assert platforms <= declared, sorted(platforms - declared)
     documents = {str(row["platform"]) for row in lane_table["cells"]}
@@ -153,7 +140,7 @@ def test_every_cell_publishes_its_runtime_scope(lane_table):
 def test_every_cells_evidence_block_is_closed(lane_table):
     for row in lane_table["cells"]:
         evidence = row["evidence"]
-        assert set(evidence) == EVIDENCE_KEYS, (row["id"], sorted(evidence))
+        assert set(evidence) == (EVIDENCE_KEYS | ({"arithmetic"} if row["platform"] == "gfx1201" else set())), (row["id"], sorted(evidence))
         assert evidence["grade"] in lane.EVIDENCE_GRADES, evidence["grade"]
         assert set(evidence["smoke"]) == {
             "status", "receipt", "attribution", "control", "record"}, row["id"]
@@ -167,13 +154,17 @@ def test_the_projection_keeps_positional_columns_and_optional_launch_scopes(monk
     parsed = {cell.id: cell for cell in contract.load_tessera_contract().cells}
     for row in rows:
         offset = int("launch_scopes" in row[13])
-        assert len(row) == 18 + offset
         cell = parsed[row[0]]
-        fields = {"image", "execution_modes", "kernel_build"}
+        assert len(row) == 18 + offset + bool(cell.arithmetic_identity)
+        if cell.arithmetic_identity:
+            assert row[-1] == {"arithmetic_identity": cell.arithmetic_identity}
+        fields = {"image", "execution_modes", "max_world_size"}
+        if cell.runtime_kernel_build:
+            fields.add("kernel_build")
         if cell.runtime_exact_image_only:
             fields |= {"exact_image_only", "must_understand"}
         assert isinstance(row[13 + offset], dict) and set(row[13 + offset]) == fields
-        assert len(row[16 + offset]) == 7, row[0]
+        assert len(row[16 + offset]) == 7 + (cell.evidence.arithmetic is not None), row[0]
         assert row[17 + offset] == {
             "run_tables": [list(table) for table in sorted(cell.run_tables)],
             "covered_rungs_q256": sorted(cell.covered_rungs_q256),

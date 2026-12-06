@@ -665,19 +665,12 @@ def test_a_new_top_level_block_is_not_a_re_review(dev_pin, monkeypatch, tmp_path
     # Same additive block, and one value a gate DOES read moved with it.  The
     # gate must fire, or the pass above proved nothing.
     also_moved = _json.loads(_json.dumps(additive))
-    for entry in also_moved["formats"]:
-        if entry["family"] == "TESSERA_E2M1_K2":
-            entry["reader_rate_range_q256"] = [256, 896]
-            if "allowable_rungs" in entry:
-                entry["allowable_rungs"]["range_q256"] = [256, 896]
-                entry["allowable_rungs"]["run_tables"] = [
-                    t for t in entry["allowable_rungs"]["run_tables"]
-                    if min(t) >= 2 and max(t) <= 7
-                ]
+    bf16 = next(row for row in also_moved["formats"] if row["family"] == "TESSERA_BF16_K1")
+    bf16["reader_rate_range_q256"] = [256, 3840]  # All measured BF16 rungs remain in range.
     _written(also_moved)
     with pytest.raises(trc.TesseraContractError) as exc:
         trc.load_tessera_contract()
-    assert "families[TESSERA_E2M1_K2].reader_rate_range_q256" in str(exc.value)
+    assert "families[TESSERA_BF16_K1].reader_rate_range_q256" in str(exc.value)
 
 
 def test_a_moved_answer_refuses_and_names_the_field(dev_pin, monkeypatch, tmp_path):
@@ -940,7 +933,7 @@ assert contract is not None
 assert contract.commit == pin.commit == trc.TESSERA_DEV_PIN_COMMIT
 assert contract.sha256 == snapshot.sha256 == pin.contract_sha256 == trc.TESSERA_DEV_PIN_CONTRACT_SHA256
 published = {cell['id'] for cell in json.loads(snapshot.raw)['lane_eligibility']['cells']}
-assert len(published) == 38
+assert len(published) == 54
 assert {cell.id for cell in contract.cells} == published
 assert {cell.id for cell in snapshot.eligibility.cells} == published
 assert 'tessera.metadata' in sys.modules
@@ -1266,10 +1259,8 @@ def test_pre_aggregation_offers_a_fused_group_one_family_and_free_rates():
     publishes it: ``fused_module.fields`` marks ``q256`` ``per_member``
     (contract v6, RobTand/tessera#37), and the fold reads that block instead
     of restating it. The licence passed below is the installed contract's own,
-    so this enumerates mixed rungs only while that block says so. Two things
-    it still does not say: ``mixed_rung_receipt`` is ``false``, so no *serve*
-    has covered such a module, and principle 9's export gate is what decides
-    whether such an assignment ships.
+    so this enumerates mixed rungs only while that block says so.
+    The v83 receipt covers mixed rungs on the Qwen4 image. Export checks the assignment.
     """
     from prismaquant.allocator_candidates import tessera_group_composites
     from prismaquant.allocator_solver import Candidate
