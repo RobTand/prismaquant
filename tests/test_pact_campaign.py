@@ -743,10 +743,10 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
             request = worker.keywords["request"]
             if request["action"] == "logits":
                 import numpy as np
-                np.save(request["args"]["destination"], np.zeros((2, 6), dtype=np.float32))
+                np.save(request["args"]["destination"], np.zeros((1, 6), dtype=np.float64))
             result = {"open": 0, "finish": dict(records={}, order=[], joined=0., whole=0.),
                       "extensions": {"tessera.so": "a"*64}, "inventory": {"rank": 0},
-                      "logits": {"token": 5, "logp": -1., "nll": 1.}}
+                      "logits": {"token": 5, "logp": -1., "nll": 1., "vocab_size": 6}}
             return [runtime_reply(dict(request, rank=0), lambda: result.get(request["action"], {}))]
 
         def generate(self, *args, **kwargs):
@@ -1634,6 +1634,115 @@ def test_heldout_window_reads_full_teacher_vocabulary(tmp_path):
     assert arm["kl"] == pytest.approx(0.5 * log(2) + 0.5 * log(2 / 3))
     with pytest.raises(ValueError, match="teacher window digest"):
         score_window(probe([0.125, 0.125, 0.75]), tokens, tmp_path/"arm.npy", dict(ref, sha256="0"*64))
+
+
+@pytest.fixture
+def capture_gold_teacher(tmp_path, put):
+    from math import log
+
+    import numpy as np
+    from safetensors.torch import save
+
+    from prismaquant.pact_campaign_gold import served_arm
+
+    receipt = receipt_fixture(tmp_path)
+    receipt["scope"]["operators"] = {BF + "_R1024/q": op_row(BF, "q", ["q"], [1024])}
+    def capture(*, model="Qwen/Qwen4-35B-A3B", dtype="bfloat16", shape=(2, 3), stored_dtype="float64",
+                gate_rows=((0, 1, 0), (1, 0, 2)), gate_dtype=torch.int64):
+        gate = write(tmp_path, "gate.safetensors", save({"input_ids": torch.tensor(gate_rows, dtype=gate_dtype)}))
+        spec = dict(kind="teacher", arm="teacher", gate_ids=gate,
+                    source_files=put("source.json", {"model.safetensors": receipt["scope"]["checkpoint_sha256"]}))
+        flags = {"engine_options": codec.text({"dtype": dtype})}
+        receipt["scope"]["runtime_flags"] = flags
+        scope = ComminglingScope.parse(receipt["scope"])
+        runtime = dict(contract_sha256=scope.contract_sha256, tp=scope.tensor_parallel,
+                       image_digest=scope.runtime_image_digest, tessera_commit=scope.tessera_commit,
+                       execution_mode=scope.execution_mode, decode_once=scope.tessera_e4m3_decode_once, flags=flags)
+        output = tmp_path / "gold"
+        output.mkdir()
+
+        def call(action, *, tokens, destination, teacher):
+            assert action == "logits" and teacher is None
+            logits = torch.tensor([0.25, 0.25, 0.5], dtype=torch.float64).log().expand(len(tokens), -1)
+            probe = SimpleNamespace(rank=0, hidden=logits, score_logits=lambda x: (x, {}))
+            score = score_window(probe, tokens, destination, teacher)
+            if shape != (2, 3) or stored_dtype != "float64":
+                np.save(destination, np.zeros(shape, dtype=stored_dtype))
+            return [score]
+
+        def forward(prompts, *, mode, routes):
+            generated = SimpleNamespace(token_ids=[2], logprobs=[{2: SimpleNamespace(logprob=log(0.5))}])
+            return [], [SimpleNamespace(outputs=[generated])]
+
+        served_arm(dict(spec, receipt=put("receipt.json", receipt)), tmp_path, output,
+                   dict(model=model, tensor_parallel=1), {}, {}, runtime,
+                   call, forward, [], None, scope, {}, contract_raw=None)
+        return output / "teacher_logits.json", tmp_path / gate["path"], scope
+
+    return capture
+
+
+def test_gold_teacher_manifest_has_served_kl_metadata(capture_gold_teacher):
+    manifest_path, gate, scope = capture_gold_teacher(dtype="bf16")
+    manifest = campaign_json(manifest_path.read_bytes())
+    assert manifest == dict(shape=[2, 2, 3], vocab_size=3, stored_dtype="float64", model_dtype="bf16",
+                           model="Qwen/Qwen4-35B-A3B", gate_ids_sha256=file_sha256hex(gate),
+                           scope_digest=scope.digest(), model_sha256=scope.checkpoint_sha256,
+                           windows=[dict(file_pin(path, base=manifest_path.parent), byte_count=path.stat().st_size,
+                                         dtype="float64", shape=[2, 3])
+                                    for path in (manifest_path.with_name(f"window-{i}.npy") for i in range(2))])
+
+
+@pytest.mark.parametrize(("options", "error"), [
+    ({"model": ""}, "teacher model"),
+    ({"model": 1}, "teacher model"),
+    ({"dtype": "float16"}, "BF16 teacher dtype"),
+    ({"gate_dtype": torch.int16}, "teacher gate_ids dtype"),
+    ({"gate_rows": ((-1, 1, 0), (1, 0, 2))}, "teacher gate_ids dtype or negative token"),
+    ({"gate_rows": ((0, 1, 3), (1, 0, 2))}, "token outside vocabulary"),
+    ({"gate_rows": ((3, 1, 0), (1, 0, 2))}, "token outside vocabulary"),
+    ({"shape": (1, 3)}, "teacher window shape"),
+    ({"shape": (2, 4)}, "teacher window shape"),
+    ({"stored_dtype": "float32"}, "teacher window dtype"),
+])
+def test_gold_teacher_refuses_invalid_metadata(tmp_path, capture_gold_teacher, options, error):
+    with pytest.raises(ValueError, match=error):
+        capture_gold_teacher(**options)
+    assert not (tmp_path / "gold" / "teacher_logits.json").exists()
+    assert not (tmp_path / "gold" / "arm.json").exists()
+
+
+@pytest.mark.fleet_data
+def test_pinned_served_kl_reads_gold_teacher(capture_gold_teacher):
+    from importlib.util import module_from_spec, spec_from_file_location
+    from math import log
+
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    commit = load_tessera_serving_runtime_pin().commit
+    source = Path("/mnt/shared/tessera-pins") / commit / "tools/served_kl.py"
+    spec = spec_from_file_location("tessera_served_kl", source)
+    loader = module_from_spec(spec)
+    spec.loader.exec_module(loader)
+
+    manifest_path, gate_path, scope = capture_gold_teacher(gate_dtype=torch.int32)
+    ids, _, teacher, records = loader.load_corpus(manifest_path, gate_path)
+    assert ids == [[0, 1, 0], [1, 0, 2]]
+    assert (teacher["model"], teacher["dtype"], teacher["vocab_size"], teacher["model_sha256"]) == (
+        "Qwen/Qwen4-35B-A3B", "bfloat16", 3, scope.checkpoint_sha256)
+    for record in records:
+        window, _ = loader.load_window(manifest_path.parent, record, (2, 3))
+        torch.testing.assert_close(window, torch.tensor([[log(0.25), log(0.25), log(0.5)]] * 2,
+                                                       dtype=torch.float64))
+    manifest = campaign_json(manifest_path.read_bytes())
+    for field, value, error in (("shape", [2, 1, 3], "gate_ids shape"),
+                                ("model_dtype", "float16", "BF16 teacher model and dtype")):
+        manifest_path.write_bytes(codec.encoded(manifest | {field: value}))
+        with pytest.raises(ValueError, match=error):
+            loader.load_corpus(manifest_path, gate_path)
+    for field, value in (("shape", [1, 3]), ("byte_count", 0)):
+        with pytest.raises(ValueError, match=field):
+            loader.load_window(manifest_path.parent, records[0] | {field: value}, (2, 3))
 
 
 @pytest.mark.parametrize("change", ["served", "fallback", "other_kernel", "other_qualified_kernel", "unqualified_image", "kind"])
