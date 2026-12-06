@@ -122,8 +122,7 @@ def _read_source_checkpoint_digest_cache(
     return reusable
 
 
-def canonical_fingerprint_key(fingerprint):
-    return DIRECT_ASCII_LAX.text(fingerprint)
+canonical_fingerprint_key = DIRECT_ASCII_LAX.text
 
 
 def portable_fingerprint_key(fingerprint: dict[str, object]) -> str:
