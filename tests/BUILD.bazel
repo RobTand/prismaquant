@@ -6698,9 +6698,6 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    data = [
-        "//:files/prismaquant/model_profiles/specs",
-    ],
     timeout = "moderate",
 )
 

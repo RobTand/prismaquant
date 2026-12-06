@@ -486,7 +486,7 @@ def test_zero_routes_at_tessera_publication(tmp_path, monkeypatch, capsys):
     ("llama", "stock"), ("qwen3", "stock"), ("lfm2", "stock"),
     ("qwen4_exp", "stock"), ("qwen4_exp", "row_embedding"),
     ("llama", "first_pre"), ("llama", "last_post"), ("llama", "between_layers"),
-    ("llama", "class_override"), ("llama", "descendant_hook"),
+    ("llama", "class_override"), ("llama", "class_call"), ("llama", "descendant_hook"),
 ])
 def test_native_layer_replay_matches_full_forward(model_type, case, tmp_path, monkeypatch):
     from contextlib import ExitStack
@@ -549,16 +549,17 @@ def test_native_layer_replay_matches_full_forward(model_type, case, tmp_path, mo
         model.model.layers[0].register_forward_pre_hook(lambda _, args: (args[0] + shift, *args[1:]))
     if case == "last_post":
         model.model.layers[-1].register_forward_hook(lambda _, args, output: output + shift)
-    if case == "class_override":
+    if case in ("class_override", "class_call"):
         body = type(model.model)
-        native = body.forward
+        method = "forward" if case == "class_override" else "__call__"
+        native = getattr(body, method)
 
         @wraps(native)
         def shifted_forward(self, *args, **kwargs):
             with self.layers[1].register_forward_pre_hook(lambda _, inputs: (inputs[0] + shift, *inputs[1:])):
                 return native(self, *args, **kwargs)
 
-        monkeypatch.setattr(body, "forward", shifted_forward)
+        monkeypatch.setattr(body, method, shifted_forward)
     if case == "descendant_hook":
         def scale_rows(_, args):
             state.append(len(state) + 1)
@@ -594,17 +595,22 @@ def test_native_layer_replay_matches_full_forward(model_type, case, tmp_path, mo
             model(input_ids=ids[None], use_cache=False)
     state.clear()
     stock = case in ("stock", "row_embedding")
+    head = model.lm_head
+    head_forward = unwrap(type(head).forward).__code__
     codes = {id(layer): unwrap(type(layer).forward).__code__ for layer in model.model.layers}
     calls = dict.fromkeys(codes, 0)
 
-    def count_layer(frame, event, _):
-        if event == "call" and frame.f_code is codes.get(layer := id(frame.f_locals.get("self"))):
-            calls[layer] += 1
+    def count_calls(frame, event, _):
+        if event == "call":
+            module = frame.f_locals.get("self")
+            assert module is not head or frame.f_code is not head_forward, "decoder replay called lm_head"
+            if frame.f_code is codes.get(layer := id(module)):
+                calls[layer] += 1
 
     with patch.object(stage, "_fit_chunk", wraps=stage._fit_chunk) as chunks:
         previous = sys.getprofile()
         try:
-            sys.setprofile(count_layer if stock else previous)
+            sys.setprofile(count_calls if stock else previous)
             layers = stage._fit_layers(model, None, fit, roster, {}, 2, guard, len(roster))
             capture = {key: gram for layer in layers for key, gram in layer.items()}
         finally:

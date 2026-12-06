@@ -26076,6 +26076,12 @@ lookup buffers in `_fit_chunk`, and scopes resident-source layer admission
 transient bounds to active windows. The terminal block selects the untied
 `lm_head.weight` and has its own dense menu. The plan lists checkpoint-name `PASSTHROUGH`
 entries. `export-plan` expands an assignment into a producer plan.
+Fit Hessian replay requires stock module call and forward methods and no
+pre-existing hooks. Replay skips the vocabulary projection. Full forward
+capture calls the native expert implementation. Zero-count capture publication
+and prefetch require an authenticated census and a canonical routed projection
+in the checkpoint profile. They verify each consulted shard's header and payload
+in one digest stream and require positive zero for the census and payload maxima.
 Stage 2 supplies physical execution order and unique resident storage by rank.
 The exact solver uses a block and its measured adjacent edges as its unit of
 optimization. This objective needs no layer-band width. TP1 has an identity

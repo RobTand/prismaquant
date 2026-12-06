@@ -235,7 +235,7 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
     workspace_bytes = 4 * widest * (2 * widest + fit.shape[1]) + forward_workspace
     row_cpu_bytes, row_device_bytes = _row_lookup_workspace_bytes(model, text_config, fit.shape[1])
     fast = {module: groups for module, groups in packed.items()
-            if type(module).__module__.startswith("transformers.models.qwen4_")
+            if forwards is not None and type(module).__module__.startswith("transformers.models.qwen4_")
             and type(module).__name__ in {"Qwen4MoeTextExperts", "Qwen4ExpTextExperts"}}
     reserve_allocation(guard.check, "before fit Hessian pass", cpu_bytes=prefix_bytes + row_cpu_bytes,
                        device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
@@ -280,8 +280,9 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
 
 
 def _stock_replay_forwards(model):
-    """Check loaded forwards against installed code without importing another model."""
+    """Check loaded module calls and forwards against installed code."""
     from transformers import __path__ as transformers_paths
+    from transformers.modeling_layers import GradientCheckpointingLayer
     from .row_embedding import RowEmbedding
 
     roots = tuple(Path(path).resolve() for path in (*transformers_paths, *torch.__path__))
@@ -314,12 +315,34 @@ def _stock_replay_forwards(model):
 
     no_grad_code = torch.no_grad()(stock_code).__code__
     no_grad_path = Path(no_grad_code.co_filename).resolve()
+    native_call = torch.nn.Module.__call__
+    checkpointing_call = GradientCheckpointingLayer.__call__
+    call_methods = {name: getattr(torch.nn.Module, name) for name in ("_wrapped_call_impl", "_call_impl")}
+    if (native_call is not call_methods["_wrapped_call_impl"]
+            or any(not stock_code(method) or method.__code__.co_qualname != f"Module.{name}"
+                   for name, method in call_methods.items())
+            or not stock_code(checkpointing_call)
+            or checkpointing_call.__code__.co_qualname != "GradientCheckpointingLayer.__call__"):
+        return False
     checked = set()
     for module in model.modules():
         if (module._forward_pre_hooks or module._forward_hooks
                 or module._backward_pre_hooks or module._backward_hooks):
             return False
         cls = type(module)
+        call = native_call
+        if isinstance(module, GradientCheckpointingLayer):
+            # In eval mode this installed wrapper delegates to PyTorch.
+            if (module.training
+                    or getattr(super(GradientCheckpointingLayer, module).__call__, "__func__", None) is not native_call):
+                return False
+            call = checkpointing_call
+        if (module._compiled_call_impl is not None or "__call__" in vars(module)
+                or cls.__call__ is not call or getattr(module.__call__, "__func__", None) is not call or any(
+                name in vars(module) or getattr(cls, name) is not method
+                or getattr(getattr(module, name), "__func__", None) is not method
+                for name, method in call_methods.items())):
+            return False
         forward = module.forward
         if cls is RowEmbedding:
             # Capture may bind the native table lookup to the shared I/O pool.

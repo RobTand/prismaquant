@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 from collections import defaultdict
+from itertools import chain
 import json
 import math
 import os
@@ -1147,7 +1148,7 @@ class CaptureSourceAuthentication:
         if self.is_recording:
             raise RuntimeError('a derived census binds a sealed capture roster, not a recording one')
         raw = Path(census_path).read_bytes()
-        census = json.loads(raw)
+        census = _decode_capture_census(raw)
         digest = bytes_sha256hex(raw)
         producer = ((census.get('expert_projection') or {}).get('producer') or {}).get('source') or {}
         if not isinstance(census.get('model'), str):
@@ -1720,7 +1721,21 @@ class _CaptureSourceSlice:
 
 
 def _positive_zero_maximum(value):
-    return type(value) in (int, float) and value == 0 and math.copysign(1.0, value) > 0
+    return (type(value) is int and value == 0
+            or type(value) is float and struct.pack('<d', value) == bytes(8))
+
+
+def _decode_capture_census(raw):
+    def parse_float(token):
+        value = float(token)
+        bits, = struct.unpack('<Q', struct.pack('<d', value))
+        if (bits in (0, 1 << 63)
+                and any(digit in '123456789' for digit in token.lower().partition('e')[0])):
+            raise RuntimeError('calibration capture census contains a number that rounded to zero')
+        return value
+
+    return json.loads(raw, parse_float=parse_float,
+                      parse_int=lambda token: -0.0 if token == '-0' else int(token))
 
 
 def require_zero_capture_statistics(name, count, maximum, inputs, hessian):
@@ -1951,7 +1966,7 @@ def _require_verified_entry(path, name, record, verified):
 def _unrouted_experts(identity):
     declared = identity.get('unrouted_experts', ())
     if (not isinstance(declared, (list, tuple)) or any(not isinstance(name, str) or
-            not re.fullmatch(r'(?:.*\.)?experts\.[0-9]+\.[^.]+', name) for name in declared) or
+            not re.fullmatch(r'(?:.*\.)?experts\.(?:0|[1-9][0-9]*)\.[^.]+', name) for name in declared) or
             list(declared) != sorted(set(declared)) or not set(declared) <= set(identity['units'])):
         raise RuntimeError('invalid unrouted expert scope in calibration capture')
     return set(declared)
@@ -1965,12 +1980,53 @@ def _require_capture_counts(counts, identity, names):
             raise RuntimeError(f'{name}: zero-count calibration capture requires a declared unrouted expert')
 
 
+def _routed_checkpoint_layers(profile, config, text, layers):
+    family = profile['id']
+    dense_end = profile.get('pact', {}).get('dense_layer_end')
+    if family == 'qwen3':
+        kind = config.get('model_type')
+        archs = config.get('architectures') or []
+        if (text is not config or kind not in (None, 'qwen3_moe')
+                or (archs and set(archs) != {'Qwen3MoeForCausalLM'})
+                or (kind is None and not archs)):
+            return ()
+        dense = text.get('mlp_only_layers')
+        step = text.get('decoder_sparse_step', 1)
+        if ((dense is not None and (type(dense) is not list
+                or any(type(i) is not int or not 0 <= i < layers for i in dense)))
+                or type(step) is not int or step < 1):
+            return ()
+        return {i for i in range(step - 1, layers, step) if i not in (dense or ())}
+    if family == 'lfm2_moe':
+        first = text.get('num_dense_layers', dense_end)
+    elif family == 'deepseek_v4':
+        first = text.get('first_k_dense_replace')
+        first = 0 if first is None else first
+    elif family in {'glm5_next', 'laguna', 'hy_v3'}:
+        first = min(layers, dense_end or 1)
+    elif family in {'qwen3_5', 'qwen4_exp', 'minimax_m2'}:
+        first = 0
+    else:
+        return ()
+    if type(first) is not int or not 0 <= first <= layers:
+        return ()
+    kinds = text.get('mlp_layer_types')
+    if kinds is None:
+        return range(first, layers)
+    if type(kinds) is not list or len(kinds) != layers:
+        return ()
+    if family in {'glm5_next', 'laguna', 'hy_v3'}:
+        return {i for i in range(layers) if kinds[i] == 'sparse'}
+    return {i for i in range(first, layers) if kinds[i] in ('sparse', 'moe', 'hash_moe')}
+
+
 def _require_checkpoint_experts(census, identity, names):
     requested = set(identity.get('unrouted_experts', ())).intersection(names)
     if not requested:
         return
-    from safetensors import safe_open
-    from tessera.export_serving import BODY_LAYER, ROUTED_EXPERT_2D, SHARD_PROJECTION
+    from .mapped_weights import _checked_shard_span
+    from .model_structure_metadata import NameRewriteRule, apply_name_rewrites, checkpoint_structure_document
+    from .safetensors_header import read_descriptor_header
 
     root = Path(census['model'])
     source_files = identity['source_files']
@@ -1983,42 +2039,91 @@ def _require_checkpoint_experts(census, identity, names):
 
     config = source_json('config.json')
     text = config.get('text_config', config)
-    experts = next((text[key] for key in ('n_routed_experts', 'num_experts', 'num_local_experts')
-                    if text.get(key) is not None), None)
+    profile = checkpoint_structure_document(config, text)
+    if profile is None:
+        raise RuntimeError('invalid unrouted expert scope: no recognized checkpoint profile')
+    family = profile['id']
+    kinds = text.get('layer_types')
+    if kinds is not None and (type(kinds) is not list or len(kinds) != text.get('num_hidden_layers')):
+        raise RuntimeError('invalid unrouted expert scope: checkpoint layer types disagree with layer count')
+    expert_key = {'deepseek_v4': 'n_routed_experts', 'glm5_next': 'n_routed_experts',
+                  'minimax_m2': 'num_local_experts'}.get(family, 'num_experts')
+    experts = text.get(expert_key)
+    if family == 'qwen3' and 'num_local_experts' in text:
+        experts = text['num_local_experts']
+        if 'num_experts' in text and (type(text['num_experts']) is not int or text['num_experts'] != experts):
+            raise RuntimeError('invalid unrouted expert scope: Qwen3 expert counts disagree')
     layers, hidden = text.get('num_hidden_layers'), text.get('hidden_size')
-    inter = text.get('moe_intermediate_size', text.get('intermediate_size'))
+    inter = text.get('intermediate_size' if family == 'minimax_m2' else 'moe_intermediate_size')
     if not all(type(n) is int and n > 0 for n in (experts, layers, hidden, inter)):
-        raise RuntimeError('unrouted expert scope requires routed checkpoint geometry')
+        raise RuntimeError('invalid unrouted expert scope: incomplete checkpoint geometry')
+    routed = _routed_checkpoint_layers(profile, config, text, layers)
+    if not routed:
+        raise RuntimeError('invalid unrouted expert scope: checkpoint profile has no routed layers')
     index = 'model.safetensors.index.json'
-    weight_map = source_json(index)['weight_map'] if index in source_files else None
+    index_data = source_json(index) if index in source_files else None
+    weight_map = index_data['weight_map'] if index_data is not None else None
+    prefix = profile.get('shard_regexes', {}).get('body_layer_prefix', 'model.layers')
+    owner = {'lfm2_moe': 'feed_forward', 'deepseek_v4': 'ffn'}.get(family, 'mlp')
+    rewrites = tuple(NameRewriteRule.from_dict(rule)
+                     for rule in profile.get('naming', {}).get('recipe_to_source', ()))
+    if family in {'qwen3_5', 'qwen4_exp'}:
+        wrapper = apply_name_rewrites(prefix + '.', rewrites)
+        wrapper_keys = any(key.startswith(wrapper) for key in weight_map or ())
+        flat_keys = any(key.startswith(prefix + '.') for key in weight_map or ())
+        if (wrapper_keys or text is not config) and flat_keys:
+            raise RuntimeError('invalid unrouted expert scope: checkpoint decoder namespace disagrees')
+        if wrapper_keys or text is not config:
+            prefix = wrapper.removesuffix('.')
+    expert_name = re.compile(rf'({re.escape(prefix)}\.(0|[1-9][0-9]*)\.{owner})'
+                             r'\.experts\.(0|[1-9][0-9]*)\.([^.]+)')
+    packed_spec = profile['packed_experts']
+    splits = packed_spec.get('projection_splits', {})
+    projections = {leaf: (parent, len(leaves))
+                   for parent in packed_spec['param_names']
+                   for leaves in (splits.get(parent, (parent,)),) for leaf in leaves}
+    if family == 'deepseek_v4':
+        projections = {apply_name_rewrites(f'model.layers.0.mlp.experts.0.{leaf}.weight', rewrites)
+                       .rsplit('.', 2)[-2]: value for leaf, value in projections.items()}
     headers = {}
 
     def tensor_shape(key):
         shard = 'model.safetensors' if weight_map is None else weight_map.get(key)
-        if shard not in source_files or not shard.endswith('.safetensors') or Path(shard).name != shard:
+        if not isinstance(shard, str):
             return ()
+        expected = source_files.get(shard)
+        if not is_sha256hex(expected) or not shard.endswith('.safetensors') or Path(shard).name != shard:
+            raise RuntimeError(f'{shard}: unrouted expert shard has no authenticated digest')
         if shard not in headers:
-            with safe_open(root / shard, framework='pt', device='cpu') as handle:
-                headers[shard] = {key: tuple(handle.get_slice(key).get_shape()) for key in handle.keys()}
-        return headers[shard].get(key, ())
+            path = root / shard
+            with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as handle:
+                prefix_bytes = []
+                header, base, size = read_descriptor_header(handle.fileno(),
+                    consume=lambda prefix, body: prefix_bytes.extend((prefix, body)))
+                handle.seek(base)
+                blocks = iter(partial(handle.read, SOURCE_HASH_BLOCK_BYTES), b'')
+                if chunks_sha256hex(chain(prefix_bytes, blocks)) != expected:
+                    raise RuntimeError(f'{shard}: unrouted expert shard digest differs from capture')
+            headers[shard] = header, base, size
+        header, base, size = headers[shard]
+        span = _checked_shard_span(header.get(key), base, size, native=True)
+        return span[3] if span is not None else ()
 
     for name in sorted(requested):
-        match = ROUTED_EXPERT_2D.fullmatch(name + '.weight')
-        layer = BODY_LAYER.match(name)
-        if (match is None or layer is None or int(layer[1]) >= layers
-                or match['moe'].rpartition('.')[0] + '.' != layer[0] or int(match['expert']) >= experts):
+        match = expert_name.fullmatch(name)
+        if (match is None or int(match[2]) not in routed or int(match[3]) >= experts
+                or (kinds is not None and kinds[int(match[2])] == 'dense')):
             raise RuntimeError(f'{name}: invalid unrouted expert scope for checkpoint')
-        moe = match['moe']
-        role = SHARD_PROJECTION.get(match['proj'], match['proj'])
-        shape = (hidden, inter) if role == 'down_proj' else (inter, hidden)
-        packed = moe + '.experts.' + ('down_proj' if role == 'down_proj' else 'gate_up_proj')
-        rows, cols = shape
-        if role != 'down_proj':
-            rows *= 2
+        moe, _, _, projection = match.groups()
+        if projection not in projections:
+            raise RuntimeError(f'{name}: invalid unrouted expert scope for checkpoint')
+        parent, branches = projections[projection]
+        shape = (hidden, inter) if parent == 'down_proj' else (inter, hidden)
+        packed = moe + '.experts.' + parent
+        rows, cols = shape[0] * branches, shape[1]
         layouts = {(experts, rows, cols), (experts, cols, rows)}
         if (tuple(identity['units'][name]) != shape or tuple(census['unit_shapes'][name]) != shape
-                or not any(tensor_shape(f'{moe}.{router}.weight') == (experts, hidden)
-                           for router in ('gate', 'router'))
+                or tensor_shape(f'{moe}.gate.weight') != (experts, hidden)
                 or not (tensor_shape(name + '.weight') == shape
                         or any(tensor_shape(packed + ext) in layouts for ext in ('', '.weight')))):
             raise RuntimeError(f'{name}: unrouted expert has no matching routed checkpoint tensor')
@@ -2065,7 +2170,8 @@ def publish_capture(root, *, census_path, identity, acts=None, hessians=None,
     source_files)``. Without it ``identity`` must already bind its source.
     """
     root = Path(root).resolve()
-    census = json.loads(Path(census_path).read_text())
+    census_raw = Path(census_path).read_bytes()
+    census = _decode_capture_census(census_raw)
     if source_files is None:
         if 'source_files' not in identity:
             raise RuntimeError('a capture seals the source it read: its identity binds no source files')
@@ -2074,6 +2180,8 @@ def publish_capture(root, *, census_path, identity, acts=None, hessians=None,
         sealed_identity = bind_capture_source(identity, source_files)
     execution = _load_execution(verified_load_policy, sealed_identity, load_execution)
     names = _capture_scope_names(census, identity)
+    if sealed_identity.get('unrouted_experts') and bytes_sha256hex(census_raw) != sealed_identity['census_sha256']:
+        raise RuntimeError('calibration capture census differs from the sealed digest')
     _require_checkpoint_experts(census, sealed_identity, names)
     if len({activation_cache_filename(n) for n in names}) != len(names):
         raise RuntimeError('calibration unit filenames collide')
@@ -2126,6 +2234,8 @@ def publish_capture(root, *, census_path, identity, acts=None, hessians=None,
         if resource_check is not None:
             resource_check(f'after_capture_seal:{name}')
     manifest = dict(schema=SCHEMA,status='complete',identity=sealed_identity,entries=records)
+    if sealed_identity.get('unrouted_experts'):
+        manifest['census_path'] = os.path.relpath(Path(census_path).resolve(), root)
     path = root/'capture_manifest.json'
     if path.exists() and json.loads(path.read_text()) != manifest:
         raise RuntimeError('existing complete calibration capture changed')
@@ -2155,7 +2265,7 @@ class CaptureWriter:
                  verified_load_policy=None):
         self.root = Path(root).resolve()
         self.census_path = census_path
-        self.census = json.loads(Path(census_path).read_text())
+        self.census = _decode_capture_census(Path(census_path).read_bytes())
         self.identity = identity
         self.release_file_pages = release_file_pages
         self.resource_check = resource_check
@@ -2599,7 +2709,7 @@ def authenticate_selected_capture_source(census_path, capture_path, *, expected_
         raise RuntimeError('selected source requires a hash-bound complete capture')
     manifest = require_capture_contract(capture_path, expected_sha256=expected_sha256)
     canonical = manifest['identity']
-    census = json.loads(Path(census_path).read_text())
+    census = _decode_capture_census(Path(census_path).read_bytes())
     if canonical['model_load_contract']['schema'] not in SELECTED_SOURCE_LOAD_SCHEMAS:
         raise RuntimeError('selected source model, draw or streaming witness differs from census')
     seal_check('selected source model/draw',
@@ -2673,7 +2783,7 @@ def record_capture_source(census_path, *, model, binding_sha256=None, fingerprin
     Strict completion verifies whole staged material for every authorized
     file. Lease exit checks descriptor and path identity.
     """
-    census = json.loads(Path(census_path).read_text())
+    census = _decode_capture_census(Path(census_path).read_bytes())
     if (not isinstance(census.get('model'), str) or
             Path(os.path.abspath(census['model'])) != Path(os.path.abspath(model))):
         raise RuntimeError('a streamed capture reads the source its census names')
@@ -2744,11 +2854,11 @@ def _capture_entry_artifact(path, manifest, name):
     return path.parent/relative
 
 
-def prefetch_capture(path, *, expected_identity=None, census, names, device,
+def prefetch_capture(path, *, expected_identity=None, census, names, device, census_path=None,
                      expected_sha256=None, resource_check=None,
                      release_file_pages=False, verified_load_policy=None,
                      load_execution=None, metadata_owner=None):
-    """Verify selected files and make all selected X/H resident before encoding."""
+    """Verify selected X/H and read the sealed census for zero-count units."""
     import torch
     path = Path(path)
     if metadata_owner is None:
@@ -2781,7 +2891,20 @@ def prefetch_capture(path, *, expected_identity=None, census, names, device,
         refusal=lambda: RuntimeError('calibration capture identity, completeness or scope mismatch'))
     expected_identity = stored_identity
     _require_capture_counts(census['counts'], stored_identity, names)
-    _require_checkpoint_experts(census, stored_identity, names)
+    unrouted = set(names).intersection(stored_identity.get('unrouted_experts', ()))
+    if unrouted:
+        locator = census_path if census_path is not None else path.parent / manifest.get('census_path', 'census.json')
+        try:
+            census_raw = Path(locator).read_bytes()
+        except FileNotFoundError as error:
+            raise RuntimeError('zero-count calibration capture requires its sealed census') from error
+        if bytes_sha256hex(census_raw) != stored_identity['census_sha256']:
+            raise RuntimeError('calibration capture census differs from the sealed digest')
+        if any(not _positive_zero_maximum(census['max_abs'][name]) for name in unrouted):
+            raise RuntimeError('unrouted calibration capture has nonzero statistics')
+        census = _decode_capture_census(census_raw)
+        _require_capture_counts(census['counts'], stored_identity, names)
+        _require_checkpoint_experts(census, stored_identity, names)
     if metadata_owner is None:
         execution = _load_execution(verified_load_policy, stored_identity, load_execution)
     if execution is not None:

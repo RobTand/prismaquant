@@ -70,7 +70,9 @@ def _verified_policy():
 
 @pytest.mark.parametrize('case', ['dense', 'dense_index', 'dense_alias', 'out_of_range',
     'routed', 'qwen4', 'max', 'gram', 'signed_gram', 'inputs',
-    'census_bool_max', 'payload_bool_max', 'census_signed_max', 'payload_signed_max'])
+    'census_bool_max', 'payload_bool_max', 'census_signed_max', 'payload_signed_max',
+    'dense_layer', 'missing_profile', 'leading_zero', 'projection_alias', 'expert_count_alias', 'shard_swap',
+    'census_underflow'])
 def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path, case):
     from prismaquant.activation_cache_io import write_activation_cache_entry
     from prismaquant.model_runtime import genuine_weight_initialization
@@ -102,6 +104,8 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
         'dense_alias': 'model.layers.0.experts.0.fc1',
         'out_of_range': 'model.layers.0.mlp.experts.600.gate_proj',
         'qwen4': 'model.language_model.layers.0.mlp.experts.6.gate_proj',
+        'leading_zero': 'model.layers.0.mlp.experts.06.gate_proj',
+        'projection_alias': 'model.layers.0.mlp.experts.6.w1',
     }.get(case, 'model.layers.0.mlp.experts.6.gate_proj')
     if case == 'dense_alias':
         dense = torch.nn.Linear(2, 4, bias=False, device='meta')
@@ -110,10 +114,21 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
         tensors = {name + '.weight': dense.weight}
         config = {'model_type': 'opt'}
     if case == 'qwen4':
-        config = dict(model_type='qwen4_exp', architectures=['Qwen4ExpForConditionalGeneration'], text_config=config)
+        text = dict(config, model_type='qwen4_exp_text', num_experts=moe.experts.num_experts)
+        text.pop('num_local_experts', None)
+        config = dict(model_type='qwen4_exp', architectures=['Qwen4ExpForConditionalGeneration'], text_config=text)
         tensors = {key.replace('model.', 'model.language_model.', 1): value for key, value in tensors.items()}
+    if case == 'dense_layer':
+        config['mlp_only_layers'] = [0]
+    if case == 'missing_profile':
+        del config['model_type']
+        config.pop('architectures', None)
+    if case == 'expert_count_alias':
+        config.update(num_experts=2, num_local_experts=2, n_routed_experts=8)
     (source/'config.json').write_text(json.dumps(config))
-    save_file(tensors, source/'model.safetensors')
+    shard = source/'model.safetensors'
+    save_file({k: v for k, v in tensors.items() if '.experts.' not in k} if case == 'shard_swap'
+              else tensors, shard)
     census_maximum = {'max': 7.0, 'census_bool_max': False, 'census_signed_max': -0.0}.get(case, 0.0)
     maximum = {'payload_bool_max': False, 'payload_signed_max': -0.0}.get(case, census_maximum)
     if case.startswith('census_'):
@@ -125,8 +140,14 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
     census = dict(model=str(source), counts={name:0}, max_abs={name:census_maximum}, unit_shapes={name:[4,2]},
                   layer_stride=1, anchor_groups={'u:'+name:[name]}, **canonical_fields())
     path = tmp_path/'census.json'
-    path.write_text(json.dumps(census))
+    raw = json.dumps(census)
+    if case == 'census_underflow':
+        raw = raw.replace(f'"max_abs": {{"{name}": 0.0}}', f'"max_abs": {{"{name}": 1e-999}}')
+        assert '1e-999' in raw
+    path.write_text(raw)
     capture_id = identity(path, {'fit_ids_sha256':'draw'}, 2)
+    if case == 'shard_swap':
+        save_file(tensors, shard)
     if case != 'dense':
         capture_id['unrouted_experts'] = [name]
     root = tmp_path/'capture'
@@ -139,6 +160,10 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
     else:
         reason = {'dense':'declared unrouted expert', 'dense_index':'invalid unrouted expert scope',
                   'dense_alias':'unrouted expert scope', 'out_of_range':'invalid unrouted expert scope',
+                  'dense_layer':'invalid unrouted expert scope', 'missing_profile':'invalid unrouted expert scope',
+                  'leading_zero':'invalid unrouted expert scope', 'projection_alias':'invalid unrouted expert scope',
+                  'expert_count_alias':'invalid unrouted expert scope',
+                  'shard_swap':'shard digest differs', 'census_underflow':'rounded to zero',
                   'inputs':'tensor geometry'}.get(case, 'nonzero statistics')
         with pytest.raises(RuntimeError, match=reason):
             publish()
@@ -153,7 +178,7 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
         manifest.write_text(json.dumps(dict(schema=cc.SCHEMA, status='complete', identity=capture_id,
             entries={name:dict(path=str(file.relative_to(root)), sha256=cc.sha256(file))})))
     for policy in (None, _verified_policy()):
-        load = lambda: cc.prefetch_capture(manifest, expected_identity=capture_id, census=census,
+        load = lambda: cc.prefetch_capture(manifest, expected_identity=capture_id, census=census, census_path=path,
             names=[name], device='cpu', expected_sha256=cc.sha256(manifest), verified_load_policy=policy)
         if valid:
             (acts, hessians, counts, maxima), _ = load()

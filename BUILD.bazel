@@ -7255,8 +7255,10 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/mapped_weights",
         ":prismaquant/memory_management",
+        ":prismaquant/model_structure_metadata",
         ":prismaquant/original_source_coordinates",
         ":prismaquant/residency_map",
+        ":prismaquant/safetensors_header",
         ":prismaquant/schemas",
         ":prismaquant/source_load_contract",
         ":prismaquant/stage_inputs",
@@ -16076,6 +16078,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/spec_documents",
+        ":prismaquant/model_structure_metadata",
         ":prismaquant/recipe_names",
         "@pq_pip//torch",
     ],
@@ -17452,9 +17455,9 @@ pq_py_library(
     srcs = [
         "prismaquant/model_profiles/spec_documents.py",
     ],
-    data = [
-        ":files/prismaquant/model_profiles/specs",
-        "prismaquant/model_profiles/spec_documents.py",
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/model_structure_metadata",
     ],
 )
 
@@ -18421,6 +18424,21 @@ pq_py_library(
         ":prismaquant/memory_management",
         ":prismaquant/tessera_calibration_cache",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/model_structure_metadata",
+    srcs = [
+        "prismaquant/model_structure_metadata.py",
+    ],
+    data = [
+        ":files/prismaquant/model_profiles/specs",
+        "prismaquant/model_structure_metadata.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
     ],
 )
 
