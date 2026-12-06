@@ -35594,10 +35594,12 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/model_runtime",
         "//:prismaquant/moe_imatrix",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 

@@ -902,9 +902,9 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path, monkeyp
     assert teacher.calls == 0
 
 
-@pytest.mark.parametrize("mode", ["stock", "reordered", "direct_bypass"])
+@pytest.mark.parametrize("mode", ["stock", "reordered", "named_batched", "named_grouped", "eager_registry", "direct_bypass"])
 def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
-    from contextlib import nullcontext
+    from contextlib import ExitStack
     from unittest.mock import patch
     from transformers.integrations import moe
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
@@ -912,6 +912,7 @@ def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
     from prismaquant import pact_campaign_probe as probe
     from prismaquant.model_runtime import genuine_weight_initialization
 
+    backend = "grouped_mm" if mode == "named_grouped" else ("eager" if mode == "eager_registry" else "batched_mm")
     cfg = Qwen4ExpTextConfig(
         vocab_size=64, hidden_size=16, num_hidden_layers=2, hc_count=4, hc_lowrank=4,
         moe_intermediate_size=32, shared_expert_intermediate_size=20, num_attention_heads=2,
@@ -922,7 +923,7 @@ def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
         indexer_compress_ratio=2, ple_layer_ids=[1], ngram_size=2, heads_per_ngram=2,
         ngram_vocab_size_base=29, make_ngram_vocab_size_divisible_by=2, eos_token_id=2,
         rope_parameters=dict(rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2]),
-        attn_implementation="eager", experts_implementation="batched_mm",
+        attn_implementation="eager", experts_implementation=backend,
     )
     with torch.random.fork_rng(), genuine_weight_initialization():
         torch.manual_seed(123)
@@ -935,6 +936,9 @@ def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
     def reordered(x, ids, weights):
         return native(x.flip([0]), ids.flip([0]), weights.flip([0])).flip([0])
 
+    def named(x, ids, weights):
+        return native(hidden_states=x, top_k_index=ids, top_k_weights=weights)
+
     def direct_bypass(x, ids, weights):
         flat = ids.reshape(-1)
         x_rep = x.repeat_interleave(ids.size(-1), dim=0)
@@ -943,11 +947,17 @@ def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
         out = moe._batched_linear(last.act_fn(gate) * up, last.down_proj[flat])
         return (out.view(*ids.shape, -1) * weights.unsqueeze(-1)).sum(dim=1).to(x.dtype)
 
-    override = {"reordered": reordered, "direct_bypass": direct_bypass}.get(mode)
+    override = {"reordered": reordered, "named_batched": named, "named_grouped": named,
+                "direct_bypass": direct_bypass}.get(mode)
     guard = SimpleNamespace(check=lambda *_, **__: None)
     roster = {1: [({}, (last, {"down_proj": {e: (str(e),) for e in range(8)}}))],
               "head": [({"lm_head": model.lm_head}, None)]}
-    with (patch.object(last, "forward", override) if override is not None else nullcontext()):
+    with ExitStack() as scope:
+        if override is not None:
+            scope.enter_context(patch.object(last, "forward", override))
+        if mode == "eager_registry":
+            moe.ALL_EXPERTS_FUNCTIONS["eager"] = moe.batched_mm_experts_forward
+            scope.callback(moe.ALL_EXPERTS_FUNCTIONS.__delitem__, "eager")
         routes = probe.capture_routes(model, stacks, {"fit": fit})
         traces = {s: tuple(routes[f"fit.layers.{i}.{k}"] for k in ("topk_ids", "topk_weights"))
                   for i, s in stacks.items()}
@@ -957,18 +967,30 @@ def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
             return
         rows = [[] for _ in range(8)]
         head_rows = []
-        linear = moe._batched_linear
+        if mode == "named_grouped":
+            linear = moe._grouped_linear
 
-        def observe(x, weight, **kw):
-            if weight.shape[1:] == last.down_proj.shape[1:]:
-                match = (weight[:, None, :, :] == last.down_proj[None, :, :, :]).flatten(2).all(-1)
-                if match.any():
-                    assert match.sum(1).eq(1).all()
+            def observe(x, weight, ends, **kw):
+                if weight is last.down_proj:
+                    bounds = [0, *ends.tolist()]
                     for e in range(8):
-                        rows[e].append(x[match[:, e]].detach().float().clone())
-            return linear(x, weight, **kw)
+                        rows[e].append(x[bounds[e]:bounds[e + 1]].detach().float().clone())
+                return linear(x, weight, ends, **kw)
+            op = "_grouped_linear"
+        else:
+            linear = moe._batched_linear
 
-        with (torch.no_grad(), patch.object(moe, "_batched_linear", observe),
+            def observe(x, weight, **kw):
+                if weight.shape[1:] == last.down_proj.shape[1:]:
+                    match = (weight[:, None, :, :] == last.down_proj[None, :, :, :]).flatten(2).all(-1)
+                    if match.any():
+                        assert match.sum(1).eq(1).all()
+                        for e in range(8):
+                            rows[e].append(x[match[:, e]].detach().float().clone())
+                return linear(x, weight, **kw)
+            op = "_batched_linear"
+
+        with (torch.no_grad(), patch.object(moe, op, observe),
               model.lm_head.register_forward_pre_hook(
                   lambda _, args: head_rows.append(args[0].reshape(-1, args[0].shape[-1]).float().clone()))):
             for seq in fit:

@@ -196,6 +196,7 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
     ('source', 'block_sparse_moe.experts.{e}.w1', True),
     ('source', 'mlp.experts.{e}.down_proj', False),
     ('dual_router', 'mlp.experts.{e}.down_proj', False),
+    ('dual_router_bad_shape', 'mlp.experts.{e}.down_proj', False),
 ])
 def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path, layout, unit_leaf, valid):
     from prismaquant.activation_cache_io import write_activation_cache_entry
@@ -214,6 +215,12 @@ def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path,
     source.mkdir()
     if layout == 'packed':
         model.save_pretrained(source, save_original_format=False)
+    elif layout == 'dual_router_bad_shape':
+        model.save_pretrained(source, save_original_format=False)
+        from safetensors.torch import load_file
+        tensors = load_file(str(source / 'model.safetensors'))
+        tensors['model.layers.0.block_sparse_moe.gate.weight'] = tensors['model.layers.0.mlp.gate.weight'][:7].clone()
+        save_file(tensors, source / 'model.safetensors', metadata={'format': 'pt'})
     else:
         cfg.save_pretrained(source)
         tensors = {}

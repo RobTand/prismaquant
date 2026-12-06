@@ -207,7 +207,22 @@ def _row_lookup_workspace_bytes(model, text_config, seq_len):
     return cpu_bytes, device_bytes
 
 
-def _native_packed_fit_rows(module, forward, backend, groups, grams, max_rows,
+def _resolved_expert_backend(module):
+    """Return the effective Transformers expert backend name and registry callable."""
+    from transformers.integrations import moe
+
+    backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
+    impl = moe.ALL_EXPERTS_FUNCTIONS.get(backend)
+    if impl is moe.grouped_mm_experts_forward:
+        return "grouped_mm", impl
+    if impl is moe.batched_mm_experts_forward:
+        return "batched_mm", impl
+    if backend == "eager" and impl is None:
+        return "eager", None
+    return backend, impl
+
+
+def _native_packed_fit_rows(module, forward, backend, expected_impl, groups, grams, max_rows,
                             routes, hidden_states, top_k_index, top_k_weights):
     """Capture input rows in the order used by the native matrix operations."""
     from transformers.integrations import moe
@@ -217,9 +232,9 @@ def _native_packed_fit_rows(module, forward, backend, groups, grams, max_rows,
     operation = "_grouped_linear" if grouped else "_batched_linear"
     impl_name = "grouped_mm_experts_forward" if grouped else "batched_mm_experts_forward"
     linear = getattr(moe, operation)
-    expected_impl = getattr(moe, impl_name)
     base_get = moe.ALL_EXPERTS_FUNCTIONS.get_interface
-    require(moe.ALL_EXPERTS_FUNCTIONS.get(backend) is expected_impl,
+    config_backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
+    require(moe.ALL_EXPERTS_FUNCTIONS.get(config_backend) is expected_impl,
             f"unexpected {backend} experts implementation")
     parent_order = ("gate_up_proj", "down_proj")
     parent_index = 0
@@ -227,6 +242,7 @@ def _native_packed_fit_rows(module, forward, backend, groups, grams, max_rows,
     foreign_depth = 0
     seen_parents = set()
     seen_slots = 0
+    outer_slots = top_k_index.numel()
 
     def capture(x, weight, *args, **kwargs):
         nonlocal parent_index
@@ -252,16 +268,16 @@ def _native_packed_fit_rows(module, forward, backend, groups, grams, max_rows,
                     grams[names].accumulate(x[active_ids == expert], max_rows)
         return linear(x, weight, *args, **kwargs)
 
-    def dispatch(inner_self, inner_hidden, inner_ids, inner_weights):
+    def dispatch(self, hidden_states, top_k_index, top_k_weights):
         nonlocal active_ids, foreign_depth, parent_index, seen_slots
-        if inner_self is not module:
+        if self is not module:
             foreign_depth += 1
             try:
-                return expected_impl(inner_self, inner_hidden, inner_ids, inner_weights)
+                return expected_impl(self, hidden_states, top_k_index, top_k_weights)
             finally:
                 foreign_depth -= 1
         require(active_ids is None, f"nested {backend} expert dispatch")
-        flat_ids = inner_ids.reshape(-1)
+        flat_ids = top_k_index.reshape(-1)
         require(flat_ids.numel() == 0
                 or (int(flat_ids.min()) >= 0 and int(flat_ids.max()) < module.num_experts),
                 f"inner {backend} routing ids out of bounds")
@@ -269,7 +285,7 @@ def _native_packed_fit_rows(module, forward, backend, groups, grams, max_rows,
         parent_index = 0
         seen_slots += flat_ids.numel()
         try:
-            return expected_impl(inner_self, inner_hidden, inner_ids, inner_weights)
+            return expected_impl(self, hidden_states, top_k_index, top_k_weights)
         finally:
             active_ids = None
 
@@ -281,7 +297,7 @@ def _native_packed_fit_rows(module, forward, backend, groups, grams, max_rows,
           patch.object(moe, impl_name, dispatch),
           patch.object(moe.ALL_EXPERTS_FUNCTIONS, "get_interface", get_interface)):
         out = forward(hidden_states, top_k_index, top_k_weights)
-    require(seen_slots == top_k_index.numel() and set(groups) <= seen_parents,
+    require(seen_slots == outer_slots and set(groups) <= seen_parents,
             f"native {backend} forward did not establish captured expert row ownership")
     return out
 
@@ -329,11 +345,11 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
     stacks = [(module, packed.get(module), partial(routes, module)) for module in traces]
     direct = {}
     for module, groups in packed.items():
-        backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
+        backend, impl = _resolved_expert_backend(module)
         if backend in {"grouped_mm", "batched_mm"}:
             direct[module] = partial(_native_packed_fit_rows, module, module.forward, backend,
-                                     groups, grams, max_rows)
-        elif (backend == "eager" and forwards is not None
+                                     impl, groups, grams, max_rows)
+        elif (backend == "eager" and impl is None and forwards is not None
               and type(module).__module__.startswith("transformers.models.qwen4_")
               and type(module).__name__ in QWEN4_EXPERT_CLASSES):
             direct[module] = _PackedFitRows(module, groups, traces[module][0], grams, max_rows)
@@ -419,9 +435,10 @@ def _stock_replay_forwards(model):
                 or module._backward_pre_hooks or module._backward_hooks):
             return False
         cls = type(module)
-        if (cls.__module__.startswith("transformers.models.qwen4_") and cls.__name__ in QWEN4_EXPERT_CLASSES
-                and module.config._experts_implementation != "eager"):
-            return False
+        if cls.__module__.startswith("transformers.models.qwen4_") and cls.__name__ in QWEN4_EXPERT_CLASSES:
+            eff_backend, eff_impl = _resolved_expert_backend(module)
+            if eff_backend != "eager" or eff_impl is not None:
+                return False
         call = native_call
         if isinstance(module, GradientCheckpointingLayer):
             # In eval mode this installed wrapper delegates to PyTorch.

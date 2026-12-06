@@ -2117,9 +2117,12 @@ def _require_checkpoint_experts(census, identity, names):
         src_router = apply_name_rewrites(f'{moe}.gate.weight', rewrites)
         hf_moe = f'{source_prefix}{layer}.{owner}'
         hf_router = f'{hf_moe}.gate.weight'
-        has_src = tensor_shape(src_router) == (experts, hidden)
-        has_hf = hf_router != src_router and tensor_shape(hf_router) == (experts, hidden)
-        if has_src == has_hf:
+        src_shape = tensor_shape(src_router)
+        hf_shape = tensor_shape(hf_router) if hf_router != src_router else ()
+        if bool(src_shape) == bool(hf_shape):
+            raise RuntimeError(f'{name}: unrouted expert has no matching routed checkpoint tensor')
+        has_src = bool(src_shape)
+        if (src_shape if has_src else hf_shape) != (experts, hidden):
             raise RuntimeError(f'{name}: unrouted expert has no matching routed checkpoint tensor')
         if has_src:
             namespace_projections = {
