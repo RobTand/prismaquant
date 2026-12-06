@@ -824,7 +824,10 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path, monkeyp
     assert teacher.calls == 0
 
 
-@pytest.mark.parametrize("mode", ["stock", "reordered", "named_batched", "named_grouped", "eager_registry", "custom_batched_registry", "direct_bypass"])
+@pytest.mark.parametrize("mode", [
+    "stock", "stock_grouped", "reordered", "named_batched", "named_grouped",
+    "eager_registry", "custom_batched_registry", "direct_bypass",
+])
 def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
     from contextlib import ExitStack
     from unittest.mock import patch
@@ -834,7 +837,10 @@ def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
     from prismaquant import pact_campaign_probe as probe
     from prismaquant.model_runtime import genuine_weight_initialization
 
-    backend = "grouped_mm" if mode == "named_grouped" else ("eager" if mode == "eager_registry" else "batched_mm")
+    backend = (
+        "grouped_mm" if mode in {"named_grouped", "stock_grouped"}
+        else ("eager" if mode == "eager_registry" else "batched_mm")
+    )
     cfg = Qwen4ExpTextConfig(
         vocab_size=64, hidden_size=16, num_hidden_layers=2, hc_count=4, hc_lowrank=4,
         moe_intermediate_size=32, shared_expert_intermediate_size=20, num_attention_heads=2,
@@ -894,12 +900,15 @@ def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
                 list(stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2))
             return
         if mode == "custom_batched_registry":
+            assert stage._replay_layers(model) is None
             with pytest.raises(ValueError, match="unsupported experts implementation"):
                 list(stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2))
             return
+        replay_expected = mode in {"stock", "stock_grouped", "eager_registry"}
+        assert (stage._replay_layers(model) is not None) == replay_expected
         rows = [[] for _ in range(8)]
         head_rows = []
-        if mode == "named_grouped":
+        if mode in {"named_grouped", "stock_grouped"}:
             linear = moe._grouped_linear
 
             def observe(x, weight, ends, **kw):
@@ -927,11 +936,127 @@ def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
                   lambda _, args: head_rows.append(args[0].reshape(-1, args[0].shape[-1]).float().clone()))):
             for seq in fit:
                 model(input_ids=seq[None], use_cache=False)
-        actual = {key: v for batch in stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2)
-                  for key, v in batch.items()}
+        with patch.object(stage, "_fit_chunk", wraps=stage._fit_chunk) as chunks:
+            actual = {key: v for batch in stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2)
+                      for key, v in batch.items()}
+        assert bool(chunks.call_args_list) and all(
+            (call.kwargs.get("forwards") is not None) == replay_expected for call in chunks.call_args_list)
         expected_head = sum(r.T @ r for r in head_rows)
         assert torch.equal(actual[("lm_head",)].hessian.view(torch.int32), expected_head.view(torch.int32))
         for e in range(8):
             expected = sum((x.T @ x for x in rows[e]), torch.zeros(32, 32))
             assert actual[(str(e),)].count == sum(len(x) for x in rows[e])
             assert torch.equal(actual[(str(e),)].hessian.view(torch.int32), expected.view(torch.int32))
+
+
+def test_stock_replay_accepts_installed_kernels_decorator_and_rejects_untrusted(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    import importlib.util
+    import sys
+    from types import ModuleType
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    with torch.random.fork_rng():
+        torch.manual_seed(7)
+        model = LlamaForCausalLM(LlamaConfig(
+            hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+            num_attention_heads=2, num_key_value_heads=1, vocab_size=32,
+        )).eval()
+    fit = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    guard = SimpleNamespace(check=lambda *_, **__: None)
+    roster = {i: [({f"q{i}": layer.self_attn.q_proj}, None)] for i, layer in enumerate(model.model.layers)}
+    roster["lm_head"] = [({"lm_head": model.lm_head}, None)]
+    layer_cls = type(model.model.layers[0])
+    orig_forward = layer_cls.forward
+
+    def load_decorator(pkg_dir, mod_name):
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        src = pkg_dir / "layer.py"
+        src.write_text(
+            "from functools import wraps\n"
+            "def decorate(fn):\n"
+            "    @wraps(fn)\n"
+            "    def new_forward(self, *args, **kwargs):\n"
+            "        return fn(self, *args, **kwargs)\n"
+            "    return new_forward\n"
+        )
+        spec = importlib.util.spec_from_file_location(mod_name, src)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return src, mod.decorate
+
+    kernels_dir = tmp_path / "fake_kernels"
+    kernels_src, kernels_decorate = load_decorator(kernels_dir, "_fake_kernels_layer")
+    untrusted_dir = tmp_path / "untrusted"
+    _, untrusted_decorate = load_decorator(untrusted_dir, "_untrusted_layer")
+
+    fake_pkg = ModuleType("kernels")
+    fake_pkg.__path__ = [str(kernels_dir)]
+
+    # Untrusted decorator outside kernels.__path__ fails closed.
+    monkeypatch.setattr(layer_cls, "forward", untrusted_decorate(orig_forward))
+    monkeypatch.setitem(sys.modules, "kernels", fake_pkg)
+    assert stage._replay_layers(model) is None
+
+    # Installed kernels decorator wrapping stock transformers forward is accepted and bit-exact.
+    monkeypatch.setattr(layer_cls, "forward", kernels_decorate(orig_forward))
+    assert stage._replay_layers(model) is not None
+    expected_rows = {f"q{i}": [] for i in range(2)}
+    expected_rows["lm_head"] = []
+    with torch.no_grad(), ExitStack() as scope:
+        for i, layer in enumerate(model.model.layers):
+            scope.enter_context(layer.self_attn.q_proj.register_forward_pre_hook(
+                lambda _, args, k=f"q{i}": expected_rows[k].append(args[0].reshape(-1, args[0].shape[-1]).float().clone())))
+        scope.enter_context(model.lm_head.register_forward_pre_hook(
+            lambda _, args: expected_rows["lm_head"].append(args[0].reshape(-1, args[0].shape[-1]).float().clone())))
+        for seq in fit:
+            model(input_ids=seq[None], use_cache=False)
+    actual = {k: v for batch in stage._fit_layers(model, None, fit, roster, {}, 2, guard, 2) for k, v in batch.items()}
+    for key, rows in expected_rows.items():
+        expected_h = sum(r.T @ r for r in rows)
+        assert torch.equal(actual[(key,)].hessian.view(torch.int32), expected_h.view(torch.int32))
+
+    # Removing kernels from sys.modules fails closed.
+    monkeypatch.delitem(sys.modules, "kernels")
+    assert stage._replay_layers(model) is None
+
+    # Modifying kernels source on disk after decoration fails closed.
+    monkeypatch.setitem(sys.modules, "kernels", fake_pkg)
+    kernels_src.write_text("# modified after import\n")
+    assert stage._replay_layers(model) is None
+
+    # Monkeypatching moe.grouped_mm_experts_forward itself (non-stock code) fails closed.
+    from transformers.integrations import moe
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+    q4_cfg = Qwen4ExpTextConfig(
+        vocab_size=64, hidden_size=16, num_hidden_layers=1, hc_count=4, hc_lowrank=4,
+        moe_intermediate_size=32, shared_expert_intermediate_size=20, num_attention_heads=2,
+        num_key_value_heads=1, head_dim=8, linear_conv_kernel_dim=4, linear_key_head_dim=8,
+        linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2, num_experts=4,
+        num_experts_per_tok=2, layer_types=["full_attention"],
+        indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4,
+        indexer_compress_ratio=2, ple_layer_ids=[], ngram_size=2, heads_per_ngram=2,
+        ngram_vocab_size_base=29, make_ngram_vocab_size_divisible_by=2, eos_token_id=2,
+        rope_parameters=dict(rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2]),
+        attn_implementation="eager", experts_implementation="grouped_mm",
+    )
+    q4 = Qwen4ExpForCausalLM(q4_cfg).eval()
+    assert stage._replay_layers(q4) is not None
+    orig_grouped = moe.grouped_mm_experts_forward
+    def patched_grouped(*args, **kwargs):
+        return orig_grouped(*args, **kwargs)
+    monkeypatch.setattr(moe, "grouped_mm_experts_forward", patched_grouped)
+    monkeypatch.setitem(moe.ALL_EXPERTS_FUNCTIONS, "grouped_mm", patched_grouped)
+    assert stage._replay_layers(q4) is None
+
+    # GradientCheckpointingLayer inheriting torch.nn.Module.__call__ (transformers >=5.26) is accepted,
+    # while a monkeypatched __call__ fails closed.
+    from transformers.modeling_layers import GradientCheckpointingLayer
+    monkeypatch.undo()
+    monkeypatch.setattr(GradientCheckpointingLayer, "__call__", torch.nn.Module.__call__)
+    assert stage._replay_layers(model) is not None
+    def custom_gcl_call(self, *args, **kwargs):
+        return torch.nn.Module.__call__(self, *args, **kwargs)
+    monkeypatch.setattr(GradientCheckpointingLayer, "__call__", custom_gcl_call)
+    assert stage._replay_layers(model) is None
