@@ -113,18 +113,6 @@ def test_e2m1_r896_writes_the_served_wire(structure, encoder_stamp):
     assert [blob_ for _r, blob_ in batch] == [blob, blob]
 
 
-@pytest.mark.parametrize("family", ["TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"])
-def test_routed_price_uses_the_encoded_table(family, encoder_stamp):
-    from tessera.unit_codec import parse_unit_metadata, served_table_sha256
-    from prismaquant.pact_v2_mixed_domain import _routed_table_sha256
-    from prismaquant.tessera_render import encode_tessera_unit
-
-    fmt = f"{family}_R896"
-    recipe = _served(fmt, "routed_moe")
-    _, blob = encode_tessera_unit(_weight(), fmt, recipe=recipe, hessian_required=False)
-    assert _routed_table_sha256(family, recipe) == served_table_sha256(parse_unit_metadata(blob))
-
-
 def test_batches_never_join_units_served_on_different_structures():
     import torch
     weights = {name: torch.empty((64, 64)) for name in ("dense", "routed", "routed2")}

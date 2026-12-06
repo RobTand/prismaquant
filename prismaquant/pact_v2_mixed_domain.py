@@ -283,9 +283,7 @@ def _projection_layout(family, structure, rows, cols, q):
 def _routed_table_sha256(family, recipe):
     """Hash the canonical WINDOW table in the dtype the routed kernel retains."""
     import torch
-    from tessera.bf16_route import window_table_values
-    from tessera.encode import window_table
-    from tessera.kernel_window import window_code_table
+    from tessera.encode import grid_vector_table, window_table
     from tessera.manifest import ScalePlaneKind
     from tessera.scale_channel import default_channel_sigma
 
@@ -297,11 +295,11 @@ def _routed_table_sha256(family, recipe):
         sigma = recipe.channel_sigma if recipe.channel_sigma is not None else default_channel_sigma(grid)
     codes = window_table(grid, recipe.window_bits, sigma=sigma, seed=recipe.window_seed, device="cpu")
     if grid.name == "BF16":
-        table = window_table_values(codes, grid)
+        table = grid_vector_table(grid, device="cpu")[codes.long()].reshape(-1).to(torch.bfloat16)
     elif grid.name.startswith("E2M1"):
         table = codes.to(torch.uint8)
     else:
-        table = window_code_table(codes, grid)
+        table = torch.tensor(grid.native, dtype=torch.uint8)[codes.long()]
     return bytes_sha256hex(table.contiguous().view(torch.uint8).numpy().tobytes())
 
 
