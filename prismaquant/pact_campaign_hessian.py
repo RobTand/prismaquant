@@ -395,7 +395,8 @@ def _stock_replay_forwards(model):
     from transformers.modeling_layers import GradientCheckpointingLayer
     from .row_embedding import RowEmbedding
 
-    roots = tuple(Path(path).resolve() for path in (*transformers_paths, *torch.__path__))
+    kernels_paths = getattr(sys.modules.get("kernels"), "__path__", None) or ()
+    roots = tuple(Path(path).resolve() for path in (*transformers_paths, *torch.__path__, *kernels_paths))
     row_source = Path(__file__).resolve().with_name("row_embedding.py")
     sources = {}
 
@@ -442,7 +443,8 @@ def _stock_replay_forwards(model):
         cls = type(module)
         if cls.__module__.startswith("transformers.models.qwen4_") and cls.__name__ in QWEN4_EXPERT_CLASSES:
             eff_backend, eff_impl = _resolved_expert_backend(module)
-            if eff_backend != "eager" or eff_impl is not None:
+            if eff_backend not in {"eager", "grouped_mm", "batched_mm"} or (
+                    eff_impl is not None and not stock_code(eff_impl)):
                 return False
         call = native_call
         if isinstance(module, GradientCheckpointingLayer):
