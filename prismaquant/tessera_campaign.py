@@ -3448,7 +3448,7 @@ def _prefetch_selected_capture(args, *, expected_identity, census, names, device
     policy = normalize_verified_activation_load(args.capture_load_policy)
     execution = {} if policy is not None else None
     values, capture = store.prefetch_capture(args.calibration_cache,
-        expected_identity=expected_identity, census=census, census_path=args.calibration_census, names=names, device=device,
+        expected_identity=expected_identity, census=census, census_path=getattr(args, "calibration_census", None), names=names, device=device,
         expected_sha256=args.calibration_cache_sha256,
         resource_check=None if guard is None else guard.check, release_file_pages=True,
         **(dict(verified_load_policy=policy, load_execution=execution) if policy is not None else {}))
