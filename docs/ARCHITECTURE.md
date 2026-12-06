@@ -26117,6 +26117,12 @@ lookup buffers in `_fit_chunk`, and scopes resident-source layer admission
 transient bounds to active windows. The terminal block selects the untied
 `lm_head.weight` and has its own dense menu. The plan lists checkpoint-name `PASSTHROUGH`
 entries. `export-plan` expands an assignment into a producer plan.
+Fit Hessian replay requires stock module call and forward methods and no
+pre-existing hooks. Replay skips the vocabulary projection. Full forward
+capture calls the native expert implementation. Zero-count capture publication
+and prefetch require an authenticated census and a canonical routed projection
+in the checkpoint profile. They verify each consulted shard's header and payload
+in one digest stream and require positive zero for the census and payload maxima.
 Stage 2 supplies physical execution order and unique resident storage by rank.
 The exact solver uses a block and its measured adjacent edges as its unit of
 optimization. This objective needs no layer-band width. TP1 has an identity
@@ -26183,13 +26189,30 @@ topology, source files, capture image and both token populations before consumin
 the trace. Campaigns without a declared capture environment supply `capture_image`.
 Stage 0 `capture-hessians` runs one resident teacher in the capture image.
 The source recorder hashes the checkpoint shards through the descriptors used by the resident loader; `AutoConfig` bootstrap and `RowEmbedding` lookups rely on `ST_RDONLY` container mounts and stat fences while #2010 remains open (`tessera_campaign.py` keeps its automatic-capture refusal intact).
-The stage checks the pinned row replica through the final pass. It checks every routed stack against the fit indices and weights on each pass.
-Before the first pass, the stage checks free disk space for all entries. Each pass reserves memory for its shared inputs, work buffers, forward logits, and per-group write scratch.
-It accumulates unnormalized float32 input Gram matrices for the plan's dense and expert projections.
-`layers_per_pass` defaults to two. Each entry stores the first `max_act_rows` input rows (default one).
+The resident loader can prefetch two layers when the capture guard admits both source windows.
+`RowEmbedding` reads independent shards on the shared I/O pool and restores the original row order.
+The stage checks the pinned row replica through the final layer. It checks every routed stack against the fit indices and weights.
+The stage records native layer arguments for supported stock Qwen4, Qwen3, LFM2, and Llama decoders without forward hooks.
+It runs each decoder layer once per fit window.
+It passes the final hidden states through the native model tail and records the actual output-head inputs with the vocabulary projection disabled.
+Fallback captures all selected projections in one native forward per fit window and observes the native head input.
+The stage reserves memory for its hidden states, Gram matrices, work buffers, and host writes.
+It checks free disk space for all entries before it runs the layers.
+Qwen4 replay uses the eager expert row order only when the expert module selects eager.
+Grouped and batched experts supply rows from their native matrix operations.
+The stage adds float32 Gram matrices in fit window order.
+Gate and up projections share one Gram computation. Each entry stores the first `max_act_rows` input rows, which defaults to one.
+A routed expert with no fit tokens has an empty input tensor, a zero Gram, and a count and maximum of zero.
+The manifest binds the experts with zero routes. The cache verifies their exact checkpoint names and shapes.
+It validates the whole safetensors layout on the descriptor used to check the shard digest.
+A dense projection without fit rows fails the capture.
+The pinned Tessera reference reader refuses a zero census count.
+The shared I/O pool writes one completed group of layers while the GPU computes the next.
 Pin the resulting `hessian_capture.references.json` using `hessian_capture.pin.json` for `wire-shard` and `export-arm`.
 The wire producer checks the checkpoint file digests, fit file digest, window shape, and routed receipt and trace pins.
-The stage publishes all entries and pins in one directory rename. Keep the capture directory at its published path. The reference binds its manifest and census by absolute path and digest.
+The stage hashes and syncs each entry before it advises page release.
+It syncs the staged filesystem before publication and the destination parent after publication or rollback.
+Keep the capture directory at its published path. The reference binds its manifest and census by absolute path and digest.
 Stage 1 checks native routing against the fit trace. Stage 2 replays the appropriate split and derives the
 fit histogram from the pinned route IDs. It checks expected scope fields
 against the census. Each worker hashes its mapped Tessera extensions. Stage 4
