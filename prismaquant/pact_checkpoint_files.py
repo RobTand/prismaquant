@@ -401,7 +401,7 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers):
     method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
                                for name, g in groups.items())
     config["quantization_config"] = recipe["quantization"] | dict(quant_method=method, config_groups=groups)
-    validate_serving_targets(config["quantization_config"], modules)
+    validate_serving_targets(config["quantization_config"], modules, architectures=config.get("architectures"))
     checkpoint_size = sum(catalog.shards[name]["bytes"] for name in selected)
     payload = sum(recipe["shards"][name]["payload_bytes"] for name in selected)
     passthrough = sum(recipe["shards"][name]["passthrough_bytes"] for name in selected)

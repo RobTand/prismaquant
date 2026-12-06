@@ -256,6 +256,7 @@ def export_arm(spec, base, output):
     hessian = pin(base,spec["hessian_reference"])
     require(hessian.sha256 == table["hessian_reference"]["sha256"] == file_sha256hex(hessian.path), "different fit capture")
     source = Path(spec["body_source"] if plan["shared_files"] else plan["model"])
+    source_config = source_model_config(plan, source=source)
     plan_path = output / ("body-plan.json" if plan["shared_files"] else "plan.json")
     checkpoint = output / "checkpoint"
     cache_path = Path(spec["source_digest_cache"])
@@ -311,10 +312,10 @@ def export_arm(spec, base, output):
             merge_serving_parts([destination], checkpoint, source, move=True, source_digest_cache=source_cache)
     config = campaign_json((checkpoint / "config.json").read_bytes())
     quantization = config.pop("quantization_config")
-    require(codec.encoded(config) == codec.encoded(source_model_config(plan)),
+    require(codec.encoded(config) == codec.encoded(source_config),
             "export changed the source configuration")
     manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())
-    validate_serving_targets(quantization, manifest["modules"])
+    validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
     snapshot.require_unchanged()
     exported = source_identity(checkpoint, workers=1)
     index_sha = (codec.sha256(composed_index(checkpoint, exported["tensors"], plan["shared_files"]))

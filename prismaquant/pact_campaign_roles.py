@@ -13,7 +13,7 @@ PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 OPTIONAL_HEADS = ("vision", "mtp")
 
 
-def validate_serving_targets(quantization, modules):
+def validate_serving_targets(quantization, modules, *, architectures):
     """Check the checkpoint names that the Tessera loader reads."""
     groups = quantization.get("config_groups") if isinstance(quantization, dict) else None
     if not isinstance(groups, dict) or len(groups) != len(modules):
@@ -31,6 +31,22 @@ def validate_serving_targets(quantization, modules):
         raise ValueError("invalid quantization ignore list")
     if overlap := targets.intersection(ignore):
         raise ValueError(f"targets {sorted(overlap)} are both declared and ignored")
+    if not architectures:
+        return
+    from tessera.serving.contract import construction_entry, vllm_module_name
+
+    entry = construction_entry(architectures)
+    if entry is None:
+        return
+
+    def mapped(name):
+        return vllm_module_name(entry, name) if "." in name and not name.startswith("re:") else name
+
+    runtime_targets = {mapped(name) for name in targets}
+    if len(runtime_targets) != len(targets):
+        raise ValueError("multiple declared targets map to the same runtime module")
+    if overlap := runtime_targets.intersection(map(mapped, ignore)):
+        raise ValueError(f"runtime targets {sorted(overlap)} are both declared and ignored")
 
 
 @lru_cache(maxsize=128)

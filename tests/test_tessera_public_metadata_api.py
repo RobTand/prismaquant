@@ -210,16 +210,20 @@ def test_package_keeps_the_serving_runtime_outside_the_dependency_boundary():
     def is_serving(name):
         return name == 'tessera.serving' or name.startswith('tessera.serving.')
 
+    loader_imports = {
+        (_ROOT / "prismaquant/pact_checkpoint_files.py", "verified_module_tensors"):
+            ("tessera.serving.scheme", ("validate_tessera_scheme",)),
+        (_ROOT / "prismaquant/pact_campaign_roles.py", "validate_serving_targets"):
+            ("tessera.serving.contract", ("construction_entry", "vllm_module_name")),
+    }
     violations = []
     for path in sorted((_ROOT / 'prismaquant').rglob('*.py')):
         tree = ast.parse(path.read_text())
-        # Physical checkpoint verification must run the pinned loader's scheme validator.
         allowed = {
-            node for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.name == 'verified_module_tensors'
+            node for fn in tree.body if isinstance(fn, ast.FunctionDef)
             for node in fn.body if isinstance(node, ast.ImportFrom)
-            and node.module == 'tessera.serving.scheme' and len(node.names) == 1
-            and node.names[0].name == 'validate_tessera_scheme'
-        } if path == _ROOT / 'prismaquant/pact_checkpoint_files.py' else set()
+            and loader_imports.get((path, fn.name)) == (node.module, tuple(alias.name for alias in node.names))
+        }
         for node in ast.walk(tree):
             if node in allowed:
                 continue

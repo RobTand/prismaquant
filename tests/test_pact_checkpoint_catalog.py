@@ -1917,3 +1917,41 @@ def test_grid_clips_card_aliases_and_keeps_saturation(tmp_path, monkeypatch):
     data = (root / "catalog" / SENSITIVITY).read_bytes()
     with pytest.raises(ValueError, match="SHA-256"):
         CheckpointCatalog(index, data + b" ")
+
+
+@pytest.mark.parametrize("collision", ["ignored", "declared"])
+def test_qwen4_targets_must_be_distinct_after_mapping(collision):
+    from prismaquant.pact_campaign_roles import validate_serving_targets
+
+    producer = "model.language_model.layers.0.self_attn.qkv_proj"
+    runtime = "language_model.model.layers.0.self_attn.qkv_proj"
+    targets = [producer, runtime] if collision == "declared" else [producer]
+    config = dict(config_groups={name: {"targets": [name]} for name in targets},
+                  ignore=[runtime] if collision == "ignored" else [])
+    reason = "same runtime module" if collision == "declared" else "both declared and ignored"
+    with pytest.raises(ValueError, match=reason):
+        validate_serving_targets(config, dict.fromkeys(targets), architectures=["Qwen4MoeForConditionalGeneration"])
+
+
+def test_qwen4_package_and_verify_refuse_mapped_ignore(tmp_path, monkeypatch, capsys):
+    plan, block, mixed = _qwen_plan(tmp_path)
+    spec = _make_campaign(tmp_path, monkeypatch, planned=plan, body=block, mixed=mixed)
+    root = _package(tmp_path, spec, "valid")
+    runtime = plan["runtime_modules"][block]
+    for arm in spec["exports"]:
+        checkpoint = tmp_path / arm["checkpoint"]
+        config = _json(checkpoint / CONFIG)
+        config["quantization_config"]["ignore"] = [runtime]
+        binding = _json(tmp_path / arm["binding"]["path"])
+        binding["config_sha256"] = _replace(checkpoint, CONFIG, config)["sha256"]
+        arm["binding"] = _replace(tmp_path, arm["binding"]["path"], binding)
+    with pytest.raises(SystemExit, match="2"):
+        _package(tmp_path, spec)
+    assert "both declared and ignored" in capsys.readouterr().err
+    assert not (tmp_path / "hf").exists()
+
+    recipe = _json(root / "catalog" / SERVING)
+    recipe["quantization"]["ignore"] = [runtime]
+    _repin_catalog_recipe(root, recipe)
+    with pytest.raises(ValueError, match="both declared and ignored"):
+        verify_revision_trees(root, spec=tmp_path / "valid.json")

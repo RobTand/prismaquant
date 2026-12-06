@@ -95,8 +95,8 @@ def read_pin(root, record):
     return campaign_json(pinned_bytes(root, record))
 
 
-def source_model_config(plan):
-    config = read_pin(Path(plan["model"]), dict(path="config.json", sha256=plan["config_sha256"]))
+def source_model_config(plan, *, source=None):
+    config = read_pin(Path(plan["model"]) if source is None else source, dict(path="config.json", sha256=plan["config_sha256"]))
     config.pop("quantization_config", None)
     return config
 

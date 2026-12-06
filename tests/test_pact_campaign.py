@@ -4290,3 +4290,87 @@ def test_campaign_decimal_policy_slot(stage, section):
     case = (parsed[section] if section else parsed)["cases"]["balanced_selection"]
     assert case["balanced_selection"] == {"max_latency_rel": "0.30000000000000000001"}
     assert case["caps"]["latency_ms"] == parsed["metadata"]["balanced_selection"]["max_latency_rel"] == 0.3
+
+
+@pytest.mark.parametrize("mapped_ignore", [False, True])
+def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campaign_checkout, mapped_ignore):
+    from shutil import copyfile
+    from tessera import serving_parts
+    from prismaquant.pact_campaign_offload import export_arm
+
+    inputs = tmp_path / "inputs"
+    fmt = BF + "_R1024"
+    spec = cached_head_input(inputs, monkeypatch, arch=QWEN4_ARCH, model_type="qwen4_moe",
+                             image=QWEN4_IMAGE, formats=(fmt,))
+    source = tmp_path / "original"
+    (inputs / "model").rename(source)
+    ple = "model.ngram_embedding.weight"
+    slab = source / "ple.safetensors"
+    save_file({ple: torch.arange(8, dtype=torch.bfloat16)}, slab)
+    replica = tmp_path / "replica" / slab.name
+    replica.parent.mkdir()
+    copyfile(slab, replica)
+    digest = file_sha256hex(slab)
+    index = write(source, "model.safetensors.index.json", codec.encoded(dict(
+        weight_map={ple: slab.name, "lm_head.weight": "model.safetensors"})))
+    plan = read_pin(inputs, spec["plan_inputs"]) | dict(
+        model=str(source), index_sha256=index["sha256"], fixed_source_bytes={ple: 16},
+        shared_files=dict(files={slab.name: dict(source=str(replica), sha256=digest)}, weight_map={ple: slab.name}, payload_bytes=16))
+    source_files = read_pin(inputs, spec["source_files"]) | {slab.name: digest}
+    spec["plan_inputs"] = write(inputs, "offloaded-plan.json", codec.encoded(plan))
+    spec["source_files"] = write(inputs, "offloaded-source.json", codec.encoded(source_files))
+    catalog = read_pin(inputs, spec["catalog"]) | {key: spec[key] for key in ("plan_inputs", "source_files")}
+    spec["catalog"] = write(inputs, "offloaded-catalog.json", codec.encoded(catalog))
+    spec["assignment"] = write(inputs, "selected.json", codec.encoded({"lm_head": fmt}))
+    prepared = inputs / "prepared"
+    body_source(spec, inputs, prepared)
+    body = tmp_path / "body"
+    body.mkdir()
+    spec.update(shared_proof=file_pin(prepared / "shared_proof.json"), checkpoint_mounts=file_pin(prepared / "mounts.json"),
+                body_source=str(body))
+    common = {key: spec[key] for key in ("image", "topology", "plan_inputs")}
+    dest = inputs / "jobs"
+    jobs(common | dict(stage="export-arm", work_dir=str(tmp_path / "jobs"), arms={"sample": {}},
+                       measurement={k: v for k, v in spec.items() if k not in common}), inputs, dest, dest)
+    row, = campaign_json((dest / "jobs.json").read_bytes())
+    mounts = campaign_json(row["argv"][4].encode())["container"]["mounts"]
+    for mount in mounts:
+        target = Path(mount["target"])
+        assert not (source / "config.json").is_relative_to(target)
+        if target.parent == body:
+            copyfile(mount["source"], target)
+    source.rename(tmp_path / "unmounted")
+    out = tmp_path / "export"
+    export_plan(spec, inputs, out)
+    mounted = body / "config.json"
+    raw = mounted.read_bytes()
+    mounted.write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        export_arm(spec, inputs, out)
+    assert not (out / "export_binding.json").exists()
+    mounted.write_bytes(raw)
+
+    if mapped_ignore:
+        merge = serving_parts.merge_serving_parts
+
+        def conflicting_checkpoint(parts, checkpoint, source, **options):
+            merge(parts, checkpoint, source, **options)
+            target = "model.language_model.layers.0.self_attn.qkv_proj"
+            config = campaign_json((checkpoint / "config.json").read_bytes())
+            quant = config["quantization_config"]
+            quant["config_groups"][target] = dict(targets=[target], scheme=next(iter(quant["config_groups"].values()))["scheme"])
+            quant["ignore"] = ["language_model.model.layers.0.self_attn.qkv_proj"]
+            (checkpoint / "config.json").write_bytes(codec.encoded(config))
+            manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())
+            manifest["modules"][target] = next(iter(manifest["modules"].values()))
+            (checkpoint / "tessera_serving_manifest.json").write_bytes(codec.encoded(manifest))
+
+        monkeypatch.setattr(serving_parts, "merge_serving_parts", conflicting_checkpoint)
+        with pytest.raises(ValueError, match="both declared and ignored"):
+            export_arm(spec, inputs, out)
+        assert not (out / "export_binding.json").exists()
+    else:
+        export_arm(spec, inputs, out)
+        binding = campaign_json((out / "export_binding.json").read_bytes())
+        assert binding["manifest_sha256"] == file_sha256hex(out / "checkpoint" / "tessera_serving_manifest.json")
+        assert binding["config_sha256"] == file_sha256hex(out / "checkpoint" / "config.json")

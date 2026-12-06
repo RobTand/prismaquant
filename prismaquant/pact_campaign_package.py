@@ -147,7 +147,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
         quant = current.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(current), "export changed the source configuration")
         deployed_modules, _ = deployed(plan, topology, doc, config=config, files=binding["files"])
-        validate_serving_targets(quant, doc["modules"])
+        validate_serving_targets(quant, doc["modules"], architectures=config.get("architectures"))
         groups = quant.pop("config_groups")
         quant.pop("quant_method")
         common = _producer_evidence(doc)
