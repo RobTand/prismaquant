@@ -9,7 +9,6 @@ use ruff_python_ast::{AnyNodeRef as Node, Expr, ExprCall, ExprContext, Operator,
 use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextSize};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::paths::{
     REPOSITORY, References, dotted, fstring_literals, leaf, literal, name, resolve,
@@ -53,14 +52,12 @@ pub fn embedded_paths(text: &str) -> impl Iterator<Item = &str> {
 }
 
 #[derive(Default)]
-struct Nodes<'a> {
-    nodes: Vec<Node<'a>>,
+pub(crate) struct Nodes<'a> {
+    pub(crate) nodes: Vec<Node<'a>>,
     depth: usize,
     too_deep: bool,
 }
 
-const SERVING_PROFILE_SOURCE_SHA256: &str =
-    "85721954115f61aa3b5be1a729e2bc7d4c7ea2b9e82046295782558791456616";
 const MAX_DEPTH: usize = 128;
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -211,7 +208,7 @@ fn root_name(name: &str) -> &str {
     name.split('.').next().unwrap_or("")
 }
 
-struct Bindings<'a> {
+pub(crate) struct Bindings<'a> {
     source: &'a str,
     lines: LineIndex,
     aliases: Map<&'a str, Set<String>>,
@@ -298,7 +295,7 @@ impl<'a> Bindings<'a> {
         result
     }
 
-    fn meanings(&self, func: &Expr) -> Vec<String> {
+    pub(crate) fn meanings(&self, func: &Expr) -> Vec<String> {
         let call = dotted(func);
         let prefix = root_name(&call);
         let suffix = &call[prefix.len()..];
@@ -821,7 +818,7 @@ pub struct Facts {
     pub child_pytest: bool,
     pub dynamic: bool,
     pub lane_plugins: bool,
-    pub serving_profile_loaders: bool,
+    pub serving_profile_modules: Option<Vec<String>>,
     pub uncertain_launch: bool,
     pub built_names: Set<String>,
     pub sys_paths: Vec<(Set<String>, bool)>,
@@ -1075,10 +1072,10 @@ pub fn scan(path: &str, source: &str) -> Option<Facts> {
     }
     let dynamic = absorb(path, body, &all, &bindings, &calls, &strings, &mut facts);
     facts.dynamic = !dynamic.is_empty();
-    // The Python call-chain check in #5800 proves the fields for this entire source.
-    // Other source versions must use the general scan until their call chain is proved.
-    facts.serving_profile_loaders = path == "prismaquant/serving_profiles.py"
-        && format!("{:x}", Sha256::digest(source.as_bytes())) == SERVING_PROFILE_SOURCE_SHA256;
+    if facts.dynamic && path == "prismaquant/serving_profiles.py" {
+        facts.serving_profile_modules =
+            crate::profile::modules(body, &all, &calls, &dynamic, &bindings);
+    }
     facts.lane_plugins = path == "prismaquant/lane_spec.py"
         && facts.dynamic
         && dynamic.iter().all(|value| dotted(value) == "spec.plugin");
