@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import ast
 from glob import glob
-import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -804,39 +803,38 @@ def profile_deps(tmp_path, spec, names, source=PROFILE_LOADER, extra_files=()):
     return evidence(tmp_path, files).of(loader)[0]
 
 
-def test_rust_profile_pin_matches_the_python_proof(tmp_path):
-    loader = 'prismaquant/serving_profiles.py'
-    source = (ROOT / 'prismaquant/serving_profiles.py').read_bytes()
-    scan = (ROOT / 'rust/crates/pq-graph-rs/src/scan.rs').read_text()
-    pin = re.search(r'SERVING_PROFILE_SOURCE_SHA256: &str =\s*"([0-9a-f]{64})";', scan)
-    assert pin is not None
-    assert pin[1] == hashlib.sha256(source).hexdigest(), 'Rust serving profile source pin is stale'
-    proof = evidence(tmp_path, {loader: source.decode()}).syntax[loader]
-    assert proof['serving_profile_loaders']
-    graph = (ROOT / 'rust/crates/pq-graph-rs/src/graph.rs').read_text()
-    modules = re.search(r'SERVING_PROFILE_STATIC_MODULES: &\[&str\] = &\[([^]]*)\];', graph)
-    assert modules is not None
-    assert set(re.findall(r'"([^"]+)"', modules[1])) == set(proof['serving_profile_static_modules'])
-
-    fields = re.search(r'let fields: [^=]+ = &\[(.*?)\];', graph, re.S)
+def test_rust_profile_fields_match_the_python_proof():
+    rust = (ROOT / 'rust/crates/pq-graph-rs/src/profile.rs').read_text()
+    fields = re.search(r'SPEC_FIELDS: &\[\(&str, &str, &\[&str\]\)\] = &\[(.*?)\];', rust, re.S)
     assert fields is not None
     rust_fields = ast.literal_eval('[' + fields[1].replace('&[', '[') + ']')
-    python_fields = [(section, list(keys)) for section, _, keys in build_files.SERVING_PROFILE_SPEC_FIELDS]
+    python_fields = [(section, cls, list(keys)) for section, cls, keys in build_files.SERVING_PROFILE_SPEC_FIELDS]
     assert rust_fields == python_fields, 'Rust serving profile fields differ from Python'
 
 
-def test_profile_imports_declared_formats_and_validators(tmp_path):
-    spec = {'description': 'pkg.description', 'detail': 'pkg.detail', 'schema': 'pkg.schema',
-            'export_lane': {'exporter': 'pkg.exporter', 'codec_formats_from': ['pkg.codec:FORMATS']},
-            'format_rules': [{'allow_formats_from': ['pkg.allow.FORMATS'], 'deny_formats_from': ['pkg.deny:F']}],
-            'shape_rules': [{'formats_from': ['pkg.shape:F']}], 'serving_lanes': [{'formats_from': ['pkg.lane.F']}],
-            'runtime_shape_validators': [{'callable': 'pkg.direct:fn'}, {'callable_path': 'pkg.path.fn'}, {'id': 'old'}]}
-    expected = 'codec allow deny shape lane direct path legacy'
-    deps = profile_deps(tmp_path, json.dumps(spec), expected + ' description detail schema exporter')
-    assert deps == {f'pkg/{name}.py' for name in expected.split()}
-
-
-@pytest.mark.parametrize('source', [
+# rust/crates/pq-graph-rs/verify-fixtures.sh runs this corpus through both generators.
+PROFILE_SPEC = json.dumps({
+    'description': 'pkg.description', 'detail': 'pkg.detail', 'schema': 'pkg.schema',
+    'export_lane': {'exporter': 'pkg.exporter', 'codec_formats_from': ['pkg.codec:FORMATS']},
+    'format_rules': [{'allow_formats_from': ['pkg.allow.FORMATS'], 'deny_formats_from': ['pkg.deny:F']}],
+    'shape_rules': [{'formats_from': ['pkg.shape:F']}], 'serving_lanes': [{'formats_from': ['pkg.lane.F']}],
+    'runtime_shape_validators': [{'callable': 'pkg.direct:fn'}, {'callable_path': 'pkg.path.fn'}, {'id': 'old'}]})
+PROFILE_MODULES = 'codec allow deny shape lane direct path legacy'
+PROFILE_DECOYS = 'description detail schema exporter display other'
+RETURN_IMPORT = '    return getattr(import_module(module_name), attr)\n'
+TRY_IMPORT = '    try:\n    ' + RETURN_IMPORT + '    except{} ImportError:\n        raise\n'
+SHAPE_SOURCES = '_declared_formats((), payload.get("formats_from", ()))'
+PROVED_PROFILE_LOADERS = [
+    PROFILE_LOADER,
+    PROFILE_LOADER + 'async def _declared_formats(literal, sources): pass\n',
+    PROFILE_LOADER + 'async def _load_runtime_validator(path): pass\n',
+    PROFILE_LOADER.replace('def _declared_format_source(path):\n', 'def _declared_format_source(path):\n    "Doc."\n'),
+    PROFILE_LOADER.replace('path.rsplit(".", 1)', 'path.rsplit(".", 0x1)'),
+    PROFILE_LOADER.replace(SHAPE_SOURCES, '_declared_formats((), sources=payload["formats_from"])'),
+    PROFILE_LOADER.replace('_LEGACY_RUNTIME_VALIDATORS = {', '_LEGACY_RUNTIME_VALIDATORS: dict = {'),
+    PROFILE_LOADER.replace(RETURN_IMPORT, TRY_IMPORT.format('')),
+]
+UNPROVEN_PROFILE_LOADERS = [
     PROFILE_LOADER + 'def other(module_name): return import_module(module_name)',
     PROFILE_LOADER + 'def other(other): return __import__(other)',
     PROFILE_LOADER + 'def extra(p): return _declared_format_source(p["new_from"])',
@@ -859,18 +857,49 @@ def test_profile_imports_declared_formats_and_validators(tmp_path):
                            'tuple("pkg.other:F" for v in payload.get("codec_formats_from", ()))'),
     PROFILE_LOADER.replace('"callable_path"', '"alt_callable"'),
     PROFILE_LOADER.replace('"format_rules"', '"extra_rules"'),
-])
-def test_unproven_profile_loaders_scan_all_fields(tmp_path, source):
-    assert 'pkg/exporter.py' in profile_deps(tmp_path, '{"export_lane":{"exporter":"pkg.exporter"}}', 'exporter', source)
-
-
-@pytest.mark.parametrize('spec', [
+    PROFILE_LOADER.replace('path.split(":", 1)', 'path.split(u":", 1)'),
+    PROFILE_LOADER.replace('    else:\n        module_name, attr = path', '    elif path:\n        module_name, attr = path'),
+    PROFILE_LOADER.replace(RETURN_IMPORT, TRY_IMPORT.format('*')),
+    PROFILE_LOADER.replace('def from_dict(cls, payload):', 'def from_dict(cls, payload, /):'),
+    PROFILE_LOADER.replace('_LEGACY_RUNTIME_VALIDATORS = {"old": "pkg.legacy.check"}', '_LEGACY_RUNTIME_VALIDATORS: dict'),
+    PROFILE_LOADER.replace('{"old": "pkg.legacy.check"}', '{"old": "pkg.legacy.check", **{}}'),
+    PROFILE_LOADER.replace(SHAPE_SOURCES, '_declared_formats((), *[payload.get("formats_from", ())])'),
+    'from importlib import reload\n' + PROFILE_LOADER,
+    PROFILE_LOADER + 'def _declared_formats(literal, sources): return ()\n',
+    PROFILE_LOADER.replace('for source in sources', 'for source in literal'),
+    PROFILE_LOADER.replace('_declared_format_source(path)', '_declared_format_source(lane_id)'),
+    PROFILE_LOADER.replace('callable_path or _LEGACY_RUNTIME_VALIDATORS.get(validator_id)',
+                           '_LEGACY_RUNTIME_VALIDATORS.get(validator_id) or callable_path'),
+    PROFILE_LOADER.replace('in self.codec_formats_from', 'in self.other_formats'),
+    PROFILE_LOADER.replace('callable_path=self.callable_path', 'callable_path=self.id'),
+    PROFILE_LOADER + 'def clear(rule): rule.callable_path = None\n',
+    PROFILE_LOADER + 'LANE = ExportLaneSpec(codec_formats_from=("pkg.other:F",))\n',
+    PROFILE_LOADER + 'def again(path): return _load_runtime_validator(path)\n',
+    PROFILE_LOADER + 'RULE = ShapeRule.from_dict({})\n',
+    PROFILE_LOADER.replace('payload["export_lane"]', 'payload["other_lane"]'),
+    PROFILE_LOADER.replace('payload.get("codec_formats_from", ()))', 'payload.get("codec_formats_from", ()) if v)'),
+]
+MALFORMED_PROFILE_SPECS = [
     '["pkg.display"]', '{"detail":"pkg.display",',
     *(json.dumps({'detail': 'pkg.display', **field}) for field in (
         {'export_lane': []}, {'export_lane': {'codec_formats_from': 'pkg.codec:F'}},
         {'format_rules': {}}, {'shape_rules': ['bad']}, {'serving_lanes': [{'formats_from': [4]}]},
         {'runtime_shape_validators': [{'callable': {}}]})),
-])
+]
+
+
+@pytest.mark.parametrize('source', PROVED_PROFILE_LOADERS)
+def test_profile_imports_declared_formats_and_validators(tmp_path, source):
+    deps = profile_deps(tmp_path, PROFILE_SPEC, f'{PROFILE_MODULES} {PROFILE_DECOYS}', source)
+    assert deps == {f'pkg/{name}.py' for name in PROFILE_MODULES.split()}
+
+
+@pytest.mark.parametrize('source', UNPROVEN_PROFILE_LOADERS)
+def test_unproven_profile_loaders_scan_all_fields(tmp_path, source):
+    assert 'pkg/exporter.py' in profile_deps(tmp_path, '{"export_lane":{"exporter":"pkg.exporter"}}', 'exporter', source)
+
+
+@pytest.mark.parametrize('spec', MALFORMED_PROFILE_SPECS)
 def test_malformed_profile_specs_scan_all_fields(tmp_path, spec):
     assert 'pkg/display.py' in profile_deps(tmp_path, spec, 'display')
 
