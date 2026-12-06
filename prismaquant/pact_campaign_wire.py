@@ -74,6 +74,18 @@ def _dense_partitions(config, owner, runtime, rows, *, head_tensor):
     return partition_members(owner, members, rows, sizes, padding_rows=source_padding_rows(owner, members, config))
 
 
+def _capture_rank_sizes(plan, module, output, pending):
+    from .pact_campaign_io import runtime_command
+
+    entries = {record["file"]: dict(unit=unit, role=role) for unit, role, record in pending}
+    geometry = dict(tensor_parallel=plan["tensor_parallel"],
+                    rank_shapes={unit: plan["rank_shapes"][unit] for unit, _, _ in pending})
+    sizes = runtime_command(["-m", "tools.pact_runtime_rank_frames", "role-rank-sizes"],
+                            dict(plan=geometry, module=module, root=str(output), entries=entries))
+    for _, _, record in pending:
+        record["rank_blob_bytes"] = sizes[record["file"]]
+
+
 def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation):
     from safetensors import safe_open
     from tessera.cached_unit import make_unit_record
@@ -114,6 +126,7 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
                     scales[fmt] = validate_nvfp4_dense_input_scales(
                         {owner: keys}, {}, inputs, ref.path, operators=dict.fromkeys(keys, operator))[owner]
     catalog = defaultdict(dict)
+    rank_roles = []
     for i, name in enumerate(members):
         routed = plan["expert_units"].get(name)
         tensor = routed["tensor"] if routed else plan["source_keys"][name]
@@ -144,9 +157,15 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
                     verify=True, **extra)[0].blob
                 filename = f"{i}-{j}-{fmt}.tessera"
                 ref = write(output, filename, wire)
-                records.append(dict(make_unit_record(wire, identity, filename=filename),
-                                    rel_path=filename, source_wire_sha256=ref["sha256"]))
+                record = dict(make_unit_record(wire, identity, filename=filename), rel_path=filename, source_wire_sha256=ref["sha256"])
+                if plan["tensor_parallel"] > 1:
+                    role = dict(role=routed["projection"] if routed else part.role, tensor=tensor, rows=role_weight.shape[0],
+                                source_rows=weight.shape[0], cols=weight.shape[1], cached_blob_sha256=ref["sha256"])
+                    rank_roles.append((name, role, record))
+                records.append(record)
             catalog[fmt][name] = records[0] if len(records) == 1 else records
+    if rank_roles:
+        _capture_rank_sizes(plan, block["module"], output, rank_roles)
     result = write(output, "wire-shard.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
     write(output, "wire-shard.pin.json", codec.encoded(result))
 

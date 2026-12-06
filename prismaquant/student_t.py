@@ -1,7 +1,6 @@
 """Student's t tail probabilities for measurement gates."""
 import math
-
-import torch
+from sys import float_info
 
 # Continued-fraction iteration cap for the regularized incomplete beta below.
 # This is a fail-closed numerical guard, not a decision threshold: exceeding it
@@ -11,8 +10,8 @@ _BETA_CF_MAX_ITERATIONS = 1024
 
 def _beta_continued_fraction(a: float, b: float, x: float, error_type) -> float:
     """Lentz evaluation of the continued fraction for the incomplete beta."""
-    eps = float(torch.finfo(torch.float64).eps)
-    tiny = float(torch.finfo(torch.float64).tiny)
+    eps = float_info.epsilon
+    tiny = float_info.min
     qab, qap, qam = a + b, a + 1.0, a - 1.0
     c = 1.0
     d = 1.0 - qab * x / qap

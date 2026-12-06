@@ -147,7 +147,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             measured = read_pin(arm_dir, arm["assignment"])
             require(measured.keys() == roles.keys() and artifact["assignment_sha256"] == codec.sha256(measured),
                     f"{name}: served assignment differs")
-            candidates = {m: measured[units[0]] for m, units in priced["members"].items()}
+            from .pact_campaign_plan import assignment_tag
+            candidates = {m: assignment_tag([measured[u] for u in units]) for m, units in priced["members"].items()}
             if historical:
                 for key, op in scope.operators.items():
                     if op.family == "stock":
@@ -175,7 +176,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                     and served["scope_digest"] == scope.digest() and served["assignment_sha256"] == artifact["assignment_sha256"],
                     f"{name}: receipt differs from the served arm")
         if not historical:
-            from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, workload_launches, workload_phases
+            from .pact_campaign_gold import dispatch_labels, kl_head_module, workload_evidence, priced_workload, workload_phases
             from .pact_campaign_plan import deployed
             from .pact_campaign_prices import priced_frame_identities
             require(served.get("workload_dispatch_sha256"), f"{name}: missing served workload coverage")
@@ -186,7 +187,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             require(Path(manifest_path).name == manifest_path, f"{name}: manifest must be beside the served arm")
             manifest = read_pin(arm_dir, artifact["manifest"])
             modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
-            require(codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
+            require(all(info.get("container_bytes") == artifact["container_bytes"].get(m) for m, info in modules.items()
+                        if "container_bytes" in info) and codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
             labels = dispatch_labels({m: info["format"] for m, info in modules.items()}, scope.tensor_parallel)
             phases = tuple(scope.phases)
             if arm["kind"] == "pact":
@@ -195,12 +197,12 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
                 phases = workload_phases(frontier, scope)
             head = kl_head_module(modules, plan)
             head_name = head[0] if head else None
-            launches = workload_launches(scope, priced["cell_launch_agreement"], table, image, head=head_name)
-            expected = workload_evidence(phases, protocol["gate_phases"], scope, modules, labels, launches, head=head_name)
+            dispatch_scope, launches = priced_workload(scope, priced, modules, labels, table, image, head_name)
+            expected = workload_evidence(phases, protocol["gate_phases"], dispatch_scope, modules, labels, launches, head=head_name)
             token_count = read_tensors(receipt_root, evidence["gate_ids"])["input_ids"].shape[1] if head else None
             verify_workload_dispatch(served, artifact, gate, expected, labels, len(samples), head=head,
                                      frames_sha256=codec.sha256(priced_frame_identities(priced, modules)),
-                                     token_count=token_count, scope=scope, launches=launches, image=image, table=table)
+                                     token_count=token_count, scope=dispatch_scope, launches=launches, image=image, table=table)
             if arm["kind"] == "pact":
                 platforms = {record[-1] for phase in expected.values() for rank in phase["ranks"] for record in rank.values()}
                 require(len(platforms) == 1, f"{name}: expected one workload platform")

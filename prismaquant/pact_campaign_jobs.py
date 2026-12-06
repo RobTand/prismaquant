@@ -100,9 +100,10 @@ def require_placement(blocks, topology, layout, assignment, name):
     for block in blocks:
         formats = {assignment[unit] for unit in block["members"]}
         menu = {fmt for _, fmt in block["candidate_formats"]}
-        require(len(formats) == 1 and formats <= menu, f"{name}: assignment outside {block['module']}")
+        contracts = {(fmt.split("_R")[0], fmt.partition("@")[2]) for fmt in formats}
+        require(len(contracts) == 1 and formats <= menu, f"{name}: assignment outside {block['module']}")
         menus.append({fmt.split("_R")[0] for fmt in menu})
-        families.append(formats.pop().split("_R")[0])
+        families.append(contracts.pop()[0])
     require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
     counts = Counter(families)
     fixed = Counter(fmt.split("_R")[0] for fmt in topology.get("fixed_wire_manifest", {}).values()

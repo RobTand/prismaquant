@@ -18,6 +18,14 @@ from prismaquant.pact_v2_binder import (
 )
 
 BF, FP8, FP4 = "TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"
+QWEN4_IMAGE = ("192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:"
+               "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799")
+QWEN4_CODE = dict(tessera_commit="5d683aa93ccb31cc09e1e7908bdee747da97a115",
+                 serving_source_sha256="b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41")
+QWEN4_ARCH = "Qwen4MoeForConditionalGeneration"
+BF16_LAUNCH = ("tessera::fused_window_dense", "native_fused_window_dense_bf16")
+QKVZ_UNITS = tuple("model.layers.1.linear_attn.in_proj_" + suffix for suffix in ("qkv", "z"))
+QKVZ = QKVZ_UNITS[0] + "z"
 D, P = "generation", "prompt"
 PHASES = {D: dict(M=1, batch_size=1, context_length=2048), P: dict(M=2048, batch_size=1, context_length=2048)}
 RATES = (512, 768, 1024, 1280, 1536)
@@ -179,6 +187,10 @@ def build_menu_case(tmp_path):
         extensions += result.attempted_extensions
         fused.extend(BlockOption.from_fused(c, phases=tuple(PHASES), loss_scale=scale, ticks_per_ms=ms_scale,
                      operators=uses[c.assignment], scratch_peak=(0,), activation_peak=(0,)) for c in result.tuples)
+    from tests.pact_timing_fixtures import pin_measured_tuples
+    pin_measured_tuples(tmp_path, wire, [(p,[key],int(Fraction(ms)*wire["ticks_per_ms"]))
+                        for key,op in wire["scope"]["operators"].items() if op["modules"] == ["attn.qk"]
+                        for p,ms in zip(PHASES,TIMES[op["family"]],strict=True)])
     families = tuple(TIMES)
     edge = TraceEdge("attn.qk->attn.out", 0, 1)
     for p in PHASES:
