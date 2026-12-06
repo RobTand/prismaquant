@@ -654,6 +654,7 @@ def test_mixed_tp_catalog_cuts_match_mounted_rank_frames(tmp_path):
     from safetensors.torch import save_file
     from tessera.export import encode_linear_planes
     from tessera.fused_frame import frame_bytes
+    from prismaquant.pact_campaign_wire import _capture_rank_sizes
     from prismaquant.tessera_formats import get_tessera_family
     from tools.pact_runtime_rank_frames import producer_role_rank_sizes, producer_rank_frames
 
@@ -673,6 +674,9 @@ def test_mixed_tp_catalog_cuts_match_mounted_rank_frames(tmp_path):
     frames = producer_rank_frames(plan, {"linear":info}, tmp_path)
     cuts = list(zip(*(producer_role_rank_sizes(plan,"linear",r["tensor"],r,blob)
                       for r, (_, _, blob) in zip(roles, payload, strict=True)), strict=True))
+    pending = [(r["tensor"], r, {"file": r["tensor"] + ".tessera"}) for r in roles]
+    _capture_rank_sizes(plan, "linear", tmp_path, pending)
+    assert list(zip(*(record["rank_blob_bytes"] for _, _, record in pending), strict=True)) == cuts
     assert [sum(parts)+frame_bytes(("q","k")) for parts in cuts] == [r["linear"][key]["bytes"] for r in frames]
     assert frames[0]["linear"][key]["roles"] != frames[1]["linear"][key]["roles"]
     with pytest.raises(ValueError, match="producer frame blob differs"):

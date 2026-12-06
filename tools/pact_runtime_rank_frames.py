@@ -49,6 +49,13 @@ def producer_role_rank_sizes(plan, module, unit, role, blob):
     return [len(parts[0][2]) for parts in _rank_roles(plan, module, {role["tensor"]: unit}, [role], [blob])]
 
 
+def _role_rank_sizes(request):
+    root = Path(request["root"])
+    return {name: producer_role_rank_sizes(request["plan"], request["module"], entry["unit"],
+                                          entry["role"], (root / name).read_bytes())
+            for name, entry in request["entries"].items()}
+
+
 def producer_rank_frames(plan, modules, checkpoint):
     """Cut each exported frame with the Tessera loader and attest the framed rank bytes."""
     from safetensors import safe_open
@@ -95,6 +102,8 @@ def measure_activation_k(operators):
 if __name__ == "__main__":
     if sys.argv[1:] == ["activation-k"]:
         serve_runtime_request(lambda r: measure_activation_k(r["operators"]))
+    elif sys.argv[1:] == ["role-rank-sizes"]:
+        serve_runtime_request(_role_rank_sizes)
     else:
         require(len(sys.argv) == 1, "unknown rank-frame command")
         serve_runtime_request(lambda r: producer_rank_frames(r["plan"], r["modules"], Path(r["checkpoint"])))

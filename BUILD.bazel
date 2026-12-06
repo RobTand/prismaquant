@@ -15793,8 +15793,6 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tessera_serving_runtime_pin",
-        ":tools/__init__",
-        ":tools/pact_runtime_rank_frames",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",

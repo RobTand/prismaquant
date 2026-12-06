@@ -26152,7 +26152,9 @@ Stage 1 reconstructs each native projection in row order for B2. Prices bind
 the ordered slice digests for fixed and variable frames. Stage 4 checks the physical frame. The exporter
 requires Tessera's per-slice cached-unit API for this path.
 The `jobs` command emits a `wire-shard` job per block or contiguous expert
-shard in the qualified serving image. It checks the construction census for
+shard in the qualified serving image. For TP greater than one, a single runtime
+command reads the shard's role blobs, checks their digests, and returns the byte
+count for each role on each rank. The wire job checks the construction census for
 each dense owner. The serving image must have qualified Tessera cells that name its full reference.
 When the census names a different image, each cell must match the census vLLM version.
 The cells must agree on one kernel build and match the census build when the census records one.
