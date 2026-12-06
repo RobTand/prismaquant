@@ -2808,6 +2808,8 @@ If the census image differs, output-head admission matches the census vLLM versi
 The matched cells must cover one image and share one recorded kernel build.
 Contract v82 adds 16 resident, eager cells on gfx1201. Eight carry full-vocabulary KL in v83.
 Contract v83 expands 12 of the 20 exact-image Qwen4 cells across their measured rungs.
+PACT mixed-domain pricing charges shared routed LUT storage by the SHA-256 of each canonical served table.
+Uniform-anchor byte totals must agree with the measured resident census before PACT prices a mixed assignment.
 The Qwen4 TP1 receipts cover mixed-rung fused modules and untied ParallelLMHead routes. The evidence gate refuses four legacy FP8 cells whose smoke status is `repetitive`.
 See PQ #5774 and Tessera #2531.
 

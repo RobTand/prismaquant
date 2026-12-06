@@ -279,6 +279,32 @@ def _projection_layout(family, structure, rows, cols, q):
                 window_bits=recipe.window_bits)
 
 
+@lru_cache(maxsize=32)
+def _routed_table_sha256(family, recipe):
+    """Hash the canonical WINDOW table in the dtype the routed kernel retains."""
+    import torch
+    from tessera.bf16_route import window_table_values
+    from tessera.encode import window_table
+    from tessera.kernel_window import window_code_table
+    from tessera.manifest import ScalePlaneKind
+    from tessera.scale_channel import default_channel_sigma
+
+    from .digests import bytes_sha256hex
+
+    grid = get_tessera_family(family).payload_grid()
+    sigma = recipe.window_sigma
+    if sigma is None and recipe.scale_plane == ScalePlaneKind.CHANNEL:
+        sigma = recipe.channel_sigma if recipe.channel_sigma is not None else default_channel_sigma(grid)
+    codes = window_table(grid, recipe.window_bits, sigma=sigma, seed=recipe.window_seed, device="cpu")
+    if grid.name == "BF16":
+        table = window_table_values(codes, grid)
+    elif grid.name.startswith("E2M1"):
+        table = codes.to(torch.uint8)
+    else:
+        table = window_code_table(codes, grid)
+    return bytes_sha256hex(table.contiguous().view(torch.uint8).numpy().tobytes())
+
+
 def expert_profiles(op: OperatorScope, rungs: Sequence[int]) -> tuple[tuple[int, int], ...]:
     return routed_profiles(op.family, op.role_order, op.columns, rungs)
 
@@ -312,7 +338,8 @@ def _routed_total(family, contract, library, degree, hidden, intermediate, count
     from tessera.expert_classes import build_expert_metadata
     from tessera.fragment_geometry import regdirect_stack_resident_bytes, require_routed_stack
     from tessera.metadata import FP8_T2, TESSERA_NVFP4
-    from tessera.resident_pricing import lut_stack_resident_bytes, routed_window_unit_resident_bytes
+    from tessera.resident_pricing import held_table_bytes, lut_stack_resident_bytes, routed_window_unit_resident_bytes
+    from tessera.table_plan import routed_table_plan
     from tessera.serving_plan import family_for
     from tessera.window_geometry import TILE_ROWS
 
@@ -320,7 +347,13 @@ def _routed_total(family, contract, library, degree, hidden, intermediate, count
     classes = build_expert_metadata({"w13": [[g,g] for g,_ in profiles], "w2": [[d] for _,d in profiles]})["expert_classes"]
     if contract == FP8_T2:
         require_routed_stack(hidden, intermediate, classes, degree)
-    layouts = [dict(_projection_layout(family, "routed_moe", rows, cols, q), expert=e, group=group, projection=proj)
+    table_fields = {} if contract == FP8_T2 else {
+        q: {"table_sha256": _routed_table_sha256(family, tessera_served_wire_recipe(
+            family, q, structure="routed_moe", refuse_unattested=False))}
+        for q in {rate for pair, _ in counts for rate in pair}
+    }
+    layouts = [dict(_projection_layout(family, "routed_moe", rows, cols, q), expert=e, group=group, projection=proj,
+                    **table_fields.get(q, {}))
                for e,(g,d) in enumerate(profiles) for group,proj,rows,cols,q in (
                    ("w13", "gate_proj", intermediate, hidden, g), ("w13", "up_proj", intermediate, hidden, g),
                    ("w2", "down_proj", hidden, intermediate, d))]
@@ -330,12 +363,13 @@ def _routed_total(family, contract, library, degree, hidden, intermediate, count
         return sum(regdirect_stack_resident_bytes(experts, layouts))
     native = family_for(get_tessera_family(family).payload_grid())
     if native != TESSERA_NVFP4:
-        return sum(lut_stack_resident_bytes(native, experts, layouts, class_count=len(classes), tile_rows=TILE_ROWS,
+        return sum(lut_stack_resident_bytes(native, experts, layouts, class_count=len(classes), tile_rows=TILE_ROWS, table_plan=routed_table_plan,
                                             table_element_bytes=1 if library == "e4m3mma" else 2))
     coverage.require(len(counts) == 1, "experts disagree on their run tables")
     parts = _producer_parts()
     projections = len({p["projection"] for p in layouts})
-    total = projections * parts.routed_window_part_resident_bytes(experts) + 2 * parts.static_input_scale_bytes(native, contract)
+    tables = held_table_bytes(layouts, experts, element_bytes=1, table_plan=routed_table_plan)
+    total = tables + projections * parts.routed_window_part_resident_bytes(experts) + 2 * parts.static_input_scale_bytes(native, contract)
     for part in layouts:
         total += routed_window_unit_resident_bytes(native, part["rows"], part["cols"], part["rates"],
                                                   window_bits=part["window_bits"], tile_rows=TILE_ROWS)
