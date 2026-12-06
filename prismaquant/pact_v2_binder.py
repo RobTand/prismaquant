@@ -4,30 +4,30 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
-from decimal import Decimal
 from fractions import Fraction
 from itertools import chain, product
 from math import ceil
 from pathlib import Path
 
 from .commingling_receipt import (
-    ComminglingReceipt, LaunchPair, SiteKey, exact_receipt_json, load_commingling_penalties, verify_coverage,
+    ComminglingReceipt, LaunchPair, exact_receipt_json, load_commingling_penalties, verify_coverage,
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
-from .fused_tuple_pruner import EnumeratedTupleCandidate
+from tessera.errors import GrammarError
+
+from .pact_v2_mixed_domain import UniformCensuses, modeled_use, role_names_match
+from .pact_v2_block import BlockOption, OperatorUse, _check_fused_timing, coverage
 from .pact_exact_v2 import (
     Assignment, BalancedSelectionPolicy, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
     PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_balanced_workload_point,
     select_latency_aware_frontier_point, solve_pact_v2,
 )
-from .pact_quality_resolver import QualityGap, QualityResolver, QualityScopeKey
 from .activation_operators import candidate_activation, resolve_activation_contract
 from .tessera_formats import parse_tessera_format_name
 
 SCHEMA = "prismaquant.pact_frontier.v2"
 _PROVENANCE = ("solver_backend", "solver_binary_sha256", "replay_backend", "independent_python_verified")
-coverage = Contract(CoverageError, "coverage_error: ")
 
 
 @dataclass(frozen=True)
@@ -93,71 +93,6 @@ def balanced_workload_spec(decode_m: int, prefill_m: int, *, decode_weight: int 
 
 
 @dataclass(frozen=True)
-class OperatorUse:
-    """One receipt operator and physical module. Members follow its role_order."""
-    operator: str
-    module: str
-    members: tuple[str, ...]
-
-
-def _check_fused_timing(source, sites):
-    coverage.require(source in ("measured_whole_tuple", "lane_additive_fused_v1"), f"unknown fused timing source {source!r}")
-    coverage.require(not sites, f"{source} includes the site effect. Only isolated split-reader times can declare sites")
-
-
-@dataclass(frozen=True)
-class BlockOption:
-    """One whole-block price. Phase times exclude edge and checkpoint costs.
-
-    For an isolated option with a site key, phase_ms sums the isolated split readers' times.
-    The binder adds the site's signed residual Ψ once. Whole-tuple and fused lane prices already include it.
-
-    resident_bytes is the whole-option total, as in the tuple pruner. A full census can supply it.
-    A decoded-copy census can instead supplement an explicit non_decoded_resident price.
-    """
-    assignment: Mapping[str, str]
-    loss: Number
-    wire_bytes: int
-    phase_ms: Mapping[str, Number]
-    operators: tuple[OperatorUse, ...]
-    resident_bytes: RankBytes | None
-    scratch_peak: RankBytes
-    activation_peak: RankBytes
-    sites: Mapping[str, tuple[SiteKey, ...]] = field(default_factory=dict)
-    non_decoded_resident: RankBytes | None = None
-    time_source: str = "isolated"
-
-    def __post_init__(self):
-        if self.time_source != "isolated":
-            _check_fused_timing(self.time_source, self.sites)
-        # Keep a binary64 measurement distinct from the JSON decimal that prints the same way.
-        def token(value):
-            if isinstance(value, float):
-                (n,), scale = exact_column((value,))
-                return str(Fraction(n, scale))
-            return str(value) if isinstance(value, (Fraction, Decimal)) else value
-        object.__setattr__(self, "loss", token(self.loss))
-        object.__setattr__(self, "phase_ms", {p: token(ms) for p, ms in self.phase_ms.items()})
-
-    @classmethod
-    def from_quality(cls, resolver: QualityResolver, scope: QualityScopeKey, fmt: str, **physical):
-        price = resolver.resolve(scope.unit, fmt, scope)
-        if isinstance(price, QualityGap):
-            raise CoverageError(f"{scope.unit}/{fmt}: {price.reason}")
-        return cls({scope.unit: fmt}, price.row["predicted_dloss"], **physical)
-
-    @classmethod
-    def from_fused(cls, candidate: EnumeratedTupleCandidate, *, phases, loss_scale, ticks_per_ms, sites=None, **physical):
-        """Keep the pruner's expanded assignment and whole-tuple price, in their original units."""
-        _check_fused_timing(candidate.provenance, sites)
-        if any(type(s) is not int or s <= 0 for s in (loss_scale, ticks_per_ms)) or len(set(phases)) != len(phases):
-            raise ValueError("fused prices require positive integer scales and unique phases")
-        return cls(dict(candidate.assignment), str(Fraction(candidate.loss, loss_scale)), candidate.wire_bytes,
-                   {p: str(Fraction(t, ticks_per_ms)) for p, t in zip(phases, candidate.phase_ticks, strict=True)},
-                   resident_bytes=candidate.resident_bytes, time_source=candidate.provenance, **physical)
-
-
-@dataclass(frozen=True)
 class TraceEdge:
     edge_id: str
     left: int | str
@@ -186,12 +121,6 @@ class PhysicalSchedule:
         if not isinstance(data, Mapping):
             raise ValueError("physical schedule must be a JSON object")
 
-        def option(row):
-            return BlockOption(**(row | {
-                "operators": tuple(OperatorUse(**u) for u in row["operators"]),
-                "sites": {p: tuple((site, tuple(readers), tuple(aliases)) for site, readers, aliases in keys)
-                          for p, keys in row.get("sites", {}).items()},
-            }))
         extra = {}
         if data.get("fixed_owners") is not None:
             raw_owners = data["fixed_owners"]
@@ -202,7 +131,7 @@ class PhysicalSchedule:
             )
             extra["fixed_owners"] = tuple((k, m) for k, m in raw_owners)
         return cls(**(data | extra | {
-            "blocks": tuple(tuple(map(option, menu)) for menu in data["blocks"]),
+            "blocks": tuple(tuple(map(BlockOption.from_json, menu)) for menu in data["blocks"]),
             "edges": {p: tuple(TraceEdge(**edge) for edge in edges) for p, edges in data["edges"].items()},
             "placement": PlacementRule(**{k: tuple(v) if isinstance(v, list) else v for k, v in data["placement"].items()}),
         }))
@@ -248,6 +177,7 @@ def _active_labels(receipt, workload):
 class _Inventory:
     def __init__(self, receipt):
         self.zero = (0,) * receipt.scope.tensor_parallel
+        self.censuses = {}
         self.private = defaultdict(int)
         self.shared = defaultdict(set)
         self.prices = {}
@@ -261,7 +191,7 @@ class _Inventory:
                 for owner in owners:
                     self.shared[owner].add(key)
 
-    def bind(self, option, receipt, uses):
+    def bind(self, option, receipt, uses, verified):
         full = receipt.inventory_basis == "resident_tensors"
         total, extra = option.resident_bytes, option.non_decoded_resident
         coverage.require(extra is None or (total is None and not full), "conflicting resident byte sources")
@@ -273,7 +203,12 @@ class _Inventory:
         resident = list(self.zero)
         needs = set()
         for owner, op in uses:
-            resident[op.rank] += self.private[owner]
+            if owner in verified:
+                shared = sum(self.prices[k][1][op.rank] for k in self.shared[owner])
+                coverage.require(verified[owner] >= shared, "mixed resident total is smaller than its shared backings")
+                resident[op.rank] += verified[owner] - shared
+            else:
+                resident[op.rank] += self.private[owner]
             needs.update(self.shared[owner])
             family = ("family", None, op.family)
             self.prices[family] = (0, self.zero)
@@ -349,10 +284,16 @@ class _Inventory:
         return remaining, shared, frozenset(owner_families)
 
 
-def _bind_option(receipt, labels, option, models, model_ticks, rank_owners, inventory, loss, isolated):
+def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, loss, isolated):
     coverage.require(type(option.wire_bytes) is int and option.wire_bytes >= 0, "invalid whole-block wire bytes")
+    if option.time_source != "isolated":
+        for p in labels:
+            coverage.require(not receipt.scope.phases[p].single_token_decode
+                             or (p in option.phase_ms and Fraction(option.phase_ms[p]) > 0),
+                             f"{p}: isolated decode timing must be positive")
     assignment = tuple(sorted(option.assignment.items()))
     input_groups = defaultdict(list)
+    launches, verified = {}, {}
     uses = []
     selected = set()
     for binding in option.operators:
@@ -365,28 +306,56 @@ def _bind_option(receipt, labels, option, models, model_ticks, rank_owners, inve
         uses.append(((key, module), op))
         coverage.require(len(binding.members) == len(op.role_order) and set(binding.members) <= option.assignment.keys(),
                          f"{key}: assignment does not bind its role order")
+        if option.time_source != "isolated" or len(set(option.assignment.values())) > 1:
+            coverage.require(
+                all(role_names_match(m, r, op.structure, module=module)
+                    for m, r in zip(binding.members, op.role_order)),
+                f"{key}: mixed operator member order differs",
+            )
         rungs = []
         for member in binding.members:
             fmt = option.assignment[member]
-            parsed = parse_tessera_format_name(fmt)
+            parsed = parse_tessera_format_name(fmt, structure=op.structure)
             coverage.require((parsed[0].name if parsed else "stock") == op.family, f"{member}/{fmt}: operator family mismatch")
             if parsed:
                 coverage.require(resolve_activation_contract(op.family, candidate_activation(fmt)) == op.activation_contract,
                                  f"{member}/{fmt}: operator activation_contract mismatch")
                 rungs.append(parsed[1])
         other_rungs = bool(rungs) and tuple(rungs) != op.reference_rungs
-        coverage.require(not other_rungs or receipt.inventory_basis == "decoded_copy_only",
-                         f"{key}: full census does not cover {rungs}")
-        if other_rungs or option.time_source == "lane_additive_fused_v1":
+        launches[key] = dict(op.launches)
+        source = option.time_source
+        modeled = source in ("lane_additive_fused_v1", "routed_class_additive_v1", "rate_bracket_v1")
+        mixed = len(set(rungs)) > 1
+        if receipt.inventory_basis == "resident_tensors" and (other_rungs or modeled or mixed):
+            coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
+                             and len(binding.members) == len(option.assignment), f"{key}: full census does not cover {rungs}")
+            try:
+                if (key, module) not in inventory.censuses:
+                    inventory.censuses[key, module] = UniformCensuses(receipt, binding)
+                total, phases = modeled_use(inventory.censuses[key, module], rungs, source, labels, binding)
+            except (ValueError, GrammarError) as exc:
+                raise CoverageError(f"{key}: {exc}") from exc
+            verified[key, module] = total
+            for i,p in enumerate(labels):
+                if p in phases:
+                    ticks, launches[key][p] = phases[p]
+                    coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
+                                     f"{p}: isolated decode timing must be positive")
+                    model_ticks[assignment].append((i, key, ticks))
+        elif other_rungs or modeled:
+            coverage.require(source not in ("routed_class_additive_v1", "rate_bracket_v1"), "model requires full census")
             for i, p in enumerate(labels):
-                model = models.get((p, key))
+                matches = receipt.timing_models.get((p, key, "lane_additive_fused_v1"), ())
+                model = matches[0] if len(matches) == 1 else None
                 coverage.require(model is not None and len(rungs) > 1 and len(binding.members) == len(option.assignment),
                                  f"{p}/{key}: missing whole-tuple lane model")
                 try:
-                    modeled = model.ticks_for(rungs, lane=op.launches[p])
+                    ticks = model.ticks_for(rungs, lane=op.launches[p])
                 except ValueError as exc:
                     raise CoverageError(f"{p}/{key}: {exc}") from exc
-                model_ticks[assignment].append((i, key, modeled))
+                coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
+                                 f"{p}: isolated decode timing must be positive")
+                model_ticks[assignment].append((i, key, ticks))
 
     coverage.require(uses and all(rank_owners[module] <= selected for _, module in selected),
                      "missing physical rank owner")
@@ -396,11 +365,11 @@ def _bind_option(receipt, labels, option, models, model_ticks, rank_owners, inve
     for readers in input_groups.values():
         members = [m for b, _ in readers for m in b.members]
         coverage.require(sorted(members) == sorted(option.assignment), "operator expansion must cover each member once per rank")
-        traces.add(tuple((readers[0][1].launches[p], readers[-1][1].launches[p]) for p in labels))
+        traces.add(tuple((launches[readers[0][0].operator][p], launches[readers[-1][0].operator][p]) for p in labels))
     coverage.require(len(traces) == 1, "rank traces have different boundary launches")
     entry, exit_classes = zip(*traces.pop())
     _check_site_bindings(receipt, labels, option, input_groups)
-    resident, needs = inventory.bind(option, receipt, uses)
+    resident, needs = inventory.bind(option, receipt, uses, verified)
     return PricedBlockOption(assignment, loss, option.wire_bytes, resident,
                              tuple(option.scratch_peak), tuple(option.activation_peak), needs, isolated, entry, exit_classes)
 
@@ -471,7 +440,6 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     labels = _active_labels(receipt, workload)
     weights = tuple(w for _, w in workload.active)
     inventory = _Inventory(receipt)
-    models = {(m.phase, m.operator): m for m in receipt.fused_models}
     model_ticks = defaultdict(list)
     rank_owners = defaultdict(set)
     for op in receipt.scope.operators.values():
@@ -488,7 +456,7 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     if require_positive_times:
         coverage.require(all(t > 0 for t in times[2:]), "latency-aware selection requires positive active phase timings")
     loss, ticks = iter(losses), iter(times[2:])
-    blocks = tuple(tuple(_bind_option(receipt, labels, o, models, model_ticks, rank_owners, inventory,
+    blocks = tuple(tuple(_bind_option(receipt, labels, o, model_ticks, rank_owners, inventory,
                                       next(loss), tuple(next(ticks) for _ in labels)) for o in menu)
                    for menu in schedule.blocks)
     physical_owner = {}
