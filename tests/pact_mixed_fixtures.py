@@ -138,7 +138,7 @@ def dense_case(root, roles=("gate", "up"), module=None, *, capture_roles=None):
     raw["fused_models"] = [dict(kind="lane_additive_fused_v1", predicate="executed_lane_and_role_rungs_v1",
         operator=uses[0].operator, phase=D, lane=lane, reference_tuple=[1024]*len(roles), reference_ticks=10,
         covered_rungs=[qs]*len(roles), role_deltas=deltas, held_out=[trial(lane, held, 13)], evidence="trials")]
-    from tests.pact_v2_fixtures import pin_dense_controls
+    from tests.pact_timing_fixtures import pin_dense_controls
     reference = [1024]*len(roles)
     pin_dense_controls(root, raw, raw["fused_models"][0], [(reference, 10)] + [
         (reference[:i]+[1088]+reference[i+1:], 11+i) for i in range(len(roles))])

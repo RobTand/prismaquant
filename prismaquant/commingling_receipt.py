@@ -1037,9 +1037,11 @@ class ComminglingReceipt:
         ticks_per_ms = _positive_coordinate(d["ticks_per_ms"], "ticks_per_ms")
         evidence = {}
         census = None
-        control_sources = {row["evidence"] for row in d["fused_models"] if row["kind"] == "lane_additive_fused_v1"}
+        specs = check.mapping(d["evidence"], where="evidence")
+        models = parse_timing_models(d["fused_models"], scope, specs)
+        control_sources = {m.evidence for m in models if isinstance(m, FusedAdditiveModel)}
         measurements = {}
-        for name, spec in check.mapping(d["evidence"], where="evidence").items():
+        for name, spec in specs.items():
             check.string(name, where="evidence name")
             evidence[name], raw = EvidenceRef.read(spec, directory, evidence_root=evidence_root)
             if name in control_sources:
@@ -1059,7 +1061,6 @@ class ComminglingReceipt:
             observed = [dict(r, evidence="resident_tensors") for r in _row_array(census["backings"], "captured backings")]
             captured = _resident_inventory(observed, scope, "resident_tensors", evidence)
             check.require(set(inventory) == set(captured), "resident_tensors backing mismatch")
-        models = parse_timing_models(d["fused_models"], scope, evidence)
         for model in models:
             if isinstance(model, FusedAdditiveModel):
                 model.verify_controls(measurements[model.evidence], scope)

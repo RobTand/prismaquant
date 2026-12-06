@@ -152,7 +152,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
     from prismaquant.pact_campaign_report import file_ref as file_pin
     from tests.pact_mixed_fixtures import controls
-    from tests.pact_v2_fixtures import dense_control_capture
+    from tests.pact_timing_fixtures import dense_control_capture
     from tessera.serving.dispatch_spec import routed_class_launch_pair
 
     def put(name, value):
@@ -646,7 +646,7 @@ def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path
     capture, = read_pin(tmp_path,ref)["dense_controls"]
     raw["evidence"]["controls"] = put("rank-controls", {"dense_controls":[capture,capture | {"operator":"rank1/"+model["operator"]}]})
     fmts = list(losses[units[0]])
-    block = BlockTopology(0,module,module,units,"input",module,candidate_formats=tuple((f,f) for f in fmts))
+    block = BlockTopology(0,module,module,units,"input",module,candidate_formats=tuple((f.rsplit("_R",1)[1],f) for f in fmts))
     topo = ModelTopology((block,),(),fixed_resident=(0,0))
     topology = put("topology",asdict(topo))
     src = {m:m+".weight" for m in units}
@@ -661,7 +661,13 @@ def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path
         combined.setdefault(unit,{})[fmt] = dict(b2=losses[unit][fmt],wire_sha256=sha,shape=[256,256])
     info = dict(family="TESSERA_BF16",roles=[dict(tensor=src[m],role=m,rows=256,cols=256,q256=1024,
                 cached_blob_sha256=catalog[fmts[0]][m]["blob_sha256"]) for m in units])
-    raw["evidence"]["manifest/bootstrap"] = put("manifest",dict(modules={module:info}))
+    for fmt in fmts:
+        q = int(fmt.rsplit("_R",1)[1])
+        captured = info | {"roles": [r | {"q256": q} for r in info["roles"]]}
+        manifest = put("manifest-"+fmt,dict(modules={module:captured}))
+        raw["evidence"]["manifest/"+fmt] = manifest
+        raw["evidence"]["export/"+fmt] = put("export-"+fmt, dict(manifest_sha256=manifest["sha256"],
+            rank_frames=[{module: {module+".wire_bytes": {"bytes": n}}} for n in (62,64)]))
     raw["evidence"]["producer_catalog"] = put("catalog",dict(catalog=catalog,plan_inputs=plan))
     receipt, ref = seal(tmp_path,raw)
     times = dense_times(uses)
@@ -675,10 +681,12 @@ def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path
     prices = dict(inputs=inputs,input_directory=str(tmp_path),scope_digest=receipt.scope_digest,schedule=schedule,
                   stock=[],fixed_frames={},members={module:list(units)},quantizable_params=131072,frames={},rank_wire_bytes={})
     for row in built.schedule["blocks"][0]:
-        if row["time_source"] == "isolated":
-            continue
         option = BlockOption.from_json(row)
-        key = frame_key(module,units,option.assignment)
+        price_key = frame_key(module,units,option.assignment)
+        if row["time_source"] == "isolated":
+            prices["rank_wire_bytes"][price_key] = {"0":62,"1":64}
+            continue
+        key = price_key
         frame, local = modeled_frame(option,units,cells,headers,module,2)
         prices["frames"][key] = frame | dict(reference_operators=[u.operator for u in option.operators],
                                             resident_by_rank=option.resident_bytes)
@@ -687,6 +695,11 @@ def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path
     def replay():
         _stage3_inputs(prices,tmp_path,ref.read_json(),combined,inputs | {"schedule":schedule})
     replay()
+    anchor = f"{fmts[0]}/{module}"
+    prices["rank_wire_bytes"][anchor]["0"] += 1
+    with pytest.raises(ValueError, match="captured rank bytes differ"):
+        replay()
+    prices["rank_wire_bytes"][anchor]["0"] -= 1
     forged = deepcopy(catalog)
     for group in forged.values():
         for role in group.values():

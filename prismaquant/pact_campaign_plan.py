@@ -624,7 +624,7 @@ def deployed(plan, topo, manifest):
         if module.rsplit(".", 1)[-1] == "in_proj_qkvz" or native.rsplit(".", 1)[-1] == "in_proj_qkvz":
             require(module.endswith("in_proj_qkvz"), "unexpected QKVZ producer module")
             slices = _qkvz_sources(plan, module, grouped, native)
-            require([(r["tensor"], r["role"]) for r in info["roles"]] == slices, f"{module}: invalid QKVZ slices")
+            require([(r["tensor"], r.get("role")) for r in info["roles"]] == slices, f"{module}: invalid QKVZ slices")
         require(module not in modules, "ambiguous producer module")
         formats, contract = manifest_role_formats(info)
         selected = dict(zip(roles, formats, strict=True))

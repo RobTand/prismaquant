@@ -119,12 +119,27 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
         require("topology_sha256" not in plan or topology_ref["sha256"] == plan["topology_sha256"],
                 "price topology differs from plan")
         topology = topology | {"fixed_wire_manifest": fixed}
-    if fixed:
+    degree = receipt.scope.tensor_parallel
+    if fixed or degree > 1:
         manifests = {k: ref for k, ref in receipt.evidence.items() if k.startswith("manifest/")}
         require(manifests, "fixed frames require pinned producer manifest evidence")
         for name, ref in manifests.items():
             manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
-            mapped = deployed(plan, topology, manifest)[0] if plan and topology is not None else {}
+            mapped = deployed(plan, topology, manifest)[0] if plan and (topology is not None or degree > 1) else {}
+            if degree > 1:
+                arm = name.removeprefix("manifest/")
+                export = receipt.evidence.get("export/" + arm)
+                require(export, f"{name}: missing producer rank frames")
+                producer = read_pin(receipt_dir, {"path": export.path, "sha256": export.sha256})
+                require(producer["manifest_sha256"] == ref.sha256 and len(producer["rank_frames"]) == degree,
+                        f"{name}: different producer rank manifest")
+                for rank, modules in enumerate(producer["rank_frames"]):
+                    require(modules.keys() == mapped.keys(), f"{name}: incomplete rank frames")
+                    for module, wires in modules.items():
+                        key = f"{mapped[module]['format']}/{module}"
+                        size = sum(frame["bytes"] for frame in wires.values())
+                        require(prices["rank_wire_bytes"].get(key, {}).get(str(rank)) == size,
+                                f"{name}: captured rank bytes differ for {key}")
             for module, expected in fixed.items():
                 source = mapped[module]["source_module"] if mapped else module
                 info = manifest["modules"].get(source, {})

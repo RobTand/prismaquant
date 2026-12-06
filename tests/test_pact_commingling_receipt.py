@@ -364,7 +364,7 @@ def fused_model():
 
 def test_validated_fused_model_refuses_extrapolation(tmp_path, document):
     document["fused_models"] = [fused_model()]
-    from tests.pact_v2_fixtures import pin_dense_controls
+    from tests.pact_timing_fixtures import pin_dense_controls
     pin_dense_controls(tmp_path, document, document["fused_models"][0],
                        [([100,100],100), ([110,100],107), ([130,100],120), ([100,120],96), ([100,140],109)])
     document["fused_models"][0]["role_deltas"][1].reverse()
@@ -640,7 +640,7 @@ def test_two_role_binary_holdout_and_three_role_uniform_refusal(document, tmp_pa
     document["fused_models"] = [model]
     for t in model["held_out"]:
         t.update(q=[110, 110], observed_interval_ticks=[114, 114])
-    from tests.pact_v2_fixtures import pin_dense_controls
+    from tests.pact_timing_fixtures import pin_dense_controls
     pin_dense_controls(tmp_path, document, model, [([100,100],100), ([110,100],107), ([100,110],107)])
     assert load_model().ticks_for([110, 110], lane=tuple(LANE)) == 114
     # Change the third role without changing the total decoded shape.

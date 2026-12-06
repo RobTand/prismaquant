@@ -11,7 +11,7 @@ def _reduce_in_serving_image(groups, device):
     return runtime_command(["-m", "tools.pact_runtime_scales"], dict(groups=groups, device=device))
 
 
-def price(request):
+def price_from_census(request):
     try:
         assemble_prices(request["spec"], Path(request["base"]), Path(request["output"]),
                         operative_scales=partial(operative_scales, reduce=_reduce_in_serving_image),
@@ -21,4 +21,4 @@ def price(request):
 
 
 if __name__ == "__main__":
-    serve_runtime_request(price)
+    serve_runtime_request(price_from_census)

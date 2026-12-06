@@ -421,7 +421,7 @@ def test_fused_lane_model_binds_rungs_in_physical_role_order(tmp_path):
                               for terms in (((1024, 0), (1536, 12)), ((1024, 0), (512, -17)))],
                  held_out=[dict(stratum="corner", q=[1536, 512], lane=lane, observed_interval_ticks=[114, 116],
                                 aa_band_ticks=1, aa_evidence="trials")], evidence="trials")
-    from tests.pact_v2_fixtures import pin_dense_controls
+    from tests.pact_timing_fixtures import pin_dense_controls
     pin_dense_controls(tmp_path, wire, model, [([1024,1024],120), ([1536,1024],132), ([1024,512],103)])
     wire["fused_models"] = [model]
     wire["checkpoint_rows"] = [dict(phase=D, active_set=[BF], price=price(0))]

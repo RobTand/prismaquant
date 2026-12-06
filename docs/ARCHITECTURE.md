@@ -25935,7 +25935,7 @@ Export writes each dense tensor's grid and rung. A routed stack carries its base
 Gold checks the deployed roles, physical frame lengths, operative scales, and qualified launches for each selected rung.
 The report reconstructs each mixed frame from its producer roles. For tensor parallelism, Stage 1 cuts each producer role for every rank and records `rank_blob_bytes` in its catalog.
 Pass that catalog as `catalog` to mixed Stage 2 assembly. The receipt pins it to the plan.
-Stage 3 reads the cuts from that same catalog and checks the measured anchor frames.
+Stage 3 reads the cuts from that catalog. For measured assignments, it checks the reported bytes on each rank against the sealed export frames.
 It counts shared backings once and requires a 0 B resident difference on every rank.
 Tier comparisons use the formats present in the replayed menus and the verified fixed frames.
 
