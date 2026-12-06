@@ -1209,7 +1209,7 @@ def head_campaign(tmp_path):
     *((mode, None) for mode in ("selected", "fixed", "auto", "tp", "default_activation", "fixed_default_activation")),
     *((mode, None) for mode in ("qwen_bf16", "qwen_fp8", "qwen_fp8_evidence", "qwen_nvfp4", "qwen_prefixed")),
     ("auto_tied", "must be untied"), ("unplaced", "needs TP column placement"),
-    ("unsupported_tp", "no contract-supported TP2 candidate"), ("padded_tp", "only unpadded"),
+    ("unsupported_tp", "TESSERA_BF16_K1_R1024: matched cells do not attest TP2"), ("padded_tp", "only unpadded"),
     ("tied", "must be untied"), ("live_tied", "shares the input embeddings"),
     ("missing", "exactly one checkpoint tensor"), ("ambiguous", "exactly one checkpoint tensor"),
     ("pinned", "is pinned"), ("fixed_bf16", "is in fixed_bf16"),

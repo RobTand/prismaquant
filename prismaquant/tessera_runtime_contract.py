@@ -2685,7 +2685,7 @@ def pinned_tensor_parallel_limits(*, table_sha256: str | None = None) -> Mapping
     """The closed-world TP limits of the exact installed serving pin."""
     from importlib.resources import as_file
     from .tessera_serving_runtime_pin import (
-        load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin,
+        TesseraServingRuntimePinError, load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin,
     )
 
     pin = load_tessera_serving_runtime_pin()
@@ -2693,7 +2693,7 @@ def pinned_tensor_parallel_limits(*, table_sha256: str | None = None) -> Mapping
         raw = path.read_bytes()
         sha = bytes_sha256hex(raw)
         if table_sha256 is not None and sha != table_sha256:
-            raise TesseraContractError("matched cells differ from the installed tensor-parallel contract")
+            raise TesseraServingRuntimePinError("matched cells differ from the installed tensor-parallel contract")
         require_exact_tessera_runtime_pin(
             pin, installed_contract_sha256=sha)
         return _parse_contract_bytes(raw, str(path), pin.producer_commit).max_world_size

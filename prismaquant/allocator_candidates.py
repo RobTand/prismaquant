@@ -258,9 +258,11 @@ def candidate_rung_admission(name, *, target_profile=None, serving_context=None,
         return None
     from .lane_spec import family_hook
     scope = {} if serving_context is None else {"serving_context": serving_context}
+    profile = load_serving_profile(target_profile)
+    tp_degree = max(tp_degree, profile.tensor_parallel.world_size)
     if tp_degree > 1:
         scope["tp_degree"] = tp_degree
-    production = not load_serving_profile(target_profile).emulation_only
+    production = not profile.emulation_only
     if rung_allowability is not None or production:
         scope.update(allowability=rung_allowability, require_allowability=production)
     if allowability_scope is not None:

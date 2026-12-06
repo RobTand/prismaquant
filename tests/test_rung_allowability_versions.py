@@ -551,7 +551,11 @@ def test_native_explicit_rule_takes_precedence(t4_input, formats):
         _load_t4(root, mixed, formats[T4])
     rule = {**formats[FAMILY]["allowable_rungs"], "code_arity": 2, "range_q256": [768, 896],
             "wire": _dense_tcq_scope(table)["recipe"], "run_tables": [[6]], "excluded_run_tables": [], "excluded_q256": []}
-    owner = _load_t4(root, table, dict(entry, allowable_rungs=rule))
+    # V83 stamps R768 as window. A TCQ rule cannot claim that stamp.
+    with pytest.raises(LaneEligibilityError, match="wire differs from a covered census stamp"):
+        _load_t4(root, table, dict(entry, allowable_rungs=rule))
+    tcq_entry = dict(entry, allowable_rungs=rule, attested_wire=[{"q256": 768, **rule["wire"]}])
+    owner = _load_t4(root, table, tcq_entry)
     assert owner.refusal(896, scope={"kernel_kind": "dense", "rows": 4096, "columns": 4096,
                                      "m": 1}) == "excluded by the published allowable_rungs rule"
 

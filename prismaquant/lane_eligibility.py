@@ -3889,7 +3889,7 @@ def _published_families(formats: Any) -> tuple[frozenset[str], frozenset[str]]:
     return frozenset(families), frozenset(trellis)
 
 
-def cell_max_world_size(cell, tensor_parallel, legacy_activation) -> int:
+def cell_max_world_size(cell, tensor_parallel) -> int:
     """Return the largest serving world covered by this cell's receipt."""
     if not tensor_parallel or not isinstance(cell, Mapping):
         return 1
@@ -3900,6 +3900,7 @@ def cell_max_world_size(cell, tensor_parallel, legacy_activation) -> int:
     receipt = next((r for r in tensor_parallel.get("world_size_receipts", ())
                     if r["id"] == unit["world_size_receipt"]), None)
     runtime = cell.get("runtime") or {}
+    legacy_activation = _FAMILY_ACTIVATIONS.get(family, (None,))[0]
     if (not receipt or receipt.get("platform") != cell.get("platform")
             or family not in receipt.get("executed_units", ())
             or cell.get("activation_contract", legacy_activation) != legacy_activation
@@ -4028,7 +4029,7 @@ def _parse_table(block: Any, formats: Any, version: str, commit: str, sha: str,
             covered_rungs_q256=covered, run_tables=tables,
             allowable=allowable.get(family),
             legacy_activation_contract=contracts_by_family.get(family) or "",
-            max_world_size=cell_max_world_size(cell, tensor_parallel, contracts_by_family.get(family))))
+            max_world_size=cell_max_world_size(cell, tensor_parallel)))
     cells = tuple(cells)
 
     for cell in cells:
