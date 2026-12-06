@@ -25999,6 +25999,10 @@ launches with those row counts on every rank. Stage 4 records the sampled
 head's dense dispatch kind in the workload evidence. It checks each
 full-vocabulary logits chunk against the sampled head launch for its rank and row count.
 For unmeasured row counts it checks the pinned Tessera cell.
+Stage 4 writes `teacher_logits.json` for Tessera's `tools/served_kl.py`.
+The index binds the gate IDs, Stage 2 scope, and model digest.
+It records the plan's model, the BF16 serving dtype, and the full corpus shape.
+Each window entry records the file size, SHA-256, `float64` dtype, and shape of its NumPy file.
 Stage 4 seals the priced role and operative activation scale identities in
 the workload evidence. Stage 5 checks the dispatch and frame evidence for
 each control and PACT point before selection.
