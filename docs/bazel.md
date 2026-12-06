@@ -198,9 +198,9 @@ each changed file:
 Both generators refuse import cycles that contain two or more modules.
 They list the shortest closed import path and all members of each component.
 
-The Rust scanner uses the serving-profile field proof for the verified
-source SHA-256. It scans all dotted spec values if the source changes or a
-spec has an unknown shape.
+The Rust scanner runs the same serving-profile call-chain proof as the Python
+generator. It scans all dotted spec values if the proof fails or a spec has an
+unknown shape.
 
 The plan reads the diff first. For the direct path it queries `//...:all-targets union buildfiles(//...)`, which
 loads the main repository only; the bazel-diff path also queries `deps(//...)`, whose external repositories
