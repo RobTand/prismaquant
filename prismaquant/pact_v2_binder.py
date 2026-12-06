@@ -10,7 +10,7 @@ from math import ceil
 from pathlib import Path
 
 from .commingling_receipt import (
-    ComminglingReceipt, LaunchPair, exact_receipt_json, load_commingling_penalties, verify_coverage,
+    ComminglingReceipt, LaunchPair, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
@@ -295,6 +295,7 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
     launches, verified = {}, {}
     uses = []
     selected = set()
+    at_reference = set()
     for binding in option.operators:
         key, module = binding.operator, binding.module
         op = receipt.scope.operators.get(key)
@@ -306,7 +307,6 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
         coverage.require(len(binding.members) == len(op.role_order) and set(binding.members) <= option.assignment.keys(),
                          f"{key}: assignment does not bind its role order")
         if option.time_source != "isolated" or len(set(option.assignment.values())) > 1:
-            from .pact_v2_mixed_domain import role_names_match
             coverage.require(
                 all(role_names_match(m, r, op.structure, module=module)
                     for m, r in zip(binding.members, op.role_order)),
@@ -322,6 +322,8 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
                                  f"{member}/{fmt}: operator activation_contract mismatch")
                 rungs.append(parsed[1])
         other_rungs = bool(rungs) and tuple(rungs) != op.reference_rungs
+        if not other_rungs:
+            at_reference.add((key, module))
         launches[key] = dict(op.launches)
         source = option.time_source
         modeled = source in ("lane_additive_fused_v1", "routed_class_additive_v1", "rate_bracket_v1")
@@ -367,12 +369,16 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
     for readers in input_groups.values():
         members = [m for b, _ in readers for m in b.members]
         coverage.require(sorted(members) == sorted(option.assignment), "operator expansion must cover each member once per rank")
-        if option.time_source == "measured_whole_tuple":
-            owners = tuple((b.operator, b.module) for b, _ in readers)
+        owners = tuple((b.operator, b.module) for b, _ in readers)
+        if receipt.measured_tuples or option.time_source == "measured_whole_tuple":
             for p in labels:
-                ticks = receipt.measured_tuples.get((p, owners))
-                coverage.require(ticks == Fraction(option.phase_ms[p]) * receipt.ticks_per_ms,
-                                 f"{p}/{owners}: measured whole-tuple timing differs from receipt")
+                exact = [owner for owner in owners if owner in at_reference
+                         and launches[owner[0]][p] == receipt.scope.operators[owner[0]].launches[p]]
+                scheduled = Fraction(option.phase_ms[p]) * receipt.ticks_per_ms
+                if len(exact) == len(owners):
+                    ticks = receipt.measured_tuples.get((p, owners))
+                    if ticks is not None or option.time_source == "measured_whole_tuple":
+                        coverage.require(ticks == scheduled, f"{p}/{owners}: measured whole-tuple timing differs from receipt")
         traces.add(tuple((launches[readers[0][0].operator][p], launches[readers[-1][0].operator][p]) for p in labels))
     coverage.require(len(traces) == 1, "rank traces have different boundary launches")
     entry, exit_classes = zip(*traces.pop())
@@ -400,6 +406,20 @@ def _check_site_bindings(receipt, labels, option, groups):
                 actual = [(role, option.assignment[m]) for b, op in uses for role, m in zip(op.role_order, b.members)]
                 reference = [(role, op.candidate(q)) for op in ops for role, q in zip(op.role_order, op.reference_rungs)]
                 coverage.require(len(uses) == 1 and actual == reference, f"{p}/{site}: fused reader tuple mismatch")
+            if receipt.measured_tuples:
+                if tuple(b.operator for b, _ in uses) == readers:
+                    modules = [b.module if op.family == "stock" or all(
+                        option.assignment[m] == op.candidate(q) for m, q in zip(b.members, op.reference_rungs, strict=True)
+                    ) else None for b, op in uses]
+                else:
+                    # A fused owner can use the isolated prices of separate site readers.
+                    modules = [op.modules[0] if len(op.modules) == 1 else None for op in ops]
+                parts = [receipt.measured_tuples.get((p, ((key, module),)))
+                         for key, module in zip(readers, modules, strict=True)]
+                scheduled = Fraction(option.phase_ms[p]) * receipt.ticks_per_ms
+                known = sum(n for n in parts if n is not None)
+                coverage.require(known <= scheduled and (None in parts or known == scheduled),
+                                 f"{p}/{site}: isolated reader timings differ from receipt")
             seen[group] = site
         coverage.require(required <= seen.keys(), f"{p}: missing shared-input site binding")
         coverage.require(len({seen.get(group) for group in groups}) == 1, f"{p}: different physical sites across ranks")

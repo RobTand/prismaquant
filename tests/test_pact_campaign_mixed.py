@@ -464,6 +464,29 @@ def test_routed_w2_control_binds_even_when_held_out_uses_reference_w2(tmp_path):
         ComminglingReceipt.parse(receipt, expected_scope=receipt["scope"], directory=tmp_path)
 
 
+@pytest.mark.parametrize("observed", [-1, 0, 98])
+def test_routed_decode_requires_positive_absolute_w2_control(tmp_path, observed):
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from tests.pact_timing_fixtures import pin_timing_capture
+
+    _, ref, _, _, _, _ = routed_case(tmp_path, BF, 2, True)
+    raw = ref.read_json()
+    model, = raw["fused_models"]
+    label = model["evidence"]
+    capture = read_pin(tmp_path, raw["evidence"][label])
+    row, = [r for r in capture["routed_controls"][0]["observations"] if (r["group"], r["coordinate"]) == ("w2", 1024)]
+    row["ticks"] = observed
+    model["w2_deltas"][1]["delta_ticks"] = observed - 100
+    pin_timing_capture(tmp_path, raw, label, capture)
+    if observed <= 0:
+        with pytest.raises(ValueError, match="absolute timing"):
+            ComminglingReceipt.parse(raw, expected_scope=raw["scope"], directory=tmp_path)
+    else:
+        receipt = ComminglingReceipt.parse(raw, expected_scope=raw["scope"], directory=tmp_path)
+        timing, = receipt.fused_models
+        assert timing.ticks_for([(1024,1024),(768,1024)], lane=timing.lane) == 104
+
+
 @pytest.mark.parametrize("family,granularity,multi", [
     (FP4, "per_projection", False), (FP8, "per_expert", True), (BF, "expert_strata", True),
 ])
@@ -866,6 +889,36 @@ def test_measured_only_tp_campaign_seals_synchronous_rank_time_and_producer_inpu
             caps=WorkloadCaps(None,None,None,None), objective="decode_ms", goal="frontier")
     point, = [p for p in solve("original")["points"] if p["assignment"] == option["assignment"]]
     assert point["workload_ticks"] == 7_000_000
-    option["phase_ms"]["decode"] = "1"
-    refused = solve("repinned")
-    assert refused["status"] == "coverage_error" and "whole-tuple timing differs" in refused["first_refusal"]
+    uniform, = [o for o in schedule["blocks"][0] if set(o["assignment"].values()) == {formats[1088]}]
+    assert uniform["time_source"] == "isolated" and str(uniform["phase_ms"]["decode"]) == "13"
+    for row in (option, uniform):
+        original = row["phase_ms"]["decode"]
+        row["phase_ms"]["decode"] = "1"
+        refused = solve("repinned-"+row["time_source"])
+        assert refused["status"] == "coverage_error" and "whole-tuple timing differs" in refused["first_refusal"]
+        row["phase_ms"]["decode"] = original
+
+    # Both models fit the two uniform arms. Each predicts 1 ms for the captured 7 ms pair.
+    from tests.pact_mixed_fixtures import controls
+    from tests.pact_timing_fixtures import dense_control_capture, held_out_capture
+    qs = [1024,1088]
+    for ref_key, ref_tuple, ref_ms, role_ms, controls_ms, held in (
+        (mix, [1088,1024], 1, [(9,0),(0,12)], [([1088,1024],1),([1024,1024],10),([1088,1088],13)], ([1024,1088],22)),
+        (formats[1024]+"/"+module, [1024,1024], 10, [(0,-9),(0,12)], [([1024,1024],10),([1088,1024],1),([1024,1088],22)], ([1088,1088],13)),
+    ):
+        models, captures, trials = [], [], []
+        for prefix in ("", "rank1/"):
+            key = prefix+ref_key
+            model = dict(kind="lane_additive_fused_v1",predicate="executed_lane_and_role_rungs_v1",operator=key,
+                phase="decode",lane=BF16_LAUNCH,reference_tuple=ref_tuple,reference_ticks=ref_ms*1_000_000,
+                covered_rungs=[qs,qs],role_deltas=[controls(BF16_LAUNCH,zip(qs,(t*1_000_000 for t in table))) for table in role_ms],
+                held_out=[trial(BF16_LAUNCH,held[0],held[1]*1_000_000)], evidence="trials")
+            models.append(model)
+            captures.extend(dense_control_capture(key,"decode",BF16_LAUNCH,members,
+                [(r,t*1_000_000) for r,t in controls_ms])["dense_controls"])
+            trials.append(held_out_capture(model))
+        fit_args = dict(fused_models=models, required_fused_strata=["corner"],
+                        fused_evidence={"trials":put("cofit-"+str(ref_ms),dict(dense_controls=captures,held_out=trials))})
+        with pytest.raises(ValueError, match="modeled time differs from exact capture"):
+            assemble_stage2(common | fit_args | dict(arms=arms,fit_ids=fit,gate_ids=gate,source_files=files,
+                scope={"checkpoint_kind":"operator_fixture"}), tmp_path, tmp_path/("conflict-"+str(ref_ms)))

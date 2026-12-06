@@ -345,7 +345,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     # The schedule charges each synchronous operator once, at its slowest rank.
     isolated = {k:sum(values) / len(values) for k,values in times.items()}
     for key, value in isolated.items():
-        if receipt.scope.operators[key[1]].modules[0] in mixed_modules:
+        module = receipt.scope.operators[key[1]].modules[0]
+        if module in mixed_modules or (key[0], ((key[1], module),)) in receipt.measured_tuples:
             isolated[key] = Fraction(round(value * receipt.ticks_per_ms), receipt.ticks_per_ms)
     priced = build_physical_schedule(topology, receipt, losses, wire,
         {k: str(v) for k, v in isolated.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",

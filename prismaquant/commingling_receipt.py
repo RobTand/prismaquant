@@ -10,7 +10,7 @@ import json
 import os
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -209,6 +209,61 @@ class Phase:
     @property
     def single_token_decode(self) -> bool:
         return self.M == self.batch_size
+
+
+def _role_key(role: str, structure: str) -> str:
+    if structure == "routed_moe":
+        match = re.search(r"(?:^|\.)([0-9]+\.[^.]+)$", role)
+        return match[1] if match else role
+    return role.rsplit(".", 1)[-1]
+
+
+def _role_belongs_to_module(role: str, module: str, structure: str) -> bool:
+    key = _role_key(role, structure)
+    if role == key:
+        return True
+    if not role.endswith("." + key):
+        return False
+    prefix = role[:-(len(key) + 1)]
+    parent = module.rpartition(".")[0]
+    return prefix == module or (bool(parent) and prefix == parent)
+
+
+def role_names_match(first: str, second: str, structure: str, *, module: str | None = None) -> bool:
+    if module is not None and not (_role_belongs_to_module(first, module, structure)
+                                   and _role_belongs_to_module(second, module, structure)):
+        return False
+    if first == second:
+        return True
+    key = _role_key(first, structure)
+    return key == _role_key(second, structure) and (first == key or second == key)
+
+
+def role_permutation(
+    target_roles: Sequence[str], source_roles: Sequence[str], structure: str, *, module: str | None = None,
+) -> tuple[int, ...] | None:
+    if len(target_roles) != len(source_roles):
+        return None
+    if module is not None and not all(_role_belongs_to_module(r, module, structure)
+                                      for r in (*target_roles, *source_roles)):
+        return None
+    if tuple(target_roles) == tuple(source_roles):
+        return tuple(range(len(target_roles)))
+    if set(target_roles) == set(source_roles):
+        index = {role: i for i, role in enumerate(source_roles)}
+        return tuple(index[role] for role in target_roles)
+    target_keys = [_role_key(role, structure) for role in target_roles]
+    source_keys = [_role_key(role, structure) for role in source_roles]
+    if len(set(target_keys)) != len(target_roles) or len(set(source_keys)) != len(source_roles):
+        return None
+    index = {key: i for i, key in enumerate(source_keys)}
+    perm = []
+    for role, key in zip(target_roles, target_keys, strict=True):
+        j = index.get(key)
+        if j is None or not role_names_match(role, source_roles[j], structure, module=module):
+            return None
+        perm.append(j)
+    return tuple(perm)
 
 
 @dataclass(frozen=True)
@@ -487,27 +542,34 @@ def _rungs(values):
     return tuple(_positive_coordinate(v, "rung") for v in _row_array(values, "rungs"))
 
 
-def _controls(raw, domain, lane, ref):
+def _duration(ticks, phase):
+    check.require(ticks >= int(phase.single_token_decode), "invalid absolute timing for this phase")
+    return ticks
+
+
+def _controls(raw, domain, lane, ref, reference_ticks, phase):
     controls = {}
     for sample in _row_array(raw, "role controls"):
         term = _record_fields(FusedControl, sample)
         q = _positive_coordinate(term["rung"], "rung")
         check.require(q not in controls, "duplicate fused role controls")
         check.require(_launch_pair(term["lane"]) == lane, "fused control lane crossing")
-        controls[q] = FusedControl(q, _tick_integer(term["delta_ticks"]), lane)
+        delta = _tick_integer(term["delta_ticks"])
+        _duration(reference_ticks + delta, phase)
+        controls[q] = FusedControl(q, delta, lane)
     check.require(controls.keys() == set(domain), "incomplete fused role controls")
     if ref is not None:
         check.require(ref in controls and controls[ref].delta_ticks == 0, "invalid reference delta")
     return MappingProxyType(controls)
 
 
-def _trials(raw, evidence):
+def _trials(raw, evidence, phase):
     held_out = []
     for trial in _row_array(raw, "held_out"):
         t = _record_fields(HeldOutTuple, trial)
         interval = tuple(map(_tick_integer, _row_array(t["observed_interval_ticks"], "observed_interval_ticks")))
         band = _tick_integer(t["aa_band_ticks"])
-        check.require(len(interval) == 2 and 0 <= interval[0] <= interval[1], "invalid held-out interval")
+        check.require(len(interval) == 2 and int(phase.single_token_decode) <= interval[0] <= interval[1], "invalid held-out interval")
         _bound_label(t["aa_evidence"], evidence, "held-out A/A evidence")
         check.require(band >= 0, "negative held-out A/A band")
         held_out.append(HeldOutTuple(check.string(t["stratum"], where="stratum"), _rungs(t["q"]),
@@ -570,7 +632,7 @@ class FusedAdditiveModel:
         for row in _row_array(capture["observations"], "dense control observations"):
             q = _rungs(row["rungs"])
             check.require(q not in observed, "duplicate dense control observation")
-            observed[q] = _tick_integer(row["ticks"])
+            observed[q] = _duration(_tick_integer(row["ticks"]), scope.phases[self.phase])
         expected = {self.reference_tuple[:i] + (q,) + self.reference_tuple[i+1:]: self.reference_ticks + term.delta_ticks
                     for i, terms in enumerate(self.role_deltas) for q, term in terms.items()}
         check.require(observed == expected, "dense control timings differ from measured role rungs")
@@ -595,13 +657,13 @@ class FusedAdditiveModel:
         check.require(len(controls) == len(domains) == len(op.role_order), "role domain differs from role_order")
         role_deltas = []
         for domain, ref, measured in zip(domains, op.reference_rungs, controls):
-            role_deltas.append(_controls(measured, domain, d["lane"], ref))
+            role_deltas.append(_controls(measured, domain, d["lane"], ref, d["reference_ticks"], scope.phases[d["phase"]]))
         min_fused = d["reference_ticks"] + sum(min(t.delta_ticks for t in terms.values()) for terms in role_deltas)
         check.require(min_fused >= 0, "negative runtime in the fused domain")
         check.require(not scope.phases[d["phase"]].single_token_decode or min_fused > 0,
                       f"{d['phase']}: isolated decode timing must be positive")
         d["role_deltas"] = tuple(role_deltas)
-        held_out = d["held_out"] = _trials(d["held_out"], evidence)
+        held_out = d["held_out"] = _trials(d["held_out"], evidence, scope.phases[d["phase"]])
         model = cls(**d)
         _check_held_out_strata(held_out, scope)
         mixed_control = any(len(set(q)) > 1 and sum(a != b for a, b in zip(q, op.reference_rungs)) >= 2
@@ -637,7 +699,7 @@ def _model_fields(cls, raw, scope, evidence, kind, predicate):
     _bound_label(d["phase"], scope.phases, "phase")
     _bound_label(d["evidence"], evidence, "model evidence")
     d["lane"] = _launch_pair(d["lane"])
-    d["held_out"] = _trials(d["held_out"], evidence)
+    d["held_out"] = _trials(d["held_out"], evidence, scope.phases[d["phase"]])
     return d, op
 
 
@@ -760,7 +822,7 @@ class RoutedClassAdditiveModel:
     held_out: tuple[HeldOutTuple, ...]
     evidence: str
 
-    def verify_controls(self, evidence):
+    def verify_controls(self, evidence, scope):
         capture = _timing_capture(evidence, "routed_controls", self)
         check.require((_tick_integer(capture["reference_ticks"]), _positive_coordinate(capture["reference_q256"], "reference rung"))
                       == (self.reference_ticks, self.reference_q256), "routed reference measurement differs")
@@ -771,7 +833,7 @@ class RoutedClassAdditiveModel:
         for row in _row_array(capture["observations"], "routed controls"):
             key = row["group"], _positive_coordinate(row["coordinate"], "control coordinate")
             check.require(key not in observed, "duplicate routed control")
-            observed[key] = _tick_integer(row["ticks"])
+            observed[key] = _duration(_tick_integer(row["ticks"]), scope.phases[self.phase])
         check.require(observed == expected, "routed control timings differ from measurements")
 
     def admits_classes(self, count: int) -> bool:
@@ -825,10 +887,11 @@ class RoutedClassAdditiveModel:
             _admit_rungs(op, domain)
             domains.append(domain)
             controls = f"{group}_deltas"
-            d[controls] = _controls(d[controls], domain, d["lane"], ref)
+            d[controls] = _controls(d[controls], domain, d["lane"], ref, d["reference_ticks"], scope.phases[d["phase"]])
         check.require(bounds[1] <= len(domains[0]) * len(domains[1]), "unreachable class count")
         d["class_overhead_ticks"] = _controls(d["class_overhead_ticks"], range(bounds[0], bounds[1]+1),
-                                              d["lane"], 1 if bounds[0] == 1 and uniform is not False else None)
+                                              d["lane"], 1 if bounds[0] == 1 and uniform is not False else None,
+                                              d["reference_ticks"], scope.phases[d["phase"]])
         reachable_ks = [k for k in range(bounds[0], bounds[1] + 1) if uniform is None or uniform == (k == 1)]
         check.require(reachable_ks, "no reachable routed class count for launch pair")
         sorted_weights = sorted(weights)
@@ -925,6 +988,45 @@ class RateBracketModel:
         return model
 
 
+def covered_coordinates(model, op, rungs):
+    """Translate a captured tuple in operator role order to the model's domain."""
+    if isinstance(model, RateBracketModel):
+        return rungs if len(set(rungs)) == 1 and rungs[0] in model.covered_rungs else None
+    if isinstance(model, FusedAdditiveModel):
+        return rungs if all(q in domain for q, domain in zip(rungs, model.covered_rungs, strict=True)) else None
+    roles = expert_role_indices(op.role_order)
+    if any(rungs[g] != rungs[u] or rungs[g] not in model.w13_deltas or rungs[d] not in model.w2_deltas for g, u, d in roles):
+        return None
+    pairs = tuple((rungs[g], rungs[d]) for g, _, d in roles)
+    return pairs if model.admits_classes(len(set(pairs))) else None
+
+
+def _verify_measured_models(models, scope, timings):
+    captures = defaultdict(list)
+    for (phase, readers), ticks in timings.items():
+        if len(readers) == 1:
+            (key, module), = readers
+            op = scope.operators[key]
+            captures[phase, module, op.rank, op.family, op.activation_contract].append((key, op, ticks))
+    for model in models:
+        op = scope.operators[model.operator]
+        for module in op.modules:
+            for key, other, ticks in captures[model.phase, module, op.rank, op.family, op.activation_contract]:
+                if key == model.operator and isinstance(model, RoutedClassAdditiveModel):
+                    # The class model uses the measured uniform operator as its baseline.
+                    check.require(model.reference_ticks == ticks, "routed reference differs from exact capture timing")
+                if other.structure != op.structure or other.launches[model.phase] != model.lane:
+                    continue
+                perm = role_permutation(op.role_order, other.role_order, op.structure, module=module)
+                if perm is None:
+                    continue
+                rungs = tuple(other.reference_rungs[i] for i in perm)
+                coordinates = covered_coordinates(model, op, rungs)
+                if coordinates is not None:
+                    check.require(model.ticks_for(coordinates, lane=model.lane) == ticks,
+                                  f"{model.phase}/{key}: modeled time differs from exact capture timing")
+
+
 def parse_timing_models(raw, scope, evidence):
     parsers = {"lane_additive_fused_v1": FusedAdditiveModel, "routed_class_additive_v1": RoutedClassAdditiveModel,
                "rate_bracket_v1": RateBracketModel}
@@ -1012,9 +1114,8 @@ def _measured_tuple_table(raw, scope):
                           and _launch_pair(reader["lane"]) == op.launches[phase], "measured tuple differs from scope")
             readers.append((key, module))
         coordinate = phase, _distinct(readers, "measured reader")
-        ticks = _tick_integer(row["ticks"])
-        check.require(coordinate not in measured_tuples and ticks >= int(scope.phases[phase].single_token_decode),
-                      "duplicate or invalid whole-tuple timing")
+        ticks = _duration(_tick_integer(row["ticks"]), scope.phases[phase])
+        check.require(coordinate not in measured_tuples, "duplicate whole-tuple timing")
         measured_tuples[coordinate] = ticks
     return measured_tuples
 
@@ -1110,15 +1211,15 @@ class ComminglingReceipt:
             captured = _resident_inventory(observed, scope, "resident_tensors", evidence)
             check.require(set(inventory) == set(captured), "resident_tensors backing mismatch")
         for model in models:
-            if isinstance(model, FusedAdditiveModel):
+            if isinstance(model, (FusedAdditiveModel, RoutedClassAdditiveModel)):
                 model.verify_controls(measurements[model.evidence], scope)
-            elif isinstance(model, RoutedClassAdditiveModel):
-                model.verify_controls(measurements[model.evidence])
             for name in {t.aa_evidence for t in model.held_out}:
                 capture = _timing_capture(measurements[name], "held_out", model)
-                observed = _trials(capture["trials"], specs)
+                observed = _trials(capture["trials"], specs, scope.phases[model.phase])
                 expected = [t for t in model.held_out if t.aa_evidence == name]
                 check.require(Counter(observed) == Counter(expected), "held-out trials differ from measured evidence")
+        if models and measured_tuples:
+            _verify_measured_models(models, scope, measured_tuples)
         return cls(d["schema"], scope, ticks_per_ms, evidence, _latency_rows(SiteRow, d["site_rows"], scope, evidence),
                    _latency_rows(BoundaryRow, d["boundary_rows"], scope, evidence, models),
                    _latency_rows(CheckpointRow, d["checkpoint_rows"], scope, evidence), models, d["inventory_basis"],

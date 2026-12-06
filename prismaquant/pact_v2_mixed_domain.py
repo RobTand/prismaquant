@@ -14,7 +14,8 @@ from tessera.fused_frame import frame_bytes
 
 from .activation_operators import candidate_format
 from .commingling_receipt import (
-    ComminglingReceipt, FusedAdditiveModel, OperatorScope, RateBracketModel, _routed_library, expert_role_indices, expert_projection_name, require_pricing_pin,
+    covered_coordinates, role_permutation,
+    ComminglingReceipt, OperatorScope, RateBracketModel, _routed_library, expert_role_indices, expert_projection_name, require_pricing_pin,
 )
 from .fused_tuple_pruner import MeasuredTuplePrice, RoleAlternative, compose_enumerated_domain, compose_factorized_domain
 from .pact_exact_v2 import Number, exact_column
@@ -113,61 +114,6 @@ def _scheme(family, q, structure, contract):
     return fused_shared_signature(fmt, FUSED_MODULE_RUNG_FIELDS, structure=structure)
 
 
-def _role_key(role: str, structure: str) -> str:
-    if structure == "routed_moe":
-        match = re.search(r"(?:^|\.)([0-9]+\.[^.]+)$", role)
-        return match[1] if match else role
-    return role.rsplit(".", 1)[-1]
-
-
-def _role_belongs_to_module(role: str, module: str, structure: str) -> bool:
-    key = _role_key(role, structure)
-    if role == key:
-        return True
-    if not role.endswith("." + key):
-        return False
-    prefix = role[:-(len(key) + 1)]
-    parent = module.rpartition(".")[0]
-    return prefix == module or (bool(parent) and prefix == parent)
-
-
-def role_names_match(first: str, second: str, structure: str, *, module: str | None = None) -> bool:
-    if module is not None and not (_role_belongs_to_module(first, module, structure)
-                                   and _role_belongs_to_module(second, module, structure)):
-        return False
-    if first == second:
-        return True
-    key = _role_key(first, structure)
-    return key == _role_key(second, structure) and (first == key or second == key)
-
-
-def _role_permutation(
-    target_roles: Sequence[str], source_roles: Sequence[str], structure: str, *, module: str | None = None,
-) -> tuple[int, ...] | None:
-    if len(target_roles) != len(source_roles):
-        return None
-    if module is not None and not all(_role_belongs_to_module(r, module, structure)
-                                      for r in (*target_roles, *source_roles)):
-        return None
-    if tuple(target_roles) == tuple(source_roles):
-        return tuple(range(len(target_roles)))
-    if set(target_roles) == set(source_roles):
-        index = {role: i for i, role in enumerate(source_roles)}
-        return tuple(index[role] for role in target_roles)
-    target_keys = [_role_key(role, structure) for role in target_roles]
-    source_keys = [_role_key(role, structure) for role in source_roles]
-    if len(set(target_keys)) != len(target_roles) or len(set(source_keys)) != len(source_roles):
-        return None
-    index = {key: i for i, key in enumerate(source_keys)}
-    perm = []
-    for role, key in zip(target_roles, target_keys, strict=True):
-        j = index.get(key)
-        if j is None or not role_names_match(role, source_roles[j], structure, module=module):
-            return None
-        perm.append(j)
-    return tuple(perm)
-
-
 class UniformCensuses:
     """Retain backing identity for shared storage. Private allocation names are local to a capture."""
 
@@ -178,7 +124,7 @@ class UniformCensuses:
         self.op = op = receipt.scope.operators[use.operator]
         identity = tuple(range(len(op.role_order)))
         coverage.require(
-            use.module in op.modules and _role_permutation(use.members, op.role_order, op.structure, module=use.module) == identity,
+            use.module in op.modules and role_permutation(use.members, op.role_order, op.structure, module=use.module) == identity,
             "wrong mixed operator binding",
         )
         self.exact = defaultdict(list)
@@ -190,8 +136,8 @@ class UniformCensuses:
                 (other.rank, other.family, other.structure, other.activation_contract) !=
                 (op.rank, op.family, op.structure, op.activation_contract)):
                 continue
-            perm = _role_permutation(op.role_order, other.role_order, op.structure, module=use.module)
-            if perm is None or _role_permutation(use.members, other.role_order, op.structure, module=use.module) != perm:
+            perm = role_permutation(op.role_order, other.role_order, op.structure, module=use.module)
+            if perm is None or role_permutation(use.members, other.role_order, op.structure, module=use.module) != perm:
                 continue
             rungs = tuple(other.reference_rungs[j] for j in perm)
             rows = tuple(other.role_rows[j] for j in perm)
@@ -254,7 +200,7 @@ class UniformCensuses:
                 else:
                     self.verify_time(times, phase, model.operator, model.reference_ticks, "reference")
             for rungs, entries in self.exact.items():
-                if any(_covers_capture(m, self.op, rungs) for m in models):
+                if any(covered_coordinates(m, self.op, rungs) is not None for m in models):
                     _, phases = modeled_use(self, rungs, source, (phase,), self.use)
                     for key, _, _ in entries:
                         self.verify_time(times, phase, key, phases[phase][0], "exact capture")
@@ -461,17 +407,6 @@ def verify_rate_bracket_resident_bytes(census: UniformCensuses, rungs: Sequence[
     return _verify_formula(census, rungs, anchors)
 
 
-def _covers_capture(model, op, rungs):
-    if isinstance(model, RateBracketModel):
-        return len(set(rungs)) == 1 and rungs[0] in model.covered_rungs
-    if isinstance(model, FusedAdditiveModel):
-        return all(q in domain for q, domain in zip(rungs, model.covered_rungs, strict=True))
-    roles = expert_role_indices(op.role_order)
-    if any(rungs[g] != rungs[u] or rungs[g] not in model.w13_deltas or rungs[d] not in model.w2_deltas for g, u, d in roles):
-        return False
-    return model.admits_classes(len({(rungs[g], rungs[d]) for g, _, d in roles}))
-
-
 def modeled_use(census: UniformCensuses, rungs, source, labels, use):
     """Return whole rank-local bytes and per-phase ticks and launch pairs for this binding."""
     op = census.op
@@ -492,9 +427,13 @@ def modeled_use(census: UniformCensuses, rungs, source, labels, use):
             matches = [m for m in matches if m.admits_classes(len(set(coordinates)))]
         coverage.require(len(matches) == 1, "missing or ambiguous whole-tuple lane model")
         models.append(matches[0])
+    phases = {m.phase: (m.ticks_for(coordinates, lane=m.lane), m.lane) for m in models}
     for key, _, _ in census.exact.get(tuple(rungs), ()):
         launches = census.receipt.scope.operators[key].launches
-        coverage.require(all(launches[m.phase] == m.lane for m in models), "model differs from exact capture dispatch")
+        for phase, (ticks, lane) in phases.items():
+            coverage.require(launches[phase] == lane, "model differs from exact capture dispatch")
+            sealed = census.receipt.measured_tuples.get((phase, ((key, use.module),)))
+            coverage.require(sealed is None or sealed == ticks, f"{key}: modeled time differs from exact capture timing")
     if source == "rate_bracket_v1":
         totals = {verify_rate_bracket_resident_bytes(census, rungs, m) for m in models}
         coverage.require(len(totals) == 1, "phase resident prices differ")
@@ -503,7 +442,7 @@ def modeled_use(census: UniformCensuses, rungs, source, labels, use):
         total = verify_routed_mixed_resident_bytes(census, rungs)
     else:
         total = verify_dense_mixed_resident_bytes(census, rungs, groups)
-    return total, {m.phase: (m.ticks_for(coordinates, lane=m.lane), m.lane) for m in models}
+    return total, phases
 
 
 class _Menu:
@@ -871,7 +810,7 @@ def compose_spec_menus(spec: MixedSpec, receipt: ComminglingReceipt, module: str
             if key in refs:
                 groups[op.format_scope].append(OperatorUse(key, module, tuple(members)))
         elif (op.structure == "dense"
-              and _role_permutation(members, op.role_order, op.structure, module=module) == identity
+              and role_permutation(members, op.role_order, op.structure, module=module) == identity
               and op.reference_rungs == anchor_rungs):
             measured_refs[(op.family, op.activation_contract)].setdefault(op.rank, OperatorUse(key, module, tuple(members)))
     if measured is not None:

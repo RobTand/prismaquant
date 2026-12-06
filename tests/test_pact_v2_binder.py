@@ -336,6 +336,12 @@ def test_signed_site_residual_and_hold_for_fused_and_split_readers(tmp_path, fus
     pin_measured_tuples(tmp_path,wire,[(D,[u.operator for u in operators],999_943)])
     whole = best(case.run(caps=cap, schedule=replace(case.schedule, blocks=((measured,),))))
     assert whole["phase_ticks"] == point["phase_ticks"] and whole["breakdown"]["blocks"][0]["site_ticks"] == [{}]
+    pin_measured_tuples(tmp_path, wire, [(D,["gate"],400_000), (D,["up"],600_000)])
+    wire["site_rows"][0]["price"] = price(-57)
+    assert best(case.run(caps=cap))["phase_ticks"] == point["phase_ticks"]
+    changed = replace(option, phase_ms={D:"0.1"})
+    refused = case.run(caps=cap, schedule=replace(case.schedule, blocks=((changed,),)))
+    assert refused["status"] == "coverage_error" and "isolated reader timings differ" in refused["first_refusal"]
 
 
 def test_full_census_preserves_rank_ownership_and_charges_shared_backings_once(tmp_path):

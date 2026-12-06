@@ -225,6 +225,9 @@ def test_measured_dense_tuple_uses_exact_census_and_whole_invocation(tmp_path):
     for name,size in (("fixed.scale",3),("tessera_native.roles.0.words",14),("tessera_native.roles.1.words",11)):
         raw["resident_inventory"].append(backing(key,use.module,name,size))
     pin_measured_tuples(tmp_path, raw, [(D,[key],7)])
+    with pytest.raises(ValueError, match="exact capture timing"):
+        seal(tmp_path,raw)
+    raw["fused_models"] = []
     receipt,ref = seal(tmp_path, raw)
     frames = {(use.module,BF+f"_R{q}"): n for q,n in [(1024,84),(1088,94)]}
     times = {(D,use.operator): 10, (D,"1088/"+use.module): 13}
@@ -638,9 +641,10 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
         key: dict(exact_op, role_order=["up", "gate"], reference_rungs=[1088, 1024])}))
     reordered["evidence"] = dict(raw["evidence"])
     pin_measured_tuples(tmp_path, reordered, [(D,[key],1),(D,[use.operator],10)])
-    reordered_receipt, reordered_ref = seal(tmp_path, reordered)
     with pytest.raises(ValueError, match="exact capture timing"):
-        build_physical_schedule(topo, reordered_receipt, tied, frames, times | {(D, key): 1}, **kwargs)
+        seal(tmp_path, reordered)
+    reordered["fused_models"] = []
+    reordered_receipt, reordered_ref = seal(tmp_path, reordered)
     # Measured whole-tuple resolves a sole permuted capture and rejects conflicting duplicate captures.
     measured_spec = DenseMixedSpec(use.members, measured_tuples=((1024, 1024), (1024, 1088)))
     sole_built = build_physical_schedule(topo, reordered_receipt, tied, frames, times | {(D, key): 1},
