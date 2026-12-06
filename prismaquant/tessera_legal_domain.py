@@ -308,8 +308,8 @@ TESSERA_SOURCE_STATES = {
         "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
         "grammar.py": "a63724def606fde4cd531c6525084598ae944011add8c147a2ff086a0a324f6a",
     },
-    "reader-pin-84f0ebf9": {
-        "commit": "84f0ebf9f435f10452ed1fa8c0b570a7a091baba",
+    "reader-pin-bda60368": {
+        "commit": "bda6036811d605d48ae70387cc6b19a9158d113a",
         "export.py": "17806f10198b7a8696d49be3d7daba5cfc416bc913e76924d49abe570909f318",
         "wire_recipes.py": "a45c3115906b750027127ca682fa260ba5d554d4a6dc7ec29c6ace99df87295d",
         "grammar.py": "ba216df21824500f83cd347ec5da1c6eb112eaa67fd6bffc9c28d3121aebc0e8",
@@ -363,7 +363,7 @@ TESSERA_EQUIVALENT_SOURCE_STATES = (
     "reader-pin-09d6559d", "reader-pin-f94929de", "reader-pin-38e96012",
     "reader-pin-a5f3b232", "reader-pin-b40c93cb",
     "reader-pin-2dbac191", "reader-pin-fca4c6ce0", "reader-pin-8bf496ab",
-    "reader-pin-ea05d50e", "reader-pin-d983ef2d", "reader-pin-47c9d81b", "reader-pin-84f0ebf9",
+    "reader-pin-ea05d50e", "reader-pin-d983ef2d", "reader-pin-47c9d81b", "reader-pin-bda60368",
 )
 
 
@@ -679,11 +679,11 @@ def live_pins() -> DomainPins:
 #: At 130ae767 the exporter, wire recipes, and grammar match reader-pin-ea05d50e.
 #: At v83 the grammar caches schedules and groups equal column rates.
 FROZEN_PINS = DomainPins(
-    reader_dev_pin_commit="84f0ebf9f435f10452ed1fa8c0b570a7a091baba",
+    reader_dev_pin_commit="bda6036811d605d48ae70387cc6b19a9158d113a",
     reader_dev_pin_contract_sha256=(
         "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06"
     ),
-    serving_runtime_pinned_commit="84f0ebf9f435f10452ed1fa8c0b570a7a091baba",
+    serving_runtime_pinned_commit="bda6036811d605d48ae70387cc6b19a9158d113a",
     serving_runtime_pinned_version="0.1.0",
     serving_runtime_pinned_contract_sha256=(
         "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06"

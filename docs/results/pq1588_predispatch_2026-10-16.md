@@ -136,7 +136,7 @@ The grammar SHA-256 is `a63724def606fde4cd531c6525084598ae944011add8c147a2ff086a
 
 ## Contract v83 pin update, 2026-12-06
 
-The producer and serving pin is `84f0ebf9f435f10452ed1fa8c0b570a7a091baba`.
+The producer and serving pin is `bda6036811d605d48ae70387cc6b19a9158d113a`.
 The contract SHA-256 is `0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06`.
 The grammar SHA-256 is `ba216df21824500f83cd347ec5da1c6eb112eaa67fd6bffc9c28d3121aebc0e8`.
 The JSON records the current cell coverage for the 14 requested rows.

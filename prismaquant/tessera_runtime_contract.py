@@ -449,7 +449,7 @@ TESSERA_DEV_PIN_ENV = "PRISMAQUANT_TESSERA_DEV_PIN"
 #: and bare-metal ROCm gfx1151/gfx1201 row_terms_v1 vectors (v72-v75), and marks
 #: fused_module activation_contract shared (v74).
 #: Contract v83 extends the Qwen4 rung ladders and records gfx1201 KL evidence.
-TESSERA_DEV_PIN_COMMIT = "84f0ebf9f435f10452ed1fa8c0b570a7a091baba"
+TESSERA_DEV_PIN_COMMIT = "bda6036811d605d48ae70387cc6b19a9158d113a"
 
 #: sha256 of ``tessera/serving/runtime_contract.json`` at that commit -- the
 #: bytes a human read when the answer below was accepted.  Recorded, and
