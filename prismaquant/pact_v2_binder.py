@@ -10,13 +10,12 @@ from math import ceil
 from pathlib import Path
 
 from .commingling_receipt import (
-    ComminglingReceipt, LaunchPair, exact_receipt_json, load_commingling_penalties, verify_coverage,
+    ComminglingReceipt, LaunchPair, exact_receipt_json, load_commingling_penalties, role_names_match, verify_coverage,
 )
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex, canonical_json
 from tessera.errors import GrammarError
 
-from .pact_v2_mixed_domain import UniformCensuses, modeled_use, role_names_match
 from .pact_v2_block import BlockOption, OperatorUse, _check_fused_timing, coverage
 from .pact_exact_v2 import (
     Assignment, BalancedSelectionPolicy, Caps, CoverageError, EdgeFactor, Limits, Number, PactV2Problem, PlacementRule, PricedBlockOption,
@@ -284,7 +283,7 @@ class _Inventory:
         return remaining, shared, frozenset(owner_families)
 
 
-def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, loss, isolated):
+def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, loss, isolated):
     coverage.require(type(option.wire_bytes) is int and option.wire_bytes >= 0, "invalid whole-block wire bytes")
     if option.time_source != "isolated":
         for p in labels:
@@ -296,6 +295,7 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
     launches, verified = {}, {}
     uses = []
     selected = set()
+    at_reference = set()
     for binding in option.operators:
         key, module = binding.operator, binding.module
         op = receipt.scope.operators.get(key)
@@ -322,13 +322,18 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
                                  f"{member}/{fmt}: operator activation_contract mismatch")
                 rungs.append(parsed[1])
         other_rungs = bool(rungs) and tuple(rungs) != op.reference_rungs
+        if not other_rungs:
+            at_reference.add((key, module))
         launches[key] = dict(op.launches)
         source = option.time_source
         modeled = source in ("lane_additive_fused_v1", "routed_class_additive_v1", "rate_bracket_v1")
+        if source == "measured_whole_tuple":
+            coverage.require(not other_rungs, f"{key}: measured whole-tuple rungs differ")
         mixed = len(set(rungs)) > 1
         if receipt.inventory_basis == "resident_tensors" and (other_rungs or modeled or mixed):
             coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
                              and len(binding.members) == len(option.assignment), f"{key}: full census does not cover {rungs}")
+            from .pact_v2_mixed_domain import UniformCensuses, modeled_use
             try:
                 if (key, module) not in inventory.censuses:
                     inventory.censuses[key, module] = UniformCensuses(receipt, binding)
@@ -337,11 +342,10 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
                 raise CoverageError(f"{key}: {exc}") from exc
             verified[key, module] = total
             for i,p in enumerate(labels):
-                if p in phases:
-                    ticks, launches[key][p] = phases[p]
-                    coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
-                                     f"{p}: isolated decode timing must be positive")
-                    model_ticks[assignment].append((i, key, ticks))
+                ticks, launches[key][p] = phases[p]
+                coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
+                                 f"{p}: isolated decode timing must be positive")
+                whole_ticks[assignment].append((i, key, ticks))
         elif other_rungs or modeled:
             coverage.require(source not in ("routed_class_additive_v1", "rate_bracket_v1"), "model requires full census")
             for i, p in enumerate(labels):
@@ -355,7 +359,7 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
                     raise CoverageError(f"{p}/{key}: {exc}") from exc
                 coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
                                  f"{p}: isolated decode timing must be positive")
-                model_ticks[assignment].append((i, key, ticks))
+                whole_ticks[assignment].append((i, key, ticks))
 
     coverage.require(uses and all(rank_owners[module] <= selected for _, module in selected),
                      "missing physical rank owner")
@@ -365,6 +369,16 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
     for readers in input_groups.values():
         members = [m for b, _ in readers for m in b.members]
         coverage.require(sorted(members) == sorted(option.assignment), "operator expansion must cover each member once per rank")
+        owners = tuple((b.operator, b.module) for b, _ in readers)
+        if receipt.measured_tuples or option.time_source == "measured_whole_tuple":
+            for i, p in enumerate(labels):
+                exact = all((b.operator, b.module) in at_reference and launches[b.operator][p] == op.launches[p]
+                            for b, op in readers)
+                sealed = receipt.measured_tuples.get((p, owners)) if exact else None
+                coverage.require(option.time_source != "measured_whole_tuple" or sealed is not None,
+                                 f"{p}/{owners}: missing measured whole-tuple timing")
+                if sealed is not None:
+                    whole_ticks[assignment].append((i, owners, sealed))
         traces.add(tuple((launches[readers[0][0].operator][p], launches[readers[-1][0].operator][p]) for p in labels))
     coverage.require(len(traces) == 1, "rank traces have different boundary launches")
     entry, exit_classes = zip(*traces.pop())
@@ -392,6 +406,20 @@ def _check_site_bindings(receipt, labels, option, groups):
                 actual = [(role, option.assignment[m]) for b, op in uses for role, m in zip(op.role_order, b.members)]
                 reference = [(role, op.candidate(q)) for op in ops for role, q in zip(op.role_order, op.reference_rungs)]
                 coverage.require(len(uses) == 1 and actual == reference, f"{p}/{site}: fused reader tuple mismatch")
+            if receipt.measured_tuples:
+                if tuple(b.operator for b, _ in uses) == readers:
+                    modules = [b.module if op.family == "stock" or all(
+                        option.assignment[m] == op.candidate(q) for m, q in zip(b.members, op.reference_rungs, strict=True)
+                    ) else None for b, op in uses]
+                else:
+                    # A fused owner can use the isolated prices of separate site readers.
+                    modules = [op.modules[0] if len(op.modules) == 1 else None for op in ops]
+                parts = [receipt.measured_tuples.get((p, ((key, module),)))
+                         for key, module in zip(readers, modules, strict=True)]
+                scheduled = Fraction(option.phase_ms[p]) * receipt.ticks_per_ms
+                known = sum(n for n in parts if n is not None)
+                coverage.require(known <= scheduled and (None in parts or known == scheduled),
+                                 f"{p}/{site}: isolated reader timings differ from receipt")
             seen[group] = site
         coverage.require(required <= seen.keys(), f"{p}: missing shared-input site binding")
         coverage.require(len({seen.get(group) for group in groups}) == 1, f"{p}: different physical sites across ranks")
@@ -440,7 +468,7 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     labels = _active_labels(receipt, workload)
     weights = tuple(w for _, w in workload.active)
     inventory = _Inventory(receipt)
-    model_ticks = defaultdict(list)
+    whole_ticks = defaultdict(list)
     rank_owners = defaultdict(set)
     for op in receipt.scope.operators.values():
         for module in op.modules:
@@ -456,7 +484,7 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     if require_positive_times:
         coverage.require(all(t > 0 for t in times[2:]), "latency-aware selection requires positive active phase timings")
     loss, ticks = iter(losses), iter(times[2:])
-    blocks = tuple(tuple(_bind_option(receipt, labels, o, model_ticks, rank_owners, inventory,
+    blocks = tuple(tuple(_bind_option(receipt, labels, o, whole_ticks, rank_owners, inventory,
                                       next(loss), tuple(next(ticks) for _ in labels)) for o in menu)
                    for menu in schedule.blocks)
     physical_owner = {}
@@ -496,9 +524,9 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     def with_sites(option, raw):
         sites = tuple(_site_ticks(raw.sites.get(p, ()), site_prices, p) for p in labels)
         ticks = tuple(t + sum(s.values()) for t, s in zip(option.block_ticks, sites))
-        for i, key, modeled in model_ticks.get(option.assignment, ()):
-            coverage.require(ticks[i] == modeled * receipt_tick,
-                             f"{labels[i]}/{key}: whole-tuple time differs from the fused lane model")
+        for i, key, expected in whole_ticks.get(option.assignment, ()):
+            coverage.require(ticks[i] == expected * receipt_tick,
+                             f"{labels[i]}/{key}: whole-tuple timing differs from receipt")
         components[option.assignment] = dict(time_source=raw.time_source, isolated_ticks=option.block_ticks, site_ticks=sites)
         return replace(option, block_ticks=ticks)
 

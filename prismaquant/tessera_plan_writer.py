@@ -103,7 +103,7 @@ class PlanError(SystemExit):
     pass
 
 
-def parse_entry(qname: str, entry) -> tuple:
+def parse_entry(qname: str, entry, *, structure=None) -> tuple:
     """Read a layer choice and its optional activation operator."""
     if isinstance(entry, str):
         if entry in BF16_CHOICES:
@@ -130,7 +130,7 @@ def parse_entry(qname: str, entry) -> tuple:
                 "still carries the group name means that expansion did not run.  Re-export "
                 "the layer_config from an allocator that expands it.")
         try:
-            parsed = parse_tessera_format_name(fmt)
+            parsed = parse_tessera_format_name(fmt, structure=structure)
         except TesseraFormatError as exc:
             raise PlanError(f"{qname}: {fmt!r} names a rung no Tessera grid serves -- {exc}") from exc
         if parsed is None:

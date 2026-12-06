@@ -7,39 +7,47 @@ from math import isfinite, prod
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import (
-    catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
+    catalog_record, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, source_model_accounting, wire_roles, write,
 )
-from .pact_campaign_plan import deployed, is_output_head, local_geometry, require_launch_geometry
+from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
+from .pact_platform_tiers import allowed_formats_for_tier
+from .pact_v2_block import BlockOption
+from .pact_campaign_plan import assignment_tag, deployed, format_entry, is_output_head, local_geometry, require_launch_geometry
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
-def frame_identity(info, scales):
-    return dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=scales)
+def frame_identity(info, scales, *, modeled=False):
+    digest = modeled_roles_digest if modeled else codec.sha256
+    return dict(roles_sha256=digest(info["roles"]), operative_scales=scales)
 
 
 def priced_frame_identities(priced, modules):
     identities = {}
     for name, info in modules.items():
         frame = priced["frames"][f"{info['format']}/{name}"]
+        if "reference_operators" in frame:
+            require(info["container_bytes"] == frame["container_bytes"]
+                    and modeled_roles_digest(info["roles"]) == frame["roles_sha256"],
+                    f"served modeled frame differs at {name}")
         identities[name] = {key: frame[key] for key in ("roles_sha256", "operative_scales")}
     return identities
 
 
-def bind_static_costs(info, units, costs, scale_ref, scales):
+def bind_static_costs(info, units, costs, scale_ref, scales, *, assignment=None):
     if scales is None:
         return
     served = ([scales[role["group"]] for role in info["source_roles"]] if "source_layout" in info
               else [scales["dense"]] * len(units))
     for unit, scale in zip(units, served, strict=True):
-        cell = costs[unit][info["format"]]
+        cell = costs[unit][assignment[unit] if assignment is not None else info["format"]]
         require(scale_ref and cell.get("input_scales_sha256") == scale_ref["sha256"]
                 and isfinite(scale) and scale > 0 and cell.get("input_global_scale") == scale,
                 f"B2 activation scale differs from catalog or served export at {unit}")
 
 
 def cost_table(spec, base, receipt, *, replay_recipe=None):
-    from .joint_served_activation import static_activation_contract_for
+    from .activation_operators import grid_activation_contract, requires_input_global_scale
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
     costs = defaultdict(dict)
@@ -57,7 +65,8 @@ def cost_table(spec, base, receipt, *, replay_recipe=None):
         protocol = current
         if not historical:
             formats = {fmt for choices in doc["per_unit"].values() for fmt in choices}
-            if any(static_activation_contract_for(fmt) for fmt in formats):
+            if any(requires_input_global_scale(grid_activation_contract(entry["grid"], entry.get("activation_contract")))
+                   for entry in map(format_entry, formats)):
                 from .nvfp4_activation_contract import ServedQuantizerIdentity
                 registered = ServedQuantizerIdentity.from_registered_record(doc.get("served_quantizer"))
                 require(quantizer in (None, registered), "B2 shards used different served quantizers")
@@ -83,7 +92,23 @@ def subset_priced_schedule(schedule, allowed, *, fixed_formats=()):
     return schedule | {"blocks": blocks}
 
 
-def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, replay_recipe=None):
+def captured_price_check(checks, table, scope, key, phase, q, rec, image, m):
+    op = scope.operators[key]
+    match = checks[key][phase][op.candidate(q)]
+    pair = rec["symbol"], rec["decoder"]
+    require(tuple(match["raw_launch"]) == pair and match["platform"] == rec["platform"]
+            and match["agreement"]["runtime"]["image"] == image
+            and match["agreement"]["runtime"]["activation_contract"] == op.activation_contract
+            and cell_attests_launch(table, scope, op, pair, rec["platform"], m, image, rung=q),
+            "captured price check differs from qualified launch")
+    return match
+
+
+class UnrecordedPriceChecks(ValueError):
+    """An archived census needs the dispatch and scale readers from its serving image."""
+
+
+def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=None, *, replay_recipe=None):
     topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
     planned = ModelTopology.from_json(topo_doc) if "topology" in spec else None
     pinned = {m: fmt for m, fmt in planned.fixed_wire_manifest.items() if fmt != "PASSTHROUGH"} if planned else {}
@@ -104,7 +129,7 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
 
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
-    _, cells, contract, image = require_campaign_runtime(
+    table, cells, contract, image = require_campaign_runtime(
         receipt.scope.tessera_commit, receipt.scope.contract_sha256, receipt.scope.serving_source_sha256,
         receipt.scope.runtime_image_digest, image=spec["image"],
         contract_raw=pinned_bytes(base, spec["runtime_contract"]), require_installed=True,
@@ -132,6 +157,10 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     require(order and [(e[1], e[2]) for e in edges] == list(zip(order, order[1:])),
             "disconnected measured trace")
     require(len(set(order)) == len(order), "repeated block in measured trace")
+    specs = campaign_mixed_specs(spec.get("mixed_specs", inputs.get("mixed_specs", {})), planned, order)
+    require(not specs or planned, "mixed pricing requires a pinned topology")
+    mixed_modules = {order[i] for i in specs}
+    templates, blobs, catalog_frames = {}, {}, {}
     fixed_frames = {}
     shared = inputs.get("shared_files", {}).get("payload_bytes", 0)
     names = {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}
@@ -147,6 +176,9 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     head_plan = {"output_head_tensor": "lm_head.weight"} if historical else inputs
     for (arm, rank), census_key in sorted(wanted.items()):
         census = evidence(census_key)
+        checks = census.get("price_checks")
+        if checks is None and launch_agreement is None:
+            raise UnrecordedPriceChecks(census_key)
         manifest = evidence(f"manifest/{arm}")
         modules = manifest["modules"] if historical else deployed(inputs, topo_doc, manifest)[0]
         head = next((name for name, info in modules.items() if is_output_head(info, head_plan)), None)
@@ -166,19 +198,25 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
         for key, operator in census["operators"].items():
             op = receipt.scope.operators[key]
             module, = op.modules
-            fmt = op.candidate(op.reference_rungs[0])
+            formats = [op.candidate(q) for q in op.reference_rungs]
+            fmt = assignment_tag(formats)
+            mixed_capture = len(set(formats)) > 1
+            require(not mixed_capture or module in mixed_modules, "mixed capture requires a block pricing spec")
             label = f"{fmt}/{module}"
             require(op.rank == rank and key == (f"rank{rank}/{label}" if rank else label) and operator["role_order"] == list(op.role_order), f"wrong operator {key}")
             info = modules[module]
             roles = info["roles"] if historical else info["source_roles"]
             units = (tuple(r["tensor"].removesuffix(".weight") for r in roles) if historical
                      else tuple(info["member_order"]))
+            choices = dict(zip(units, formats, strict=True))
             require(units == op.role_order, f"operator role order differs at {module}")
             if not historical:
                 rows, shape = local_geometry(info, inputs)
                 require(tuple(rows) == op.role_rows and shape[1] == op.columns, f"rank geometry differs for {key}")
                 info["local_shape"] = shape
                 require(info["contract"] == op.activation_contract, f"operator activation contract differs for {key}")
+            if module in mixed_modules and rank == 0:
+                check_anchor_roles(info, choices, catalog, templates.setdefault(module, info))
             for phase in phases:
                 rec = census["launch_records"][phase][module]
                 pair = rec["symbol"], rec["decoder"]
@@ -190,21 +228,29 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                     m = shape.batch_size if module == head else shape.M
                     if not historical:
                         require_launch_geometry(module, info, rec, m)
-                    match = launch_agreement(contract, receipt.scope, op, phase, fmt, rec, image,
-                                             measured=not historical, m=m, cells=cells)
-                    if not historical:
-                        require(match["agreement"]["agrees"] is True and not match["problems"],
-                                f"unqualified measured launch for {key}/{phase}")
+                    matches = []
+                    for rung in dict.fromkeys(op.reference_rungs):
+                        if checks is None:
+                            candidate = replace(op, reference_rungs=(rung,) * len(units)) if mixed_capture else op
+                            match = launch_agreement(contract, receipt.scope, candidate, phase, op.candidate(rung), rec,
+                                                     image, measured=not historical, m=m, cells=cells)
+                        else:
+                            match = captured_price_check(checks, table, receipt.scope, key, phase, rung, rec, image, m)
+                        if not historical:
+                            require(match["agreement"]["agrees"] is True and not match["problems"],
+                                    f"unqualified measured launch for {key}/{phase}")
+                        matches.append(match)
+                    match = matches[0] if not mixed_capture else matches[0] | {"role_rung_checks": matches}
                     require(existing.setdefault(phase, match) == match, f"cell qualification differs for {key}/{phase}")
             if not historical:
                 scales = census.get("operative_scales", {}).get(module)
                 require(operative_scales(info) == scales,
                         f"physical activation scales differ from Stage 2 at {module}")
-                identity = frame_identity(info, scales)
+                identity = frame_identity(info, scales, modeled=mixed_capture)
                 measured = proofs.setdefault(label, identity.copy())
                 require(all(measured[k] == v for k,v in identity.items()), "same frame has different producer roles or activation scales")
             for unit, role in zip(units, roles, strict=True):
-                records = wire_roles(catalog_record(catalog, fmt, unit))
+                records = wire_roles(catalog_record(catalog, choices[unit], unit))
                 require(role["cached_blob_sha256"] == role_digest([r["blob_sha256"] for r in records]),
                         f"exported and cached roles differ for {unit}/{fmt}")
             if module in pinned:
@@ -215,39 +261,40 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                 require(local > 0 and rank_wire[label].setdefault(rank, local) == local, "fixed local wire differs")
                 continue
             if not historical:
-                bind_static_costs(info, units, costs, catalog_doc.get("input_scales"), scales)
+                bind_static_costs(info, units, costs, catalog_doc.get("input_scales"), scales, assignment=choices)
             require(members.setdefault(module, units) == units, f"arm role orders differ at {module}")
             structures[module] = op.structure
             projected = defaultdict(int)
             for unit, role in zip(units, roles, strict=True):
-                entry = costs[unit][fmt]
-                cached = wire_roles(catalog_record(catalog, fmt, unit))
+                entry = costs[unit][choices[unit]]
+                cached = wire_roles(catalog_record(catalog, choices[unit], unit))
                 shape = role["rows"], role["cols"]
                 require(list(shape) == entry["shape"] and geometry.setdefault(unit, shape) == shape
-                        and role["q256"] in op.reference_rungs and isfinite(entry["b2"]) and entry["b2"] >= 0
+                        and op.candidate(role["q256"]) == choices[unit] and isfinite(entry["b2"]) and entry["b2"] >= 0
                         and entry["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in cached]),
                         f"cost or wire differs for {unit}/{fmt}")
                 if op.structure == "routed_moe":
                     projected[role["role"]] += role["blob_bytes"]
             frame = info["container_bytes"]
-            require(frame > 0 and frame == census["wire_container_bytes"][module] == wire.setdefault((module, fmt), frame)
+            require(frame > 0 and frame == census["wire_container_bytes"][module]
+                    and (mixed_capture or frame == wire.setdefault((module, fmt), frame))
                     and (not projected or sum(projected.values()) == frame), f"wire frame differs for {key}")
             local_bytes = frame if degree == 1 else census["rank_wire_bytes"][module]
             require(type(local_bytes) is int and local_bytes > 0
                     and rank_wire[label].setdefault(rank, local_bytes) == local_bytes, "rank-local wire differs")
             proofs.setdefault(label, {}).update(container_bytes=frame, projections=dict(projected))
             for phase in phases:
-                if rank == 0 and census["placement"]["layout"] != "alternating":
+                if (rank == 0 or module in mixed_modules) and census["placement"]["layout"] != "alternating":
                     ms = synchronous[arm][phase][module] if synchronous is not None else census["isolated"][phase][module]["mean_ms"]
                     value = Fraction(str(ms))
                     require(value > 0, f"invalid isolated time {phase}/{key}")
-                    times[phase, label].append(value)
+                    times[phase, key].append(value)
             arm_formats[module] = fmt
         require(set(arm_formats) == set(order), f"incomplete arm {arm}")
         owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
         owners += [(("stock" if not rank else f"rank{rank}/stock"), m) for m in census["fixed_modules"]]
         live = receipt.resident_bytes_by_rank(phase=phases[0], selected=owners)
-        total = sum(fixed_frames.values()) + sum(wire[module, fmt] for module, fmt in arm_formats.items())
+        total = sum(fixed_frames.values()) + sum(proofs[f"{fmt}/{module}"]["container_bytes"] for module, fmt in arm_formats.items())
         require(total == manifest["totals"]["on_disk_bytes"] and live[rank] == census["resident_cuda_bytes"],
                 f"wire or resident totals differ for {arm}")
         if census["placement"]["layout"] == "uniform":
@@ -280,16 +327,81 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
         require(all(tuple(b.members) == members[b.module] for b in ordered), "producer role order differs from plan")
         topology = replace(planned, blocks=ordered, edges=topology.edges, fixed_resident=live_fixed)
         wire.update({(m, pinned[m]): n for m, n in fixed_frames.items()})
+    if specs:
+        if degree > 1:
+            require_producer_catalog(receipt, spec["catalog"])
+        ordered = list(topology.blocks)
+        for i, requested in specs.items():
+            block = ordered[i]
+            module = block.module
+            info = templates[module]
+            ordered[i], cells_by_unit, headers = wire_cells(module, info, block, requested, catalog, costs, wire, blobs,
+                directory=pin(base, spec["catalog"]).path.parent, degree=degree, anchor_ranks=rank_wire)
+            catalog_frames[module] = cells_by_unit, headers, info["source_module"]
+        topology = replace(topology, blocks=tuple(ordered))
+    if "role_blob_bytes" in spec:
+        declared = {(unit, fmt): n for unit, values in spec["role_blob_bytes"].items() for fmt, n in values.items()}
+        require(declared == blobs, "declared role blob bytes differ from producer catalog")
     # The schedule charges each synchronous operator once, at its slowest rank.
     isolated = {k:sum(values) / len(values) for k,values in times.items()}
+    for key, value in isolated.items():
+        module = receipt.scope.operators[key[1]].modules[0]
+        if module in mixed_modules or (key[0], ((key[1], module),)) in receipt.measured_tuples:
+            isolated[key] = Fraction(round(value * receipt.ticks_per_ms), receipt.ticks_per_ms)
     priced = build_physical_schedule(topology, receipt, losses, wire,
         {k: str(v) for k, v in isolated.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",
-        expected_scope_digest=receipt.scope_digest)
+        expected_scope_digest=receipt.scope_digest, mixed_specs=specs, role_blob_bytes=blobs)
     accounting = dict(source_model_accounting(inputs), fixed_source_bytes=inputs.get("fixed_source_bytes")) if inputs else {}
     raw_schedule = priced.raw_bytes
-    if "allowed_formats" in spec:
-        raw_schedule = codec.encoded(subset_priced_schedule(priced.schedule, spec["allowed_formats"], fixed_formats=pinned.values()))
-        accounting["allowed_formats"] = spec["allowed_formats"]
+    allowed = spec.get("allowed_formats")
+    tier = spec.get("platform_tier", inputs.get("platform_tier"))
+    if tier is not None:
+        require(set(pinned.values()) <= set(allowed_formats_for_tier(tier, pinned.values())),
+                f"platform tier {tier} excludes a fixed frame")
+        universe = sorted({fmt for menu in priced.schedule["blocks"] for o in menu for fmt in o["assignment"].values()}
+                          | set(pinned.values()))
+        if allowed is not None:
+            subset_priced_schedule(priced.schedule, allowed, fixed_formats=pinned.values())
+        allowed = list(allowed_formats_for_tier(tier, universe if allowed is None else allowed))
+        accounting["platform_tier"] = tier
+    if allowed is not None:
+        raw_schedule = codec.encoded(subset_priced_schedule(priced.schedule, allowed, fixed_formats=pinned.values()))
+        accounting["allowed_formats"] = allowed
+    censuses = {}
+    for i in specs:
+        from .pact_v2_mixed_domain import UniformCensuses, modeled_use
+        module = topology.blocks[i].module
+        member_order = members[module]
+        for row in priced.schedule["blocks"][i]:
+            if row["time_source"] == "isolated":
+                continue
+            option = BlockOption.from_json(row)
+            label = frame_key(module, member_order, option.assignment)
+            frame, local = modeled_frame(option, member_order, *catalog_frames[module], degree)
+            references, launches = [], {}
+            for use in option.operators:
+                key = use.operator
+                op = receipt.scope.operators[key]
+                reference = key.removeprefix(f"rank{op.rank}/")
+                scales = proofs[reference]["operative_scales"]
+                require(frame.setdefault("operative_scales", scales) == scales, "modeled activation scales differ")
+                if op.rank == 0:
+                    bind_static_costs(templates[module], member_order, costs, catalog_doc.get("input_scales"),
+                                      scales, assignment=option.assignment)
+                if use not in censuses:
+                    censuses[use] = UniformCensuses(receipt, use)
+                rates = [inputs["format_entries"][option.assignment[m]]["q256"] for m in use.members]
+                size, lanes = modeled_use(censuses[use], rates, option.time_source, phases, use)
+                require(option.resident_bytes[op.rank] == size, "modeled census differs from schedule")
+                references.append(key)
+                launches[key] = {p: lanes[p][1] if p in lanes else op.launches[p] for p in phases}
+            frame.update(reference_operators=references, launches=launches, resident_by_rank=option.resident_bytes)
+            if label in proofs:
+                require(all(frame.get(k) == v for k, v in proofs[label].items())
+                        and list(local) == [rank_wire[label][r] for r in range(degree)],
+                        "modeled frame differs from exact capture")
+            proofs[label] = frame
+            rank_wire[label] = dict(enumerate(local))
     schedule = write(output, "schedule.json", raw_schedule)
     write(output, "prices.json", codec.encoded(dict(schedule=schedule, scope_digest=receipt.scope_digest,
         inputs=spec, input_directory=str(base), fixed_frames=fixed_frames, shared_bf16_bytes=shared, quantizable_params=sum(prod(s) for s in geometry.values()), uniform_endpoints=endpoints,

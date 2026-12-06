@@ -330,8 +330,24 @@ def test_signed_site_residual_and_hold_for_fused_and_split_readers(tmp_path, fus
     assert refused["status"] == "coverage_error" and refused["points"] == []
     assert f"{D} site" in refused["first_refusal"] and "hold" in refused["first_refusal"]
     measured = replace(option, time_source="measured_whole_tuple", sites={}, phase_ms={D: Fraction(999_943, 3_000_000)})
+    from tests.pact_timing_fixtures import pin_measured_tuples
+    wire["ticks_per_ms"] = 3_000_000
+    wire["checkpoint_rows"][0]["price"] = price(33)
+    capture = (D, [u.operator for u in operators], 999_943)
+    pin_measured_tuples(tmp_path, wire, [capture])
     whole = best(case.run(caps=cap, schedule=replace(case.schedule, blocks=((measured,),))))
     assert whole["phase_ticks"] == point["phase_ticks"] and whole["breakdown"]["blocks"][0]["site_ticks"] == [{}]
+    parts = [(D, ["gate"], 400_000), (D, ["up"], 600_000)]
+    wire["site_rows"][0]["price"] = price(-57)
+    repinned = replace(option, phase_ms=measured.phase_ms)
+    for observations, refusal in (([capture], "whole-tuple timing differs"),
+                                  ([capture, *parts], "isolated reader timings differ"),
+                                  (parts, "isolated reader timings differ")):
+        pin_measured_tuples(tmp_path, wire, observations)
+        priced, = best(case.run(caps=cap))["breakdown"]["blocks"]
+        assert (priced["isolated_ticks"], priced["block_ticks"]) == ([1_000_000], [999_943])
+        refused = case.run(caps=cap, schedule=replace(case.schedule, blocks=((repinned,),)))
+        assert refused["status"] == "coverage_error" and refusal in refused["first_refusal"]
 
 
 def test_full_census_preserves_rank_ownership_and_charges_shared_backings_once(tmp_path):
@@ -421,6 +437,8 @@ def test_fused_lane_model_binds_rungs_in_physical_role_order(tmp_path):
                               for terms in (((1024, 0), (1536, 12)), ((1024, 0), (512, -17)))],
                  held_out=[dict(stratum="corner", q=[1536, 512], lane=lane, observed_interval_ticks=[114, 116],
                                 aa_band_ticks=1, aa_evidence="trials")], evidence="trials")
+    from tests.pact_timing_fixtures import pin_dense_controls
+    pin_dense_controls(tmp_path, wire, model, [([1024,1024],120), ([1536,1024],132), ([1024,512],103)])
     wire["fused_models"] = [model]
     wire["checkpoint_rows"] = [dict(phase=D, active_set=[BF], price=price(0))]
     use = OperatorUse("fused", "qk", ("q", "k"))

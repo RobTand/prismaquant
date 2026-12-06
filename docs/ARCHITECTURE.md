@@ -25904,6 +25904,47 @@ A decoded-copy census adds its measured backings to the option's declared non-de
 A whole-option resident price from the tuple pruner already includes those backings.
 The binder counts them once across all phases and blocks.
 
+#### Mixed-rate campaign pricing (#5877)
+
+A campaign can set `platform_tier` to `a16`, `fp8`, or `blackwell`.
+These tiers admit BF16, BF16 plus FP8, and all three families including E2M1, respectively.
+The registry has no INT8 tier. Fixed frames must fit the selected tier.
+
+Stage 2 seals `fused_models`, their pinned `fused_evidence`, and `required_fused_strata` with the measured scope.
+A `rate_bracket_v1` model binds two isolated anchor times on one lane and phase.
+It interpolates integer ticks only at listed rates, with independent interior trials.
+This takes O(families) isolated captures for a fixed block, phase, and bracket count per family.
+Each interior rung needs a B2 cell and a wire payload for every member. Pricing and replay read each payload and verify its SHA-256 and byte count.
+For dense additive timing, the model evidence carries a `dense_controls` array. Each capture names its operator, phase, lane and ordered roles.
+Its `observations` bind the reference tuple and each single-role change to absolute measured ticks.
+The receipt reader checks every role delta against these observations.
+For routed models, `routed_controls` records the reference time and the observed ticks for each w13 rung, w2 rung, and class count on that lane.
+Each held-out trial names an A/A evidence file. Its `held_out` capture must match the model kind, operator, phase, lane, stratum, rung tuple, interval and A/A band.
+For measured whole tuples, Stage 2 seals the synchronous fit times by phase and ordered readers, with each reader's module, lane and reference rungs.
+The receipt rejects a model that contradicts a sealed time for the same module, rank, phase, lane and role rungs.
+Absolute control durations must be nonnegative and must be positive for single-token decode. Role deltas can be signed.
+Stage 3 checks individual reader times against the isolated sum. It checks a measured or modeled whole-tuple time against the block total after applying the signed site residual. A measured-only campaign retains its producer catalog and exact runtime image.
+Mixed campaigns record per-rung dispatcher checks in the serving census. Archived censuses use the recorded serving runtime for this check.
+Dense BF16 and the output head span R256 through R3584. Routed BF16 ends at R2048.
+Routed FP8_T2 admits R512, R768, R1024, and R1280. E2M1 spans R128 through R1024.
+The pinned runtime cells independently limit serving.
+
+The plan or price request maps `mixed_specs` to module names or zero-based plan indices.
+A `dense_mixed` spec names producer roles in order.
+For Qwen4 `in_proj_qkvz`, `member_wire_roles` groups q, k, and v under `in_proj_qkv` and z under `in_proj_z`.
+A `routed_mixed` spec selects `per_projection`, `per_expert`, or `expert_strata`.
+Gate and up share one rung. Down can use a different rung. E2M1 requires one projection profile across all experts.
+A `rate_bracket` spec adds the modeled uniform interior rates to the block menu.
+
+Stage 3 can select a balanced `workload_ms` point and replay its per-member assignment.
+Export writes each dense tensor's grid and rung. A routed stack carries its baseline rung and the producer's `unit_q256` overrides.
+Gold checks the deployed roles, physical frame lengths, operative scales, and qualified launches for each selected rung.
+The report reconstructs each mixed frame from its producer roles. For tensor parallelism, Stage 1 cuts each producer role for every rank and records `rank_blob_bytes` in its catalog.
+Pass that catalog as `catalog` to mixed Stage 2 assembly. The receipt pins it to the plan.
+Stage 3 reads the cuts from that catalog. For measured assignments, it checks the reported bytes on each rank against the sealed export frames.
+It counts shared backings once and requires a 0 B resident difference on every rank.
+Tier comparisons use the formats present in the replayed menus and the verified fixed frames.
+
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
@@ -26111,7 +26152,9 @@ Stage 1 reconstructs each native projection in row order for B2. Prices bind
 the ordered slice digests for fixed and variable frames. Stage 4 checks the physical frame. The exporter
 requires Tessera's per-slice cached-unit API for this path.
 The `jobs` command emits a `wire-shard` job per block or contiguous expert
-shard in the qualified serving image. It checks the construction census for
+shard in the qualified serving image. For TP greater than one, a single runtime
+command reads the shard's role blobs, checks their digests, and returns the byte
+count for each role on each rank. The wire job checks the construction census for
 each dense owner. The serving image must have qualified Tessera cells that name its full reference.
 When the census names a different image, each cell must match the census vLLM version.
 The cells must agree on one kernel build and match the census build when the census records one.
