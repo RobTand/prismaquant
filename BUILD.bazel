@@ -2110,6 +2110,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/pact_v2_block",
+    srcs = [
+        "prismaquant/pact_v2_block.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/contract_checks",
+        ":prismaquant/fused_tuple_pruner",
+        ":prismaquant/pact_exact_v2",
+        ":prismaquant/pact_quality_resolver",
+    ],
+)
+
+pq_py_library(
     name = "archive/orphans_2026-07-30/tests/test_cross_layer_residual",
     srcs = [
         "archive/orphans_2026-07-30/tests/test_cross_layer_residual.py",
@@ -2962,8 +2977,13 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
+        ":prismaquant/lane_eligibility",
         ":prismaquant/staged_manifest",
+        ":prismaquant/tessera_formats",
         ":prismaquant/tessera_legal_domain",
+        ":prismaquant/tessera_runtime_contract",
+        ":prismaquant/tessera_serving_runtime_pin",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -6659,6 +6679,7 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/pact_v2_binder",
+        ":prismaquant/pact_v2_mixed_domain",
     ],
 )
 
@@ -9308,6 +9329,23 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/anchored_cost",
         ":prismaquant/anchored_cost_rs",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/pact_v2_mixed_domain",
+    srcs = [
+        "prismaquant/pact_v2_mixed_domain.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+        ":prismaquant/commingling_receipt",
+        ":prismaquant/fused_tuple_pruner",
+        ":prismaquant/pact_exact_v2",
+        ":prismaquant/pact_v2_block",
+        ":prismaquant/tessera_formats",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -17826,10 +17864,11 @@ pq_py_library(
         ":prismaquant/commingling_receipt",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
-        ":prismaquant/fused_tuple_pruner",
         ":prismaquant/pact_exact_v2",
-        ":prismaquant/pact_quality_resolver",
+        ":prismaquant/pact_v2_block",
+        ":prismaquant/pact_v2_mixed_domain",
         ":prismaquant/tessera_formats",
+        "@pq_pip//tessera_quant",
     ],
 )
 
