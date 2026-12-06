@@ -662,3 +662,9 @@ def test_shared_fp8_alias_separates_t1_and_t2_and_default_scope_round_trips(tmp_
     loaded = load()
     assert loaded.scope.operators["one"].activation_contract == t1
     assert loaded.scope.digest() == expected.digest()
+
+
+@pytest.mark.parametrize("source", ["routed_class_additive_v1", "rate_bracket_v1"])
+def test_modeled_whole_operator_refuses_split_reader_sites(source):
+    with pytest.raises(CoverageError, match="site effect"):
+        BlockOption({},0,0,{},(),(0,),(0,),(0,),sites={D:(("x",("a","b"),("a","b")),)},time_source=source)
