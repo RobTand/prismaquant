@@ -117,6 +117,8 @@ def score_window(probe, tokens, destination, teacher):
             if probe.rank:
                 continue
             logp = logits.double().log_softmax(-1)
+            if start == 0:
+                require(all(0 <= t < logits.shape[-1] for t in tokens), "gate_ids token outside vocabulary")
             if mapped is None:
                 mapped = np.lib.format.open_memmap(destination, mode="w+", dtype=np.float64,
                                                    shape=(len(tokens)-1, logits.shape[-1]))
@@ -136,7 +138,7 @@ def score_window(probe, tokens, destination, teacher):
     require(all(isfinite(x) for x in losses) and all(isfinite(x) and x >= -1e-12 for x in divergence), "invalid logits")
     head = logits[0].float().log_softmax(-1)
     return dict(**evidence, nll=mean(losses), kl=max(0.,mean(divergence)) if teacher else None,
-                token=int(head.argmax()), logp=float(head.max()))
+                token=int(head.argmax()), logp=float(head.max()), vocab_size=mapped.shape[1])
 
 
 def audit_wires(checkpoint, modules):
@@ -288,6 +290,9 @@ def matches_serving_scope(runtime, scope):
 
 def served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward, labels, manifest_ref, scope, scales,
                *, contract_raw):
+    import numpy as np
+    import torch
+
     from .kl_measurement import summarize_per_sequence_kl
     from .layer_config import PACT_V2_SERVED_VALIDATION_SCHEMA
     from .pact_campaign_probe import read_tensors
@@ -296,12 +301,21 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     require(plan.get("tensor_parallel") == scope.tensor_parallel, "Gold plan differs from tensor parallel degree")
     require(matches_serving_scope(runtime, scope) and runtime["flags"] == scope.runtime_flags, "different Stage 2 runtime")
     teacher = spec["kind"] == "teacher"
-    ids = read_tensors(base, spec["gate_ids"])["input_ids"].tolist()
+    gate_ids = read_tensors(base, spec["gate_ids"])["input_ids"]
+    require(gate_ids.ndim == 2 and gate_ids.shape[0] >= 2 and gate_ids.shape[1] > 1, "need at least two gate windows")
+    if teacher:
+        require(gate_ids.dtype in (torch.int32, torch.int64) and int(gate_ids.min()) >= 0,
+                "invalid teacher gate_ids dtype or negative token")
+    ids = gate_ids.tolist()
     gate = spec["gate_ids"]["sha256"]
-    require(len(ids) >= 2 and all(len(row) > 1 for row in ids), "need at least two gate windows")
     receipt_pin = spec["receipt"]
     stage2 = read_pin(base, receipt_pin)
     if teacher:
+        model = plan.get("model")
+        require(isinstance(model, str) and model, "invalid teacher model")
+        options = campaign_json(runtime["flags"].get("engine_options", "{}"))
+        model_dtype = options.get("dtype") if isinstance(options, dict) else None
+        require(model_dtype in ("bfloat16", "bf16"), "expected BF16 teacher dtype")
         source = read_pin(base, spec["source_files"])
         require((next(iter(source.values())) if len(source) == 1 else codec.sha256(source)) == scope.checkpoint_sha256,
                 "teacher differs from Stage 2 source")
@@ -375,11 +389,24 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
                 "served sampler differs from full-vocabulary head")
         losses.append(value["nll"])
         if teacher:
-            windows.append(dict(path=path.name,sha256=file_sha256hex(path)))
+            window = np.lib.format.open_memmap(path, mode="r")
+            shape = [len(tokens) - 1, value["vocab_size"]]
+            require(window.dtype == np.float64, "invalid teacher window dtype")
+            require(list(window.shape) == shape and (not windows or windows[0]["shape"] == shape),
+                    "invalid teacher window shape")
+            windows.append(dict(path=path.name, sha256=file_sha256hex(path), byte_count=path.stat().st_size,
+                                dtype="float64", shape=shape))
         else:
             kl.append(value["kl"])
-    teacher_ref = (write(output,"teacher_logits.json",codec.encoded(dict(windows=windows,gate_ids_sha256=gate,scope_digest=scope.digest(),
-                   model_sha256=scope.checkpoint_sha256))) if teacher else spec["teacher_logits"])
+    if teacher:
+        positions, vocab = windows[0]["shape"]
+        require(int(gate_ids.max()) < vocab, "teacher gate_ids token outside vocabulary")
+        teacher_ref = write(output, "teacher_logits.json", codec.encoded(dict(
+            windows=windows, gate_ids_sha256=gate, scope_digest=scope.digest(), model_sha256=scope.checkpoint_sha256,
+            shape=[len(windows), positions, vocab], vocab_size=vocab, stored_dtype="float64",
+            model=model, model_dtype=model_dtype)))
+    else:
+        teacher_ref = spec["teacher_logits"]
     metrics = dict(eval_window_count=len(ids), teacher_logits_sha256=teacher_ref["sha256"], gate_ids_sha256=gate,
                    ppl=exp(mean(losses)), nll_per_sample=losses)
     arm = dict(arm_name=campaign_label(spec["arm"]), kind=spec["kind"],stage2_scope_digest=scope.digest(),runtime=runtime,
