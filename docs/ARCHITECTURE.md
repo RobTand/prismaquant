@@ -2781,7 +2781,7 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The producer and serving pin is `bda6036811d605d48ae70387cc6b19a9158d113a` under schema v2.
+The producer and serving pin is `4313b26ba64b188c0c4d5dd30287507788f64b48` under schema v2.
 Contract v83 uses lane schema v12, has 54 cells, and has SHA-256
 `0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
@@ -30977,7 +30977,7 @@ checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
 digests (#5807). The fill reads and hashes the shards through an open checkpoint
 snapshot. It refuses a symlink at the checkpoint root or a weight manifest
-that differs from the shard bytes. At the pinned Tessera commit `bda603681`,
+that differs from the shard bytes. At the pinned Tessera commit `4313b26ba`,
 `tools/tessera_route_census.py` emits `checkpoint_identity` after the
 checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight

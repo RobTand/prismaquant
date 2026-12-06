@@ -387,7 +387,7 @@ TESSERA_SERVING_RUNTIME_CONTRACT_SHA256_PENDING = "PENDING_TESSERA_CONTRACT_SHA2
 #: activation_contract shared (v74). Native extension rows are unchanged.
 #: Contract v83 extends the Qwen4 rung ladders and records gfx1201 KL evidence.
 TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (
-    "bda6036811d605d48ae70387cc6b19a9158d113a"
+    "4313b26ba64b188c0c4d5dd30287507788f64b48"
 )
 TESSERA_SERVING_RUNTIME_PINNED_VERSION = "0.1.0"
 TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
@@ -401,7 +401,7 @@ TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
 #: which names the venv; ``tests/test_tessera_serving_code_identity.py``
 #: enforces that, because this module imports nothing from the package.
 TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT = (
-    "bda6036811d605d48ae70387cc6b19a9158d113a"
+    "4313b26ba64b188c0c4d5dd30287507788f64b48"
 )
 TESSERA_SERVING_RUNTIME_PINNED_SERVING_SOURCE_SHA256: str | None = None
 

@@ -41,7 +41,7 @@ because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
 ## Current v83 pin
 
-The producer and serving pin is `bda6036811d605d48ae70387cc6b19a9158d113a`.
+The producer and serving pin is `4313b26ba64b188c0c4d5dd30287507788f64b48`.
 Contract v83 uses lane schema v12. Its SHA-256 is `0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06`.
 
 Contract v82 adds 16 resident, eager cells on gfx1201. Eight have full-vocabulary KL evidence in v83.

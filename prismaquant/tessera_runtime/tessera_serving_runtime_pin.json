@@ -1,7 +1,7 @@
 {
   "schema": "prismaquant.tessera_serving_runtime_pin.v2",
   "repository": "https://github.com/RobTand/tessera.git",
-  "commit": "bda6036811d605d48ae70387cc6b19a9158d113a",
+  "commit": "4313b26ba64b188c0c4d5dd30287507788f64b48",
   "version": "0.1.0",
   "version_is_release": false,
   "contract_sha256": "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06",
