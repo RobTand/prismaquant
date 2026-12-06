@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal, InvalidOperation
@@ -515,6 +515,14 @@ def _trials(raw, evidence):
     return tuple(held_out)
 
 
+def _timing_capture(document, table, model):
+    rows = check.mapping(document, where="timing evidence").get(table, [])
+    matches = [r for r in _row_array(rows, table) if (r.get("operator"), r.get("phase")) == (model.operator, model.phase)
+               and _launch_pair(r.get("lane")) == model.lane and (table != "held_out" or r.get("kind") == model.kind)]
+    check.require(len(matches) == 1, f"missing or duplicate {table} capture")
+    return matches[0]
+
+
 def _residual(trial, predicted):
     lo, hi = trial.observed_interval_ticks
     check.require(predicted - trial.aa_band_ticks <= lo and hi <= predicted + trial.aa_band_ticks,
@@ -556,12 +564,8 @@ class FusedAdditiveModel:
 
     def verify_controls(self, evidence, scope):
         """Read absolute single-role measurements from the authenticated fit capture."""
-        rows = check.mapping(evidence, where="dense control evidence").get("dense_controls", [])
-        captures = [row for row in rows if (row["operator"], row["phase"]) == (self.operator, self.phase)]
-        check.require(len(captures) == 1, "missing or duplicate dense control capture")
-        capture, = captures
-        check.require(tuple(capture["role_order"]) == scope.operators[self.operator].role_order
-                      and _launch_pair(capture["lane"]) == self.lane, "dense control role order or lane differs")
+        capture = _timing_capture(evidence, "dense_controls", self)
+        check.require(tuple(capture["role_order"]) == scope.operators[self.operator].role_order, "dense control role order differs")
         observed = {}
         for row in _row_array(capture["observations"], "dense control observations"):
             q = _rungs(row["rungs"])
@@ -755,6 +759,20 @@ class RoutedClassAdditiveModel:
     class_overhead_ticks: Mapping[int, FusedControl]
     held_out: tuple[HeldOutTuple, ...]
     evidence: str
+
+    def verify_controls(self, evidence):
+        capture = _timing_capture(evidence, "routed_controls", self)
+        check.require((_tick_integer(capture["reference_ticks"]), _positive_coordinate(capture["reference_q256"], "reference rung"))
+                      == (self.reference_ticks, self.reference_q256), "routed reference measurement differs")
+        expected = {(group, q): self.reference_ticks + control.delta_ticks
+                    for group, controls in (("w13", self.w13_deltas), ("w2", self.w2_deltas),
+                                            ("class_count", self.class_overhead_ticks)) for q, control in controls.items()}
+        observed = {}
+        for row in _row_array(capture["observations"], "routed controls"):
+            key = row["group"], _positive_coordinate(row["coordinate"], "control coordinate")
+            check.require(key not in observed, "duplicate routed control")
+            observed[key] = _tick_integer(row["ticks"])
+        check.require(observed == expected, "routed control timings differ from measurements")
 
     def admits_classes(self, count: int) -> bool:
         if not self.class_count_bounds[0] <= count <= self.class_count_bounds[1]:
@@ -981,6 +999,26 @@ def _resident_inventory(raw, scope, basis, evidence):
     return tuple(rows)
 
 
+def _measured_tuple_table(raw, scope):
+    measured_tuples = {}
+    for row in _row_array(raw, "measured whole tuples"):
+        phase = _bound_label(row["phase"], scope.phases, "measured phase")
+        readers = []
+        for reader in _row_array(row["readers"], "measured readers"):
+            key = _bound_label(reader["operator"], scope.operators, "measured operator")
+            op = scope.operators[key]
+            module = _bound_label(reader["module"], op.modules, "measured module")
+            check.require(_rungs(reader["reference_rungs"]) == op.reference_rungs
+                          and _launch_pair(reader["lane"]) == op.launches[phase], "measured tuple differs from scope")
+            readers.append((key, module))
+        coordinate = phase, _distinct(readers, "measured reader")
+        ticks = _tick_integer(row["ticks"])
+        check.require(coordinate not in measured_tuples and ticks >= int(scope.phases[phase].single_token_decode),
+                      "duplicate or invalid whole-tuple timing")
+        measured_tuples[coordinate] = ticks
+    return measured_tuples
+
+
 @dataclass(frozen=True)
 class ComminglingReceipt:
     schema: str
@@ -993,6 +1031,13 @@ class ComminglingReceipt:
     fused_models: tuple[FusedAdditiveModel | RoutedClassAdditiveModel | RateBracketModel, ...]
     inventory_basis: str
     resident_inventory: tuple[ResidentInventoryRow, ...]
+
+    measured_tuples: Mapping[tuple[str, tuple[tuple[str, str], ...]], int] = field(default_factory=dict, metadata={"derived": True})
+
+    def whole_tuple_ticks(self, phase, readers):
+        key = phase, tuple(readers)
+        check.require(key in self.measured_tuples, f"{key}: missing measured whole-tuple timing")
+        return self.measured_tuples[key]
 
     @cached_property
     def timing_models(self):
@@ -1039,13 +1084,16 @@ class ComminglingReceipt:
         census = None
         specs = check.mapping(d["evidence"], where="evidence")
         models = parse_timing_models(d["fused_models"], scope, specs)
-        control_sources = {m.evidence for m in models if isinstance(m, FusedAdditiveModel)}
-        measurements = {}
+        fit_sources = {m.evidence for m in models if isinstance(m, (FusedAdditiveModel, RoutedClassAdditiveModel))}
+        trial_sources = {t.aa_evidence for m in models for t in m.held_out}
+        measurements, measured_tuples = {}, {}
         for name, spec in specs.items():
             check.string(name, where="evidence name")
             evidence[name], raw = EvidenceRef.read(spec, directory, evidence_root=evidence_root)
-            if name in control_sources:
+            if name in fit_sources or name in trial_sources:
                 measurements[name] = exact_receipt_json(raw)
+            if name == "measured_whole_tuple":
+                measured_tuples = _measured_tuple_table(exact_receipt_json(raw), scope)
             if name == "resident_tensors" and d["inventory_basis"] == "resident_tensors":
                 census = exact_receipt_json(raw)
         check.require(evidence, "receipt requires evidence")
@@ -1064,10 +1112,17 @@ class ComminglingReceipt:
         for model in models:
             if isinstance(model, FusedAdditiveModel):
                 model.verify_controls(measurements[model.evidence], scope)
+            elif isinstance(model, RoutedClassAdditiveModel):
+                model.verify_controls(measurements[model.evidence])
+            for name in {t.aa_evidence for t in model.held_out}:
+                capture = _timing_capture(measurements[name], "held_out", model)
+                observed = _trials(capture["trials"], specs)
+                expected = [t for t in model.held_out if t.aa_evidence == name]
+                check.require(Counter(observed) == Counter(expected), "held-out trials differ from measured evidence")
         return cls(d["schema"], scope, ticks_per_ms, evidence, _latency_rows(SiteRow, d["site_rows"], scope, evidence),
                    _latency_rows(BoundaryRow, d["boundary_rows"], scope, evidence, models),
                    _latency_rows(CheckpointRow, d["checkpoint_rows"], scope, evidence), models, d["inventory_basis"],
-                   inventory)
+                   inventory, MappingProxyType(measured_tuples))
 
 
 def load_commingling_penalties(path: Path, *, expected_sha256: str,

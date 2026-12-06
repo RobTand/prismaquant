@@ -152,7 +152,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
     from prismaquant.pact_campaign_report import file_ref as file_pin
     from tests.pact_mixed_fixtures import controls
-    from tests.pact_timing_fixtures import dense_control_capture
+    from tests.pact_timing_fixtures import dense_control_capture, routed_control_capture
     from tessera.serving.dispatch_spec import routed_class_launch_pair
 
     def put(name, value):
@@ -318,6 +318,13 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     out = tmp_path/"stage2"
     captured_controls = dense_control_capture(fmt(1024)+"/"+QKVZ, D, lane, QKVZ_UNITS,
         [([1024,1024],10_000_000), ([1088,1024],11_000_000), ([1024,1088],12_000_000)])
+    captured_controls["routed_controls"] = [routed_control_capture(fmt(768)+"/"+moe,D,routed_lane,768,100_000_000,[
+        ("w13",768,100_000_000),("w13",1024,103_000_000),("w2",768,100_000_000),("w2",1024,98_000_000),
+        ("class_count",1,100_000_000)])]
+    captured_controls["held_out"] = [dict(operator=key,phase=D,kind=kind,lane=pair,trials=[trial(pair,qs,n)]) for
+        key,kind,pair,qs,n in ((fmt(1024)+"/"+QKVZ,"lane_additive_fused_v1",lane,[1088,1088],13_000_000),
+        (fmt(1024)+"/"+head,"rate_bracket_v1",lane,[2560],106_000_000),
+        (fmt(768)+"/"+moe,"routed_class_additive_v1",routed_lane,[768,1024]*2,98_000_000))]
     fit = dict(required_fused_strata=["corner"], fused_evidence={"trials":put("fit-controls", captured_controls)})
     assemble_stage2(stage2 | fit | dict(fused_models=models), tmp_path, out)
     swapped = models[0] | {"role_deltas": models[0]["role_deltas"][::-1]}
@@ -327,6 +334,23 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         assemble_stage2(stage2 | extra, tmp_path, tmp_path/name)
     assert (tmp_path/"legacy/commingling_penalties.json").read_bytes() == (tmp_path/"explicit/commingling_penalties.json").read_bytes()
     rec = read_pin(out, codec_json(out/"receipt.pin.json"))
+    from copy import deepcopy
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    for i in range(3):
+        changed = deepcopy(rec)
+        changed["fused_models"][i]["held_out"][0]["aa_band_ticks"] += 1
+        with pytest.raises(ValueError, match="held-out trials differ"):
+            ComminglingReceipt.parse(changed, expected_scope=rec["scope"], directory=out)
+    changed = deepcopy(rec)
+    routed, = [m for m in changed["fused_models"] if m["kind"] == "routed_class_additive_v1"]
+    routed["w13_deltas"][1]["delta_ticks"] += 15
+    with pytest.raises(ValueError, match="routed control timings differ"):
+        ComminglingReceipt.parse(changed, expected_scope=rec["scope"], directory=out)
+    changed["fused_models"] = [m for m in rec["fused_models"] if m["kind"] == "rate_bracket_v1"]
+    changed["evidence"]["trials"] = write(out,"empty.json",codec.encoded({"dense_controls":[]}))
+    with pytest.raises(ValueError, match="missing or duplicate held_out"):
+        ComminglingReceipt.parse(changed, expected_scope=rec["scope"], directory=out)
+    assert codec_json(tmp_path/"explicit/scope.json")["runtime_image"] == QWEN4_IMAGE
     receipt_ref = dict(codec_json(out/"receipt.pin.json"), path=str(out/"commingling_penalties.json"))
     from prismaquant.pact_campaign_io import campaign_json
     from tools.pact_runtime_measure import capture_price_checks
@@ -426,6 +450,18 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     deployed_modules[QKVZ]["roles"][0]["blob_bytes"] += 1
     with pytest.raises(ValueError, match="modeled frame"):
         priced_frame_identities(prices, deployed_modules)
+
+
+def test_routed_w2_control_binds_even_when_held_out_uses_reference_w2(tmp_path):
+    from prismaquant.commingling_receipt import ComminglingReceipt
+
+    _, ref, _, _, _, _ = routed_case(tmp_path, BF, 2, True)
+    receipt = ref.read_json()
+    model, = receipt["fused_models"]
+    assert model["held_out"][0]["q"][1::2] == [768, 768]
+    model["w2_deltas"][1]["delta_ticks"] = 13
+    with pytest.raises(ValueError, match="routed control timings differ"):
+        ComminglingReceipt.parse(receipt, expected_scope=receipt["scope"], directory=tmp_path)
 
 
 @pytest.mark.parametrize("family,granularity,multi", [
@@ -645,6 +681,8 @@ def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path
     ref = raw["evidence"]["controls"]
     capture, = read_pin(tmp_path,ref)["dense_controls"]
     raw["evidence"]["controls"] = put("rank-controls", {"dense_controls":[capture,capture | {"operator":"rank1/"+model["operator"]}]})
+    trial_capture, = read_pin(tmp_path, raw["evidence"]["trials"])["held_out"]
+    raw["evidence"]["trials"] = put("rank-trials", {"held_out":[trial_capture,trial_capture | {"operator":"rank1/"+model["operator"]}]})
     fmts = list(losses[units[0]])
     block = BlockTopology(0,module,module,units,"input",module,candidate_formats=tuple((f.rsplit("_R",1)[1],f) for f in fmts))
     topo = ModelTopology((block,),(),fixed_resident=(0,0))
@@ -711,3 +749,123 @@ def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path
     prices["inputs"] = inputs | {"catalog":put("changed-catalog",dict(catalog=forged,plan_inputs=plan))}
     with pytest.raises(ValueError,match="catalog differs from Stage 2"):
         replay()
+
+
+def test_measured_only_tp_campaign_seals_synchronous_rank_time_and_producer_inputs(tmp_path):
+    import torch
+    from safetensors.torch import save
+    from tessera.fused_frame import frame_bytes
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    from prismaquant.pact_campaign_plan import assignment_tag
+    from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+    from prismaquant.pact_v2_binder import PinnedFile, decode_workload, solve_and_publish_v2
+    from tests.pact_v2_fixtures import BF16_LAUNCH, op_row
+    from tools.pact_runtime_measure import launch_agreement
+    from tools.pact_runtime_scales import operative_scales
+
+    def put(name, document):
+        return write(tmp_path, name, codec.encoded(document))
+
+    image = ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
+             "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a")
+    module = "model.layers.0.self_attn.kv_proj"
+    roles = ("k", "v")
+    members = [module.replace("kv_proj", role + "_proj") for role in roles]
+    formats = {q: f"{BF}_R{q}" for q in (1024, 1088)}
+    mixed = {module: dict(kind="dense_mixed", role_names=roles, measured_tuples=[[1088, 1024]])}
+    block = BlockTopology(0, module, module, tuple(members), module, module,
+                          candidate_formats=tuple((f, f) for f in formats.values()))
+    topology = put("topology", asdict(ModelTopology((block,), (), fixed_resident=(5, 5))))
+    plan = put("plan", dict(topology_sha256=topology["sha256"], tensor_parallel=2, stacks={}, fixed_members={},
+        expert_units={}, producer_modules={module:module}, mixed_specs=mixed, architectures=["Glm5NextForConditionalGeneration"],
+        format_entries={f:format_entry(f) for f in formats.values()}, source_keys={m:m+".weight" for m in members},
+        rank_shapes=dict.fromkeys(members,[256,256])))
+    cells, costs = {}, {m:{} for m in members}
+    for j, (q, fmt) in enumerate(formats.items()):
+        cells[fmt] = {}
+        for i, member in enumerate(members):
+            blob = bytes([i+j+1]) * (20+5*j)
+            ref = write(tmp_path, f"wire-{i}-{q}", blob)
+            sha = ref["sha256"]
+            costs[member][fmt] = dict(b2=1-j, shape=[512,256], wire_sha256=sha)
+            cells[fmt][member] = dict(rel_path=ref["path"], source_wire_sha256=sha, blob_sha256=sha,
+                                      blob_bytes=len(blob), rank_blob_bytes=[9,10])
+    catalog = put("catalog", dict(catalog=cells,plan_inputs=plan))
+    fit = write(tmp_path,"fit",save({"input_ids":torch.tensor([[2,3],[3,4]])}))
+    gate = write(tmp_path,"gate",save({"input_ids":torch.tensor([[5,6],[6,7]])}))
+    files = put("files",{"model.safetensors":"1"*64})
+    snapshot = installed_runtime_snapshot()
+    runtime = dict(tessera_commit=snapshot.require_exact_pin().commit, image_digest=image.split("@")[1],
+                   execution_mode="eager", decode_once="0", tp=2, flags={}, contract_sha256=snapshot.sha256, packages={})
+    protocol = dict(source_files_sha256=files["sha256"], split="fit", ids_sha256=fit["sha256"], routing_sha256=None,
+                    plan_inputs_sha256=plan["sha256"], phases={"decode":dict(windows=[0],context_length=1)}, reps=8)
+    launch = dict(kind="dense", state="served", reason=None, symbol=BF16_LAUNCH[0], decoder=BF16_LAUNCH[1],
+                  shape="M1:N512:K256", platform="sm_121", contract="bf16_unquantized", policy="TESSERA_BF16:resident")
+    header = frame_bytes(roles)
+    arms = {}
+    for arm, rungs, ms in (("lo",[1024,1024],10), ("hi",[1088,1088],13), ("pair",[1088,1024],7)):
+        frame_roles = []
+        for member, role, q in zip(members,roles,rungs,strict=True):
+            cell = cells[formats[q]][member]
+            frame_roles.append(dict(tensor=member+".weight", role=role, rows=512, cols=256, q256=q,
+                                    cached_blob_sha256=cell["blob_sha256"], blob_bytes=cell["blob_bytes"]))
+        size = header + sum(role["blob_bytes"] for role in frame_roles)
+        info = dict(family="TESSERA_BF16", roles=frame_roles, container_bytes=size)
+        manifest = put(arm+"-manifest", dict(modules={module:info}, totals={"on_disk_bytes":size}))
+        frames = [{module:{module+".wire_bytes":{"bytes":header+n}}} for n in (18,20)]
+        export = put(arm+"-export", dict(manifest_sha256=manifest["sha256"], plan_inputs_sha256=plan["sha256"],
+                                         source_files_sha256=files["sha256"], rank_frames=frames))
+        records = arms[arm] = dict(manifest=manifest, export_binding=export, census=[], trials=[])
+        for rank in range(2):
+            prefix = f"rank{rank}/" if rank else ""
+            key = prefix + assignment_tag([formats[q] for q in rungs]) + "/" + module
+            op = op_row(BF,module,members,rungs,rank=rank,alias=module) | dict(activation_contract="bf16_unquantized",
+                quantizer="bf16_unquantized", role_rows=[256,256], columns=256, launches={"decode":BF16_LAUNCH})
+            owned = [(key,module,"fixed.scale",3), (prefix+"stock","norm","norm",5)]
+            owned += [(key,module,f"tessera_native.roles.{i}.words",10+i+4*(q == 1088)) for i,q in enumerate(rungs)]
+            backings = [dict(rank=rank, backing=t, byte_count=n, owners=[dict(operator=k,module=m,tensor=t)])
+                        for k,m,t,n in owned]
+            census = put(f"{arm}-census-{rank}", dict(arm=arm, rank=rank, placement={"layout":"uniform"}, runtime=runtime,
+                operators={key:op}, backings=backings, native_extensions={"fixture.so":"b"*64}, fixed_modules=["norm"],
+                resident_cuda_bytes=sum(n for _,_,_,n in owned), wire_container_bytes={module:size},
+                rank_wire_bytes={module:header+18+2*rank}, rank_frames_sha256=codec.sha256(frames[rank]),
+                export_binding_sha256=export["sha256"], checkpoint_manifest_sha256=manifest["sha256"],
+                isolated_stream_prime_cycles=2000, measurement=protocol, launch_records={"decode":{module:launch}}))
+            records["census"].append(census)
+            elapsed = ms if rank else ms-1
+            draw = dict(isolated={module:elapsed}, right={}, left={}, joined={}, whole=elapsed)
+            records["trials"].append(put(f"{arm}-trials-{rank}",dict(census_sha256=census["sha256"], prime_cycles=2000,
+                measurement=protocol, rows=[dict(phase="decode",rep=i,order=[module],A=draw,B=draw) for i in range(8)])))
+
+    common = dict(plan_inputs=plan, topology=topology, catalog=catalog, image=image)
+    out = tmp_path/"stage2"
+    assemble_stage2(common | dict(arms=arms,fit_ids=fit,gate_ids=gate,source_files=files,
+                                  scope={"checkpoint_kind":"operator_fixture"}), tmp_path, out)
+    ref = codec_json(out/"receipt.pin.json")
+    receipt = read_pin(out, ref)
+    assert receipt["fused_models"] == [] and receipt["scope"]["runtime_image"] == image
+    assert receipt["evidence"]["producer_catalog"]["sha256"] == catalog["sha256"]
+    mix = assignment_tag([formats[1088],formats[1024]]) + "/" + module
+    parsed = ComminglingReceipt.parse(receipt, expected_scope=receipt["scope"], directory=out)
+    for key in (mix, "rank1/"+mix):
+        assert parsed.whole_tuple_ticks("decode",[(key,module)]) == 7_000_000
+
+    sensitivity = put("b2",dict(per_unit=costs, plan_inputs_sha256=plan["sha256"], weights_sha256="1"*64,
+        routing_traces_sha256=None, fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42,
+        seq_len=2, token_scope="fixture", probe_distribution="fixture", temperature=1, components=[]))
+    inputs = common | dict(scope=put("scope",receipt["scope"]), receipt=ref | {"path":str(out/ref["path"])},
+        runtime_contract=write(tmp_path,"contract",snapshot.raw), trial_evidence="trace", sensitivity=[sensitivity])
+    assemble_prices(inputs,tmp_path,tmp_path/"prices",launch_agreement,operative_scales)
+    schedule = codec_json(tmp_path/"prices/schedule.json")
+    option, = [o for o in schedule["blocks"][0] if o["time_source"] == "measured_whole_tuple"]
+    def solve(label):
+        menu = put(label,schedule)
+        return solve_and_publish_v2(receipt=PinnedFile(out/ref["path"],ref["sha256"]), expected_scope=receipt["scope"],
+            schedule=PinnedFile(tmp_path/menu["path"],menu["sha256"]), workload=decode_workload(),
+            caps=WorkloadCaps(None,None,None,None), objective="decode_ms", goal="frontier")
+    point, = [p for p in solve("original")["points"] if p["assignment"] == option["assignment"]]
+    assert point["workload_ticks"] == 7_000_000
+    option["phase_ms"]["decode"] = "1"
+    refused = solve("repinned")
+    assert refused["status"] == "coverage_error" and "whole-tuple timing differs" in refused["first_refusal"]

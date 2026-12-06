@@ -3,6 +3,8 @@ from dataclasses import asdict, replace
 from fractions import Fraction
 
 import pytest
+
+from tests.pact_timing_fixtures import held_out_capture, pin_measured_tuples, pin_timing_capture
 from tessera.fused_frame import pack_fused
 from tessera.metadata import FP8_T2, NVFP4_T2
 from tessera.serving.dispatch_spec import routed_class_launch_pair
@@ -84,6 +86,7 @@ def test_bracket_prices_high_bf16_and_checks_both_anchors(tmp_path):
         phase=D, lane=lane, covered_rungs=qs, anchor_lo_q256=qs[0], anchor_hi_q256=qs[-1], anchor_lo_ticks=100,
         anchor_hi_ticks=111, held_out=[trial(lane, [2560], 104)], evidence="trials")
     raw["fused_models"] = [row]
+    pin_timing_capture(tmp_path, raw, "trials", {"held_out":[held_out_capture(row)]})
     # BF16 native dense retains padded words, an L14 table, two scale arrays, run descriptors and column maps.
     def expected(q):
         return 512*256*(q//256)//8 + 32768 + 2*256*4 + 16 + 256*8
@@ -221,7 +224,8 @@ def test_measured_dense_tuple_uses_exact_census_and_whole_invocation(tmp_path):
     raw["scope"]["operators"][key] = dict(raw["scope"]["operators"][use.operator],reference_rungs=(1088,1024))
     for name,size in (("fixed.scale",3),("tessera_native.roles.0.words",14),("tessera_native.roles.1.words",11)):
         raw["resident_inventory"].append(backing(key,use.module,name,size))
-    receipt,_ = seal(tmp_path, raw)
+    pin_measured_tuples(tmp_path, raw, [(D,[key],7)])
+    receipt,ref = seal(tmp_path, raw)
     frames = {(use.module,BF+f"_R{q}"): n for q,n in [(1024,84),(1088,94)]}
     times = {(D,use.operator): 10, (D,"1088/"+use.module): 13}
     menu = compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=use.members,
@@ -236,7 +240,11 @@ def test_measured_dense_tuple_uses_exact_census_and_whole_invocation(tmp_path):
     kwargs = dict(candidate_formats=[(str(q),BF+f"_R{q}") for q in (1024,1088)], byte_scope="frames",
                   role_blob_bytes=blobs, mixed_specs={0:DenseMixedSpec(use.members, measured_tuples=((1088,1024),))})
     assert build_physical_schedule(*args, times | {(D,key):7}, **kwargs).schedule["blocks"][0][-1]["phase_ms"] == {D:"7"}
-    assert build_physical_schedule(*args, times | {(D,key):8}, **kwargs).schedule["blocks"][0][-1]["phase_ms"] == {D:"8"}
+    with pytest.raises(ValueError, match="whole-tuple timing differs"):
+        build_physical_schedule(*args, times | {(D,key):8}, **kwargs)
+    bad_time = replace(option, phase_ms={D:"1"})
+    replay = one_block(tmp_path, ref.read_json(), bad_time).run(caps=WorkloadCaps(None,None,None,None))
+    assert replay["status"] == "coverage_error" and "whole-tuple timing differs" in replay["first_refusal"]
     with pytest.raises(ValueError, match="whole-tuple timing"):
         build_physical_schedule(*args, times, **kwargs)
     raw["resident_inventory"][-1]["byte_count"] += 1
@@ -403,6 +411,7 @@ def test_mixed_tuple_survives_dominating_uniform_outside_menu(tmp_path):
     raw["scope"]["operators"][key] = dict(raw["scope"]["operators"][use.operator], reference_rungs=[1088,1024])
     for name, size in (("fixed.scale",3),("tessera_native.roles.0.words",14),("tessera_native.roles.1.words",11)):
         raw["resident_inventory"].append(backing(key,use.module,name,size))
+    pin_measured_tuples(tmp_path, raw, [(D,[key],11), (D,[use.operator],10)])
     receipt, _ = seal(tmp_path,raw)
     measured = compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=use.members,
                                            wire_bytes=frames,isolated_phase_ms=times | {(D,key):11},
@@ -572,6 +581,7 @@ def test_same_window_operator_binds_uniform_and_class_lane(tmp_path):
     _, multi_ref, uses, losses, blobs, _ = routed_case(tmp_path, BF, 2, True)
     wire = multi_ref.read_json()
     wire["fused_models"].extend(single_ref.read_json()["fused_models"])
+    wire["evidence"]["routed-1"] = single_ref.read_json()["evidence"]["routed-1"]
     receipt = ComminglingReceipt.parse(wire,expected_scope=wire["scope"],directory=tmp_path)
     use, = uses
     fmts = [(str(q),BF+f"_R{q}") for q in (768,1024)]
@@ -626,6 +636,8 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
     reordered = dict(raw)
     reordered["scope"] = dict(raw["scope"], operators=dict(raw["scope"]["operators"], **{
         key: dict(exact_op, role_order=["up", "gate"], reference_rungs=[1088, 1024])}))
+    reordered["evidence"] = dict(raw["evidence"])
+    pin_measured_tuples(tmp_path, reordered, [(D,[key],1),(D,[use.operator],10)])
     reordered_receipt, reordered_ref = seal(tmp_path, reordered)
     with pytest.raises(ValueError, match="exact capture timing"):
         build_physical_schedule(topo, reordered_receipt, tied, frames, times | {(D, key): 1}, **kwargs)
@@ -644,6 +656,8 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
         backing("canon/" + use.module, use.module, name, n)
         for name, n in (("fixed.scale", 3), ("tessera_native.roles.0.words", 10), ("tessera_native.roles.1.words", 15))
     ]
+    dup["evidence"] = dict(reordered["evidence"])
+    pin_measured_tuples(tmp_path, dup, [(D,[key],1),(D,[use.operator],10),(D,["canon/"+use.module],12)])
     dup_receipt, _ = seal(tmp_path, dup)
     with pytest.raises(ValueError, match="timing differs"):
         build_physical_schedule(topo, dup_receipt, tied, frames, times | {(D, key): 1, (D, "canon/" + use.module): 12},
@@ -701,6 +715,7 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
     }
     split_raw["resident_inventory"] = [backing("r0", "m0", "w", 10), backing("r1", "m1", "w", 11)]
     split_raw["fused_models"] = []
+    pin_measured_tuples(tmp_path, split_raw, [(D,["r0","r1"],1)])
     _, split_ref = seal(tmp_path, split_raw)
     split_opt = BlockOption(
         {"gate": BF + "_R1024", "up": BF + "_R1088"}, 0, 20, {D: "0"},
@@ -737,6 +752,8 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
         backing("r0", "model.layers.0.mlp.gate_proj", "w", 10),
         backing("r1", "model.layers.0.mlp.up_proj", "w", 11),
     ]
+    foreign_split_raw["evidence"] = dict(split_raw["evidence"])
+    pin_measured_tuples(tmp_path, foreign_split_raw, [(D,["r0","r1"],1)])
     _, foreign_split_ref = seal(tmp_path, foreign_split_raw)
     foreign_opt = BlockOption(
         {"model.layers.0.mlp.gate_proj": BF + "_R1024", "model.layers.0.mlp.up_proj": BF + "_R1088"}, 0, 20, {D: "1"},

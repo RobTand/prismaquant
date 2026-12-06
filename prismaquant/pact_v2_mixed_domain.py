@@ -481,7 +481,8 @@ def modeled_use(census: UniformCensuses, rungs, source, labels, use):
                          "missing census for measured whole tuple")
         total = verify_dense_mixed_resident_bytes(census, rungs, groups)
         coverage.require(total == sum(n for _,n,_ in census.rows[census.use.operator]), "mixed census differs from roles")
-        return total, {}
+        reader = (use.operator, use.module)
+        return total, {p: (census.receipt.whole_tuple_ticks(p, (reader,)), op.launches[p]) for p in labels}
     routed = source == "routed_class_additive_v1"
     coordinates = expert_profiles(op, rungs) if routed else rungs
     models = []
@@ -581,11 +582,9 @@ class _Menu:
                     target_qs = tuple(target_qs[i] for i in inv)
                 census = UniformCensuses(receipt, use)
             size, phases = modeled_use(census, target_qs, source, self.phases, use)
-            if measured is None:
-                coverage.require(phases.keys() == set(self.phases), "missing mixed phase")
-                times = tuple(phases[p][0] for p in self.phases)
-                coverage.require(ticks is None or times == ticks, "phase timing differs across ranks")
-                ticks = times
+            times = tuple(phases[p][0] for p in self.phases)
+            coverage.require(ticks is None or times == ticks, "whole-tuple timing differs from receipt")
+            ticks = times
             uses.append(use)
             resident[census.op.rank] = size
         for p, t in zip(self.phases, ticks, strict=True):
@@ -829,16 +828,9 @@ def _measured_ticks(censuses, tuples, times):
                 op = c.receipt.scope.operators[key]
                 coverage.require((op.columns, rows) == (c.op.columns, c.op.role_rows),
                                  "exact capture shape differs")
-                ticks = {}
-                for p in c.receipt.scope.phases:
-                    coverage.require((p, key) in times, f"missing measured whole-tuple timing for {p}/{key}")
-                    (n,), scale = exact_column((times[p, key],))
-                    t, remainder = divmod(n * c.receipt.ticks_per_ms, scale)
-                    min_ticks = 1 if c.receipt.scope.phases[p].single_token_decode else 0
-                    coverage.require(not remainder and t >= min_ticks,
-                                     f"{p}: isolated decode timing must be positive" if min_ticks and not remainder
-                                     else "whole-tuple measurement requires exact nonnegative ticks")
-                    ticks[p] = t
+                ticks = {p: c.receipt.whole_tuple_ticks(p, ((key, c.use.module),)) for p in c.receipt.scope.phases}
+                for p, t in ticks.items():
+                    c.verify_time(times, p, key, t, "measured whole-tuple")
                 coverage.require(result.setdefault(qs, ticks) == ticks,
                                  "whole-tuple timing differs across captures or ranks")
     return result

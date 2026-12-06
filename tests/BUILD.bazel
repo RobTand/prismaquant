@@ -34906,6 +34906,7 @@ pq_py_library(
         "//:prismaquant/pact_exact_v2",
         "//:prismaquant/pact_quality_resolver",
         "//:prismaquant/pact_v2_binder",
+        ":pact_timing_fixtures",
     ],
 )
 
@@ -35196,6 +35197,7 @@ pq_py_library(
         "//:tools/pact_runtime_measure",
         "//:tools/pact_runtime_prices",
         "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
         ":pact_mixed_fixtures",
         ":pact_timing_fixtures",
         ":pact_v2_fixtures",
@@ -37743,6 +37745,7 @@ pq_py_library(
         "//:prismaquant/pact_v2_mixed_domain",
         "//:prismaquant/pact_v2_schedule_builder",
         ":pact_mixed_fixtures",
+        ":pact_timing_fixtures",
         ":pact_v2_fixtures",
         ":tessera_producer_process",
         "@pq_pip//pytest",

@@ -325,6 +325,8 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
         launches[key] = dict(op.launches)
         source = option.time_source
         modeled = source in ("lane_additive_fused_v1", "routed_class_additive_v1", "rate_bracket_v1")
+        if source == "measured_whole_tuple":
+            coverage.require(not other_rungs, f"{key}: measured whole-tuple rungs differ")
         mixed = len(set(rungs)) > 1
         if receipt.inventory_basis == "resident_tensors" and (other_rungs or modeled or mixed):
             coverage.require((modeled or source == "measured_whole_tuple") and option.resident_bytes is not None
@@ -338,11 +340,10 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
                 raise CoverageError(f"{key}: {exc}") from exc
             verified[key, module] = total
             for i,p in enumerate(labels):
-                if p in phases:
-                    ticks, launches[key][p] = phases[p]
-                    coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
-                                     f"{p}: isolated decode timing must be positive")
-                    model_ticks[assignment].append((i, key, ticks))
+                ticks, launches[key][p] = phases[p]
+                coverage.require(not receipt.scope.phases[p].single_token_decode or ticks > 0,
+                                 f"{p}: isolated decode timing must be positive")
+                model_ticks[assignment].append((i, key, ticks))
         elif other_rungs or modeled:
             coverage.require(source not in ("routed_class_additive_v1", "rate_bracket_v1"), "model requires full census")
             for i, p in enumerate(labels):
@@ -366,6 +367,12 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
     for readers in input_groups.values():
         members = [m for b, _ in readers for m in b.members]
         coverage.require(sorted(members) == sorted(option.assignment), "operator expansion must cover each member once per rank")
+        if option.time_source == "measured_whole_tuple":
+            owners = tuple((b.operator, b.module) for b, _ in readers)
+            for p in labels:
+                ticks = receipt.measured_tuples.get((p, owners))
+                coverage.require(ticks == Fraction(option.phase_ms[p]) * receipt.ticks_per_ms,
+                                 f"{p}/{owners}: measured whole-tuple timing differs from receipt")
         traces.add(tuple((launches[readers[0][0].operator][p], launches[readers[-1][0].operator][p]) for p in labels))
     coverage.require(len(traces) == 1, "rank traces have different boundary launches")
     entry, exit_classes = zip(*traces.pop())

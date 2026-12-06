@@ -330,6 +330,10 @@ def test_signed_site_residual_and_hold_for_fused_and_split_readers(tmp_path, fus
     assert refused["status"] == "coverage_error" and refused["points"] == []
     assert f"{D} site" in refused["first_refusal"] and "hold" in refused["first_refusal"]
     measured = replace(option, time_source="measured_whole_tuple", sites={}, phase_ms={D: Fraction(999_943, 3_000_000)})
+    from tests.pact_timing_fixtures import pin_measured_tuples
+    wire["ticks_per_ms"] = 3_000_000
+    wire["checkpoint_rows"][0]["price"] = price(33)
+    pin_measured_tuples(tmp_path,wire,[(D,[u.operator for u in operators],999_943)])
     whole = best(case.run(caps=cap, schedule=replace(case.schedule, blocks=((measured,),))))
     assert whole["phase_ticks"] == point["phase_ticks"] and whole["breakdown"]["blocks"][0]["site_ticks"] == [{}]
 

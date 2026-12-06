@@ -187,6 +187,10 @@ def build_menu_case(tmp_path):
         extensions += result.attempted_extensions
         fused.extend(BlockOption.from_fused(c, phases=tuple(PHASES), loss_scale=scale, ticks_per_ms=ms_scale,
                      operators=uses[c.assignment], scratch_peak=(0,), activation_peak=(0,)) for c in result.tuples)
+    from tests.pact_timing_fixtures import pin_measured_tuples
+    pin_measured_tuples(tmp_path, wire, [(p,[key],int(Fraction(ms)*wire["ticks_per_ms"]))
+                        for key,op in wire["scope"]["operators"].items() if op["modules"] == ["attn.qk"]
+                        for p,ms in zip(PHASES,TIMES[op["family"]],strict=True)])
     families = tuple(TIMES)
     edge = TraceEdge("attn.qk->attn.out", 0, 1)
     for p in PHASES:

@@ -114,6 +114,13 @@ def routed_case(root, family, experts, multiclass, *, lfm=False):
         covered_w2_rungs=qs, class_count_bounds=bounds, routing_histogram=hist, w13_deltas=controls(lane,[(768,0),(1024,3)]),
         w2_deltas=controls(lane,[(768,0),(1024,-2)]), class_overhead_ticks=controls(lane, [(bounds[0], 5 if multiclass else 0)]),
         held_out=[trial(lane,[q for pair in pairs for q in pair],100+delta+(5 if multiclass else 0))], evidence="trials")]
+    from tests.pact_timing_fixtures import held_out_capture, pin_timing_capture, routed_control_capture
+    capture = routed_control_capture(uses[0].operator,D,lane,768,100, [
+        ("w13",768,100),("w13",1024,103),("w2",768,100),("w2",1024,98),("class_count",bounds[0],105 if multiclass else 100)])
+    model = raw["fused_models"][0]
+    label = "routed-"+str(bounds[0])
+    model["evidence"] = model["held_out"][0]["aa_evidence"] = label
+    pin_timing_capture(root, raw, label, dict(routed_controls=[capture], held_out=[held_out_capture(model)]))
     def size(profiles):
         return routed_size(family, profiles)
     raw["resident_inventory"] = [backing(f"{q}/{module}",module,"stack",size([(q,q)]*experts)) for q in qs]

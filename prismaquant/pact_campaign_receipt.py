@@ -1,5 +1,6 @@
 """Assemble the signed boundary and checkpoint prices measured by Stage 2."""
 from collections import Counter, defaultdict
+from fractions import Fraction
 from functools import lru_cache
 from math import ceil, isfinite, sqrt
 from operator import itemgetter
@@ -145,6 +146,25 @@ def check_source_spans(populations, spans):
             other = "gate" if split == "fit" else "fit"
             require(start >= ends[other], "fit and gate source token spans overlap")
             ends[split] = max(ends[split], end)
+
+
+def _whole_tuple_observations(censuses, synchronous, operators, ticks_per_ms):
+    samples = defaultdict(list)
+    for rank_censuses in censuses.values():
+        for census in rank_censuses:
+            if census["placement"]["layout"] == "alternating":
+                continue
+            for phase, times in synchronous[census["arm"]].items():
+                for key, op in census["operators"].items():
+                    module, = op["modules"]
+                    if module in times:
+                        samples[phase, key, module].append(Fraction(str(times[module])))
+    rows = []
+    for (phase, key, module), times in sorted(samples.items()):
+        op = operators[key]
+        reader = dict(operator=key, module=module, lane=op["launches"][phase], reference_rungs=op["reference_rungs"])
+        rows.append(dict(phase=phase, readers=[reader], ticks=round(mean(times) * ticks_per_ms)))
+    return rows
 
 
 def assemble_stage2(spec, base, output):
@@ -323,8 +343,10 @@ def assemble_stage2(spec, base, output):
         execution_mode=runtime["execution_mode"],tessera_serve_mode="resident",tessera_e4m3_decode_once=runtime["decode_once"],
         forward_compiled=False,profile_sha256=spec["plan_inputs"]["sha256"],protocol_sha256=evidence["protocol"]["sha256"],
         routing_trace_sha256=evidence.get("routing_traces",{}).get("sha256"),required_fused_strata=spec.get("required_fused_strata", spec["scope"].get("required_fused_strata", [])))
-    if spec.get("fused_models") and "image" in spec:
-        measured["runtime_image"] = spec["image"]
+    image = spec.get("runtime_image", spec.get("image"))
+    if image is not None:
+        require(spec.get("image", image) == image, "different requested runtime image")
+        measured["runtime_image"] = image
     expected = spec["scope"]
     if "serving_source_sha256" in runtime:
         measured["serving_source_sha256"] = runtime["serving_source_sha256"]
@@ -337,7 +359,7 @@ def assemble_stage2(spec, base, output):
     parsed=ComminglingScope.parse(scope)
     _, _, contract, image = require_campaign_runtime(
         parsed.tessera_commit, parsed.contract_sha256, parsed.serving_source_sha256,
-        parsed.runtime_image_digest, image=spec.get("image"))
+        parsed.runtime_image_digest, image=parsed.runtime_image)
     require_plan_serving_image(plan, image, contract=contract)
     evidence["resident_tensors"]=write(output,"backings.json",codec.encoded(dict(scope_sha256=parsed.digest(),
                                      modules={k:v["modules"] for k,v in operators.items()},backings=backings)))
@@ -345,16 +367,25 @@ def assemble_stage2(spec, base, output):
         return [tuple(map(mean,zip(*values,strict=True))) for values in zip(*cases,strict=True)]
     boundary_rows = [dict(phase=ph,edge=edge,left=left,right=right,observation=dict(**paired_observation(pooled(v)),
                      evidence="protocol",aa_evidence="protocol")) for (ph,edge,left,right),v in boundaries.items()]
-    if parsed.tensor_parallel > 1 and spec.get("fused_models"):
+    mixed_specs = spec.get("mixed_specs", plan.get("mixed_specs", {}))
+    mixed_capture = any(len(set(op["reference_rungs"])) > 1 for op in operators.values())
+    ticks_per_ms = 1_000_000
+    if mixed_specs or mixed_capture:
+        rows = _whole_tuple_observations(censuses, synchronous, operators, ticks_per_ms)
+        evidence["measured_whole_tuple"] = write(output, "measured-tuples.json", codec.encoded(rows))
+    require(parsed.tensor_parallel == 1 or not (mixed_specs or mixed_capture or spec.get("fused_models"))
+            or "catalog" in spec, "mixed TP prices require the producer catalog")
+    if "catalog" in spec:
         catalog = campaign_json(copy("producer_catalog", spec["catalog"]))
         require(catalog["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"],
                 "producer catalog belongs to a different plan")
     models = spec.get("fused_models", [])
     require(isinstance(models, list) and (models or not parsed.required_fused_strata), "missing fused timing models")
     for key, ref in spec.get("fused_evidence", {}).items():
-        require(key not in evidence and key == campaign_label(key), "duplicate fused model evidence")
+        require(key not in evidence and key not in ("measured_whole_tuple", "producer_catalog")
+                and key == campaign_label(key), "duplicate fused model evidence")
         copy(key, ref)
-    args=dict(fused_models=models, scope=scope,ticks_per_ms=1_000_000,evidence=evidence,inventory_basis="resident_tensors",
+    args=dict(fused_models=models, scope=scope,ticks_per_ms=ticks_per_ms,evidence=evidence,inventory_basis="resident_tensors",
               resident_inventory=[dict(b,evidence="resident_tensors") for b in backings],boundary_rows=boundary_rows)
     frozen=assemble_commingling_receipt(**args).receipt["boundary_rows"]
     costs={(v["phase"],v["edge"],tuple(v["left"]),tuple(v["right"])):v["price"]["admitted_ticks"] for v in frozen}
