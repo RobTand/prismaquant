@@ -26411,7 +26411,7 @@ The untied output head follows the decoder layers. Each MoE shard keeps its own 
 A bundle verifies its checkpoint and fit capture once. Stage 1 reads each original shard receipt through the bundle pin.
 The producer loads one stacked expert tensor at a time. It prepares each unit's scale planes and input identities together.
 Within each chunk, Tessera encodes roles with the same shape and LDL schedule at one format.
-One background writer checks and writes the role blobs. It accepts up to 32 outstanding writes and 256 MiB of blobs.
+The shared I/O engine checks and writes the role blobs. Each shard allows up to 32 outstanding writes and 256 MiB of blobs.
 A larger blob runs alone. The producer waits for all writes before it publishes the shard catalog.
 CPU Flux run `f6nE6Njt6X9` compared three formats against the serial encoder at `6695eaf0a`.
 Across three formats, the dense fixture used six calls for nine role encodes. The routed fixture used twelve calls for eighteen role encodes.

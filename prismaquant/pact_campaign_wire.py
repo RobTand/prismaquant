@@ -1,12 +1,13 @@
 """Build a bounded wire shard in the serving producer and read it in the HF capture image."""
-from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager
 from itertools import batched, groupby
 from pathlib import Path
 
 from .activation_operators import grid_activation_contract, requires_input_global_scale
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from .io_engine import ENGINE
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
 from .pact_campaign_plan import output_head_tensor, producer_blocks
 from .pact_campaign_io import qualified_image, role_digest, wire_roles
@@ -221,28 +222,35 @@ def _write_role(output, filename, blob, identity):
 
 @contextmanager
 def _wire_writer(output, results):
-    pending = deque()
+    pending = {}
     queued_bytes = 0
-    with ThreadPoolExecutor(max_workers=1) as writer:
-        def collect():
-            nonlocal queued_bytes
-            key, rank_role, size, future = pending.popleft()
-            results[key] = rank_role, future.result()
-            queued_bytes -= size
-        def submit(key, rank_role, filename, blob, identity):
-            nonlocal queued_bytes
-            size = len(blob)
-            while pending and (len(pending) >= 32 or queued_bytes + size > (256 << 20) or pending[0][-1].done()):
-                collect()
-            pending.append((key, rank_role, size, writer.submit(_write_role, output, filename, blob, identity)))
-            queued_bytes += size
-        try:
-            yield submit
-            while pending:
-                collect()
-        finally:
-            for _, _, _, future in pending:
-                future.cancel()
+
+    def collect(*, block):
+        nonlocal queued_bytes
+        if block:
+            wait(pending, return_when=FIRST_COMPLETED)
+        for future in tuple(pending):
+            if future.done():
+                key, rank_role, size = pending.pop(future)
+                results[key] = rank_role, future.result()
+                queued_bytes -= size
+
+    def submit(key, rank_role, filename, blob, identity):
+        nonlocal queued_bytes
+        size = len(blob)
+        collect(block=False)
+        while pending and (len(pending) >= 32 or queued_bytes + size > (256 << 20)):
+            collect(block=True)
+        future = ENGINE.submit(_write_role, output, filename, blob, identity)
+        pending[future] = key, rank_role, size
+        queued_bytes += size
+
+    try:
+        yield submit
+        while pending:
+            collect(block=True)
+    finally:
+        wait([future for future in pending if not future.cancel()])
 
 
 def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation, *, checkpoint=None):

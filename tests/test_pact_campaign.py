@@ -4605,6 +4605,38 @@ def test_wire_shard_write_fails_before_receipts(wire_campaign, tmp_path, monkeyp
     assert not (out / "wire-shard.json").exists() and not (out / "wire-shard.pin.json").exists()
 
 
+def test_wire_writer_cancels_queued_writes_and_waits_for_running_write(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from threading import Event
+    from prismaquant import pact_campaign_wire as wire
+
+    started, release = Event(), Event()
+    def write_role(path, name, blob, identity):
+        started.set()
+        assert release.wait(30)
+        write(path, name, blob)
+        raise OSError("secondary write failure")
+
+    def finish_running(futures, **kwargs):
+        release.set()
+        return wait(futures, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=1) as engine:
+        monkeypatch.setattr(wire, "ENGINE", engine)
+        monkeypatch.setattr(wire, "_write_role", write_role)
+        monkeypatch.setattr(wire, "wait", finish_running)
+        try:
+            with pytest.raises(ValueError, match="encoding failed"), wire._wire_writer(tmp_path, {}) as submit:
+                submit(0, {}, "active.tessera", b"active", {})
+                assert started.wait(30)
+                submit(1, {}, "queued.tessera", b"queued", {})
+                raise ValueError("encoding failed")
+            assert (tmp_path / "active.tessera").read_bytes() == b"active"
+        finally:
+            release.set()
+    assert not (tmp_path / "queued.tessera").exists()
+
+
 def test_wire_layer_bundle_matches_single_jobs(wire_campaign, campaign_checkout, tmp_path, monkeypatch):
     from prismaquant import pact_campaign_wire as wire
     from prismaquant.campaign_container_spec import validate_container, validate_pact_mounts
