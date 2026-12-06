@@ -2433,6 +2433,7 @@ def test_promotion_checks_the_measured_workload_even_with_kl_dispatches(change):
 
 
 def test_mixed_b2_uses_only_the_static_candidate_maximum():
+    from prismaquant.joint_served_activation import FORMAT_MAXIMA_KEY
     from tests.priced_model_screen import bind_priced_model_screen
 
     class Teacher(torch.nn.Module):
@@ -2460,6 +2461,11 @@ def test_mixed_b2_uses_only_the_static_candidate_maximum():
     assert mixed["proj", bf16] == 0.
     assert mixed["proj", dynamic] == reference["proj", dynamic] > 0.
     assert mixed["proj", static] > 0.
+    other = "TESSERA_E2M1_K2_R768"
+    maxima = {FORMAT_MAXIMA_KEY: {static: {"proj": 2.}, other: {"proj": 5.}}}
+    scoped = prices([static, other], maxima)
+    assert scoped == prices([static], {"proj": 2.}) | prices([other], {"proj": 5.})
+    assert scoped["proj", static] != scoped["proj", other]
 
 
 def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
@@ -2509,6 +2515,23 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     assert values == pytest.approx(reference, rel=1e-5) and counts == {"p": 1}
     assert [call.args[1].name for call in calls.call_args_list] == [formats[i] for i in (1, 3, 4)]
     assert Counter(matmuls) == {3: 12, 2: 4}  # One W and three distinct A products per tile.
+
+
+def test_b2_tiles_reduce_weight_and_activation_separately_in_fp32(monkeypatch):
+    from prismaquant import pact_campaign_probe as probe, perturbed_x_cache
+
+    monkeypatch.setattr(probe, "STAGE1_TILE_ELEMENTS", 1)
+    monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", lambda x, *args, **kw: torch.zeros_like(x))
+    rows = torch.ones(1, 1)
+    grad = torch.tensor([[2**24, 1]], dtype=torch.float32)
+    def score(source, rendered, key):
+        return probe._projection_scores("p", torch.tensor(source).float().view(2, 1), grad, rows, rows,
+            {("p", "fmt"): torch.tensor(rendered).float().view(2, 1)},
+            {key: (SimpleNamespace(static_activation_contract=None), ["fmt"])}, {})["fmt"]
+    weight = score([0, 0], [1, 1], None)
+    assert weight.dtype == torch.float32 and weight.item() == 2**24
+    # W rounds to 2**24. A is -2**24. Combining W+A within each tile would leave 1.
+    assert score([0, -1], [1, 0], "dynamic").item() == 0
 
 
 @pytest.mark.parametrize("case", ["static-unavailable", "static-registered", "dynamic"])
@@ -3707,11 +3730,13 @@ def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers, count):
     peaks = []
     for wave in waves:
         requests.clear()
-        reserve_stage1_wave(SimpleNamespace(check=check), wave, spaces)
+        assert reserve_stage1_wave(check, wave, spaces)
         peaks.append((max(device for _, device in requests), max(cpu+device for cpu,device in requests)))
     print(f"Qwen4 v83 layers={layers} (device, physical) wave bytes={peaks}")
     if not layers:
         assert 25*gib < peaks[0][0] <= peaks[0][1] < 28*gib
+    if layers == 1:
+        assert all(physical < budget - 3*gib for _, physical in peaks)
     assert all(device <= budget and physical <= budget for device, physical in peaks)
 
 
@@ -3983,7 +4008,8 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
 
 
-def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bundle):
+@pytest.mark.parametrize("retained", [False, True])
+def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bundle, retained):
     from prismaquant import memory_management as memory, pact_campaign_probe as probe
     from prismaquant import pact_campaign_wire as wire, pact_campaign_workspace as workspace
     from prismaquant.pact_campaign_jobs import join_stage1
@@ -3993,6 +4019,7 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
     out = tmp_path / "bundle"
     joined = tmp_path / "join"
     waves, renders, releases, spaces = [], [], [], []
+    decoded = Counter()
     plan, decode, space = workspace.stage1_waves, wire.scored_wires, workspace.stage1_space
 
     def record_space(*args, **kwargs):
@@ -4002,11 +4029,12 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
 
     def record_waves(*args):
         result = plan(*args)
-        waves.append(len(result))
+        waves.append([len(wave) for wave in result])
         return result
 
     def observe(*args):
         result = decode(*args)
+        decoded.update(result[0].keys())
         renders.extend(weakref(t) for t in result[0].values())
         return result
 
@@ -4028,17 +4056,33 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         return {p.relative_to(tmp_path): p.read_bytes() for root in (out, joined) for p in root.rglob("*.json")}
 
     expected = documents()
-    assert waves == [1]
+    assert waves == [[16]]
+    expected_decodes = decoded.copy()
+    decoded.clear()
     out.rename(tmp_path / "control")
     joined.rename(tmp_path / "control-join")
     renders.clear()
     releases.clear()
     run.forwards.clear()
     budget = max(s.renders + max(s.decode, s.score) for s in spaces)
-    monkeypatch.setattr(probe, "campaign_capture_guard", lambda _: run.guard(budget))
+    if retained:
+        mib = 1 << 20
+        budget = 9 * mib
+        monkeypatch.setattr(workspace, "stage1_space", lambda *args, graph_bytes, **kw:
+                            workspace.Stage1Space(mib, score=mib if graph_bytes else 0))
+        # The first release retires the fixed wire. The second leaves 2 MiB of CUDA state.
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 2 * mib if len(releases) >= 2 else 0)
+    guard = run.guard(budget)
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda _: guard)
     assert documents() == expected
-    assert waves[1] >= 2 and len(run.forwards) == 2 * waves[1]
-    assert len(releases) == waves[1]  # The fixed decode also retires before the first scored wave.
+    assert decoded == expected_decodes and set(decoded.values()) == {1}
+    assert guard.failure is None
+    if retained:
+        assert waves[1:] == [[8, 8], [4, 4]]
+        assert len(releases) == 3
+    else:
+        assert len(waves) == 2 and len(releases) == len(waves[1]) >= 2
+    assert len(run.forwards) == 2 * len(releases)
 
 
 def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):

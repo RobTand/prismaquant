@@ -1,7 +1,7 @@
 """Price native teacher projections against the exact Tessera wires they export."""
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -95,9 +95,7 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima):
             dx[key] = qx.reshape_as(rows).float() - rows
             del qx
     step = max(1, STAGE1_TILE_ELEMENTS // weight.shape[1])
-    # Preserve the original FP32 reduction for weights that fit in a single tile.
-    dtype = torch.float64 if weight.shape[0] > step else torch.float32
-    scores = {}
+    w_sum, a_sum = {}, {}
     for start in range(0, weight.shape[0], step):
         tile = slice(start, start + step)
         grad = g[:, tile].T
@@ -108,36 +106,40 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima):
             for fmt in formats:
                 rendered = renders[name, fmt][tile].float()
                 dw = (rendered - source).to(weight.dtype).float()
-                z = (gw * dw).sum(dtype=dtype)
+                w_sum[fmt] = w_sum.get(fmt, 0) + (gw * dw).sum(dtype=torch.float32)
                 if ga is not None:
-                    z = z + (ga * rendered).sum(dtype=dtype)
-                scores[fmt] = scores.get(fmt, 0) + z
+                    a_sum[fmt] = a_sum.get(fmt, 0) + (ga * rendered).sum(dtype=torch.float32)
                 del rendered, dw
             del ga
-    return scores
+    return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
 
 def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed, unrouted=frozenset()):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe."""
     import torch
     from .format_registry import get_format
+    from .joint_served_activation import FORMAT_MAXIMA_KEY, format_activation_maxima
     from .kl_fisher import fisher_probe_scalar
+    from .perturbed_x_cache import _activation_max_abs_lookup
 
     menus = formats if isinstance(formats, dict) else dict.fromkeys((name for name, _ in renders), formats)
     menus = {name: tuple(dict.fromkeys(menu)) for name, menu in menus.items()}
     specs = {fmt: get_format(fmt) for fmt in dict.fromkeys(fmt for menu in menus.values() for fmt in menu)}
     require(unrouted.isdisjoint(dense), "dense owner marked unrouted")
-    contracts = {}
-    for menu in set(menus.values()):
+    @cache
+    def contract_groups(menu, owner):
         groups = {}
         for fmt in menu:
             spec = specs[fmt]
-            # Maxima are scoped to this owner. Explicit operators own their QDQ;
-            # legacy registry rows also need the actual callable and static scale policy.
+            maximum = (_activation_max_abs_lookup(format_activation_maxima(maxima, spec), owner)
+                       if owner is not None and spec.static_activation_contract else None)
             key = (spec.activation_contract or spec.activation_quantize_dequantize, spec.act_bits,
-                   spec.act_group_size, spec.static_activation_contract) if spec.act_quant_changes_input else None
+                   spec.act_group_size, spec.static_activation_contract, maximum) if spec.act_quant_changes_input else None
             groups.setdefault(key, (spec, []))[1].append(fmt)
-        contracts[menu] = groups
+        return groups
+    # Without format overrides, every static format for an owner uses the same maximum.
+    scoped = (maxima or {}).get(FORMAT_MAXIMA_KEY)
+    contracts = {name: contract_groups(menu, name if scoped else None) for name, menu in menus.items()}
     totals, seen = {}, {}
     captured = []
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
@@ -159,7 +161,7 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
                 active[name] = g.any() | active.get(name, False)
                 if not menus[name]:
                     continue
-                scores = _projection_scores(name, w, g, x, rows, renders, contracts[menus[name]], maxima)
+                scores = _projection_scores(name, w, g, x, rows, renders, contracts[name], maxima)
                 for fmt, z in scores.items():
                     key = name, fmt
                     totals[key] = totals.get(key, 0) + z.double().square() / (2 * probes)
@@ -512,8 +514,6 @@ def stage1(spec, base, output, *, device="cuda"):
     waves = stage1_waves(spaces, guard) if spaces else []
     for request in fixed_work.values():
         request.check(guard.check)
-    for wave in waves:
-        reserve_stage1_wave(guard, wave, spaces)
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
     identities = [{} for _ in rosters]
@@ -529,9 +529,12 @@ def stage1(spec, base, output, *, device="cuda"):
     if fixed_work and waves:
         release_streamed_anchor_allocator_cache(fit.device)
     result, seen = {}, None
-    for index, wave in enumerate(waves):
-        if index or fixed_work:
-            reserve_stage1_wave(guard, wave, spaces)
+    while waves:
+        if not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces):
+            remaining = {key: spaces[key] for wave in waves for key in wave}
+            waves = stage1_waves(remaining, guard)
+        wave = waves.pop(0)
+        reserve_stage1_wave(guard.check, wave, spaces)
         renders = {}
         formats_by_shard = defaultdict(list)
         for i, fmt in wave:
@@ -545,7 +548,7 @@ def stage1(spec, base, output, *, device="cuda"):
         seen = counts
         result.update(scores)
         del renders
-        if index + 1 < len(waves):
+        if waves:
             release_streamed_anchor_allocator_cache(fit.device)
     bundled = "shards" in spec
     refs = []

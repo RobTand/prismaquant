@@ -92,20 +92,32 @@ def stage1_waves(spaces, guard):
             return stage1_waves(spaces, guard)  # A reclaimer made room. Read it again.
         groups[item.renders, deadline, score_limit].append(key)
     groups = sorted(groups.items(), key=lambda pair: (pair[0][1], -pair[0][0], pair[0][2]))
-    bins, loads = [], []
-    for (size, deadline, limit), keys in groups:
-        for key in keys:
-            for i, (resident, ceiling) in enumerate(loads):
-                if resident + size <= min(ceiling, limit, deadline):
-                    loads[i] = resident + size, min(ceiling, limit)
-                    bins[i].append(key)
-                    break
-            else:
-                bins.append([key])
-                loads.append((size, limit))
+    def greedy(count=0):
+        bins = [[] for _ in range(count)]
+        loads = [(0, max_payload)] * count
+        for (size, deadline, limit), keys in groups:
+            for key in keys:
+                order = range(len(loads))
+                if count:
+                    order = sorted(order, key=lambda i: loads[i][0])
+                for i in order:
+                    resident, ceiling = loads[i]
+                    if resident + size <= min(ceiling, limit, deadline):
+                        loads[i] = resident + size, min(ceiling, limit)
+                        bins[i].append(key)
+                        break
+                else:
+                    if count:
+                        return None
+                    bins.append([key])
+                    loads.append((size, limit))
+        return bins
 
     # Volume proves optimality when first-fit reaches the lower bound.
     # Otherwise search smaller bin counts, grouping equal requests and bin states.
+    bins = greedy()
+    if len(bins) == 1:
+        return bins
     for count in range(max(2, (total + max_payload - 1) // max_payload), len(bins)):
         trial = [[] for _ in range(count)]
         loads = [(0, max_payload)] * count
@@ -138,11 +150,14 @@ def stage1_waves(spaces, guard):
             return False
 
         if place(0, len(groups[0][1]), 0):
-            return trial
-    return bins
+            bins = trial
+            break
+    # Distribute renders across the minimum number of waves to leave headroom
+    # for allocator state retained after each decode. Keep a known feasible packing.
+    return greedy(len(bins)) or bins
 
 
-def reserve_stage1_wave(guard, wave, spaces):
+def reserve_stage1_wave(check, wave, spaces):
     # A later decode with larger host and device requests covers both checks.
     requests = []
     resident = score = 0
@@ -155,5 +170,7 @@ def reserve_stage1_wave(guard, wave, spaces):
     peak = -1
     for host, device in sorted(requests, reverse=True):
         if device > peak:
-            reserve_allocation(guard.check, "Stage 1 renders and workspace", cpu_bytes=host, device_bytes=device)
+            if not reserve_allocation(check, "Stage 1 renders and workspace", cpu_bytes=host, device_bytes=device):
+                return False
             peak = device
+    return True
