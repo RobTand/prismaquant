@@ -463,6 +463,16 @@ class CaptureMemoryGuard:
             return self.cpu_cap_bytes + self.device_bytes
         return self.cap_bytes
 
+    def reservation_probe(self):
+        """Check candidate allocations against one reading without committing a reservation."""
+        observed = self._observe()
+
+        def fits(label, *, reserve_bytes=0, reserve_device_bytes=0):
+            return not self.failure and max(self._deficits(observed, reserve_bytes, reserve_device_bytes).values()) <= 0
+
+        fits.separates_cpu_and_device_reservations = self.separate_reservations
+        return fits
+
     def _check(self, label, *, reserve_bytes=0, reserve_device_bytes=0):
         """Refuse the moment either budget or the host floor is exceeded.
 

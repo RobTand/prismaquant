@@ -1877,6 +1877,8 @@ def test_zero_cotangent_and_exact_render_have_different_evidence():
             {("ple",fmt):model.proj.weight}, [fmt], {}, 2, 5774)
     assert measure_b2(*args)[0] == {("ple",fmt):0.}
     assert measure_b2(*args[:7], {"ple":0.125}, *args[8:])[0] == {("ple",fmt):0.}
+    with pytest.raises(ValueError, match="dense owner marked unrouted"):
+        measure_b2(*args, unrouted=frozenset({"ple"}))
     model.factor = 0.
     with pytest.raises(ValueError, match="nonzero cotangent"):
         measure_b2(*args)
@@ -1942,9 +1944,14 @@ def test_packed_cotangent_is_checked_after_splitting():
     model = Teacher()
     ids, weights = torch.zeros(2,1,dtype=torch.long), torch.ones(2,1)
     fmt = "TESSERA_BF16_K1_R1024"
+    args = (model, torch.tensor([[0,1]]), {}, (model.experts, {"gate_up":{0:("gate","up")}}),
+            lambda _: (ids,weights), {(n,fmt):torch.eye(3) for n in ("gate","up")}, [fmt], {}, 2, 5774)
     with pytest.raises(ValueError, match="nonzero cotangent.*up"):
-        measure_b2(model, torch.tensor([[0,1]]), {}, (model.experts, {"gate_up":{0:("gate","up")}}),
-                   lambda _: (ids,weights), {(n,fmt):torch.eye(3) for n in ("gate","up")}, [fmt], {}, 2, 5774)
+        measure_b2(*args)
+    with pytest.raises(ValueError, match="trace-unrouted owner received a gradient"):
+        measure_b2(*args, unrouted=frozenset({"up"}))
+    with pytest.raises(ValueError, match="received no gradient"):
+        measure_b2(*args[:5], args[5] | {("absent", fmt):torch.eye(3)}, *args[6:])
 
 
 def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
@@ -2453,6 +2460,55 @@ def test_mixed_b2_uses_only_the_static_candidate_maximum():
     assert mixed["proj", bf16] == 0.
     assert mixed["proj", dynamic] == reference["proj", dynamic] > 0.
     assert mixed["proj", static] > 0.
+
+
+def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant import pact_campaign_probe as probe, perturbed_x_cache
+    from prismaquant.format_registry import get_format
+    from tests.priced_model_screen import bind_priced_model_screen
+
+    bind_priced_model_screen()
+    formats = [BF + "_R1024", FP8 + "_R1024@e4m3_per_row_unfloored_t2",
+               FP8 + "_R1088@e4m3_per_row_unfloored_t2", FP4 + "_R896@e2m1_group16_ue4m3_dynamic_t2",
+               STATIC_NVFP4]
+    generator = torch.Generator().manual_seed(51)
+    x = torch.randn(4, 16, generator=generator).bfloat16()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(51)
+        proj = torch.nn.Linear(16, 11, bias=False, dtype=torch.bfloat16).requires_grad_(False)
+    renders = {("p", fmt): torch.randn(11, 16, generator=generator).bfloat16() for fmt in formats}
+    g = torch.randn(4, 11, generator=generator).bfloat16()
+    def teacher(input_ids, **_):
+        return SimpleNamespace(logits=proj(x[input_ids]))
+    monkeypatch.setattr("prismaquant.kl_fisher.fisher_probe_scalar", lambda out, **kw: (out * g).sum())
+    maxima = {"p": 1.5}
+    qdq = perturbed_x_cache._activation_qdq
+    reference = {}
+    for fmt in formats:
+        spec, rendered = get_format(fmt), renders["p", fmt].float()
+        delta = (rendered - proj.weight.float()).bfloat16().float()
+        dx = qdq(x, spec, maxima if spec.static_activation_contract else {}, "p", fp32=True).float() - x.float()
+        gw, ga = g.float().T @ x.float(), g.float().T @ dx
+        reference["p", fmt] = float(((gw * delta).sum() + (ga * rendered).sum()).double().square() / 2)
+
+    calls = Mock(wraps=qdq)
+    monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", calls)
+    args = (teacher, torch.arange(4).reshape(1, 4), {"p": proj}, None, None, renders, formats, maxima, 1, 21)
+    assert measure_b2(*args)[0] == reference
+    calls.reset_mock()
+    monkeypatch.setattr(probe, "STAGE1_TILE_ELEMENTS", 48)
+    matmuls = []
+    class Matmuls(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func == torch.ops.aten.mm.default and args[1].shape == (4, 16):
+                matmuls.append(args[0].shape[0])
+            return func(*args, **(kwargs or {}))
+    with Matmuls():
+        values, counts = measure_b2(*args)
+    assert values == pytest.approx(reference, rel=1e-5) and counts == {"p": 1}
+    assert [call.args[1].name for call in calls.call_args_list] == [formats[i] for i in (1, 3, 4)]
+    assert Counter(matmuls) == {3: 12, 2: 4}  # One W and three distinct A products per tile.
 
 
 @pytest.mark.parametrize("case", ["static-unavailable", "static-registered", "dynamic"])
@@ -3493,7 +3549,8 @@ def test_pact_campaign_main_binds_job_scratch_without_writing_cwd(tmp_path, monk
 def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, monkeypatch):
     import math
     from prismaquant import memory_management
-    from prismaquant.pact_campaign_probe import _reserve_stage1, campaign_capture_guard
+    from prismaquant.pact_campaign_probe import campaign_capture_guard
+    from prismaquant.pact_campaign_workspace import stage1_space
 
     cgroup = tmp_path / "cgroup"
     (cgroup / "job").mkdir(parents=True)
@@ -3577,13 +3634,115 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     assert looser_guard.device_bytes == expected_device
     assert allocator_state["set_calls"] == [(0, pytest.approx(expected_device / gb10_total))]
     weight = torch.empty((248320, 2048), device="meta", dtype=torch.bfloat16)
-    roster = [(None, {"module": "lm_head"}, ["lm_head"], ["bf16"])]
-    workspace = (roster, [{"lm_head": weight}], {"lm_head"}, None, SimpleNamespace(device=torch.device("cuda")), {}, {}, {})
-    _reserve_stage1(looser_guard, *workspace)
+    record = dict(blob_bytes=512_000_000, identity=dict(recipe=dict(body="window", window_bits=14, q256=1024)))
+    workspace = stage1_space({"lm_head": weight}, {"lm_head": record}, cuda=True, sigma_bytes=1 << 20, graph_bytes=0)
+    workspace.check(looser_guard.check)
     assert looser_guard.last["future_allocation_bytes"] >= 1_017_118_720
     (cgroup / "job/memory.max").write_text(str(2_342_641_664 + real_guard.MARGIN_BYTES + (2 << 20)))
     with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
-        _reserve_stage1(looser_guard, *workspace)
+        workspace.check(looser_guard.check)
+
+
+@pytest.mark.parametrize("layers, count", [(0, 1), (1, 2), (2, 4), (3, 5)])
+def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers, count):
+    from prismaquant import memory_management as memory
+    from prismaquant.pact_campaign_probe import _stage1_graph_bytes
+    from prismaquant.pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
+
+    gib = 1 << 30
+    reserved, device_limit = round(65.68 * gib), round(102.50 * gib)
+    budget = device_limit - reserved
+    (tmp_path / "membership").write_text("0::/\n")
+    for name, value in {"memory.max": 90 * gib, "memory.current": 3 * gib,
+                        "memory.stat": "anon 0\nfile 0\nshmem 0\nfile_dirty 0\nfile_writeback 0"}.items():
+        (tmp_path / name).write_text(str(value))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: reserved)
+    monkeypatch.setattr(memory, "_host_memory_info", lambda: (memory.DEFAULT_HOST_FLOOR_BYTES + budget, round(120.5*gib)))
+    guard = memory.CaptureMemoryGuard("cuda", device_bytes=device_limit, cgroup_root=tmp_path, membership=tmp_path/"membership")
+    config = SimpleNamespace(num_hidden_layers=40, hidden_size=2048, vocab_size=248320, head_dim=256,
+        hc_count=4, hc_lowrank=256, num_attention_heads=16, num_experts=256, num_experts_per_tok=8,
+        moe_intermediate_size=512, shared_expert_intermediate_size=512, linear_key_head_dim=128, linear_value_head_dim=128,
+        linear_num_value_heads=32, layer_types=(["linear_attention"]*3 + ["full_attention"])*10)
+    dense_rates = {"BF16": [512,768,1024,1280,1536,2048,2560,3072,3584], "E4M3": [512,768,1024,1088,1280,1536,2048],
+                   "E2M1x2": [512,640,768,896,1024]}
+    routed_rates = {"BF16": [512,640,768,896,1024,1280,1536,2048], "E4M3": [512,768,1024,1280],
+                    "E2M1x2": [384,512,640,768,896,1024]}
+    def weight(shape):
+        return torch.empty(shape, device="meta", dtype=torch.bfloat16)
+    dense, stacks, traces, rosters = {}, {}, {}, []
+    if not layers:
+        dense["head"] = SimpleNamespace(out_features=248320)
+        rosters.append(({"head": weight((248320,2048))}, dense_rates))
+    for layer in range(layers):
+        shapes = [[(32,2048)]*2, [(8192,2048),(4096,2048)], [(2048,4096)], [(2048,512)], [(512,2048)]*2]
+        if layer == 1:
+            shapes.append([(8192,2048),(2048,2048)])
+        for block, group in enumerate(shapes):
+            weights = {(layer,block,i): weight(shape) for i,shape in enumerate(group)}
+            dense.update({n: SimpleNamespace(out_features=w.shape[0]) for n,w in weights.items()})
+            rosters.append((weights, dense_rates))
+        shapes = [(512,2048),(512,2048),(2048,512)]
+        rosters.append(({(e,i): weight(shape) for e in range(256) for i,shape in enumerate(shapes)}, routed_rates))
+        module = SimpleNamespace(gate_up=weight((256,1024,2048)), down=weight((256,2048,512)))
+        stacks[layer] = module, ("gate_up","down"), layer
+        traces[layer] = {"topk_ids": torch.empty((256,512,8), device="meta")}
+    graph = _stage1_graph_bytes(config, 0 if layers else 40, 512, 4096 if layers else 2048, dense, stacks, traces)
+    spaces = {}
+    for i,(weights, rates) in enumerate(rosters):
+        for grid, rungs in rates.items():
+            for rate in rungs:
+                recipe = dict(grid=grid, q256=rate, body="window", window_bits=14)
+                # Body bytes plus an upper bound for row scales, tables and metadata.
+                records = {n: dict(blob_bytes=w.numel()*rate//2048 + 2*w.shape[0] + (1<<20),
+                                   identity=dict(recipe=recipe)) for n,w in weights.items()}
+                spaces[i,grid,rate] = stage1_space(weights, records, cuda=True, sigma_bytes=1<<20, graph_bytes=graph)
+    waves = stage1_waves(spaces, guard)
+    assert len(waves) == count and Counter(key for wave in waves for key in wave) == Counter(spaces.keys())
+    requests = []
+    def check(label, **kwargs):
+        reading = guard.check(label, **kwargs)
+        requests.append((reading["future_allocation_bytes"], reading["future_device_allocation_bytes"]))
+        return reading
+    check.separates_cpu_and_device_reservations = True
+    peaks = []
+    for wave in waves:
+        requests.clear()
+        reserve_stage1_wave(SimpleNamespace(check=check), wave, spaces)
+        peaks.append((max(device for _, device in requests), max(cpu+device for cpu,device in requests)))
+    print(f"Qwen4 v83 layers={layers} (device, physical) wave bytes={peaks}")
+    if not layers:
+        assert 25*gib < peaks[0][0] <= peaks[0][1] < 28*gib
+    assert all(device <= budget and physical <= budget for device, physical in peaks)
+
+
+def test_stage1_packs_the_minimum_number_of_waves():
+    from prismaquant.pact_campaign_workspace import Stage1Space, stage1_waves
+
+    def fits(label, *, reserve_bytes):
+        return reserve_bytes <= 11
+    guard = SimpleNamespace(reservation_probe=lambda: fits, check=fits)
+    spaces = dict(enumerate(Stage1Space(size, score=1) for size in (6, 5, 3, 2, 2, 2)))
+    waves = stage1_waves(spaces, guard)
+    assert sorted(sorted(spaces[key].renders for key in wave) for wave in waves) == [[2, 2, 6], [2, 3, 5]]
+
+
+@pytest.mark.parametrize("family,rate", [(BF,3584), (FP8,1088), (FP4,896)])
+def test_sliced_window_decode_matches_pinned_reader(monkeypatch, family, rate):
+    from tessera.export import encode_linear_planes, served_recipe
+    from tessera.fixture_build import fixture_build
+    from tessera.unit_artifact import read_unit_artifact
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.tessera_formats import get_tessera_family
+
+    grid = get_tessera_family(family).payload_grid()
+    recipe = served_recipe(grid, rate)
+    w = torch.randn(32, 32, generator=torch.Generator().manual_seed(54)).bfloat16()
+    with fixture_build():
+        blob = encode_linear_planes(w.float(), grid=grid, q256=rate, name="proj", body=recipe.body,
+            span=recipe.span, scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
+            window_seed=recipe.window_seed, window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma)[0].blob
+    monkeypatch.setattr(wire, "STAGE1_TILE_ELEMENTS", 192)
+    assert torch.equal(wire._decode_role(blob, w, recipe.to_config()), read_unit_artifact(blob).bfloat16())
 
 
 @pytest.mark.parametrize("width, wires", [(2, mode) for mode in ("local", "symlink", "absolute")]
@@ -3688,7 +3847,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
             forwards.append(tuple(input_ids.flatten().tolist()))
             x = self.layers[0]["dense"](self.emb(input_ids[0]))
             for i, layer in enumerate(self.layers):
-                route = (input_ids[0, :, None] + i) % 2
+                route = input_ids[0, :, None] % 2 if i == 0 else torch.ones_like(input_ids[0, :, None])
                 x = layer["experts"](x, route, torch.full_like(route, 0.5, dtype=x.dtype))
             logits = self.layers[1]["fixed"](x).unsqueeze(0)
             return SimpleNamespace(logits=logits.repeat(1, 1, self.config.vocab_size // logits.shape[-1]))
@@ -3744,7 +3903,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
                         channel_sigma=recipe.channel_sigma)[0].blob
                     ref = write(tmp_path, filename, blob)
                     catalog[fmt][unit] = dict(file=Path(filename).name, blob_sha256=ref["sha256"],
-                        source_wire_sha256=ref["sha256"], blob_bytes=ref["byte_count"], identity=dict(source=tensor_identity(w)))
+                        source_wire_sha256=ref["sha256"], blob_bytes=ref["byte_count"], identity=dict(source=tensor_identity(w), recipe=dict(q256=q256, **recipe.to_config())))
             parts.append(item | dict(wire_shard=put(f"wire-{j}/manifest.json", dict(inputs=spec | item, catalog=catalog))))
     for name, value in {"memory.max": str(16 << 30), "memory.current": "0",
                         "memory.stat": "anon 0\nfile 0\nshmem 0\nfile_dirty 0\nfile_writeback 0\n",
@@ -3795,7 +3954,7 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     assert run.forwards == [(0, 1, 0), (2, 4, 6)]
     refs = read_pin(bundled, read_pin(bundled, file_pin(bundled / "bundle.pin.json")))["shards"]
     assert [ref["sha256"] for ref in refs] == [ref["sha256"] for ref in single]
-    expected_counts = [[2], [2, 2], [1, 1], [1, 1], [2, 2]]
+    expected_counts = [[2], [2, 2], [1, 1], [0, 0], [2, 2]]
     for i, ref in enumerate(refs):
         directory = (bundled / ref["path"]).parent
         manifest = read_pin(bundled, ref)
@@ -3803,7 +3962,11 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
         if i < len(expected_counts):
             cost = read_pin(directory, manifest["sensitivity"])
             assert list(cost["sequences_with_gradient"].values()) == expected_counts[i]
-            assert any(cell["b2"] > 0 for menu in cost["per_unit"].values() for cell in menu.values())
+            costs = [cell["b2"] for menu in cost["per_unit"].values() for cell in menu.values()]
+            if any(expected_counts[i]):
+                assert max(costs) > 0
+            else:
+                assert set(costs) == {0.0}
         else:
             assert "sensitivity" not in manifest
     flat = [ref | {"path": str(bundled / ref["path"])} for ref in refs]
@@ -3814,6 +3977,64 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
     assert run.teacher.call_count == len(run.forwards) == 2
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
+
+
+def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bundle):
+    from prismaquant import memory_management as memory, pact_campaign_probe as probe
+    from prismaquant import pact_campaign_wire as wire, pact_campaign_workspace as workspace
+    from prismaquant.pact_campaign_jobs import join_stage1
+
+    run = stage1_bundle
+    spec = run.spec | {"shards": run.parts}
+    out = tmp_path / "bundle"
+    joined = tmp_path / "join"
+    waves, renders, releases, spaces = [], [], [], []
+    plan, decode, space = workspace.stage1_waves, wire.scored_wires, workspace.stage1_space
+
+    def record_space(*args, **kwargs):
+        request = space(*args, **kwargs)
+        spaces.append(request)
+        return request
+
+    def record_waves(*args):
+        result = plan(*args)
+        waves.append(len(result))
+        return result
+
+    def observe(*args):
+        result = decode(*args)
+        renders.extend(weakref(t) for t in result[0].values())
+        return result
+
+    def release(device):
+        assert device.type == "cpu" and renders and all(r() is None for r in renders)
+        releases.append(len(renders))
+        renders.clear()
+
+    monkeypatch.setattr(workspace, "stage1_space", record_space)
+    monkeypatch.setattr(workspace, "stage1_waves", record_waves)
+    monkeypatch.setattr(wire, "scored_wires", observe)
+    monkeypatch.setattr(memory, "release_streamed_anchor_allocator_cache", release)
+
+    def documents():
+        out.mkdir()
+        run.stage(spec, tmp_path, out, device="cpu")
+        refs = read_pin(out, read_pin(out, file_pin(out / "bundle.pin.json")))["shards"]
+        join_stage1(run.spec | {"shards": [r | dict(path=str(out / r["path"])) for r in refs]}, tmp_path, joined)
+        return {p.relative_to(tmp_path): p.read_bytes() for root in (out, joined) for p in root.rglob("*.json")}
+
+    expected = documents()
+    assert waves == [1]
+    out.rename(tmp_path / "control")
+    joined.rename(tmp_path / "control-join")
+    renders.clear()
+    releases.clear()
+    run.forwards.clear()
+    budget = max(s.renders + max(s.decode, s.score) for s in spaces)
+    monkeypatch.setattr(probe, "campaign_capture_guard", lambda _: run.guard(budget))
+    assert documents() == expected
+    assert waves[1] >= 2 and len(run.forwards) == 2 * waves[1]
+    assert len(releases) == waves[1]  # The fixed decode also retires before the first scored wave.
 
 
 def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):

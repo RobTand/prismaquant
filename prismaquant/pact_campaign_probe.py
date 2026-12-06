@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
 from .pact_campaign_io import campaign_label, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
 
 
@@ -83,17 +84,60 @@ def projection_taps(dense, packed, observe, *, capture_packed=None):
         yield
 
 
-def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed):
+def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima):
+    import torch
+    from .perturbed_x_cache import _activation_qdq
+
+    dx = {}
+    for key, (spec, _) in contracts.items():
+        if key is not None:
+            qx = _activation_qdq(x, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
+            dx[key] = qx.reshape_as(rows).float() - rows
+            del qx
+    step = max(1, STAGE1_TILE_ELEMENTS // weight.shape[1])
+    # Preserve the original FP32 reduction for weights that fit in a single tile.
+    dtype = torch.float64 if weight.shape[0] > step else torch.float32
+    scores = {}
+    for start in range(0, weight.shape[0], step):
+        tile = slice(start, start + step)
+        grad = g[:, tile].T
+        gw = grad @ rows
+        source = weight[tile].detach().float()
+        for key, (_, formats) in contracts.items():
+            ga = None if key is None else grad @ dx[key]
+            for fmt in formats:
+                rendered = renders[name, fmt][tile].float()
+                dw = (rendered - source).to(weight.dtype).float()
+                z = (gw * dw).sum(dtype=dtype)
+                if ga is not None:
+                    z = z + (ga * rendered).sum(dtype=dtype)
+                scores[fmt] = scores.get(fmt, 0) + z
+                del rendered, dw
+            del ga
+    return scores
+
+
+def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed, unrouted=frozenset()):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe."""
     import torch
     from .format_registry import get_format
     from .kl_fisher import fisher_probe_scalar
-    from .perturbed_x_cache import _activation_qdq
 
     menus = formats if isinstance(formats, dict) else dict.fromkeys((name for name, _ in renders), formats)
     menus = {name: tuple(dict.fromkeys(menu)) for name, menu in menus.items()}
     specs = {fmt: get_format(fmt) for fmt in dict.fromkeys(fmt for menu in menus.values() for fmt in menu)}
-    candidates = {fmt: (spec, maxima if spec.static_activation_contract else {}) for fmt, spec in specs.items()}
+    require(unrouted.isdisjoint(dense), "dense owner marked unrouted")
+    contracts = {}
+    for menu in set(menus.values()):
+        groups = {}
+        for fmt in menu:
+            spec = specs[fmt]
+            # Maxima are scoped to this owner. Explicit operators own their QDQ;
+            # legacy registry rows also need the actual callable and static scale policy.
+            key = (spec.activation_contract or spec.activation_quantize_dequantize, spec.act_bits,
+                   spec.act_group_size, spec.static_activation_contract) if spec.act_quant_changes_input else None
+            groups.setdefault(key, (spec, []))[1].append(fmt)
+        contracts[menu] = groups
     totals, seen = {}, {}
     captured = []
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
@@ -113,14 +157,10 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
             for name, w, g in zip(group, weights, grad.split([w.shape[0] for w in weights], -1), strict=True):
                 g = g.detach().reshape(-1, w.shape[0]).float()
                 active[name] = g.any() | active.get(name, False)
-                gw = g.T @ rows
-                for fmt in menus[name]:
-                    format_spec, activation_maxima = candidates[fmt]
-                    rendered = renders[name, fmt]
-                    dw = (rendered.float() - w.detach().float()).to(w.dtype).float()
-                    qx = _activation_qdq(x, format_spec, activation_maxima, name, fp32=True)
-                    ga = g.T @ (qx.reshape_as(rows).float() - rows)
-                    z = (gw * dw).sum() + (ga * rendered.float()).sum()
+                if not menus[name]:
+                    continue
+                scores = _projection_scores(name, w, g, x, rows, renders, contracts[menus[name]], maxima)
+                for fmt, z in scores.items():
                     key = name, fmt
                     totals[key] = totals.get(key, 0) + z.double().square() / (2 * probes)
 
@@ -146,11 +186,16 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
             score_window(sequence, ids)
             captured.clear()
     seen = {name:count.item() for name,count in seen.items()}
-    missing = set(renders) - totals.keys()
-    require(not missing, f"priced owners received no gradient: {sorted(missing)[:3]}")
-    inactive = [n for n, count in seen.items() if not count]
-    require(not inactive, f"priced owners have no nonzero cotangent: {inactive[:3]}")
+    require(unrouted.isdisjoint(seen) and not any(n in unrouted for n, _ in totals),
+            "trace-unrouted owner received a gradient")
     result = {key: value.item() for key, value in totals.items()}
+    for name in unrouted.intersection(menus):
+        seen[name] = 0
+        result.update(((name, fmt), 0.0) for fmt in menus[name])
+    missing = set(renders) - result.keys()
+    require(not missing, f"priced owners received no gradient: {sorted(missing)[:3]}")
+    inactive = [n for n, count in seen.items() if not count and n not in unrouted]
+    require(not inactive, f"priced owners have no nonzero cotangent: {inactive[:3]}")
     from math import isfinite
     require(all(isfinite(v) for v in result.values()), "nonfinite B2")
     return result, dict(seen)
@@ -370,47 +415,34 @@ def _stage1_saved_activations(config, first_layer, tokens):
     return 4 * (block + attention + hyper)
 
 
-def _reserve_stage1(guard, rosters, weights_by_shard, fixed, model, fit, dense, stacks, traces):
-    from tessera.alphabet import BF16_GRID
-    from .memory_management import reserve_allocation
+def _stage1_graph_bytes(config, first, tokens, width, dense, stacks, traces):
+    tapped = sum(module.out_features for module in dense.values()) + sum(
+        traces[layer]["topk_ids"].shape[-1] * sum(getattr(module, parent).shape[-2] for parent in groups)
+        for module, groups, layer in stacks.values())
+    # Logits, Fisher buffers, input QDQ and deltas, tapped outputs and their cotangents.
+    return (4 * tokens * (9 * config.vocab_size + 12 * width + 2 * tapped + 4)
+            + _stage1_saved_activations(config, first, tokens))
 
-    # Reach validation may construct two FP64 copies of the finite BF16 alphabet.
-    sigma_bytes = 16 * len(set(BF16_GRID.values)) + 8
-    separate_host = fit.device.type != "cpu"
-    resident = decode_peak = host_staging = score_scratch = width = 0
-    for (_, block, _, formats), weights in zip(rosters, weights_by_shard, strict=True):
-        render_bytes = sum(w.nbytes for w in weights.values()) * len(formats)
-        weight_scratch = 32 * max(w.numel() for w in weights.values())
-        if separate_host:
-            # Tessera hashes one CPU copy at a time. A strided copy can need a contiguous copy.
-            host_staging = max(host_staging, max(w.nbytes * (1 if w.is_contiguous() else 2) for w in weights.values()))
-        decode_scratch = weight_scratch if separate_host else max(weight_scratch, sigma_bytes)
-        decode_peak = max(decode_peak, resident + render_bytes + decode_scratch)
-        if block["module"] not in fixed:
-            resident += render_bytes
-            score_scratch = max(score_scratch, weight_scratch)
-            width = max(width, max(max(w.shape) for w in weights.values()))
 
-    scoring_peak = 0
-    if resident:
-        config = getattr(model.config, "text_config", model.config)
-        first = min(b.get("layer_index", 0) for _, b, _, _ in rosters if b["module"] not in fixed)
-        tapped = sum(module.out_features for module in dense.values()) + sum(
-            traces[layer]["topk_ids"].shape[-1] * sum(getattr(module, parent).shape[-2] for parent in groups)
-            for module, groups, layer in stacks.values())
-        tokens = fit.shape[1]
-        # Reserve logits, eight FP32 Fisher buffers, and projection rows and cotangents.
-        scoring_peak = resident + score_scratch + 4 * tokens * (9 * config.vocab_size + 8 * width + tapped + 4)
-        scoring_peak += _stage1_saved_activations(config, first, tokens)
-    reserve_allocation(guard.check, "Stage 1 renders and scoring workspace",
-                       cpu_bytes=sigma_bytes + host_staging if separate_host else 0,
-                       device_bytes=max(decode_peak, scoring_peak))
+def _trace_unrouted(stacks, traces):
+    absent = set()
+    for _, groups, layer in stacks.values():
+        present = set(traces[layer]["topk_ids"].unique().tolist())
+        for experts in groups.values():
+            for expert in experts.keys() - present:
+                absent.update(experts[expert])
+    return frozenset(absent)
 
 
 def stage1(spec, base, output, *, device="cuda"):
     require_spark_host()
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
-    from .pact_campaign_wire import scored_wires
+    from importlib.util import find_spec
+    from tessera.alphabet import BF16_GRID
+    from .memory_management import release_streamed_anchor_allocator_cache
+    from .pact_campaign_wire import scored_wires, stage1_wire_catalog
+    from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
+    from .pact_campaign_plan import output_head_tensor
     from .tensor_digests import token_ids_int32_sha256
 
     plan = read_pin(base, spec["plan_inputs"])
@@ -456,24 +488,69 @@ def stage1(spec, base, output, *, device="cuda"):
 
     traces = _stage1_routes(plan, spec, base, output, fit, dict.fromkeys(layer for _, _, layer in stacks.values())) if stacks else {}
     packed = [(module, groups, partial(_stage1_route_at, traces[layer])) for module, groups, layer in stacks.values()]
-    _reserve_stage1(guard, rosters, weights_by_shard, fixed, model, fit, dense, stacks, traces)
+    unrouted = _trace_unrouted(stacks, traces)
+    config = getattr(model.config, "text_config", model.config)
+    head = output_head_tensor(plan)
+    scored_layers = [config.num_hidden_layers if head and plan["source_keys"].get(b["module"]) == head
+                     else b.get("layer_index", 0) for _, b, _, _ in rosters if b["module"] not in fixed]
+    width = max((w.shape[1] for (_, b, _, _), weights in zip(rosters, weights_by_shard, strict=True)
+                 if b["module"] not in fixed for w in weights.values()), default=0)
+    graph = _stage1_graph_bytes(config, min(scored_layers), fit.shape[1], width, dense, stacks, traces) if scored_layers else 0
+    sigma = 16 * len(set(BF16_GRID.values)) + 8
+    spaces, fixed_work, wires = {}, {}, []
+    gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
+    for i, ((sub_spec, block, _, formats), weights) in enumerate(zip(rosters, weights_by_shard, strict=True)):
+        root, catalog = stage1_wire_catalog(sub_spec, base, plan)
+        wires.append((root, catalog))
+        require(set(formats) == catalog.keys(), "wire shard format roster differs")
+        fixed_block = block["module"] in fixed
+        for fmt in formats:
+            request = stage1_space(weights, catalog[fmt], cuda=fit.device.type != "cpu",
+                                   sigma_bytes=sigma, graph_bytes=0 if fixed_block else graph, gpu_unpack=gpu_unpack)
+            (fixed_work if fixed_block else spaces)[i, fmt] = request
+
+    waves = stage1_waves(spaces, guard) if spaces else []
+    for request in fixed_work.values():
+        request.check(guard.check)
+    for wave in waves:
+        reserve_stage1_wave(guard, wave, spaces)
+
+    cells_by_shard = [defaultdict(dict) for _ in rosters]
+    identities = [{} for _ in rosters]
+    def decode(i, fmt):
+        root, catalog = wires[i]
+        rendered, cells = scored_wires(weights_by_shard[i], [fmt], root, catalog, plan["source_keys"], identities[i])
+        for member, candidates in cells.items():
+            cells_by_shard[i][member].update(candidates)
+        return rendered
+
+    for i, fmt in fixed_work:
+        decode(i, fmt)
+    if fixed_work and waves:
+        release_streamed_anchor_allocator_cache(fit.device)
+    result, seen = {}, None
+    for index, wave in enumerate(waves):
+        if index or fixed_work:
+            reserve_stage1_wave(guard, wave, spaces)
+        renders = {}
+        formats_by_shard = defaultdict(list)
+        for i, fmt in wave:
+            renders.update(decode(i, fmt))
+            formats_by_shard[i].append(fmt)
+        menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
+                 if block["module"] not in fixed for member in members}
+        scores, counts = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
+                                    spec["k_probes"], spec["seed_base"], unrouted)
+        require(seen is None or seen == counts, "gradient counts differ across Stage 1 waves")
+        seen = counts
+        result.update(scores)
+        del renders
+        if index + 1 < len(waves):
+            release_streamed_anchor_allocator_cache(fit.device)
     bundled = "shards" in spec
-
-    scored, renders, menus = [], {}, {}
-    for (sub_spec, block, members, formats), weights in zip(rosters, weights_by_shard, strict=True):
-        shard_renders, cells, cache = scored_wires(weights, formats, sub_spec, base)
-        scored.append((cells, cache))
-        if block["module"] not in fixed:
-            renders.update(shard_renders)
-            menus.update(dict.fromkeys(members, formats))
-        del shard_renders
-
-    if menus:
-        result, seen = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
-                                  spec["k_probes"], spec["seed_base"])
     refs = []
     trace_ref = spec.get("routing_traces")
-    for (sub_spec, block, members, _), (cells, cache) in zip(rosters, scored, strict=True):
+    for (sub_spec, block, members, _), cells, (_, cache) in zip(rosters, cells_by_shard, wires, strict=True):
         name, start, end = block["module"], sub_spec["start"], sub_spec["end"]
         directory = output / f"{campaign_label(name)}-{start}-{end}" if bundled else output
         cost_ref = {}

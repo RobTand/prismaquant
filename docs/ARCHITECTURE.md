@@ -26234,15 +26234,20 @@ Each job groups producer shards by consecutive decoder layer ranges, including f
 The bundle mounts the work directory and each safe shared external wire directory read-only.
 Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
 It writes results under `work_dir/b2-bundles`.
-It loads the teacher once and shares one forward pass per fit sequence and one backward pass per probe.
-Before the worker reads the wires, the capture guard reserves the larger of the decode and scoring peaks.
-For CUDA, it also reserves CPU space for the largest weight copy used for a digest.
-Each decode retains one sub-shard and the earlier renders needed for B2.
-The scoring peak includes the Fisher workspace and saved activations from the first scored layer to the output head.
-The worker releases each window's cotangents before the next forward pass.
+The worker loads the teacher once. Each resident wave uses one forward pass per fit sequence and one backward pass per probe.
+Before decoding, it checks all waves against the CPU cap, device envelope and physical host floor.
+For equal render sizes, it decodes the format with the largest workspace first. It verifies fixed wires once and releases their renders before scoring.
+If the full menu fits, the worker scores it in one wave.
+Otherwise it partitions shard-format pairs into the fewest waves for the decode order.
+Between waves, it returns retired CUDA allocations to the host. Each wave uses the same taps, draws and probe seeds.
+The scoring budget includes Fisher buffers, input rows, tapped outputs, cotangents and saved activations from the first tap to the head.
+Stage 1 scores large projections in output-row tiles. It reuses each activation delta across formats and skips the BF16 activation product.
+It reconstructs large WINDOW roles in row slices with the pinned Tessera decoder.
+A routed projection receives zero B2 and zero gradient sequences only when its expert is absent from the pinned fit trace.
+Each live routed stack must match that trace. A tap for an absent expert or a missing nonzero cotangent for any other owner refuses pricing.
 Read the relative shard pins in `bundle.json` and resolve their paths from the bundle directory.
 Pass the resulting flat list to `join-stage1`.
-A missing gradient refuses the shard. `join-stage1` checks the published shard
+`join-stage1` checks the published shard
 and wire digests before it emits the shared catalog. Stage 2 measures the
 configured prompt shapes with matched CUDA event draws on each rank. Each
 edge subtracts the cut left prefix and primed isolated right operator from their
