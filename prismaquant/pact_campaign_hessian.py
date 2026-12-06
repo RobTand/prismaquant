@@ -1,36 +1,47 @@
 """Capture the fit Hessians consumed by the PACT wire and arm exporters."""
 from collections import defaultdict
+from concurrent.futures import wait
+from contextlib import ExitStack
 from functools import partial
 from importlib.metadata import version
 from math import isfinite
 import os
 from pathlib import Path
 from shutil import disk_usage
+import sys
+from types import CodeType
 from unittest.mock import patch
 
 import torch
+from torch.nn.modules import module as nn_module
 from safetensors import safe_open
 from tessera.checkpoint_identity import SourceSnapshot
+from tessera.errors import GrammarError
 from tessera.hessian_capture import LOAD_SCHEMA, MAX_METADATA_BYTES
 from tessera.tensor_digest import tensor_identity
 
 from . import tessera_calibration_cache as cache
-from .activation_cache_io import (
-    SerializedEntryDigest, bounded_cpu_float32_isfinite, release_activation_cache_file_pages,
-    write_activation_cache_entry,
-)
+from .activation_cache_io import SerializedEntryDigest, bounded_cpu_float32_isfinite, release_activation_cache_file_pages, write_activation_cache_entry
 from .digests import DIRECT_ASCII_STRICT as codec, indent2_json_file_bytes
 from .dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
 from .file_identity import file_stat_signature
 from .exact_activation_contract import activation_cache_filename
+from .io_engine import ENGINE
+from .layer_streaming import _get_layer_list
+from .memory_management import reserve_allocation
 from .pact_campaign_io import INDEX, campaign_fit_draw, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
 from .pact_campaign_plan import producer_blocks
-from .pact_campaign_probe import block_projections, campaign_capture_guard, native_teacher, projection_taps
+from .pact_campaign_probe import block_projections, campaign_capture_guard, native_teacher, projection_taps, require_fit_routes
 from .source_read_plan import read_artifact_header
 from .streaming_initialization import _prefix_layer_index
 from .staged_tier_policy import policy_is_active
 
 FINITE_SCRATCH_BYTES = 1 << 20
+LAYER_REPLAY_MODELS = frozenset({
+    "lfm2", "lfm2_moe", "llama", "qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_moe",
+    "qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
+})
+QWEN4_EXPERT_CLASSES = {"Qwen4MoeTextExperts", "Qwen4ExpTextExperts"}
 
 
 def _capture_roster(plan, topology, profile, modules):
@@ -56,7 +67,7 @@ def _capture_roster(plan, topology, profile, modules):
             filenames.add(filename)
         layers[layer if layer is not None else name].append((dense, packed))
     require(keys, "empty Hessian unit roster")
-    return list(layers.values()), keys, shapes
+    return layers, keys, shapes
 
 
 def _fit_route_tensors(plan, spec, base, output, fit, modules):
@@ -76,13 +87,19 @@ def _fit_route_tensors(plan, spec, base, output, fit, modules):
 
 
 class _FitGram:
-    def __init__(self):
+    def __init__(self, cols=None):
+        self.cols = cols
         self.hessian = self.maximum = None
         self.prefix = []
-        self.count = 0
+        self.count = self.visits = 0
 
     def accumulate(self, x, max_rows):
-        rows = x.reshape(-1, x.shape[-1]).to(torch.float32)
+        cols = x.shape[-1]
+        if self.cols is None:
+            self.cols = cols
+        require(cols == self.cols, f"capture input width differs: expected {self.cols}, got {cols}")
+        self.visits += 1
+        rows = x.reshape(-1, cols).to(torch.float32)
         if not rows.shape[0]:
             return
         gram = rows.t() @ rows
@@ -97,6 +114,56 @@ class _FitGram:
             self.prefix.append(rows[:room].to(device="cpu", copy=True))
         self.count += rows.shape[0]
 
+    def capture_head(self, max_rows, *args, **kwargs):
+        x, = args or tuple(kwargs.values())
+        self.accumulate(x, max_rows)
+        return x[..., :1]
+
+    def host_tensors(self):
+        cols = self.cols
+        if self.count == 0:
+            return torch.zeros((cols, cols), dtype=torch.float32), torch.empty((0, cols), dtype=torch.float32), 0.0
+        return self.hessian.cpu().contiguous(), torch.cat(self.prefix).cpu().contiguous(), float(self.maximum)
+
+
+class _PackedFitRows:
+    """Replay the native Qwen4 expert GEMMs in the exact routed row order."""
+
+    def __init__(self, module, groups, trace_ids, grams, max_rows):
+        self.module, self.groups, self.grams, self.max_rows = module, groups, grams, max_rows
+        self.dispatch = iter(self._dispatch(trace_ids.cpu(), module.num_experts))
+
+    @staticmethod
+    def _dispatch(ids, experts):
+        for sequence in ids:
+            slots = sequence.T.flatten()
+            counts = slots.bincount(minlength=experts + 1).tolist()
+            order = slots.argsort(stable=True)
+            yield counts, order
+
+    def __call__(self, routes, hidden_states, top_k_index, top_k_weights):
+        require_fit_routes(top_k_index, top_k_weights, routes)
+        experts = self.module
+        counts, order = next(self.dispatch)
+        order = order.to(hidden_states.device)
+        positions, tokens = order.div(hidden_states.shape[0], rounding_mode="floor"), order % hidden_states.shape[0]
+        result = torch.zeros_like(hidden_states)
+        start = 0
+        for expert, count in enumerate(counts[:experts.num_experts]):
+            if count == 0:
+                continue
+            end = start + count
+            i, k = tokens[start:end], positions[start:end]
+            x = hidden_states[i]
+            gate, up = torch.nn.functional.linear(x, experts.gate_up_proj[expert]).chunk(2, dim=-1)
+            z = experts.act_fn(gate) * up
+            y = torch.nn.functional.linear(z, experts.down_proj[expert]) * top_k_weights[i, k, None]
+            result.index_add_(0, i, y.to(result.dtype))
+            for parent, rows in (("gate_up_proj", x), ("down_proj", z)):
+                if names := self.groups.get(parent, {}).get(expert):
+                    self.grams[names].accumulate(rows, self.max_rows)
+            start = end
+        return result
 
 def _row_lookup_workspace_bytes(model, text_config, seq_len):
     from .row_embedding import RowEmbedding
@@ -140,40 +207,133 @@ def _row_lookup_workspace_bytes(model, text_config, seq_len):
     return cpu_bytes, device_bytes
 
 
-def _fit_chunk(model, fit, chunk, traces, max_rows, guard):
-    dense, packed, grams = {}, {}, defaultdict(_FitGram)
+def _resolved_expert_backend(module):
+    """Return the effective Transformers expert backend name and registry callable."""
+    from transformers.integrations import moe
+
+    backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
+    impl = moe.ALL_EXPERTS_FUNCTIONS.get(backend)
+    if impl is moe.grouped_mm_experts_forward:
+        return "grouped_mm", impl
+    if impl is moe.batched_mm_experts_forward:
+        return "batched_mm", impl
+    if backend == "eager" and impl is None:
+        return "eager", None
+    return None, impl
+
+
+def _native_packed_fit_rows(module, forward, backend, expected_impl, groups, grams, max_rows,
+                            routes, hidden_states, top_k_index, top_k_weights):
+    """Capture input rows in the order used by the native matrix operations."""
+    from transformers.integrations import moe
+
+    require_fit_routes(top_k_index, top_k_weights, routes)
+    grouped = backend == "grouped_mm"
+    operation = "_grouped_linear" if grouped else "_batched_linear"
+    impl_name = "grouped_mm_experts_forward" if grouped else "batched_mm_experts_forward"
+    linear = getattr(moe, operation)
+    base_get = moe.ALL_EXPERTS_FUNCTIONS.get_interface
+    config_backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
+    require(moe.ALL_EXPERTS_FUNCTIONS.get(config_backend) is expected_impl,
+            f"unexpected {backend} experts implementation")
+    parent_order = ("gate_up_proj", "down_proj")
+    parent_index = 0
+    active_ids = None
+    foreign_depth = 0
+    seen_parents = set()
+    seen_slots = 0
+    outer_slots = top_k_index.numel()
+
+    def capture(x, weight, *args, **kwargs):
+        nonlocal parent_index
+        if foreign_depth:
+            return linear(x, weight, *args, **kwargs)
+        require(active_ids is not None, f"cannot establish {backend} expert row ownership")
+        require(parent_index < len(parent_order), f"unexpected {backend} linear call count")
+        parent = parent_order[parent_index]
+        parent_index += 1
+        seen_parents.add(parent)
+        experts = groups.get(parent, {})
+        if experts:
+            if grouped:
+                require(weight is getattr(module, parent),
+                        f"{backend} weight differs from {parent}")
+                offsets = [0, *args[0].tolist()]
+                for expert, names in experts.items():
+                    grams[names].accumulate(x[offsets[expert]:offsets[expert + 1]], max_rows)
+            else:
+                require(len(x) == len(active_ids),
+                        "batched expert row count differs from routing ids")
+                for expert, names in experts.items():
+                    grams[names].accumulate(x[active_ids == expert], max_rows)
+        return linear(x, weight, *args, **kwargs)
+
+    def dispatch(self, hidden_states, top_k_index, top_k_weights):
+        nonlocal active_ids, foreign_depth, parent_index, seen_slots
+        if self is not module:
+            foreign_depth += 1
+            try:
+                return expected_impl(self, hidden_states, top_k_index, top_k_weights)
+            finally:
+                foreign_depth -= 1
+        require(active_ids is None, f"nested {backend} expert dispatch")
+        flat_ids = top_k_index.reshape(-1)
+        require(flat_ids.numel() == 0
+                or (int(flat_ids.min()) >= 0 and int(flat_ids.max()) < module.num_experts),
+                f"inner {backend} routing ids out of bounds")
+        active_ids = flat_ids
+        parent_index = 0
+        seen_slots += flat_ids.numel()
+        try:
+            return expected_impl(self, hidden_states, top_k_index, top_k_weights)
+        finally:
+            active_ids = None
+
+    def get_interface(impl, default):
+        fn = base_get(impl, default)
+        return dispatch if fn is expected_impl else fn
+
+    with (patch.object(moe, operation, capture),
+          patch.object(moe, impl_name, dispatch),
+          patch.object(moe.ALL_EXPERTS_FUNCTIONS, "get_interface", get_interface)):
+        out = forward(hidden_states, top_k_index, top_k_weights)
+    require(seen_slots == outer_slots and set(groups) <= seen_parents,
+            f"native {backend} forward did not establish captured expert row ownership")
+    return out
+
+
+def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
+    dense, packed = {}, {}
     for layer in chunk:
         for projections, stack in layer:
             dense.update(projections)
             if stack is not None:
                 module, groups = stack
                 require(module in traces, "packed stack lacks a fit routing trace")
-                packed[module] = groups
+                for parent, experts in groups.items():
+                    packed.setdefault(module, {}).setdefault(parent, {}).update(experts)
 
     widths = {(name,): module.weight.shape[1] for name, module in dense.items()}
     widths.update((siblings, getattr(module, parent).shape[-1]) for module, stack in packed.items()
                   for parent, experts in stack.items() for siblings in experts.values())
-    widest = max(widths.values())
+    grams = {names: _FitGram(cols) for names, cols in widths.items()}
+    widest = max(widths.values(), default=1)
     config = getattr(model, "config", None)
     text_config = getattr(config, "text_config", config)
-    vocab = getattr(text_config, "vocab_size", 0) or getattr(getattr(model, "lm_head", None), "out_features", 0)
-    from .memory_management import reserve_allocation
+    head = getattr(model, "lm_head", None)
+    head_names = next(((name,) for name, module in dense.items() if module is head), None)
+    head_gram = grams.get(head_names) if forwards is None else None
+    vocab = max(int(getattr(text_config, "vocab_size", 0) or 0), getattr(head, "out_features", 0))
 
-    forward_workspace = 4 * fit.shape[1] * max(int(vocab), widest)
+    forward_workspace = 4 * fit.shape[1] * (max(vocab, widest) if forwards is None else widest)
     hessian_bytes = sum(4 * cols * cols for cols in widths.values())
     prefix_bytes = sum(4 * cols * max_rows for cols in widths.values())
     workspace_bytes = 4 * widest * (2 * widest + fit.shape[1]) + forward_workspace
     row_cpu_bytes, row_device_bytes = _row_lookup_workspace_bytes(model, text_config, fit.shape[1])
-    if fit.is_cuda:
-        reserve_allocation(guard.check, "before fit Hessian pass",
-                           cpu_bytes=prefix_bytes + row_cpu_bytes,
-                           device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
-    else:
-        guard.check("before fit Hessian pass",
-                    reserve_bytes=hessian_bytes + prefix_bytes + workspace_bytes + row_cpu_bytes + row_device_bytes)
+    reserve_allocation(guard.check, "before fit Hessian pass", cpu_bytes=prefix_bytes + row_cpu_bytes,
+                       device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
 
-    def observe(names, x, weights, out):
-        require(all(x.shape[-1] == w.shape[1] for w in weights), f"capture input width differs for {names}")
+    def observe(names, x, _weights, _out):
         grams[names].accumulate(x, max_rows)
 
     def routes(module):
@@ -183,38 +343,343 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard):
         return ids[sequence], weights[sequence]
 
     stacks = [(module, packed.get(module), partial(routes, module)) for module in traces]
-    with torch.no_grad(), projection_taps(dense, stacks, observe):
-        for sequence, ids in enumerate(fit):
+    direct = {}
+    for module, groups in packed.items():
+        backend, impl = _resolved_expert_backend(module)
+        if backend in {"grouped_mm", "batched_mm"}:
+            direct[module] = partial(_native_packed_fit_rows, module, module.forward, backend,
+                                     impl, groups, grams, max_rows)
+        elif impl is not None:
+            raise ValueError(
+                f"cannot establish expert row ownership for unsupported experts implementation "
+                f"{getattr(getattr(module, 'config', None), '_experts_implementation', None)!r}"
+            )
+        elif (backend == "eager" and impl is None and forwards is not None
+              and type(module).__module__.startswith("transformers.models.qwen4_")
+              and type(module).__name__ in QWEN4_EXPERT_CLASSES):
+            direct[module] = _PackedFitRows(module, groups, traces[module][0], grams, max_rows)
+    if forwards is None:
+        forwards = (partial(model, input_ids=ids.unsqueeze(0), use_cache=False) for ids in fit)
+
+    def observe_head(_head, args, kwargs):
+        head_gram.accumulate(args[0] if args else next(iter(kwargs.values())), max_rows)
+
+    with torch.no_grad(), ExitStack() as scope:
+        taps = dense
+        if head_gram is not None:
+            taps = {name: layer for name, layer in dense.items() if layer is not head}
+            scope.enter_context(head.register_forward_pre_hook(observe_head, with_kwargs=True))
+        scope.enter_context(projection_taps(taps, stacks, observe, capture_packed=direct))
+        for sequence, forward in enumerate(forwards):
             seen = set()
-            model(input_ids=ids.unsqueeze(0), use_cache=False)
+            forward()
             require(seen == traces.keys(), "native forward missed a routed stack")
-    missing = {name for group in widths if group not in grams or not grams[group].count for name in group}
+            if head_gram is not None:
+                require(head_gram.visits == sequence + 1,
+                        f"native forward must visit {head_names[0]} once per fit sequence")
+    missing = {name for name in dense if not grams[(name,)].count}
     require(not missing, f"no fit rows for {sorted(missing)[:3]}")
+    for module, parents in packed.items():
+        ids, _ = traces[module]
+        for parent, experts in parents.items():
+            weight = getattr(module, parent)
+            counts = torch.bincount(ids.flatten(), minlength=weight.shape[0]).tolist()
+            for expert, names in experts.items():
+                require(grams[names].count == counts[expert], f"fit row count differs from routes for {names}")
     return grams
 
 
-def _write_fit_group(output, names, gram, keys, entries, counts, maxima, identities):
-    hessian = gram.hessian.detach().cpu().contiguous()
-    gram.hessian = None
-    inputs = torch.cat(gram.prefix).detach().contiguous()
-    gram.prefix = None
-    maximum = gram.maximum.item()
-    require(isfinite(maximum)
-            and bounded_cpu_float32_isfinite(hessian, max_scratch_bytes=FINITE_SCRATCH_BYTES)
-            and bounded_cpu_float32_isfinite(inputs, max_scratch_bytes=FINITE_SCRATCH_BYTES),
-            f"nonfinite fit capture for {names}")
-    identity = tensor_identity(hessian)
+def _stock_replay_forwards(model):
+    """Check loaded module calls and forwards against installed code."""
+    from transformers import __path__ as transformers_paths
+    from transformers.modeling_layers import GradientCheckpointingLayer
+    from .row_embedding import RowEmbedding
+
+    kernels_paths = getattr(sys.modules.get("kernels"), "__path__", None) or ()
+    roots = tuple(Path(path).resolve() for path in (*transformers_paths, *torch.__path__, *kernels_paths))
+    row_source = Path(__file__).resolve().with_name("row_embedding.py")
+    sources = {}
+
+    def stock_code(function):
+        code = getattr(function, "__code__", None)
+        if code is None:
+            return False
+        path = Path(code.co_filename).resolve()
+        if path == no_grad_path and code == no_grad_code:
+            # PyTorch gives its context wrapper a new code name at decoration time.
+            factory = function.__closure__[code.co_freevars.index("ctx_factory")].cell_contents
+            return (getattr(factory, "__func__", None) is torch.no_grad.clone
+                    and type(factory.__self__) is torch.no_grad)
+        if path not in sources:
+            if path != row_source and not any(path.is_relative_to(root) for root in roots):
+                return False
+            try:
+                pending = [compile(path.read_bytes(), code.co_filename, "exec", dont_inherit=True)]
+            except (OSError, SyntaxError):
+                return False
+            entries = sources[path] = {}
+            while pending:
+                item = pending.pop()
+                entries[item.co_qualname, item.co_firstlineno] = item
+                pending.extend(child for child in item.co_consts if isinstance(child, CodeType))
+        return code == sources[path].get((code.co_qualname, code.co_firstlineno))
+
+    no_grad_code = torch.no_grad()(stock_code).__code__
+    no_grad_path = Path(no_grad_code.co_filename).resolve()
+    native_call = torch.nn.Module.__call__
+    checkpointing_call = GradientCheckpointingLayer.__call__
+    call_methods = {name: getattr(torch.nn.Module, name) for name in ("_wrapped_call_impl", "_call_impl")}
+    if (native_call is not call_methods["_wrapped_call_impl"]
+            or any(not stock_code(method) or method.__code__.co_qualname != f"Module.{name}"
+                   for name, method in call_methods.items())
+            or (checkpointing_call is not native_call
+                and (not stock_code(checkpointing_call)
+                     or checkpointing_call.__code__.co_qualname != "GradientCheckpointingLayer.__call__"))):
+        return False
+    checked = set()
+    for module in model.modules():
+        if (module._forward_pre_hooks or module._forward_hooks
+                or module._backward_pre_hooks or module._backward_hooks):
+            return False
+        cls = type(module)
+        if cls.__module__.startswith("transformers.models.qwen4_") and cls.__name__ in QWEN4_EXPERT_CLASSES:
+            eff_backend, eff_impl = _resolved_expert_backend(module)
+            if eff_backend not in {"eager", "grouped_mm", "batched_mm"} or (
+                    eff_impl is not None and not stock_code(eff_impl)):
+                return False
+        call = native_call
+        if isinstance(module, GradientCheckpointingLayer):
+            # In eval mode this installed wrapper delegates to PyTorch.
+            if (module.training
+                    or getattr(super(GradientCheckpointingLayer, module).__call__, "__func__", None) is not native_call):
+                return False
+            call = checkpointing_call
+        if (module._compiled_call_impl is not None or "__call__" in vars(module)
+                or cls.__call__ is not call or getattr(module.__call__, "__func__", None) is not call or any(
+                name in vars(module) or getattr(cls, name) is not method
+                or getattr(getattr(module, name), "__func__", None) is not method
+                for name, method in call_methods.items())):
+            return False
+        forward = module.forward
+        if cls is RowEmbedding:
+            # Capture may bind the native table lookup to the shared I/O pool.
+            if (type(forward) is partial and not forward.args
+                    and forward.keywords.keys() == {"submit_read"}):
+                forward = forward.func
+        elif "forward" in vars(module):
+            return False
+        if (getattr(forward, "__self__", None) is not module
+                or getattr(forward, "__func__", None) is not cls.forward):
+            return False
+        if cls in checked:
+            continue
+        stock_module = sys.modules.get(cls.__module__)
+        if (getattr(stock_module, cls.__name__, None) is not cls
+                or (cls is not RowEmbedding and not cls.__module__.startswith(("torch.nn.", "transformers.")))):
+            return False
+        owner = next(base for base in cls.__mro__ if "forward" in vars(base))
+        function = cls.forward
+        while stock_code(function):
+            wrapped = getattr(function, "__wrapped__", None)
+            if wrapped is None:
+                name = "_forward_unimplemented" if owner is torch.nn.Module else f"{owner.__qualname__}.forward"
+                if function.__code__.co_qualname == name and function.__globals__["__name__"] == owner.__module__:
+                    break
+            elif any(cell.cell_contents is wrapped for cell in function.__closure__ or ()):
+                function = wrapped
+                continue
+            return False
+        else:
+            return False
+        checked.add(cls)
+    return True
+
+
+def _replay_layers(model):
+    config = getattr(model, "config", None)
+    config = getattr(config, "text_config", config)
+    head = getattr(model, "lm_head", None)
+    if (getattr(config, "model_type", None) not in LAYER_REPLAY_MODELS
+            or not isinstance(head, torch.nn.Linear) or not getattr(config, "hidden_size", None)):
+        return None
+    try:
+        body, layers = _get_layer_list(model)
+    except RuntimeError:
+        return None
+    if (not isinstance(layers, torch.nn.ModuleList) or not layers
+            or not callable(getattr(body, "embed_tokens", None))
+            or nn_module._global_forward_pre_hooks or nn_module._global_forward_hooks
+            or nn_module._global_backward_pre_hooks or nn_module._global_backward_hooks
+            or not all(type(module).__module__.startswith("transformers.models.")
+                       for module in (model, body, *layers))
+            or not _stock_replay_forwards(model)):
+        return None
+    return config, head, layers
+
+
+def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width):
+    replay = _replay_layers(model)
+    if replay is None:
+        yield _fit_chunk(model, fit, roster.values(), traces, max_rows, guard)
+        return
+
+    config, head, layers = replay
+    ownership = {child: i for i, layer in enumerate(layers) for child in layer.modules()}
+    groups = defaultdict(list)
+    for blocks in roster.values():
+        for dense, packed in blocks:
+            owners = {ownership.get(module) for module in dense.values()}
+            if packed is not None:
+                owners.add(ownership[packed[0]])
+            require(len(owners) == 1, "fit capture block crosses decoder layers")
+            index, = owners
+            require(index is not None or set(dense.values()) == {head},
+                    "fit capture projection outside the decoder and head")
+            groups[index].append((dense, packed))
+    routes = defaultdict(dict)
+    for module, trace in traces.items():
+        routes[ownership[module]][module] = trace
+
+    hidden = []
+    arguments = [[] for _ in layers]
+    count, length = fit.shape
+    expanded = config.hidden_size * (getattr(config, "hc_count", 1) or 1)
+    head_dim = getattr(config, "head_dim", None) or config.hidden_size
+    mask_rope = 4 * length * (2 * length + 8 * head_dim)
+    row_cpu, row_device = _row_lookup_workspace_bytes(model, config, length)
+    reserve_allocation(guard.check, "before fit decoder replay", cpu_bytes=row_cpu,
+                       device_bytes=count * (4 * length * expanded + mask_rope) + row_device)
+
+    class RecordedLayers(Exception):
+        pass
+
+    def record(index, hidden_states, *args, **kwargs):
+        if index == 0:
+            hidden.append(hidden_states)
+        arguments[index].append((args, kwargs))
+        if index == len(layers) - 1:
+            raise RecordedLayers
+        return hidden_states
+
+    # Keep the native model's exact positions, masks and per-layer arguments.
+    with torch.no_grad(), ExitStack() as stack:
+        for index, layer in enumerate(layers):
+            stack.enter_context(patch.object(layer, "forward", partial(record, index)))
+        for ids in fit:
+            try:
+                model(input_ids=ids.unsqueeze(0), use_cache=False)
+            except RecordedLayers:
+                pass
+    require(len(hidden) == count and all(len(args) == count for args in arguments),
+            "native forward did not visit every decoder layer once")
+
+    def advance(layer, sequence, args, kwargs):
+        out = layer(hidden[sequence], *args, **kwargs)
+        hidden[sequence] = out[0] if isinstance(out, tuple) else out
+
+    for i, layer in enumerate(layers):
+        forwards = (partial(advance, layer, sequence, *call) for sequence, call in enumerate(arguments[i]))
+        yield _fit_chunk(model, fit, [groups[i]], routes[i], max_rows, guard, forwards=forwards)
+        arguments[i].clear()
+
+    if groups[None]:
+        (name,), = (tuple(dense) for dense, _ in groups[None])
+        cols = head.weight.shape[1]
+        reserve_allocation(guard.check, "before fit head Hessian", cpu_bytes=4 * cols * max_rows + row_cpu,
+                           device_bytes=4 * cols * (2 * cols + 3 * length) + mask_rope + row_device)
+        gram = _FitGram(cols)
+
+        # Run the native tail with the finished residual. The decoder stubs do no layer work.
+        with torch.no_grad(), ExitStack() as stack:
+            for layer in layers[:-1]:
+                stack.enter_context(patch.object(layer, "forward", lambda hidden_states, *a, **kw: hidden_states))
+            stack.enter_context(patch.object(layers[-1], "forward", lambda *a, **kw: hidden[sequence]))
+            stack.enter_context(patch.object(head, "forward", partial(gram.capture_head, max_rows)))
+            for sequence, ids in enumerate(fit):
+                model(input_ids=ids.unsqueeze(0), use_cache=False)
+                require(gram.visits == sequence + 1, f"native forward must visit {name} once per fit sequence")
+        require(gram.visits == count and gram.count == fit.numel(), f"no fit rows for {name}")
+        yield {(name,): gram}
+
+
+def _fit_entry_bytes(cols, rows):
+    return 4 * cols * (cols + rows) + 16384
+
+
+def _write_fit_groups(output, groups):
+    records = []
+    for keys, count, (hessian, inputs, maximum) in reversed(groups):
+        cache.require_zero_capture_statistics(keys, count, maximum, inputs, hessian)
+        require(isfinite(maximum)
+                and bounded_cpu_float32_isfinite(hessian, max_scratch_bytes=FINITE_SCRATCH_BYTES)
+                and bounded_cpu_float32_isfinite(inputs, max_scratch_bytes=FINITE_SCRATCH_BYTES),
+                f"nonfinite fit capture for {keys}")
+        identity = tensor_identity(hessian)
+        for key in keys:
+            digest = SerializedEntryDigest(max_bytes=_fit_entry_bytes(hessian.shape[0], inputs.shape[0]))
+            path = write_activation_cache_entry(output / "inputs", key, inputs, source=cache.SOURCE,
+                durable=True, serialized_digest=digest, hessian=hessian, count=count, max_abs=maximum)
+            release_activation_cache_file_pages(path, expected_stat=path.stat(), durable=False)
+            entry = dict(path=str(path.relative_to(output)), sha256=digest.hexdigest())
+            records.append((key, entry, count, maximum, identity, digest.bytes))
+    return records
+
+
+def _write_fit_layers(output, layers, keys, guard, lease, *, cuda):
+    entries, counts, maxima, identities = {}, {}, {}, {}
     max_file = 0
-    for name in names:
-        key = keys[name]
-        digest = SerializedEntryDigest()
-        path = write_activation_cache_entry(output / "inputs", key, inputs, source=cache.SOURCE,
-            durable=True, serialized_digest=digest, hessian=hessian, count=gram.count, max_abs=maximum)
-        release_activation_cache_file_pages(path, expected_stat=path.stat(), durable=False)
-        entries[key] = dict(path=str(path.relative_to(output)), sha256=digest.hexdigest())
-        counts[key], maxima[key], identities[key] = gram.count, maximum, identity
-        max_file = max(max_file, digest.bytes)
-    return max_file
+    pending = []
+    limit = max(1, min(4, ENGINE.width - 1))
+
+    def collect():
+        nonlocal max_file
+        for job in pending:
+            for key, entry, count, maximum, identity, size in job.result():
+                entries[key], counts[key], maxima[key], identities[key] = entry, count, maximum, identity
+                max_file = max(max_file, size)
+        pending.clear()
+
+    try:
+        while True:
+            for job in pending:
+                if job.done():
+                    job.result()
+            grams = next(layers, None)
+            if grams is None:
+                break
+            lease.require_unchanged()
+            collect()
+            workers = min(limit, len(grams))
+            sizes = [(g, sum(len(x) for x in g.prefix)) for g in grams.values()]
+            file_bytes = sorted((_fit_entry_bytes(g.cols, rows) for g, rows in sizes), reverse=True)
+            guard.check("before fit Hessian writes", reserve_bytes=workers * FINITE_SCRATCH_BYTES
+                        + sum(file_bytes[:workers]) + sum(4 * g.cols * (rows + (
+                            g.cols if g.hessian is None or g.hessian.is_cuda else 0)) for g, rows in sizes))
+            groups = [(tuple(keys[name] for name in names), gram.count, gram.host_tensors())
+                      for names, gram in grams.items()]
+            grams.clear()
+            pending.extend(ENGINE.submit(_write_fit_groups, output, groups[i::workers]) for i in range(workers))
+            del groups, sizes
+            if cuda:
+                torch.cuda.empty_cache()
+            guard.check("after fit Hessian pass")
+        collect()
+    finally:
+        wait(pending)
+        layers.close()
+    return entries, counts, maxima, identities, max_file
+
+
+def _sync_capture(output):
+    import ctypes
+
+    fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if ctypes.CDLL(None, use_errno=True).syncfs(fd):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), output)
+    finally:
+        os.close(fd)
 
 
 def _publish_fit_reference(output, final_output, *, spec, calibration, counts, identities, census, manifest, max_file):
@@ -233,7 +698,10 @@ def _publish_fit_reference(output, final_output, *, spec, calibration, counts, i
     require(bound <= MAX_METADATA_BYTES, "fit reference metadata exceeds Tessera's size limit")
     descriptor["load_policy"]["max_metadata_bytes"] = bound
     validation = output / "staged.references.json"
-    cache.write_hessian_reference(validation, descriptor)
+    try:
+        cache.write_hessian_reference(validation, descriptor)
+    except GrammarError as error:
+        raise ValueError(f"Tessera refused the fit Hessian reference: {error}") from error
     validation.unlink()
     ref = write(output, "hessian_capture.references.json", indent2_json_file_bytes(descriptor | published_paths))
     write(output, "hessians.json", codec.encoded(dict(inputs=spec, capture_manifest=manifest, census=census,
@@ -268,33 +736,25 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
           cache.CaptureSourceAuthentication.recording(source, producer, resource_check=guard.check,
                                                       release_read_pages=True) as owner):
         model, profile, _ = native_teacher(plan, spec, base, output, device=device, source_authentication=owner,
-                                           resource_check=guard.check)
+            resource_check=guard.check, prefetch_headroom=(
+                lambda: min(guard.headroom_bytes(), guard.device_headroom_bytes())) if fit.is_cuda else None)
+        if fit.is_cuda and ENGINE.width > 1:
+            from .row_embedding import RowEmbedding
+            for table in model.modules():
+                if isinstance(table, RowEmbedding):
+                    table.forward = partial(table.forward, submit_read=ENGINE.submit)
         receipt = owner.authenticate_complete_source()
         source_files = {row["name"]: row["sha256"] for row in receipt["verified_files"]}
         require_hessian_source(plan, expected, source_files)
         modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
         layers, keys, shapes = _capture_roster(plan, topology, profile, modules)
-        sizes = [4 * cols * (cols + max_rows) + 16384 for _, cols in shapes.values()]
+        sizes = [_fit_entry_bytes(cols, max_rows) for _, cols in shapes.values()]
         required = sum(sizes) + max(sizes) + (64 << 20)
         require(disk_usage(output).free >= required, f"insufficient disk space for fit Hessians: need {required} bytes")
         traces = _fit_route_tensors(plan, spec, base, output, fit, modules)
-        entries, counts, maxima, identities = {}, {}, {}, {}
-        max_file = 0
-        for offset in range(0, len(layers), width):
-            lease.require_unchanged()
-            grams = _fit_chunk(model, fit, layers[offset:offset+width], traces, max_rows, guard)
-            while grams:
-                names, gram = grams.popitem()
-                cols = gram.hessian.shape[0]
-                # CPU copy/prefix cat plus bounded aminmax finite-check scratch.
-                write_scratch = 4 * cols * (cols + min(gram.count, max_rows)) + FINITE_SCRATCH_BYTES
-                guard.check("before fit Hessian writes", reserve_bytes=write_scratch)
-                size = _write_fit_group(output, names, gram, keys, entries, counts, maxima, identities)
-                del gram
-                max_file = max(max_file, size)
-            if fit.is_cuda:
-                torch.cuda.empty_cache()
-            guard.check("after fit Hessian pass")
+        passes = _fit_layers(model, profile, fit, layers, traces, max_rows, guard, width)
+        entries, counts, maxima, identities, max_file = _write_fit_layers(
+            output, passes, keys, guard, lease, cuda=fit.is_cuda)
         lease.require_unchanged()
     runtime = dict(torch=torch.__version__, cuda=torch.version.cuda, transformers=version("transformers"))
     fields = dict(model_load_contract=model._prismaquant_resident_source_initialization,
@@ -303,7 +763,11 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
                     counts=counts, max_abs=maxima, **fields)))
     identity = cache.bind_capture_source(dict(schema=cache.SCHEMA, census_sha256=census["sha256"],
         calibration=calibration, max_act_rows=max_rows, storage_source=cache.SOURCE, units=shapes, **fields), source_files)
+    unrouted = sorted(key for name, key in keys.items() if name in plan["expert_units"] and counts[key] == 0)
+    if unrouted:
+        identity["unrouted_experts"] = unrouted
     manifest = cache.validate_capture_contract(dict(schema=cache.SCHEMA, status="complete", identity=identity, entries=entries))
     record = write(output, "capture_manifest.json", codec.encoded(manifest))
     _publish_fit_reference(output, final_output, spec=spec, calibration=calibration, counts=counts, identities=identities,
                            census=census, manifest=record, max_file=max_file)
+    _sync_capture(output)

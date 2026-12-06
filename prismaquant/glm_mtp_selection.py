@@ -384,7 +384,7 @@ def _unit_rows(payload, eligible=None, *, rung_allowability=None, quality_prices
                         continue
                 admission = candidate_rung_admission(rung, target_profile=target_profile,
                     serving_context=context, rung_allowability=rung_allowability,
-                    allowability_scope=unit_scope)
+                    allowability_scope=unit_scope, tp_degree=allowability_tensor_parallel)
                 family = fr.format_family_of(fr.canonical_format_name(rung))
                 if admission is not None and (
                         (rung_allowability is not None and owner is None)

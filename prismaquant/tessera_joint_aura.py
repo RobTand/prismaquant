@@ -2093,7 +2093,7 @@ def prepare_cache(runner, data, *, capture, max_render_bytes, reader=None, file_
                         expected_sha256=capture["sha256"],
                         **({"expected_identity": expected} if metadata_owner is None else
                            {"metadata_owner": metadata_owner}),
-                        census=data.census, names=unit_names, device=runner.device,
+                        census=data.census, census_path=data.inputs["census"]["path"], names=unit_names, device=runner.device,
                         **(dict(resource_check=None if guard is None else guard.check,
                                 release_file_pages=True) if policy is not None else {}),
                         **(dict(verified_load_policy=capture_load_policy,

@@ -102,9 +102,10 @@ def require_placement(blocks, topology, layout, assignment, name):
     for block in blocks:
         formats = {assignment[unit] for unit in block["members"]}
         menu = {fmt for _, fmt in block["candidate_formats"]}
-        require(len(formats) == 1 and formats <= menu, f"{name}: expected one menu format at {block['module']}")
+        contracts = {(fmt.split("_R")[0], fmt.partition("@")[2]) for fmt in formats}
+        require(len(contracts) == 1 and formats <= menu, f"{name}: assignment outside {block['module']}")
         menus.append({fmt.split("_R")[0] for fmt in menu})
-        families.append(next(iter(formats)).split("_R")[0])
+        families.append(contracts.pop()[0])
     require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
     counts = Counter(families)
     from .pact_platform_tiers import format_family
@@ -233,7 +234,7 @@ def jobs(spec, base, output, published):
         image = spec["image"]
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
     tessera_mount = None
-    if not capture:
+    if stage != "capture-routes":
         tessera_pin = load_tessera_serving_runtime_pin()
         require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
         tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)

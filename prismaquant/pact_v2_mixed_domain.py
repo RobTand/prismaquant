@@ -10,20 +10,12 @@ from functools import lru_cache
 from itertools import product
 from operator import or_
 
-from tessera.expert_classes import build_expert_metadata, validate_gate_up_schedule
-from tessera.fragment_geometry import regdirect_stack_resident_bytes, require_routed_stack
 from tessera.fused_frame import frame_bytes
-from tessera.metadata import ACTIVATION_OPERATORS, FP8_T2, NVFP4_T2, TESSERA_NVFP4
-from tessera.resident_pricing import (
-    lut_stack_resident_bytes, routed_fused_table_bytes, routed_window_unit_resident_bytes,
-)
-from tessera.serving_plan import family_for
-from tessera.window_geometry import TILE_ROWS
-from tessera.window_layout import WINDOW_GEMM_RATE_MAX, require_window_rates
 
 from .activation_operators import candidate_format
 from .commingling_receipt import (
-    ComminglingReceipt, FusedAdditiveModel, OperatorScope, RateBracketModel, _routed_library, expert_role_indices, require_pricing_pin,
+    covered_coordinates, role_permutation,
+    ComminglingReceipt, OperatorScope, RateBracketModel, _routed_library, expert_role_indices, expert_projection_name, require_pricing_pin,
 )
 from .fused_tuple_pruner import MeasuredTuplePrice, RoleAlternative, compose_enumerated_domain, compose_factorized_domain
 from .pact_exact_v2 import Number, exact_column
@@ -113,68 +105,13 @@ def _dense_header(groups):
 
 
 def _routed_role_wire(role, table, cell):
-    return frame_bytes([role.rsplit(".", 1)[-1]]) + _blob_size(table, cell)
+    return frame_bytes([expert_projection_name(role)]) + _blob_size(table, cell)
 
 
 @lru_cache(maxsize=4096)
 def _scheme(family, q, structure, contract):
     fmt = candidate_format(f"{family}_R{q}", contract)
     return fused_shared_signature(fmt, FUSED_MODULE_RUNG_FIELDS, structure=structure)
-
-
-def _role_key(role: str, structure: str) -> str:
-    if structure == "routed_moe":
-        match = re.search(r"(?:^|\.)([0-9]+\.[^.]+)$", role)
-        return match[1] if match else role
-    return role.rsplit(".", 1)[-1]
-
-
-def _role_belongs_to_module(role: str, module: str, structure: str) -> bool:
-    key = _role_key(role, structure)
-    if role == key:
-        return True
-    if not role.endswith("." + key):
-        return False
-    prefix = role[:-(len(key) + 1)]
-    parent = module.rpartition(".")[0]
-    return prefix == module or (bool(parent) and prefix == parent)
-
-
-def role_names_match(first: str, second: str, structure: str, *, module: str | None = None) -> bool:
-    if module is not None and not (_role_belongs_to_module(first, module, structure)
-                                   and _role_belongs_to_module(second, module, structure)):
-        return False
-    if first == second:
-        return True
-    key = _role_key(first, structure)
-    return key == _role_key(second, structure) and (first == key or second == key)
-
-
-def _role_permutation(
-    target_roles: Sequence[str], source_roles: Sequence[str], structure: str, *, module: str | None = None,
-) -> tuple[int, ...] | None:
-    if len(target_roles) != len(source_roles):
-        return None
-    if module is not None and not all(_role_belongs_to_module(r, module, structure)
-                                      for r in (*target_roles, *source_roles)):
-        return None
-    if tuple(target_roles) == tuple(source_roles):
-        return tuple(range(len(target_roles)))
-    if set(target_roles) == set(source_roles):
-        index = {role: i for i, role in enumerate(source_roles)}
-        return tuple(index[role] for role in target_roles)
-    target_keys = [_role_key(role, structure) for role in target_roles]
-    source_keys = [_role_key(role, structure) for role in source_roles]
-    if len(set(target_keys)) != len(target_roles) or len(set(source_keys)) != len(source_roles):
-        return None
-    index = {key: i for i, key in enumerate(source_keys)}
-    perm = []
-    for role, key in zip(target_roles, target_keys, strict=True):
-        j = index.get(key)
-        if j is None or not role_names_match(role, source_roles[j], structure, module=module):
-            return None
-        perm.append(j)
-    return tuple(perm)
 
 
 class UniformCensuses:
@@ -187,7 +124,7 @@ class UniformCensuses:
         self.op = op = receipt.scope.operators[use.operator]
         identity = tuple(range(len(op.role_order)))
         coverage.require(
-            use.module in op.modules and _role_permutation(use.members, op.role_order, op.structure, module=use.module) == identity,
+            use.module in op.modules and role_permutation(use.members, op.role_order, op.structure, module=use.module) == identity,
             "wrong mixed operator binding",
         )
         self.exact = defaultdict(list)
@@ -199,8 +136,8 @@ class UniformCensuses:
                 (other.rank, other.family, other.structure, other.activation_contract) !=
                 (op.rank, op.family, op.structure, op.activation_contract)):
                 continue
-            perm = _role_permutation(op.role_order, other.role_order, op.structure, module=use.module)
-            if perm is None or _role_permutation(use.members, other.role_order, op.structure, module=use.module) != perm:
+            perm = role_permutation(op.role_order, other.role_order, op.structure, module=use.module)
+            if perm is None or role_permutation(use.members, other.role_order, op.structure, module=use.module) != perm:
                 continue
             rungs = tuple(other.reference_rungs[j] for j in perm)
             rows = tuple(other.role_rows[j] for j in perm)
@@ -263,7 +200,7 @@ class UniformCensuses:
                 else:
                     self.verify_time(times, phase, model.operator, model.reference_ticks, "reference")
             for rungs, entries in self.exact.items():
-                if any(_covers_capture(m, self.op, rungs) for m in models):
+                if any(covered_coordinates(m, self.op, rungs) is not None for m in models):
                     _, phases = modeled_use(self, rungs, source, (phase,), self.use)
                     for key, _, _ in entries:
                         self.verify_time(times, phase, key, phases[phase][0], "exact capture")
@@ -343,11 +280,17 @@ def _projection_layout(family, structure, rows, cols, q):
 
 
 def expert_profiles(op: OperatorScope, rungs: Sequence[int]) -> tuple[tuple[int, int], ...]:
-    matrix = [(rungs[g], rungs[u], rungs[d]) for g,u,d in expert_role_indices(op.role_order)]
-    if op.family == "TESSERA_E2M1_K2":
+    return routed_profiles(op.family, op.role_order, op.columns, rungs)
+
+
+def routed_profiles(family, role_order, columns, rungs):
+    from tessera.expert_classes import validate_gate_up_schedule
+
+    matrix = [(rungs[g], rungs[u], rungs[d]) for g,u,d in expert_role_indices(tuple(role_order))]
+    if family == "TESSERA_E2M1_K2":
         coverage.require(len(set(matrix)) == 1, "experts disagree on their run tables")
     for g,u in {(g,u) for g,u,_ in matrix}:
-        validate_gate_up_schedule(g, u, op.columns)
+        validate_gate_up_schedule(g, u, columns)
         coverage.require(g == u, "gate and up must share one rung")
     return tuple((g,d) for g,_,d in matrix)
 
@@ -366,6 +309,13 @@ def _routed_formula(op, profiles, degree):
 
 @lru_cache(maxsize=512)
 def _routed_total(family, contract, library, degree, hidden, intermediate, counts):
+    from tessera.expert_classes import build_expert_metadata
+    from tessera.fragment_geometry import regdirect_stack_resident_bytes, require_routed_stack
+    from tessera.metadata import FP8_T2, TESSERA_NVFP4
+    from tessera.resident_pricing import routed_fused_table_bytes, routed_window_unit_resident_bytes
+    from tessera.serving_plan import family_for
+    from tessera.window_geometry import TILE_ROWS
+
     profiles = [pair for pair, count in counts for _ in range(count)]
     classes = build_expert_metadata({"w13": [[g,g] for g,_ in profiles], "w2": [[d] for _,d in profiles]})["expert_classes"]
     if contract == FP8_T2:
@@ -379,21 +329,35 @@ def _routed_total(family, contract, library, degree, hidden, intermediate, count
     if contract == FP8_T2:
         return sum(regdirect_stack_resident_bytes(experts, layouts))
     native = family_for(get_tessera_family(family).payload_grid())
-    if native != TESSERA_NVFP4:
-        return sum(lut_stack_resident_bytes(native, experts, layouts, class_count=len(classes), tile_rows=TILE_ROWS,
-                                            table_element_bytes=1 if library == "e4m3mma" else 2))
-    coverage.require(len(counts) == 1, "experts disagree on their run tables")
     parts = _producer_parts()
-    projections = len({p["projection"] for p in layouts})
-    total = projections * parts.routed_window_part_resident_bytes(experts) + 2 * parts.static_input_scale_bytes(native, contract)
+    recipes = {tessera_served_wire_recipe(family, q, structure="routed_moe", refuse_unattested=False)
+               for pair, _ in counts for q in pair}
+    coverage.require(len(recipes) == 1, "different routed LUT recipes require captured table identities")
+    recipe, = recipes
+    element_bytes = 1 if native == TESSERA_NVFP4 or library == "e4m3mma" else 2
+    table = routed_fused_table_bytes(recipe.window_bits, element_bytes=element_bytes)
+    if native == TESSERA_NVFP4:
+        coverage.require(len(counts) == 1, "experts disagree on their run tables")
+        projections = len({p["projection"] for p in layouts})
+        total = table + projections * parts.routed_window_part_resident_bytes(experts) + 2 * parts.static_input_scale_bytes(native, contract)
+    else:
+        # Each launch price includes the table. All projections share one copy.
+        total = 4 * experts + 8 * len(classes) - (len(layouts) - 1) * table
     for part in layouts:
         total += routed_window_unit_resident_bytes(native, part["rows"], part["cols"], part["rates"],
-                                                  window_bits=part["window_bits"], tile_rows=TILE_ROWS)
-        total += parts.routed_fused_unit_bytes(part["window_bits"], part["cols"], family=native, activation_contract=contract)
+                                                  window_bits=recipe.window_bits, tile_rows=TILE_ROWS)
+        total += parts.routed_fused_unit_bytes(recipe.window_bits, part["cols"], family=native,
+                                              activation_contract=contract, table_element_bytes=element_bytes)
     return total
 
 
 def _dense_window_bytes(op, rungs):
+    from tessera.metadata import ACTIVATION_OPERATORS, NVFP4_T2, TESSERA_NVFP4
+    from tessera.resident_pricing import routed_fused_table_bytes
+    from tessera.serving_plan import family_for
+    from tessera.window_geometry import TILE_ROWS
+    from tessera.window_layout import WINDOW_GEMM_RATE_MAX, require_window_rates
+
     spec = get_tessera_family(op.family)
     native = family_for(spec.payload_grid())
     parts = _producer_parts()
@@ -451,17 +415,6 @@ def verify_rate_bracket_resident_bytes(census: UniformCensuses, rungs: Sequence[
     return _verify_formula(census, rungs, anchors)
 
 
-def _covers_capture(model, op, rungs):
-    if isinstance(model, RateBracketModel):
-        return len(set(rungs)) == 1 and rungs[0] in model.covered_rungs
-    if isinstance(model, FusedAdditiveModel):
-        return all(q in domain for q, domain in zip(rungs, model.covered_rungs, strict=True))
-    roles = expert_role_indices(op.role_order)
-    if any(rungs[g] != rungs[u] or rungs[g] not in model.w13_deltas or rungs[d] not in model.w2_deltas for g, u, d in roles):
-        return False
-    return model.admits_classes(len({(rungs[g], rungs[d]) for g, _, d in roles}))
-
-
 def modeled_use(census: UniformCensuses, rungs, source, labels, use):
     """Return whole rank-local bytes and per-phase ticks and launch pairs for this binding."""
     op = census.op
@@ -471,7 +424,8 @@ def modeled_use(census: UniformCensuses, rungs, source, labels, use):
                          "missing census for measured whole tuple")
         total = verify_dense_mixed_resident_bytes(census, rungs, groups)
         coverage.require(total == sum(n for _,n,_ in census.rows[census.use.operator]), "mixed census differs from roles")
-        return total, {}
+        reader = (use.operator, use.module)
+        return total, {p: (census.receipt.whole_tuple_ticks(p, (reader,)), op.launches[p]) for p in labels}
     routed = source == "routed_class_additive_v1"
     coordinates = expert_profiles(op, rungs) if routed else rungs
     models = []
@@ -481,9 +435,13 @@ def modeled_use(census: UniformCensuses, rungs, source, labels, use):
             matches = [m for m in matches if m.admits_classes(len(set(coordinates)))]
         coverage.require(len(matches) == 1, "missing or ambiguous whole-tuple lane model")
         models.append(matches[0])
+    phases = {m.phase: (m.ticks_for(coordinates, lane=m.lane), m.lane) for m in models}
     for key, _, _ in census.exact.get(tuple(rungs), ()):
         launches = census.receipt.scope.operators[key].launches
-        coverage.require(all(launches[m.phase] == m.lane for m in models), "model differs from exact capture dispatch")
+        for phase, (ticks, lane) in phases.items():
+            coverage.require(launches[phase] == lane, "model differs from exact capture dispatch")
+            sealed = census.receipt.measured_tuples.get((phase, ((key, use.module),)))
+            coverage.require(sealed is None or sealed == ticks, f"{key}: modeled time differs from exact capture timing")
     if source == "rate_bracket_v1":
         totals = {verify_rate_bracket_resident_bytes(census, rungs, m) for m in models}
         coverage.require(len(totals) == 1, "phase resident prices differ")
@@ -492,7 +450,7 @@ def modeled_use(census: UniformCensuses, rungs, source, labels, use):
         total = verify_routed_mixed_resident_bytes(census, rungs)
     else:
         total = verify_dense_mixed_resident_bytes(census, rungs, groups)
-    return total, {m.phase: (m.ticks_for(coordinates, lane=m.lane), m.lane) for m in models}
+    return total, phases
 
 
 class _Menu:
@@ -571,11 +529,9 @@ class _Menu:
                     target_qs = tuple(target_qs[i] for i in inv)
                 census = UniformCensuses(receipt, use)
             size, phases = modeled_use(census, target_qs, source, self.phases, use)
-            if measured is None:
-                coverage.require(phases.keys() == set(self.phases), "missing mixed phase")
-                times = tuple(phases[p][0] for p in self.phases)
-                coverage.require(ticks is None or times == ticks, "phase timing differs across ranks")
-                ticks = times
+            times = tuple(phases[p][0] for p in self.phases)
+            coverage.require(ticks is None or times == ticks, "whole-tuple timing differs from receipt")
+            ticks = times
             uses.append(use)
             resident[census.op.rank] = size
         for p, t in zip(self.phases, ticks, strict=True):
@@ -745,7 +701,7 @@ def _compose_routed_lane(menu, models, counts, admitted, blob_bytes, wire_bytes,
                    for key in ("covered_w13_rungs", "covered_w2_rungs"))
     coverage.integer(max_extensions, where="max_extensions", minimum=0)
     coverage.require(len(gates) * len(downs) <= max_extensions, "search_limit: routed profile count exceeds max_extensions")
-    header = sum(frame_bytes([r.rsplit(".", 1)[-1]]) for r in op.role_order)
+    header = sum(frame_bytes([expert_projection_name(r)]) for r in op.role_order)
     menu.verify_wire(set(gates) | set(downs), header, blob_bytes, wire_bytes)
     profiles = tuple(product(gates, downs))
     coverage.require(profiles and counts, "no common routed domain")
@@ -819,16 +775,9 @@ def _measured_ticks(censuses, tuples, times):
                 op = c.receipt.scope.operators[key]
                 coverage.require((op.columns, rows) == (c.op.columns, c.op.role_rows),
                                  "exact capture shape differs")
-                ticks = {}
-                for p in c.receipt.scope.phases:
-                    coverage.require((p, key) in times, f"missing measured whole-tuple timing for {p}/{key}")
-                    (n,), scale = exact_column((times[p, key],))
-                    t, remainder = divmod(n * c.receipt.ticks_per_ms, scale)
-                    min_ticks = 1 if c.receipt.scope.phases[p].single_token_decode else 0
-                    coverage.require(not remainder and t >= min_ticks,
-                                     f"{p}: isolated decode timing must be positive" if min_ticks and not remainder
-                                     else "whole-tuple measurement requires exact nonnegative ticks")
-                    ticks[p] = t
+                ticks = {p: c.receipt.whole_tuple_ticks(p, ((key, c.use.module),)) for p in c.receipt.scope.phases}
+                for p, t in ticks.items():
+                    c.verify_time(times, p, key, t, "measured whole-tuple")
                 coverage.require(result.setdefault(qs, ticks) == ticks,
                                  "whole-tuple timing differs across captures or ranks")
     return result
@@ -869,7 +818,7 @@ def compose_spec_menus(spec: MixedSpec, receipt: ComminglingReceipt, module: str
             if key in refs:
                 groups[op.format_scope].append(OperatorUse(key, module, tuple(members)))
         elif (op.structure == "dense"
-              and _role_permutation(members, op.role_order, op.structure, module=module) == identity
+              and role_permutation(members, op.role_order, op.structure, module=module) == identity
               and op.reference_rungs == anchor_rungs):
             measured_refs[(op.family, op.activation_contract)].setdefault(op.rank, OperatorUse(key, module, tuple(members)))
     if measured is not None:

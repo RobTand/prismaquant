@@ -8,18 +8,19 @@ from math import prod
 from os.path import commonprefix
 import re
 
-from .activation_operators import candidate_activation, candidate_format, grid_activation_contract, grid_weight_family
+from .activation_operators import candidate_activation, candidate_format, grid_activation_contract, grid_family
 from .source_read_plan import read_artifact_header
 from .lane_declarations import load_lane_spec
-from .model_profiles import detect_profile, profile_from_config
+from .model_runtime import registered_model_buffers as _registered_model_buffers
+from .pact_platform_tiers import allowed_formats_for_tier
 from .output_head import independent_output_head, output_head_aliases
 from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
 
 from .pact_campaign_io import campaign_json, placement_feasible, read_pin, require, role_digest, write
 from .pact_campaign_roles import (
-    block_format_key, censused_head_owner, format_lane, manifest_role_formats, optional_component, require_distinct_block_owners,
-    resolve_platform_tier, routed_rungs, tier_admits, validate_role_formats,
+    censused_head_owner, format_lane, manifest_role_formats as module_role_formats, optional_component, require_distinct_block_owners,
+    resolve_platform_tier, tier_admits,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes, is_sha256hex
 
@@ -121,32 +122,6 @@ _QUANTIZATION_AUX_LEAVES = frozenset({
 _QUANTIZATION_AUX_SUFFIXES = tuple(f"_{name}" for name in _QUANTIZATION_AUX_LEAVES)
 
 
-def _registered_model_buffers(model, config):
-    """Discover persistent buffer names, parameter names, and embedding tie state on meta device."""
-    from .model_runtime import initialize_model_runtime
-
-    initialize_model_runtime()
-    params: set[str] = set()
-    buffers: set[str] = set()
-    tied = bool(config.get("tie_word_embeddings"))
-    try:
-        import torch
-        from transformers import AutoConfig, AutoModelForCausalLM
-
-        hf_config = AutoConfig.from_pretrained(model, local_files_only=True, trust_remote_code=False)
-        with torch.device("meta"):
-            meta_model = AutoModelForCausalLM.from_config(hf_config)
-        params = {name for name, _ in meta_model.named_parameters()}
-        buffers = {name for name, _ in meta_model.named_buffers()}
-        in_emb = meta_model.get_input_embeddings()
-        out_emb = meta_model.get_output_embeddings()
-        if in_emb is not None and out_emb is not None:
-            tied = in_emb.weight is out_emb.weight
-    except Exception:
-        pass
-    return params, buffers, tied
-
-
 def checkpoint_parameter_counts(header, *, registered_params=(), registered_buffers=(),
                                 tied=False, quantized_sources=(), head_aliases=()):
     """Count parameters by tensor name, excluding serialized buffers and tied duplicates."""
@@ -205,7 +180,7 @@ def _head_formats(formats, entries, shape, degree, owner, context):
         try:
             require_head_candidate(entry["grid"], entry["q256"], entry.get("activation_contract"), owner, shape,
                                    tp_degree=degree, context=context)
-            verdict = snapshot_rung_admission(fmt, snapshot, serving_context=context)
+            verdict = snapshot_rung_admission(fmt, snapshot, serving_context=context, tp_degree=degree)
             require(verdict.admitted, verdict.reason)
         except ValueError as exc:
             refusals.append(str(exc))
@@ -216,6 +191,8 @@ def _head_formats(formats, entries, shape, degree, owner, context):
 
 
 def build_campaign_plan(spec, base, output):
+    from .model_profiles import detect_profile
+
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
     model = base / spec["model"]
@@ -240,6 +217,11 @@ def build_campaign_plan(spec, base, output):
     layer_prefix = profile.live_to_recipe_name(profile.body_layer_prefix() + ".")
     menus = spec["candidate_formats"]
     manifest = spec.get("fixed_wire_manifest", {})
+    if "platform_tier" in spec:
+        tier = spec["platform_tier"]
+        menus = {k: allowed_formats_for_tier(tier, formats) for k, formats in menus.items()}
+        require(set(manifest.values()) == set(allowed_formats_for_tier(tier, manifest.values())),
+                f"platform tier {tier} excludes a required format")
     fixed_patterns = spec.get("fixed_bf16", ())
     head_aliases = output_head_aliases(profile)
     pinned_head = any(map(profile.is_pinned_name, head_aliases))
@@ -475,6 +457,7 @@ def build_campaign_plan(spec, base, output):
         producer_modules=producer_modules, output_head_tensor=head_tensor,
         runtime_modules=runtime_modules,
         lane=lane.id, architectures=config["architectures"], model_type=config.get("model_type"), engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
+        **{k: spec[k] for k in ("platform_tier", "mixed_specs") if k in spec},
         **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,
@@ -486,11 +469,23 @@ def build_campaign_plan(spec, base, output):
 def _checked_export_entry(entry, fmt, location):
     family, contract, q256 = format_lane(fmt)
     grid = entry["grid"]
-    require("unit_q256" not in entry and grid_weight_family(grid) == family
+    require("unit_q256" not in entry and grid_family(grid) == family
             and type(entry["q256"]) is int and entry["q256"] == q256
             and grid_activation_contract(grid, entry.get("activation_contract")) == contract,
             f"plan entry differs from the assigned format at {location}")
     return entry
+
+
+def _qkvz_sources(plan, module, members, native):
+    prefix = module.removesuffix("in_proj_qkvz")
+    owners = [prefix + leaf for leaf in ("in_proj_qkv", "in_proj_z")]
+    expected_native = plan.get("producer_modules", {}).get(module, module)
+    require(native == expected_native and native.replace("model.language_model.", "model.", 1) == module
+            and list(members) == owners, f"{module}: invalid QKVZ owners")
+    source = native.removesuffix("in_proj_qkvz")
+    keys = [source + leaf + ".weight" for leaf in ("in_proj_qkv", "in_proj_z")]
+    require([plan["source_keys"].get(m) for m in members] == keys, f"{module}: invalid QKVZ source binding")
+    return [(keys[0], role) for role in ("q", "k", "v")] + [(keys[1], "z")]
 
 
 def export_plan(spec, base, output):
@@ -518,31 +513,58 @@ def export_plan(spec, base, output):
                     for tensor, fmt in fixed.items()})
     expected = {unit for block in topology["blocks"] for unit in block["members"]}
     require(assignment.keys() == expected, "export assignment differs from planned members")
-    for block in topology["blocks"]:
-        formats = {unit: assignment[unit] for unit in block["members"]}
-        require(set(formats.values()) <= {fmt for _, fmt in block["candidate_formats"]}
-                and all(tier_admits(edition, fmt) for fmt in formats.values()),
+    for index, block in enumerate(topology["blocks"]):
+        members = block["members"]
+        module = block["module"]
+        if module.rsplit(".", 1)[-1] == "in_proj_qkvz":
+            native = inputs.get("producer_modules", {}).get(module, module)
+            _qkvz_sources(inputs, module, members, native)
+            specs = inputs.get("mixed_specs", {})
+            for key in (module, str(index)):
+                rows = specs.get(key, [])
+                for row in rows if isinstance(rows, list) else [rows]:
+                    if row["kind"] == "dense_mixed":
+                        require(row.get("member_wire_roles") == [["q", "k", "v"], ["z"]]
+                                and row.get("role_names") == list("qkvz"), f"{module}: invalid QKVZ slices")
+        choices = {unit: assignment[unit] for unit in members}
+        formats = set(choices.values())
+        require(formats <= {fmt for _, fmt in block["candidate_formats"]} and all(tier_admits(edition, fmt) for fmt in formats),
                 f"export assignment outside menu for {block['module']}")
         stack = inputs["stacks"].get(block["module"])
-        experts = inputs["expert_units"] if stack is not None else {}
-        matrix = (routed_rungs((experts[unit]["expert"], experts[unit]["projection"], format_lane(fmt)[2])
-                               for unit, fmt in formats.items()) if stack is not None else None)
-        validate_role_formats(formats, matrix=matrix)
-        selected = {unit: _checked_export_entry(inputs["format_entries"][fmt], fmt, unit)
-                    for unit, fmt in formats.items()}
-        if len(set(formats.values())) > 1:
-            selected = {unit: dict(entry, activation_contract=format_lane(formats[unit])[1])
+        selected = {unit: _checked_export_entry(inputs["format_entries"][fmt], fmt, unit) for unit, fmt in choices.items()}
+        if len(formats) > 1:
+            selected = {unit: dict(entry, activation_contract=format_lane(choices[unit])[1])
                         for unit, entry in selected.items()}
-        if stack is not None:
-            entry = next(iter(selected.values()))
-            overrides = {experts[unit]["tensor"].removesuffix(".weight"): row["q256"]
-                         for unit, row in selected.items() if row["q256"] != entry["q256"]}
-            entries[stack["source"]] = dict(entry, source_layout=stack["source_layout"])
-            if overrides:
-                entries[stack["source"]]["unit_q256"] = overrides
+        first = selected[members[0]]
+        if len(formats) > 1 or stack:
+            from .commingling_receipt import admit_family_rungs
+            from .activation_operators import grid_activation_contract
+            from .tessera_formats import FUSED_MODULE_RUNG_FIELDS, fused_shared_signature
+            require(all(entry.keys() <= {"grid", "q256", "activation_contract"} for entry in selected.values()),
+                    "export format metadata differs from selected candidate")
+            structure = "routed_moe" if stack else "dense"
+            schemes = {fused_shared_signature(fmt, FUSED_MODULE_RUNG_FIELDS, structure=structure) for fmt in formats}
+            require(None not in schemes and len(schemes) == 1, "mixed family or activation contract")
+            family = choices[members[0]].split("_R")[0]
+            contract = grid_activation_contract(first["grid"], first.get("activation_contract"))
+            rates = [entry["q256"] for entry in selected.values()]
+            admit_family_rungs(family, structure, contract, rates)
+        if stack:
+            entry = dict(first, source_layout=stack["source_layout"])
+            if len(formats) > 1:
+                from .pact_v2_mixed_domain import routed_profiles
+                from .tessera_runtime_contract import packaged_routed_unit_capability
+                units = inputs["expert_units"]
+                routed_profiles(family, members, units[members[0]]["cols"], rates)
+                _, capability = packaged_routed_unit_capability()
+                entry[capability["plan_field"]] = {
+                    units[m]["tensor"].removesuffix(".weight"): rate for m, rate in zip(members, rates, strict=True)
+                    if rate != first["q256"]}
+            entries[stack["source"]] = entry
         else:
             entries.update({inputs["source_keys"][unit]: entry for unit, entry in selected.items()})
-    tessera_surface().validate_serving_plan(entries)
+    from tessera.serving_plan import validate_serving_plan
+    validate_serving_plan(entries)
     write(output, "plan.json", indent2_json_file_bytes(entries))
     if shared := inputs["shared_files"]:
         write(output, "body-plan.json", indent2_json_file_bytes({k: v for k, v in entries.items() if k not in shared["weight_map"]}))
@@ -592,14 +614,29 @@ def launch_shape(info, roles, shapes):
     return sum(rows for rows,_ in shapes), columns
 
 
-def manifest_format(info):
+def manifest_role_formats(info):
     from tessera.metadata import ROUTES
 
     route = ROUTES[info["family"]]
     contract = info.get("activation_contract") or route["activation_contract"]
     grid, = route["grids"]
-    family = grid_weight_family(grid)
-    fmt, = {candidate_format(f"{family}_R{r['q256']}", contract) for r in info["roles"]}
+    family = grid_family(grid)
+    formats = []
+    for role in info["roles"]:
+        require(role.get("family", info["family"]) == info["family"] and role.get("grid", grid) == grid
+                and role.get("activation_contract", contract) == contract, "role differs from module family or contract")
+        formats.append(candidate_format(f"{family}_R{role['q256']}", contract))
+    return formats, contract
+
+
+def assignment_tag(formats):
+    distinct = set(formats)
+    return next(iter(distinct)) if len(distinct) == 1 else "mixed-" + codec.sha256(formats)
+
+
+def manifest_format(info):
+    formats, contract = manifest_role_formats(info)
+    fmt, = set(formats)
     return fmt, contract
 
 
@@ -617,6 +654,7 @@ def block_owners(plan, topology, *, config=None):
     output_head = output_head_tensor(plan)
     config = config or plan
     architectures = tuple(config.get("architectures", ()))
+    from .model_profiles import profile_from_config
     profile = profile_from_config(config) if architectures else None
     head_names = output_head_aliases(profile) if profile else ("lm_head",)
     head_blocks = {}
@@ -708,9 +746,13 @@ def deployed(plan, topo, manifest, *, config=None, files=None):
         else:
             module = by_roster[tuple(grouped)]
             require(native == owners[module][0], f"producer module differs from the plan at {module}")
+        if module.rsplit(".", 1)[-1] == "in_proj_qkvz" or native.rsplit(".", 1)[-1] == "in_proj_qkvz":
+            require(module.endswith("in_proj_qkvz"), "unexpected QKVZ producer module")
+            slices = _qkvz_sources(plan, module, grouped, native)
+            require([(r["tensor"], r.get("role")) for r in info["roles"]] == slices, f"{module}: invalid QKVZ slices")
         require(module not in modules, "ambiguous producer module")
-        formats, contract = manifest_role_formats(info, source_keys)
-        fmt = block_format_key(formats)
+        formats, contract = module_role_formats(info, source_keys)
+        fmt = assignment_tag([formats[unit] for unit in grouped])
         source_roles = []
         for tensor, parts in groupby(info["roles"], key=lambda r: r["tensor"]):
             parts = list(parts)

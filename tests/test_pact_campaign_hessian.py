@@ -1,4 +1,5 @@
 """The campaign's published fit reference is an input to both Tessera consumers."""
+from concurrent.futures import Future
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
@@ -39,7 +40,10 @@ class TinyFitTeacher(torch.nn.Module):
         self.calls = 0
         self.model = torch.nn.Module()
         body = self.model.language_model = torch.nn.Module()
-        body.layers = torch.nn.ModuleList([TinyPackedStack(), TinyPackedStack()])
+        body.layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+        for layer in body.layers:
+            layer.mlp = torch.nn.Module()
+            layer.mlp.experts = TinyPackedStack()
         self.lm_head = torch.nn.Linear(2, 2, bias=False, device="meta")
         self.lm_head.weight = torch.nn.Parameter(torch.eye(2))
         body.dense = torch.nn.Linear(2, 2, bias=False, device="meta")
@@ -54,8 +58,8 @@ class TinyFitTeacher(torch.nn.Module):
         routes = (ids % 2).unsqueeze(-1)
         body = self.model.language_model
         x = body.dense(torch.stack([ids, torch.ones_like(ids)], dim=-1).float())
-        for stack in body.layers:
-            x = stack(x, routes, torch.ones_like(routes).float())
+        for layer in body.layers:
+            x = layer.mlp.experts(x, routes, torch.ones_like(routes).float())
         return self.lm_head(x)
 
 
@@ -102,7 +106,7 @@ def fit_fixture(tmp_path, monkeypatch, case, width):
     keys = {"model.dense": "model.language_model.dense.weight", "lm_head": "lm_head.weight"}
     routes, units, stacks = {}, {}, {}
     for layer in range(2):
-        stack = f"model.layers.{layer}"
+        stack = f"model.layers.{layer}.mlp.experts"
         members = []
         for expert in range(2):
             for role in ("gate_proj", "up_proj", "down_proj"):
@@ -133,6 +137,15 @@ def fit_fixture(tmp_path, monkeypatch, case, width):
     return teacher, fit, calibration
 
 
+def load_hessian_descriptors(monkeypatch):
+    load = torch.load
+    def load_held(path, **kwargs):
+        with os.fdopen(os.dup(int(path.removeprefix("/proc/self/fd/"))), "rb") as handle:
+            return load(handle, **dict(kwargs, mmap=False))
+    monkeypatch.setattr(torch, "load", load_held)
+    return load
+
+
 @pytest.mark.parametrize("width", [1, 2])
 def test_published_fit_reference(tmp_path, monkeypatch, width):
     from tessera.export import ActivationSource
@@ -144,8 +157,10 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
     teacher, fit, calibration = fit_fixture(tmp_path, monkeypatch, "", width)
     out = tmp_path / "out"
     pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
-    assert teacher.reservations["before fit Hessian pass"] == ([240, 208, 112] if width == 1 else [368, 112])
-    assert teacher.reservations["before fit Hessian writes"] == [1_048_608] * 10 and teacher.calls == len(fit) * (3 if width == 1 else 2)
+    assert teacher.reservations["before fit Hessian pass"] == [400]
+    assert len(teacher.reservations["before fit Hessian writes"]) == 1
+    assert min(teacher.reservations["before fit Hessian writes"]) >= stage.FINITE_SCRATCH_BYTES
+    assert teacher.calls == len(fit)
     receipt = campaign_json((out / "hessians.json").read_bytes())
     pin = campaign_json((out / "hessian_capture.pin.json").read_bytes())
     assert pin == receipt["hessian_reference"]
@@ -157,14 +172,10 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
         for expert in range(2):
             selected = 3**layer * x[fit.flatten() % 2 == expert]
             for role, factor in (("gate_proj", 1), ("up_proj", 1), ("down_proj", 3)):
-                rows[f"model.language_model.layers.{layer}.{expert}.{role}"] = selected * factor
+                rows[f"model.language_model.layers.{layer}.mlp.experts.{expert}.{role}"] = selected * factor
     expected = {k: sum(torch.outer(row, row) for row in data) for k, data in rows.items()}
     # Use the authenticated open file directly on fleet hosts. Tessera normally reopens it through procfs for mmap.
-    load = torch.load
-    def load_held(path, **kwargs):
-        with os.fdopen(os.dup(int(path.removeprefix("/proc/self/fd/"))), "rb") as handle:
-            return load(handle, **dict(kwargs, mmap=False))
-    monkeypatch.setattr(torch, "load", load_held)
+    load = load_hessian_descriptors(monkeypatch)
     with open_hessian_reference(ref) as owner:
         assert set(owner) == rows.keys()
         for name, gram in expected.items():
@@ -202,10 +213,19 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
 
 
 @pytest.mark.parametrize("case,reason", [("missing", "missing Hessian"), ("mismatch", "differs from fit"),
-    ("zero", "no fit rows"), ("routes", "routes differ"), ("weights", "weights differ"), ("source", "source changed"),
+    ("dense_zero", "no fit rows"), ("routes", "routes differ"), ("weights", "weights differ"), ("source", "source changed"),
     ("disk", "insufficient disk"), ("corrupt", "differs from census producer"), ("publish", "publish fault")])
 def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reason):
     teacher, _, _ = fit_fixture(tmp_path, monkeypatch, case, 1)
+    if case == "dense_zero":
+        # Keep the route receipt checks active with a teacher that skips its dense projection.
+        def bypass_dense(input_ids, use_cache):
+            routes = (input_ids.flatten() % 2).unsqueeze(-1)
+            x = torch.ones((input_ids.numel(), 2))
+            for layer in teacher.model.language_model.layers:
+                x = layer.mlp.experts(x, routes, torch.ones_like(routes).float())
+            return teacher.lm_head(x)
+        monkeypatch.setattr(teacher, "forward", bypass_dense)
     if case == "source":
         teacher.register_forward_hook(lambda *_: (tmp_path / "model/config.json").write_bytes(b"{}"))
     out = tmp_path / "out"
@@ -213,26 +233,493 @@ def test_refused_fit_leaves_no_output(tmp_path, monkeypatch, capsys, case, reaso
         monkeypatch.setattr(stage, "disk_usage", lambda _: SimpleNamespace(free=0))
     if case == "corrupt":
         (tmp_path / "model/model.safetensors").write_bytes(save({k: v+1 for k, v in teacher.state_dict().items()}))
+    trace = []
     if case == "publish":
-        rename, opened = Path.rename, stage.cache.open_hessian_reference
+        rename, fsync, opened = Path.rename, os.fsync, stage.cache.open_hessian_reference
         def before_rename(src, dst):
             if dst == out:
                 for name in ("inputs", "census.json", "capture_manifest.json", "hessians.json",
                              "hessian_capture.references.json", "hessian_capture.pin.json"):
                     assert (src / name).exists()
-            return rename(src, dst)
+            moved = rename(src, dst)
+            if dst == out:
+                trace.append("publish")
+            if src == out:
+                trace.append("rollback")
+            return moved
+        def sync(fd):
+            fsync(fd)
+            if os.path.samestat(os.fstat(fd), tmp_path.stat()):
+                trace.append("parent fsync")
         def post_publish(path):
             if path.parent == out:
                 raise ValueError("publish fault")
             return opened(path)
         monkeypatch.setattr(Path, "rename", before_rename)
+        monkeypatch.setattr(os, "fsync", sync)
         monkeypatch.setattr(stage.cache, "open_hessian_reference", post_publish)
     with pytest.raises(SystemExit) as err:
         pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
     assert err.value.code == 2 and reason in capsys.readouterr().err
     assert not out.exists()
+    if case == "publish":
+        assert trace == ["publish", "parent fsync", "rollback", "parent fsync"]
     if case in ("corrupt", "disk"):
         assert teacher.calls == 0
+
+
+@pytest.fixture
+def zero_route_capture(tmp_path, monkeypatch):
+    fit_fixture(tmp_path, monkeypatch, "zero", 2)
+    out = tmp_path / "out"
+    pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
+    return out / "hessian_capture.references.json"
+
+
+def test_zero_routes_at_tessera_publication(zero_route_capture):
+    from tessera.compensate import regularize_hessian
+    from tessera.errors import GrammarError
+    from tessera.export import ActivationSource
+    from prismaquant.tessera_reuse_authority import CANONICAL_CAPTURE
+
+    ref = zero_route_capture
+    descriptor = campaign_json(ref.read_bytes())
+    census = read_pin(ref.parent, descriptor["census"])
+    manifest = read_pin(ref.parent, descriptor["canonical_capture"])
+    zeros = {f"model.language_model.layers.{layer}.mlp.experts.1.{role}" for layer in range(2)
+             for role in ("gate_proj", "up_proj", "down_proj")}
+    assert {name for name, count in census["counts"].items() if count == 0} == zeros
+    assert manifest["identity"]["unrouted_experts"] == sorted(zeros)
+    with stage.cache.open_hessian_reference(ref) as owner:
+        assert owner.counts == census["counts"]
+        assert set(owner.committed_units()) == set(census["counts"])
+        for name in zeros:
+            payload = torch.load(ref.parent / manifest["entries"][name]["path"], weights_only=True)
+            x, h = stage.cache._validate_tensors(name, payload, census, 2)
+            assert x.shape == (0, 2) and x.dtype == torch.float32
+            assert not h.view(torch.int32).any() and payload["max_abs"] == 0.0
+            assert owner.commitment(name) == descriptor["hessians"][name]
+            gram = owner[name]
+            assert torch.equal(gram, h)
+            assert torch.equal(regularize_hessian(gram, count=owner.counts[name]), 1.025 * torch.eye(2))
+        resident = {name: owner[name] for name in owner}
+
+    zero = min(zeros)
+    for gram, valid in ((torch.zeros(2, 2), True), (torch.eye(2), False), (-torch.zeros(2, 2), False)):
+        activation = ActivationSource.from_capture(ref, canonical_capture=CANONICAL_CAPTURE,
+            refit_objective="hessian", ldlq_sigma=None, ldlq_block=2,
+            resident_hessians=resident | {zero: gram})
+        with activation.hessians:
+            if valid:
+                assert torch.equal(activation.for_unit(zero + ".weight", 2, "cpu")["refit_metric"], gram)
+            else:
+                with pytest.raises(GrammarError, match="resident Hessian must contain only"):
+                    activation.for_unit(zero + ".weight", 2, "cpu")
+    for mapping in (None, resident):
+        activation = ActivationSource.from_capture(ref, canonical_capture=CANONICAL_CAPTURE,
+            refit_objective="h^1.0", ldlq_sigma=None, ldlq_block=2, resident_hessians=mapping)
+        with activation.hessians:
+            assert torch.equal(activation.for_unit(zero + ".weight", 2, "cpu")["refit_metric"], torch.ones(2))
+
+
+def test_subset_reference_keeps_the_full_census(zero_route_capture):
+    from tessera.errors import GrammarError
+    from tessera.hessian_capture import capture_sha256_from_units
+
+    ref = zero_route_capture
+    descriptor = campaign_json(ref.read_bytes())
+    counts = descriptor["counts"]
+    commitments = {name: item for name, item in descriptor["hessians"].items() if counts[name] > 0}
+    digest = capture_sha256_from_units(descriptor["provenance"],
+                                       {name: item["sha256"] for name, item in commitments.items()})
+    subset = descriptor | dict(hessians=commitments, capture_sha256=digest,
+                               rows=[dict(units=sorted(commitments), capture_sha256=digest)])
+    path = ref.with_name("subset.references.json")
+    assert stage.cache.write_hessian_reference(path, subset) == digest
+    with stage.cache.open_hessian_reference(path) as owner:
+        assert set(owner) == set(commitments) < set(counts)
+        assert owner.counts == counts
+    with pytest.raises(GrammarError, match="counts/roster differ"):
+        stage.cache.write_hessian_reference(path, subset | dict(counts={k: counts[k] for k in commitments}))
+
+
+def test_zero_route_count_requires_an_integer(zero_route_capture):
+    from tessera.errors import GrammarError
+
+    ref = zero_route_capture
+    out = ref.parent
+    descriptor = campaign_json(ref.read_bytes())
+    census = read_pin(out, descriptor["census"])
+    manifest = read_pin(out, descriptor["canonical_capture"])
+    zero = manifest["identity"]["unrouted_experts"][0]
+    for value in (False, 0.0, -1):
+        counts = census["counts"] | {zero: value}
+        suffix = type(value).__name__
+        bad_census = write(out, "c-" + suffix, codec.encoded(census | dict(counts=counts)))
+        identity = manifest["identity"] | dict(census_sha256=bad_census["sha256"])
+        bad_manifest = write(out, "m-" + suffix, codec.encoded(manifest | dict(identity=identity)))
+        with pytest.raises(GrammarError, match="counts/roster differ"):
+            stage.cache.write_hessian_reference(out / "invalid-reference.json", descriptor | dict(
+                counts=counts, census=dict(path=str(out / bad_census["path"]), sha256=bad_census["sha256"]),
+                canonical_capture=dict(path=str(out / bad_manifest["path"]), sha256=bad_manifest["sha256"])))
+
+
+@pytest.mark.parametrize("value", [1.0, -0.0], ids=["nonzero", "negative-zero"])
+def test_zero_route_refuses_malformed_statistics(tmp_path, monkeypatch, capsys, value):
+    from tessera.errors import GrammarError
+
+    fit_fixture(tmp_path, monkeypatch, "zero", 2)
+    native = stage._FitGram.host_tensors
+    maximum = 0.0
+
+    def malformed(gram):
+        h, x, max_abs = native(gram)
+        if gram.count == 0:
+            h[0, 0] = value
+            return h, x, maximum
+        return h, x, max_abs
+
+    monkeypatch.setattr(stage._FitGram, "host_tensors", malformed)
+    bad = tmp_path / "bad"
+    argv = ["capture-hessians", str(tmp_path / "spec.json"), str(bad)]
+    with pytest.raises(SystemExit) as err:
+        pact_campaign.main(argv)
+    assert err.value.code == 2 and "nonzero statistics" in capsys.readouterr().err and not bad.exists()
+
+    # Feed malformed census and tensor values to the independent Tessera checks.
+    maximum = 7.0
+    monkeypatch.setattr(stage.cache, "require_zero_capture_statistics", lambda *_: None)
+    with pytest.raises(SystemExit) as err:
+        pact_campaign.main(argv)
+    assert err.value.code == 2 and "census max_abs must be zero" in capsys.readouterr().err and not bad.exists()
+    maximum = 0.0
+    pact_campaign.main(argv)
+    with stage.cache.open_hessian_reference(bad / "hessian_capture.references.json") as owner:
+        zero = next(name for name, count in owner.counts.items() if count == 0)
+        with pytest.raises(GrammarError, match="zero-count Hessian commitment"):
+            owner.commitment(zero)
+        with pytest.raises(GrammarError, match="zero-count Hessian commitment"):
+            owner.committed_units()
+        with pytest.raises(GrammarError, match="consumed Hessian must contain only"):
+            owner[zero]
+
+
+@pytest.mark.parametrize("model_type, case", [
+    ("llama", "stock"), ("qwen3", "stock"), ("lfm2", "stock"),
+    ("qwen4_exp", "stock"), ("qwen4_exp", "row_embedding"),
+    ("llama", "first_pre"), ("llama", "last_post"), ("llama", "between_layers"),
+    ("llama", "class_override"), ("llama", "class_call"), ("llama", "descendant_hook"),
+])
+def test_native_layer_replay_matches_full_forward(model_type, case, tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from functools import wraps
+    from inspect import unwrap
+    import sys
+    from unittest.mock import patch
+    from transformers import AutoConfig, AutoModelForCausalLM
+    from prismaquant.model_runtime import genuine_weight_initialization
+
+    options = (dict(layer_types=["conv", "full_attention"], block_ff_dim=32)
+               if model_type == "lfm2" else dict(intermediate_size=32, head_dim=8))
+    options.update(vocab_size=32, hidden_size=16, num_attention_heads=2,
+                   num_key_value_heads=1, num_hidden_layers=2)
+    fit = torch.tensor([[0, 2, 1], [3, 0, 1]])
+    with torch.random.fork_rng(), genuine_weight_initialization():
+        torch.manual_seed(123 if model_type == "qwen4_exp" else 164)
+        if model_type == "qwen3":
+            from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+            from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
+
+            model = Qwen3ForCausalLM(Qwen3Config(**options)).eval()
+        elif model_type == "qwen4_exp":
+            from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+            from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+
+            del options["intermediate_size"]
+            options["vocab_size"] = 64
+            config = Qwen4ExpTextConfig(**options, hc_count=4, hc_lowrank=4,
+                moe_intermediate_size=12, shared_expert_intermediate_size=20, num_experts=8,
+                num_experts_per_tok=2, layer_types=["linear_attention", "full_attention"],
+                linear_conv_kernel_dim=4, linear_key_head_dim=8, linear_value_head_dim=8,
+                linear_num_key_heads=2, linear_num_value_heads=2, indexer_n_heads=2,
+                indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4, indexer_compress_ratio=2,
+                ple_layer_ids=[1], ngram_size=2, heads_per_ngram=2, ngram_vocab_size_base=29,
+                make_ngram_vocab_size_divisible_by=2, eos_token_id=2, rope_parameters=dict(
+                    rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2]),
+                attn_implementation="eager", experts_implementation="eager")
+            model = Qwen4ExpForCausalLM(config).eval().to(torch.bfloat16)
+            model.requires_grad_(False)
+            fit = torch.randint(0, 64, (4, 11))
+            if case == "row_embedding":
+                from prismaquant.row_embedding import RowEmbedding
+
+                ple = model.model.layers[0].ple.ple_embedding
+                weight = ple.ngram_embedding.weight.detach()
+                path = tmp_path / "table.safetensors"
+                path.write_bytes(save({"embedding": weight}))
+                ple.ngram_embedding = RowEmbedding(weight.shape, [(path, "embedding")],
+                                                     device="cpu", dtype=weight.dtype)
+        else:
+            model = AutoModelForCausalLM.from_config(AutoConfig.for_model(model_type, **options)).eval()
+    config = model.config
+    roster = {i: [({f"projection{i}": layer.mlp.shared_expert.gate_proj if model_type == "qwen4_exp"
+                    else layer.self_attn.q_proj if hasattr(layer, "self_attn")
+                    else layer.conv.in_proj}, None)] for i, layer in enumerate(model.model.layers)}
+    shift = torch.linspace(-0.1, 0.1, config.hidden_size)
+    state = []
+    if case == "first_pre":
+        model.model.layers[0].register_forward_pre_hook(lambda _, args: (args[0] + shift, *args[1:]))
+    if case == "last_post":
+        model.model.layers[-1].register_forward_hook(lambda _, args, output: output + shift)
+    if case in ("class_override", "class_call"):
+        body = type(model.model)
+        method = "forward" if case == "class_override" else "__call__"
+        native = getattr(body, method)
+
+        @wraps(native)
+        def shifted_forward(self, *args, **kwargs):
+            with self.layers[1].register_forward_pre_hook(lambda _, inputs: (inputs[0] + shift, *inputs[1:])):
+                return native(self, *args, **kwargs)
+
+        monkeypatch.setattr(body, method, shifted_forward)
+    if case == "descendant_hook":
+        def scale_rows(_, args):
+            state.append(len(state) + 1)
+            return (args[0] * (1 + state[-1] / 4),)
+
+        for layer in model.model.layers:
+            layer.mlp.down_proj.register_forward_pre_hook(scale_rows)
+    if case == "between_layers":
+        class Wrapper(torch.nn.Module):
+            def forward(self, input_ids, use_cache):
+                x = self.model.embed_tokens(input_ids)
+                x = self.model.layers[0](x)
+                return self.lm_head(self.model.layers[1](x + shift))
+
+        with torch.random.fork_rng():
+            torch.manual_seed(165)
+            wrapper = Wrapper()
+            wrapper.config = config
+            wrapper.lm_head = model.lm_head
+            wrapper.model = torch.nn.Module()
+            wrapper.model.embed_tokens = model.model.embed_tokens
+            wrapper.model.layers = torch.nn.ModuleList([torch.nn.Linear(16, 16) for _ in range(2)])
+        model, roster = wrapper.eval(), {}
+    roster["lm_head"] = [({"lm_head": model.lm_head}, None)]
+    guard = SimpleNamespace(check=lambda *_, **__: None)
+    projections = {key: module for blocks in roster.values() for group, _ in blocks for key, module in group.items()}
+    rows = {key: [] for key in projections}
+    with torch.no_grad(), ExitStack() as stack:
+        for key, module in projections.items():
+            stack.enter_context(module.register_forward_pre_hook(
+                lambda _, args, key=key: rows[key].append(args[0].reshape(-1, args[0].shape[-1]).float().clone())))
+        for ids in fit:
+            model(input_ids=ids[None], use_cache=False)
+    state.clear()
+    stock = case in ("stock", "row_embedding")
+    head = model.lm_head
+    head_forward = unwrap(type(head).forward).__code__
+    codes = {id(layer): unwrap(type(layer).forward).__code__ for layer in model.model.layers}
+    calls = dict.fromkeys(codes, 0)
+
+    def count_calls(frame, event, _):
+        if event == "call":
+            module = frame.f_locals.get("self")
+            assert module is not head or frame.f_code is not head_forward, "decoder replay called lm_head"
+            if frame.f_code is codes.get(layer := id(module)):
+                calls[layer] += 1
+
+    with patch.object(stage, "_fit_chunk", wraps=stage._fit_chunk) as chunks:
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(count_calls if stock else previous)
+            layers = stage._fit_layers(model, None, fit, roster, {}, 2, guard, 2)
+            capture = {key: gram for layer in layers for key, gram in layer.items()}
+        finally:
+            sys.setprofile(previous)
+    assert bool(chunks.call_args_list) and all(
+        (call.kwargs.get("forwards") is not None) == stock for call in chunks.call_args_list)
+    if stock:
+        assert list(calls.values()) == [len(fit)] * len(codes)
+    if case == "descendant_hook":
+        assert state == [1, 2, 3, 4]
+    assert capture.keys() == {(key,) for key in projections}
+    for (key,), gram in capture.items():
+        assert gram.count == fit.numel()
+        h, x, maximum = gram.host_tensors()
+        expected = torch.cat(rows[key])
+        assert torch.equal(x, expected[:2]) and maximum == float(expected.abs().max())
+        assert torch.equal(h.view(torch.int32), sum(row.T @ row for row in rows[key]).view(torch.int32))
+
+
+def test_qwen4_packed_gram_matches_projection_tap():
+    from prismaquant.pact_campaign_probe import _packed_forward_tap
+
+    class Experts(TinyPackedStack):
+        num_experts = 2
+        act_fn = staticmethod(torch.nn.functional.silu)
+
+        def forward(self, hidden, ids, weights):
+            output = torch.zeros_like(hidden)
+            for expert in range(self.num_experts):
+                position, token = torch.where(ids.T == expert)
+                gate, up = torch.nn.functional.linear(hidden[token], self.gate_up_proj[expert]).chunk(2, dim=-1)
+                out = torch.nn.functional.linear(self.act_fn(gate) * up, self.down_proj[expert])
+                output.index_add_(0, token, out * weights[token, position, None])
+            return output
+
+    with torch.random.fork_rng():
+        torch.manual_seed(123)
+        stack = Experts().to(torch.bfloat16)
+        stack.gate_up_proj = torch.nn.Parameter(torch.randn(2, 32, 16, dtype=torch.bfloat16))
+        stack.down_proj = torch.nn.Parameter(torch.randn(2, 16, 16, dtype=torch.bfloat16))
+        rows = torch.randn(4, 11, 16, dtype=torch.bfloat16)
+    ids = torch.tensor([0, 1]).repeat(4, 11, 1)
+    weights = torch.tensor([0.375, 0.625], dtype=torch.bfloat16).expand(11, 2)
+    groups = {parent: {i: tuple(f"{i}.{name}" for name in names) for i in range(2)}
+              for parent, names in (("gate_up_proj", ("gate", "up")), ("down_proj", ("down",)))}
+    actual = {names: stage._FitGram(16) for experts in groups.values() for names in experts.values()}
+    reference = {}
+    def observe(names, x, _weights, _out):
+        reference.setdefault(names, stage._FitGram()).accumulate(x, 2)
+    with torch.no_grad():
+        windows = []
+        for x, route_ids in zip(rows, ids, strict=True):
+            routes = partial(lambda ids: (ids, weights), route_ids)
+            with _packed_forward_tap(stack, groups, observe, routes):
+                expected = stack(x, route_ids, weights)
+            windows.append((routes, x, route_ids, expected))
+        direct = stage._PackedFitRows(stack, groups, ids, actual, 2)
+        from unittest.mock import patch
+        with patch.object(stage, "patch", side_effect=AssertionError("patched F.linear")):
+            for routes, x, route_ids, expected in windows:
+                assert torch.equal(direct(routes, x, route_ids, weights), expected)
+    assert actual.keys() == reference.keys()
+    for key, gram in actual.items():
+        assert gram.count == reference[key].count == 44
+        h, x, maximum = gram.host_tensors()
+        old_h, old_x, old_maximum = reference[key].host_tensors()
+        assert torch.equal(x, old_x) and maximum == old_maximum
+        assert torch.equal(h.view(torch.int32), old_h.view(torch.int32))
+
+
+@pytest.mark.parametrize("case", ["bypass", "repeat", "width", "cpu", "split", "denied", "wrapper"])
+def test_fit_head_handoff_and_admission(monkeypatch, case):
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    with torch.random.fork_rng():
+        torch.manual_seed(4)
+        model = LlamaForCausalLM(LlamaConfig(hidden_size=128, intermediate_size=192, num_hidden_layers=1,
+            num_attention_heads=4, num_key_value_heads=2, vocab_size=16)).eval()
+    ids = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    width = 128
+    if case in {"bypass", "repeat"}:
+        def forward(input_ids, use_cache):
+            x = model.model(input_ids=input_ids, use_cache=use_cache).last_hidden_state
+            return x if case == "bypass" else model.lm_head(x) + model.lm_head(x)
+        monkeypatch.setattr(model, "forward", forward)
+    if case == "width":
+        monkeypatch.setattr(model, "lm_head", torch.nn.Linear(width + 1, 16, bias=False))
+    if case == "wrapper":
+        wrapper = torch.nn.Module()
+        wrapper.config, wrapper.lm_head, wrapper.forward = model.config, model.lm_head, model.forward
+    else:
+        wrapper = model
+    roster = {"lm_head": [({"lm_head": model.lm_head}, None)]}
+    admitted = []
+    fallback = case in {"bypass", "repeat", "wrapper"}
+    assert (stage._replay_layers(wrapper) is None) == fallback
+    reservation = "before fit Hessian pass" if fallback else "before fit head Hessian"
+    def check(label, *, reserve_bytes=0, reserve_device_bytes=0):
+        if label == reservation:
+            if case == "denied":
+                raise ValueError("head admission denied")
+            admitted.append((reserve_bytes, reserve_device_bytes))
+    check.separates_cpu_and_device_reservations = case == "split"
+    capture_head = stage._FitGram.capture_head
+    def observe_head(gram, *args, **kwargs):
+        assert admitted
+        return capture_head(gram, *args, **kwargs)
+    monkeypatch.setattr(stage._FitGram, "capture_head", observe_head)
+    result = stage._fit_layers(wrapper, None, ids, roster, {}, 2, SimpleNamespace(check=check), 1)
+    if case in {"bypass", "repeat", "width", "denied"}:
+        reason = {"bypass": "visit lm_head once", "repeat": "visit lm_head once",
+                  "width": "input width differs", "denied": "head admission denied"}[case]
+        with pytest.raises(ValueError, match=reason):
+            list(result)
+    else:
+        *_, head = list(result)
+        gram = head[("lm_head",)]
+        assert gram.count == ids.numel() and gram.hessian.nbytes == width**2 * 4
+        if case == "split":
+            assert admitted[0][0] >= 4 * 2 * width and admitted[0][1] >= 4 * (2 * width**2 + width * 3)
+        else:
+            assert admitted[0][0] >= 4 * (2 * width**2 + width * 5) and admitted[0][1] == 0
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_fit_writer_checks_completed_future_before_next_layer(tmp_path, monkeypatch, fail):
+    written, visited = [], []
+    def submit(fn, *args):
+        result = Future()
+        if fail:
+            result.set_exception(OSError("writer stopped"))
+        else:
+            result.set_result(fn(*args))
+        return result
+
+    def release(path, *, expected_stat, durable):
+        assert path.stat() == expected_stat and not durable
+        written.append(path.name)
+
+    def layers():
+        for key in ("a", "b"):
+            visited.append(key)
+            gram = stage._FitGram(512)
+            for _ in range(2):
+                gram.accumulate(torch.ones(256, 512), 512)
+            yield {(key,): gram}
+
+    def check(label, reserve_bytes=0):
+        if label == "before fit Hessian writes":
+            assert reserve_bytes >= 2 * 512**2 * 4 + stage.FINITE_SCRATCH_BYTES
+
+    monkeypatch.setattr(stage, "ENGINE", SimpleNamespace(width=2, submit=submit))
+    monkeypatch.setattr(stage, "release_activation_cache_file_pages", release)
+    run = partial(stage._write_fit_layers, tmp_path, layers(), dict(a="a", b="b"),
+                  SimpleNamespace(check=check), SimpleNamespace(require_unchanged=lambda: None), cuda=False)
+    if fail:
+        with pytest.raises(OSError, match="writer stopped"):
+            run()
+        assert visited == ["a"] and not written
+    else:
+        entries, counts, _, _, _ = run()
+        assert visited == ["a", "b"] and written == ["a.pt", "b.pt"]
+        assert entries.keys() == counts.keys() == {"a", "b"} and set(counts.values()) == {512}
+
+
+def test_fit_publish_syncs_destination_parent(tmp_path, monkeypatch):
+    fit_fixture(tmp_path, monkeypatch, "", 1)
+    out = tmp_path / "out"
+    trace = []
+    sync_capture, rename, fsync = stage._sync_capture, Path.rename, os.fsync
+    def sync_stage(path):
+        sync_capture(path)
+        trace.append("staged")
+    def publish(path, target):
+        result = rename(path, target)
+        if target == out:
+            trace.append("renamed")
+        return result
+    def sync(fd):
+        fsync(fd)
+        if os.path.samestat(os.fstat(fd), tmp_path.stat()):
+            trace.append("parent synced")
+    monkeypatch.setattr(stage, "_sync_capture", sync_stage)
+    monkeypatch.setattr(Path, "rename", publish)
+    monkeypatch.setattr(os, "fsync", sync)
+    pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
+    assert trace == ["staged", "renamed", "parent synced"]
 
 
 def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path, monkeypatch):
@@ -335,3 +822,241 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path, monkeyp
     with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
         stage._fit_chunk(teacher, fit, [[({"lm_head": teacher.lm_head}, None)]], {}, 1, SimpleNamespace(check=refuse_tight_cpu))
     assert teacher.calls == 0
+
+
+@pytest.mark.parametrize("mode", [
+    "stock", "stock_grouped", "reordered", "named_batched", "named_grouped",
+    "eager_registry", "custom_batched_registry", "direct_bypass",
+])
+def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    from transformers.integrations import moe
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+    from prismaquant import pact_campaign_probe as probe
+    from prismaquant.model_runtime import genuine_weight_initialization
+
+    backend = (
+        "grouped_mm" if mode in {"named_grouped", "stock_grouped"}
+        else ("eager" if mode == "eager_registry" else "batched_mm")
+    )
+    cfg = Qwen4ExpTextConfig(
+        vocab_size=64, hidden_size=16, num_hidden_layers=2, hc_count=4, hc_lowrank=4,
+        moe_intermediate_size=32, shared_expert_intermediate_size=20, num_attention_heads=2,
+        num_key_value_heads=1, head_dim=8, linear_conv_kernel_dim=4, linear_key_head_dim=8,
+        linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2, num_experts=8,
+        num_experts_per_tok=4, layer_types=["linear_attention", "full_attention"],
+        indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4,
+        indexer_compress_ratio=2, ple_layer_ids=[1], ngram_size=2, heads_per_ngram=2,
+        ngram_vocab_size_base=29, make_ngram_vocab_size_divisible_by=2, eos_token_id=2,
+        rope_parameters=dict(rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2]),
+        attn_implementation="eager", experts_implementation=backend,
+    )
+    with torch.random.fork_rng(), genuine_weight_initialization():
+        torch.manual_seed(123)
+        model = Qwen4ExpForCausalLM(cfg).eval().to(torch.bfloat16).requires_grad_(False)
+        fit = torch.randint(0, 64, (4, 11))
+    stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
+    last = stacks[1]
+    native = last.forward
+
+    def reordered(x, ids, weights):
+        return native(x.flip([0]), ids.flip([0]), weights.flip([0])).flip([0])
+
+    def named(x, ids, weights):
+        return native(hidden_states=x, top_k_index=ids, top_k_weights=weights)
+
+    def direct_bypass(x, ids, weights):
+        flat = ids.reshape(-1)
+        x_rep = x.repeat_interleave(ids.size(-1), dim=0)
+        gu = moe._batched_linear(x_rep, last.gate_up_proj[flat])
+        gate, up = gu.chunk(2, dim=-1)
+        out = moe._batched_linear(last.act_fn(gate) * up, last.down_proj[flat])
+        return (out.view(*ids.shape, -1) * weights.unsqueeze(-1)).sum(dim=1).to(x.dtype)
+
+    override = {"reordered": reordered, "named_batched": named, "named_grouped": named,
+                "direct_bypass": direct_bypass}.get(mode)
+    guard = SimpleNamespace(check=lambda *_, **__: None)
+    roster = {1: [({}, (last, {"down_proj": {e: (str(e),) for e in range(8)}}))],
+              "head": [({"lm_head": model.lm_head}, None)]}
+    with ExitStack() as scope:
+        if override is not None:
+            scope.enter_context(patch.object(last, "forward", override))
+        if mode == "eager_registry":
+            moe.ALL_EXPERTS_FUNCTIONS["eager"] = moe.batched_mm_experts_forward
+            scope.callback(moe.ALL_EXPERTS_FUNCTIONS.__delitem__, "eager")
+        if mode == "custom_batched_registry":
+            orig_batched = moe.ALL_EXPERTS_FUNCTIONS["batched_mm"]
+            def custom_reordered(self, hidden_states, top_k_index, top_k_weights):
+                return orig_batched(self, hidden_states.flip([0]), top_k_index.flip([0]), top_k_weights.flip([0])).flip([0])
+            moe.ALL_EXPERTS_FUNCTIONS["batched_mm"] = custom_reordered
+            scope.callback(moe.ALL_EXPERTS_FUNCTIONS.__setitem__, "batched_mm", orig_batched)
+        routes = probe.capture_routes(model, stacks, {"fit": fit})
+        traces = {s: tuple(routes[f"fit.layers.{i}.{k}"] for k in ("topk_ids", "topk_weights"))
+                  for i, s in stacks.items()}
+        if mode == "direct_bypass":
+            with pytest.raises(ValueError, match="cannot establish batched_mm expert row ownership"):
+                list(stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2))
+            return
+        if mode == "custom_batched_registry":
+            assert stage._replay_layers(model) is None
+            with pytest.raises(ValueError, match="unsupported experts implementation"):
+                list(stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2))
+            return
+        replay_expected = mode in {"stock", "stock_grouped", "eager_registry"}
+        assert (stage._replay_layers(model) is not None) == replay_expected
+        rows = [[] for _ in range(8)]
+        head_rows = []
+        if mode in {"named_grouped", "stock_grouped"}:
+            linear = moe._grouped_linear
+
+            def observe(x, weight, ends, **kw):
+                if weight is last.down_proj:
+                    bounds = [0, *ends.tolist()]
+                    for e in range(8):
+                        rows[e].append(x[bounds[e]:bounds[e + 1]].detach().float().clone())
+                return linear(x, weight, ends, **kw)
+            op = "_grouped_linear"
+        else:
+            linear = moe._batched_linear
+
+            def observe(x, weight, **kw):
+                if weight.shape[1:] == last.down_proj.shape[1:]:
+                    match = (weight[:, None, :, :] == last.down_proj[None, :, :, :]).flatten(2).all(-1)
+                    if match.any():
+                        assert match.sum(1).eq(1).all()
+                        for e in range(8):
+                            rows[e].append(x[match[:, e]].detach().float().clone())
+                return linear(x, weight, **kw)
+            op = "_batched_linear"
+
+        with (torch.no_grad(), patch.object(moe, op, observe),
+              model.lm_head.register_forward_pre_hook(
+                  lambda _, args: head_rows.append(args[0].reshape(-1, args[0].shape[-1]).float().clone()))):
+            for seq in fit:
+                model(input_ids=seq[None], use_cache=False)
+        with patch.object(stage, "_fit_chunk", wraps=stage._fit_chunk) as chunks:
+            actual = {key: v for batch in stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2)
+                      for key, v in batch.items()}
+        assert bool(chunks.call_args_list) and all(
+            (call.kwargs.get("forwards") is not None) == replay_expected for call in chunks.call_args_list)
+        expected_head = sum(r.T @ r for r in head_rows)
+        assert torch.equal(actual[("lm_head",)].hessian.view(torch.int32), expected_head.view(torch.int32))
+        for e in range(8):
+            expected = sum((x.T @ x for x in rows[e]), torch.zeros(32, 32))
+            assert actual[(str(e),)].count == sum(len(x) for x in rows[e])
+            assert torch.equal(actual[(str(e),)].hessian.view(torch.int32), expected.view(torch.int32))
+
+
+def test_stock_replay_accepts_installed_kernels_decorator_and_rejects_untrusted(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    import importlib.util
+    import sys
+    from types import ModuleType
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    with torch.random.fork_rng():
+        torch.manual_seed(7)
+        model = LlamaForCausalLM(LlamaConfig(
+            hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+            num_attention_heads=2, num_key_value_heads=1, vocab_size=32,
+        )).eval()
+    fit = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    guard = SimpleNamespace(check=lambda *_, **__: None)
+    roster = {i: [({f"q{i}": layer.self_attn.q_proj}, None)] for i, layer in enumerate(model.model.layers)}
+    roster["lm_head"] = [({"lm_head": model.lm_head}, None)]
+    layer_cls = type(model.model.layers[0])
+    orig_forward = layer_cls.forward
+
+    def load_decorator(pkg_dir, mod_name):
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        src = pkg_dir / "layer.py"
+        src.write_text(
+            "from functools import wraps\n"
+            "def decorate(fn):\n"
+            "    @wraps(fn)\n"
+            "    def new_forward(self, *args, **kwargs):\n"
+            "        return fn(self, *args, **kwargs)\n"
+            "    return new_forward\n"
+        )
+        spec = importlib.util.spec_from_file_location(mod_name, src)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return src, mod.decorate
+
+    kernels_dir = tmp_path / "fake_kernels"
+    kernels_src, kernels_decorate = load_decorator(kernels_dir, "_fake_kernels_layer")
+    untrusted_dir = tmp_path / "untrusted"
+    _, untrusted_decorate = load_decorator(untrusted_dir, "_untrusted_layer")
+
+    fake_pkg = ModuleType("kernels")
+    fake_pkg.__path__ = [str(kernels_dir)]
+
+    # Untrusted decorator outside kernels.__path__ fails closed.
+    monkeypatch.setattr(layer_cls, "forward", untrusted_decorate(orig_forward))
+    monkeypatch.setitem(sys.modules, "kernels", fake_pkg)
+    assert stage._replay_layers(model) is None
+
+    # Installed kernels decorator wrapping stock transformers forward is accepted and bit-exact.
+    monkeypatch.setattr(layer_cls, "forward", kernels_decorate(orig_forward))
+    assert stage._replay_layers(model) is not None
+    expected_rows = {f"q{i}": [] for i in range(2)}
+    expected_rows["lm_head"] = []
+    with torch.no_grad(), ExitStack() as scope:
+        for i, layer in enumerate(model.model.layers):
+            scope.enter_context(layer.self_attn.q_proj.register_forward_pre_hook(
+                lambda _, args, k=f"q{i}": expected_rows[k].append(args[0].reshape(-1, args[0].shape[-1]).float().clone())))
+        scope.enter_context(model.lm_head.register_forward_pre_hook(
+            lambda _, args: expected_rows["lm_head"].append(args[0].reshape(-1, args[0].shape[-1]).float().clone())))
+        for seq in fit:
+            model(input_ids=seq[None], use_cache=False)
+    actual = {k: v for batch in stage._fit_layers(model, None, fit, roster, {}, 2, guard, 2) for k, v in batch.items()}
+    for key, rows in expected_rows.items():
+        expected_h = sum(r.T @ r for r in rows)
+        assert torch.equal(actual[(key,)].hessian.view(torch.int32), expected_h.view(torch.int32))
+
+    # Removing kernels from sys.modules fails closed.
+    monkeypatch.delitem(sys.modules, "kernels")
+    assert stage._replay_layers(model) is None
+
+    # Modifying kernels source on disk after decoration fails closed.
+    monkeypatch.setitem(sys.modules, "kernels", fake_pkg)
+    kernels_src.write_text("# modified after import\n")
+    assert stage._replay_layers(model) is None
+
+    # Monkeypatching moe.grouped_mm_experts_forward itself (non-stock code) fails closed.
+    from transformers.integrations import moe
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+    q4_cfg = Qwen4ExpTextConfig(
+        vocab_size=64, hidden_size=16, num_hidden_layers=1, hc_count=4, hc_lowrank=4,
+        moe_intermediate_size=32, shared_expert_intermediate_size=20, num_attention_heads=2,
+        num_key_value_heads=1, head_dim=8, linear_conv_kernel_dim=4, linear_key_head_dim=8,
+        linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2, num_experts=4,
+        num_experts_per_tok=2, layer_types=["full_attention"],
+        indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4,
+        indexer_compress_ratio=2, ple_layer_ids=[], ngram_size=2, heads_per_ngram=2,
+        ngram_vocab_size_base=29, make_ngram_vocab_size_divisible_by=2, eos_token_id=2,
+        rope_parameters=dict(rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2]),
+        attn_implementation="eager", experts_implementation="grouped_mm",
+    )
+    q4 = Qwen4ExpForCausalLM(q4_cfg).eval()
+    assert stage._replay_layers(q4) is not None
+    orig_grouped = moe.grouped_mm_experts_forward
+    def patched_grouped(*args, **kwargs):
+        return orig_grouped(*args, **kwargs)
+    monkeypatch.setattr(moe, "grouped_mm_experts_forward", patched_grouped)
+    monkeypatch.setitem(moe.ALL_EXPERTS_FUNCTIONS, "grouped_mm", patched_grouped)
+    assert stage._replay_layers(q4) is None
+
+    # GradientCheckpointingLayer inheriting torch.nn.Module.__call__ (transformers >=5.26) is accepted,
+    # while a monkeypatched __call__ fails closed.
+    from transformers.modeling_layers import GradientCheckpointingLayer
+    monkeypatch.undo()
+    monkeypatch.setattr(GradientCheckpointingLayer, "__call__", torch.nn.Module.__call__)
+    assert stage._replay_layers(model) is not None
+    def custom_gcl_call(self, *args, **kwargs):
+        return torch.nn.Module.__call__(self, *args, **kwargs)
+    monkeypatch.setattr(GradientCheckpointingLayer, "__call__", custom_gcl_call)
+    assert stage._replay_layers(model) is None

@@ -42,12 +42,15 @@ def test_where_the_research_wire_is_attested_the_encode_is_unchanged(fmt, struct
 
 
 @pytest.mark.parametrize("rung", [640, 768])
-def test_subcap_wire_planning_grants_no_dense_route(rung):
+def test_subcap_wire_planning_grants_no_gfx1201_dense_route(rung):
     from prismaquant.tessera_formats import tessera_served_route_refusal
     from prismaquant import tessera_runtime_contract as contract
     assert tessera_served_route_refusal("TESSERA_E2M1_K2", rung, structure="dense") is None
     table = contract.installed_runtime_snapshot().eligibility
-    assert not any(c.family == "TESSERA_E2M1_K2" and c.covers_rate(rung) for c in table.cells)
+    dense = [c for c in table.cells if c.platform == "gfx1201" and c.family == "TESSERA_E2M1_K2"
+             and c.structure == "dense"]
+    assert {c.regime for c in dense if c.covers_rate(896)} == {"batch", "decode"}
+    assert not any(c.covers_rate(rung) for c in dense)
 
 
 def test_served_wire_mismatch_refuses_with_the_planning_reason(monkeypatch):

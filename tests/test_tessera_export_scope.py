@@ -157,6 +157,29 @@ def test_pinned_body_export_enforces_tp_ceiling(pinned_body, tp):
         assert report["by_unit"][DENSE]["route_status"] == "backed_with_serve_flag"
 
 
+@pytest.mark.parametrize("platform", ["gfx1201", "sm_121"])
+def test_fp8_t2_dense_export_requires_tp1(pinned_body, platform):
+    from dataclasses import replace
+
+    target, path = pinned_body
+    operator = "e4m3_per_row_unfloored_t2"
+    cells = json.loads(export.packaged_contract_path().read_bytes())["lane_eligibility"]["cells"]
+    cell = next(c for c in cells if c["platform"] == platform and c["structure"] == "dense"
+                and c["activation_contract"] == operator and 1024 in c["rungs_q256"])
+    target = replace(target, platform=platform, runtime_image=cell["runtime"]["image"])
+    scope = {"target": target.as_dict(), "by_unit": {DENSE: target.context("dense").as_dict()}}
+    for degree in (1, 2):
+        scope["tp_degree"] = degree
+        path.write_text(json.dumps({DENSE: "TESSERA_E4M3_K1_R1024@" + operator, "tessera_serving_scope": scope}))
+        if degree == 1:
+            route = export.require_assignment_scope(path.parent, path, target=target)["by_unit"][DENSE]
+            assert route["route_status"] == "backed_with_serve_flag"
+            assert {r["activation_contract"] for r in route["regime_routes"]} == {operator}
+        else:
+            with pytest.raises(export.TesseraExportLaneError, match="tp2_unattested: .*up to world size 1"):
+                export.require_assignment_scope(path.parent, path, target=target, admit_research_routes=True)
+
+
 @pytest.mark.parametrize("nested", [
     {"export_container": "compressed_tensors", "tp_degree": 4},
     {"serving_lane_provenance": {
@@ -851,7 +874,7 @@ def test_current_pin_head_producer_and_cell_admission(tmp_path, rows, tp, tied, 
     admitted = tessera_output_head_formats(tmp_path, profile, context, tensor_parallel=tp)
     if expected:
         assert {"BF16", fmt} <= admitted
-        bf16 = {f"TESSERA_BF16_K1_R{rung}" for rung in (832, 880, 960, 1024, 1088)} if tp == 1 else set()
+        bf16 = {f"TESSERA_BF16_K1_R{rung}" for rung in (832, 880, 896, 960, 1024, 1088, 1152)} if tp == 1 else set()
         assert {name for name in admitted if name.startswith("TESSERA_BF16_")} == bf16
         assert all(name == "BF16" or name.startswith("TESSERA_E4M3_") for name in admitted - bf16)
         foreign = replace(context, runtime_image="vllm/vllm-openai@sha256:" + "a" * 64)

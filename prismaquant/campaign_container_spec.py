@@ -15,7 +15,7 @@ import re
 import runpy
 
 
-PACT_PRODUCER_STAGES = frozenset(("wire-shard", "export-arm"))
+PACT_PRODUCER_STAGES = frozenset(("capture-hessians", "stage1", "wire-shard", "export-arm"))
 PACT_SERVING_STAGES = frozenset(("stage2", "stage4"))
 PACT_CAPTURE_STAGES = frozenset(("capture-routes", "capture-hessians", "stage1"))
 PACT_CONTAINER_STAGES = PACT_CAPTURE_STAGES | PACT_PRODUCER_STAGES | PACT_SERVING_STAGES
@@ -91,7 +91,7 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
     if spec.get("env") != pact_container_environment(stage, image):
         raise RuntimeError("PACT container environment or PYTHONPATH differs from the stage")
     expected = None
-    if stage not in PACT_CAPTURE_STAGES:
+    if stage != "capture-routes":
         pin_path = checkout / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"
         pin = json.loads(pin_path.read_bytes())
         expected = pact_tessera_mount(stage, pin.get("producer_commit", pin.get("commit")), pin["contract_sha256"])

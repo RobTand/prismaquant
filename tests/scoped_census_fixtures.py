@@ -39,7 +39,7 @@ def _launch(image):
             "local_id": "fixture", "refused": False, "reason": "pinned", "fix": None}
 
 
-def fixture(tmp_path, monkeypatch, *, structure="routed_moe", image=IMAGE, owner=None):
+def fixture(tmp_path, monkeypatch, *, structure="routed_moe", image=IMAGE, owner=None, operator=None):
     owner = owner or (OWNER if structure == "routed_moe" else "model.layers.0.self_attn.o_proj")
     target = {"platform": "sm_121", "runtime_image": image,
               "execution_mode": "eager", "residency": "resident"}
@@ -74,7 +74,7 @@ def fixture(tmp_path, monkeypatch, *, structure="routed_moe", image=IMAGE, owner
     units = [role["tensor"].removesuffix(".weight") for role in roles]
     scope = {"target": target, "by_unit": {unit: context for unit in units}}
     scope["by_unit"]["model.embed_tokens"] = {**target, "structure": "dense"}
-    assignment = {unit: {"data_type": "tessera", "tessera_format": FORMAT} for unit in units}
+    assignment = {unit: {"data_type": "tessera", "tessera_format": FORMAT + ("@" + operator if operator else "")} for unit in units}
     assignment["model.embed_tokens"] = "BF16"
     assignment["__prismaquant__"] = {"tessera_serving_scope": scope}
     config = {"architectures": ["Lfm2MoeForCausalLM"], "model_type": "lfm2_moe",
@@ -82,6 +82,9 @@ def fixture(tmp_path, monkeypatch, *, structure="routed_moe", image=IMAGE, owner
                   "group_0": {"format": "TESSERA", "targets": [owner], "scheme": scheme}}}}
     manifest = {"modules": {owner: {"structure": structure, "family": "TESSERA_FP8",
                                    "grid": "E4M3", "q256": 1024, "roles": roles}}}
+    if operator:
+        config["quantization_config"]["quant_method"] = "tessera_activation_v1"
+        scheme["activation_contract"] = manifest["modules"][owner]["activation_contract"] = operator
     if structure == "routed_moe":
         manifest["modules"][owner]["experts"] = 2
     binding = {"layer_config_json": _text(assignment), "config_json": _text(config),
@@ -111,7 +114,7 @@ def fixture(tmp_path, monkeypatch, *, structure="routed_moe", image=IMAGE, owner
     for phase, m in (("decode", 1), ("prefill", 64)):
         census["records"][phase] = {module: {"kind": kind, "policy": "TESSERA_FP8:resident",
                                             "symbol": symbol, "decoder": decoder,
-                                            "contract": "fp8_per_token_dynamic", "state": "served",
+                                            "contract": operator or "fp8_per_token_dynamic", "state": "served",
                                             "shape": f"M{m}:N128:K128"}}
         census["record_owner"][phase] = {module: owner}
     formats = {FAMILY: {"family": FAMILY, "kind": "tessera_wire", "grid": "E4M3",

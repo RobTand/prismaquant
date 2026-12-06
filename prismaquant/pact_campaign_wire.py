@@ -74,6 +74,18 @@ def _dense_partitions(config, owner, runtime, rows, *, head_tensor):
     return partition_members(owner, members, rows, sizes, padding_rows=source_padding_rows(owner, members, config))
 
 
+def _capture_rank_sizes(plan, module, output, pending):
+    from .pact_campaign_io import runtime_command
+
+    entries = {record["file"]: dict(unit=unit, role=role) for unit, role, record in pending}
+    geometry = dict(tensor_parallel=plan["tensor_parallel"],
+                    rank_shapes={unit: plan["rank_shapes"][unit] for unit, _, _ in pending})
+    sizes = runtime_command(["-m", "tools.pact_runtime_rank_frames", "role-rank-sizes"],
+                            dict(plan=geometry, module=module, root=str(output), entries=entries))
+    for _, _, record in pending:
+        record["rank_blob_bytes"] = sizes[record["file"]]
+
+
 def _encode_wire_shard(plan, spec, base, output, device, block, members, formats, activation):
     from safetensors import safe_open
     from tessera.cached_unit import make_unit_record
@@ -114,6 +126,7 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
                     scales[fmt] = validate_nvfp4_dense_input_scales(
                         {owner: keys}, {}, inputs, ref.path, operators=dict.fromkeys(keys, operator))[owner]
     catalog = defaultdict(dict)
+    rank_roles = []
     for i, name in enumerate(members):
         routed = plan["expert_units"].get(name)
         tensor = routed["tensor"] if routed else plan["source_keys"][name]
@@ -144,57 +157,93 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
                     verify=True, **extra)[0].blob
                 filename = f"{i}-{j}-{fmt}.tessera"
                 ref = write(output, filename, wire)
-                records.append(dict(make_unit_record(wire, identity, filename=filename),
-                                    rel_path=filename, source_wire_sha256=ref["sha256"]))
+                record = dict(make_unit_record(wire, identity, filename=filename), rel_path=filename, source_wire_sha256=ref["sha256"])
+                if plan["tensor_parallel"] > 1:
+                    role = dict(role=routed["projection"] if routed else part.role, tensor=tensor, rows=role_weight.shape[0],
+                                source_rows=weight.shape[0], cols=weight.shape[1], cached_blob_sha256=ref["sha256"])
+                    rank_roles.append((name, role, record))
+                records.append(record)
             catalog[fmt][name] = records[0] if len(records) == 1 else records
+    if rank_roles:
+        _capture_rank_sizes(plan, block["module"], output, rank_roles)
     result = write(output, "wire-shard.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
     write(output, "wire-shard.pin.json", codec.encoded(result))
 
 
-def scored_wires(weights, formats, spec, base):
-    import torch
-    from tessera.tensor_digest import tensor_identity
-    from tessera.unit_artifact import read_unit_artifact
+def stage1_wire_catalog(spec, base, plan):
 
     ref = spec["wire_shard"]
     root = pin(base, ref).path.resolve().parent
     shard = read_pin(base, ref)
-    plan = read_pin(base, spec["plan_inputs"])
     for key in ("block", "start", "end", "plan_inputs", "topology", "source_files", "fit_ids", "calibration",
                 "hessian_reference", "input_scales", "environment"):
         require(spec.get(key) == shard["inputs"].get(key), f"wire producer and B2 differ on {key}")
     if plan["stacks"]:
         for key in ("route_capture", "routing_traces"):
             require(spec[key]["sha256"] == shard["inputs"][key]["sha256"], f"wire producer and B2 differ on {key}")
-    catalog = shard["catalog"]
-    source_keys = plan["source_keys"]
+    return root, shard["catalog"]
+
+
+STAGE1_TILE_ELEMENTS = 1 << 24
+
+
+def _decode_role(raw, weight, recipe):
+    from tessera.unit_artifact import parse_unit_artifact, read_unit_artifact, reconstruct_unit
+
+    if weight.numel() <= STAGE1_TILE_ELEMENTS or recipe.get("body") != "window":
+        return read_unit_artifact(raw, device=weight.device).to(weight.dtype)
+    from tessera.slicing import shard_granularity, slice_unit
+
+    parsed = parse_unit_artifact(raw, device=weight.device)
+    require((parsed.manifest.geometry.rows, parsed.manifest.geometry.columns) == tuple(weight.shape),
+            "wire geometry differs from native weight")
+    granularity, _ = shard_granularity(parsed)
+    rows = max(1, STAGE1_TILE_ELEMENTS // (weight.shape[1] * granularity)) * granularity
+    result = weight.new_empty(weight.shape)
+    for start in range(0, weight.shape[0], rows):
+        stop = min(start + rows, weight.shape[0])
+        unit = slice_unit(parsed, rows=(start, stop))
+        result[start:stop].copy_(reconstruct_unit(unit, parsed.forests, parsed.code))
+    return result
+
+
+def scored_wires(weights, formats, root, catalog, source_keys, identities):
+    import torch
+    from tessera.tensor_digest import tensor_identity
     renders, cells = {}, defaultdict(dict)
     for name, weight in weights.items():
-        original = tensor_identity(weight)
+        if name not in identities:
+            identities[name] = tensor_identity(weight)
+        original = identities[name]
         for fmt in formats:
             parts = wire_roles(catalog[fmt][name])
             decoded, digests = [], []
             offset = 0
             for record in parts:
                 identity = record["identity"]
-                actual = original
+                role_weight, actual = weight, original
                 if len(parts) > 1:
                     section = identity["dense_slice"]
                     count = section["source_rows"]
                     require(section["row_offset"] == offset and section["padding_rows"] == 0
                             and section["tensor"] == source_keys[name],
                             f"noncontiguous or different dense slice for {name}")
-                    actual = tensor_identity(weight.narrow(0, offset, count))
+                    role_weight = weight.narrow(0, offset, count)
+                    section_key = (name, offset, count)
+                    if section_key not in identities:
+                        identities[section_key] = tensor_identity(role_weight)
+                    actual = identities[section_key]
                     offset += count
                 path = root / record["file"]
                 raw = path.read_bytes()
                 digest = bytes_sha256hex(raw)
                 require(identity["source"] == actual and digest == record["source_wire_sha256"] == record["blob_sha256"]
                         and len(raw) == record["blob_bytes"], f"wire differs from native source or cache for {name}")
-                decoded.append(read_unit_artifact(raw, device=weight.device).to(weight.dtype))
+                decoded.append(_decode_role(raw, role_weight, identity.get("recipe", {})))
+                del raw
                 digests.append(digest)
                 record.update(file=str(path), rel_path=str(path))
             require(len(parts) == 1 or offset == weight.shape[0], f"incomplete wire slices for {name}")
             renders[name, fmt] = decoded[0] if len(parts) == 1 else torch.cat(decoded)
             cells[name][fmt] = dict(shape=list(weight.shape), wire_sha256=role_digest(digests))
-    return renders, cells, catalog
+    return renders, cells

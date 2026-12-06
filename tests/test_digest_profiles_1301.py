@@ -207,6 +207,7 @@ PROFILE_BINDINGS = (
     ("prismaquant.perturbed_x_cache", "_exact_activation_json", DIRECT_ASCII_STRICT, "text"),
     ("prismaquant.artifact_registry", "canonical_layer_config_json", DIRECT_ASCII_LAX, "text"),
     ("prismaquant.artifact_registry", "layer_config_sha256", DIRECT_ASCII_LAX, "sha256"),
+    ('prismaquant.streamed_model_identity', "canonical_fingerprint_key", DIRECT_ASCII_LAX, "text"),
     ("prismaquant.model_walk", "_canonical", DIRECT_ASCII_LAX_DEFAULT_STR, "text"),
 )
 
@@ -221,11 +222,6 @@ def test_binding_is_the_profile_method(module_name, name, profile, method):
 
 def test_aura_round_trip_binding_is_the_owner():
     assert aura_checkpoint_journal._canonical_json is digests.canonical_json
-
-
-def test_fingerprint_key_accepts_its_public_keyword():
-    identity = importlib.import_module("prismaquant.streamed_model_identity")
-    assert identity.canonical_fingerprint_key(fingerprint={"source": "example"}) == '{"source":"example"}'
 
 
 # ---------------------------------------------------------------------------

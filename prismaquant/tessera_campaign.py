@@ -3448,7 +3448,7 @@ def _prefetch_selected_capture(args, *, expected_identity, census, names, device
     policy = normalize_verified_activation_load(args.capture_load_policy)
     execution = {} if policy is not None else None
     values, capture = store.prefetch_capture(args.calibration_cache,
-        expected_identity=expected_identity, census=census, names=names, device=device,
+        expected_identity=expected_identity, census=census, census_path=getattr(args, "calibration_census", None), names=names, device=device,
         expected_sha256=args.calibration_cache_sha256,
         resource_check=None if guard is None else guard.check, release_file_pages=True,
         **(dict(verified_load_policy=policy, load_execution=execution) if policy is not None else {}))
@@ -4452,7 +4452,7 @@ def _main(argv, *, source_scope, waits) -> int:
         if completed_capture.exists():
             _values, record = calibration_store.prefetch_capture(
                 completed_capture, expected_identity=capture_identity,
-                census=census, names=sorted(capture_identity['units']), device="cpu")
+                census=census, census_path=args.calibration_census, names=sorted(capture_identity['units']), device="cpu")
             print(f"[campaign] complete calibration capture reused: {record}", flush=True)
             return 0
     if args.calibration_cache:
@@ -4472,7 +4472,7 @@ def _main(argv, *, source_scope, waits) -> int:
         else:
             values, calibration_cache = calibration_store.prefetch_capture(
                 args.calibration_cache, expected_identity=capture_identity,
-                census=census, names=targets, device=device,
+                census=census, census_path=args.calibration_census, names=targets, device=device,
                 expected_sha256=args.calibration_cache_sha256)
         acts, hessians, hessian_rows, act_max_abs = values
         if selected_guard is not None and not streaming_head:

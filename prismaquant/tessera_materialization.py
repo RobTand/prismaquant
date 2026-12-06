@@ -245,7 +245,7 @@ def run(plan_path, group_index, *, anchor_batch_size=1):
             attention_implementation=model.config._attn_implementation)
         (acts,hessians,counts,maxima), _record = calibration_store.prefetch_capture(
             cache_record['path'],expected_sha256=cache_record['sha256'],
-            expected_identity=cache_identity,census=census,names=names,device=device)
+            expected_identity=cache_identity,census=census,census_path=data['census_path'],names=names,device=device)
     else:
         acts, hessians, counts, maxima = calibration_forward.capture_activation_statistics(
             model, names, tokens, provenance['max_act_rows'], device,

@@ -1,5 +1,4 @@
 """Released-pin rendering admission cannot borrow another v5 runtime's cells."""
-from prismaquant import tessera_wire_plan
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -107,7 +106,6 @@ def test_spec_synthesis_threads_explicit_context_through_the_menu(monkeypatch):
         seen.append(serving_context)
         return SimpleNamespace(admits=lambda _mode: serving_context == expected)
     monkeypatch.setattr(menu, "route_admission", admission)
-    monkeypatch.setattr(tessera_wire_plan, "tessera_rung_is_serialisable", lambda _name: True)
     assert render._producer_eligible(NAME, serving_context=expected)
     spec = render.synthesize_tessera_spec(NAME, serving_context=expected)
     assert spec.producer_eligible
@@ -126,7 +124,6 @@ def test_research_mode_keeps_writable_unattested_rungs(monkeypatch):
     monkeypatch.setattr(menu, "route_admission", lambda _name: SimpleNamespace(
         requires_serving_context=True, admits=lambda _mode: True))
     monkeypatch.setattr(menu, "menu_mode", lambda: menu.MENU_RESEARCH)
-    monkeypatch.setattr(tessera_wire_plan, "tessera_rung_is_serialisable", lambda _name: True)
     assert render._producer_eligible(NAME)
 
 

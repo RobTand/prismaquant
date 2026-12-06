@@ -3,7 +3,7 @@
 from functools import lru_cache
 import re
 
-from .activation_operators import candidate_format, grid_weight_family, resolve_activation_contract
+from .activation_operators import candidate_format, grid_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
@@ -164,11 +164,11 @@ def manifest_role_formats(module, unit_by_tensor):
     family = module["family"]
     contract = module_activation_contract(family, module, "catalog frame")
     grid, = ROUTES[family]["grids"]
-    weight = grid_weight_family(grid)
+    weight = grid_family(grid)
     formats = {}
     for role in module["roles"]:
         unit = unit_by_tensor[role["tensor"]]
-        if role.get("family", family) != family or role.get("grid", grid) != grid:
+        if role.get("family", family) != family or role.get("grid", grid) != grid or role.get("activation_contract", contract) != contract:
             raise ValueError(f"manifest role changes the lane at {unit}")
         q256 = role["q256"]
         if type(q256) is not int or q256 <= 0:

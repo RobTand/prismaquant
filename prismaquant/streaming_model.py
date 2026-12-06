@@ -471,10 +471,14 @@ class _ResidentSourceDemand(NamedTuple):
             max(self.window_device_bytes[w] for w in selected),
         )
 
-    def admit(self, resource_check, device, remaining, label, *, windows=None):
+    def admit(self, resource_check, device, remaining, label, *, windows=None, prefetch=()):
         from .memory_management import reserve_allocation
 
         cpu_transient, device_transient = self._window_transients(windows)
+        if prefetch:
+            ahead_cpu, ahead_device = self._window_transients(prefetch)
+            cpu_transient += ahead_cpu
+            device_transient += ahead_device
         if device.type == "cpu":
             reserve_allocation(resource_check, label,
                                cpu_bytes=remaining + device_transient)
@@ -2077,7 +2081,8 @@ def _build_streaming_context(model_path: str, *,
 def load_resident_source_model(model_path: str, *, device: torch.device,
                                dtype: torch.dtype, offload_folder: str,
                                resource_check, attn_implementation: str | None = None,
-                               requires_grad: bool = False, source_authentication=None, replica_binding=None):
+                               requires_grad: bool = False, source_authentication=None, replica_binding=None,
+                               prefetch_headroom=None):
     """Load one admitted resident text model through the source decoder.
 
     ``resource_check`` is the existing memory guard's required callback.
@@ -2090,10 +2095,11 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
     context = None
     heads = []
     failure = None
+    lookahead = 1 + (prefetch_headroom is not None)
     try:
         context = _build_streaming_context(
             model_path, device=device, dtype=dtype, offload_folder=offload_folder,
-            cache_headroom_gb=0, layers_per_shard=1, max_cache_slots=2, prefetch_workers=1,
+            cache_headroom_gb=0, layers_per_shard=1, max_cache_slots=1 + lookahead, prefetch_workers=lookahead,
             prefetch_min_available_gb=0, attn_implementation=attn_implementation,
             resident_resource_check=resource_check, source_authentication=source_authentication,
             replica_binding=replica_binding)
@@ -2108,12 +2114,22 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
         value = None
         remaining = sum(demand.final_bytes.values()) - demand.final_bytes["head"]
         context.begin_source_initialization_audit()
+        prefetched = None
         for position, layer in enumerate(context.source_layers):
-            remaining_windows = tuple(str(index) for index in context.source_layers[position:])
-            demand.admit(resource_check, device, remaining,
-                         f"resident_source:before_layer:{layer}",
-                         windows=remaining_windows)
-            context.schedule_prefetch(layer)
+            if layer != prefetched:
+                remaining_windows = tuple(str(index) for index in context.source_layers[position:])
+                label = f"resident_source:before_layer:{layer}"
+                demand.admit(resource_check, device, remaining, label, windows=remaining_windows)
+                successors = context.source_layers[position+1:position+lookahead]
+                prefetched = None
+                if successors:
+                    ahead = tuple(map(str, successors))
+                    if sum(demand._window_transients(ahead)) <= prefetch_headroom():
+                        demand.admit(resource_check, device, remaining, label, windows=remaining_windows, prefetch=ahead)
+                        prefetched, = successors
+                context.schedule_prefetch(layer)
+                if prefetched is not None:
+                    context.schedule_prefetch(prefetched)
             context.install(layer, require_prefetched=True, prefetch_following=False,
                             resident_tensor_dtypes=demand.tensor_dtypes)
             remaining -= demand.final_bytes[str(layer)]

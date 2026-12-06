@@ -124,7 +124,8 @@ def _mixed_fixture_census(receipt, module, units, assignments, mixed):
                 recipe = served_recipe(grid, q, "routed_moe")
                 rates = get_tessera_family(family).column_schedule(q, 256, recipe=recipe)
                 layouts.append(dict(expert=i // 3, group="w2" if i % 3 == 2 else "w13", rows=256, cols=256,
-                                    projection=unit.rsplit(".", 1)[-1], rates=list(rates), window_bits=recipe.window_bits))
+                                    projection=unit.rsplit(".", 1)[-1], rates=list(rates), window_bits=recipe.window_bits,
+                                    table_sha256=bytes_sha256hex(bytes((1 << recipe.window_bits) * (1 if family == FP4 else 2)))))
             size = sum(routed_stack_resident_bytes(family_for(grid), len(pairs), layouts,
                        expert_classes=config["expert_classes"], native_library=library, activation_contract=activation))
             lane = uniform if len(set(pairs)) == 1 else classes
@@ -203,6 +204,24 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
             for i, (unit, fmt) in enumerate(assignment.items()):
                 cost = components[i] if components is not None else loss if i == 0 else 0
                 b2.setdefault(unit, {}).setdefault(fmt, dict(b2=cost, wire_sha256="a" * 64))
+    if mixed:
+        from tests.pact_timing_fixtures import held_out_capture, pin_measured_tuples, pin_timing_capture, routed_control_capture
+
+        ticks = receipt["ticks_per_ms"]
+        models = receipt["fused_models"]
+        if models:
+            captures = []
+            for model in models:
+                observations = [(group, row["rung"], ticks) for group, field in (
+                    ("w13", "w13_deltas"), ("w2", "w2_deltas"), ("class_count", "class_overhead_ticks"))
+                    for row in model[field]]
+                captures.append(routed_control_capture(model["operator"], model["phase"], model["lane"],
+                                                       model["reference_q256"], ticks, observations))
+            pin_timing_capture(root, receipt, "trials", dict(routed_controls=captures,
+                               held_out=[held_out_capture(m) for m in models]))
+        else:
+            pin_measured_tuples(root, receipt, [(phase, [key], ticks) for phase in scope["phases"]
+                                for key, op in scope["operators"].items() if len(set(op["reference_rungs"])) > 1])
     present = sorted({op["family"] for op in scope["operators"].values()} - {"stock"})
     for phase, size in product(scope["phases"], (1, 2)):
         for families in combinations(present, size):
@@ -1678,11 +1697,11 @@ def test_mixed_catalog_shares_frames_and_refuses_repinned_bytes(tmp_path, monkey
     ("ampere", BF, (1088, 1088, 1024), FORMATS[1], "excludes fixed format"),
     ("blackwell", BF, (1088, 1088, 1024), "INT8", "excludes fixed format"),
     ("blackwell", FP4, (768, 768, 896, 896, 896, 768), None, "experts disagree"),
-    ("hopper", FP8, (1088, 1024, 1024), None, "gate and up"),
-    ("hopper", FP8, (1088, 1088, 1024, 1024, 1024, 1088), None, None),
+    ("hopper", FP8, (768, 1024, 1024), None, "gate and up"),
+    ("hopper", FP8, (768, 768, 1024, 1024, 1024, 768), None, None),
     ("ampere", BF, (1088, 1088, 1024, 1024, 1024, 1088), "PASSTHROUGH", None),
     ("blackwell", FP4, (768, 768, 896, 768, 768, 896), None, None),
-    ("blackwell", FP8, (1088, 1088, 0), None, "share one family"),
+    ("blackwell", FP8, (768, 768, 0), None, "mixed family or activation contract"),
 ])
 def test_routed_export_plan_uses_projected_names(tmp_path, platform, family, rates, fixed, error):
     from prismaquant.pact_campaign_plan import export_plan
@@ -1700,7 +1719,7 @@ def test_routed_export_plan_uses_projected_names(tmp_path, platform, family, rat
         if q == 0:
             fmt = FORMATS[2]
         assignment[unit] = fmt
-        entries[fmt] = dict(grid=grid, q256=q, activation_contract=operator)
+        entries[fmt] = dict(grid=grid, q256=q, activation_contract=operator) if q else dict(grid="BF16", q256=1024)
     topo = _replace(tmp_path, "topo.json", dict(
         blocks=[dict(module=block, members=units, candidate_formats=[(fmt, fmt) for fmt in entries])],
         fixed_wire_manifest={} if fixed is None else {"fixed": fixed}))
@@ -1708,7 +1727,7 @@ def test_routed_export_plan_uses_projected_names(tmp_path, platform, family, rat
         topology_sha256=topo["sha256"], passthrough={}, fixed_entries={}, source_keys={}, shared_files={},
         format_entries=entries, stacks={block: dict(source=native, source_layout="out_first_chunked")},
         expert_units={unit: dict(tensor=native + unit.removeprefix(block) + ".weight",
-                                 expert=i // 3, projection=projections[i % 3])
+                                 cols=256, expert=i // 3, projection=projections[i % 3])
                       for i, unit in enumerate(units)}))
     spec = dict(topology=topo, plan_inputs=inputs, assignment=_replace(tmp_path, "assignment.json", assignment),
                 platform=platform)
@@ -1722,7 +1741,7 @@ def test_routed_export_plan_uses_projected_names(tmp_path, platform, family, rat
             grid=grid, q256=rates[0], activation_contract=operator, source_layout="out_first_chunked", unit_q256=expected)}
 
 
-def test_stage2_requires_one_menu_format_per_block():
+def test_stage2_requires_one_menu_family_and_contract_per_block():
     mixed = _dense_rates(1088, 1024, FP8)
     units = list(mixed)
     menu = [*mixed.values(), FORMATS[2], "D_R832"]
@@ -1730,8 +1749,9 @@ def test_stage2_requires_one_menu_format_per_block():
     for fmt in menu:
         assert require_placement([block], {}, "uniform", dict.fromkeys(units, fmt), "arm") == (
             "uniform", {fmt.split("_R")[0]: 1})
-    for formats in (mixed, mixed | {units[1]: FORMATS[2]}, dict.fromkeys(units, BF + "_R3072")):
-        with pytest.raises(ValueError, match="expected one menu format"):
+    assert require_placement([block], {}, "uniform", mixed, "arm") == ("uniform", {FP8: 1})
+    for formats in (mixed | {units[1]: FORMATS[2]}, dict.fromkeys(units, BF + "_R3072")):
+        with pytest.raises(ValueError, match="assignment outside"):
             require_placement([block], {}, "uniform", formats, "arm")
 
 
@@ -1742,8 +1762,8 @@ def test_stage2_requires_one_menu_format_per_block():
     ("ignored-target", "both declared and ignored"),
     ("unfinished-part", "unfinished export_partition"),
     ("fixed-family", "fixed frames differ from the uniform bootstrap family"),
-    ("wrong-menu", "expected one menu format"),
-    ("mixed-roles", "expected one menu format"),
+    ("wrong-menu", "assignment outside"),
+    ("mixed-roles", "fixed frames differ from the uniform bootstrap family"),
     ("absent-placement", "missing Stage 2 placement"),
 ])
 def test_stage2_measurement_validates_placement_before_vllm(tmp_path, monkeypatch, case, reason):

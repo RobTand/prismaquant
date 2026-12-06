@@ -74,6 +74,7 @@ class BlockOption:
         for u in row["operators"]:
             fields = dict(u, members=tuple(u["members"]))
             if "member_wire_roles" in fields:
+                fields["member_wire_roles"] = tuple(tuple(group) for group in fields["member_wire_roles"])
                 uses.append(SlicedOperatorUse(**fields))
             else:
                 uses.append(OperatorUse(**fields))

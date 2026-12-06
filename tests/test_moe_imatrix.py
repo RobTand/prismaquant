@@ -399,3 +399,41 @@ def test_load_tensors_refuses_scale_plane_that_does_not_tile(tmp_path, weight_bl
                                  "weight_block_size": [128, 128]}}))
     with pytest.raises(ValueError, match="does not tile"):
         _load_tensors(tmp_path, wm, [k])
+
+
+def test_synthesize_packed_minimax_m2_uses_live_packed_prefix(tmp_path):
+    from prismaquant.model_runtime import genuine_weight_initialization
+    from prismaquant.moe_imatrix import synthesize_packed_expert_col_weights
+    from transformers import MiniMaxM2Config, MiniMaxM2ForCausalLM
+
+    cfg = MiniMaxM2Config(
+        hidden_size=16, head_dim=8, rotary_dim=8, num_attention_heads=2,
+        num_key_value_heads=1, num_hidden_layers=1, num_local_experts=8,
+        num_experts_per_tok=1, intermediate_size=12, vocab_size=32,
+        experts_implementation="eager", attn_implementation="eager",
+        tie_word_embeddings=False,
+    )
+    with genuine_weight_initialization(), torch.random.fork_rng():
+        torch.manual_seed(85)
+        model = MiniMaxM2ForCausalLM(cfg).eval()
+    source = tmp_path / "model"
+    model.save_pretrained(source, save_original_format=False)
+    rows = []
+    with (torch.no_grad(),
+          model.model.layers[0].mlp.experts.register_forward_pre_hook(
+              lambda _m, args: rows.append(args[0].detach().clone()))):
+        model(input_ids=torch.tensor([[1, 2, 3]]), use_cache=False)
+    acts_dir = tmp_path / "acts"
+    acts_dir.mkdir()
+    qn = "model.layers.0.mlp.experts"
+    torch.save({"inputs": rows[0], "name": qn}, acts_dir / "experts.pt")
+    col_weights = {}
+    added = synthesize_packed_expert_col_weights(
+        source, acts_dir, col_weights, device="cpu", target_names={qn + ".gate_up_proj"},
+    )
+    assert added == [qn + ".gate_up_proj"]
+    torch.testing.assert_close(
+        col_weights[qn + ".gate_up_proj"],
+        rows[0].square().mean(0).reshape(1, 1, -1),
+        rtol=0, atol=0,
+    )

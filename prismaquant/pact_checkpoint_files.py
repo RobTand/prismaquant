@@ -48,8 +48,11 @@ def tensor_parts(checkpoint, mapping, keys, headers):
     return parts
 
 
-def frame_identity(info, scales):
-    return dict(roles_sha256=codec.sha256(info["roles"]), operative_scales=scales)
+def frame_identity(info, scales, *, modeled=False):
+    from .pact_campaign_mixed import modeled_roles_digest
+
+    digest = modeled_roles_digest if modeled else codec.sha256
+    return dict(roles_sha256=digest(info["roles"]), operative_scales=scales)
 
 
 def frame_price_identity(price):

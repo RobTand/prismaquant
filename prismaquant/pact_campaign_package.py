@@ -155,11 +155,11 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                 "export quantization or serving admission differs across arms")
         quantization, manifest = quant, common
         for block, info in deployed_modules.items():
-            fmt = info["format"]
+            fmt = block_format_key(info["role_formats"])
             price = priced["frames"][f"{fmt}/{block}"]
             expected_frame = priced["fixed_frames"].get(block, price["container_bytes"])
             require(info["container_bytes"] == expected_frame, f"export uses a different frame at {block}/{fmt}")
-            require(codec.encoded(frame_identity(info, operative_frame_scales(block, info))) ==
+            require(codec.encoded(frame_identity(info, operative_frame_scales(block, info), modeled="reference_operators" in price)) ==
                     codec.encoded(frame_price_identity(price)),
                     f"export frame identity differs from prices at {block}/{fmt}")
             for unit, role in zip(info["member_order"], info["source_roles"], strict=True):
@@ -183,7 +183,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
             for block, info in deployed_modules.items():
                 native = info["source_module"]
                 original = doc["modules"][native]
-                fmt = info["format"]
+                fmt = block_format_key(info["role_formats"])
                 (group, scheme), = ((key, row) for key, row in groups.items() if row["targets"] == [native])
                 parts = verified_module_tensors(native, original, scheme, frozen, mapped,
                                                 remainder, headers, head=is_output_head(info, plan))
@@ -410,7 +410,11 @@ def package_campaign(spec, base, output):
     priced_frames = {shard: frame_price_identity(priced["frames"][f"{fmt}/{block}"])
                      | frame_module_identity(*owners[block])
                      for (block, fmt), shard in (expected | fixed).items()}
-    for (_, fmt), shard in expected.items():
+    for (block, fmt), shard in expected.items():
+        if "reference_operators" in priced["frames"][f"{fmt}/{block}"]:
+            # Intake verified the modeled fields. Bind the full exported roles in the catalog.
+            native = owners[block][0]
+            priced_frames[shard]["roles_sha256"] = codec.sha256(recipe[shard]["modules"][native]["roles"])
         if fmt in mixed_formats:
             priced_frames[shard].update(role_formats_sha256=fmt, role_units=recipe[shard]["role_units"])
     index = dict(schema=INDEX_SCHEMA, catalog_revision="catalog", sensitivity_sha256=sref["sha256"],

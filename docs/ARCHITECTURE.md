@@ -2781,16 +2781,17 @@ checkpoint names and provides the GLM leaf mapping. Scoped route receipts replay
 carried launcher declarations through `tessera.image_metadata` with explicit
 receipt inputs. Shape guards, refusal payloads and exact replay equality remain
 active. Package-root resource traversal reads the exact packaged JSON.
-The producer and serving pin is `47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea` under schema v2.
-Contract v81 uses lane schema v12, has 38 cells, and has SHA-256
-`a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0`.
+The producer and serving pin is `4313b26ba64b188c0c4d5dd30287507788f64b48` under schema v2.
+Contract v83 uses lane schema v12, has 54 cells, and has SHA-256
+`0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06`.
 E2M1 R896 cells name dense and routed units on IMG-G `f8dbe1a0` at TP1 only, covering R896 on `run_tables: [[7]]` beside `TESSERA_E2M1_K2` `allowable_rungs` `[128, 1024]` (v71).
 PrismaQuant admits dense and routed units within those cells.
 Tessera #1719 removes the routed E2M1 start-state requirement. Whole TP1 units pass the lane predicate.
 Receipt-bound launches retain their measured scope: IMG-N routed E4M3 decode/batch cells scope `executes` to `native_routed_window_classes_e4m3mma` at `R896`, `R928`, `R1024`, and `R1088` (v70).
 BF16 covers dense R769-R1279 and routed R1024 on IMG-N `5be13705` at TP1 only.
 The five measured BF16 dense rungs are 832, 880, 960, 1024, and 1088.
-E4M3 keeps its TP2 ceiling. IMG-G routed R768 uses the v66 class-launch receipt.
+The E4M3 TP2 receipt covers legacy activation on `sm_121` with graph mode `none`.
+An exact-image cell also requires its own image in the receipt. The Qwen4 and gfx1201 FP8 T2 cells admit TP1 only. IMG-G routed R768 uses the v66 class-launch receipt.
 PQ2471 grants narrow to BF16 TP1 and E4M3 TP2. They add no new rung or image.
 Contract v72–v78 also publish `activation_operators` (four `T=1`/`T=2` operators), `supported_quant_methods` (`["tessera", "tessera_activation_v1"]`), `stock_activation_overrides` (SM121 IMG-N `compressed-tensors` NVFP4 T2), `fused_module.fields.activation_contract = "shared"`, `tessera.activation-quantizer.v3` `row_terms_v1` attestations for `sm_121` and bare-metal ROCm `gfx1151`/`gfx1201`, Order 6C routed FP8 `T=2` native extensions (`tessera_regdirect_routed*.so`, `tessera_two_term_fp8_quant*.so`; v76), below-`sm_89` FP16 E4M3 Triton stamps (`native_window_gemm_f16`, `native_window_moe_compact_f16`; v77), and per-`(platform, family)` `arithmetic_identities` plus cell `arithmetic_identity` and `evidence.arithmetic.silicon_receipt` enforcement for non-`sm_121` cells (v78, #1841). Contract v79 adds four RDNA register-direct HIP libraries.
 All 11 published `native_extensions` rows and all three published stock kernel and activation override library matchers (`tessera_mla_prefill_*.so`, `tessera_mhc_fused_*.so`, `tessera_multi_term_nvfp4*.so`) are transcribed into `tessera_serving_runtime_pin.json` and tracked by `tools/serve_fingerprint.py`.
@@ -2805,7 +2806,11 @@ Contract v80 publishes the Qwen4 text-body construction census with `selected_ta
 Body cell lookup uses the serving cell table.
 If the census image differs, output-head admission matches the census vLLM version and any kernel build the census records.
 The matched cells must cover one image and share one recorded kernel build.
-Contract v81 adds 20 image-bound Qwen4 cells. The evidence gate refuses four legacy FP8 cells whose smoke status is `repetitive`.
+Contract v82 adds 16 resident, eager cells on gfx1201. Eight carry full-vocabulary KL in v83.
+Contract v83 expands 12 of the 20 exact-image Qwen4 cells across their measured rungs.
+The v83 routed rates for each LUT family use one canonical table recipe. PACT mixed-domain pricing checks the recipes and charges one shared table across projections and experts.
+Uniform-anchor byte totals must agree with the measured resident census before PACT prices a mixed assignment.
+The Qwen4 TP1 receipts cover mixed-rung fused modules and untied ParallelLMHead routes. The evidence gate refuses four legacy FP8 cells whose smoke status is `repetitive`.
 See PQ #5774 and Tessera #2531.
 
 
@@ -25904,6 +25909,47 @@ A decoded-copy census adds its measured backings to the option's declared non-de
 A whole-option resident price from the tuple pruner already includes those backings.
 The binder counts them once across all phases and blocks.
 
+#### Mixed-rate campaign pricing (#5877)
+
+A campaign can set `platform_tier` to `a16`, `fp8`, or `blackwell`.
+These tiers admit BF16, BF16 plus FP8, and all three families including E2M1, respectively.
+The registry has no INT8 tier. Fixed frames must fit the selected tier.
+
+Stage 2 seals `fused_models`, their pinned `fused_evidence`, and `required_fused_strata` with the measured scope.
+A `rate_bracket_v1` model binds two isolated anchor times on one lane and phase.
+It interpolates integer ticks only at listed rates, with independent interior trials.
+This takes O(families) isolated captures for a fixed block, phase, and bracket count per family.
+Each interior rung needs a B2 cell and a wire payload for every member. Pricing and replay read each payload and verify its SHA-256 and byte count.
+For dense additive timing, the model evidence carries a `dense_controls` array. Each capture names its operator, phase, lane and ordered roles.
+Its `observations` bind the reference tuple and each single-role change to absolute measured ticks.
+The receipt reader checks every role delta against these observations.
+For routed models, `routed_controls` records the reference time and the observed ticks for each w13 rung, w2 rung, and class count on that lane.
+Each held-out trial names an A/A evidence file. Its `held_out` capture must match the model kind, operator, phase, lane, stratum, rung tuple, interval and A/A band.
+For measured whole tuples, Stage 2 seals the synchronous fit times by phase and ordered readers, with each reader's module, lane and reference rungs.
+The receipt rejects a model that contradicts a sealed time for the same module, rank, phase, lane and role rungs.
+Absolute control durations must be nonnegative and must be positive for single-token decode. Role deltas can be signed.
+Stage 3 checks individual reader times against the isolated sum. It checks a measured or modeled whole-tuple time against the block total after applying the signed site residual. A measured-only campaign retains its producer catalog and exact runtime image.
+Mixed campaigns record per-rung dispatcher checks in the serving census. Archived censuses use the recorded serving runtime for this check.
+Dense BF16 and the output head span R256 through R3584. Routed BF16 ends at R2048.
+Routed FP8_T2 admits R512, R768, R1024, and R1280. E2M1 spans R128 through R1024.
+The pinned runtime cells independently limit serving.
+
+The plan or price request maps `mixed_specs` to module names or zero-based plan indices.
+A `dense_mixed` spec names producer roles in order.
+For Qwen4 `in_proj_qkvz`, `member_wire_roles` groups q, k, and v under `in_proj_qkv` and z under `in_proj_z`.
+A `routed_mixed` spec selects `per_projection`, `per_expert`, or `expert_strata`.
+Gate and up share one rung. Down can use a different rung. E2M1 requires one projection profile across all experts.
+A `rate_bracket` spec adds the modeled uniform interior rates to the block menu.
+
+Stage 3 can select a balanced `workload_ms` point and replay its per-member assignment.
+Export writes each dense tensor's grid and rung. A routed stack carries its baseline rung and the producer's `unit_q256` overrides.
+Gold checks the deployed roles, physical frame lengths, operative scales, and qualified launches for each selected rung.
+The report reconstructs each mixed frame from its producer roles. For tensor parallelism, Stage 1 cuts each producer role for every rank and records `rank_blob_bytes` in its catalog.
+Pass that catalog as `catalog` to mixed Stage 2 assembly. The receipt pins it to the plan.
+Stage 3 reads the cuts from that catalog. For measured assignments, it checks the reported bytes on each rank against the sealed export frames.
+It counts shared backings once and requires a 0 B resident difference on every rank.
+Tier comparisons use the formats present in the replayed menus and the verified fixed frames.
+
 **PACT v2 campaigns (#5774).** Run
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
@@ -25913,8 +25959,8 @@ The restricted CLI and Python entry points require a Spark host. Container jobs 
 Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
 Each row declares the PACT stage and mounts the checkout read-only at `/workspace`.
 The launcher checks the stage command and its two path operands. It checks the checkout against the commit that Flux admitted.
-Capture jobs and Stage 1 use the capture image with `PYTHONPATH=/workspace`.
-`wire-shard` and `export-arm` mount the pinned Tessera producer source read-only at `/tessera-producer`.
+All capture stages use the capture image with strict FLA caching. `capture-routes` uses `PYTHONPATH=/workspace`.
+`capture-hessians`, `stage1`, `wire-shard`, and `export-arm` mount the pinned Tessera producer source read-only at `/tessera-producer`.
 The launcher checks the full tree against the provisioned manifest and verifies the contract digest. The provisioner uses the same full tree check, including bytecode files.
 It sets `PYTHONPATH=/workspace:/tessera-producer` for these jobs.
 Stage 2 and Stage 4 mount the pinned contract file read-only at `/run/prismaquant/tessera_runtime_contract.json`.
@@ -26319,6 +26365,12 @@ lookup buffers in `_fit_chunk`, and scopes resident-source layer admission
 transient bounds to active windows. The terminal block selects the untied
 `lm_head.weight` and has its own dense menu. The plan lists checkpoint-name `PASSTHROUGH`
 entries. `export-plan` expands an assignment into a producer plan.
+Fit Hessian replay requires stock module call and forward methods and no
+pre-existing hooks. Replay skips the vocabulary projection. Full forward
+capture calls the native expert implementation. Zero-count capture publication
+and prefetch require an authenticated census and a canonical routed projection
+in the checkpoint profile. They verify each consulted shard's header and payload
+in one digest stream and require positive zero for the census and payload maxima.
 Stage 2 supplies physical execution order and unique resident storage by rank.
 The exact solver uses a block and its measured adjacent edges as its unit of
 optimization. This objective needs no layer-band width. TP1 has an identity
@@ -26354,7 +26406,9 @@ Stage 1 reconstructs each native projection in row order for B2. Prices bind
 the ordered slice digests for fixed and variable frames. Stage 4 checks the physical frame. The exporter
 requires Tessera's per-slice cached-unit API for this path.
 The `jobs` command emits a `wire-shard` job per block or contiguous expert
-shard in the qualified serving image. It checks the construction census for
+shard in the qualified serving image. For TP greater than one, a single runtime
+command reads the shard's role blobs, checks their digests, and returns the byte
+count for each role on each rank. The wire job checks the construction census for
 each dense owner. The serving image must have qualified Tessera cells that name its full reference.
 When the census names a different image, each cell must match the census vLLM version.
 The cells must agree on one kernel build and match the census build when the census records one.
@@ -26365,7 +26419,7 @@ forward and a serving image for the qualified vLLM cells. Job generation
 requires the capture image digest for Stage 0. Later measurement stages require both image digests and the qualified serving image. Each job checks its launch digest.
 The capture job also checks the pinned Transformers, Torch and FLA versions.
 Qwen4 uses the verified `qwen4-5774-capture` image by its registry digest.
-The plan names the v81 cells' serving image by its manifest digest
+The plan names the v83 cells' serving image by its manifest digest
 `sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`.
 The image carries the Qwen4 component-boundary mapper patch in
 `vllm/model_executor/models/qwen3_5.py`, approved in Tessera #2425.
@@ -26383,13 +26437,30 @@ topology, source files, capture image and both token populations before consumin
 the trace. Campaigns without a declared capture environment supply `capture_image`.
 Stage 0 `capture-hessians` runs one resident teacher in the capture image.
 The source recorder hashes the checkpoint shards through the descriptors used by the resident loader; `AutoConfig` bootstrap and `RowEmbedding` lookups rely on `ST_RDONLY` container mounts and stat fences while #2010 remains open (`tessera_campaign.py` keeps its automatic-capture refusal intact).
-The stage checks the pinned row replica through the final pass. It checks every routed stack against the fit indices and weights on each pass.
-Before the first pass, the stage checks free disk space for all entries. Each pass reserves memory for its shared inputs, work buffers, forward logits, and per-group write scratch.
-It accumulates unnormalized float32 input Gram matrices for the plan's dense and expert projections.
-`layers_per_pass` defaults to two. Each entry stores the first `max_act_rows` input rows (default one).
+The resident loader can prefetch two layers when the capture guard admits both source windows.
+`RowEmbedding` reads independent shards on the shared I/O pool and restores the original row order.
+The stage checks the pinned row replica through the final layer. It checks every routed stack against the fit indices and weights.
+The stage records native layer arguments for supported stock Qwen4, Qwen3, LFM2, and Llama decoders without forward hooks.
+It runs each decoder layer once per fit window.
+It passes the final hidden states through the native model tail and records the actual output-head inputs with the vocabulary projection disabled.
+Fallback captures all selected projections in one native forward per fit window and observes the native head input.
+The stage reserves memory for its hidden states, Gram matrices, work buffers, and host writes.
+It checks free disk space for all entries before it runs the layers.
+Qwen4 replay uses the eager expert row order only when the expert module selects eager.
+Grouped and batched experts supply rows from their native matrix operations.
+The stage adds float32 Gram matrices in fit window order.
+Gate and up projections share one Gram computation. Each entry stores the first `max_act_rows` input rows, which defaults to one.
+A routed expert with no fit tokens has an empty input tensor, a zero Gram, and a count and maximum of zero.
+The manifest binds the experts with zero routes. The cache verifies their exact checkpoint names and shapes.
+It validates the whole safetensors layout on the descriptor used to check the shard digest.
+A dense projection without fit rows fails the capture.
+The campaign commits every projection, including unrouted experts. The pinned Tessera reader accepts their zero counts and verifies that each committed Gram contains only float32 positive zeros.
+The shared I/O pool writes one completed group of layers while the GPU computes the next.
 Pin the resulting `hessian_capture.references.json` using `hessian_capture.pin.json` for `wire-shard` and `export-arm`.
 The wire producer checks the checkpoint file digests, fit file digest, window shape, and routed receipt and trace pins.
-The stage publishes all entries and pins in one directory rename. Keep the capture directory at its published path. The reference binds its manifest and census by absolute path and digest.
+The stage hashes and syncs each entry before it advises page release.
+It syncs the staged filesystem before publication and the destination parent after publication or rollback.
+Keep the capture directory at its published path. The reference binds its manifest and census by absolute path and digest.
 Stage 1 checks native routing against the fit trace. Stage 2 replays the appropriate split and derives the
 fit histogram from the pinned route IDs. It checks expected scope fields
 against the census. Each worker hashes its mapped Tessera extensions. Stage 4
@@ -26406,15 +26477,22 @@ Each job groups producer shards by consecutive decoder layer ranges, including f
 The bundle mounts the work directory and each safe shared external wire directory read-only.
 Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
 It writes results under `work_dir/b2-bundles`.
-It loads the teacher once and shares one forward pass per fit sequence and one backward pass per probe.
-Before the worker reads the wires, the capture guard reserves the larger of the decode and scoring peaks.
-For CUDA, it also reserves CPU space for the largest weight copy used for a digest.
-Each decode retains one sub-shard and the earlier renders needed for B2.
-The scoring peak includes the Fisher workspace and saved activations from the first scored layer to the output head.
-The worker releases each window's cotangents before the next forward pass.
+The worker loads the teacher once. Each resident wave uses one forward pass per fit sequence and one backward pass per probe.
+Before decoding, it checks all waves against the CPU cap, device envelope and physical host floor.
+It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.
+If the full menu fits, the worker scores it in one wave.
+Otherwise it finds the fewest waves that fit and assigns renders to the least-loaded wave when that packing fits.
+Between waves, it returns retired CUDA allocations to the host. Before each decode wave, it reads the guard again.
+If the next wave exceeds the available memory, it replans the remaining shard-format pairs. Each wave uses the same taps, draws and probe seeds.
+The scoring budget includes Fisher buffers, input rows, tapped outputs, cotangents and saved activations from the first tap to the head.
+Stage 1 scores large projections in output-row tiles. It sums the weight and activation terms separately in FP32 and adds them before squaring.
+Formats that use the same activation quantizer and effective static maximum share an activation delta. BF16 activations skip that product.
+It reconstructs large WINDOW roles in row slices with the pinned Tessera decoder.
+A routed projection receives zero B2 and zero gradient sequences only when its expert is absent from the pinned fit trace.
+Each live routed stack must match that trace. A tap for an absent expert or a missing nonzero cotangent for any other owner refuses pricing.
 Read the relative shard pins in `bundle.json` and resolve their paths from the bundle directory.
 Pass the resulting flat list to `join-stage1`.
-A missing gradient refuses the shard. `join-stage1` checks the published shard
+`join-stage1` checks the published shard
 and wire digests before it emits the shared catalog. Stage 2 measures the
 configured prompt shapes with matched CUDA event draws on each rank. Each
 edge subtracts the cut left prefix and primed isolated right operator from their
@@ -31218,7 +31296,7 @@ checkpoint is unchanged after collection. The fill and frozen publication
 replay refuse a scoped census with missing or different `checkpoint_identity`
 digests (#5807). The fill reads and hashes the shards through an open checkpoint
 snapshot. It refuses a symlink at the checkpoint root or a weight manifest
-that differs from the shard bytes. At the pinned Tessera commit `47c9d81b1`,
+that differs from the shard bytes. At the pinned Tessera commit `4313b26ba`,
 `tools/tessera_route_census.py` emits `checkpoint_identity` after the
 checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight

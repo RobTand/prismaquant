@@ -3,12 +3,13 @@ from dataclasses import asdict, replace
 from fractions import Fraction
 
 import pytest
+
+from tests.pact_timing_fixtures import held_out_capture, pin_measured_tuples, pin_timing_capture
 from tessera.fused_frame import pack_fused
 from tessera.metadata import FP8_T2, NVFP4_T2
-from tessera.regdirect_launch import REGDIRECT_T2_PAIR
-from tessera.serving.dispatch_spec import ROUTED_WINDOW_NVFP4_T2, routed_class_launch_pair
+from tessera.serving.dispatch_spec import routed_class_launch_pair
 
-from prismaquant.commingling_receipt import ComminglingReceipt, ComminglingScope
+from prismaquant.commingling_receipt import ComminglingReceipt
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from prismaquant.pact_v2_binder import WorkloadCaps, decode_workload, replay_pareto_v2, solve_and_publish_v2
 from prismaquant.pact_v2_block import OperatorUse
@@ -19,51 +20,31 @@ from prismaquant.pact_v2_mixed_domain import (
 from prismaquant.pact_v2_schedule_builder import (
     BlockTopology, ModelTopology, assemble_commingling_receipt, build_physical_schedule, write_physical_schedule,
 )
-from tests.pact_v2_fixtures import BF, D, FP4, FP8, census_row, one_block, op_row, pin, receipt_fixture
+from tests.pact_v2_fixtures import BF, D, FP4, FP8, census_row, one_block, op_row, pin
+from tests.pact_mixed_fixtures import dense_case, dense_catalog, dense_times, backing, controls, routed_case, routed_catalog_and_times, seal, setup_scope, trial
 from tests.tessera_producer_process import run_producer_script
 
 
-def trial(lane, q, ticks):
-    return dict(stratum="corner", q=q, lane=lane, observed_interval_ticks=[ticks]*2, aa_band_ticks=0, aa_evidence="trials")
+@pytest.mark.parametrize("grid_name", ["BF16", "E4M3", "E2M1x2"])
+def test_routed_rates_share_the_encoded_table(grid_name, monkeypatch):
+    from dataclasses import asdict
+    import torch
+    from tessera import encoder_identity
+    from tessera.export import encode_linear
+    from tessera.export_serving import grid_for
+    from tessera.unit_codec import parse_unit_metadata, served_table_sha256
+    from tessera.wire_recipes import served_recipe
 
-
-def controls(lane, pairs):
-    return [dict(rung=q, delta_ticks=t, lane=lane) for q,t in pairs]
-
-
-def setup_scope(root, module, roles, rungs, *, family=BF, contract=None, lane=("native", "decoder"), experts=0):
-    raw = receipt_fixture(root)
-    scope = raw["scope"]
-    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
-    runtime = load_tessera_serving_runtime_pin()
-    scope.update(tessera_commit=runtime.commit, contract_sha256=runtime.contract_sha256)
-    scope.update(phases={D: scope["phases"][D]}, fixed_launches={D: []}, tessera_e4m3_decode_once="0",
-                 required_fused_strata=["corner"])
-    if experts:
-        scope.update(structure="routed_moe", routing_histogram={f"0/{e}": e+1 for e in range(experts)},
-                     routing_trace_sha256="2"*64)
-    for q in rungs:
-        op = op_row(family, module, roles, (q,)*len(roles))
-        op.update(columns=2048 if experts == 256 else 256, launches={D: lane}, activation_contract=contract)
-        intermediate = 512 if experts == 256 else 256
-        op["role_rows"] = [(op["columns"] if r.endswith("down_proj") else intermediate) for r in roles]
-        op["structure"] = scope["structure"]
-        scope["operators"][f"{q}/{module}"] = op
-    raw.pop("schema")
-    raw.update(inventory_basis="resident_tensors", ticks_per_ms=1, checkpoint_rows=[dict(phase=D, active_set=[family],
-        observation=dict(mean_ms=0, ci95_ms=[0,0], matched_aa_q95_ms=0, evidence="trials", aa_evidence="trials"))])
-    return raw
-
-
-def seal(root, raw):
-    scope = raw["scope"]
-    rows = raw["resident_inventory"]
-    census = pin(root, "census", dict(scope_sha256=ComminglingScope.parse(scope).digest(),
-        modules={k:v["modules"] for k,v in scope["operators"].items()},
-        backings=[{k:v for k,v in row.items() if k != "evidence"} for row in rows]))
-    raw["evidence"]["resident_tensors"] = dict(path=census.path.name, byte_count=census.path.stat().st_size, sha256=census.sha256)
-    built = assemble_commingling_receipt(**raw)
-    return ComminglingReceipt.parse(built.receipt, expected_scope=scope, directory=root), pin(root, "receipt", built.receipt)
+    monkeypatch.setattr(encoder_identity, "_MEMO", [bytes.fromhex("a7" * 32)])
+    grid = grid_for(grid_name)
+    generator = torch.Generator().manual_seed(1502)
+    tables = []
+    for q in (768, 1024):
+        weight = torch.randn(64, 64, generator=generator).bfloat16()
+        recipe = served_recipe(grid, q, "routed_moe")
+        unit = encode_linear(weight, grid=grid, q256=q, name="proj", verify=False, **asdict(recipe))
+        tables.append(served_table_sha256(parse_unit_metadata(unit.blob)))
+    assert tables[0] == tables[1]
 
 
 def nested(table):
@@ -76,54 +57,6 @@ def price_in_fresh_process(root, ref, cfg, expected):
                         "--inputs", str(cfg.path), "--inputs-sha256", cfg.sha256,
                         "--receipt", str(ref.path), "--receipt-sha256", ref.sha256, "--output", str(out))
     assert out.read_bytes() == expected
-
-
-def backing(key, module, name, size):
-    return dict(census_row(0, f"{key}/{name}", size, [(key,module,name)]), evidence="resident_tensors")
-
-
-def dense_case(root, roles=("gate", "up"), module=None):
-    module = module or ("qkv_proj" if len(roles) == 3 else "gate_up_proj")
-    qs = (1024, 1088)
-    raw = setup_scope(root, module, roles, qs)
-    uses = (OperatorUse(f"1024/{module}", module, roles),)
-    lane = raw["scope"]["operators"][uses[0].operator]["launches"][D]
-    deltas = [controls(lane, [(1024,0), (1088,i+1)]) for i in range(len(roles))]
-    held = [1088,1088,*([1024] if len(roles) == 3 else [])]
-    raw["fused_models"] = [dict(kind="lane_additive_fused_v1", predicate="executed_lane_and_role_rungs_v1",
-        operator=uses[0].operator, phase=D, lane=lane, reference_tuple=[1024]*len(roles), reference_ticks=10,
-        covered_rungs=[qs]*len(roles), role_deltas=deltas, held_out=[trial(lane, held, 13)], evidence="trials")]
-    for j,q in enumerate(qs):
-        key = f"{q}/{module}"
-        rows = raw["resident_inventory"]
-        rows.append(backing(key,module,"fixed.scale",3))
-        rows.extend(backing(key,module,f"tessera_native.roles.{i}.words",10+i+j*4) for i in range(len(roles)))
-    losses = {m: {BF+"_R1024": 20*i+1, BF+"_R1088": 0} for i,m in enumerate(roles)}
-    blobs = {(m,BF+f"_R{q}"): 20+j*5 for m in roles for j,q in enumerate(qs)}
-    return raw, uses, losses, blobs
-
-
-def dense_catalog(uses, blobs, wire_roles=None):
-    use, = uses
-    roles = use.members if wire_roles is None else wire_roles
-    header = len(pack_fused([(r, 1, b"x") for r in roles])) - len(roles)
-    return {(use.module, BF + f"_R{q}"): header + sum(blobs[m, BF + f"_R{q}"] for m in use.members) for q in (1024, 1088)}
-
-
-def dense_times(uses):
-    module = uses[0].module
-    high = 10 + sum(range(1, len(uses[0].members) + 1))
-    return {(D, f"1024/{module}"): 10, (D, f"1088/{module}"): high}
-
-
-def routed_catalog_and_times(receipt, uses, blobs):
-    use, = uses
-    op = receipt.scope.operators[use.operator]
-    fmts = [op.candidate(q) for q in (768, 1024)]
-    frames = {(use.module, fmt): sum(len(pack_fused([(m.rsplit(".", 1)[-1], 256, bytes(blobs[m, fmt]))]))
-                                     for m in use.members) for fmt in fmts}
-    times = {(D, use.operator): 100, (D, f"1024/{use.module}"): 101}
-    return frames, times
 
 
 @pytest.mark.parametrize("roles", [("gate","up"), ("q","k","v")])
@@ -175,6 +108,7 @@ def test_bracket_prices_high_bf16_and_checks_both_anchors(tmp_path):
         phase=D, lane=lane, covered_rungs=qs, anchor_lo_q256=qs[0], anchor_hi_q256=qs[-1], anchor_lo_ticks=100,
         anchor_hi_ticks=111, held_out=[trial(lane, [2560], 104)], evidence="trials")
     raw["fused_models"] = [row]
+    pin_timing_capture(tmp_path, raw, "trials", {"held_out":[held_out_capture(row)]})
     # BF16 native dense retains padded words, an L14 table, two scale arrays, run descriptors and column maps.
     def expected(q):
         return 512*256*(q//256)//8 + 32768 + 2*256*4 + 16 + 256*8
@@ -236,53 +170,6 @@ def test_bracket_prices_high_bf16_and_checks_both_anchors(tmp_path):
     row["held_out"][0]["observed_interval_ticks"] = [105,105]
     with pytest.raises(ValueError, match="exceeds"):
         seal(tmp_path, raw)
-
-
-def routed_case(root, family, experts, multiclass):
-    from tessera.export_serving import routed_stack_resident_bytes
-    from tessera.metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
-
-    module = "model.layers.0.mlp.experts"
-    projections = ("gate_proj","up_proj","down_proj")
-    roles = tuple(f"{module}.{e}.{p}" for e in range(experts) for p in projections)
-    qs = (768,1024)
-    contract = {BF: None, FP8: FP8_T2, FP4: NVFP4_T2}[family]
-    uniform = {BF: routed_class_launch_pair("value",uniform=True), FP8: REGDIRECT_T2_PAIR, FP4: ROUTED_WINDOW_NVFP4_T2}[family]
-    lane = routed_class_launch_pair("value") if family == BF and multiclass else uniform
-    raw = setup_scope(root, module, roles, qs, family=family, contract=contract, lane=uniform, experts=experts)
-    uses = (OperatorUse(f"768/{module}",module,roles),)
-    bounds = (2,2) if multiclass else (1,1)
-    hist = tuple(range(1,experts+1))
-    pairs = [(1024,768)]*experts
-    if multiclass:
-        pairs[0] = (768,768)
-    delta = round(Fraction(3*sum(n for n,(g,_) in zip(hist,pairs) if g==1024),sum(hist)))
-    raw["fused_models"] = [dict(kind="routed_class_additive_v1", operator=uses[0].operator, phase=D, lane=lane,
-        predicate="executed_lane_and_routed_classes_v1", reference_q256=768, reference_ticks=100, covered_w13_rungs=qs,
-        covered_w2_rungs=qs, class_count_bounds=bounds, routing_histogram=hist, w13_deltas=controls(lane,[(768,0),(1024,3)]),
-        w2_deltas=controls(lane,[(768,0),(1024,-2)]), class_overhead_ticks=controls(lane, [(bounds[0], 5 if multiclass else 0)]),
-        held_out=[trial(lane,[q for pair in pairs for q in pair],100+delta+(5 if multiclass else 0))], evidence="trials")]
-    hidden, intermediate = (2048, 512) if experts == 256 else (256, 256)
-    native_family = {FP8:TESSERA_FP8, FP4:TESSERA_NVFP4, BF:TESSERA_BF16}[family]
-    def size(profiles):
-        layouts = []
-        for e,(g,d) in enumerate(profiles):
-            for proj in projections:
-                down = proj == "down_proj"
-                cols = intermediate if down else hidden
-                rate = (d if down else g) // (128 if family == FP4 else 256)
-                layouts.append(dict(expert=e,group="w2" if down else "w13",projection=proj,rows=hidden if down else intermediate,
-                                    cols=cols,rates=(rate,)*cols,window_bits=14))
-        from tessera.expert_classes import build_expert_metadata
-        classes = build_expert_metadata(dict(w13=[[g,g] for g,d in profiles],w2=[[d] for g,d in profiles]))
-        return sum(routed_stack_resident_bytes(native_family,experts,layouts,expert_classes=classes["expert_classes"],
-                                               native_library="value" if family == BF else None,activation_contract=contract))
-    raw["resident_inventory"] = [backing(f"{q}/{module}",module,"stack",size([(q,q)]*experts)) for q in qs]
-    receipt, ref = seal(root, raw)
-    op = receipt.scope.operators[uses[0].operator]
-    losses = {r: {op.candidate(q): (i%7+1 if q == 768 else 0) for q in qs} for i,r in enumerate(roles)}
-    blobs = {(r,op.candidate(q)): q//256 for r in roles for q in qs}
-    return receipt, ref, uses, losses, blobs, size
 
 
 @pytest.mark.parametrize("family", [FP8, BF, FP4])
@@ -359,7 +246,11 @@ def test_measured_dense_tuple_uses_exact_census_and_whole_invocation(tmp_path):
     raw["scope"]["operators"][key] = dict(raw["scope"]["operators"][use.operator],reference_rungs=(1088,1024))
     for name,size in (("fixed.scale",3),("tessera_native.roles.0.words",14),("tessera_native.roles.1.words",11)):
         raw["resident_inventory"].append(backing(key,use.module,name,size))
-    receipt,_ = seal(tmp_path, raw)
+    pin_measured_tuples(tmp_path, raw, [(D,[key],7)])
+    with pytest.raises(ValueError, match="exact capture timing"):
+        seal(tmp_path,raw)
+    raw["fused_models"] = []
+    receipt,ref = seal(tmp_path, raw)
     frames = {(use.module,BF+f"_R{q}"): n for q,n in [(1024,84),(1088,94)]}
     times = {(D,use.operator): 10, (D,"1088/"+use.module): 13}
     menu = compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=use.members,
@@ -374,7 +265,11 @@ def test_measured_dense_tuple_uses_exact_census_and_whole_invocation(tmp_path):
     kwargs = dict(candidate_formats=[(str(q),BF+f"_R{q}") for q in (1024,1088)], byte_scope="frames",
                   role_blob_bytes=blobs, mixed_specs={0:DenseMixedSpec(use.members, measured_tuples=((1088,1024),))})
     assert build_physical_schedule(*args, times | {(D,key):7}, **kwargs).schedule["blocks"][0][-1]["phase_ms"] == {D:"7"}
-    assert build_physical_schedule(*args, times | {(D,key):8}, **kwargs).schedule["blocks"][0][-1]["phase_ms"] == {D:"8"}
+    with pytest.raises(ValueError, match="whole-tuple timing differs"):
+        build_physical_schedule(*args, times | {(D,key):8}, **kwargs)
+    bad_time = replace(option, phase_ms={D:"1"})
+    replay = one_block(tmp_path, ref.read_json(), bad_time).run(caps=WorkloadCaps(None,None,None,None))
+    assert replay["status"] == "coverage_error" and "whole-tuple timing differs" in replay["first_refusal"]
     with pytest.raises(ValueError, match="whole-tuple timing"):
         build_physical_schedule(*args, times, **kwargs)
     raw["resident_inventory"][-1]["byte_count"] += 1
@@ -541,6 +436,7 @@ def test_mixed_tuple_survives_dominating_uniform_outside_menu(tmp_path):
     raw["scope"]["operators"][key] = dict(raw["scope"]["operators"][use.operator], reference_rungs=[1088,1024])
     for name, size in (("fixed.scale",3),("tessera_native.roles.0.words",14),("tessera_native.roles.1.words",11)):
         raw["resident_inventory"].append(backing(key,use.module,name,size))
+    pin_measured_tuples(tmp_path, raw, [(D,[key],11), (D,[use.operator],10)])
     receipt, _ = seal(tmp_path,raw)
     measured = compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=use.members,
                                            wire_bytes=frames,isolated_phase_ms=times | {(D,key):11},
@@ -710,6 +606,7 @@ def test_same_window_operator_binds_uniform_and_class_lane(tmp_path):
     _, multi_ref, uses, losses, blobs, _ = routed_case(tmp_path, BF, 2, True)
     wire = multi_ref.read_json()
     wire["fused_models"].extend(single_ref.read_json()["fused_models"])
+    wire["evidence"]["routed-1"] = single_ref.read_json()["evidence"]["routed-1"]
     receipt = ComminglingReceipt.parse(wire,expected_scope=wire["scope"],directory=tmp_path)
     use, = uses
     fmts = [(str(q),BF+f"_R{q}") for q in (768,1024)]
@@ -764,9 +661,12 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
     reordered = dict(raw)
     reordered["scope"] = dict(raw["scope"], operators=dict(raw["scope"]["operators"], **{
         key: dict(exact_op, role_order=["up", "gate"], reference_rungs=[1088, 1024])}))
-    reordered_receipt, reordered_ref = seal(tmp_path, reordered)
+    reordered["evidence"] = dict(raw["evidence"])
+    pin_measured_tuples(tmp_path, reordered, [(D,[key],1),(D,[use.operator],10)])
     with pytest.raises(ValueError, match="exact capture timing"):
-        build_physical_schedule(topo, reordered_receipt, tied, frames, times | {(D, key): 1}, **kwargs)
+        seal(tmp_path, reordered)
+    reordered["fused_models"] = []
+    reordered_receipt, reordered_ref = seal(tmp_path, reordered)
     # Measured whole-tuple resolves a sole permuted capture and rejects conflicting duplicate captures.
     measured_spec = DenseMixedSpec(use.members, measured_tuples=((1024, 1024), (1024, 1088)))
     sole_built = build_physical_schedule(topo, reordered_receipt, tied, frames, times | {(D, key): 1},
@@ -782,6 +682,8 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
         backing("canon/" + use.module, use.module, name, n)
         for name, n in (("fixed.scale", 3), ("tessera_native.roles.0.words", 10), ("tessera_native.roles.1.words", 15))
     ]
+    dup["evidence"] = dict(reordered["evidence"])
+    pin_measured_tuples(tmp_path, dup, [(D,[key],1),(D,[use.operator],10),(D,["canon/"+use.module],12)])
     dup_receipt, _ = seal(tmp_path, dup)
     with pytest.raises(ValueError, match="timing differs"):
         build_physical_schedule(topo, dup_receipt, tied, frames, times | {(D, key): 1, (D, "canon/" + use.module): 12},
@@ -797,9 +699,7 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
     mlp = "model.layers.0.mlp"
     short_roles = ("gate_proj", "up_proj")
     full_roles = tuple(f"{mlp}.{r}" for r in short_roles)
-    q_raw, q_uses, q_losses, q_blobs = dense_case(tmp_path, full_roles, mlp + ".gate_up_proj")
-    for op_row_item in q_raw["scope"]["operators"].values():
-        op_row_item["role_order"] = list(short_roles)
+    q_raw, q_uses, q_losses, q_blobs = dense_case(tmp_path, full_roles, mlp + ".gate_up_proj", capture_roles=short_roles)
     q_key = "actual/" + q_uses[0].module
     q_raw["scope"]["operators"][q_key] = dict(q_raw["scope"]["operators"][q_uses[0].operator],
                                               role_order=list(full_roles[::-1]), reference_rungs=[1088, 1024])
@@ -813,8 +713,7 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
         build_physical_schedule(single_topology(q_uses[0]), q_receipt, q_tied, dense_catalog(q_uses, q_blobs, short_roles),
             dense_times(q_uses) | {(D, q_key): 1}, candidate_formats=kwargs["candidate_formats"],
             byte_scope="frames", mixed_specs={0: DenseMixedSpec(short_roles)}, role_blob_bytes=q_blobs)
-    f_raw, f_uses, f_losses, f_blobs = dense_case(tmp_path, full_roles, mlp + ".gate_up_proj")
-    f_raw["scope"]["operators"][f_uses[0].operator]["role_order"] = list(short_roles)
+    f_raw, f_uses, f_losses, f_blobs = dense_case(tmp_path, full_roles, mlp + ".gate_up_proj", capture_roles=short_roles)
     f_raw["scope"]["operators"]["1088/" + f_uses[0].module]["role_order"] = [f"model.layers.1.mlp.{r}" for r in short_roles]
     f_receipt, _ = seal(tmp_path, f_raw)
     with pytest.raises(ValueError, match="missing uniform census"):
@@ -842,6 +741,7 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
     }
     split_raw["resident_inventory"] = [backing("r0", "m0", "w", 10), backing("r1", "m1", "w", 11)]
     split_raw["fused_models"] = []
+    pin_measured_tuples(tmp_path, split_raw, [(D,["r0","r1"],1)])
     _, split_ref = seal(tmp_path, split_raw)
     split_opt = BlockOption(
         {"gate": BF + "_R1024", "up": BF + "_R1088"}, 0, 20, {D: "0"},
@@ -878,6 +778,8 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
         backing("r0", "model.layers.0.mlp.gate_proj", "w", 10),
         backing("r1", "model.layers.0.mlp.up_proj", "w", 11),
     ]
+    foreign_split_raw["evidence"] = dict(split_raw["evidence"])
+    pin_measured_tuples(tmp_path, foreign_split_raw, [(D,["r0","r1"],1)])
     _, foreign_split_ref = seal(tmp_path, foreign_split_raw)
     foreign_opt = BlockOption(
         {"model.layers.0.mlp.gate_proj": BF + "_R1024", "model.layers.0.mlp.up_proj": BF + "_R1088"}, 0, 20, {D: "1"},

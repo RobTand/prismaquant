@@ -527,11 +527,9 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, checkpoint_s
         _require(set(records) == set(owner_maps) == set(CENSUS_PHASE_REGIMES) and
                  set(table.regimes) == set(CENSUS_PHASE_REGIMES.values()), "census must cover exactly both driven phases/all regimes")
         rank_records = _census_rank_observations(census, tp_degree, target, records)
-        limits = pinned_tensor_parallel_limits() if tp_degree > 1 else None
+        limits = pinned_tensor_parallel_limits(table_sha256=table.contract_sha256) if tp_degree > 1 else None
         routes = {}
         for unit, row in units.items():
-            legal, reason = tp_world_admission(row["payload_family"], tp_degree, limits)
-            _require(legal, f"{unit}: {reason}")
             facts = lane.unit_structural_facts(unit, row["format"], is_routed_moe=row["context"]["structure"] == "routed_moe",
                 role_split=False, in_features=row["columns"], out_features=row["rows"], published_formats=formats)
             operator = row["activation_contract"]
@@ -544,6 +542,8 @@ def check_scoped_route_receipt(census, layer_config_json, *, build, checkpoint_s
                              and lane.cell_matches_serving_context(cell, context)),
                      f"{unit}: executed-unit predicates are unsupported by this receipt projection")
             resolved = lane.resolve_unit_route(facts, table, **target.as_dict(), activation_contract=operator)
+            legal, reason = tp_world_admission(row["payload_family"], tp_degree, limits, regimes=resolved.regimes)
+            _require(legal, f"{unit}: {reason}")
             _require(all(r.route_status in {lane.ROUTE_STATUS_BACKED, lane.ROUTE_STATUS_BACKED_WITH_SERVE_FLAG}
                          and r.qualification == lane.QUALIFICATION_DEVICE_QUALIFIED for r in resolved.regimes)
                      and len(resolved.regimes) == len(table.regimes), f"{unit}: current contract does not back every required regime")

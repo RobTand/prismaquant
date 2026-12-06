@@ -115,7 +115,6 @@ from .tessera_formats import (
     scale_plane_name,
     tessera_serving_route,
     tessera_served_wire_recipe,
-    tessera_wire_recipe,
     Q256_UNIT,
 )
 from .tessera_wire_plan import (
@@ -248,7 +247,7 @@ class RouteAdmission:
     #: nothing attests -- absence, not "no flags needed".
     requires_serve_flags: tuple[str, ...] = ()
     #: The largest tensor-parallel world size the contract attests for this
-    #: family, or ``None`` when no contract governs it.  ``closed_world``
+    #: matched cells, or ``None`` when no cell attests it.  ``closed_world``
     #: semantics: absence is "not attested at any degree", not "any degree".
     max_world_size: "int | None" = None
     #: The caller's explicit target, never inferred from a matching cell.
@@ -582,7 +581,7 @@ def _rate_is_readable(rung: int, span: "tuple[int, int] | None") -> bool:
     return span is not None and span[0] <= int(rung) <= span[1]
 
 
-def snapshot_rung_admission(name: str, snapshot, *, serving_context=None):
+def snapshot_rung_admission(name: str, snapshot, *, serving_context=None, tp_degree=1):
     """One native-rung verdict over ``snapshot``, a captured runtime contract.
 
     Cells are selected first and the exact serving pin is then required of
@@ -606,6 +605,9 @@ def snapshot_rung_admission(name: str, snapshot, *, serving_context=None):
             "but the installed Tessera is not "
             "the pinned commit/contract digest, so no rung is producer-eligible",
             cells=verdict.cells, rate_q256=verdict.rate_q256)
+    if tp_degree > min(cell.max_world_size for cell in verdict.cells):
+        return NativeRungVerdict("world_size", f"{name}: matched cells do not attest TP{tp_degree}",
+                                 cells=verdict.cells, rate_q256=verdict.rate_q256)
     return verdict
 
 
@@ -657,7 +659,7 @@ def tessera_output_head_formats(model_path, profile, context, *,
     tp_facts = _tensor_parallel_facts(snapshot) if tensor_parallel > 1 else None
     admitted = set()
     for name in contract_attested_rung_names(snapshot):
-        parsed = parse_tessera_format_name(name)
+        parsed = parse_tessera_format_name(name, structure=context.structure)
         if parsed is None:
             continue
         family, rung = parsed
@@ -668,7 +670,7 @@ def tessera_output_head_formats(model_path, profile, context, *,
         grid = f"{family.base}x{family.arity}" if family.arity > 1 else family.base
         for operator in FAMILY_ACTIVATIONS[family.name]:
             candidate = candidate_format(name, operator)
-            if not snapshot_rung_admission(candidate, snapshot, serving_context=context).admitted:
+            if not snapshot_rung_admission(candidate, snapshot, serving_context=context, tp_degree=tensor_parallel).admitted:
                 continue
             try:
                 require_head_candidate(grid, rung, operator, head, shape, tp_degree=tensor_parallel, context=context)
@@ -687,11 +689,11 @@ def _admission_runtime():
 
 def route_admission(
     name: str, *, serving_context: ServingContext | None = None,
-    allowability=None, require_allowability: bool = False, allowability_scope=None,
+    allowability=None, require_allowability: bool = False, allowability_scope=None, tp_degree=1,
 ) -> RouteAdmission:
     """Decide one route from the optional dev answer or exact serving snapshot."""
     return _route_admission(
-        name, _admission_runtime(), serving_context=serving_context,
+        name, _admission_runtime(), serving_context=serving_context, tp_degree=tp_degree,
         allowability=allowability, require_allowability=require_allowability,
         allowability_scope=allowability_scope)
 
@@ -699,7 +701,7 @@ def route_admission(
 def _route_admission(
     name: str, runtime, *, serving_context: "ServingContext | None" = None,
     allowability=None, require_allowability: bool = False,
-    allowability_scope: "Mapping | None" = None,
+    allowability_scope: "Mapping | None" = None, tp_degree=1,
 ) -> RouteAdmission:
     """One route decision from a runtime captured at the public query boundary.
 
@@ -713,7 +715,8 @@ def _route_admission(
     from .lane_eligibility import LaneEligibilityError, candidate_serving_context
     from .tessera_wire_plan import tessera_rung_is_serialisable
 
-    parsed = parse_tessera_format_name(name)
+    structure = serving_context.structure if serving_context else None
+    parsed = parse_tessera_format_name(name, structure=structure)
     if parsed is None:
         raise TesseraMenuError(f"{name!r} is not a Tessera format name")
     family, rung = parsed
@@ -746,9 +749,9 @@ def _route_admission(
             if allowability_scope["recipe"] != served.to_config():
                 measured_reason = "allowability recipe differs from the served wire"
         measured_allowable = not measured_reason
-    recipe = tessera_wire_recipe(family, rung)
+    recipe = tessera_served_wire_recipe(family, rung, structure=structure, refuse_unattested=False)
     route = tessera_serving_route(family, recipe, rung)
-    serialisable = tessera_rung_is_serialisable(name)
+    serialisable = tessera_rung_is_serialisable(name, structure)
 
     from .tessera_runtime_contract import TesseraContract
 
@@ -767,7 +770,6 @@ def _route_admission(
         source = _tessera_attestation_source(contract)
         readable = _rate_is_readable(
             rung, _contract_reader_range(contract, family.name))
-        world = contract.max_world_size.get(family.name)
         requires_context = bool(getattr(contract, "requires_serving_context", False))
         legacy_scope_reason = (
             legacy_runtime_scope_refusal(getattr(contract, "lane_schema", "legacy"))
@@ -815,7 +817,6 @@ def _route_admission(
         cells = verdict.cells
         if verdict.admitted:
             status, flags = _attested_cell_conditions(name, cells)
-            world = runtime.tensor_parallel[0].get(family.name)
             detail = (
                 "the packaged Tessera contract attests a native cell "
                 "naming this rate, under the exact serving pin")
@@ -827,6 +828,11 @@ def _route_admission(
                 name, route,
                 [cell.activation_contract for cell in cells],
             )
+    if status in NATIVE_ROUTE_STATUSES:
+        world = min(cell.max_world_size for cell in cells)
+        if tp_degree > world:
+            status, flags = ROUTE_STATUS_UNATTESTED, ()
+            detail = f"{name}: matched cells attest up to world size {world}, requested TP{tp_degree}"
     grades = cell_evidence_grades(cells)
     if grades:
         detail += f"; qualification=device_qualified, evidence grades {grades}"
@@ -887,7 +893,7 @@ def tessera_resolved_serving_lane(
     """
     from .serving_profile_data import ResolvedServingLane, serving_runtime_version
 
-    if parse_tessera_format_name(name) is None:
+    if parse_tessera_format_name(name, structure=serving_context.structure if serving_context else None) is None:
         return None
     admission = (route_admission(name, serving_context=serving_context)
                  if serving_context is not None else route_admission(name))
@@ -1382,7 +1388,7 @@ def expand_tessera_menu(
         for rung in range(lo, hi + 1, max(1, int(step_q256))):
             name = spec.format_name(rung)
             admission = _route_admission(
-                name, runtime, serving_context=serving_context)
+                name, runtime, serving_context=serving_context, tp_degree=tp_degree)
             if not admission.admits(mode):
                 continue
             if require_unquantized_activations and act_bits_quantize_input(admission.act_bits):

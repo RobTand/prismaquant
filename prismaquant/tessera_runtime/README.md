@@ -39,7 +39,16 @@ git -C "$TS" cat-file -p "$SHA:src/tessera/serving/runtime_contract.json" | sha2
 The commands name the canonical remote rather than somebody's checkout,
 because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
-## Current v81 pin
+## Current v83 pin
+
+The producer and serving pin is `4313b26ba64b188c0c4d5dd30287507788f64b48`.
+Contract v83 uses lane schema v12. Its SHA-256 is `0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06`.
+
+Contract v82 adds 16 resident, eager cells on gfx1201. Eight have full-vocabulary KL evidence in v83.
+Contract v83 expands the measured BF16, FP8 T2, and E2M1 T2 rungs for 12 Qwen4 cells on the reviewed image.
+The Qwen4 TP1 receipts cover mixed-rung fused modules and the untied ParallelLMHead.
+
+## Previous v81 pin
 
 The pin names `47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea`, contract v81, and lane schema v12.
 The packaged contract SHA-256 is `a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0`.

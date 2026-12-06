@@ -1,0 +1,933 @@
+"""CPU campaign fixtures. One worker prices at most two experts per routed stack."""
+from dataclasses import asdict
+
+import pytest
+from tessera.fused_frame import pack_fused
+from tessera.metadata import FP8_T2, NVFP4_T2
+from tessera.serving_plan import validate_serving_plan
+
+from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from prismaquant.pact_campaign_gold import dispatch_labels
+from prismaquant.pact_campaign_io import read_pin, write
+from prismaquant.pact_campaign_mixed import frame_key
+from prismaquant.pact_campaign_plan import deployed, export_plan, format_entry
+from prismaquant.pact_campaign_prices import assemble_prices, priced_frame_identities
+from prismaquant.pact_campaign_report import _replay_accounting, _replay_owner_index
+from prismaquant.pact_v2_binder import WorkloadCaps, prefill_workload
+from prismaquant.pact_v2_schedule_builder import BlockTopology, ModelTopology
+from tests.pact_v2_fixtures import BF, D, FP4, FP8
+from tests.pact_mixed_fixtures import routed_case, trial
+from tests.tessera_producer_process import run_producer_script
+
+
+def test_campaign_metadata_imports(tmp_path):
+    run_producer_script(tmp_path, """
+import sys
+class Wave2C:
+    def find_spec(self, name, *args):
+        if name in {"tessera.fragment_geometry", "tessera.expert_classes", "tessera.resident_pricing",
+                    "tessera.window_geometry", "tessera.window_layout", "prismaquant.pact_v2_mixed_domain"}:
+            raise AssertionError("uniform pricing imported a mixed-rate dependency: " + name)
+sys.meta_path.insert(0, Wave2C())
+
+from prismaquant import pact_campaign_prices, pact_campaign_plan, pact_campaign_report, pact_campaign_receipt
+from tools import pact_runtime_prices
+assert "prismaquant.pact_v2_mixed_domain" not in sys.modules
+assert pact_campaign_plan.format_entry("TESSERA_E2M1_K2_R1024") == {"grid":"E2M1x2","q256":1024}
+assert pact_campaign_plan.manifest_format(dict(family="TESSERA_BF16", roles=[dict(q256=3584)]))[0].endswith("_R3584")
+""")
+
+
+@pytest.mark.parametrize("tier,count", [("a16",1), ("fp8",2), ("blackwell",3)])
+def test_campaign_plan_filters_the_physical_menu(tmp_path, tier, count):
+    import torch
+    from safetensors.torch import save_file
+    from prismaquant.pact_campaign_plan import build_campaign_plan
+    model = tmp_path/"model"
+    write(model, "config.json", codec.encoded(dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"],
+          num_hidden_layers=1, hidden_size=256)))
+    save_file({"model.layers.0.self_attn.o_proj.weight": torch.zeros((256,256), dtype=torch.bfloat16)},
+              model/"model.safetensors")
+    formats = [BF+"_R3584", FP8+"_R1024", FP4+"_R1024"]
+    build_campaign_plan(dict(model=str(model), lane="tessera", tensor_parallel=1, platform_tier=tier,
+                        candidate_formats={"dense":formats}), tmp_path, tmp_path/"out")
+    block, = codec_json(tmp_path/"out/topology.json")["blocks"]
+    assert block["candidate_formats"] == [[fmt,fmt] for fmt in formats[:count]]
+    assert codec_json(tmp_path/"out/plan_inputs.json")["platform_tier"] == tier
+
+
+def do_export(root, module, choices, *, routed):
+    def save(name, doc):
+        return write(root, name, codec.encoded(doc))
+    fmts = set(choices.values())
+    units = {m: dict(tensor=m+".weight", cols=256) for m in choices}
+    block = dict(module=module, members=list(choices), candidate_formats=[[f, f] for f in sorted(fmts)])
+    topo = dict(blocks=[block], fixed_wire_manifest={})
+    topology = save("topology", topo)
+    plan = dict(topology_sha256=topology["sha256"], format_entries={f: format_entry(f) for f in fmts},
+                passthrough={}, fixed_entries={}, shared_files={}, fixed_members={},
+                producer_modules={} if routed else {module: module}, runtime_modules={module: module},
+                source_keys={} if routed else {m: u["tensor"] for m, u in units.items()},
+                expert_units=units if routed else {}, stacks={module: dict(source=module,
+                    source_layout="unpacked_per_expert")} if routed else {})
+    export_plan(dict(topology=topology, plan_inputs=save("plan", plan), assignment=save("choices", choices)), root, root)
+    return plan, topo, codec_json(root / "plan.json")
+
+
+def codec_json(path):
+    from prismaquant.pact_campaign_io import campaign_json
+    return campaign_json(path.read_bytes())
+
+
+@pytest.mark.parametrize("family,contract,rates,error", [
+    (FP4, NVFP4_T2, (512, 512, 768, 512, 512, 768), None),
+    (FP4, NVFP4_T2, (512, 512, 768, 768, 768, 768), "run tables"),
+    (BF, None, (512, 768, 768, 512, 768, 768), "gate"),
+    (BF, None, (2048, 2048, 2304, 2048, 2048, 2304), "routed rung"),
+    (FP8, FP8_T2, (512, 512, 832, 512, 512, 832), "fragment rung"),
+])
+def test_routed_export_capability(tmp_path, family, contract, rates, error):
+    module = "model.layers.0.mlp.experts"
+    members = [f"{module}.{e}.{role}_proj" for e in range(2) for role in ("gate", "up", "down")]
+    choices = {m: f"{family}_R{q}" + (f"@{contract}" if contract else "") for m, q in zip(members, rates, strict=True)}
+    if error:
+        with pytest.raises(ValueError, match=error):
+            do_export(tmp_path, module, choices, routed=True)
+    else:
+        _, _, exported = do_export(tmp_path, module, choices, routed=True)
+        validate_serving_plan(exported)
+        assert exported[module]["q256"] == 512
+        assert exported[module]["unit_q256"] == {members[2]: 768, members[5]: 768}
+
+
+@pytest.mark.parametrize("second", [BF + "_R768", FP8 + "_R768@" + FP8_T2])
+def test_dense_export_refuses_other_family_or_activation(tmp_path, second):
+    with pytest.raises(ValueError, match="family or activation"):
+        do_export(tmp_path, "qkv", {"q": FP8 + "_R512", "k": second}, routed=False)
+
+
+@pytest.mark.parametrize("change", ["reversed", "source", "extra", "roles"])
+def test_qkvz_refuses_foreign_owners_and_slices(tmp_path, change):
+    from tests.pact_v2_fixtures import QKVZ, QKVZ_UNITS
+    qkv, z = QKVZ_UNITS
+    source = {m: m+".weight" for m in QKVZ_UNITS}
+    members = list(QKVZ_UNITS)
+    groups = [["q","k","v"],["z"]]
+    if change == "reversed":
+        members.reverse()
+    if change == "source":
+        source[qkv], source[z] = source[z], source[qkv]
+    if change == "extra":
+        members.append(QKVZ+".unexpected")
+        source[members[-1]] = members[-1]+".weight"
+        groups.append(["extra"])
+    if change == "roles":
+        groups = [["q","k","z"],["v"]]
+    fmt = BF+"_R1024"
+    topology = dict(blocks=[dict(module=QKVZ, members=members, candidate_formats=[[fmt,fmt]])],fixed_wire_manifest={})
+    def put(name, doc):
+        return write(tmp_path, name, codec.encoded(doc))
+    topo = put("topo", topology)
+    plan = dict(topology_sha256=topo["sha256"], source_keys=source, fixed_entries={}, fixed_members={},
+                passthrough={}, stacks={}, expert_units={}, producer_modules={QKVZ: QKVZ}, runtime_modules={QKVZ: QKVZ},
+                format_entries={fmt:format_entry(fmt)}, shared_files={},
+                mixed_specs={QKVZ:dict(kind="dense_mixed",role_names=sum(groups,[]),member_wire_roles=groups)})
+    with pytest.raises(ValueError, match="QKVZ"):
+        export_plan(dict(plan_inputs=put("plan",plan), topology=topo, assignment=put("mapping",dict.fromkeys(members,fmt))),
+                    tmp_path, tmp_path)
+    roles = [dict(tensor=source[m],role=r) for m,group in zip(members,groups,strict=True) for r in group]
+    reason = "source tensor differs from the plan at " + qkv if change == "source" else "QKVZ"
+    with pytest.raises(ValueError, match=reason):
+        deployed(plan, topology, {"modules":{QKVZ:dict(roles=roles)}})
+
+
+def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from safetensors.torch import save
+    import torch
+    from prismaquant.commingling_receipt import ComminglingScope, require_pricing_pin
+    from prismaquant.pact_campaign_io import role_digest
+    from prismaquant import pact_campaign
+    from prismaquant.pact_campaign_report import format_mixing_tier_breakdown, report_campaign
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    from prismaquant import pact_campaign_plan as planner
+    from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+    from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
+    from prismaquant.pact_campaign_report import file_ref as file_pin
+    from tests.pact_mixed_fixtures import controls
+    from tests.pact_timing_fixtures import dense_control_capture, routed_control_capture
+    from tessera.serving.dispatch_spec import routed_class_launch_pair
+
+    def put(name, value):
+        return write(tmp_path, name, codec.encoded(value))
+
+    def fmt(q):
+        return f"{BF}_R{q}"
+
+    head = "lm_head"
+    from functools import partial
+    from tests.pact_mixed_fixtures import routed_size
+
+    routed_bytes = partial(routed_size, BF)
+    moe = "model.layers.0.mlp.experts"
+    projections = tuple(f"{moe}.{i}.{p}_proj" for i in (0,1) for p in ("gate","up","down"))
+    routed_lane = routed_class_launch_pair("value", uniform=True)
+    modules = (moe, QKVZ, head)
+    rates = {QKVZ: [1024, 1088], head: [1024, 2560, 3072, 3584], moe: [1024, 768]}
+    members = {QKVZ: QKVZ_UNITS, head: [head], moe: projections}
+    units = {m: m+".weight" for group in members.values() for m in group}
+    shapes = {**dict.fromkeys(projections, [256,256]), QKVZ_UNITS[0]: [8192,256],
+              QKVZ_UNITS[1]: [4096,256], head: [256,256]}
+    put("model/config.json", dict(architectures=[QWEN4_ARCH], model_type="qwen4_moe", num_hidden_layers=2,
+                                  num_experts=2, hidden_size=256, vocab_size=256, moe_intermediate_size=256,
+                                  tie_word_embeddings=False))
+    shard = write(tmp_path/"model", "model.safetensors", save({
+        units[m]:torch.zeros(shape, dtype=torch.bfloat16) for m, shape in shapes.items()}))
+    specs = {QKVZ:dict(kind="dense_mixed", role_names=list("qkvz"), member_wire_roles=[list("qkv"),["z"]]),
+             head:dict(kind="rate_bracket"), moe:[dict(kind="routed_mixed", granularity=g)
+                                                   for g in ("per_projection","expert_strata")]}
+    menus = {k:[fmt(q) for q in rates[m]] for k,m in (("dense",QKVZ),("routed_moe",moe),(head,head))}
+    # R1024 is qualified on the pinned Qwen4 image. The additional head rungs are synthetic CPU evidence.
+    resolve_head = planner._head_formats
+    def fixture_head(formats, *args):
+        assert resolve_head([fmt(1024)], *args) == [fmt(1024)]
+        return formats
+    with monkeypatch.context() as patch:
+        patch.setattr(planner, "_head_formats", fixture_head)
+        planner.build_campaign_plan(dict(model="model", tensor_parallel=1, lane="tessera", candidate_formats=menus,
+                                    mixed_specs=specs, environment={"serving":{"image":QWEN4_IMAGE}}),
+                                    tmp_path, tmp_path/"planned")
+    inputs, topology = [file_pin(tmp_path/"planned"/name) for name in ("plan_inputs.json","topology.json")]
+    plan, topo = read_pin(tmp_path,inputs), read_pin(tmp_path,topology)
+    assert {b["module"]:tuple(b["members"]) for b in topo["blocks"]} == {m:tuple(v) for m,v in members.items()}
+    weights = put("source", {shard["path"]:shard["sha256"]})
+    tokens = {k: write(tmp_path, k, save({"input_ids": torch.tensor([[n,n], [n+1,n+1]])}))
+              for k, n in (("fit_ids", 1), ("gate_ids", 3))}
+    route = write(tmp_path, "routes", save({"fit.layers.0.topk_ids":torch.tensor([[[0],[1]],[[0],[1]]])}))
+    capture = put("route-capture", dict(inputs=dict(**tokens, plan_inputs=inputs, topology=topology,
+                  source_files=weights, image=QWEN4_IMAGE), routing_traces=route))
+    protocol = dict(route_capture_sha256=capture["sha256"], plan_inputs_sha256=inputs["sha256"], source_files_sha256=weights["sha256"], split="fit",
+                    ids_sha256=tokens["fit_ids"]["sha256"], routing_sha256=route["sha256"], reps=8,
+                    phases={D:dict(windows=[0], context_length=2)})
+    pieces = {QKVZ_UNITS[0]: (("q",2048), ("k",2048), ("v",4096)), QKVZ_UNITS[1]: (("z",4096),),
+              head: (("logits",256),)}
+    for unit in projections:
+        pieces[unit] = ((unit.rsplit(".",1)[1], 256),)
+    catalog, b2 = {}, {}
+    role_rows = {}
+    for name in modules:
+        for q in rates[name]:
+            for u in members[name]:
+                offset, records, rows = 0, [], []
+                for role, height in pieces[u]:
+                    blob = (role.encode() + bytes(q//128))
+                    digest = bytes_sha256hex(blob)
+                    records.append(dict(blob_bytes=len(blob), blob_sha256=digest, source_wire_sha256=digest,
+                                        rel_path=write(tmp_path, f"blobs/{u}-{role}-{q}", blob)["path"]))
+                    rows.append(dict(role=role, rows=height, cols=256, q256=q, tensor=units[u], row_offset=offset,
+                                     source_rows=shapes[u][0], padding_rows=0, cached_blob_sha256=digest, blob_bytes=len(blob)))
+                    offset += height
+                catalog.setdefault(fmt(q), {})[u] = records
+                role_rows[u,q] = rows
+                if name == moe:
+                    r, = rows
+                    r.update(expert=int(u.split(".")[-2]), group="w2" if r["role"] == "down_proj" else "w13")
+                loss = (max(rates[name])-q) * (100 if u == QKVZ_UNITS[1] else 1)
+                if name == head:
+                    loss = {1024:20000, 2560:1000, 3072:999, 3584:998}[q]
+                if name == moe:
+                    loss = (1024-q) * (2 if r["role"] == "down_proj" else 1)
+                b2.setdefault(u, {})[fmt(q)] = dict(shape=shapes[u], b2=loss,
+                    wire_sha256=role_digest([r["source_wire_sha256"] for r in records]))
+
+    def manifest_at(mapping):
+        result = {}
+        for name in modules:
+            rows = [r for u in members[name] for r in role_rows[u,mapping[u]]]
+            if name == moe:
+                profiles = [(mapping[projections[i]],mapping[projections[i+2]]) for i in (0,3)]
+                ids = sorted(range(2), key=lambda i: profiles[i])
+                rows = [r | dict(storage_expert=ids.index(r["expert"]), wire=f"{moe}.{ids.index(r['expert'])}.{r['role']}.wire",
+                            blob_bytes=len(pack_fused([(r["role"],r["rows"],bytes(r["blob_bytes"]))]))) for r in rows]
+                result[name] = dict(family="TESSERA_BF16", roles=rows, source_layout="unpacked_per_expert",
+                                    container_bytes=sum(r["blob_bytes"] for r in rows))
+                continue
+            frame = pack_fused([(r["role"], r["rows"], bytes(r["blob_bytes"])) for r in rows])
+            result[plan["runtime_modules"][head] if name == head else name] = dict(family="TESSERA_BF16", roles=rows, container_bytes=len(frame))
+        return dict(modules=result, totals=dict(on_disk_bytes=sum(v["container_bytes"] for v in result.values())))
+
+    def head_bytes(q):
+        return 512*256*(q//256)//8 + 32768 + 2*256*4 + 16 + 256*8
+
+    arms = {}
+    for end, arm in ((0, "lo"), (-1, "hi")):
+        assigned = {u: rates[n][end] for n in modules for u in members[n]}
+        manifest = manifest_at(assigned)
+        ref = put("manifest-"+arm, manifest)
+        ops, backings, launches = {}, [], {}
+        def own(key, module, name, size):
+            backings.append(dict(rank=0, backing=key+name, byte_count=size,
+                                 owners=[dict(operator=key, module=module, tensor=name)]))
+        own("stock", "norm", "weight", 8)
+        times = {QKVZ: 10 if end == 0 else 13, head: 100 if end == 0 else 110, moe: 101 if end == 0 else 100}
+        for name in modules:
+            q = rates[name][end]
+            key = fmt(q)+"/"+name
+            heights = [shapes[u][0] for u in members[name]]
+            lane = routed_lane if name == moe else BF16_LAUNCH
+            ops[key] = dict(rank=0, modules=[name], family=BF, structure="routed_moe" if name == moe else "dense", activation_contract="bf16_unquantized",
+                quantizer="bf16_unquantized", role_order=members[name], role_rows=heights, columns=256,
+                reference_rungs=[q]*len(heights), alias=name, launches={D: lane})
+            launches[name] = dict(symbol=lane[0], decoder=lane[1], policy="TESSERA_BF16:resident",
+                platform="sm_121", shape=f"M{1 if name == head else 2}:N{512 if name == moe else sum(heights)}:K256", contract="bf16_unquantized", state="served", reason=None)
+            if name == moe:
+                own(key, name, "stack", routed_bytes([(q,q)]*2))
+            elif name == head:
+                own(key, name, "native", head_bytes(q))
+            else:
+                own(key, name, "scale", 3)
+                for j in range(4):
+                    own(key, name, f"tessera_native.roles.{j}.words", 10+j+(4 if end else 0))
+        census = dict(arm=arm, rank=0, operators=ops, measurement=protocol, fixed_modules=["norm"],
+                      native_extensions={"fixture.so":"b"*64}, checkpoint_manifest_sha256=ref["sha256"],
+                      placement=dict(layout="uniform"), isolated_stream_prime_cycles=2000, backings=backings,
+                      resident_cuda_bytes=sum(v["byte_count"] for v in backings), launch_records={D:launches},
+                      wire_container_bytes={m: manifest["modules"][plan["runtime_modules"][head] if m == head else m]["container_bytes"] for m in modules},
+                      runtime=dict(**QWEN4_CODE, packages={}, tp=1, flags={"engine_options":'{"dtype":"bfloat16"}'}, execution_mode="eager", decode_once="0",
+                                   contract_sha256=installed_runtime_snapshot().sha256, image_digest=QWEN4_IMAGE.split("@")[1]))
+        census_ref = put("census-"+arm, census)
+        draw = dict(isolated=times, left={m:times[m] for m in modules[:-1]}, right={m:times[m] for m in modules[1:]},
+                    joined={b:times[a]+times[b] for a,b in zip(modules,modules[1:])}, whole=sum(times.values()))
+        refs = put("trial-"+arm, dict(census_sha256=census_ref["sha256"], prime_cycles=2000, measurement=protocol,
+            rows=[dict(phase=D, rep=i, order=modules, A=draw, B=draw) for i in range(8)]))
+        arms[arm] = dict(census=[census_ref], trials=[refs], manifest=ref)
+    lane = BF16_LAUNCH
+    models = [dict(kind="lane_additive_fused_v1", predicate="executed_lane_and_role_rungs_v1",
+        operator=fmt(1024)+"/"+QKVZ, phase=D, lane=lane, reference_tuple=[1024]*2, reference_ticks=10_000_000,
+        covered_rungs=[rates[QKVZ]]*2, role_deltas=[controls(lane, [(1024,0), (1088,n*1_000_000)]) for n in (1,2)],
+        held_out=[trial(lane, [1088]*2, 13_000_000)], evidence="trials"),
+        dict(kind="rate_bracket_v1", predicate="executed_lane_and_rate_bracket_v1", operator=fmt(1024)+"/"+head,
+             phase=D, lane=lane, covered_rungs=rates[head], anchor_lo_q256=1024, anchor_hi_q256=3584,
+             anchor_lo_ticks=100_000_000, anchor_hi_ticks=110_000_000,
+             held_out=[trial(lane, [2560], 106_000_000)], evidence="trials")]
+    models.append(dict(kind="routed_class_additive_v1", predicate="executed_lane_and_routed_classes_v1",
+        operator=fmt(768)+"/"+moe, phase=D, lane=routed_lane, reference_q256=768, reference_ticks=100_000_000,
+        covered_w13_rungs=[768,1024], covered_w2_rungs=[768,1024], class_count_bounds=[1,1], routing_histogram=[2,2],
+        w13_deltas=controls(routed_lane, [(768,0),(1024,3_000_000)]),
+        w2_deltas=controls(routed_lane, [(768,0),(1024,-2_000_000)]), class_overhead_ticks=controls(routed_lane,[(1,0)]),
+        held_out=[trial(routed_lane,[768,1024]*2,98_000_000)], evidence="trials"))
+    stage2 = dict(**tokens, capture_image=QWEN4_IMAGE, route_capture=capture, routing_traces=route, arms=arms, plan_inputs=inputs, topology=topology, source_files=weights,
+                  scope=dict(checkpoint_kind="operator_fixture"), image=QWEN4_IMAGE)
+    out = tmp_path/"stage2"
+    captured_controls = dense_control_capture(fmt(1024)+"/"+QKVZ, D, lane, QKVZ_UNITS,
+        [([1024,1024],10_000_000), ([1088,1024],11_000_000), ([1024,1088],12_000_000)])
+    captured_controls["routed_controls"] = [routed_control_capture(fmt(768)+"/"+moe,D,routed_lane,768,100_000_000,[
+        ("w13",768,100_000_000),("w13",1024,103_000_000),("w2",768,100_000_000),("w2",1024,98_000_000),
+        ("class_count",1,100_000_000)])]
+    captured_controls["held_out"] = [dict(operator=key,phase=D,kind=kind,lane=pair,trials=[trial(pair,qs,n)]) for
+        key,kind,pair,qs,n in ((fmt(1024)+"/"+QKVZ,"lane_additive_fused_v1",lane,[1088,1088],13_000_000),
+        (fmt(1024)+"/"+head,"rate_bracket_v1",lane,[2560],106_000_000),
+        (fmt(768)+"/"+moe,"routed_class_additive_v1",routed_lane,[768,1024]*2,98_000_000))]
+    fit = dict(required_fused_strata=["corner"], fused_evidence={"trials":put("fit-controls", captured_controls)})
+    assemble_stage2(stage2 | fit | dict(fused_models=models), tmp_path, out)
+    swapped = models[0] | {"role_deltas": models[0]["role_deltas"][::-1]}
+    with pytest.raises(ValueError, match="dense control timings differ"):
+        assemble_stage2(stage2 | fit | dict(fused_models=[swapped,*models[1:]]), tmp_path, tmp_path/"swapped-controls")
+    for name, extra in (("legacy", {}), ("explicit", {"fused_models":[], "required_fused_strata":[]})):
+        assemble_stage2(stage2 | extra, tmp_path, tmp_path/name)
+    assert (tmp_path/"legacy/commingling_penalties.json").read_bytes() == (tmp_path/"explicit/commingling_penalties.json").read_bytes()
+    rec = read_pin(out, codec_json(out/"receipt.pin.json"))
+    from copy import deepcopy
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    for i in range(3):
+        changed = deepcopy(rec)
+        changed["fused_models"][i]["held_out"][0]["aa_band_ticks"] += 1
+        with pytest.raises(ValueError, match="held-out trials differ"):
+            ComminglingReceipt.parse(changed, expected_scope=rec["scope"], directory=out)
+    changed = deepcopy(rec)
+    routed, = [m for m in changed["fused_models"] if m["kind"] == "routed_class_additive_v1"]
+    routed["w13_deltas"][1]["delta_ticks"] += 15
+    with pytest.raises(ValueError, match="routed control timings differ"):
+        ComminglingReceipt.parse(changed, expected_scope=rec["scope"], directory=out)
+    changed["fused_models"] = [m for m in rec["fused_models"] if m["kind"] == "rate_bracket_v1"]
+    changed["evidence"]["trials"] = write(out,"empty.json",codec.encoded({"dense_controls":[]}))
+    with pytest.raises(ValueError, match="missing or duplicate held_out"):
+        ComminglingReceipt.parse(changed, expected_scope=rec["scope"], directory=out)
+    assert codec_json(tmp_path/"explicit/scope.json")["runtime_image"] == QWEN4_IMAGE
+    receipt_ref = dict(codec_json(out/"receipt.pin.json"), path=str(out/"commingling_penalties.json"))
+    from prismaquant.pact_campaign_io import campaign_json
+    from tools.pact_runtime_measure import capture_price_checks
+    from prismaquant.pact_campaign_prices import captured_price_check
+    bootstrap = read_pin(tmp_path, arms["lo"]["census"][0])
+    head_key = fmt(1024)+"/"+head
+    measured = bootstrap | {"operators":{head_key:bootstrap["operators"][head_key]}}
+    record = measured["launch_records"][D][head] | {"kind":"dense"}
+    measured["launch_records"] = {D:{head:record}}
+    snapshot = installed_runtime_snapshot()
+    checks = capture_price_checks(campaign_json(snapshot.raw), measured,
+                                  {head:{"roles":role_rows[head,1024]}}, plan, QWEN4_IMAGE)
+    sealed_scope = ComminglingScope.parse(rec["scope"])
+    assert captured_price_check(checks,snapshot.eligibility,sealed_scope,head_key,D,1024,record,QWEN4_IMAGE,1)["agreement"]["agrees"]
+    checks[head_key][D][fmt(3712)] = checks[head_key][D][fmt(1024)]
+    with pytest.raises(ValueError,match="qualified launch"):
+        captured_price_check(checks,snapshot.eligibility,sealed_scope,head_key,D,3712,record,QWEN4_IMAGE,1)
+    request = dict(plan_inputs=inputs, topology=topology, receipt=receipt_ref, scope=put("scope", rec["scope"]),
+        catalog=put("catalog", {"catalog":catalog}), trial_evidence="trace", platform_tier="blackwell",
+        sensitivity=[put("b2", dict(per_unit=b2, plan_inputs_sha256=inputs["sha256"], weights_sha256=shard["sha256"],
+            routing_traces_sha256=route["sha256"], fit_ids_sha256=tokens["fit_ids"]["sha256"], total_seqs=2,
+            k_probes=1, seed_base=42, seq_len=2, token_scope="fixture", probe_distribution="fixture",
+            temperature=1, components=[]))], image=QWEN4_IMAGE,
+        runtime_contract=write(tmp_path, "contract", installed_runtime_snapshot().raw))
+    prices_dir = tmp_path/"prices"
+    def capture_contract(*args, **kwargs):
+        return dict(agreement={"agrees":True}, problems=[], platform="sm_121")
+    assemble_prices(request, tmp_path, prices_dir, capture_contract, lambda info: None)
+    from copy import deepcopy
+    changed = deepcopy(catalog)
+    changed[fmt(2560)][head][0]["blob_bytes"] += 1000
+    with pytest.raises(ValueError, match="producer blob size or digest"):
+        assemble_prices(request | {"catalog":put("wrong-size", {"catalog":changed})}, tmp_path, tmp_path/"refused-price",
+                        capture_contract, lambda info: None)
+    prices = codec_json(prices_dir/"prices.json")
+    case = dict(workload=asdict(prefill_workload(2)), caps=asdict(WorkloadCaps(None,None,None,None)),
+                balanced_selection={}, objective="workload_ms")
+    monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+    reports = {}
+    for tier in ("a16", "fp8", "blackwell"):
+        path = prices_dir if tier == "blackwell" else tmp_path/tier
+        if tier != "blackwell":
+            assemble_prices(request | {"platform_tier":tier}, tmp_path, path, capture_contract, lambda info: None)
+        campaign_prices = codec_json(path/"prices.json")
+        solve = dict(receipt=receipt_ref, scope=request["scope"], schedule=campaign_prices["schedule"],
+                     goal="frontier", cases={"balanced":case}, limits={})
+        pact_campaign.solve_campaign(solve, tmp_path, path, schedule_base=path)
+        report_campaign(dict(prices=file_pin(path/"prices.json"), solved=file_pin(path/"stage3_frontier_summary.json"),
+                        track=tier, summary_schema="fixture"), path, path/"report")
+        reports[tier] = dict(prices=file_pin(path/"prices.json"), summary=file_pin(path/"report/stage3_frontier_summary.json"))
+    differences = format_mixing_tier_breakdown(reports, tmp_path)
+    assert set(differences) == set(reports)
+    assert all(set(pairs) == set(reports)-{tier} for tier,pairs in differences.items())
+    frontier = codec_json(prices_dir/"balanced/frontier.json")
+    assert frontier["status"] == "complete", frontier["first_refusal"]
+    raw = (prices_dir/"balanced/frontier.json").read_bytes()
+    assert frontier["selected_point_id"] == frontier["latency_selection"]["selected_point_id"]
+    wanted = dict(zip([*QKVZ_UNITS,head], [fmt(1024),fmt(1088),fmt(2560)], strict=True))
+    wanted.update({u:fmt(1024 if u.endswith("down_proj") else 768) for u in projections})
+    point, = [p for p in frontier["points"] if p["point_id"] == frontier["selected_point_id"]]
+    assert point["assignment"] == wanted
+    proof = _replay_accounting(prices, rec, _replay_owner_index(rec), point, bytes_sha256hex(raw))
+    assert proof["resident_by_rank"] == [8+53+head_bytes(2560)+routed_bytes([(768,1024)]*2)]
+    assert proof["manifest_wire_delta_bytes"] == 0 and proof["census_resident_delta_bytes"] == [0]
+    for field, value in (("wire_bytes", point["wire_bytes"]+1), ("resident_by_rank", [0])):
+        with pytest.raises(ValueError, match="wire or resident"):
+            _replay_accounting(prices, rec, _replay_owner_index(rec), point | {field:value}, bytes_sha256hex(raw))
+    key = frame_key(QKVZ,QKVZ_UNITS,wanted)
+    bad = prices | {"rank_wire_bytes":prices["rank_wire_bytes"] | {key:{"0":prices["rank_wire_bytes"][key]["0"]+1}}}
+    write(prices_dir, "changed-prices", codec.encoded(bad))
+    with pytest.raises(ValueError, match="modeled price differs"):
+        report_campaign(dict(prices=file_pin(prices_dir/"changed-prices"), solved=file_pin(prices_dir/"stage3_frontier_summary.json"),
+                        track="changed",summary_schema="fixture"), tmp_path, tmp_path/"refused")
+    export_plan(request | {"assignment":put("selected-assignment.json", wanted)}, tmp_path, tmp_path/"export")
+    exported = codec_json(tmp_path/"export/plan.json")
+    validate_serving_plan(exported)
+    entry = exported[moe]
+    assert entry["unit_q256"] == {u:1024 for u in projections if u.endswith("down_proj")}
+    manifest = manifest_at({u:entry["unit_q256"].get(u,entry["q256"]) if u in projections else exported[t]["q256"]
+                            for u,t in units.items()})
+    deployed_modules, actual = deployed(plan, topo, manifest)
+    assert actual == wanted and manifest["totals"]["on_disk_bytes"] == point["wire_bytes"]
+    scope = ComminglingScope.parse(rec["scope"])
+    for other in (replace(scope, serving_source_sha256="0"*64),
+                  replace(scope, runtime_image="mirror@"+scope.runtime_image_digest)):
+        with pytest.raises(ValueError, match="runtime pin"):
+            require_pricing_pin(other)
+    table = installed_runtime_snapshot().eligibility
+    domain = tuple(sorted(set(rates[head]+rates[QKVZ]+rates[moe])))
+    cells = [replace(c, covered_rungs_q256=domain, launch_covered_rungs_q256=(domain,))
+             for c in table.cells if c.family == BF and c.runtime_image == QWEN4_IMAGE
+             and c.covers_rate(1024) and len(c.launch_covered_rungs_q256) == 1]
+    fixture = replace(table, cells=tuple(cells))
+    exercise_stage4(tmp_path, monkeypatch, request, prices_dir, fixture, scope, point,
+                    plan, topo, manifest_at, head_bytes, tokens["gate_ids"], weights,
+                    census["runtime"], modules, lane, routed_lane, routed_bytes)
+    deployed_modules[QKVZ]["roles"][0]["blob_bytes"] += 1
+    with pytest.raises(ValueError, match="modeled frame"):
+        priced_frame_identities(prices, deployed_modules)
+
+
+def test_routed_w2_control_binds_even_when_held_out_uses_reference_w2(tmp_path):
+    from prismaquant.commingling_receipt import ComminglingReceipt
+
+    _, ref, _, _, _, _ = routed_case(tmp_path, BF, 2, True)
+    receipt = ref.read_json()
+    model, = receipt["fused_models"]
+    assert model["held_out"][0]["q"][1::2] == [768, 768]
+    model["w2_deltas"][1]["delta_ticks"] = 13
+    with pytest.raises(ValueError, match="routed control timings differ"):
+        ComminglingReceipt.parse(receipt, expected_scope=receipt["scope"], directory=tmp_path)
+
+
+@pytest.mark.parametrize("observed", [-1, 0, 98])
+def test_routed_decode_requires_positive_absolute_w2_control(tmp_path, observed):
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from tests.pact_timing_fixtures import pin_timing_capture
+
+    _, ref, _, _, _, _ = routed_case(tmp_path, BF, 2, True)
+    raw = ref.read_json()
+    model, = raw["fused_models"]
+    label = model["evidence"]
+    capture = read_pin(tmp_path, raw["evidence"][label])
+    row, = [r for r in capture["routed_controls"][0]["observations"] if (r["group"], r["coordinate"]) == ("w2", 1024)]
+    row["ticks"] = observed
+    model["w2_deltas"][1]["delta_ticks"] = observed - 100
+    pin_timing_capture(tmp_path, raw, label, capture)
+    if observed <= 0:
+        with pytest.raises(ValueError, match="absolute timing"):
+            ComminglingReceipt.parse(raw, expected_scope=raw["scope"], directory=tmp_path)
+    else:
+        receipt = ComminglingReceipt.parse(raw, expected_scope=raw["scope"], directory=tmp_path)
+        timing, = receipt.fused_models
+        assert timing.ticks_for([(1024,1024),(768,1024)], lane=timing.lane) == 104
+
+
+@pytest.mark.parametrize("family,granularity,multi", [
+    (FP4, "per_projection", False), (FP8, "per_expert", True), (BF, "expert_strata", True),
+])
+def test_routed_campaign_uses_projected_frames(tmp_path, family, granularity, multi):
+    from prismaquant.pact_campaign_mixed import modeled_frame, wire_cells
+    from prismaquant.pact_v2_block import BlockOption
+    from prismaquant.pact_v2_mixed_domain import RoutedMixedSpec
+    from prismaquant.pact_v2_schedule_builder import build_physical_schedule
+    from tests.pact_mixed_fixtures import routed_catalog_and_times
+
+    lfm = granularity == "expert_strata"
+    receipt, _, (use,), losses, blobs, resident = routed_case(tmp_path, family, 2, multi, lfm=lfm)
+    module = use.module
+    op = receipt.scope.operators[use.operator]
+    fmts = [op.candidate(q) for q in (768,1024)]
+    block = BlockTopology(0,module,module,use.members,"input",module,candidate_formats=tuple(zip(("768","1024"),fmts)))
+    wire, times = routed_catalog_and_times(receipt, [use], blobs)
+    if lfm:
+        wire = {(module,fmt):sum(len(pack_fused([(role,256,bytes(blobs[m,fmt]))]))
+                                for m,role in zip(use.members,("gate_proj","up_proj","down_proj")*2,strict=True))
+                for fmt in fmts}
+    roles, catalog, costs = [], {}, {}
+    for m in use.members:
+        _, expert, projection = m.rsplit(".",2)
+        canonical = {"w1":"gate_proj", "w3":"up_proj", "w2":"down_proj"}.get(projection, projection)
+        roles.append(dict(role=canonical, expert=int(expert), group="w2" if canonical == "down_proj" else "w13",
+                          tensor=m+".weight", rows=256, cols=256))
+        for fmt in fmts:
+            blob = bytes(blobs[m,fmt])
+            sha = bytes_sha256hex(blob)
+            catalog.setdefault(fmt,{})[m] = dict(blob_bytes=len(blob), blob_sha256=sha, source_wire_sha256=sha,
+                                                  rel_path=write(tmp_path, f"{m}-{fmt}.wire", blob)["path"])
+            costs.setdefault(m,{})[fmt] = dict(wire_sha256=sha, shape=[256,256])
+    requested = RoutedMixedSpec(granularity)
+    parts = {}
+    anchors, cells, headers = wire_cells(module, dict(roles=roles, source_layout="unpacked_per_expert"),
+        block, [requested], catalog, costs, wire, parts, directory=tmp_path)
+    priced = build_physical_schedule(ModelTopology((anchors,),()), receipt, losses, wire, times, mixed_specs={0:requested},
+                                     role_blob_bytes=parts, byte_scope="frames")
+    option = next(BlockOption.from_json(o) for o in priced.schedule["blocks"][0] if o["time_source"] == "routed_class_additive_v1")
+    plan, topo, exported = do_export(tmp_path, module, {m: option.assignment[m] for m in use.members}, routed=True)
+    entry = exported[module]
+    validate_serving_plan(exported)
+    rates = [entry["unit_q256"].get(m, entry["q256"]) for m in use.members]
+    matrix = [(rates[i], rates[i+2]) for i in (0,3)]
+    assert len(set(matrix)) == (2 if multi else 1) and option.resident_bytes == [resident(matrix)]
+    frame, local = modeled_frame(option,use.members,cells,headers,module,1)
+    assert local == [option.wire_bytes] and sum(frame["projections"].values()) == option.wire_bytes
+    storage_order = sorted(range(2), key=lambda i: matrix[i])
+    served_roles = []
+    for m, r, q in zip(use.members,roles,rates,strict=True):
+        slot = storage_order.index(r["expert"])
+        blob = bytes(blobs[m,op.candidate(q)])
+        served_roles.append(r | dict(q256=q, cached_blob_sha256=bytes_sha256hex(blob), storage_expert=slot,
+            blob_bytes=len(pack_fused([(r["role"],256,blob)])), wire=f"{module}.{slot}.{m.rsplit('.',1)[-1]}.wire"))
+    native = {BF:"TESSERA_BF16",FP8:"TESSERA_FP8",FP4:"TESSERA_NVFP4"}[family]
+    manifest = dict(modules={module:dict(family=native, activation_contract=op.activation_contract, roles=served_roles,
+        source_layout=entry["source_layout"], container_bytes=sum(r["blob_bytes"] for r in served_roles))})
+    deployed_modules, assignment = deployed(plan, topo, manifest)
+    assert assignment == option.assignment
+    key = frame_key(module,use.members,assignment)
+    proof = dict(frames={key:frame | dict(operative_scales=None,reference_operators=[use.operator])})
+    priced_frame_identities(proof, deployed_modules)
+    served_roles[0]["storage_expert"] ^= 1
+    with pytest.raises(ValueError, match="modeled frame"):
+        priced_frame_identities(proof, deployed_modules)
+
+
+def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point, plan, topology,
+                    manifest_at, head_bytes, gate_ids, weights, runtime, modules, lane, routed_lane, routed_bytes):
+    from types import SimpleNamespace
+    import torch
+    from safetensors.torch import save_file
+    from prismaquant import pact_campaign_gold as gold, pact_campaign_io as io
+    from prismaquant.pact_campaign_report import file_ref
+    from prismaquant.pact_campaign_select import select
+
+    original_runtime = io.require_campaign_runtime
+    def fixture_runtime(*args, **kwargs):
+        _, cells, contract, image = original_runtime(*args, **kwargs)
+        return table, cells, contract, image
+    monkeypatch.setattr(io, "require_campaign_runtime", fixture_runtime)
+    monkeypatch.setattr(gold, "require_campaign_runtime", fixture_runtime)
+    monkeypatch.setattr("prismaquant.pact_campaign_control.require_spark_host", lambda: None)
+    mixed = point["assignment"]
+    moe, body, head = modules
+    common = dict(receipt=request["receipt"], gate_ids=gate_ids, source_files=weights,
+                  prices=file_ref(prices_dir/"prices.json"), image=request["image"])
+    contract = (root/"contract").read_bytes()
+    stage3 = codec_json(prices_dir/"stage3_frontier_summary.json")
+    case = stage3["cases"]["balanced"]
+    proposal = case["points"][point["point_id"]]["proposal"]
+    prices = codec_json(prices_dir/"prices.json")
+    control = dict.fromkeys(mixed, BF+"_R1024")
+    endpoint, = [name for name, e in prices["uniform_endpoints"].items()
+                 if set(e["format_by_block"].values()) == set(control.values())]
+    arms = []
+    for kind, assignment in (("teacher", control), ("uniform", control), ("pact", mixed)):
+        out = root / ("gold-"+kind)
+        out.mkdir()
+        spec = dict(common, kind=kind, arm=kind, checkpoint=str(out), uniform_endpoint=endpoint)
+        if kind != "teacher":
+            spec["teacher_logits"] = file_ref(root/"gold-teacher/teacher_logits.json")
+        if kind == "pact":
+            spec.update(case="balanced", point_id=point["point_id"], frontier=file_ref(prices_dir/case["frontier"]["path"]),
+                        proposal=file_ref(prices_dir/proposal["path"]))
+        rates = {u:int(f.rsplit("_R",1)[1]) for u,f in assignment.items()}
+        manifest = manifest_at(rates)
+        manifest_ref = write(out, "manifest.json", codec.encoded(manifest))
+        deployed_modules, actual = deployed(plan, topology, manifest)
+        labels = dispatch_labels({m:v["format"] for m,v in deployed_modules.items()}, 1)
+        frames, records, inventory = {}, {}, {"norm.weight":8}
+        for name, info in deployed_modules.items():
+            groups = {r["wire"]:[r] for r in info["roles"]} if name == moe else {info["source_module"]+".wire_bytes":info["roles"]}
+            for key, rows in groups.items():
+                data = pack_fused([(r["role"],r["rows"],r["role"].encode()+bytes(r["q256"]//128)) for r in rows])
+                frames[key] = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+            pair = routed_lane if name == moe else lane
+            height = sum(r["rows"] for r in info["roles"])
+            records[name] = dict(kind="dense", state="served", reason=None, symbol=pair[0], decoder=pair[1],
+                                 platform="sm_121", contract="bf16_unquantized", policy="TESSERA_BF16:resident",
+                                 shape=f"M{1 if name == head else 2}:N{height}:K256")
+        save_file(frames, out/"model.safetensors")
+        inventory[head] = head_bytes(rates[head])
+        inventory[moe] = routed_bytes([(rates[f"{moe}.{i}.gate_proj"],rates[f"{moe}.{i}.down_proj"]) for i in (0,1)])
+        inventory[body+".scale"] = 3
+        for i, r in enumerate(manifest["modules"][body]["roles"]):
+            inventory[body+f".roles.{i}"] = 10+i+4*(r["q256"] == 1088)
+
+        logits = torch.arange(8, dtype=torch.float32) * (0.5 if kind == "uniform" else 1.)
+        sample = SimpleNamespace(token_ids=[7], logprobs=[{7:SimpleNamespace(logprob=logits.log_softmax(-1)[7].item())}])
+        def forward(windows, *, mode, routes):
+            return [dict(rank=0, records=records)], [SimpleNamespace(outputs=[sample])]
+        def call(method, **kwargs):
+            if method == "inventory":
+                return [dict(resident_cuda_bytes=sum(inventory.values()), backings=[
+                    dict(rank=0, backing=k, byte_count=v) for k,v in inventory.items()])]
+            if method == "extensions":
+                return [{"fixture.so":"b"*64}]
+            assert method == "logits"
+            probe = SimpleNamespace(rank=0, hidden=logits.repeat(len(kwargs["tokens"]), 1),
+                score_logits=lambda h: (h, dict(records={head:records[head]}, fallback_dispatches=0)))
+            return [gold.score_window(probe, **kwargs)]
+        gold.served_arm(spec, root, out, plan, deployed_modules, actual, runtime, call, forward, labels,
+                        manifest_ref, scope, {}, contract_raw=contract)
+        if kind != "teacher":
+            arm = codec_json(out/"arm.json")
+            assert arm["resident_delta_bytes"] == 0 and arm["artifact"]["wire_bytes"] == sum(t.numel() for t in frames.values())
+            arms.append(file_ref(out/"arm.json"))
+    selection = dict(arms=arms, mode="best-kl", teacher=file_ref(root/"gold-teacher/arm.json"), scope=request["scope"],
+                     prices=common["prices"], frontier_summary=file_ref(prices_dir/"stage3_frontier_summary.json"))
+    monkeypatch.delenv("PRISMAQUANT_ACKNOWLEDGE_OUTSTANDING_UNIFORM_CONTROL", raising=False)
+    with pytest.raises(ValueError, match="frontier selection failed"):
+        select(selection, root, root/"outstanding")
+    assert codec_json(root/"outstanding/selection.json")["uniform_control"]["status"] == "outstanding"
+    select(selection | {"acknowledge_outstanding_uniform_control":"cpu-mixed-fixture"}, root, root/"selected")
+    summary = codec_json(root/"selected/selection.json")
+    assert summary["selected"]["label"] == "pact"
+    assert summary["uniform_control"]["acknowledged_run"] == "cpu-mixed-fixture"
+    assert codec_json(root/"selected/selected_assignment.json")["assignment"] == mixed
+
+
+def test_mixed_tp_catalog_cuts_match_mounted_rank_frames(tmp_path):
+    import torch
+    from safetensors.torch import save_file
+    from tessera.export import encode_linear_planes
+    from tessera.fused_frame import frame_bytes
+    from prismaquant.pact_campaign_wire import _capture_rank_sizes
+    from prismaquant.tessera_formats import get_tessera_family
+    from tools.pact_runtime_rank_frames import producer_role_rank_sizes, producer_rank_frames
+
+    weights = torch.randn(2, 32, 256, generator=torch.Generator().manual_seed(5877))
+    grid = get_tessera_family(BF).payload_grid()
+    roles, payload = [], []
+    for name, q, weight in zip(("q","k"), (1024,1280), weights, strict=True):
+        blob = encode_linear_planes(weight, grid=grid, q256=q, name=name, scale_refit=1)[0].blob
+        ref = write(tmp_path, name+".tessera", blob)
+        roles.append(dict(tensor=name, role=name, rows=32, cols=256, cached_blob_sha256=ref["sha256"]))
+        payload.append((name,32,blob))
+    key = "linear.wire_bytes"
+    save_file({key:torch.frombuffer(bytearray(pack_fused(payload)),dtype=torch.uint8)}, tmp_path/"model.safetensors")
+    write(tmp_path, "config.json", b"{}")
+    plan = dict(tensor_parallel=2, rank_shapes={"q":[16,256],"k":[16,256]})
+    info = dict(source_roles=roles, member_order=["q","k"], source_module="linear", roles=roles)
+    frames = producer_rank_frames(plan, {"linear":info}, tmp_path)
+    cuts = list(zip(*(producer_role_rank_sizes(plan,"linear",r["tensor"],r,blob)
+                      for r, (_, _, blob) in zip(roles, payload, strict=True)), strict=True))
+    pending = [(r["tensor"], r, {"file": r["tensor"] + ".tessera"}) for r in roles]
+    _capture_rank_sizes(plan, "linear", tmp_path, pending)
+    assert list(zip(*(record["rank_blob_bytes"] for _, _, record in pending), strict=True)) == cuts
+    assert [sum(parts)+frame_bytes(("q","k")) for parts in cuts] == [r["linear"][key]["bytes"] for r in frames]
+    assert frames[0]["linear"][key]["roles"] != frames[1]["linear"][key]["roles"]
+    with pytest.raises(ValueError, match="producer frame blob differs"):
+        producer_role_rank_sizes(plan,"linear","q",roles[0] | {"cached_blob_sha256":"0"*64},payload[0][2])
+
+
+def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path):
+    from copy import deepcopy
+    from prismaquant.pact_campaign_mixed import modeled_frame, wire_cells
+    from prismaquant.pact_campaign_report import _stage3_inputs
+    from prismaquant.pact_v2_block import BlockOption
+    from prismaquant.pact_v2_mixed_domain import DenseMixedSpec
+    from prismaquant.pact_v2_schedule_builder import build_physical_schedule
+    from tests.pact_mixed_fixtures import dense_case, dense_catalog, dense_times, seal
+
+    def put(name, document):
+        return write(tmp_path, name, codec.encoded(document))
+
+    raw, uses, losses, blobs = dense_case(tmp_path)
+    use, = uses
+    module, units = use.module, use.members
+    scope = raw["scope"]
+    scope.update(tensor_parallel=2, rank_ownership=["rank0","rank1"])
+    scope["operators"].update({"rank1/"+k:op | {"rank":1} for k,op in scope["operators"].items()})
+    raw["resident_inventory"] += [row | {"rank":1, "owners":[o | {"operator":"rank1/"+o["operator"]} for o in row["owners"]]}
+                                  for row in raw["resident_inventory"]]
+    model, = raw["fused_models"]
+    raw["fused_models"].append(model | {"operator":"rank1/"+model["operator"]})
+    ref = raw["evidence"]["controls"]
+    capture, = read_pin(tmp_path,ref)["dense_controls"]
+    raw["evidence"]["controls"] = put("rank-controls", {"dense_controls":[capture,capture | {"operator":"rank1/"+model["operator"]}]})
+    trial_capture, = read_pin(tmp_path, raw["evidence"]["trials"])["held_out"]
+    raw["evidence"]["trials"] = put("rank-trials", {"held_out":[trial_capture,trial_capture | {"operator":"rank1/"+model["operator"]}]})
+    fmts = list(losses[units[0]])
+    block = BlockTopology(0,module,module,units,"input",module,candidate_formats=tuple((f.rsplit("_R",1)[1],f) for f in fmts))
+    topo = ModelTopology((block,),(),fixed_resident=(0,0))
+    topology = put("topology",asdict(topo))
+    src = {m:m+".weight" for m in units}
+    plan = put("plan", dict(topology_sha256=topology["sha256"],source_keys=src,expert_units={},fixed_members={},
+                            producer_modules={module: module}, runtime_modules={module: module}))
+    scope["profile_sha256"] = plan["sha256"]
+    catalog, combined = {}, {}
+    for (unit,fmt), size in blobs.items():
+        artifact = write(tmp_path, f"{unit}-{fmt}.wire",bytes(size))
+        sha = artifact["sha256"]
+        catalog.setdefault(fmt,{})[unit] = dict(rel_path=artifact["path"],source_wire_sha256=sha,blob_sha256=sha,
+                                                blob_bytes=size,rank_blob_bytes=[9,10])
+        combined.setdefault(unit,{})[fmt] = dict(b2=losses[unit][fmt],wire_sha256=sha,shape=[256,256])
+    info = dict(family="TESSERA_BF16",roles=[dict(tensor=src[m],role=m,rows=256,cols=256,q256=1024,
+                cached_blob_sha256=catalog[fmts[0]][m]["blob_sha256"]) for m in units])
+    for fmt in fmts:
+        q = int(fmt.rsplit("_R",1)[1])
+        captured = info | {"roles": [r | {"q256": q} for r in info["roles"]]}
+        manifest = put("manifest-"+fmt,dict(modules={module:captured}))
+        raw["evidence"]["manifest/"+fmt] = manifest
+        raw["evidence"]["export/"+fmt] = put("export-"+fmt, dict(manifest_sha256=manifest["sha256"],
+            rank_frames=[{module: {module+".wire_bytes": {"bytes": n}}} for n in (62,64)]))
+    raw["evidence"]["producer_catalog"] = put("catalog",dict(catalog=catalog,plan_inputs=plan))
+    receipt, ref = seal(tmp_path,raw)
+    times = dense_times(uses)
+    times.update({(phase,"rank1/"+key):value for (phase,key),value in times.items()})
+    built = build_physical_schedule(topo,receipt,losses,dense_catalog(uses,blobs),times,byte_scope="frames",
+                                    mixed_specs={0:DenseMixedSpec(units)},role_blob_bytes=blobs)
+    schedule = write(tmp_path,"schedule",built.raw_bytes)
+    inputs = dict(scope=put("scope",scope),receipt=dict(path=str(ref.path),sha256=ref.sha256),
+                  catalog=raw["evidence"]["producer_catalog"],topology=topology,plan_inputs=plan)
+    _, cells, headers = wire_cells(module,info,block,(),catalog,combined,{},{},degree=2,directory=tmp_path)
+    prices = dict(inputs=inputs,input_directory=str(tmp_path),scope_digest=receipt.scope_digest,schedule=schedule,
+                  stock=[],fixed_frames={},members={module:list(units)},quantizable_params=131072,frames={},rank_wire_bytes={})
+    for row in built.schedule["blocks"][0]:
+        option = BlockOption.from_json(row)
+        price_key = frame_key(module,units,option.assignment)
+        if row["time_source"] == "isolated":
+            prices["rank_wire_bytes"][price_key] = {"0":62,"1":64}
+            continue
+        key = price_key
+        frame, local = modeled_frame(option,units,cells,headers,module,2)
+        prices["frames"][key] = frame | dict(reference_operators=[u.operator for u in option.operators],
+                                            resident_by_rank=option.resident_bytes)
+        prices["rank_wire_bytes"][key] = dict(zip(("0","1"),local,strict=True))
+    assert prices["rank_wire_bytes"][key] == {"0":62,"1":64}
+    def replay():
+        _stage3_inputs(prices,tmp_path,ref.read_json(),combined,inputs | {"schedule":schedule})
+    replay()
+    anchor = f"{fmts[0]}/{module}"
+    prices["rank_wire_bytes"][anchor]["0"] += 1
+    with pytest.raises(ValueError, match="captured rank bytes differ"):
+        replay()
+    prices["rank_wire_bytes"][anchor]["0"] -= 1
+    forged = deepcopy(catalog)
+    for group in forged.values():
+        for role in group.values():
+            role["rank_blob_bytes"][0] += 777
+    prices["producer_rank_cuts"] = put("changed-cuts",forged)
+    prices["rank_wire_bytes"][key]["0"] = 1616
+    with pytest.raises(ValueError,match="modeled price differs"):
+        replay()
+    prices["inputs"] = inputs | {"catalog":put("changed-catalog",dict(catalog=forged,plan_inputs=plan))}
+    with pytest.raises(ValueError,match="catalog differs from Stage 2"):
+        replay()
+
+
+def test_measured_only_tp_campaign_seals_synchronous_rank_time_and_producer_inputs(tmp_path):
+    import torch
+    from safetensors.torch import save
+    from tessera.fused_frame import frame_bytes
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    from prismaquant.pact_campaign_plan import assignment_tag
+    from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+    from prismaquant.pact_v2_binder import PinnedFile, decode_workload, solve_and_publish_v2
+    from tests.pact_v2_fixtures import BF16_LAUNCH, op_row
+    from tools.pact_runtime_measure import launch_agreement
+    from tools.pact_runtime_scales import operative_scales
+
+    def put(name, document):
+        return write(tmp_path, name, codec.encoded(document))
+
+    image = ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
+             "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a")
+    module = "model.layers.0.self_attn.kv_proj"
+    roles = ("k", "v")
+    members = [module.replace("kv_proj", role + "_proj") for role in roles]
+    formats = {q: f"{BF}_R{q}" for q in (1024, 1088)}
+    mixed = {module: dict(kind="dense_mixed", role_names=roles, measured_tuples=[[1088, 1024]])}
+    block = BlockTopology(0, module, module, tuple(members), module, module,
+                          candidate_formats=tuple((f, f) for f in formats.values()))
+    topology = put("topology", asdict(ModelTopology((block,), (), fixed_resident=(5, 5))))
+    plan = put("plan", dict(topology_sha256=topology["sha256"], tensor_parallel=2, stacks={}, fixed_members={},
+        expert_units={}, producer_modules={module:module}, runtime_modules={module:"language_model." + module},
+        mixed_specs=mixed, architectures=["Glm5NextForConditionalGeneration"],
+        format_entries={f:format_entry(f) for f in formats.values()}, source_keys={m:m+".weight" for m in members},
+        rank_shapes=dict.fromkeys(members,[256,256])))
+    cells, costs = {}, {m:{} for m in members}
+    for j, (q, fmt) in enumerate(formats.items()):
+        cells[fmt] = {}
+        for i, member in enumerate(members):
+            blob = bytes([i+j+1]) * (20+5*j)
+            ref = write(tmp_path, f"wire-{i}-{q}", blob)
+            sha = ref["sha256"]
+            costs[member][fmt] = dict(b2=1-j, shape=[512,256], wire_sha256=sha)
+            cells[fmt][member] = dict(rel_path=ref["path"], source_wire_sha256=sha, blob_sha256=sha,
+                                      blob_bytes=len(blob), rank_blob_bytes=[9,10])
+    catalog = put("catalog", dict(catalog=cells,plan_inputs=plan))
+    fit = write(tmp_path,"fit",save({"input_ids":torch.tensor([[2,3],[3,4]])}))
+    gate = write(tmp_path,"gate",save({"input_ids":torch.tensor([[5,6],[6,7]])}))
+    files = put("files",{"model.safetensors":"1"*64})
+    snapshot = installed_runtime_snapshot()
+    runtime = dict(tessera_commit=snapshot.require_exact_pin().commit, image_digest=image.split("@")[1],
+                   execution_mode="eager", decode_once="0", tp=2, flags={}, contract_sha256=snapshot.sha256, packages={})
+    protocol = dict(source_files_sha256=files["sha256"], split="fit", ids_sha256=fit["sha256"], routing_sha256=None,
+                    plan_inputs_sha256=plan["sha256"], phases={"decode":dict(windows=[0],context_length=1)}, reps=8)
+    launch = dict(kind="dense", state="served", reason=None, symbol=BF16_LAUNCH[0], decoder=BF16_LAUNCH[1],
+                  shape="M1:N512:K256", platform="sm_121", contract="bf16_unquantized", policy="TESSERA_BF16:resident")
+    header = frame_bytes(roles)
+    arms = {}
+    for arm, rungs, ms in (("lo",[1024,1024],10), ("hi",[1088,1088],13), ("pair",[1088,1024],7)):
+        frame_roles = []
+        for member, role, q in zip(members,roles,rungs,strict=True):
+            cell = cells[formats[q]][member]
+            frame_roles.append(dict(tensor=member+".weight", role=role, rows=512, cols=256, q256=q,
+                                    cached_blob_sha256=cell["blob_sha256"], blob_bytes=cell["blob_bytes"]))
+        size = header + sum(role["blob_bytes"] for role in frame_roles)
+        info = dict(family="TESSERA_BF16", roles=frame_roles, container_bytes=size)
+        manifest = put(arm+"-manifest", dict(modules={module:info}, totals={"on_disk_bytes":size}))
+        frames = [{module:{module+".wire_bytes":{"bytes":header+n}}} for n in (18,20)]
+        export = put(arm+"-export", dict(manifest_sha256=manifest["sha256"], plan_inputs_sha256=plan["sha256"],
+                                         source_files_sha256=files["sha256"], rank_frames=frames))
+        records = arms[arm] = dict(manifest=manifest, export_binding=export, census=[], trials=[])
+        for rank in range(2):
+            prefix = f"rank{rank}/" if rank else ""
+            key = prefix + assignment_tag([formats[q] for q in rungs]) + "/" + module
+            op = op_row(BF,module,members,rungs,rank=rank,alias=module) | dict(activation_contract="bf16_unquantized",
+                quantizer="bf16_unquantized", role_rows=[256,256], columns=256, launches={"decode":BF16_LAUNCH})
+            owned = [(key,module,"fixed.scale",3), (prefix+"stock","norm","norm",5)]
+            owned += [(key,module,f"tessera_native.roles.{i}.words",10+i+4*(q == 1088)) for i,q in enumerate(rungs)]
+            backings = [dict(rank=rank, backing=t, byte_count=n, owners=[dict(operator=k,module=m,tensor=t)])
+                        for k,m,t,n in owned]
+            census = put(f"{arm}-census-{rank}", dict(arm=arm, rank=rank, placement={"layout":"uniform"}, runtime=runtime,
+                operators={key:op}, backings=backings, native_extensions={"fixture.so":"b"*64}, fixed_modules=["norm"],
+                resident_cuda_bytes=sum(n for _,_,_,n in owned), wire_container_bytes={module:size},
+                rank_wire_bytes={module:header+18+2*rank}, rank_frames_sha256=codec.sha256(frames[rank]),
+                export_binding_sha256=export["sha256"], checkpoint_manifest_sha256=manifest["sha256"],
+                isolated_stream_prime_cycles=2000, measurement=protocol, launch_records={"decode":{module:launch}}))
+            records["census"].append(census)
+            elapsed = ms if rank else ms-1
+            draw = dict(isolated={module:elapsed}, right={}, left={}, joined={}, whole=elapsed)
+            records["trials"].append(put(f"{arm}-trials-{rank}",dict(census_sha256=census["sha256"], prime_cycles=2000,
+                measurement=protocol, rows=[dict(phase="decode",rep=i,order=[module],A=draw,B=draw) for i in range(8)])))
+
+    common = dict(plan_inputs=plan, topology=topology, catalog=catalog, image=image)
+    out = tmp_path/"stage2"
+    assemble_stage2(common | dict(arms=arms,fit_ids=fit,gate_ids=gate,source_files=files,
+                                  scope={"checkpoint_kind":"operator_fixture"}), tmp_path, out)
+    ref = codec_json(out/"receipt.pin.json")
+    receipt = read_pin(out, ref)
+    assert receipt["fused_models"] == [] and receipt["scope"]["runtime_image"] == image
+    assert receipt["evidence"]["producer_catalog"]["sha256"] == catalog["sha256"]
+    mix = assignment_tag([formats[1088],formats[1024]]) + "/" + module
+    parsed = ComminglingReceipt.parse(receipt, expected_scope=receipt["scope"], directory=out)
+    for key in (mix, "rank1/"+mix):
+        assert parsed.whole_tuple_ticks("decode",[(key,module)]) == 7_000_000
+
+    sensitivity = put("b2",dict(per_unit=costs, plan_inputs_sha256=plan["sha256"], weights_sha256="1"*64,
+        routing_traces_sha256=None, fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42,
+        seq_len=2, token_scope="fixture", probe_distribution="fixture", temperature=1, components=[]))
+    inputs = common | dict(scope=put("scope",receipt["scope"]), receipt=ref | {"path":str(out/ref["path"])},
+        runtime_contract=write(tmp_path,"contract",snapshot.raw), trial_evidence="trace", sensitivity=[sensitivity])
+    assemble_prices(inputs,tmp_path,tmp_path/"prices",launch_agreement,operative_scales)
+    schedule = codec_json(tmp_path/"prices/schedule.json")
+    option, = [o for o in schedule["blocks"][0] if o["time_source"] == "measured_whole_tuple"]
+    def solve(label):
+        menu = put(label,schedule)
+        return solve_and_publish_v2(receipt=PinnedFile(out/ref["path"],ref["sha256"]), expected_scope=receipt["scope"],
+            schedule=PinnedFile(tmp_path/menu["path"],menu["sha256"]), workload=decode_workload(),
+            caps=WorkloadCaps(None,None,None,None), objective="decode_ms", goal="frontier")
+    point, = [p for p in solve("original")["points"] if p["assignment"] == option["assignment"]]
+    assert point["workload_ticks"] == 7_000_000
+    uniform, = [o for o in schedule["blocks"][0] if set(o["assignment"].values()) == {formats[1088]}]
+    assert uniform["time_source"] == "isolated" and str(uniform["phase_ms"]["decode"]) == "13"
+    for row in (option, uniform):
+        original = row["phase_ms"]["decode"]
+        row["phase_ms"]["decode"] = "1"
+        refused = solve("repinned-"+row["time_source"])
+        assert refused["status"] == "coverage_error" and "whole-tuple timing differs" in refused["first_refusal"]
+        row["phase_ms"]["decode"] = original
+
+    # Both models fit the two uniform arms. Each predicts 1 ms for the captured 7 ms pair.
+    from tests.pact_mixed_fixtures import controls
+    from tests.pact_timing_fixtures import dense_control_capture, held_out_capture
+    qs = [1024,1088]
+    for ref_key, ref_tuple, ref_ms, role_ms, controls_ms, held in (
+        (mix, [1088,1024], 1, [(9,0),(0,12)], [([1088,1024],1),([1024,1024],10),([1088,1088],13)], ([1024,1088],22)),
+        (formats[1024]+"/"+module, [1024,1024], 10, [(0,-9),(0,12)], [([1024,1024],10),([1088,1024],1),([1024,1088],22)], ([1088,1088],13)),
+    ):
+        models, captures, trials = [], [], []
+        for prefix in ("", "rank1/"):
+            key = prefix+ref_key
+            model = dict(kind="lane_additive_fused_v1",predicate="executed_lane_and_role_rungs_v1",operator=key,
+                phase="decode",lane=BF16_LAUNCH,reference_tuple=ref_tuple,reference_ticks=ref_ms*1_000_000,
+                covered_rungs=[qs,qs],role_deltas=[controls(BF16_LAUNCH,zip(qs,(t*1_000_000 for t in table))) for table in role_ms],
+                held_out=[trial(BF16_LAUNCH,held[0],held[1]*1_000_000)], evidence="trials")
+            models.append(model)
+            captures.extend(dense_control_capture(key,"decode",BF16_LAUNCH,members,
+                [(r,t*1_000_000) for r,t in controls_ms])["dense_controls"])
+            trials.append(held_out_capture(model))
+        fit_args = dict(fused_models=models, required_fused_strata=["corner"],
+                        fused_evidence={"trials":put("cofit-"+str(ref_ms),dict(dense_controls=captures,held_out=trials))})
+        with pytest.raises(ValueError, match="modeled time differs from exact capture"):
+            assemble_stage2(common | fit_args | dict(arms=arms,fit_ids=fit,gate_ids=gate,source_files=files,
+                scope={"checkpoint_kind":"operator_fixture"}), tmp_path, tmp_path/("conflict-"+str(ref_ms)))
