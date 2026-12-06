@@ -25,7 +25,10 @@ from .pact_v2_binder import (
     BlockOption, Number, OperatorUse, PinnedFile, _Inventory, _bind_option, _check_site_bindings, exact_column, parse_tessera_format_name,
 )
 
-from .pact_v2_mixed_domain import MixedSpec, compose_spec_menus, mixed_spec_from_json
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .pact_v2_mixed_domain import MixedSpec
 
 check = Contract(prefix="PACT builder: ")
 
@@ -360,10 +363,12 @@ def build_physical_schedule(
         check.integer(i, where="mixed spec block", minimum=0, maximum=len(menus)-1)
         block = topology.blocks[i]
         check.require(not block.additional_readers, "mixed spec requires one whole operator")
-        seen = {tuple(sorted(dict.fromkeys(block.members, fmt).items())) for fmt in menus[i]}
+        captured = {tuple(sorted(dict.fromkeys(block.members, fmt).items())) for fmt in menus[i]}
+        seen = {}
         specs = requested if isinstance(requested, (list, tuple)) else (requested,)
         check.require(specs, "empty mixed specs")
         for spec in specs:
+            from .pact_v2_mixed_domain import compose_spec_menus
             composed = compose_spec_menus(spec, receipt, block.module, block.members, block.input_alias,
                                           b2_losses, wire_bytes, role_blob_bytes, isolated_phase_ms)
             for menu in composed:
@@ -373,9 +378,15 @@ def build_physical_schedule(
                     model_wire_cells.update((block.module, fmt) for fmt in formats)
                 for option in menu.options:
                     assignment = tuple(sorted(option.assignment.items()))
-                    check.require(assignment not in seen, "duplicate mixed assignment")
-                    seen.add(assignment)
-                    extras[i].append(option)
+                    if assignment in captured and option.time_source == "rate_bracket_v1":
+                        # Bracket composition reconciled this exact capture with the model.
+                        continue
+                    check.require(assignment not in captured, "duplicate mixed assignment")
+                    if assignment in seen:
+                        check.require(seen[assignment] == option, "conflicting mixed assignment")
+                    else:
+                        seen[assignment] = option
+                        extras[i].append(option)
     readers = [(r, menu.keys()) for block, menu in zip(topology.blocks, menus) for r in block.readers]
     modules = {r.module for r, _ in readers}
     members = [m for r, _ in readers for m in r.members]
@@ -567,6 +578,7 @@ def main(argv=None):
                                              expected_scope=check.mapping(spec.pop("expected_scope"), where="expected_scope"))
         topology = ModelTopology.from_json(spec.pop("topology"))
         if spec.get("mixed_specs") is not None:
+            from .pact_v2_mixed_domain import mixed_spec_from_json
             mixed = {}
             for key, value in check.mapping(spec["mixed_specs"], where="mixed_specs").items():
                 index = int(key)

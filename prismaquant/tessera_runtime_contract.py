@@ -3134,8 +3134,6 @@ def evidence_admitted_cells(contract, *, table=None):
 
 def qualified_image(plan, image, *, contract=None):
     """Bind an unambiguous model architecture to qualified cells on the requested image."""
-    from tessera.export_serving import construction_entry
-
     architectures = plan.get("architectures")
     if not (isinstance(architectures, list) and architectures
             and all(isinstance(name, str) and name.strip() for name in architectures)):
@@ -3148,7 +3146,8 @@ def qualified_image(plan, image, *, contract=None):
         table = contract._eligibility
         contract = json.loads(contract.raw)
 
-    entries = [construction_entry([arch], contract) for arch in plan["architectures"]]
+    censuses = contract.get("construction", {}).get("architectures", ())
+    entries = [next((row for row in censuses if row["architecture"] == arch), None) for arch in architectures]
     mismatch = "serving image differs from the construction census"
     if not entries or not all(entries):
         raise ValueError(mismatch)
