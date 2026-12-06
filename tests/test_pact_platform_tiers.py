@@ -6,13 +6,13 @@ import sys
 import pytest
 
 from prismaquant import pact_platform_tiers as tiers
-from prismaquant.activation_operators import FAMILY_ACTIVATIONS
+from prismaquant.activation_operators import FAMILY_ACTIVATIONS, validate_pact_rate
 
 BF, FP8, FP4 = "TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"
 
 
 @pytest.mark.parametrize("name,targets,label,families", [
-    ("a16", "sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 m1 m2 m3 m4", "W16A16", [BF]),
+    ("a16", "sm_80 sm_86 ampere gfx1100 gfx1151 rdna3 rdna3.5 apple-silicon m1 m2 m3 m4", "W16A16", [BF]),
     ("fp8", "sm_89 ada sm_90 hopper gfx1201 rdna4 gfx942 cdna3 m5", "W8A8+W16A16", [BF, FP8]),
     ("blackwell", "sm_100 sm_120 sm_121 blackwell gb10", "W4A4+W8A8+W16A16", [BF, FP8, FP4]),
 ])
@@ -60,13 +60,16 @@ def test_published_tier_rate_bounds():
     for family in (BF, FP8, FP4):
         entry, = (f for f in contract["formats"] if f.get("family") == family)
         low, high = entry["allowable_rungs"]["range_q256"]
-        assert tiers._RATE_BOUNDS[family] == (low, high)
         assert family_q256_bounds(family)[0] == low
         served = tessera_served_wire_recipe(family, high, structure="dense", refuse_unattested=False)
         assert family_q256_bounds(family, served)[1] >= high
-        assert all(tiers.tier_admits_format("blackwell", f"{family}_R{n}") for n in (low, high))
+        for n in (low, high):
+            validate_pact_rate(family, n)
+            assert tiers.tier_admits_format("blackwell", f"{family}_R{n}")
         for n in (low - 1, high + 1):
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="rate must be"):
+                validate_pact_rate(family, n)
+            with pytest.raises(ValueError, match="rate must be"):
                 tiers.format_family(f"{family}_R{n}")
 
 

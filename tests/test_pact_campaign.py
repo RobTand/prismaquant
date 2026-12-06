@@ -18,6 +18,7 @@ from tessera.serving.scheme import require_full_activation_k
 from prismaquant.commingling_receipt import ComminglingScope
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, canonical_json_sha256, file_sha256hex
 from prismaquant.lane_eligibility import ServingContext
+from prismaquant.model_profiles import profile_from_config
 from prismaquant.pact_campaign import main as campaign_main
 from prismaquant.pact_campaign_gold import run_workload, score_window, workload_launches
 from prismaquant.pact_campaign_io import campaign_json, qualified_image, read_pin, require_campaign_runtime, role_digest, write
@@ -385,13 +386,18 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
     from tools.tessera_campaign_container import podman_command
 
     model = tmp_path / "model"
-    model.mkdir()
-    topo = put("topo", {"blocks": [{"module": "q", "members": ["q"]}]})
+    config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
+    fmt = BF + "_R1024"
+    topo = put("topo", {"blocks": [{"module": "q", "members": ["q"], "candidate_formats": [[fmt, fmt]]}]})
     plan = put("plan", dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1,
-                            stacks={}, fixed_members={}, shared_files={}, architectures=["Qwen4MoeForConditionalGeneration"]))
+                            stacks={}, fixed_members={}, shared_files={}, architectures=[QWEN4_ARCH],
+                            config_sha256=config["sha256"]))
     out = tmp_path / "jobs"
+    arm = {"checkpoint": str(model)}
+    if stage == "stage2":
+        arm.update(placement={"layout": "uniform"}, assignment=put("assignment", {"q": fmt}))
     jobs(dict(stage=stage, image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement={},
-              work_dir=str(tmp_path/"work"), experts_per_shard=1, arms={"arm": {"checkpoint": str(model)}}),
+              work_dir=str(tmp_path/"work"), experts_per_shard=1, arms={"arm": arm}),
          tmp_path, out, out)
     row, = campaign_json((out/"jobs.json").read_bytes())
     launch = campaign_json(row["argv"][4].encode())
@@ -712,13 +718,21 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     else:
         monkeypatch.setenv("PACT_IMAGE_DIGEST", digest)
     checkpoint = tmp_path / "model"
-    config = write(checkpoint, "config.json", b"{}")
+    architectures = ["Glm5NextForConditionalGeneration" if legacy else "Qwen4MoeForConditionalGeneration"]
+    source_config = dict(architectures=architectures)
+    original_model = tmp_path / "source-model" if stage == "stage2" else checkpoint
+    config = write(original_model, "config.json", codec.encoded(source_config))
     shard = write(checkpoint, "model.safetensors", save({"embed": torch.zeros(1)}))
-    topo = put("topology", {"blocks": [], "fixed_wire_manifest": {}})
-    plan = dict(architectures=["Glm5NextForConditionalGeneration" if legacy else "Qwen4MoeForConditionalGeneration"],
+    fmt = BF + "_R1024"
+    assignment = {"q": fmt} if stage == "stage2" else {}
+    blocks = [dict(module="q", members=["q"], candidate_formats=[[fmt, fmt]])] if assignment else []
+    topo = put("topology", {"blocks": blocks, "fixed_wire_manifest": {}})
+    plan = dict(architectures=architectures,
                 stacks={}, shared_files={},
-                topology_sha256=topo["sha256"], tensor_parallel=1, fixed_members={}, source_keys={}, expert_units={},
-                model=str(checkpoint), config_sha256=config["sha256"], index_sha256=None)
+                topology_sha256=topo["sha256"], tensor_parallel=1, fixed_members={}, expert_units={},
+                source_keys=dict.fromkeys(assignment, "q.weight"),
+                producer_modules=dict.fromkeys(assignment, "q"), runtime_modules=dict.fromkeys(assignment, "q"),
+                model=str(original_model), config_sha256=config["sha256"], index_sha256=None)
     plan_pin = put("plan", plan)
     source = put("source", {"model.safetensors": shard["sha256"]})
     ids = write(tmp_path, "ids", save({"input_ids": torch.tensor([[1, 2], [3, 4]])}))
@@ -738,9 +752,13 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
             if request["action"] == "logits":
                 import numpy as np
                 np.save(request["args"]["destination"], np.zeros((1, 6), dtype=np.float64))
-            result = {"open": 0, "finish": dict(records={}, order=[], joined=0., whole=0.),
+            launches = {"q": dict(shape="M2:N1:K1", contract="bf16_unquantized", policy="TESSERA_BF16:resident",
+                                  symbol=BF16_LAUNCH[0], decoder=BF16_LAUNCH[1])} if assignment else {}
+            result = {"open": 0, "finish": dict(records=launches, order=list(assignment), joined=0., whole=0.),
                       "extensions": {"tessera.so": "a"*64}, "inventory": {"rank": 0},
                       "logits": {"token": 5, "logp": -1., "nll": 1., "vocab_size": 6}}
+            if request["action"] == "isolate":
+                return [runtime_reply(dict(request, rank=0), lambda: dict.fromkeys(request["args"]["order"], 1.))]
             return [runtime_reply(dict(request, rank=0), lambda: result.get(request["action"], {}))]
 
         def generate(self, *args, **kwargs):
@@ -767,10 +785,17 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
         name = "arm.json"
     else:
         monkeypatch.setattr("prismaquant.pact_campaign_offload.bind_export", lambda *a, **kw: [])
-        manifest = write(checkpoint, "tessera_serving_manifest.json", b'{"modules":{}}')
+        config = write(checkpoint, "config.json", codec.encoded(source_config | {
+            "quantization_config": {"config_groups": {"q": {"targets": ["q"]}}},
+        }))
+        manifest = write(checkpoint, "tessera_serving_manifest.json", codec.encoded({"modules": {
+            "q": dict(family="TESSERA_BF16", container_bytes=8, roles=[
+                dict(tensor="q.weight", q256=1024, rows=1, cols=1)]),
+        }}))
         binding = put("binding", dict(plan_inputs_sha256=plan_pin["sha256"], source_files_sha256=source["sha256"],
-                                      manifest_sha256=manifest["sha256"]))
-        spec.update(manifest_sha256=manifest["sha256"], export_binding=binding, assignment=put("assignment", {}),
+                                      manifest_sha256=manifest["sha256"], config_sha256=config["sha256"],
+                                      files={"model.safetensors": shard["sha256"]}))
+        spec.update(manifest_sha256=manifest["sha256"], export_binding=binding, assignment=put("assignment", assignment),
                     placement={"layout": "uniform"}, reps=8, isolated_stream_prime_cycles=2000, seed=0,
                     phases={"prefill": {"windows": [0], "context_length": 2}})
         name = "census-rank-0.json"
@@ -808,12 +833,15 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     assert campaign_json((view / idx).read_bytes()) == dict(metadata=dict(total_size=28),
         weight_map=dict(weight="mixed.safetensors",ngram="rows.safetensors"))
     assert Path(campaign_json((view / "mounts.json").read_bytes())[shard.name]["source"]).samefile(shard)
-    topo = write(tmp_path, "topology.json", codec.encoded({"blocks":[]}))
+    block = dict(module="weight", members=["weight"], candidate_formats=[[BF + "_R1024", BF + "_R1024"]])
+    topo = write(tmp_path, "topology.json", codec.encoded({"blocks": [block]}))
     job_plan = write(tmp_path, "job-plan.json", codec.encoded(plan | dict(
         tensor_parallel=1, topology_sha256=topo["sha256"], architectures=["Qwen4MoeForConditionalGeneration"])))
     jobs(dict(stage="stage2", plan_inputs=job_plan, topology=topo, work_dir=str(tmp_path/"work"),
         measurement={"checkpoint_mounts":file_pin(view/"mounts.json")}, image=QWEN4_IMAGE,
-        arms={"baseline":{"checkpoint":"/checkpoint"}}),tmp_path,tmp_path/"jobs",tmp_path/"jobs")
+        arms={"baseline": dict(checkpoint="/checkpoint", placement={"layout": "uniform"},
+                               assignment=write(tmp_path, "assignment.json", codec.encoded({"weight": BF + "_R1024"})))}),
+         tmp_path, tmp_path/"jobs", tmp_path/"jobs")
     job, = campaign_json((tmp_path/"jobs/jobs.json").read_bytes())
     assert job["name"] == "stage2-baseline" and job["argv"][-1] == str(tmp_path/"work/stage2-baseline")
     launch = campaign_json(job["argv"][4].encode())
@@ -823,6 +851,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     for name, path in [(idx,view/idx), ("config.json",body/"config.json"),
                        ("mixed.safetensors",body/"mixed.safetensors"), (shard.name,shard)]:
         assert mounts["/checkpoint/"+name] == (str(path), True)
+    assert mounts[str(src/"config.json")] == (str(src/"config.json"), True)
     assert mounts[str(shared)] == (str(shared), True)
     assert mounts["/run/prismaquant/flux-hostname"] == ("/etc/hostname", True)
     env = dict(capture=dict(image="capture@sha256:"+"d"*64), serving=dict(image=None))
@@ -896,6 +925,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     sampled_head = launch_test and image == GLM_IMAGE
     members = {left: list(QKVZ_UNITS) if sliced else [left], right: [right]}
     wrap = lambda name: name.replace("model.layers.", "model.language_model.layers.") if sliced else name
+    producers = {left: wrap(left), right: "lm_head" if sampled_head else right}
     source_keys = {unit: wrap(unit) + ".weight" for unit in members[left]}
     source_keys[right] = "lm_head.weight" if sampled_head else right + ".weight"
     fixed = {"qkv": fmt} if change.startswith("singleton") else {}
@@ -919,7 +949,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     plan_doc = dict(tensor_parallel=2, topology_sha256=topo["sha256"], stacks=stacks,
                     source_keys=source_keys, output_head_tensor=source_keys[right] if sampled_head else None,
                     expert_units={}, fixed_members={n:[n] for n in fixed},
-                    producer_modules={name: wrap(name) for name in order}, rank_shapes=rank_shapes)
+                    producer_modules=producers,
+                    runtime_modules={name: name for name in order}, rank_shapes=rank_shapes)
     if plan_image:
         plan_doc["environment"] = {"serving": {"image": plan_image}}
     if change != "absent_architecture":
@@ -928,6 +959,10 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                 QWEN4_IMAGE if change == "foreign_architecture" else image]]
     if change == "mixed_architecture":
         plan_doc["architectures"].insert(0, QWEN4_ARCH)
+    profile = profile_from_config(plan_doc)
+    plan_doc["runtime_modules"] = {name: profile.to_vllm_internal_name(name) for name in order}
+    if sampled_head:
+        plan_doc["runtime_modules"][right] = "language_model.lm_head"
     plan = put("plan.json", plan_doc)
     def tokens(name, rows):
         metadata = {}
@@ -951,11 +986,12 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     if static:
         for info in modules.values():
             info["input_global_scale"] = 2.
-    manifest = put("manifest", dict(modules={wrap(n): v for n, v in modules.items()}, totals={"on_disk_bytes":164}))
+    exported = producers | ({right: "language_model.lm_head"} if sampled_head else {})
+    manifest = put("manifest", dict(modules={exported[n]: v for n, v in modules.items()}, totals={"on_disk_bytes":164}))
     contract = write(tmp_path, "contract", contract_path().read_bytes())
     legacy_commit = installed_runtime_snapshot().require_exact_pin().commit
     refs = dict(manifest=manifest, census=[], trials=[])
-    frames = [{n:{wrap(n)+".wire_bytes":dict(bytes=40+r+i)} for i,n in enumerate(order)} for r in range(2)]
+    frames = [{n:{exported[n]+".wire_bytes":dict(bytes=40+r+i)} for i,n in enumerate(order)} for r in range(2)]
     refs["export_binding"] = put("export", dict(manifest_sha256=manifest["sha256"],
         source_files_sha256=source_files["sha256"], plan_inputs_sha256=plan["sha256"], rank_frames=frames))
     inputs = dict(source_files_sha256=source_files["sha256"], split="fit", ids_sha256=fit["sha256"],routing_sha256=None,
@@ -1209,7 +1245,7 @@ def head_campaign(tmp_path):
     ("uncensused", "Tessera refused output head.*no offered ParallelLMHead"),
     ("not_admitted", "did not admit the exact output head"),
     ("body_gap", "block roster differs"), ("body_at_head", "block roster differs"),
-    ("family", "no producer-supported head candidate"), ("fixed_family", "no producer-supported head candidate"),
+    ("family", "unknown Tessera catalog format"), ("fixed_family", "unknown Tessera catalog format"),
     ("padding", "only unpadded"), ("fixed_padding", "only unpadded"),
     *((mode, "uniform bootstrap family") for mode in ("mixed", "mixed_variable_head", "mixed_bootstrap")),
     ("mixed_two_body", "alternating held-out placement"),
@@ -1831,7 +1867,8 @@ def test_deployed_qkvz_keeps_physical_wires_and_prices_the_two_checkpoint_projec
     source_keys = {unit: unit.replace("model.layers", "model.language_model.layers") + ".weight" for unit in QKVZ_UNITS}
     for role in roles:
         role["tensor"] = source_keys[role["tensor"].removesuffix(".weight")]
-    plan = dict(source_keys=source_keys, expert_units={}, fixed_members={}, producer_modules={QKVZ: native})
+    plan = dict(source_keys=source_keys, expert_units={}, fixed_members={}, producer_modules={QKVZ: native},
+                runtime_modules={QKVZ: QKVZ})
     topology = dict(blocks=[dict(module=QKVZ, members=list(QKVZ_UNITS))], fixed_wire_manifest={}) if planned else None
     manifest = dict(modules={native: dict(roles=roles, family="TESSERA_FP8", activation_contract="e4m3_per_row_unfloored_t2")})
     modules, assignment = deployed(plan, topology, manifest)
@@ -2352,6 +2389,47 @@ def test_stage2_placements_follow_the_pinned_rank_trace(tmp_path, head_campaign,
             assert {j["name"] for j in campaign_json((out/"jobs/jobs.json").read_bytes())} == {f"stage2-{a}" for a in arms}
 
 
+@pytest.mark.parametrize(("case", "error"), [
+    ("valid", None),
+    ("mixed-roles", "assignment outside qkv"),
+    ("mixed-families", "layout differs from the selected families"),
+    ("out-of-menu", "assignment outside qkv"),
+    ("missing-placement", "missing Stage 2 placement"),
+])
+def test_stage2_uniform_jobs_require_valid_placement(tmp_path, campaign_checkout, put, case, error):
+    from prismaquant.pact_campaign_jobs import jobs
+
+    bf16, fp8 = BF + "_R1024", FP8 + "_R1024"
+    menu = [(fmt, fmt) for fmt in (bf16, fp8)]
+    topology = put("topology", dict(blocks=[
+        dict(module="qkv", members=["q", "k"], candidate_formats=menu),
+        dict(module="proj", members=["p"], candidate_formats=menu),
+    ], fixed_wire_manifest={}))
+    config = put("config.json", dict(architectures=[QWEN4_ARCH]))
+    plan = put("plan", dict(model=str(tmp_path), topology_sha256=topology["sha256"], shared_files={},
+                            tensor_parallel=1, architectures=[QWEN4_ARCH], config_sha256=config["sha256"]))
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    formats = {
+        "valid": [bf16] * 3, "mixed-roles": [bf16, fp8, bf16], "mixed-families": [bf16, bf16, fp8],
+        "out-of-menu": [BF + "_R3072"] * 3, "missing-placement": [bf16] * 3,
+    }[case]
+    arm = dict(checkpoint=str(checkpoint), assignment=put("assignment", dict(zip(("q", "k", "p"), formats, strict=True))))
+    if case != "missing-placement":
+        arm["placement"] = {"layout": "uniform"}
+    spec = dict(stage="stage2", topology=topology, plan_inputs=plan, measurement={}, image=QWEN4_IMAGE,
+                arms={"arm": arm}, work_dir=str(tmp_path / "work"))
+    out = tmp_path / "jobs"
+    if error:
+        with pytest.raises(ValueError, match=error):
+            jobs(spec, tmp_path, out, out)
+        assert not (out / "jobs.json").exists()
+    else:
+        jobs(spec, tmp_path, out, out)
+        row, = campaign_json((out / "jobs.json").read_bytes())
+        assert row["name"] == "stage2-arm"
+
+
 def test_source_scales_use_qwen_donor_names_and_both_routed_groups():
     from tools.pact_runtime_scales import operative_scales
     prefix = "model.language_model.layers.2."
@@ -2765,7 +2843,9 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     coordinates = {p: {"windows": [0], "context_length": shape["M"]} for p, shape in scope["phases"].items()}
     topology = put("topology", {"blocks": [{"module": "q", "members": ["q"]}], "fixed_wire_manifest": {}})
     tensor = "lm_head.weight" if head else "q.weight"
+    native = tensor.removesuffix(".weight")
     plan_doc = {"topology_sha256": topology["sha256"], "source_keys": {"q": tensor},
+                "producer_modules": {"q": native}, "runtime_modules": {"q": "language_model.lm_head" if head else native},
                 "fixed_members": {}, "expert_units": {}, "rank_shapes": {},
                 "output_head_tensor": tensor if head else None,
                 "tensor_parallel": 2 if scenario == "different_tp" else 1}
@@ -2805,7 +2885,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         roles=[dict(q256=rung, rows=rows, cols=cols, tensor=tensor)])
     if routed != wrong_structure:
         info["source_layout"] = "expert_fixture"
-    manifest_doc = physical if static else {"modules": {"q": info}}
+    manifest_doc = physical if static else {"modules": {plan_doc["runtime_modules"]["q"]: info}}
     hessian = {"supplied": False} if scenario == "hessian" else None
     if hessian:
         manifest_doc["tessera_hessian"] = hessian
@@ -3100,11 +3180,13 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     if two_fixed_frames:
         topo = dict(blocks=[dict(module="x", members=["x"])], fixed_wire_manifest=fixed_formats | {"norm": "PASSTHROUGH"})
         topo_pin = put("wire-topology.json", topo)
+        producers = {m: f"producer.{m}" for m in "xyz"}
         plan_pin = put("wire-plan.json", plan | dict(topology_sha256=topo_pin["sha256"],
-                       fixed_members={m: [m] for m in fixed_frames}, source_keys={m: m+".weight" for m in "xyz"}))
+                       fixed_members={m: [m] for m in fixed_frames}, producer_modules=producers,
+                       runtime_modules={m: m for m in "xyz"}, source_keys={m: native+".weight" for m, native in producers.items()}))
         scope["profile_sha256"] = plan_pin["sha256"]
-        modules = {f"producer.{m}": dict(family=route, container_bytes=size,
-                   roles=[dict(tensor=m+".weight", q256=rung, rows=20)]) for m, route, size, rung in (
+        modules = {producers[m]: dict(family=route, container_bytes=size,
+                   roles=[dict(tensor=producers[m]+".weight", q256=rung, rows=20)]) for m, route, size, rung in (
                        ("x", "TESSERA_FP8", 200, 1088), ("y", "TESSERA_BF16", 20, 3072), ("z", "TESSERA_NVFP4", 30, 896))}
         receipt["evidence"]["manifest/arm"] = put("arm.json", dict(modules=modules))
     scope_digest = ComminglingScope.parse(scope).digest()
@@ -4208,3 +4290,87 @@ def test_campaign_decimal_policy_slot(stage, section):
     case = (parsed[section] if section else parsed)["cases"]["balanced_selection"]
     assert case["balanced_selection"] == {"max_latency_rel": "0.30000000000000000001"}
     assert case["caps"]["latency_ms"] == parsed["metadata"]["balanced_selection"]["max_latency_rel"] == 0.3
+
+
+@pytest.mark.parametrize("mapped_ignore", [False, True])
+def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campaign_checkout, mapped_ignore):
+    from shutil import copyfile
+    from tessera import serving_parts
+    from prismaquant.pact_campaign_offload import export_arm
+
+    inputs = tmp_path / "inputs"
+    fmt = BF + "_R1024"
+    spec = cached_head_input(inputs, monkeypatch, arch=QWEN4_ARCH, model_type="qwen4_moe",
+                             image=QWEN4_IMAGE, formats=(fmt,))
+    source = tmp_path / "original"
+    (inputs / "model").rename(source)
+    ple = "model.ngram_embedding.weight"
+    slab = source / "ple.safetensors"
+    save_file({ple: torch.arange(8, dtype=torch.bfloat16)}, slab)
+    replica = tmp_path / "replica" / slab.name
+    replica.parent.mkdir()
+    copyfile(slab, replica)
+    digest = file_sha256hex(slab)
+    index = write(source, "model.safetensors.index.json", codec.encoded(dict(
+        weight_map={ple: slab.name, "lm_head.weight": "model.safetensors"})))
+    plan = read_pin(inputs, spec["plan_inputs"]) | dict(
+        model=str(source), index_sha256=index["sha256"], fixed_source_bytes={ple: 16},
+        shared_files=dict(files={slab.name: dict(source=str(replica), sha256=digest)}, weight_map={ple: slab.name}, payload_bytes=16))
+    source_files = read_pin(inputs, spec["source_files"]) | {slab.name: digest}
+    spec["plan_inputs"] = write(inputs, "offloaded-plan.json", codec.encoded(plan))
+    spec["source_files"] = write(inputs, "offloaded-source.json", codec.encoded(source_files))
+    catalog = read_pin(inputs, spec["catalog"]) | {key: spec[key] for key in ("plan_inputs", "source_files")}
+    spec["catalog"] = write(inputs, "offloaded-catalog.json", codec.encoded(catalog))
+    spec["assignment"] = write(inputs, "selected.json", codec.encoded({"lm_head": fmt}))
+    prepared = inputs / "prepared"
+    body_source(spec, inputs, prepared)
+    body = tmp_path / "body"
+    body.mkdir()
+    spec.update(shared_proof=file_pin(prepared / "shared_proof.json"), checkpoint_mounts=file_pin(prepared / "mounts.json"),
+                body_source=str(body))
+    common = {key: spec[key] for key in ("image", "topology", "plan_inputs")}
+    dest = inputs / "jobs"
+    jobs(common | dict(stage="export-arm", work_dir=str(tmp_path / "jobs"), arms={"sample": {}},
+                       measurement={k: v for k, v in spec.items() if k not in common}), inputs, dest, dest)
+    row, = campaign_json((dest / "jobs.json").read_bytes())
+    mounts = campaign_json(row["argv"][4].encode())["container"]["mounts"]
+    for mount in mounts:
+        target = Path(mount["target"])
+        assert not (source / "config.json").is_relative_to(target)
+        if target.parent == body:
+            copyfile(mount["source"], target)
+    source.rename(tmp_path / "unmounted")
+    out = tmp_path / "export"
+    export_plan(spec, inputs, out)
+    mounted = body / "config.json"
+    raw = mounted.read_bytes()
+    mounted.write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        export_arm(spec, inputs, out)
+    assert not (out / "export_binding.json").exists()
+    mounted.write_bytes(raw)
+
+    if mapped_ignore:
+        merge = serving_parts.merge_serving_parts
+
+        def conflicting_checkpoint(parts, checkpoint, source, **options):
+            merge(parts, checkpoint, source, **options)
+            target = "model.language_model.layers.0.self_attn.qkv_proj"
+            config = campaign_json((checkpoint / "config.json").read_bytes())
+            quant = config["quantization_config"]
+            quant["config_groups"][target] = dict(targets=[target], scheme=next(iter(quant["config_groups"].values()))["scheme"])
+            quant["ignore"] = ["language_model.model.layers.0.self_attn.qkv_proj"]
+            (checkpoint / "config.json").write_bytes(codec.encoded(config))
+            manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())
+            manifest["modules"][target] = next(iter(manifest["modules"].values()))
+            (checkpoint / "tessera_serving_manifest.json").write_bytes(codec.encoded(manifest))
+
+        monkeypatch.setattr(serving_parts, "merge_serving_parts", conflicting_checkpoint)
+        with pytest.raises(ValueError, match="both declared and ignored"):
+            export_arm(spec, inputs, out)
+        assert not (out / "export_binding.json").exists()
+    else:
+        export_arm(spec, inputs, out)
+        binding = campaign_json((out / "export_binding.json").read_bytes())
+        assert binding["manifest_sha256"] == file_sha256hex(out / "checkpoint" / "tessera_serving_manifest.json")
+        assert binding["config_sha256"] == file_sha256hex(out / "checkpoint" / "config.json")

@@ -3371,6 +3371,24 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_pact_checkpoint_catalog",
+    path = "tests/test_pact_checkpoint_catalog.py",
+    library = ":test_pact_checkpoint_catalog_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_prices",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pq_profile_child",
+        "//:tools/tessera_campaign_container",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_overlay_cache_refusal_1129",
     path = "tests/test_overlay_cache_refusal_1129.py",
     library = ":test_overlay_cache_refusal_1129_lib",
@@ -44730,6 +44748,44 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pact_checkpoint_catalog_lib",
+    srcs = [
+        "test_pact_checkpoint_catalog.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/commingling_receipt",
+        "//:prismaquant/digests",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "//:prismaquant/pact_campaign",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_jobs",
+        "//:prismaquant/pact_campaign_package",
+        "//:prismaquant/pact_campaign_plan",
+        "//:prismaquant/pact_campaign_report",
+        "//:prismaquant/pact_campaign_roles",
+        "//:prismaquant/pact_checkpoint_catalog",
+        "//:prismaquant/pact_platform_tiers",
+        "//:prismaquant/pact_v2_binder",
+        "//:prismaquant/tessera_formats",
+        "//:prismaquant/tessera_serving_runtime_pin",
+        "//:tools/__init__",
+        "//:tools/pact_runtime_measure",
+        ":pact_timing_fixtures",
+        ":pact_v2_fixtures",
+        "@pq_pip//numpy",
+        "@pq_pip//pillow",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//tokenizers",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
 )
 
 pq_py_test(

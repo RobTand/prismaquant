@@ -96,6 +96,8 @@ def placement_blocks(spec, base, topology):
 
 
 def require_placement(blocks, topology, layout, assignment, name):
+    require(assignment.keys() == {unit for block in blocks for unit in block["members"]},
+            f"{name}: placement assignment differs from the topology roster")
     menus, families = [], []
     for block in blocks:
         formats = {assignment[unit] for unit in block["members"]}
@@ -106,7 +108,10 @@ def require_placement(blocks, topology, layout, assignment, name):
         families.append(contracts.pop()[0])
     require(placement_layout(families) == layout, f"{name}: layout differs from the selected families")
     counts = Counter(families)
-    fixed = Counter(fmt.split("_R")[0] for fmt in topology.get("fixed_wire_manifest", {}).values()
+    from .pact_platform_tiers import format_family
+
+    fixed = Counter(format_family(fmt) if fmt == "BF16" else fmt.split("_R")[0]
+                    for fmt in topology.get("fixed_wire_manifest", {}).values()
                     if fmt != "PASSTHROUGH")
     if layout == "uniform":
         require(len(counts.keys() | fixed.keys()) == 1,
@@ -115,6 +120,17 @@ def require_placement(blocks, topology, layout, assignment, name):
         require(placement_feasible(menus, counts=counts),
                 f"{name}: no blocked and alternating placements with equal family counts in the measured order")
     return layout, counts + fixed
+
+
+def stage2_placement(spec, base, topology, assignment, name):
+    placement = spec.get("placement")
+    require(isinstance(placement, dict) and "layout" in placement, f"{name}: missing Stage 2 placement")
+    layout = placement["layout"]
+    ordered = "execution_order" in placement
+    require(layout == "uniform" or ordered, "mixed measurement needs the bootstrap execution order")
+    blocks = placement_blocks(spec | placement, base, topology)
+    result = require_placement(blocks, topology, layout, assignment, name)
+    return result, tuple(block["module"] for block in blocks) if ordered else None
 
 
 def require_submitted_pairs(placements):
@@ -263,6 +279,9 @@ def jobs(spec, base, output, published):
         elif stage in ("export-arm", "stage2", "stage4") and not mounts:
             target = Path(plan["model"] if stage == "export-arm" else payload["checkpoint"]).resolve(strict=True)
             mount(target, target)
+        if serving and payload.get("kind") != "teacher":
+            config = Path(plan["model"]) / "config.json"
+            mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
         writable = {results}
         if "source_digest_cache" in payload:
@@ -345,14 +364,10 @@ def jobs(spec, base, output, published):
             placements, orders = [], []
             for name, arm in spec["arms"].items():
                 request = common | arm
-                placement = request.get("placement", {})
-                if placement.get("layout", "uniform") == "uniform":
-                    continue
-                require("execution_order" in placement, "mixed measurement needs the bootstrap execution order")
-                blocks = placement_blocks(spec | placement, base, topology)
-                orders.append(tuple(block["module"] for block in blocks))
-                placements.append(require_placement(blocks, topology, placement["layout"],
-                                                    read_pin(base, request["assignment"]), name))
+                result, order = stage2_placement(request, base, topology, read_pin(base, request["assignment"]), name)
+                placements.append(result)
+                if result[0] != "uniform":
+                    orders.append(order)
             require(len(set(orders)) <= 1, "submitted mixed arms use different execution orders")
             require_submitted_pairs(placements)
         for name, arm in spec["arms"].items():

@@ -66,6 +66,7 @@ def do_export(root, module, choices, *, routed):
     topology = save("topology", topo)
     plan = dict(topology_sha256=topology["sha256"], format_entries={f: format_entry(f) for f in fmts},
                 passthrough={}, fixed_entries={}, shared_files={}, fixed_members={},
+                producer_modules={} if routed else {module: module}, runtime_modules={module: module},
                 source_keys={} if routed else {m: u["tensor"] for m, u in units.items()},
                 expert_units=units if routed else {}, stacks={module: dict(source=module,
                     source_layout="unpacked_per_expert")} if routed else {})
@@ -128,13 +129,15 @@ def test_qkvz_refuses_foreign_owners_and_slices(tmp_path, change):
         return write(tmp_path, name, codec.encoded(doc))
     topo = put("topo", topology)
     plan = dict(topology_sha256=topo["sha256"], source_keys=source, fixed_entries={}, fixed_members={},
-                passthrough={}, stacks={}, expert_units={}, format_entries={fmt:format_entry(fmt)}, shared_files={},
+                passthrough={}, stacks={}, expert_units={}, producer_modules={QKVZ: QKVZ}, runtime_modules={QKVZ: QKVZ},
+                format_entries={fmt:format_entry(fmt)}, shared_files={},
                 mixed_specs={QKVZ:dict(kind="dense_mixed",role_names=sum(groups,[]),member_wire_roles=groups)})
     with pytest.raises(ValueError, match="QKVZ"):
         export_plan(dict(plan_inputs=put("plan",plan), topology=topo, assignment=put("mapping",dict.fromkeys(members,fmt))),
                     tmp_path, tmp_path)
     roles = [dict(tensor=source[m],role=r) for m,group in zip(members,groups,strict=True) for r in group]
-    with pytest.raises(ValueError, match="QKVZ"):
+    reason = "source tensor differs from the plan at " + qkv if change == "source" else "QKVZ"
+    with pytest.raises(ValueError, match=reason):
         deployed(plan, topology, {"modules":{QKVZ:dict(roles=roles)}})
 
 
@@ -250,7 +253,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                                     container_bytes=sum(r["blob_bytes"] for r in rows))
                 continue
             frame = pack_fused([(r["role"], r["rows"], bytes(r["blob_bytes"])) for r in rows])
-            result[name] = dict(family="TESSERA_BF16", roles=rows, container_bytes=len(frame))
+            result[plan["runtime_modules"][head] if name == head else name] = dict(family="TESSERA_BF16", roles=rows, container_bytes=len(frame))
         return dict(modules=result, totals=dict(on_disk_bytes=sum(v["container_bytes"] for v in result.values())))
 
     def head_bytes(q):
@@ -289,7 +292,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                       native_extensions={"fixture.so":"b"*64}, checkpoint_manifest_sha256=ref["sha256"],
                       placement=dict(layout="uniform"), isolated_stream_prime_cycles=2000, backings=backings,
                       resident_cuda_bytes=sum(v["byte_count"] for v in backings), launch_records={D:launches},
-                      wire_container_bytes={m: v["container_bytes"] for m,v in manifest["modules"].items()},
+                      wire_container_bytes={m: manifest["modules"][plan["runtime_modules"][head] if m == head else m]["container_bytes"] for m in modules},
                       runtime=dict(**QWEN4_CODE, packages={}, tp=1, flags={"engine_options":'{"dtype":"bfloat16"}'}, execution_mode="eager", decode_once="0",
                                    contract_sha256=installed_runtime_snapshot().sha256, image_digest=QWEN4_IMAGE.split("@")[1]))
         census_ref = put("census-"+arm, census)
@@ -599,8 +602,8 @@ def exercise_stage4(root, monkeypatch, request, prices_dir, table, scope, point,
         deployed_modules, actual = deployed(plan, topology, manifest)
         labels = dispatch_labels({m:v["format"] for m,v in deployed_modules.items()}, 1)
         frames, records, inventory = {}, {}, {"norm.weight":8}
-        for name, info in manifest["modules"].items():
-            groups = {r["wire"]:[r] for r in info["roles"]} if name == moe else {name+".wire_bytes":info["roles"]}
+        for name, info in deployed_modules.items():
+            groups = {r["wire"]:[r] for r in info["roles"]} if name == moe else {info["source_module"]+".wire_bytes":info["roles"]}
             for key, rows in groups.items():
                 data = pack_fused([(r["role"],r["rows"],r["role"].encode()+bytes(r["q256"]//128)) for r in rows])
                 frames[key] = torch.frombuffer(bytearray(data), dtype=torch.uint8)
@@ -715,7 +718,8 @@ def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path
     topo = ModelTopology((block,),(),fixed_resident=(0,0))
     topology = put("topology",asdict(topo))
     src = {m:m+".weight" for m in units}
-    plan = put("plan", dict(topology_sha256=topology["sha256"],source_keys=src,expert_units={},fixed_members={}))
+    plan = put("plan", dict(topology_sha256=topology["sha256"],source_keys=src,expert_units={},fixed_members={},
+                            producer_modules={module: module}, runtime_modules={module: module}))
     scope["profile_sha256"] = plan["sha256"]
     catalog, combined = {}, {}
     for (unit,fmt), size in blobs.items():
@@ -805,7 +809,8 @@ def test_measured_only_tp_campaign_seals_synchronous_rank_time_and_producer_inpu
                           candidate_formats=tuple((f, f) for f in formats.values()))
     topology = put("topology", asdict(ModelTopology((block,), (), fixed_resident=(5, 5))))
     plan = put("plan", dict(topology_sha256=topology["sha256"], tensor_parallel=2, stacks={}, fixed_members={},
-        expert_units={}, producer_modules={module:module}, mixed_specs=mixed, architectures=["Glm5NextForConditionalGeneration"],
+        expert_units={}, producer_modules={module:module}, runtime_modules={module:"language_model." + module},
+        mixed_specs=mixed, architectures=["Glm5NextForConditionalGeneration"],
         format_entries={f:format_entry(f) for f in formats.values()}, source_keys={m:m+".weight" for m in members},
         rank_shapes=dict.fromkeys(members,[256,256])))
     cells, costs = {}, {m:{} for m in members}

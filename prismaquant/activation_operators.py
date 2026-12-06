@@ -32,6 +32,21 @@ FAMILY_ACTIVATIONS = {
 }
 FAMILY_ACTIVATIONS["TESSERA_E2M1_K1"] = FAMILY_ACTIVATIONS["TESSERA_E2M1_K2"][:1]
 _GRID_FAMILIES = dict(zip(("E2M1x2", "E4M3", "BF16", "E2M1"), FAMILY_ACTIVATIONS))
+_PACT_RATE_BOUNDS = {
+    "TESSERA_BF16_K1": (256, 3584),
+    "TESSERA_E4M3_K1": (256, 2048),
+    "TESSERA_E2M1_K2": (128, 1024),
+    "TESSERA_INT8_K1": (256, 2048),
+}
+
+
+def validate_pact_rate(family: str, rate: int | None) -> None:
+    """Check the PACT tier interval for a format family."""
+    if family not in _PACT_RATE_BOUNDS:
+        raise ValueError(f"unknown precision family {family!r}")
+    low, high = _PACT_RATE_BOUNDS[family]
+    if rate is not None and not low <= rate <= high:
+        raise ValueError(f"{family} rate must be in [{low}, {high}]")
 
 
 def resolve_activation_contract(family: str, operator: str | None = None) -> str:

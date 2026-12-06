@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import json
-from pathlib import PurePosixPath
 import re
 from typing import Any, NoReturn
 
@@ -22,11 +21,13 @@ def unique_json_object(
     """
 
     def object_from_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise duplicate(key)
-            result[key] = value
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            seen = set()
+            for key, _ in pairs:
+                if key in seen:
+                    raise duplicate(key)
+                seen.add(key)
         return result
 
     return object_from_pairs
@@ -58,6 +59,7 @@ def strict_json_loads(
 
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
+_ASCII_CONTROL = re.compile(r"[\x00-\x1f]")
 # Bazel canonical repository names use +, including rules_python++python+pq.
 _PATH_COMPONENT = re.compile(r"[A-Za-z0-9._+-]+\Z")
 
@@ -120,7 +122,7 @@ class Contract:
         """A non-empty string with no padding or control characters."""
         if type(value) is not str or not value:
             self.fail(f"{where} must be a non-empty string")
-        if value != value.strip() or any(ord(char) < 32 for char in value):
+        if value != value.strip() or _ASCII_CONTROL.search(value):
             self.fail(f"{where} contains whitespace padding or control characters")
         if pattern is not None and pattern.fullmatch(value) is None:
             self.fail(f"{where} has an invalid value")
@@ -136,16 +138,8 @@ class Contract:
         if not raw.startswith("/") or raw == "/":
             self.fail(f"{where} must be a non-root absolute POSIX path")
         components = raw.split("/")[1:]
-        if (
-            not components
-            or any(
-                not component
-                or component in {".", ".."}
-                or _PATH_COMPONENT.fullmatch(component) is None
-                for component in components
-            )
-            or str(PurePosixPath(raw)) != raw
-        ):
+        if any(component in {".", ".."} or _PATH_COMPONENT.fullmatch(component) is None
+               for component in components):
             self.fail(f"{where} must be normalized and traversal-free")
         return raw
 

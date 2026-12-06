@@ -5,7 +5,8 @@ import os
 import stat
 
 from .digests import DIRECT_ASCII_STRICT as codec, file_range_sha256hex, file_sha256hex
-from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, write, require_spark_host
+from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write, require_spark_host
+from .pact_campaign_roles import validate_serving_targets
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 
 from .pact_campaign_io import INDEX, loader_inventory, readonly_files
@@ -80,6 +81,20 @@ def passthrough_identity(root, mapping, keys):
         row = header[0][key]
         records[key] = [row["dtype"], row["shape"], file_range_sha256hex(path, start, end-start)]
     return records
+
+
+def authenticated_fixed_source(plan, expected_files):
+    from tessera.checkpoint_identity import SourceSnapshot, source_identity
+    from tessera.source_digest_cache import SourceDigestCache
+
+    model = Path(plan["model"])
+    snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
+    source = source_identity(model, workers=1, snapshot=snapshot)
+    bind_source(plan, source, expected_files)
+    identities = passthrough_identity(model, source["tensors"], plan["fixed_source_bytes"])
+    config = source_model_config(plan)
+    snapshot.require_unchanged()
+    return identities, config
 
 
 def composed_index(body, mapping, shared):
@@ -241,6 +256,7 @@ def export_arm(spec, base, output):
     hessian = pin(base,spec["hessian_reference"])
     require(hessian.sha256 == table["hessian_reference"]["sha256"] == file_sha256hex(hessian.path), "different fit capture")
     source = Path(spec["body_source"] if plan["shared_files"] else plan["model"])
+    source_config = source_model_config(plan, source=source)
     plan_path = output / ("body-plan.json" if plan["shared_files"] else "plan.json")
     checkpoint = output / "checkpoint"
     cache_path = Path(spec["source_digest_cache"])
@@ -294,10 +310,12 @@ def export_arm(spec, base, output):
             from tessera.serving_parts import merge_serving_parts
 
             merge_serving_parts([destination], checkpoint, source, move=True, source_digest_cache=source_cache)
-    configs = [campaign_json((p/"config.json").read_bytes()) for p in (source, checkpoint)]
-    for config in configs:
-        config.pop("quantization_config", None)
-    require(configs[0] == configs[1], "export changed the source configuration")
+    config = campaign_json((checkpoint / "config.json").read_bytes())
+    quantization = config.pop("quantization_config")
+    require(codec.encoded(config) == codec.encoded(source_config),
+            "export changed the source configuration")
+    manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())
+    validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
     snapshot.require_unchanged()
     exported = source_identity(checkpoint, workers=1)
     index_sha = (codec.sha256(composed_index(checkpoint, exported["tensors"], plan["shared_files"]))
@@ -307,7 +325,7 @@ def export_arm(spec, base, output):
     rank_frames = []
     if plan["tensor_parallel"] > 1:
         from .pact_campaign_plan import deployed
-        modules, _ = deployed(plan, topology, campaign_json((checkpoint/"tessera_serving_manifest.json").read_bytes()))
+        modules, _ = deployed(plan, topology, manifest, config=config, files=exported["files"])
         rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
     write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
           source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha, body_index_sha256=exported["auxiliary_sha256"].get(INDEX),
