@@ -710,7 +710,7 @@ def _route_admission(
     """
     from .activation_operators import candidate_activation
     from .lane_eligibility import LaneEligibilityError, candidate_serving_context
-    from .tessera_wire_plan import family_grid_is_serialisable
+    from .tessera_wire_plan import tessera_rung_is_serialisable
 
     structure = serving_context.structure if serving_context else None
     parsed = parse_tessera_format_name(name, structure=structure)
@@ -748,7 +748,7 @@ def _route_admission(
         measured_allowable = not measured_reason
     recipe = tessera_served_wire_recipe(family, rung, structure=structure, refuse_unattested=False)
     route = tessera_serving_route(family, recipe, rung)
-    serialisable = family_grid_is_serialisable(family)
+    serialisable = tessera_rung_is_serialisable(name, structure=structure)
 
     from .tessera_runtime_contract import TesseraContract
 

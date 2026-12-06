@@ -33,7 +33,7 @@ import pytest
 
 from prismaquant import serving_profiles as sp
 from prismaquant.lane_eligibility import ROUTE_STATUS_UNATTESTED
-from prismaquant.tessera_runtime_contract import contract_path
+from prismaquant.tessera_runtime_contract import TESSERA_DEV_PIN_ANSWER, contract_path
 from prismaquant import tessera_serving_runtime_pin as pin_module
 
 NATIVE_STATUSES = ("backed", "backed_with_serve_flag")
@@ -122,13 +122,18 @@ def test_every_pinned_cell_resolves_to_its_declared_route():
     groups = _cell_groups()
     assert groups, "the pinned contract ships no eligibility cells"
     version = _pin_version()
+    cells_by_source = {f"serving_runtime_contract:{version}:{c['id']}": c for c in _cells()}
+    reviewed_rates = {row[0]: field["covered_rungs_q256"] for row in TESSERA_DEV_PIN_ANSWER["cells"]
+                      for field in row if isinstance(field, dict) and "covered_rungs_q256" in field}
     for (platform, family, structure, operator, rung), cells in sorted(groups.items()):
         status, _flags, source = _lane((structure,)).route_status_for(
             f"{_name_at(family, rung)}@{operator}", platform=platform)
         statuses = {str(c["route_status"]) for c in cells}
         assert status in statuses, (platform, family, rung, status, source)
-        assert source in {f"serving_runtime_contract:{version}:{c['id']}" for c in cells}, source
-        assert "absent" not in source, source
+        chosen = cells_by_source[source]
+        assert (chosen["platform"], chosen["family"], chosen["structure"], chosen["activation_contract"],
+                chosen["route_status"]) == (platform, family, structure, operator, status)
+        assert rung in chosen["rungs_q256"] or rung in reviewed_rates[chosen["id"]]
 
 
 def test_the_sm121_control_lane_is_natively_backed():

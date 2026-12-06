@@ -188,34 +188,12 @@ def test_an_unlisted_bf16_rung_on_gfx1201_is_still_unattested(pinned_table, pack
 
 
 def test_the_same_lane_still_attests_the_sm121_cells(pinned_table, packaged):
-    """The control: `no_cell` above is about the platform, not a dead lane.
-
-    Asked of the family that still ships sm_121 cells (the dense E2M1 pair;
-    the BF16 roster is withdrawn), so the attested answer is reachable
-    through the very resolver that just refused.
-    """
-    lane = _tessera_lane(packaged)
-    status, _flags, source = lane.route_status_for(
-        _rung_name(packaged, "TESSERA_E2M1_K2"), platform="sm_121")
-    assert status != ROUTE_STATUS_UNATTESTED, (status, source)
-    assert "no_cell" not in source, source
-
-
-def test_the_resolver_reads_the_pin_with_nothing_supplied(pinned_table, packaged):
-    """#537, from this file's side: no fixture supplies the table any more.
-
-    This used to assert the opposite -- that with no contract in hand the
-    resolver answered ``...:absent`` for EVERY platform, sm_121 included -- and
-    that was the reason the two tests above needed a fixture at all. It is now
-    the defect: an ``unattested`` meaning "nobody handed me a table" is not a
-    fact about a runtime, and principle 9's structured ``route_status`` must
-    not carry one. ``tests/test_route_status_reads_the_pinned_contract.py``
-    owns the full census; this keeps the AMD file honest about its own control.
-    """
-    status, _flags, source = _tessera_lane(packaged).route_status_for(
-        _rung_name(packaged, "TESSERA_E2M1_K2"), platform="sm_121")
-    assert status != ROUTE_STATUS_UNATTESTED, (status, source)
-    assert "absent" not in source, source
+    """The same resolver reads the sm_121 static E2M1 cell at R896."""
+    status, flags, source = _tessera_lane(packaged).route_status_for(
+        "TESSERA_E2M1_K2_R896", platform="sm_121")
+    assert status == "backed_with_serve_flag"
+    assert flags == ("TESSERA_SERVE_MODE=resident",)
+    assert source.startswith(f"serving_runtime_contract:{_version(packaged)}:tessera_e2m1_k2_")
 
 
 def test_the_live_seam_finds_no_attesting_cell_on_gfx1151(packaged):
