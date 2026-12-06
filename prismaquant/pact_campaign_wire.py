@@ -144,8 +144,13 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
                     verify=True, **extra)[0].blob
                 filename = f"{i}-{j}-{fmt}.tessera"
                 ref = write(output, filename, wire)
-                records.append(dict(make_unit_record(wire, identity, filename=filename),
-                                    rel_path=filename, source_wire_sha256=ref["sha256"]))
+                record = dict(make_unit_record(wire, identity, filename=filename), rel_path=filename, source_wire_sha256=ref["sha256"])
+                if plan["tensor_parallel"] > 1:
+                    from tools.pact_runtime_rank_frames import producer_role_rank_sizes
+                    role = dict(role=routed["projection"] if routed else part.role, tensor=tensor, rows=role_weight.shape[0],
+                                source_rows=weight.shape[0], cols=weight.shape[1], cached_blob_sha256=ref["sha256"])
+                    record["rank_blob_bytes"] = producer_role_rank_sizes(plan, block["module"], name, role, wire)
+                records.append(record)
             catalog[fmt][name] = records[0] if len(records) == 1 else records
     result = write(output, "wire-shard.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
     write(output, "wire-shard.pin.json", codec.encoded(result))

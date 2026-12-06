@@ -11,7 +11,7 @@ from .pact_campaign_io import (
     campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c,
     require, require_spark_host, role_digest, source_model_accounting, wire_roles, write,
 )
-from .pact_campaign_mixed import frame_key, modeled_frame, wire_cells
+from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import deployed, manifest_format
 from .pact_platform_tiers import PLATFORM_TIERS, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, WorkloadSpec, replay_pareto_v2
@@ -182,16 +182,12 @@ def _stage3_inputs(priced, price_dir, receipt, combined, solve):
         catalog = read_pin(root, inputs["catalog"])["catalog"]
         degree = bound.scope.tensor_parallel
         if degree > 1:
-            cuts = read_pin(price_dir, priced["producer_rank_cuts"])
-            require(cuts["scope_digest"] == bound.scope_digest and cuts["catalog_sha256"] == inputs["catalog"]["sha256"],
-                    "producer rank cuts differ from the priced scope or catalog")
+            require_producer_catalog(bound, inputs["catalog"])
         for module, options in modeled_blocks.items():
             block, info = blocks[module], modules[module]
             require(list(block.members) == priced["members"][module], "priced member order differs from topology")
-            _, cells, headers = wire_cells(module, info, block, (), catalog, combined, {}, {})
-            if degree > 1:
-                module_cuts = cuts["modules"][module]
-                cells = {(m, fmt): (rows, module_cuts[m][fmt]) for (m, fmt), (rows, _) in cells.items()}
+            _, cells, headers = wire_cells(module, info, block, (), catalog, combined, {}, {},
+                                         directory=pin(root, inputs["catalog"]).path.parent, degree=degree)
             for option in options:
                 key = frame_key(module, block.members, option.assignment)
                 frame = priced["frames"][key]

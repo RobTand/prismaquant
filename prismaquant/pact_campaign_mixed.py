@@ -2,14 +2,13 @@
 from collections import defaultdict
 from dataclasses import replace
 from itertools import groupby
+from pathlib import Path
 
-from tessera.expert_classes import build_expert_metadata, inverse_expert_ids
 from tessera.fused_frame import frame_bytes
 
-from .digests import DIRECT_ASCII_STRICT as codec
+from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_campaign_io import catalog_record, require, role_digest, wire_roles
 from .pact_campaign_plan import assignment_tag
-from .pact_v2_mixed_domain import DenseMixedSpec, mixed_spec_from_json
 
 
 def campaign_mixed_specs(raw, planned, order):
@@ -24,6 +23,7 @@ def campaign_mixed_specs(raw, planned, order):
             module = blocks[index]
         i = order.index(module)
         require(i not in result, "duplicate mixed spec block")
+        from .pact_v2_mixed_domain import mixed_spec_from_json
         result[i] = tuple(map(mixed_spec_from_json, value if isinstance(value, list) else [value]))
         require(result[i], "empty mixed spec")
     return result
@@ -56,11 +56,29 @@ def check_anchor_roles(info, choices, catalog, template):
                     f"catalog differs from measured wire role {unit}/{fmt}/{role['role']}")
 
 
-def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, rank_sizes=None, anchor_ranks=None):
+def verified_blob_bytes(record, directory):
+    size = 0
+    def count(chunk):
+        nonlocal size
+        size += len(chunk)
+    digest = file_sha256hex(directory / record["rel_path"], consume=count)
+    require(digest == record["blob_sha256"] == record["source_wire_sha256"]
+            and type(record["blob_bytes"]) is int and size == record["blob_bytes"] and size > 0,
+            "producer blob size or digest differs from catalog")
+    return size
+
+
+def require_producer_catalog(receipt, ref):
+    bound = receipt.evidence.get("producer_catalog")
+    require(bound and bound.sha256 == ref["sha256"], "TP producer catalog differs from Stage 2 evidence")
+
+
+def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, directory=Path("."), degree=1, anchor_ranks=None):
     """Read each catalog cell once. Anchor container lengths check the framing basis."""
     members = block.members
     groups = [list(rows) for _, rows in groupby(info["roles"], key=lambda r: r["tensor"])]
     names = tuple(tuple(r["role"] for r in roles) for roles in groups)
+    from .pact_v2_mixed_domain import DenseMixedSpec
     for spec in specs:
         if isinstance(spec, DenseMixedSpec):
             expected = spec.member_wire_roles or tuple((name,) for name in spec.role_names)
@@ -75,21 +93,22 @@ def wire_cells(module, info, block, specs, catalog, costs, wire, blobs, *, rank_
             parts = wire_roles(catalog_record(catalog, fmt, unit))
             cost = costs[unit][fmt]
             require(len(parts) == len(group) and list(cost["shape"]) == [sum(r["rows"] for r in group), group[0]["cols"]]
-                    and cost["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in parts])
-                    and all(type(r["blob_bytes"]) is int and r["blob_bytes"] > 0
-                            and r["source_wire_sha256"] == r["blob_sha256"] for r in parts),
+                    and cost["wire_sha256"] == role_digest([r["source_wire_sha256"] for r in parts]),
                     f"catalog or B2 differs for {unit}/{fmt}")
-            blobs[unit, fmt] = sum(r["blob_bytes"] for r in parts)
+            blobs[unit, fmt] = sum(verified_blob_bytes(r, directory) for r in parts)
             records.extend(parts)
         size = sum(headers) + sum(blobs[m, fmt] for m in members)
         if (module, fmt) in wire:
             require(wire[module, fmt] == size, f"{module}/{fmt}: catalog differs from measured frame")
             measured.append((tag, fmt))
         wire[module, fmt] = size
-        local = rank_sizes(records) if rank_sizes else None
-        if rank_sizes:
-            require(local and all(len(rank) == len(records) and all(type(n) is int and n > 0 for n in rank)
-                                  for rank in local), "incomplete producer rank cuts")
+        local = []
+        if degree > 1:
+            for record in records:
+                cuts = record.get("rank_blob_bytes")
+                require(isinstance(cuts, list) and len(cuts) == degree and all(type(n) is int and n > 0 for n in cuts),
+                        "incomplete producer rank cuts")
+            local = list(zip(*(r["rank_blob_bytes"] for r in records), strict=True))
         if local and (tag, fmt) in measured:
             require({i: sum(rank) + sum(headers) for i, rank in enumerate(local)} == anchor_ranks[f"{fmt}/{module}"],
                     f"{module}/{fmt}: catalog differs from captured rank frames")
@@ -118,6 +137,7 @@ def modeled_frame(option, members, cells, headers, source_module, degree):
                     f"incomplete producer rank cuts for {unit}")
             local = [a + b for a, b in zip(local, rank_sizes, strict=True)]
     if "expert" in rows[0]:
+        from tessera.expert_classes import build_expert_metadata, inverse_expert_ids
         groups = defaultdict(lambda: defaultdict(list))
         for role in rows:
             groups[role["group"]][role["expert"]].append(role["q256"])

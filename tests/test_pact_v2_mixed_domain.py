@@ -19,7 +19,7 @@ from prismaquant.pact_v2_schedule_builder import (
     BlockTopology, ModelTopology, assemble_commingling_receipt, build_physical_schedule, write_physical_schedule,
 )
 from tests.pact_v2_fixtures import BF, D, FP4, FP8, census_row, one_block, op_row, pin
-from tests.pact_mixed_fixtures import backing, controls, routed_case, routed_catalog_and_times, seal, setup_scope, trial
+from tests.pact_mixed_fixtures import dense_case, dense_catalog, dense_times, backing, controls, routed_case, routed_catalog_and_times, seal, setup_scope, trial
 from tests.tessera_producer_process import run_producer_script
 
 
@@ -33,40 +33,6 @@ def price_in_fresh_process(root, ref, cfg, expected):
                         "--inputs", str(cfg.path), "--inputs-sha256", cfg.sha256,
                         "--receipt", str(ref.path), "--receipt-sha256", ref.sha256, "--output", str(out))
     assert out.read_bytes() == expected
-
-
-def dense_case(root, roles=("gate", "up"), module=None):
-    module = module or ("qkv_proj" if len(roles) == 3 else "gate_up_proj")
-    qs = (1024, 1088)
-    raw = setup_scope(root, module, roles, qs)
-    uses = (OperatorUse(f"1024/{module}", module, roles),)
-    lane = raw["scope"]["operators"][uses[0].operator]["launches"][D]
-    deltas = [controls(lane, [(1024,0), (1088,i+1)]) for i in range(len(roles))]
-    held = [1088,1088,*([1024] if len(roles) == 3 else [])]
-    raw["fused_models"] = [dict(kind="lane_additive_fused_v1", predicate="executed_lane_and_role_rungs_v1",
-        operator=uses[0].operator, phase=D, lane=lane, reference_tuple=[1024]*len(roles), reference_ticks=10,
-        covered_rungs=[qs]*len(roles), role_deltas=deltas, held_out=[trial(lane, held, 13)], evidence="trials")]
-    for j,q in enumerate(qs):
-        key = f"{q}/{module}"
-        rows = raw["resident_inventory"]
-        rows.append(backing(key,module,"fixed.scale",3))
-        rows.extend(backing(key,module,f"tessera_native.roles.{i}.words",10+i+j*4) for i in range(len(roles)))
-    losses = {m: {BF+"_R1024": 20*i+1, BF+"_R1088": 0} for i,m in enumerate(roles)}
-    blobs = {(m,BF+f"_R{q}"): 20+j*5 for m in roles for j,q in enumerate(qs)}
-    return raw, uses, losses, blobs
-
-
-def dense_catalog(uses, blobs, wire_roles=None):
-    use, = uses
-    roles = use.members if wire_roles is None else wire_roles
-    header = len(pack_fused([(r, 1, b"x") for r in roles])) - len(roles)
-    return {(use.module, BF + f"_R{q}"): header + sum(blobs[m, BF + f"_R{q}"] for m in use.members) for q in (1024, 1088)}
-
-
-def dense_times(uses):
-    module = uses[0].module
-    high = 10 + sum(range(1, len(uses[0].members) + 1))
-    return {(D, f"1024/{module}"): 10, (D, f"1088/{module}"): high}
 
 
 @pytest.mark.parametrize("roles", [("gate","up"), ("q","k","v")])
@@ -693,9 +659,7 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
     mlp = "model.layers.0.mlp"
     short_roles = ("gate_proj", "up_proj")
     full_roles = tuple(f"{mlp}.{r}" for r in short_roles)
-    q_raw, q_uses, q_losses, q_blobs = dense_case(tmp_path, full_roles, mlp + ".gate_up_proj")
-    for op_row_item in q_raw["scope"]["operators"].values():
-        op_row_item["role_order"] = list(short_roles)
+    q_raw, q_uses, q_losses, q_blobs = dense_case(tmp_path, full_roles, mlp + ".gate_up_proj", capture_roles=short_roles)
     q_key = "actual/" + q_uses[0].module
     q_raw["scope"]["operators"][q_key] = dict(q_raw["scope"]["operators"][q_uses[0].operator],
                                               role_order=list(full_roles[::-1]), reference_rungs=[1088, 1024])
@@ -709,8 +673,7 @@ def test_exact_mixed_capture_agrees_with_dispatch_and_isolated_timing(tmp_path):
         build_physical_schedule(single_topology(q_uses[0]), q_receipt, q_tied, dense_catalog(q_uses, q_blobs, short_roles),
             dense_times(q_uses) | {(D, q_key): 1}, candidate_formats=kwargs["candidate_formats"],
             byte_scope="frames", mixed_specs={0: DenseMixedSpec(short_roles)}, role_blob_bytes=q_blobs)
-    f_raw, f_uses, f_losses, f_blobs = dense_case(tmp_path, full_roles, mlp + ".gate_up_proj")
-    f_raw["scope"]["operators"][f_uses[0].operator]["role_order"] = list(short_roles)
+    f_raw, f_uses, f_losses, f_blobs = dense_case(tmp_path, full_roles, mlp + ".gate_up_proj", capture_roles=short_roles)
     f_raw["scope"]["operators"]["1088/" + f_uses[0].module]["role_order"] = [f"model.layers.1.mlp.{r}" for r in short_roles]
     f_receipt, _ = seal(tmp_path, f_raw)
     with pytest.raises(ValueError, match="missing uniform census"):

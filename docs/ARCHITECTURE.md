@@ -25914,7 +25914,11 @@ Stage 2 seals `fused_models`, their pinned `fused_evidence`, and `required_fused
 A `rate_bracket_v1` model binds two isolated anchor times on one lane and phase.
 It interpolates integer ticks only at listed rates, with independent interior trials.
 This takes O(families) isolated captures for a fixed block, phase, and bracket count per family.
-Each interior rung still needs a B2 cell and actual wire catalog entries for every member.
+Each interior rung needs a B2 cell and a wire payload for every member. Pricing and replay read each payload and verify its SHA-256 and byte count.
+For dense additive timing, the model evidence carries a `dense_controls` array. Each capture names its operator, phase, lane and ordered roles.
+Its `observations` bind the reference tuple and each single-role change to absolute measured ticks.
+The receipt reader checks every role delta against these observations.
+Mixed campaigns record per-rung dispatcher checks in the serving census. Archived censuses use the recorded serving runtime for this check.
 Dense BF16 and the output head span R256 through R3584. Routed BF16 ends at R2048.
 Routed FP8_T2 admits R512, R768, R1024, and R1280. E2M1 spans R128 through R1024.
 The pinned runtime cells independently limit serving.
@@ -25929,7 +25933,9 @@ A `rate_bracket` spec adds the modeled uniform interior rates to the block menu.
 Stage 3 can select a balanced `workload_ms` point and replay its per-member assignment.
 Export writes each dense tensor's grid and rung. A routed stack carries its baseline rung and the producer's `unit_q256` overrides.
 Gold checks the deployed roles, physical frame lengths, operative scales, and qualified launches for each selected rung.
-The report reconstructs each mixed frame from its producer roles. For tensor parallelism, it reads pinned per-member rank cuts from pricing.
+The report reconstructs each mixed frame from its producer roles. For tensor parallelism, Stage 1 cuts each producer role for every rank and records `rank_blob_bytes` in its catalog.
+Pass that catalog as `catalog` to mixed Stage 2 assembly. The receipt pins it to the plan.
+Stage 3 reads the cuts from that same catalog and checks the measured anchor frames.
 It counts shared backings once and requires a 0 B resident difference on every rank.
 Tier comparisons use the formats present in the replayed menus and the verified fixed frames.
 

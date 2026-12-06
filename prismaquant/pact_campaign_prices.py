@@ -2,19 +2,17 @@
 from collections import defaultdict
 from dataclasses import replace
 from fractions import Fraction
-from functools import partial
 from math import isfinite, prod
 
 from .commingling_receipt import load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import (
-    catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
+    catalog_record, cell_attests_launch, pin, pinned_bytes, read_pin, recorded_wave2c, recorded_wave2c_runtime,
     require, require_campaign_runtime, require_plan_serving_image, role_digest, source_model_accounting, wire_roles, write,
 )
-from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key
+from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier
 from .pact_v2_block import BlockOption
-from .pact_v2_mixed_domain import UniformCensuses, modeled_use
 from .pact_campaign_plan import assignment_tag, deployed, format_entry, is_output_head, local_geometry, require_launch_geometry
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
@@ -94,7 +92,23 @@ def subset_priced_schedule(schedule, allowed, *, fixed_formats=()):
     return schedule | {"blocks": blocks}
 
 
-def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, replay_recipe=None, rank_blob_sizes=None):
+def captured_price_check(checks, table, scope, key, phase, q, rec, image, m):
+    op = scope.operators[key]
+    match = checks[key][phase][op.candidate(q)]
+    pair = rec["symbol"], rec["decoder"]
+    require(tuple(match["raw_launch"]) == pair and match["platform"] == rec["platform"]
+            and match["agreement"]["runtime"]["image"] == image
+            and match["agreement"]["runtime"]["activation_contract"] == op.activation_contract
+            and cell_attests_launch(table, scope, op, pair, rec["platform"], m, image, rung=q),
+            "captured price check differs from qualified launch")
+    return match
+
+
+class UnrecordedPriceChecks(ValueError):
+    """An archived census needs the dispatch and scale readers from its serving image."""
+
+
+def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=None, *, replay_recipe=None):
     topo_doc = read_pin(base, spec["topology"]) if "topology" in spec else None
     planned = ModelTopology.from_json(topo_doc) if "topology" in spec else None
     pinned = {m: fmt for m, fmt in planned.fixed_wire_manifest.items() if fmt != "PASSTHROUGH"} if planned else {}
@@ -115,7 +129,7 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
 
     historical = recorded_wave2c(replay_recipe) and spec == (replay_recipe["price"] | {
         k: replay_recipe[k] for k in ("scope", "receipt")})
-    _, cells, contract, image = require_campaign_runtime(
+    table, cells, contract, image = require_campaign_runtime(
         receipt.scope.tessera_commit, receipt.scope.contract_sha256, receipt.scope.serving_source_sha256,
         receipt.scope.runtime_image_digest, image=spec["image"],
         contract_raw=pinned_bytes(base, spec["runtime_contract"]), require_installed=True,
@@ -146,7 +160,7 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     specs = campaign_mixed_specs(spec.get("mixed_specs", inputs.get("mixed_specs", {})), planned, order)
     require(not specs or planned, "mixed pricing requires a pinned topology")
     mixed_modules = {order[i] for i in specs}
-    templates, blobs, catalog_frames, rank_cuts = {}, {}, {}, {}
+    templates, blobs, catalog_frames = {}, {}, {}
     fixed_frames = {}
     shared = inputs.get("shared_files", {}).get("payload_bytes", 0)
     names = {k.removeprefix("manifest/") for k in ev if k.startswith("manifest/")}
@@ -162,6 +176,9 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
     head_plan = {"output_head_tensor": "lm_head.weight"} if historical else inputs
     for (arm, rank), census_key in sorted(wanted.items()):
         census = evidence(census_key)
+        checks = census.get("price_checks")
+        if checks is None and launch_agreement is None:
+            raise UnrecordedPriceChecks(census_key)
         manifest = evidence(f"manifest/{arm}")
         modules = manifest["modules"] if historical else deployed(inputs, topo_doc, manifest)[0]
         head = next((name for name, info in modules.items() if is_output_head(info, head_plan)), None)
@@ -213,9 +230,12 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
                         require_launch_geometry(module, info, rec, m)
                     matches = []
                     for rung in dict.fromkeys(op.reference_rungs):
-                        candidate = replace(op, reference_rungs=(rung,) * len(units)) if mixed_capture else op
-                        match = launch_agreement(contract, receipt.scope, candidate, phase, op.candidate(rung), rec,
-                                                 image, measured=not historical, m=m, cells=cells)
+                        if checks is None:
+                            candidate = replace(op, reference_rungs=(rung,) * len(units)) if mixed_capture else op
+                            match = launch_agreement(contract, receipt.scope, candidate, phase, op.candidate(rung), rec,
+                                                     image, measured=not historical, m=m, cells=cells)
+                        else:
+                            match = captured_price_check(checks, table, receipt.scope, key, phase, rung, rec, image, m)
                         if not historical:
                             require(match["agreement"]["agrees"] is True and not match["problems"],
                                     f"unqualified measured launch for {key}/{phase}")
@@ -308,19 +328,16 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
         topology = replace(planned, blocks=ordered, edges=topology.edges, fixed_resident=live_fixed)
         wire.update({(m, pinned[m]): n for m, n in fixed_frames.items()})
     if specs:
+        if degree > 1:
+            require_producer_catalog(receipt, spec["catalog"])
         ordered = list(topology.blocks)
         for i, requested in specs.items():
             block = ordered[i]
             module = block.module
             info = templates[module]
-            require(degree == 1 or rank_blob_sizes is not None, "TP mixed pricing requires producer rank cuts")
-            local_sizes = partial(rank_blob_sizes, inputs, module, info) if degree > 1 else None
             ordered[i], cells_by_unit, headers = wire_cells(module, info, block, requested, catalog, costs, wire, blobs,
-                rank_sizes=local_sizes, anchor_ranks=rank_wire)
+                directory=pin(base, spec["catalog"]).path.parent, degree=degree, anchor_ranks=rank_wire)
             catalog_frames[module] = cells_by_unit, headers, info["source_module"]
-            if degree > 1:
-                rank_cuts[module] = {m: {f: cells_by_unit[m, f][1] for _, f in block.candidate_formats}
-                                     for m in block.members}
         topology = replace(topology, blocks=tuple(ordered))
     if "role_blob_bytes" in spec:
         declared = {(unit, fmt): n for unit, values in spec["role_blob_bytes"].items() for fmt, n in values.items()}
@@ -334,9 +351,6 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
         {k: str(v) for k, v in isolated.items()}, byte_scope="tsrfuse1_quantizable_container_bytes",
         expected_scope_digest=receipt.scope_digest, mixed_specs=specs, role_blob_bytes=blobs)
     accounting = dict(source_model_accounting(inputs), fixed_source_bytes=inputs.get("fixed_source_bytes")) if inputs else {}
-    if rank_cuts:
-        accounting["producer_rank_cuts"] = write(output, "producer_rank_cuts.json", codec.encoded(dict(
-            scope_digest=receipt.scope_digest, catalog_sha256=spec["catalog"]["sha256"], modules=rank_cuts)))
     raw_schedule = priced.raw_bytes
     allowed = spec.get("allowed_formats")
     tier = spec.get("platform_tier", inputs.get("platform_tier"))
@@ -354,6 +368,7 @@ def assemble_prices(spec, base, output, launch_agreement, operative_scales, *, r
         accounting["allowed_formats"] = allowed
     censuses = {}
     for i in specs:
+        from .pact_v2_mixed_domain import UniformCensuses, modeled_use
         module = topology.blocks[i].module
         member_order = members[module]
         for row in priced.schedule["blocks"][i]:

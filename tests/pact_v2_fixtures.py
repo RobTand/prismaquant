@@ -48,6 +48,20 @@ def pin(root, name, document):
     return PinnedFile(path, digest)
 
 
+def dense_control_capture(operator, phase, lane, roles, observations):
+    return dict(dense_controls=[dict(operator=operator, phase=phase, lane=lane, role_order=roles,
+                observations=[dict(rungs=qs, ticks=ticks) for qs, ticks in observations])])
+
+
+def pin_dense_controls(root, receipt, model, observations):
+    operator = model["operator"]
+    capture = dense_control_capture(operator, model["phase"], model["lane"],
+                                   receipt["scope"]["operators"][operator]["role_order"], observations)
+    ref = pin(root, "controls", capture)
+    model["evidence"] = "controls"
+    receipt["evidence"]["controls"] = dict(path=ref.path.name, byte_count=ref.path.stat().st_size, sha256=ref.sha256)
+
+
 def price(ticks, *, hold=False):
     interval = [-6, 6] if hold else [ticks, ticks]
     return dict(estimate_ticks=ticks, interval_ticks=interval, aa_band_ticks=5, evidence="trials", aa_evidence="trials",

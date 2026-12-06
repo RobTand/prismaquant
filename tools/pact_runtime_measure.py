@@ -57,6 +57,37 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured
     return result
 
 
+def capture_price_checks(contract, census, modules, plan, image):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from prismaquant.commingling_receipt import OperatorScope
+    from prismaquant.pact_campaign_io import evidence_admitted_cells
+
+    scope = SimpleNamespace(execution_mode=census["runtime"]["execution_mode"])
+    cells = evidence_admitted_cells(contract)
+    checks = {}
+    for key, raw in census["operators"].items():
+        op = OperatorScope.parse(raw)
+        name, = op.modules
+        for phase, records in census["launch_records"].items():
+            coords = census["measurement"]["phases"][phase]
+            batch = len(coords["windows"])
+            m = batch if is_output_head(modules[name], plan) else batch * coords["context_length"]
+            for q in set(op.reference_rungs):
+                match = launch_agreement(contract, scope, replace(op, reference_rungs=(q,)), phase, op.candidate(q),
+                                         records[name], image, measured=True, m=m, cells=cells)
+                checks.setdefault(key, {}).setdefault(phase, {})[op.candidate(q)] = match
+    return checks
+
+
+def replay_price_census(request):
+    """Recheck captures that predate stored launch verdicts inside their serving image."""
+    from prismaquant.pact_campaign_prices import assemble_prices
+    from tools.pact_runtime_scales import operative_scales
+    assemble_prices(request["spec"], Path(request["base"]), Path(request["output"]),
+                    launch_agreement, operative_scales, replay_recipe=request.get("replay_recipe"))
+
+
 def serving_options(plan, spec):
     pinned = plan.get("engine_options", {})
     options = pinned | spec.get("engine_options", {})
@@ -327,6 +358,8 @@ def measure_arm(stage, spec, base, output):
             census = dict(**inventories[r], native_extensions=extensions[r], measurement=measurement, operators=operators, arm=spec["arm"], checkpoint_manifest_sha256=manifest_ref["sha256"],
                 isolated_stream_prime_cycles=spec["isolated_stream_prime_cycles"], placement=spec["placement"],
                 wire_container_bytes=wire, operative_scales=scales, isolated=times[r], launch_records=records[r], runtime=runtime)
+            if plan.get("mixed_specs") or spec.get("mixed_specs"):
+                census["price_checks"] = capture_price_checks(contract, census, modules, plan, spec["image"])
             if degree > 1:
                 frames = rank_frames[r]
                 census["rank_frames_sha256"] = codec.sha256(frames)
@@ -369,7 +402,10 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["capture-routes", "stage2", "stage4"])
+    parser.add_argument("stage", choices=["capture-routes", "stage2", "stage4", "replay-prices"])
     stage = parser.parse_args().stage
+    if stage == "replay-prices":
+        serve_runtime_request(replay_price_census)
+        raise SystemExit(0)
     run = route_capture_job if stage == "capture-routes" else partial(measure_arm, stage)
     serve_runtime_request(lambda r: run(r["spec"], Path(r["base"]), Path(r["output"])))

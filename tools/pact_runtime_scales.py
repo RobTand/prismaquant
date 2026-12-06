@@ -14,7 +14,7 @@ def reduce_groups(groups, device):
             for group, values in groups.items()}
 
 
-def operative_scales(info, physical=None):
+def operative_scales(info, physical=None, *, reduce=reduce_groups):
     from prismaquant.activation_operators import requires_input_global_scale
     if not requires_input_global_scale(info["contract"]):
         return
@@ -22,7 +22,7 @@ def operative_scales(info, physical=None):
         grouped = defaultdict(list)
         for role in info["source_roles"]:
             grouped[role["group"]].append(role["input_global_scale"] if physical is None else physical[role["wire"]])
-        return reduce_groups(grouped, "cpu")
+        return reduce(grouped, "cpu")
     return {"dense": info["input_global_scale"] if physical is None else physical[info["source_module"] + ".wire_bytes"]}
 
 

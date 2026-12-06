@@ -10,20 +10,11 @@ from functools import lru_cache
 from itertools import product
 from operator import or_
 
-from tessera.expert_classes import build_expert_metadata, validate_gate_up_schedule
-from tessera.fragment_geometry import regdirect_stack_resident_bytes, require_routed_stack
 from tessera.fused_frame import frame_bytes
-from tessera.metadata import ACTIVATION_OPERATORS, FP8_T2, NVFP4_T2, TESSERA_NVFP4
-from tessera.resident_pricing import (
-    lut_stack_resident_bytes, routed_fused_table_bytes, routed_window_unit_resident_bytes,
-)
-from tessera.serving_plan import family_for
-from tessera.window_geometry import TILE_ROWS
-from tessera.window_layout import WINDOW_GEMM_RATE_MAX, require_window_rates
 
 from .activation_operators import candidate_format
 from .commingling_receipt import (
-    ComminglingReceipt, FusedAdditiveModel, OperatorScope, RateBracketModel, _routed_library, expert_role_indices, require_pricing_pin,
+    ComminglingReceipt, FusedAdditiveModel, OperatorScope, RateBracketModel, _routed_library, expert_role_indices, expert_projection_name, require_pricing_pin,
 )
 from .fused_tuple_pruner import MeasuredTuplePrice, RoleAlternative, compose_enumerated_domain, compose_factorized_domain
 from .pact_exact_v2 import Number, exact_column
@@ -113,7 +104,7 @@ def _dense_header(groups):
 
 
 def _routed_role_wire(role, table, cell):
-    return frame_bytes([role.rsplit(".", 1)[-1]]) + _blob_size(table, cell)
+    return frame_bytes([expert_projection_name(role)]) + _blob_size(table, cell)
 
 
 @lru_cache(maxsize=4096)
@@ -347,6 +338,8 @@ def expert_profiles(op: OperatorScope, rungs: Sequence[int]) -> tuple[tuple[int,
 
 
 def routed_profiles(family, role_order, columns, rungs):
+    from tessera.expert_classes import validate_gate_up_schedule
+
     matrix = [(rungs[g], rungs[u], rungs[d]) for g,u,d in expert_role_indices(tuple(role_order))]
     if family == "TESSERA_E2M1_K2":
         coverage.require(len(set(matrix)) == 1, "experts disagree on their run tables")
@@ -370,6 +363,13 @@ def _routed_formula(op, profiles, degree):
 
 @lru_cache(maxsize=512)
 def _routed_total(family, contract, library, degree, hidden, intermediate, counts):
+    from tessera.expert_classes import build_expert_metadata
+    from tessera.fragment_geometry import regdirect_stack_resident_bytes, require_routed_stack
+    from tessera.metadata import FP8_T2, TESSERA_NVFP4
+    from tessera.resident_pricing import lut_stack_resident_bytes, routed_window_unit_resident_bytes
+    from tessera.serving_plan import family_for
+    from tessera.window_geometry import TILE_ROWS
+
     profiles = [pair for pair, count in counts for _ in range(count)]
     classes = build_expert_metadata({"w13": [[g,g] for g,_ in profiles], "w2": [[d] for _,d in profiles]})["expert_classes"]
     if contract == FP8_T2:
@@ -398,6 +398,12 @@ def _routed_total(family, contract, library, degree, hidden, intermediate, count
 
 
 def _dense_window_bytes(op, rungs):
+    from tessera.metadata import ACTIVATION_OPERATORS, NVFP4_T2, TESSERA_NVFP4
+    from tessera.resident_pricing import routed_fused_table_bytes
+    from tessera.serving_plan import family_for
+    from tessera.window_geometry import TILE_ROWS
+    from tessera.window_layout import WINDOW_GEMM_RATE_MAX, require_window_rates
+
     spec = get_tessera_family(op.family)
     native = family_for(spec.payload_grid())
     parts = _producer_parts()
@@ -749,7 +755,7 @@ def _compose_routed_lane(menu, models, counts, admitted, blob_bytes, wire_bytes,
                    for key in ("covered_w13_rungs", "covered_w2_rungs"))
     coverage.integer(max_extensions, where="max_extensions", minimum=0)
     coverage.require(len(gates) * len(downs) <= max_extensions, "search_limit: routed profile count exceeds max_extensions")
-    header = sum(frame_bytes([r.rsplit(".", 1)[-1]]) for r in op.role_order)
+    header = sum(frame_bytes([expert_projection_name(r)]) for r in op.role_order)
     menu.verify_wire(set(gates) | set(downs), header, blob_bytes, wire_bytes)
     profiles = tuple(product(gates, downs))
     coverage.require(profiles and counts, "no common routed domain")

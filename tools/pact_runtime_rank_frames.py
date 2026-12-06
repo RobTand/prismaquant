@@ -44,20 +44,9 @@ def _rank_roles(plan, module, units, roles, blobs):
         yield local_roles
 
 
-def catalog_rank_sizes(plan, module, info, records):
-    from itertools import groupby
-    units = {r["tensor"]: unit for r, unit in zip(info["source_roles"], info["member_order"], strict=True)}
-    ranks = [[] for _ in range(plan["tensor_parallel"])]
-    for _, group in groupby(zip(info["roles"], records, strict=True), key=lambda pair: pair[0].get("wire")):
-        roles, blobs = [], []
-        for role, record in group:
-            blob = Path(record["rel_path"]).read_bytes()
-            require(len(blob) == record["blob_bytes"], "catalog blob size differs")
-            roles.append(role | {"cached_blob_sha256": record["blob_sha256"]})
-            blobs.append(blob)
-        for rank, parts in zip(ranks, _rank_roles(plan, module, units, roles, blobs), strict=True):
-            rank.extend(len(blob) for _, _, blob in parts)
-    return ranks
+def producer_role_rank_sizes(plan, module, unit, role, blob):
+    """Capture the bytes of one wire role on each rank during Stage 1 encoding."""
+    return [len(parts[0][2]) for parts in _rank_roles(plan, module, {role["tensor"]: unit}, [role], [blob])]
 
 
 def producer_rank_frames(plan, modules, checkpoint):

@@ -554,6 +554,23 @@ class FusedAdditiveModel:
             total += controls[rung].delta_ticks
         return total
 
+    def verify_controls(self, evidence, scope):
+        """Read absolute single-role measurements from the authenticated fit capture."""
+        rows = check.mapping(evidence, where="dense control evidence").get("dense_controls", [])
+        captures = [row for row in rows if (row["operator"], row["phase"]) == (self.operator, self.phase)]
+        check.require(len(captures) == 1, "missing or duplicate dense control capture")
+        capture, = captures
+        check.require(tuple(capture["role_order"]) == scope.operators[self.operator].role_order
+                      and _launch_pair(capture["lane"]) == self.lane, "dense control role order or lane differs")
+        observed = {}
+        for row in _row_array(capture["observations"], "dense control observations"):
+            q = _rungs(row["rungs"])
+            check.require(q not in observed, "duplicate dense control observation")
+            observed[q] = _tick_integer(row["ticks"])
+        expected = {self.reference_tuple[:i] + (q,) + self.reference_tuple[i+1:]: self.reference_ticks + term.delta_ticks
+                    for i, terms in enumerate(self.role_deltas) for q, term in terms.items()}
+        check.require(observed == expected, "dense control timings differ from measured role rungs")
+
     @classmethod
     def parse(cls, raw, scope, evidence):
         d = _record_fields(cls, raw)
@@ -698,16 +715,22 @@ def _routed_library(lane, contract, *, uniform):
     return libraries.pop()
 
 
+def expert_projection_name(role):
+    leaf = role.rsplit(".", 1)[-1]
+    return {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}.get(leaf, leaf)
+
+
 @lru_cache(maxsize=128)
 def expert_role_indices(role_order):
     projections = ("gate_proj", "up_proj", "down_proj")
     groups = defaultdict(dict)
     for i, role in enumerate(role_order):
         match = re.search(r"(?:^|\.)([0-9]+)\.([^.]+)$", role)
-        check.require(match and match[2] in projections, f"unknown expert projection {role}")
+        projection = expert_projection_name(role)
+        check.require(match and projection in projections, f"unknown expert projection {role}")
         roles = groups[int(match[1])]
-        check.require(match[2] not in roles, f"duplicate projection {role}")
-        roles[match[2]] = i
+        check.require(projection not in roles, f"duplicate projection {role}")
+        roles[projection] = i
     check.require(set(groups) == set(range(len(groups))) and all(set(g) == set(projections) for g in groups.values()),
                      "incomplete expert roster")
     return tuple(tuple(groups[e][p] for p in projections) for e in range(len(groups)))
@@ -1014,9 +1037,13 @@ class ComminglingReceipt:
         ticks_per_ms = _positive_coordinate(d["ticks_per_ms"], "ticks_per_ms")
         evidence = {}
         census = None
+        control_sources = {row["evidence"] for row in d["fused_models"] if row["kind"] == "lane_additive_fused_v1"}
+        measurements = {}
         for name, spec in check.mapping(d["evidence"], where="evidence").items():
             check.string(name, where="evidence name")
             evidence[name], raw = EvidenceRef.read(spec, directory, evidence_root=evidence_root)
+            if name in control_sources:
+                measurements[name] = exact_receipt_json(raw)
             if name == "resident_tensors" and d["inventory_basis"] == "resident_tensors":
                 census = exact_receipt_json(raw)
         check.require(evidence, "receipt requires evidence")
@@ -1033,6 +1060,9 @@ class ComminglingReceipt:
             captured = _resident_inventory(observed, scope, "resident_tensors", evidence)
             check.require(set(inventory) == set(captured), "resident_tensors backing mismatch")
         models = parse_timing_models(d["fused_models"], scope, evidence)
+        for model in models:
+            if isinstance(model, FusedAdditiveModel):
+                model.verify_controls(measurements[model.evidence], scope)
         return cls(d["schema"], scope, ticks_per_ms, evidence, _latency_rows(SiteRow, d["site_rows"], scope, evidence),
                    _latency_rows(BoundaryRow, d["boundary_rows"], scope, evidence, models),
                    _latency_rows(CheckpointRow, d["checkpoint_rows"], scope, evidence), models, d["inventory_basis"],

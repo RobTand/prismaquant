@@ -245,6 +245,37 @@ def pinned_campaign_contract(raw):
     return campaign_json(raw)
 
 
+def cell_attests_launch(table, scope, op, pair, platform, m, image, *, rung=None):
+    from .lane_eligibility import (
+        ServingContext, cell_evidence_admits, cell_matches_serving_context, cell_rung_launches,
+    )
+
+    regime = "decode" if m == 1 else "batch"
+    if rung is None:
+        rung, = set(op.reference_rungs)
+    context = ServingContext(platform=platform, structure=op.structure, residency=scope.tessera_serve_mode,
+                             runtime_image=image, execution_mode=scope.execution_mode,
+                             activation_contract=op.activation_contract)
+    symbol, decoder = pair
+    # The modular MoE census appends one backend suffix to the published symbol.
+    base, _, suffix = symbol.partition(":")
+    alias = (base, decoder) if (op.structure == "routed_moe" and base == "vllm.fused_moe.modular_kernel"
+                                and ":" not in suffix) else pair
+    for cell in table.cells:
+        if (cell.qualification != "device_qualified" or cell.requires_plugin != "tessera"
+                or cell.family != op.family or cell.regime != regime or cell.predicates
+                or not cell.covers_rate(rung)):
+            continue
+        if (not cell_matches_serving_context(cell, context,
+                                            serving_source_sha256=scope.serving_source_sha256)
+                or not cell_evidence_admits(cell)[0]):
+            continue
+        admits, _, launches = cell_rung_launches(cell, rung, table.lanes)
+        if admits and (pair in launches or alias in launches):
+            return True
+    return False
+
+
 def serving_cell_code(cells):
     from .lane_eligibility import parse_runtime_code
 

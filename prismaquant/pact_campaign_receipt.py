@@ -345,6 +345,10 @@ def assemble_stage2(spec, base, output):
         return [tuple(map(mean,zip(*values,strict=True))) for values in zip(*cases,strict=True)]
     boundary_rows = [dict(phase=ph,edge=edge,left=left,right=right,observation=dict(**paired_observation(pooled(v)),
                      evidence="protocol",aa_evidence="protocol")) for (ph,edge,left,right),v in boundaries.items()]
+    if parsed.tensor_parallel > 1 and spec.get("fused_models"):
+        catalog = campaign_json(copy("producer_catalog", spec["catalog"]))
+        require(catalog["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"],
+                "producer catalog belongs to a different plan")
     models = spec.get("fused_models", [])
     require(isinstance(models, list) and (models or not parsed.required_fused_strata), "missing fused timing models")
     for key, ref in spec.get("fused_evidence", {}).items():

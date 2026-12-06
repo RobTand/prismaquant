@@ -451,6 +451,18 @@ def build_campaign_plan(spec, base, output):
         total_unique_params=unique_params, unquantizable_unique_params=unique_params - quantizable_params)))
 
 
+def _qkvz_sources(plan, module, members, native):
+    prefix = module.removesuffix("in_proj_qkvz")
+    owners = [prefix + leaf for leaf in ("in_proj_qkv", "in_proj_z")]
+    expected_native = plan.get("producer_modules", {}).get(module, module)
+    require(native == expected_native and native.replace("model.language_model.", "model.", 1) == module
+            and list(members) == owners, f"{module}: invalid QKVZ owners")
+    source = native.removesuffix("in_proj_qkvz")
+    keys = [source + leaf + ".weight" for leaf in ("in_proj_qkv", "in_proj_z")]
+    require([plan["source_keys"].get(m) for m in members] == keys, f"{module}: invalid QKVZ source binding")
+    return [(keys[0], role) for role in ("q", "k", "v")] + [(keys[1], "z")]
+
+
 def export_plan(spec, base, output):
     """Expand one solver assignment to the complete producer plan in checkpoint names."""
     inputs = read_pin(base, spec["plan_inputs"])
@@ -460,8 +472,19 @@ def export_plan(spec, base, output):
     entries = dict(inputs["passthrough"], **inputs["fixed_entries"])
     expected = {unit for block in topology["blocks"] for unit in block["members"]}
     require(assignment.keys() == expected, "export assignment differs from planned members")
-    for block in topology["blocks"]:
+    for index, block in enumerate(topology["blocks"]):
         members = block["members"]
+        module = block["module"]
+        if module.rsplit(".", 1)[-1] == "in_proj_qkvz":
+            native = inputs.get("producer_modules", {}).get(module, module)
+            _qkvz_sources(inputs, module, members, native)
+            specs = inputs.get("mixed_specs", {})
+            for key in (module, str(index)):
+                rows = specs.get(key, [])
+                for row in rows if isinstance(rows, list) else [rows]:
+                    if row["kind"] == "dense_mixed":
+                        require(row.get("member_wire_roles") == [["q", "k", "v"], ["z"]]
+                                and row.get("role_names") == list("qkvz"), f"{module}: invalid QKVZ slices")
         choices = {unit: assignment[unit] for unit in members}
         formats = set(choices.values())
         require(formats <= {fmt for _, fmt in block["candidate_formats"]},
@@ -598,6 +621,10 @@ def deployed(plan, topo, manifest):
             module = by_source.get(native, native)
         else:
             module = by_roster[tuple(grouped)]
+        if module.rsplit(".", 1)[-1] == "in_proj_qkvz" or native.rsplit(".", 1)[-1] == "in_proj_qkvz":
+            require(module.endswith("in_proj_qkvz"), "unexpected QKVZ producer module")
+            slices = _qkvz_sources(plan, module, grouped, native)
+            require([(r["tensor"], r["role"]) for r in info["roles"]] == slices, f"{module}: invalid QKVZ slices")
         require(module not in modules, "ambiguous producer module")
         formats, contract = manifest_role_formats(info)
         selected = dict(zip(roles, formats, strict=True))

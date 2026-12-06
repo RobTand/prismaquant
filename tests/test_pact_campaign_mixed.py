@@ -22,8 +22,17 @@ from tests.tessera_producer_process import run_producer_script
 
 def test_campaign_metadata_imports(tmp_path):
     run_producer_script(tmp_path, """
+import sys
+class Wave2C:
+    def find_spec(self, name, *args):
+        if name in {"tessera.fragment_geometry", "tessera.expert_classes", "tessera.resident_pricing",
+                    "tessera.window_geometry", "tessera.window_layout", "prismaquant.pact_v2_mixed_domain"}:
+            raise AssertionError("uniform pricing imported a mixed-rate dependency: " + name)
+sys.meta_path.insert(0, Wave2C())
+
 from prismaquant import pact_campaign_prices, pact_campaign_plan, pact_campaign_report, pact_campaign_receipt
 from tools import pact_runtime_prices
+assert "prismaquant.pact_v2_mixed_domain" not in sys.modules
 assert pact_campaign_plan.format_entry("TESSERA_E2M1_K2_R1024") == {"grid":"E2M1x2","q256":1024}
 assert pact_campaign_plan.manifest_format(dict(family="TESSERA_BF16", roles=[dict(q256=3584)]))[0].endswith("_R3584")
 """)
@@ -96,6 +105,39 @@ def test_dense_export_refuses_other_family_or_activation(tmp_path, second):
         do_export(tmp_path, "qkv", {"q": FP8 + "_R512", "k": second}, routed=False)
 
 
+@pytest.mark.parametrize("change", ["reversed", "source", "extra", "roles"])
+def test_qkvz_refuses_foreign_owners_and_slices(tmp_path, change):
+    from tests.pact_v2_fixtures import QKVZ, QKVZ_UNITS
+    qkv, z = QKVZ_UNITS
+    source = {m: m+".weight" for m in QKVZ_UNITS}
+    members = list(QKVZ_UNITS)
+    groups = [["q","k","v"],["z"]]
+    if change == "reversed":
+        members.reverse()
+    if change == "source":
+        source[qkv], source[z] = source[z], source[qkv]
+    if change == "extra":
+        members.append(QKVZ+".unexpected")
+        source[members[-1]] = members[-1]+".weight"
+        groups.append(["extra"])
+    if change == "roles":
+        groups = [["q","k","z"],["v"]]
+    fmt = BF+"_R1024"
+    topology = dict(blocks=[dict(module=QKVZ, members=members, candidate_formats=[[fmt,fmt]])],fixed_wire_manifest={})
+    def put(name, doc):
+        return write(tmp_path, name, codec.encoded(doc))
+    topo = put("topo", topology)
+    plan = dict(topology_sha256=topo["sha256"], source_keys=source, fixed_entries={}, fixed_members={},
+                passthrough={}, stacks={}, expert_units={}, format_entries={fmt:format_entry(fmt)}, shared_files={},
+                mixed_specs={QKVZ:dict(kind="dense_mixed",role_names=sum(groups,[]),member_wire_roles=groups)})
+    with pytest.raises(ValueError, match="QKVZ"):
+        export_plan(dict(plan_inputs=put("plan",plan), topology=topo, assignment=put("mapping",dict.fromkeys(members,fmt))),
+                    tmp_path, tmp_path)
+    roles = [dict(tensor=source[m],role=r) for m,group in zip(members,groups,strict=True) for r in group]
+    with pytest.raises(ValueError, match="QKVZ"):
+        deployed(plan, topology, {"modules":{QKVZ:dict(roles=roles)}})
+
+
 def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch):
     from dataclasses import replace
     from safetensors.torch import save
@@ -110,6 +152,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
     from prismaquant.pact_campaign_report import file_ref as file_pin
     from tests.pact_mixed_fixtures import controls
+    from tests.pact_v2_fixtures import dense_control_capture
     from tessera.serving.dispatch_spec import routed_class_launch_pair
 
     def put(name, value):
@@ -176,7 +219,8 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                 for role, height in pieces[u]:
                     blob = (role.encode() + bytes(q//128))
                     digest = bytes_sha256hex(blob)
-                    records.append(dict(blob_bytes=len(blob), blob_sha256=digest, source_wire_sha256=digest))
+                    records.append(dict(blob_bytes=len(blob), blob_sha256=digest, source_wire_sha256=digest,
+                                        rel_path=write(tmp_path, f"blobs/{u}-{role}-{q}", blob)["path"]))
                     rows.append(dict(role=role, rows=height, cols=256, q256=q, tensor=units[u], row_offset=offset,
                                      source_rows=shapes[u][0], padding_rows=0, cached_blob_sha256=digest, blob_bytes=len(blob)))
                     offset += height
@@ -246,7 +290,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                       placement=dict(layout="uniform"), isolated_stream_prime_cycles=2000, backings=backings,
                       resident_cuda_bytes=sum(v["byte_count"] for v in backings), launch_records={D:launches},
                       wire_container_bytes={m: v["container_bytes"] for m,v in manifest["modules"].items()},
-                      runtime=dict(**QWEN4_CODE, packages={}, tp=1, flags={}, execution_mode="eager", decode_once="0",
+                      runtime=dict(**QWEN4_CODE, packages={}, tp=1, flags={"engine_options":'{"dtype":"bfloat16"}'}, execution_mode="eager", decode_once="0",
                                    contract_sha256=installed_runtime_snapshot().sha256, image_digest=QWEN4_IMAGE.split("@")[1]))
         census_ref = put("census-"+arm, census)
         draw = dict(isolated=times, left={m:times[m] for m in modules[:-1]}, right={m:times[m] for m in modules[1:]},
@@ -272,13 +316,34 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     stage2 = dict(**tokens, capture_image=QWEN4_IMAGE, route_capture=capture, routing_traces=route, arms=arms, plan_inputs=inputs, topology=topology, source_files=weights,
                   scope=dict(checkpoint_kind="operator_fixture"), image=QWEN4_IMAGE)
     out = tmp_path/"stage2"
-    assemble_stage2(stage2 | dict(fused_models=models, required_fused_strata=["corner"],
-                    fused_evidence={"trials":put("fit-controls", models)}), tmp_path, out)
+    captured_controls = dense_control_capture(fmt(1024)+"/"+QKVZ, D, lane, QKVZ_UNITS,
+        [([1024,1024],10_000_000), ([1088,1024],11_000_000), ([1024,1088],12_000_000)])
+    fit = dict(required_fused_strata=["corner"], fused_evidence={"trials":put("fit-controls", captured_controls)})
+    assemble_stage2(stage2 | fit | dict(fused_models=models), tmp_path, out)
+    swapped = models[0] | {"role_deltas": models[0]["role_deltas"][::-1]}
+    with pytest.raises(ValueError, match="dense control timings differ"):
+        assemble_stage2(stage2 | fit | dict(fused_models=[swapped,*models[1:]]), tmp_path, tmp_path/"swapped-controls")
     for name, extra in (("legacy", {}), ("explicit", {"fused_models":[], "required_fused_strata":[]})):
         assemble_stage2(stage2 | extra, tmp_path, tmp_path/name)
     assert (tmp_path/"legacy/commingling_penalties.json").read_bytes() == (tmp_path/"explicit/commingling_penalties.json").read_bytes()
     rec = read_pin(out, codec_json(out/"receipt.pin.json"))
     receipt_ref = dict(codec_json(out/"receipt.pin.json"), path=str(out/"commingling_penalties.json"))
+    from prismaquant.pact_campaign_io import campaign_json
+    from tools.pact_runtime_measure import capture_price_checks
+    from prismaquant.pact_campaign_prices import captured_price_check
+    bootstrap = read_pin(tmp_path, arms["lo"]["census"][0])
+    head_key = fmt(1024)+"/"+head
+    measured = bootstrap | {"operators":{head_key:bootstrap["operators"][head_key]}}
+    record = measured["launch_records"][D][head] | {"kind":"dense"}
+    measured["launch_records"] = {D:{head:record}}
+    snapshot = installed_runtime_snapshot()
+    checks = capture_price_checks(campaign_json(snapshot.raw), measured,
+                                  {head:{"roles":role_rows[head,1024]}}, plan, QWEN4_IMAGE)
+    sealed_scope = ComminglingScope.parse(rec["scope"])
+    assert captured_price_check(checks,snapshot.eligibility,sealed_scope,head_key,D,1024,record,QWEN4_IMAGE,1)["agreement"]["agrees"]
+    checks[head_key][D][fmt(2560)] = checks[head_key][D][fmt(1024)]
+    with pytest.raises(ValueError,match="qualified launch"):
+        captured_price_check(checks,snapshot.eligibility,sealed_scope,head_key,D,2560,record,QWEN4_IMAGE,1)
     request = dict(plan_inputs=inputs, topology=topology, receipt=receipt_ref, scope=put("scope", rec["scope"]),
         catalog=put("catalog", {"catalog":catalog}), trial_evidence="trace", platform_tier="blackwell",
         sensitivity=[put("b2", dict(per_unit=b2, plan_inputs_sha256=inputs["sha256"], weights_sha256=shard["sha256"],
@@ -290,6 +355,12 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     def capture_contract(*args, **kwargs):
         return dict(agreement={"agrees":True}, problems=[], platform="sm_121")
     assemble_prices(request, tmp_path, prices_dir, capture_contract, lambda info: None)
+    from copy import deepcopy
+    changed = deepcopy(catalog)
+    changed[fmt(2560)][head][0]["blob_bytes"] += 1000
+    with pytest.raises(ValueError, match="producer blob size or digest"):
+        assemble_prices(request | {"catalog":put("wrong-size", {"catalog":changed})}, tmp_path, tmp_path/"refused-price",
+                        capture_contract, lambda info: None)
     prices = codec_json(prices_dir/"prices.json")
     case = dict(workload=asdict(prefill_workload(2)), caps=asdict(WorkloadCaps(None,None,None,None)),
                 balanced_selection={}, objective="workload_ms")
@@ -367,26 +438,33 @@ def test_routed_campaign_uses_projected_frames(tmp_path, family, granularity, mu
     from prismaquant.pact_v2_schedule_builder import build_physical_schedule
     from tests.pact_mixed_fixtures import routed_catalog_and_times
 
-    receipt, _, (use,), losses, blobs, resident = routed_case(tmp_path, family, 2, multi)
+    lfm = granularity == "expert_strata"
+    receipt, _, (use,), losses, blobs, resident = routed_case(tmp_path, family, 2, multi, lfm=lfm)
     module = use.module
     op = receipt.scope.operators[use.operator]
     fmts = [op.candidate(q) for q in (768,1024)]
     block = BlockTopology(0,module,module,use.members,"input",module,candidate_formats=tuple(zip(("768","1024"),fmts)))
     wire, times = routed_catalog_and_times(receipt, [use], blobs)
+    if lfm:
+        wire = {(module,fmt):sum(len(pack_fused([(role,256,bytes(blobs[m,fmt]))]))
+                                for m,role in zip(use.members,("gate_proj","up_proj","down_proj")*2,strict=True))
+                for fmt in fmts}
     roles, catalog, costs = [], {}, {}
     for m in use.members:
         _, expert, projection = m.rsplit(".",2)
-        roles.append(dict(role=projection, expert=int(expert), group="w2" if projection == "down_proj" else "w13",
+        canonical = {"w1":"gate_proj", "w3":"up_proj", "w2":"down_proj"}.get(projection, projection)
+        roles.append(dict(role=canonical, expert=int(expert), group="w2" if canonical == "down_proj" else "w13",
                           tensor=m+".weight", rows=256, cols=256))
         for fmt in fmts:
             blob = bytes(blobs[m,fmt])
             sha = bytes_sha256hex(blob)
-            catalog.setdefault(fmt,{})[m] = dict(blob_bytes=len(blob), blob_sha256=sha, source_wire_sha256=sha)
+            catalog.setdefault(fmt,{})[m] = dict(blob_bytes=len(blob), blob_sha256=sha, source_wire_sha256=sha,
+                                                  rel_path=write(tmp_path, f"{m}-{fmt}.wire", blob)["path"])
             costs.setdefault(m,{})[fmt] = dict(wire_sha256=sha, shape=[256,256])
     requested = RoutedMixedSpec(granularity)
     parts = {}
     anchors, cells, headers = wire_cells(module, dict(roles=roles, source_layout="unpacked_per_expert"),
-        block, [requested], catalog, costs, wire, parts)
+        block, [requested], catalog, costs, wire, parts, directory=tmp_path)
     priced = build_physical_schedule(ModelTopology((anchors,),()), receipt, losses, wire, times, mixed_specs={0:requested},
                                      role_blob_bytes=parts, byte_scope="frames")
     option = next(BlockOption.from_json(o) for o in priced.schedule["blocks"][0] if o["time_source"] == "routed_class_additive_v1")
@@ -404,7 +482,7 @@ def test_routed_campaign_uses_projected_frames(tmp_path, family, granularity, mu
         slot = storage_order.index(r["expert"])
         blob = bytes(blobs[m,op.candidate(q)])
         served_roles.append(r | dict(q256=q, cached_blob_sha256=bytes_sha256hex(blob), storage_expert=slot,
-            blob_bytes=len(pack_fused([(r["role"],256,blob)])), wire=f"{module}.{slot}.{r['role']}.wire"))
+            blob_bytes=len(pack_fused([(r["role"],256,blob)])), wire=f"{module}.{slot}.{m.rsplit('.',1)[-1]}.wire"))
     native = {BF:"TESSERA_BF16",FP8:"TESSERA_FP8",FP4:"TESSERA_NVFP4"}[family]
     manifest = dict(modules={module:dict(family=native, activation_contract=op.activation_contract, roles=served_roles,
         source_layout=entry["source_layout"], container_bytes=sum(r["blob_bytes"] for r in served_roles))})
@@ -518,16 +596,15 @@ def test_mixed_tp_catalog_cuts_match_mounted_rank_frames(tmp_path):
     from tessera.export import encode_linear_planes
     from tessera.fused_frame import frame_bytes
     from prismaquant.tessera_formats import get_tessera_family
-    from tools.pact_runtime_rank_frames import catalog_rank_sizes, producer_rank_frames
+    from tools.pact_runtime_rank_frames import producer_role_rank_sizes, producer_rank_frames
 
     weights = torch.randn(2, 32, 256, generator=torch.Generator().manual_seed(5877))
     grid = get_tessera_family(BF).payload_grid()
-    roles, catalog, payload = [], [], []
+    roles, payload = [], []
     for name, q, weight in zip(("q","k"), (1024,1280), weights, strict=True):
         blob = encode_linear_planes(weight, grid=grid, q256=q, name=name, scale_refit=1)[0].blob
         ref = write(tmp_path, name+".tessera", blob)
         roles.append(dict(tensor=name, role=name, rows=32, cols=256, cached_blob_sha256=ref["sha256"]))
-        catalog.append(dict(blob_bytes=len(blob), blob_sha256=ref["sha256"], rel_path=str(tmp_path/ref["path"])))
         payload.append((name,32,blob))
     key = "linear.wire_bytes"
     save_file({key:torch.frombuffer(bytearray(pack_fused(payload)),dtype=torch.uint8)}, tmp_path/"model.safetensors")
@@ -535,8 +612,89 @@ def test_mixed_tp_catalog_cuts_match_mounted_rank_frames(tmp_path):
     plan = dict(tensor_parallel=2, rank_shapes={"q":[16,256],"k":[16,256]})
     info = dict(source_roles=roles, member_order=["q","k"], source_module="linear", roles=roles)
     frames = producer_rank_frames(plan, {"linear":info}, tmp_path)
-    cuts = catalog_rank_sizes(plan,"linear",info,catalog)
+    cuts = list(zip(*(producer_role_rank_sizes(plan,"linear",r["tensor"],r,blob)
+                      for r, (_, _, blob) in zip(roles, payload, strict=True)), strict=True))
     assert [sum(parts)+frame_bytes(("q","k")) for parts in cuts] == [r["linear"][key]["bytes"] for r in frames]
     assert frames[0]["linear"][key]["roles"] != frames[1]["linear"][key]["roles"]
     with pytest.raises(ValueError, match="producer frame blob differs"):
-        catalog_rank_sizes(plan,"linear",info,[catalog[0] | {"blob_sha256":"0"*64},catalog[1]])
+        producer_role_rank_sizes(plan,"linear","q",roles[0] | {"cached_blob_sha256":"0"*64},payload[0][2])
+
+
+def test_tp_report_rejects_repriced_cuts_with_fixed_catalog_and_receipt(tmp_path):
+    from copy import deepcopy
+    from prismaquant.pact_campaign_mixed import modeled_frame, wire_cells
+    from prismaquant.pact_campaign_report import _stage3_inputs
+    from prismaquant.pact_v2_block import BlockOption
+    from prismaquant.pact_v2_mixed_domain import DenseMixedSpec
+    from prismaquant.pact_v2_schedule_builder import build_physical_schedule
+    from tests.pact_mixed_fixtures import dense_case, dense_catalog, dense_times, seal
+
+    def put(name, document):
+        return write(tmp_path, name, codec.encoded(document))
+
+    raw, uses, losses, blobs = dense_case(tmp_path)
+    use, = uses
+    module, units = use.module, use.members
+    scope = raw["scope"]
+    scope.update(tensor_parallel=2, rank_ownership=["rank0","rank1"])
+    scope["operators"].update({"rank1/"+k:op | {"rank":1} for k,op in scope["operators"].items()})
+    raw["resident_inventory"] += [row | {"rank":1, "owners":[o | {"operator":"rank1/"+o["operator"]} for o in row["owners"]]}
+                                  for row in raw["resident_inventory"]]
+    model, = raw["fused_models"]
+    raw["fused_models"].append(model | {"operator":"rank1/"+model["operator"]})
+    ref = raw["evidence"]["controls"]
+    capture, = read_pin(tmp_path,ref)["dense_controls"]
+    raw["evidence"]["controls"] = put("rank-controls", {"dense_controls":[capture,capture | {"operator":"rank1/"+model["operator"]}]})
+    fmts = list(losses[units[0]])
+    block = BlockTopology(0,module,module,units,"input",module,candidate_formats=tuple((f,f) for f in fmts))
+    topo = ModelTopology((block,),(),fixed_resident=(0,0))
+    topology = put("topology",asdict(topo))
+    src = {m:m+".weight" for m in units}
+    plan = put("plan", dict(topology_sha256=topology["sha256"],source_keys=src,expert_units={},fixed_members={}))
+    scope["profile_sha256"] = plan["sha256"]
+    catalog, combined = {}, {}
+    for (unit,fmt), size in blobs.items():
+        artifact = write(tmp_path, f"{unit}-{fmt}.wire",bytes(size))
+        sha = artifact["sha256"]
+        catalog.setdefault(fmt,{})[unit] = dict(rel_path=artifact["path"],source_wire_sha256=sha,blob_sha256=sha,
+                                                blob_bytes=size,rank_blob_bytes=[9,10])
+        combined.setdefault(unit,{})[fmt] = dict(b2=losses[unit][fmt],wire_sha256=sha,shape=[256,256])
+    info = dict(family="TESSERA_BF16",roles=[dict(tensor=src[m],role=m,rows=256,cols=256,q256=1024,
+                cached_blob_sha256=catalog[fmts[0]][m]["blob_sha256"]) for m in units])
+    raw["evidence"]["manifest/bootstrap"] = put("manifest",dict(modules={module:info}))
+    raw["evidence"]["producer_catalog"] = put("catalog",dict(catalog=catalog,plan_inputs=plan))
+    receipt, ref = seal(tmp_path,raw)
+    times = dense_times(uses)
+    times.update({(phase,"rank1/"+key):value for (phase,key),value in times.items()})
+    built = build_physical_schedule(topo,receipt,losses,dense_catalog(uses,blobs),times,byte_scope="frames",
+                                    mixed_specs={0:DenseMixedSpec(units)},role_blob_bytes=blobs)
+    schedule = write(tmp_path,"schedule",built.raw_bytes)
+    inputs = dict(scope=put("scope",scope),receipt=dict(path=str(ref.path),sha256=ref.sha256),
+                  catalog=raw["evidence"]["producer_catalog"],topology=topology,plan_inputs=plan)
+    _, cells, headers = wire_cells(module,info,block,(),catalog,combined,{},{},degree=2,directory=tmp_path)
+    prices = dict(inputs=inputs,input_directory=str(tmp_path),scope_digest=receipt.scope_digest,schedule=schedule,
+                  stock=[],fixed_frames={},members={module:list(units)},quantizable_params=131072,frames={},rank_wire_bytes={})
+    for row in built.schedule["blocks"][0]:
+        if row["time_source"] == "isolated":
+            continue
+        option = BlockOption.from_json(row)
+        key = frame_key(module,units,option.assignment)
+        frame, local = modeled_frame(option,units,cells,headers,module,2)
+        prices["frames"][key] = frame | dict(reference_operators=[u.operator for u in option.operators],
+                                            resident_by_rank=option.resident_bytes)
+        prices["rank_wire_bytes"][key] = dict(zip(("0","1"),local,strict=True))
+    assert prices["rank_wire_bytes"][key] == {"0":62,"1":64}
+    def replay():
+        _stage3_inputs(prices,tmp_path,ref.read_json(),combined,inputs | {"schedule":schedule})
+    replay()
+    forged = deepcopy(catalog)
+    for group in forged.values():
+        for role in group.values():
+            role["rank_blob_bytes"][0] += 777
+    prices["producer_rank_cuts"] = put("changed-cuts",forged)
+    prices["rank_wire_bytes"][key]["0"] = 1616
+    with pytest.raises(ValueError,match="modeled price differs"):
+        replay()
+    prices["inputs"] = inputs | {"catalog":put("changed-catalog",dict(catalog=forged,plan_inputs=plan))}
+    with pytest.raises(ValueError,match="catalog differs from Stage 2"):
+        replay()

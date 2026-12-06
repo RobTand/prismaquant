@@ -25,7 +25,10 @@ from .pact_v2_binder import (
     BlockOption, Number, OperatorUse, PinnedFile, _Inventory, _bind_option, _check_site_bindings, exact_column, parse_tessera_format_name,
 )
 
-from .pact_v2_mixed_domain import MixedSpec, compose_spec_menus, mixed_spec_from_json
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .pact_v2_mixed_domain import MixedSpec
 
 check = Contract(prefix="PACT builder: ")
 
@@ -365,6 +368,7 @@ def build_physical_schedule(
         specs = requested if isinstance(requested, (list, tuple)) else (requested,)
         check.require(specs, "empty mixed specs")
         for spec in specs:
+            from .pact_v2_mixed_domain import compose_spec_menus
             composed = compose_spec_menus(spec, receipt, block.module, block.members, block.input_alias,
                                           b2_losses, wire_bytes, role_blob_bytes, isolated_phase_ms)
             for menu in composed:
@@ -574,6 +578,7 @@ def main(argv=None):
                                              expected_scope=check.mapping(spec.pop("expected_scope"), where="expected_scope"))
         topology = ModelTopology.from_json(spec.pop("topology"))
         if spec.get("mixed_specs") is not None:
+            from .pact_v2_mixed_domain import mixed_spec_from_json
             mixed = {}
             for key, value in check.mapping(spec["mixed_specs"], where="mixed_specs").items():
                 index = int(key)
