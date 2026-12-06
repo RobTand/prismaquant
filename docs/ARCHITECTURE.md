@@ -26236,9 +26236,9 @@ Planning refuses protected or writable wire paths and launcher arguments that ex
 It writes results under `work_dir/b2-bundles`.
 The worker loads the teacher once. Each resident wave uses one forward pass per fit sequence and one backward pass per probe.
 Before decoding, it checks all waves against the CPU cap, device envelope and physical host floor.
-For equal render sizes, it decodes the format with the largest workspace first. It verifies fixed wires once and releases their renders before scoring.
+It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.
 If the full menu fits, the worker scores it in one wave.
-Otherwise it partitions shard-format pairs into the fewest waves for the decode order.
+Otherwise it partitions shard-format pairs into the fewest waves that fit.
 Between waves, it returns retired CUDA allocations to the host. Each wave uses the same taps, draws and probe seeds.
 The scoring budget includes Fisher buffers, input rows, tapped outputs, cotangents and saved activations from the first tap to the head.
 Stage 1 scores large projections in output-row tiles. It reuses each activation delta across formats and skips the BF16 activation product.

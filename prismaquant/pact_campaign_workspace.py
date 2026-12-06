@@ -1,5 +1,6 @@
 """Plan resident Stage 1 waves against the capture guard's CPU, CUDA and host limits."""
 from collections import defaultdict
+from functools import cache
 from typing import NamedTuple
 
 from .memory_management import reserve_allocation
@@ -13,11 +14,11 @@ class Stage1Space(NamedTuple):
     decode: int = 0
     score: int = 0
 
-    def check(self, callback, resident=0, score=0):
+    def check(self, callback):
         decode = reserve_allocation(callback, "Stage 1 wire decode", cpu_bytes=self.host,
-                                    device_bytes=resident + self.renders + self.decode)
+                                    device_bytes=self.renders + self.decode)
         return decode and (not self.score or reserve_allocation(callback, "Stage 1 scoring workspace",
-                               device_bytes=resident + self.renders + max(self.score, score)))
+                               device_bytes=self.renders + self.score))
 
 
 def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True):
@@ -64,51 +65,68 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
 def stage1_waves(spaces, guard):
     """Try one wave first. Find the fewest bins if the full roster exceeds a limit."""
     fits = guard.reservation_probe()
-    # Pack large renders first. For equal renders, retire the largest scratch first.
-    ordered = sorted(spaces, key=lambda k: (spaces[k].renders, spaces[k].host + spaces[k].decode, spaces[k].decode, spaces[k].score), reverse=True)
-    bins, usage = [], []
-    for key in ordered:
-        item = spaces[key]
-        for i, (resident, score) in enumerate(usage):
-            if item.check(fits, resident, score):
-                usage[i] = resident + item.renders, max(score, item.score)
-                bins[i].append(key)
-                break
-        else:
-            if not item.check(fits):
-                item.check(guard.check)  # Publish the live guard's indivisible refusal.
-            bins.append([key])
-            usage.append((item.renders, item.score))
-
-    # All items fit one wave exactly when first-fit opens only one bin.
-    # Volume and the cheapest scoring workspace bound the number from below.
     total = sum(item.renders for item in spaces.values())
-    floor = min(item.score for item in spaces.values())
-    for count in range(2, len(bins)):
-        if not reserve_allocation(fits, "Stage 1 scoring workspace", device_bytes=(total + count - 1) // count + floor):
-            continue
-        # Place identical requests together and skip interchangeable bin states.
-        groups = defaultdict(list)
-        for key in ordered:
-            groups[spaces[key]].append(key)
-        groups = list(groups.items())
+    upper = total + max(max(s.score, s.decode) for s in spaces.values())
+
+    @cache
+    def capacity(host):
+        """Largest simultaneous device request after charging these CPU bytes."""
+        low, high = -1, upper
+        while low < high:
+            mid = (low + high + 1) // 2
+            if reserve_allocation(fits, "Stage 1 wave planning", cpu_bytes=host, device_bytes=mid):
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
+    max_payload = capacity(0) - min(s.score for s in spaces.values())
+    groups = defaultdict(list)
+    for key, item in spaces.items():
+        # For a decode to fit, cumulative render bytes must finish by this
+        # limit. Earliest limit first is feasible whenever any order is.
+        deadline = min(max_payload, capacity(item.host) - item.decode)
+        score_limit = capacity(0) - item.score
+        if item.renders > min(deadline, score_limit):
+            item.check(guard.check)  # Publish the live guard's indivisible refusal.
+            return stage1_waves(spaces, guard)  # A reclaimer made room. Read it again.
+        groups[item.renders, deadline, score_limit].append(key)
+    groups = sorted(groups.items(), key=lambda pair: (pair[0][1], -pair[0][0], pair[0][2]))
+    bins, loads = [], []
+    for (size, deadline, limit), keys in groups:
+        for key in keys:
+            for i, (resident, ceiling) in enumerate(loads):
+                if resident + size <= min(ceiling, limit, deadline):
+                    loads[i] = resident + size, min(ceiling, limit)
+                    bins[i].append(key)
+                    break
+            else:
+                bins.append([key])
+                loads.append((size, limit))
+
+    # Volume proves optimality when first-fit reaches the lower bound.
+    # Otherwise search smaller bin counts, grouping equal requests and bin states.
+    for count in range(max(2, (total + max_payload - 1) // max_payload), len(bins)):
         trial = [[] for _ in range(count)]
-        loads = [(0, 0)] * count
+        loads = [(0, max_payload)] * count
 
         def place(group, remaining, start):
-            item, keys = groups[group]
+            (size, deadline, limit), keys = groups[group]
+            if sum(ceiling for _, ceiling in loads) < total:
+                return False
+            if sum(max(0, min(ceiling, limit, deadline) - resident) // size
+                   for resident, ceiling in loads[start:]) < remaining:
+                return False
             visited = set()
             for i in range(start, count):
                 prior = loads[i]
                 if prior in visited:
                     continue
                 visited.add(prior)
-                resident, score = prior
-                for n in range(remaining, 0, -1):
-                    batch = item._replace(renders=n * item.renders)
-                    if not batch.check(fits, resident, score):
-                        continue
-                    loads[i] = resident + batch.renders, max(score, item.score)
+                resident, ceiling = prior
+                room = min(ceiling, limit, deadline) - resident
+                for n in range(min(remaining, room // size), 0, -1):
+                    loads[i] = resident + n * size, min(ceiling, limit)
                     trial[i].extend(keys[remaining - n:remaining])
                     if n == remaining:
                         if group + 1 == len(groups) or place(group + 1, len(groups[group + 1][1]), 0):

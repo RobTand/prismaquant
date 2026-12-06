@@ -3643,7 +3643,7 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
         workspace.check(looser_guard.check)
 
 
-@pytest.mark.parametrize("layers, count", [(0, 1), (1, 2), (2, 4), (3, 5)])
+@pytest.mark.parametrize("layers, count", [(0, 1), (1, 2), (2, 4), (3, 6)])
 def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers, count):
     from prismaquant import memory_management as memory
     from prismaquant.pact_campaign_probe import _stage1_graph_bytes
@@ -3724,6 +3724,10 @@ def test_stage1_packs_the_minimum_number_of_waves():
     spaces = dict(enumerate(Stage1Space(size, score=1) for size in (6, 5, 3, 2, 2, 2)))
     waves = stage1_waves(spaces, guard)
     assert sorted(sorted(spaces[key].renders for key in wave) for wave in waves) == [[2, 2, 6], [2, 3, 5]]
+
+    # The small decode needs all the scratch. The large render fits after it.
+    spaces = {"large": Stage1Space(7, score=1), "small": Stage1Space(2, decode=9, score=1)}
+    assert stage1_waves(spaces, guard) == [["small", "large"]]
 
 
 @pytest.mark.parametrize("family,rate", [(BF,3584), (FP8,1088), (FP4,896)])
