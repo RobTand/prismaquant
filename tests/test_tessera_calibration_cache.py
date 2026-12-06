@@ -197,6 +197,9 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
     ('source', 'mlp.experts.{e}.down_proj', False),
     ('dual_router', 'mlp.experts.{e}.down_proj', False),
     ('dual_router_bad_shape', 'mlp.experts.{e}.down_proj', False),
+    ('dual_router_scalar_source', 'mlp.experts.{e}.down_proj', False),
+    ('dual_router_scalar_packed', 'block_sparse_moe.experts.{e}.w2', False),
+    ('source_bad_w2_plus_packed', 'block_sparse_moe.experts.{e}.w2', False),
 ])
 def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path, layout, unit_leaf, valid):
     from prismaquant.activation_cache_io import write_activation_cache_entry
@@ -215,11 +218,12 @@ def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path,
     source.mkdir()
     if layout == 'packed':
         model.save_pretrained(source, save_original_format=False)
-    elif layout == 'dual_router_bad_shape':
+    elif layout in ('dual_router_bad_shape', 'dual_router_scalar_source'):
         model.save_pretrained(source, save_original_format=False)
         from safetensors.torch import load_file
         tensors = load_file(str(source / 'model.safetensors'))
-        tensors['model.layers.0.block_sparse_moe.gate.weight'] = tensors['model.layers.0.mlp.gate.weight'][:7].clone()
+        extra = torch.tensor(0.0) if layout == 'dual_router_scalar_source' else tensors['model.layers.0.mlp.gate.weight'][:7].clone()
+        tensors['model.layers.0.block_sparse_moe.gate.weight'] = extra
         save_file(tensors, source / 'model.safetensors', metadata={'format': 'pt'})
     else:
         cfg.save_pretrained(source)
@@ -227,14 +231,19 @@ def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path,
         for key, value in model.state_dict().items():
             if layout == 'dual_router' and key == 'model.layers.0.mlp.gate.weight':
                 tensors[key] = value.clone()
+            elif layout == 'dual_router_scalar_packed' and key == 'model.layers.0.mlp.gate.weight':
+                tensors[key] = torch.tensor(0.0)
             renamed = key.replace('.mlp.', '.block_sparse_moe.')
             if renamed.endswith('experts.gate_up_proj'):
                 for idx, expert in enumerate(value):
                     for role, weight in zip(('w1', 'w3'), expert.chunk(2)):
                         tensors[renamed.removesuffix('gate_up_proj') + f'{idx}.{role}.weight'] = weight.contiguous()
             elif renamed.endswith('experts.down_proj'):
+                if layout == 'source_bad_w2_plus_packed':
+                    tensors[renamed] = value.clone()
                 for idx, weight in enumerate(value):
-                    tensors[renamed.removesuffix('down_proj') + f'{idx}.w2.weight'] = weight.contiguous()
+                    trimmed = weight[:-1].contiguous() if layout == 'source_bad_w2_plus_packed' else weight.contiguous()
+                    tensors[renamed.removesuffix('down_proj') + f'{idx}.w2.weight'] = trimmed
             else:
                 tensors[renamed] = value
         save_file(tensors, source / 'model.safetensors', metadata={'format': 'pt'})

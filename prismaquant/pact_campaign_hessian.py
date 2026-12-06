@@ -219,7 +219,7 @@ def _resolved_expert_backend(module):
         return "batched_mm", impl
     if backend == "eager" and impl is None:
         return "eager", None
-    return backend, impl
+    return None, impl
 
 
 def _native_packed_fit_rows(module, forward, backend, expected_impl, groups, grams, max_rows,
@@ -349,6 +349,11 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
         if backend in {"grouped_mm", "batched_mm"}:
             direct[module] = partial(_native_packed_fit_rows, module, module.forward, backend,
                                      impl, groups, grams, max_rows)
+        elif impl is not None:
+            raise ValueError(
+                f"cannot establish expert row ownership for unsupported experts implementation "
+                f"{getattr(getattr(module, 'config', None), '_experts_implementation', None)!r}"
+            )
         elif (backend == "eager" and impl is None and forwards is not None
               and type(module).__module__.startswith("transformers.models.qwen4_")
               and type(module).__name__ in QWEN4_EXPERT_CLASSES):

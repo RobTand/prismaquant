@@ -2089,7 +2089,7 @@ def _require_checkpoint_experts(census, identity, names):
     def tensor_shape(key):
         shard = 'model.safetensors' if weight_map is None else weight_map.get(key)
         if not isinstance(shard, str):
-            return ()
+            return None
         expected = source_files.get(shard)
         if not is_sha256hex(expected) or not shard.endswith('.safetensors') or Path(shard).name != shard:
             raise RuntimeError(f'{shard}: unrouted expert shard has no authenticated digest')
@@ -2104,7 +2104,10 @@ def _require_checkpoint_experts(census, identity, names):
                 if chunks_sha256hex(chain(prefix_bytes, blocks)) != expected:
                     raise RuntimeError(f'{shard}: unrouted expert shard digest differs from capture')
                 headers[shard] = {name: reader.tensor_span(name)[3] for name in reader.keys()}
-        return headers[shard].get(key, ())
+        shape = headers[shard].get(key)
+        if shape is None and weight_map is not None:
+            raise RuntimeError(f'{key}: unrouted expert tensor missing from indexed shard {shard}')
+        return shape
 
     for name in sorted(requested):
         match = expert_name.fullmatch(name)
@@ -2118,10 +2121,10 @@ def _require_checkpoint_experts(census, identity, names):
         hf_moe = f'{source_prefix}{layer}.{owner}'
         hf_router = f'{hf_moe}.gate.weight'
         src_shape = tensor_shape(src_router)
-        hf_shape = tensor_shape(hf_router) if hf_router != src_router else ()
-        if bool(src_shape) == bool(hf_shape):
+        hf_shape = tensor_shape(hf_router) if hf_router != src_router else None
+        if (src_shape is not None) == (hf_shape is not None):
             raise RuntimeError(f'{name}: unrouted expert has no matching routed checkpoint tensor')
-        has_src = bool(src_shape)
+        has_src = src_shape is not None
         if (src_shape if has_src else hf_shape) != (experts, hidden):
             raise RuntimeError(f'{name}: unrouted expert has no matching routed checkpoint tensor')
         if has_src:
@@ -2139,9 +2142,26 @@ def _require_checkpoint_experts(census, identity, names):
         packed = (apply_name_rewrites(f'{moe}.experts.{parent}', rewrites)
                   if has_src else f'{hf_moe}.experts.{parent}')
         layout = (experts, shape[0] * branches, shape[1])
+        explicit_shape = tensor_shape(weight)
+        packed_shapes = [s for ext in ('', '.weight') if (s := tensor_shape(packed + ext)) is not None]
+        sibling_explicit = [k for k, (p, _) in namespace_projections.items() if p == parent]
+        other_packed = (f'{hf_moe}.experts.{parent}' if has_src
+                        else apply_name_rewrites(f'{moe}.experts.{parent}', rewrites))
+        other_keys = ()
+        if other_packed != packed:
+            other_explicit = (
+                [f'{hf_moe}.experts.{expert}.{leaf}.weight' for leaf, (p, _) in projections.items() if p == parent]
+                if has_src else
+                [apply_name_rewrites(f'{moe}.experts.{expert}.{leaf}.weight', rewrites)
+                 for leaf, (p, _) in projections.items() if p == parent])
+            other_keys = (*other_explicit, other_packed, other_packed + '.weight')
         if (tuple(identity['units'][name]) != shape or tuple(census['unit_shapes'][name]) != shape
-                or not (tensor_shape(weight) == shape
-                        or any(tensor_shape(packed + ext) == layout for ext in ('', '.weight')))):
+                or any(tensor_shape(key) is not None for key in other_keys)
+                or len(packed_shapes) > 1
+                or (packed_shapes and any(tensor_shape(k) is not None for k in sibling_explicit))
+                or (explicit_shape is None and not packed_shapes)
+                or (explicit_shape is not None and explicit_shape != shape)
+                or (packed_shapes and packed_shapes[0] != layout)):
             raise RuntimeError(f'{name}: unrouted expert has no matching routed checkpoint tensor')
 
 

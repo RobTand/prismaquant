@@ -902,7 +902,7 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path, monkeyp
     assert teacher.calls == 0
 
 
-@pytest.mark.parametrize("mode", ["stock", "reordered", "named_batched", "named_grouped", "eager_registry", "direct_bypass"])
+@pytest.mark.parametrize("mode", ["stock", "reordered", "named_batched", "named_grouped", "eager_registry", "custom_batched_registry", "direct_bypass"])
 def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
     from contextlib import ExitStack
     from unittest.mock import patch
@@ -958,11 +958,21 @@ def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
         if mode == "eager_registry":
             moe.ALL_EXPERTS_FUNCTIONS["eager"] = moe.batched_mm_experts_forward
             scope.callback(moe.ALL_EXPERTS_FUNCTIONS.__delitem__, "eager")
+        if mode == "custom_batched_registry":
+            orig_batched = moe.ALL_EXPERTS_FUNCTIONS["batched_mm"]
+            def custom_reordered(self, hidden_states, top_k_index, top_k_weights):
+                return orig_batched(self, hidden_states.flip([0]), top_k_index.flip([0]), top_k_weights.flip([0])).flip([0])
+            moe.ALL_EXPERTS_FUNCTIONS["batched_mm"] = custom_reordered
+            scope.callback(moe.ALL_EXPERTS_FUNCTIONS.__setitem__, "batched_mm", orig_batched)
         routes = probe.capture_routes(model, stacks, {"fit": fit})
         traces = {s: tuple(routes[f"fit.layers.{i}.{k}"] for k in ("topk_ids", "topk_weights"))
                   for i, s in stacks.items()}
         if mode == "direct_bypass":
             with pytest.raises(ValueError, match="cannot establish batched_mm expert row ownership"):
+                list(stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2))
+            return
+        if mode == "custom_batched_registry":
+            with pytest.raises(ValueError, match="unsupported experts implementation"):
                 list(stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2))
             return
         rows = [[] for _ in range(8)]
