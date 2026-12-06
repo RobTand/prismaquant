@@ -26046,20 +26046,22 @@ and FP4 rates from R128 to R1024. The catalog refuses INT8 and unknown formats.
 | `blackwell` | FP8 families and `TESSERA_E2M1_K2` | `sm_100`, `sm_120`, `sm_121`, `gb10` |
 
 The packager replays the solve and reconstructs each point's resident bytes
-from the tensor census. Publication still requires served validation and
-serving admission.
+from the tensor census. The catalog rejects prices below the fixed resident floor.
+The verifier checks each frontier price against the pinned census projection.
+Publication still requires served validation and serving admission.
 
 Give `exports` a list of `checkpoint` directories and pinned `binding` files
 from `export-arm`. The packager accepts direct and partition-merged Tessera exports.
 Together they must cover all measured block choices. Each fixed or variable
 frame must match the priced role hash and operative activation scales.
-Each frame uses the producer module name from the plan. The packager also
-binds the frame to its vLLM owner in `runtime_modules`. These names can differ
-for a Qwen4 fused body module or output head.
-Stage 2 and Stage 4 can read the censused head owner from a checked Tessera
-partition merge. Catalog exports must use the source-facing name.
-The packager and verifier check the fixed source tensor names and byte counts.
-They check the host PLE shard inventory separately.
+The model profile defines each body module's runtime owner.
+A Qwen4 fused body frame keeps the checkpoint-facing producer module name.
+The Qwen4 output head uses the censused `language_model.lm_head` for the module,
+config target, and wire. Its role keeps the source name `lm_head.weight`.
+Stage 2 checks partition records and shard digests when an export supplies them.
+The packager authenticates fixed tensor names, types, shapes, and content
+against the source checkpoint. The verifier checks those same identities.
+Both check host PLE shard ownership.
 The packager reads each fused frame and checks its role names, row counts,
 and cached blob digests. It also reads the physical scale tensors.
 The routed check uses the pinned loader's FP32 reciprocal reduction for `w13` and `w2`.

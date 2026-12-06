@@ -272,10 +272,12 @@ class CheckpointCatalog:
         self.resident = {}
         size = (len(blocks) * self.choice_width + 7) // 8
         encoded_choice_length = 4 * ((size + 2) // 3)
+        floor = self.components["base"]["resident_bytes"]
         for edition, rows in self.table["frontiers"].items():
             previous_resident, previous_loss = -1, None
             for resident, loss, indices in rows:
-                if not (type(resident) is int and resident > previous_resident and type(loss) is int and loss >= 0
+                if not (type(resident) is int and resident >= floor and resident > previous_resident
+                        and type(loss) is int and loss >= 0
                         and (previous_loss is None or loss < previous_loss) and len(indices) == encoded_choice_length):
                     raise ValueError(f"invalid {edition} frontier")
                 previous_resident, previous_loss = resident, loss
@@ -420,9 +422,24 @@ def _verify_catalog_revisions(output, revisions):
     require(verify_catalog_shards(root, recipe, catalog) ==
             catalog.index["priced_frames_sha256"],
             "verified frame identities differ from priced frames")
+    backings = recipe["resident_backings"]
+    require(codec.sha256(backings) == catalog.index["resident_backings_sha256"],
+            "resident backings differ from the replayed census")
+    fixed = catalog.components["base"]["resident_bytes"]
+    require(sum(size for shards, size in backings if not shards) == fixed, "fixed floor differs from the resident census")
+    variable = catalog.frame_formats.keys() - catalog.fixed_formats.keys()
+    require(all(type(size) is int and size > 0 and set(shards) <= variable for shards, size in backings),
+            "invalid resident census backing")
+    by_shard = {shard: set() for shard in variable}
+    for i, (shards, _) in enumerate(backings):
+        for shard in shards:
+            by_shard[shard].add(i)
     for edition, budgets in catalog.resident.items():
         for budget in budgets:
-            catalog.select(budget, edition)
+            choice = catalog.select(budget, edition)
+            selected = set().union(*(by_shard[shard] for shard in choice.shards if shard in by_shard))
+            require(budget == fixed + sum(backings[i][1] for i in selected),
+                    f"{edition} frontier resident bytes differ from the replayed census")
     validate_loader_assets(root, assets, recipe["config"])
     loader_digests = {}
     for name, tier in (published | {"main": tiers[flagship]}).items():

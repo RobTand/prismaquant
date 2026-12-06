@@ -135,7 +135,9 @@ def measure_arm(stage, spec, base, output):
         readonly_files([manifest_path])
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
-        modules, assignment = deployed(plan, topo, manifest, serving_head=True)
+        config = read_pin(checkpoint, dict(path="config.json", sha256=binding["config_sha256"]))
+        require(config["architectures"] == plan["architectures"], "export architectures differ from the plan")
+        modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"])
         if stage == "stage2":
             from prismaquant.pact_campaign_jobs import stage2_placement
 

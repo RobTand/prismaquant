@@ -20,11 +20,12 @@ from tokenizers.models import WordLevel
 from prismaquant import pact_campaign
 from prismaquant.commingling_receipt import ComminglingScope
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from prismaquant.model_profiles import profile_from_config
 from prismaquant.pact_campaign_io import campaign_json, write
 from prismaquant.pact_campaign_jobs import require_placement
 from prismaquant.pact_campaign_plan import build_campaign_plan
 from prismaquant.pact_campaign_report import catalog_frontier, report_campaign
-from prismaquant.pact_campaign_roles import block_format_key
+from prismaquant.pact_campaign_roles import block_format_key, format_lane
 from prismaquant.pact_checkpoint_catalog import (
     CONFIG, INDEX, MANIFEST, MTP_HEAD_ERROR, REVISION_README, SCHEMA, SENSITIVITY, SERVING, UPLOAD_PLAN, WEIGHT_INDEX,
     CheckpointCatalog, encode_choices, gb_bytes, main, required_engine_args, tier_grid, verify_revision_trees,
@@ -63,6 +64,84 @@ def _prices(module, fmt):
     return frame, increments[i] + 500_000_000, (19, 8, 0)[i]
 
 
+def _mixed_fixture_census(receipt, module, units, assignments, mixed):
+    from tessera.expert_classes import build_expert_metadata
+    from tessera.export_serving import grid_for, routed_stack_resident_bytes
+    from tessera.serving_plan import family_for
+    from tessera.serving.dispatch_spec import ROUTED_WINDOW_NVFP4_T2, routed_class_launch_pair
+    from tessera.wire_recipes import served_recipe
+
+    from prismaquant.tessera_formats import get_tessera_family
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    def coordinates(assignment):
+        return tuple(format_lane(assignment[unit])[2] for unit in units)
+
+    sample = mixed[0]
+    family, activation, _ = format_lane(next(iter(sample.values())))
+    formats = sorted({fmt for row in mixed for fmt in row.values()}, key=lambda fmt: format_lane(fmt)[2])
+    rungs = [format_lane(fmt)[2] for fmt in formats]
+    anchor = f"{formats[0]}/{module}"
+    routed = module == BODY
+    scope = receipt["scope"]
+    runtime = load_tessera_serving_runtime_pin()
+    scope.update(tessera_commit=runtime.commit, contract_sha256=runtime.contract_sha256)
+    cases = {block_format_key(row): row for row in [*assignments, *(dict.fromkeys(units, fmt) for fmt in formats)]
+             if all(format_lane(fmt)[:2] == (family, activation) for fmt in row.values())}
+    if routed:
+        grid = grid_for({BF: "BF16", FP8: "E4M3", FP4: "E2M1x2"}[family])
+        library = {BF: "value", FP8: "e4m3", FP4: None}[family]
+        uniform = ROUTED_WINDOW_NVFP4_T2 if library is None else routed_class_launch_pair(library, uniform=True)
+        classes = routed_class_launch_pair(library) if library is not None else uniform
+        experts = len(units) // 3
+        scope.update(required_fused_strata=["fixture"], routing_histogram={f"0/{e}": 1 for e in range(experts)})
+        sample_rates = coordinates(sample)
+        pairs = list(zip(sample_rates[::3], sample_rates[2::3]))
+        count = len(set(pairs))
+        lane = uniform if count == 1 else classes
+        controls = [dict(rung=q, delta_ticks=0, lane=lane) for q in rungs]
+        receipt["fused_models"].extend(dict(
+            kind="routed_class_additive_v1", predicate="executed_lane_and_routed_classes_v1", phase=p,
+            operator=anchor, lane=lane, reference_q256=rungs[0], reference_ticks=receipt["ticks_per_ms"],
+            routing_histogram=[1] * experts, class_count_bounds=[count, count], covered_w13_rungs=rungs,
+            covered_w2_rungs=rungs, w13_deltas=controls, w2_deltas=controls,
+            class_overhead_ticks=[dict(rung=count, delta_ticks=0, lane=lane)], evidence="trials",
+            held_out=[dict(stratum="fixture", q=[q for pair in pairs for q in pair], lane=lane,
+                           observed_interval_ticks=[receipt["ticks_per_ms"]] * 2, aa_band_ticks=0, aa_evidence="trials")],
+        ) for p in scope["phases"])
+    records, prices = [], {}
+    for tag, assignment in cases.items():
+        qs = coordinates(assignment)
+        mixed_rates = len(set(qs)) > 1
+        key = f"{tag}/{module}"
+        op = op_row(family, module, units, qs) | dict(columns=256, role_rows=[256] * len(units),
+                                                       activation_contract=activation)
+        if routed:
+            pairs = list(zip(qs[::3], qs[2::3]))
+            config = build_expert_metadata(dict(w13=[[g, g] for g, _ in pairs], w2=[[d] for _, d in pairs]))
+            layouts = []
+            for i, (unit, q) in enumerate(zip(units, qs, strict=True)):
+                recipe = served_recipe(grid, q, "routed_moe")
+                rates = get_tessera_family(family).column_schedule(q, 256, recipe=recipe)
+                layouts.append(dict(expert=i // 3, group="w2" if i % 3 == 2 else "w13", rows=256, cols=256,
+                                    projection=unit.rsplit(".", 1)[-1], rates=list(rates), window_bits=recipe.window_bits))
+            size = sum(routed_stack_resident_bytes(family_for(grid), len(pairs), layouts,
+                       expert_classes=config["expert_classes"], native_library=library, activation_contract=activation))
+            lane = uniform if len(set(pairs)) == 1 else classes
+            op.update(structure="routed_moe", launches=dict.fromkeys(scope["phases"], lane))
+            parts = {"stack": size}
+        else:
+            sizes = [(_prices(BODY, fmt)[1] if fmt in FORMATS else 800_000_000)
+                     for fmt in (assignment[unit] for unit in units)]
+            parts = {f"tessera_native.roles.{i}.words": size // len(units) + (i < size % len(units))
+                     for i, size in enumerate(sizes)}
+        records.extend(census_row(0, f"{key}/{name}", size, [(key, module, name)]) for name, size in parts.items())
+        scope["operators"][key] = op
+        source = ("routed_class_additive_v1" if routed else "measured_whole_tuple") if mixed_rates else "isolated"
+        prices[tag] = (sum(parts.values()), anchor if mixed_rates and routed else key, source)
+    return records, prices
+
+
 def _reports(root, put, plan, topology, source, members, frames, wires, fixed_members, fixed_format, mixed, body, body_formats):
     receipt = receipt_fixture(root)
     scope = receipt["scope"]
@@ -90,6 +169,10 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
         assignments = [dict.fromkeys(units, fmt) for fmt in (body_formats if module == body else FORMATS)]
         if module == body:
             assignments.extend(mixed)
+        mixed_prices = {}
+        if module == body and mixed:
+            backing_rows, mixed_prices = _mixed_fixture_census(receipt, module, units, assignments, mixed)
+            records.extend(backing_rows)
         for assignment in assignments:
             fmt = block_format_key(assignment)
             family = next(iter(assignment.values())).split("_R")[0]
@@ -98,28 +181,41 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
             wire = frames[key]["container_bytes"]
             components = ([0 if value == mixed[0][unit] else 2 for unit, value in assignment.items()]
                           if len(mixed) > 1 and module == body and fmt not in FORMATS else None)
+            if module == BODY and fmt in mixed_prices:
+                components = [4 * (i == 0) + 10 * (value != mixed[0][unit])
+                              for i, (unit, value) in enumerate(assignment.items())]
             _, resident, loss = (_prices(BODY if module == body else module, fmt) if fmt in FORMATS
                                  else (wire, 900_000_000, sum(components) if components is not None else 4))
-            scope["operators"][key] = op_row(family, module, units, rungs) | {
-                "structure": "routed_moe" if module == BODY else "dense"}
-            if operator := next(iter(assignment.values())).partition("@")[2]:
-                scope["operators"][key]["activation_contract"] = operator
-            records.append(census_row(0, key, resident, [(key, module, "weight")]))
+            use, time_source = key, "isolated"
+            if fmt in mixed_prices:
+                resident, use, time_source = mixed_prices[fmt]
+            else:
+                scope["operators"][key] = op_row(family, module, units, rungs) | {
+                    "structure": "routed_moe" if module == BODY else "dense"}
+                if operator := next(iter(assignment.values())).partition("@")[2]:
+                    scope["operators"][key]["activation_contract"] = operator
+                records.append(census_row(0, key, resident, [(key, module, "weight")]))
+            if components is not None:
+                loss = sum(components)
             options[module][fmt] = BlockOption(assignment, loss, wire, {D: 1, P: 1},
-                                                (OperatorUse(key, module, units),), (resident,), (0,), (0,))
+                                                (OperatorUse(use, module, units),), (resident,), (0,), (0,),
+                                                time_source=time_source)
             for i, (unit, fmt) in enumerate(assignment.items()):
                 cost = components[i] if components is not None else loss if i == 0 else 0
                 b2.setdefault(unit, {}).setdefault(fmt, dict(b2=cost, wire_sha256="a" * 64))
+    present = sorted({op["family"] for op in scope["operators"].values()} - {"stock"})
     for phase, size in product(scope["phases"], (1, 2)):
-        for families in combinations((BF, FP4, FP8), size):
+        for families in combinations(present, size):
             receipt["checkpoint_rows"].append(dict(phase=phase, active_set=sorted(families), price=price(0)))
     edges = ()
     if len(members) == 2:
         edges = (TraceEdge("body-to-head", 0, 1),)
-        for phase, left, right in product(scope["phases"], (BF, FP4, FP8), (BF, FP4, FP8)):
-            receipt["boundary_rows"].append(dict(phase=phase, edge=edges[0].edge_id,
-                                                 left=[f"{left}/kernel", f"{phase}/decoder"],
-                                                 right=[f"{right}/kernel", f"{phase}/decoder"], price=price(0)))
+        for phase in scope["phases"]:
+            lanes = [{tuple(row["launches"][phase]) for row in scope["operators"].values() if module in row["modules"]}
+                     for module in members]
+            for left, right in product(*map(sorted, lanes)):
+                receipt["boundary_rows"].append(dict(phase=phase, edge=edges[0].edge_id, left=left,
+                                                     right=right, price=price(0)))
     scope_digest = ComminglingScope.parse(scope).digest()
     receipt["inventory_basis"] = "resident_tensors"
     receipt["evidence"]["resident_tensors"] = put("census.json", dict(
@@ -148,7 +244,7 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
         if edition != "blackwell" and (not fixed_members or fixed_format in menu):
             realized = {fmt for rows in schedules for option in rows for fmt in option.assignment.values()}
             allowed["allowed_formats"] = sorted(realized | (set() if not fixed_members else {fixed_format}))
-        quant_params = sum(len(units) * 4 for units in members.values())
+        quant_params = _json(root / plan["path"])["quantizable_params"]
         prices = write(dest, "prices.json", codec.encoded(dict(
             inputs=shared | allowed, input_directory=str(root), scope_digest=scope_digest, schedule=schedule_ref,
             members=members, quantizable_params=quant_params, fixed_frames=fixed_frames, frames=frames,
@@ -209,36 +305,53 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
     mixed = [mixed] if isinstance(mixed, dict) else mixed or []
     body_formats = body_formats if body_formats is not None else FORMATS
     planned = planned or {}
-    head = next((unit for unit, tensor in planned.get("source_keys", {}).items() if tensor == "lm_head.weight"), HEAD)
+    head = next((unit for unit, tensor in planned.get("source_keys", {}).items()
+                 if tensor == "lm_head.weight"), "lm_head" if pure_text else HEAD)
     members = {body: tuple(mixed[0]) if mixed else EXPERTS, head: (head,)}
     if passthrough or tied:
         del members[head]
     fixed_members = {module: members.pop(module) for module, enabled in ((head, fixed_head), (BODY, fixed_body))
                      if enabled}
     producers = planned.get("producer_modules", {module: module for module in members | fixed_members})
-    runtime = {module: module for module in members | fixed_members} | planned.get("runtime_modules", {})
     source_keys = {unit: unit + ".weight" for units in (members | fixed_members).values() for unit in units
                    } | planned.get("source_keys", {})
-    source = put("source.json", {"original.safetensors": "a" * 64})
     ple = root / "ngram-00001.safetensors"
-    save_torch_file({PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}, ple)
     topology = put("topology.json", dict(blocks=[dict(module=m, members=units, candidate_formats=[
                                                 (f, f) for f in sorted(set(body_formats if m == body else FORMATS) | {
                                                     fmt for row in mixed if m == body for fmt in row.values()})])
                                                 for m, units in members.items()],
                                          fixed_wire_manifest=dict.fromkeys(fixed_members, fixed_format)))
-    architecture = ("Qwen3NextForCausalLM" if text_mtp else "Qwen3ForCausalLM" if pure_text
-                    else "Qwen4MoeForConditionalGeneration")
+    save_torch_file({PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}, ple)
+    architecture = "Qwen3ForCausalLM" if pure_text else "Qwen4MoeForConditionalGeneration"
+    head_config = (dict(num_nextn_predict_layers=1, tie_word_embeddings=False) if text_mtp else {}) if pure_text else dict(
+        vision_config=dict(model_type="clip_vision_model"),
+        text_config=dict(tie_word_embeddings=tied, mtp_num_hidden_layers=1,
+                         mtp=dict(num_hidden_layers=1, layer_types=["full_attention"])))
+    source_config = dict(model_type="qwen3" if pure_text else "llava", architectures=[architecture],
+                         language_model_only=False, **head_config)
+    profile = profile_from_config(source_config)
+    runtime = {module: profile.to_vllm_internal_name(module) for module in members | fixed_members}
+    if head in runtime:
+        runtime[head] = "lm_head" if pure_text else HEAD
+    runtime.update(planned.get("runtime_modules", {}))
     optional = ({MTP: 14} if text_mtp else {}) if pure_text else {VISION: 10, MTP: 14}
     fixed_text = {FIXED: np.arange(4, dtype=np.float16).reshape(2, 2)} | (fixed_text or {})
     if passthrough:
         fixed_text["lm_head.weight"] = np.zeros((2, 2), dtype=np.float16)
+    fixed_text.update({key: np.arange(size // 2, dtype=np.float16) for key, size in optional.items()})
+    source_dir = root / "source"
+    source_ref = put("source/config.json", source_config)
+    original = source_dir / "original.safetensors"
+    save_torch_file({k: torch.from_numpy(v) for k, v in fixed_text.items()}
+                    | {PLE: torch.tensor([7, 8], dtype=torch.bfloat16)}, original)
+    source = put("source.json", {original.name: file_sha256hex(original)})
     quant_params = sum(len(units) * 4 for units in members.values())
     first_fixed = sum(tensor.size for tensor in fixed_text.values())
     plan = put("plan.json", dict(topology_sha256=topology["sha256"],
-                                 total_unique_params=quant_params + first_fixed + sum(optional.values()) // 2
+                                 total_unique_params=quant_params + first_fixed
                                  + 4 * sum(map(len, fixed_members.values())) + 2,
                                  quantizable_params=quant_params, tensor_parallel=1, architectures=[architecture],
+                                 model=str(source_dir), config_sha256=source_ref["sha256"], index_sha256=None,
                                  engine_options=dict(language_model_only=True),
                                  output_head_tensor=None if tied else "lm_head.weight" if passthrough else source_keys[head],
                                  shared_files=dict(files={ple.name: dict(source=str(ple), sha256=file_sha256hex(ple))},
@@ -253,7 +366,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
         dest.mkdir()
         modules, tensors, groups = {}, {}, {}
         for module, units in (members | fixed_members).items():
-            native = producers.get(module, runtime[module])
+            native = ("lm_head" if pure_text else HEAD) if module == head else producers.get(module, runtime[module])
             fmt = fixed_format if module in fixed_members else arm_format if module == body else FORMATS[min(i, 2)]
             assignment = mixed[i - len(FORMATS)] if module == body and i >= len(FORMATS) else dict.fromkeys(units, fmt)
             is_routed = module == BODY
@@ -316,22 +429,15 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
             frames[f"{block_format_key(assignment)}/{module}"] = dict(container_bytes=frame, projections={}, roles_sha256=codec.sha256(roles),
                                            operative_scales=scales)
         tensors.update(fixed_text)
-        tensors.update({key: np.arange(size // 2, dtype=np.float16) for key, size in optional.items()})
         save_file(tensors, dest / "model.safetensors")
-        head_config = (dict(num_nextn_predict_layers=1, tie_word_embeddings=False) if text_mtp else {}) if pure_text else dict(
-            vision_config=dict(model_type="clip_vision_model"),
-            text_config=dict(tie_word_embeddings=tied, mtp_num_hidden_layers=1,
-                             mtp=dict(num_hidden_layers=1, layer_types=["full_attention"])))
-        model_type = ("qwen3_next" if text_mtp else "qwen3") if pure_text else "llava"
-        conf = put(f"arm-{i}/{CONFIG}", dict(model_type=model_type, architectures=[architecture],
-                   language_model_only=False, **head_config,
+        conf = put(f"arm-{i}/{CONFIG}", dict(**source_config,
                    quantization_config=dict(quant_method="tessera", format="mixed-precision", config_groups=groups, ignore=[])))
         gate = dict(contract="tessera/serving/runtime_contract.json", contract_version=81, construction_census={},
                     allow_unserveable=False, allow_unrouted=False, passthrough_unrouted=False,
                     unserveable_overrides=[], unrouted=[], research_selected_decoder_only=[],
                     geometry=dict(attested_modules=1, unattested_modules=[], row_sliced_modules=[]))
         sealed = {} if passthrough or tied else dict(
-            export_identity=dict(options={"require_lane": [], "target_platform": "sm_100"}), merged_from=[{"index": 0}])
+            export_identity=dict(options={"require_lane": [], "target_platform": "sm_100"}))
         manifest = put(f"arm-{i}/{MANIFEST}", dict(
             modules=modules, source="/scratch/body-src", git="47c9d81b1d1fcc8b0e43cec2ae369a739f15e4ea",
             target_platform="sm_100", requires_lanes=[], serving_gate=gate,
@@ -390,12 +496,12 @@ def test_pinned_campaign_packages_native_revisions_and_frozen_checkpoint(tmp_pat
     from transformers import AutoProcessor
 
     spec = _make_campaign(tmp_path, monkeypatch)
-    imports = {name for name in sys.modules if name.startswith("tessera.serving")}
+    imports = {name for name in sys.modules if name == "tessera.serving" or name.startswith("tessera.serving.")}
     root = _package(tmp_path, spec)
     scheme_modules = {"tessera.serving", "tessera.serving.scheme", "tessera.serving.dispatch_spec",
                       "tessera.serving.contract", "tessera.serving.activation_attestation", "tessera.serving.ext"}
     assert "tessera.serving.scheme" in sys.modules
-    assert {name for name in sys.modules if name.startswith("tessera.serving")} <= imports | scheme_modules
+    assert {name for name in sys.modules if name == "tessera.serving" or name.startswith("tessera.serving.")} <= imports | scheme_modules
     catalog = root / "catalog"
     opened = _open(root)
     choice = opened.select(gb_bytes("19"), "blackwell")
@@ -752,7 +858,7 @@ def test_package_refuses_changed_frame_tensors(tmp_path, monkeypatch, capsys, te
     assert not (tmp_path / "hf").exists()
 
 
-def test_qwen3_next_wire_head_refuses_mtp(tmp_path, monkeypatch, capsys):
+def test_wire_head_refuses_mtp(tmp_path, monkeypatch, capsys):
     spec = _make_campaign(tmp_path, monkeypatch, pure_text=True, text_mtp=True)
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec, name="invalid-mtp")
@@ -935,7 +1041,7 @@ assert catalog.select(min(catalog.resident["blackwell"]), "gb10").formats
 assert not {"torch", "vllm"}.intersection(sys.modules)
 import prismaquant.pact_campaign_package
 
-loaded = {name for name in sys.modules if name.startswith("tessera.serving")}
+loaded = {name for name in sys.modules if name == "tessera.serving" or name.startswith("tessera.serving.")}
 assert not loaded, loaded
 """, str(root / INDEX), str(root / SENSITIVITY)], check=True, timeout=30)
 
@@ -1096,15 +1202,20 @@ def test_package_and_verify_refuse_invalid_frames(tmp_path, monkeypatch, capsys,
     verify_revision_trees(root)
     if qwen:
         recipes = _json(root / "catalog" / SERVING)["shards"].values()
-        owners = {next(iter(row["modules"])): row["runtime_module"] for row in recipes if row["modules"]}
-        assert owners == {native: planned["runtime_modules"][block], "lm_head": HEAD}
-        block = native = "lm_head"
+        owners = {name: row.get("runtime_module", name) for row in recipes for name in row["modules"]}
+        assert owners == {native: planned["runtime_modules"][block], HEAD: HEAD}
+        block, native = "lm_head", HEAD
+        manifest = _json(root / "main" / MANIFEST)
+        assert manifest["modules"][HEAD]["roles"][0]["tensor"] == "lm_head.weight"
+        assert HEAD + ".wire_bytes" in _json(root / "main" / WEIGHT_INDEX)["weight_map"]
+        targets = [row["targets"] for row in _json(root / "main" / CONFIG)["quantization_config"]["config_groups"].values()]
+        assert [HEAD] in targets and ["lm_head"] not in targets
     capsys.readouterr()
 
     def edit(modules, groups, tensors):
         scheme = groups[native]["scheme"]
         if damage.endswith("-target"):
-            wrong = HEAD if qwen else "language_model.unused_projection" if block == HEAD else native.replace(".0.", ".1.")
+            wrong = "lm_head" if qwen else "language_model.unused_projection" if block == HEAD else native.replace(".0.", ".1.")
             modules[wrong] = modules.pop(native)
             groups[wrong] = groups.pop(native) | {"targets": [wrong]}
             for name in tuple(tensors):
@@ -1173,19 +1284,25 @@ def _repin_catalog_recipe(root, recipe, shard=None):
     _replace(root, UPLOAD_PLAN, upload)
 
 
-@pytest.mark.parametrize("damage", ["missing", "wrong-size"])
+@pytest.mark.parametrize("damage", ["missing", "wrong-size", "wrong-type", "reshape", "values"])
 def test_package_and_verify_require_fixed_text_bytes(tmp_path, monkeypatch, capsys, damage):
     norm = "model.language_model.norm.weight"
-    spec = _make_campaign(tmp_path, monkeypatch, fixed_text={norm: np.zeros(2, dtype=np.float16)})
+    original = np.array([[1, 2], [3, 4]], dtype=np.float16)
+    spec = _make_campaign(tmp_path, monkeypatch, fixed_text={FIXED: original, norm: np.zeros(2, dtype=np.float16)})
     root = _package(tmp_path, spec, "valid")
     assert {FIXED, norm} <= _json(root / "main" / WEIGHT_INDEX)["weight_map"].keys()
+    reason = "roster or byte count" if damage in ("missing", "wrong-size") else "dtype, shape or content"
+    error = f"fixed source tensor {reason} differs at {FIXED}"
 
     def damage_shard(path):
         data = load_file(path)
         if damage == "missing":
             del data[FIXED]
-        else:
+        elif damage == "wrong-size":
             data[FIXED] = data[FIXED][:1]
+        else:
+            data[FIXED] = {"wrong-type": original.astype(np.int16),
+                           "reshape": original.reshape(1, 4), "values": np.zeros_like(original)}[damage]
         assert norm in data
         path.unlink()
         save_file(data, path)
@@ -1201,7 +1318,7 @@ def test_package_and_verify_require_fixed_text_bytes(tmp_path, monkeypatch, caps
         arm["binding"] = _replace(tmp_path, ref, binding)
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec)
-    assert f"fixed source tensor roster or byte count differs at {FIXED}" in capsys.readouterr().err
+    assert error in capsys.readouterr().err
     assert not (tmp_path / "hf").exists()
 
     catalog = root / "catalog"
@@ -1211,7 +1328,7 @@ def test_package_and_verify_require_fixed_text_bytes(tmp_path, monkeypatch, caps
     size = sum(tensor.nbytes for tensor in data.values())
     recipe["shards"][shard].update(tensors=sorted(data), payload_bytes=size, passthrough_bytes=size)
     _repin_catalog_recipe(root, recipe, shard)
-    with pytest.raises(ValueError, match=f"fixed source tensor roster or byte count differs at {FIXED}"):
+    with pytest.raises(ValueError, match=error):
         verify_revision_trees(root)
 
 
@@ -1220,6 +1337,7 @@ def test_package_and_verify_require_fixed_text_bytes(tmp_path, monkeypatch, caps
     ("alias", "producer module differs from the source"),
     ("runtime", "duplicate runtime module owner"),
     ("producer", "duplicate producer module owner"),
+    ("swap", "runtime module differs from the profile or construction census"),
 ])
 def test_package_and_verify_require_qwen_block_owners(tmp_path, monkeypatch, capsys, damage, reason):
     planned, block, mixed = _qwen_plan(tmp_path)
@@ -1237,15 +1355,46 @@ def test_package_and_verify_require_qwen_block_owners(tmp_path, monkeypatch, cap
     elif damage == "runtime":
         planned["runtime_modules"]["lm_head"] = planned["runtime_modules"][block]
         recipe["block_owners"]["lm_head"][1] = planned["runtime_modules"][block]
-    else:
+    elif damage == "producer":
         planned["producer_modules"]["lm_head"] = planned["producer_modules"][block]
         recipe["block_owners"]["lm_head"][0] = planned["producer_modules"][block]
+    else:
+        runtime = planned["runtime_modules"]
+        runtime[block], runtime["lm_head"] = runtime["lm_head"], runtime[block]
+        for key in (block, "lm_head"):
+            native = recipe["block_owners"][key][0]
+            recipe["block_owners"][key][1] = runtime[key]
+            for row in recipe["shards"].values():
+                if native in row["modules"]:
+                    row["runtime_module"] = runtime[key]
     with pytest.raises(SystemExit, match="2"):
         _package(broken, _make_campaign(broken, monkeypatch, planned=planned, body=block, mixed=mixed))
     assert reason in capsys.readouterr().err
     assert not (broken / "hf").exists()
     _repin_catalog_recipe(root, recipe)
     with pytest.raises(ValueError, match="verified frame identities differ" if damage == "alias" else reason):
+        verify_revision_trees(root)
+
+
+@pytest.mark.parametrize("below_floor", [True, False])
+def test_catalog_verifies_frontier_resident_against_census(tmp_path, monkeypatch, below_floor):
+    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True))
+    catalog = _open(root)
+    table, index = catalog.table, catalog.index
+    table["frontiers"]["a16"][0][0] = 1 if below_floor else catalog.resident["a16"][0] - 1
+    raw = codec.encoded(table)
+    index["sensitivity_sha256"] = bytes_sha256hex(raw)
+    upload = _json(root / UPLOAD_PLAN)
+    for name, data in ((SENSITIVITY, raw), (INDEX, codec.encoded(index))):
+        path = root / "catalog" / name
+        path.unlink()
+        path.write_bytes(data)
+        upload["revisions"]["catalog"][name] = dict(bytes=len(data), sha256=bytes_sha256hex(data))
+    _replace(root, UPLOAD_PLAN, upload)
+    if below_floor:
+        with pytest.raises(ValueError, match="invalid a16 frontier"):
+            _open(root)
+    with pytest.raises(ValueError, match="invalid a16 frontier" if below_floor else "resident bytes differ from the replayed census"):
         verify_revision_trees(root)
 
 
@@ -1361,10 +1510,13 @@ def test_mixed_catalog_shares_frames_and_refuses_repinned_bytes(tmp_path, monkey
     digest = codec.sha256(assignment)
     assert opened.table["mixed_formats"] == {digest: min(assignment.values())}
     shard = f"block-{codec.sha256([block, digest])}.safetensors"
+    census = _json(tmp_path / "receipt.json")["resident_inventory"]
+    expected_resident = sum(row["byte_count"] for row in census if any(
+        owner["operator"] in ("stock/fixed", f"{digest}/{block}") for owner in row["owners"]))
     for edition in editions:
         choice = opened.select(gb_bytes("18"), edition)
         assert choice.formats == (digest,) and choice.loss_ticks == 4
-        assert shard in choice.shards and choice.resident_bytes == gb_bytes("17.9")
+        assert shard in choice.shards and choice.resident_bytes == expected_resident
     for edition in MENUS.keys() - set(editions):
         assert shard not in opened.select(gb_bytes("20"), edition).shards
     revisions = verify_revision_trees(root)

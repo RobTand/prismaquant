@@ -11,17 +11,17 @@ import re
 from .activation_operators import candidate_activation, candidate_format, grid_activation_contract, grid_weight_family
 from .source_read_plan import read_artifact_header
 from .lane_declarations import load_lane_spec
-from .model_profiles import detect_profile
+from .model_profiles import detect_profile, profile_from_config
 from .output_head import independent_output_head, output_head_aliases
 from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
 
 from .pact_campaign_io import campaign_json, placement_feasible, read_pin, require, role_digest, write
 from .pact_campaign_roles import (
-    block_format_key, format_lane, manifest_role_formats, optional_component, require_distinct_block_owners,
+    block_format_key, censused_head_owner, format_lane, manifest_role_formats, optional_component, require_distinct_block_owners,
     resolve_platform_tier, routed_rungs, tier_admits, validate_role_formats,
 )
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes, is_sha256hex
 
 
 def format_entry(fmt):
@@ -260,7 +260,7 @@ def build_campaign_plan(spec, base, output):
         _, dense, packed, routed = surface.quantizable(model)
     admitted_heads = {tensor for tensor in dense if tensor.removesuffix(".weight") in head_aliases}
     if explicit_head or admitted_heads:
-        from tessera.export_serving import construction_entry, mapped_head_owner, offered_head_owners
+        from tessera.export_serving import construction_entry
         from .lane_eligibility import ServingContext
         from .pact_campaign_io import qualified_image
 
@@ -268,8 +268,7 @@ def build_campaign_plan(spec, base, output):
         require(admitted_heads == {head_tensor}, f"Tessera did not admit the exact output head {head_tensor}")
         head_recipe = profile.live_to_recipe_name(profile.live_output_head_name())
         census = construction_entry(config["architectures"])
-        head_runtime = mapped_head_owner(census, head_tensor, offered_head_owners(census), required=True)
-        require(head_runtime is not None, f"construction census lacks an output head for {head_tensor}")
+        head_runtime = censused_head_owner(tuple(config["architectures"]), head_tensor)
         serving = (spec.get("environment") or {}).get("serving") or {}
         image = serving.get("image", census["runtime"]["image"])
         platform, = {cell["platform"] for cell in qualified_image(config, image)}
@@ -468,13 +467,14 @@ def build_campaign_plan(spec, base, output):
     runtime_modules = {module: head_runtime if module == head_recipe else profile.to_vllm_internal_name(module)
                        for module in groups}
     block_owners(dict(producer_modules=producer_modules, runtime_modules=runtime_modules, stacks=layouts,
-                      fixed_members=fixed_members, source_keys=source_keys, output_head_tensor=head_tensor), topology_doc)
+                      fixed_members=fixed_members, source_keys=source_keys, output_head_tensor=head_tensor),
+                 topology_doc, config=config)
     roster = write(output, "topology.json", codec.encoded(topology_doc))
     write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
         config_sha256=bytes_sha256hex(config_bytes), index_sha256=file_sha256hex(source_index) if source_index.exists() else None,
         producer_modules=producer_modules, output_head_tensor=head_tensor,
         runtime_modules=runtime_modules,
-        lane=lane.id, architectures=config["architectures"], engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
+        lane=lane.id, architectures=config["architectures"], model_type=config.get("model_type"), engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,
@@ -603,7 +603,7 @@ def manifest_format(info):
     return fmt, contract
 
 
-def block_owners(plan, topology):
+def block_owners(plan, topology, *, config=None):
     blocks = producer_blocks(plan, topology)
     members = {block["module"]: block["members"] for block in blocks}
     require(len(members) == len(blocks), "duplicate module in the block roster")
@@ -615,6 +615,26 @@ def block_owners(plan, topology):
     owners = {block: (native, runtime[block]) for block, native in (dense | stacks).items()}
     require_distinct_block_owners(owners)
     output_head = output_head_tensor(plan)
+    config = config or plan
+    architectures = tuple(config.get("architectures", ()))
+    profile = profile_from_config(config) if architectures else None
+    head_names = output_head_aliases(profile) if profile else ("lm_head",)
+    head_blocks = {}
+    for block in dense:
+        for unit in members[block]:
+            tensor = plan["source_keys"][unit]
+            if tensor == output_head or tensor.removesuffix(".weight") in head_names:
+                require(tensor == output_head and len(members[block]) == 1,
+                        f"output head source binding differs at {block}")
+                head_blocks[block] = tensor
+    for block, (native, actual) in owners.items():
+        if block in head_blocks and architectures:
+            expected = censused_head_owner(architectures, head_blocks[block])
+            owners[block] = expected, actual
+        else:
+            expected = profile.to_vllm_internal_name(block) if profile else block
+        require(actual == expected, f"runtime module differs from the profile or construction census at {block}")
+    require_distinct_block_owners(owners)
     for block, native in dense.items():
         owner = block.split(".")
         for unit in members[block]:
@@ -634,9 +654,24 @@ def block_owners(plan, topology):
     return owners
 
 
-def deployed(plan, topo, manifest, *, serving_head=False):
+def deployed(plan, topo, manifest, *, config=None, files=None):
     """Bind producer module and role names to profile units in producer order."""
 
+    if "merged_from" in manifest:
+        parts = manifest["merged_from"]
+        require(type(manifest.get("export_identity")) is dict and "export_partition" not in manifest
+                and type(parts) is list and parts and all(
+            type(row) is dict and row.keys() == {"index", "path", "output_sha256"}
+            and type(row["index"]) is int and row["index"] == index
+            and type(row["path"]) is str and row["path"] and type(row["output_sha256"]) is dict
+            and all(name.endswith(".safetensors") and name == name.rsplit("/", 1)[-1]
+                    and is_sha256hex(digest) for name, digest in row["output_sha256"].items())
+            for index, row in enumerate(parts)) and len({row["path"] for row in parts}) == len(parts),
+            "invalid merged_from partition evidence")
+        if files is not None:
+            require(files == {f"part-{row['index']:05d}-{name}": digest for row in parts
+                              for name, digest in row["output_sha256"].items()},
+                    "merged_from shard digests differ from the export binding")
     require(topo is not None or not plan["fixed_members"], "fixed frames require a topology")
     expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
     fixed = {m: fmt for m, fmt in topo["fixed_wire_manifest"].items()
@@ -647,10 +682,19 @@ def deployed(plan, topo, manifest, *, serving_head=False):
         dense = plan.get("producer_modules", {})
         stacks = plan.get("stacks", {})
         sources = dense | {module: info["source"] for module, info in stacks.items()}
+        head = output_head_tensor(plan)
+        architectures = tuple((config or plan).get("architectures", ()))
+        if head and architectures:
+            target = censused_head_owner(architectures, head)
+            for module, native in dense.items():
+                if native == head.removesuffix(".weight"):
+                    require(plan["runtime_modules"][module] == target,
+                            f"runtime module differs from the construction census at {module}")
+                    sources[module] = target
         by_source = {source: module for module, source in sources.items()}
         require(len(by_source) == len(dense) + len(stacks), "ambiguous producer module mapping")
     else:
-        owners = block_owners(plan, topo)
+        owners = block_owners(plan, topo, config=config)
     source_keys = {v: k for k,v in plan["source_keys"].items()}
     source_keys.update({v["tensor"]: k for k,v in plan["expert_units"].items()})
     modules, assignment = {}, {}
@@ -662,11 +706,7 @@ def deployed(plan, topo, manifest, *, serving_head=False):
             module = by_source[native]
         else:
             module = by_roster[tuple(grouped)]
-            producer, runtime = owners[module]
-            # Tessera's checked partition merge writes the censused head owner for vLLM.
-            use_serving_head = (serving_head and native == runtime and manifest.get("merged_from")
-                                and is_output_head(info, plan))
-            require(native == producer or use_serving_head, f"producer module differs from the plan at {module}")
+            require(native == owners[module][0], f"producer module differs from the plan at {module}")
         require(module not in modules, "ambiguous producer module")
         formats, contract = manifest_role_formats(info, source_keys)
         fmt = block_format_key(formats)

@@ -4,7 +4,6 @@ from dataclasses import dataclass
 import re
 from types import MappingProxyType
 
-
 @dataclass(frozen=True)
 class PlatformTier:
     name: str
@@ -34,13 +33,7 @@ _FAMILIES = {alias: family for family, aliases in (
     (_BF, ("STOCK", "BF16", "PASSTHROUGH")), (_FP8, ("FP8", "FP8_E4M3", "FP8_DYNAMIC")),
     (_FP4, ("NVFP4", "FP4", "E2M1")), ("INT8", ("TESSERA_INT8_K1", "W8A8_INT8", "DP4A")),
 ) for alias in (family, *aliases)}
-_ACTIVATIONS = {
-    _BF: ("bf16_unquantized",),
-    _FP8: ("fp8_per_token_dynamic", "e4m3_per_row_unfloored_t2"),
-    _FP4: ("e2m1_group16_ue4m3_static", "e2m1_group16_ue4m3_dynamic_t2"),
-}
 _SUFFIXES = {_BF: (), _FP8: ("A8_DYN", "T2"), _FP4: ("A4_DYN", "T2")}
-_RATE_BOUNDS = {_BF: (256, 3584), _FP8: (256, 2048), _FP4: (128, 1024), "TESSERA_INT8_K1": (256, 2048)}
 _OPTION = re.compile(r"(TESSERA_[A-Z0-9]+_K[0-9]+)_(?:R([1-9][0-9]*)|G(?:0|[1-9][0-9]*))"
                      r"(?:(@|_ACT_|_)([a-zA-Z0-9_]+))?")
 
@@ -74,6 +67,8 @@ def tier_admits_family(tier: str, family: str) -> bool:
 
 def format_family(format_name: str) -> str:
     """Map a fixed frame, family, rate, or group option to its precision family."""
+    from .activation_operators import FAMILY_ACTIVATIONS, validate_pact_rate
+
     if isinstance(format_name, str):
         if format_name in _FAMILIES:
             return _FAMILIES[format_name]
@@ -82,14 +77,10 @@ def format_family(format_name: str) -> str:
         match = _OPTION.fullmatch(format_name)
         if match:
             family, rate, marker, suffix = match.groups()
-            if family not in _RATE_BOUNDS:
-                raise ValueError(f"unknown precision family {family!r}")
-            low, high = _RATE_BOUNDS[family]
-            if rate is not None and not low <= int(rate) <= high:
-                raise ValueError(f"{family} rate must be in [{low}, {high}]")
+            validate_pact_rate(family, int(rate) if rate is not None else None)
             if marker is None:
                 return _FAMILIES[family]
-            allowed = _SUFFIXES if marker == "_" else _ACTIVATIONS
+            allowed = _SUFFIXES if marker == "_" else FAMILY_ACTIVATIONS
             if suffix in allowed.get(family, ()):
                 return family
     raise ValueError(f"unknown format {format_name!r}")

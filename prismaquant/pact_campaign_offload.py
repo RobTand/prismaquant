@@ -82,6 +82,21 @@ def passthrough_identity(root, mapping, keys):
     return records
 
 
+def authenticated_fixed_source(plan, expected_files):
+    from tessera.checkpoint_identity import SourceSnapshot, source_identity
+    from tessera.source_digest_cache import SourceDigestCache
+
+    model = Path(plan["model"])
+    snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
+    source = source_identity(model, workers=1, snapshot=snapshot)
+    bind_source(plan, source, expected_files)
+    identities = passthrough_identity(model, source["tensors"], plan["fixed_source_bytes"])
+    config = campaign_json((model / "config.json").read_bytes())
+    snapshot.require_unchanged()
+    config.pop("quantization_config", None)
+    return identities, config
+
+
 def composed_index(body, mapping, shared):
     payload = sum(end-start for name in set(mapping.values())
                   for row in read_tensor_header(body/name).values() for start,end in [row["data_offsets"]])
@@ -308,7 +323,7 @@ def export_arm(spec, base, output):
     if plan["tensor_parallel"] > 1:
         from .pact_campaign_plan import deployed
         modules, _ = deployed(plan, topology, campaign_json((checkpoint/"tessera_serving_manifest.json").read_bytes()),
-                              serving_head=True)
+                              config=configs[1], files=exported["files"])
         rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
     write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
           source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha, body_index_sha256=exported["auxiliary_sha256"].get(INDEX),

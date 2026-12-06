@@ -5212,6 +5212,8 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/registry",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/source_read_plan",
         "@pq_pip//safetensors",
@@ -15603,6 +15605,10 @@ pq_py_library(
     srcs = [
         "prismaquant/pact_platform_tiers.py",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
+    ],
 )
 
 pq_py_library(
@@ -17809,6 +17815,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/activation_operators",
         ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_io",
@@ -19053,6 +19060,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/commingling_receipt",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_offload",
@@ -19062,6 +19070,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_catalog",
         ":prismaquant/pact_checkpoint_files",
+        ":prismaquant/pact_v2_binder",
         "@pq_pip//tessera_quant",
     ],
 )

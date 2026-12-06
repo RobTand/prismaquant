@@ -19,7 +19,7 @@ from .pact_checkpoint_catalog import (
 )
 from .pact_checkpoint_files import (
     checked_tensor_header, frame_identity, frame_module_identity, frame_price_identity, freeze_file,
-    operative_frame_scales, require_fixed_source_bytes, tensor_parts,
+    operative_frame_scales, require_fixed_source_bytes, require_fixed_source_identity, tensor_parts,
     verified_module_tensors,
 )
 
@@ -116,6 +116,33 @@ def _campaign_prices(spec, base):
     return black, variants, menus, provenance, topology
 
 
+def _resident_backings(priced, prices_path, shards):
+    """Project the replayed TP1 census onto the published frame shards."""
+    from .commingling_receipt import exact_receipt_json
+    from .pact_campaign_report import _replay_owner_index
+    from .pact_v2_binder import PhysicalSchedule
+
+    source = Path(priced["input_directory"])
+    receipt = exact_receipt_json(pinned_bytes(source, priced["inputs"]["receipt"]))
+    schedule = PhysicalSchedule.read(pin(prices_path.parent, priced["schedule"]))
+    index = _replay_owner_index(receipt, schedule)
+    by_owner = defaultdict(set)
+    for (block, fmt), shard in shards.items():
+        for owner in index[f"{fmt}/{block}", block]:
+            by_owner[owner].add(shard)
+    fixed = set(map(tuple, priced["stock"]))
+    backings = defaultdict(int)
+    for row in receipt["resident_inventory"]:
+        owners = {(owner["operator"], owner["module"]) for owner in row["owners"]}
+        if owners & fixed:
+            backings[()] += row["byte_count"]
+        else:
+            selected = tuple(sorted(set().union(*(by_owner[owner] for owner in owners))))
+            if selected:
+                backings[selected] += row["byte_count"]
+    return [[list(shards), size] for shards, size in sorted(backings.items())]
+
+
 def _stable_shard(destination, parts):
     """Write a canonical safetensors header and stream the original tensor bytes."""
     header = {"__metadata__": {"format": "pt"}}
@@ -186,15 +213,16 @@ def _producer_evidence(doc):
                 pricing_backend=platform if is_rdna_pricing_backend(platform) else "cuda")
 
 
-def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fixed, fixed_floor, residency):
+def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fixed, fixed_floor, residency,
+                  fixed_source):
     from .pact_campaign_offload import passthrough_identity
-    from .pact_campaign_plan import deployed
+    from .pact_campaign_plan import deployed, is_output_head
 
     inputs = priced["inputs"]
     inputs_root = Path(priced["input_directory"])
     catalog = read_pin(inputs_root, inputs["catalog"])
     require(catalog["plan_inputs"]["sha256"] == inputs["plan_inputs"]["sha256"], "wire catalog plan differs")
-    shards, shared, config, quantization, manifest, arms = {}, None, None, None, None, []
+    shards, components, config, quantization, manifest, arms = {}, None, None, None, None, []
     for arm in sorted(spec["exports"], key=lambda item: item["binding"]["sha256"]):
         checkpoint = (base / arm["checkpoint"]).resolve(strict=True)
         binding = read_pin(base, arm["binding"])
@@ -209,7 +237,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
         require(config in (None, current) and quantization in (None, quant) and manifest in (None, common),
                 "export config or serving admission differs across arms")
         config, quantization, manifest = current, quant, common
-        deployed_modules, _ = deployed(plan, topology, doc)
+        deployed_modules, _ = deployed(plan, topology, doc, config=current, files=binding["files"])
         require(len(groups) == len(deployed_modules), "unowned config groups in export")
         for block, info in deployed_modules.items():
             fmt = info["format"]
@@ -243,7 +271,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                 fmt = info["format"]
                 (group, scheme), = ((key, row) for key, row in groups.items() if row["targets"] == [native])
                 parts = verified_module_tensors(native, original, scheme, frozen, mapped,
-                                                remainder, headers)
+                                                remainder, headers, head=is_output_head(info, plan))
                 remainder.difference_update(parts)
                 name = expected[block, fmt]
                 if name not in shards:
@@ -255,12 +283,13 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remainder), "unowned wire or scale in export")
             parts = tensor_parts(frozen, mapped, remainder, headers)
-            identity = passthrough_identity(frozen, mapped, remainder)
-            if shared is None:
-                shared = identity
+            expected_body = fixed_source["bytes"].keys() - fixed_source["ple_weight_map"].keys()
+            require_fixed_source_bytes({name: fixed_source["bytes"][name] for name in expected_body},
+                                       {name: end - begin for name, (_, (_, begin, end)) in parts.items()})
+            require_fixed_source_identity(fixed_source["tensors"], passthrough_identity(frozen, mapped, remainder))
+            if components is None:
                 payloads, components, mtp_duplicate = _components(
                     fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()), config, residency)
-            require(shared == identity, "passthrough bytes differ across exports")
             for name, (parts, modules, schemes, role_units, runtime) in pending.items():
                 shards[name] = _put_shard(root, recipe, name, parts, modules=modules, groups=schemes, role_units=role_units)
                 if runtime not in modules:
@@ -338,10 +367,6 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, config, 
     ple_map = ple.get("weight_map", {})
     expected = plan["fixed_source_bytes"]
     require(ple_map.keys() <= expected.keys(), "host PLE roster differs from the source plan")
-    require_fixed_source_bytes(
-        {name: size for name, size in expected.items() if name not in ple_map},
-        {name: end - begin for name, (_, (_, begin, end)) in shared.items()},
-    )
     for name, row in shared.items():
         require("ngram_embedding" not in name, "host PLE leaked into the body export")
         component = optional_component(name)
@@ -455,6 +480,7 @@ def _publish_revisions(output, catalog_root, catalog, recipe, choices, readme):
 
 def package_campaign(spec, base, output):
     """Stage the full catalog and exact loader files for each published revision."""
+    from .pact_campaign_offload import authenticated_fixed_source
     from .pact_campaign_plan import block_owners, output_head_tensor
 
     required_assets = {"tokenizer_config.json", *spec.get("required_loader_assets", [])}
@@ -466,7 +492,12 @@ def package_campaign(spec, base, output):
     require(plan["topology_sha256"] == inputs["topology"]["sha256"]
             and plan["tensor_parallel"] == 1 and plan["engine_options"].get("language_model_only") is True
             and not plan["engine_options"].get("speculative_config"), "catalog requires a text-only TP1 Stage 3 baseline")
-    owners = block_owners(plan, topology)
+    wire_catalog = read_pin(inputs_root, inputs["catalog"])
+    source_files = read_pin(inputs_root, wire_catalog["source_files"])
+    identities, source_config = authenticated_fixed_source(plan, source_files)
+    fixed_source = dict(bytes=plan["fixed_source_bytes"], tensors=identities,
+                        ple_weight_map=plan["shared_files"].get("weight_map", {}))
+    owners = block_owners(plan, topology, config=source_config)
     catalog_root = output / "catalog"
     catalog_root.mkdir()
     members = dict(sorted(priced["members"].items()))
@@ -505,7 +536,8 @@ def package_campaign(spec, base, output):
     recipe = {}
     residency = _optional_residency(spec, base, priced, variants)
     shards, components, config, quant, manifest, mtp_duplicate = _arm_variants(
-        spec, base, catalog_root, recipe, priced, plan, topology, expected | fixed, fixed, fixed_floor, residency)
+        spec, base, catalog_root, recipe, priced, plan, topology, expected | fixed, fixed, fixed_floor, residency,
+        fixed_source)
     require(plan["quantizable_params"] == priced["quantizable_params"]
             and config["architectures"] == plan["architectures"], "export and price population differ from the plan")
     text_args = required_engine_args(config, False)
@@ -522,11 +554,11 @@ def package_campaign(spec, base, output):
                                      frontiers=frontiers, components=components, assets=assets,
                                      quantizable_params=priced["quantizable_params"], total_unique_params=plan["total_unique_params"]))
     sref = write(catalog_root, SENSITIVITY, sensitivity)
-    fixed_source = dict(bytes=plan["fixed_source_bytes"], ple_weight_map=plan["shared_files"].get("weight_map", {}))
+    backings = _resident_backings(priced, pin(base, spec["variants"]["blackwell"]["prices"]).path, expected)
     serving = dict(schema=f"{SCHEMA}.serving.v1", config=config, quantization=quant, manifest=manifest, shards=recipe,
                    mtp_duplicate_bytes=mtp_duplicate, block_owners=owners,
                    fixed_blocks={shard: block for (block, _), shard in fixed.items()},
-                   fixed_source=fixed_source)
+                   fixed_source=fixed_source, resident_backings=backings)
     mref = write(catalog_root, SERVING, codec.encoded(serving))
     priced_frames = {shard: frame_price_identity(priced["frames"][f"{fmt}/{block}"])
                      | frame_module_identity(*owners[block])
@@ -537,6 +569,7 @@ def package_campaign(spec, base, output):
     index = dict(schema=INDEX_SCHEMA, catalog_revision="catalog", sensitivity_sha256=sref["sha256"],
                  priced_frames_sha256=codec.sha256(priced_frames),
                  fixed_source_sha256=codec.sha256(fixed_source),
+                 resident_backings_sha256=codec.sha256(backings),
                  serving_sha256=mref["sha256"], stage0_2=provenance, text_only_engine_args=text_args, tiers={})
     catalog = CheckpointCatalog(codec.encoded(index), sensitivity)
     choices = {}

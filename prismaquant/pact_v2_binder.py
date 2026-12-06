@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
+from functools import lru_cache
 from itertools import chain, product
 from math import ceil
 from pathlib import Path
@@ -23,7 +24,7 @@ from .pact_exact_v2 import (
     PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_balanced_workload_point,
     select_latency_aware_frontier_point, solve_pact_v2,
 )
-from .activation_operators import candidate_activation, resolve_activation_contract
+from .activation_operators import candidate_activation, resolve_activation_contract, validate_pact_rate
 from .tessera_formats import parse_tessera_format_name
 
 SCHEMA = "prismaquant.pact_frontier.v2"
@@ -174,6 +175,17 @@ def _active_labels(receipt, workload):
     return tuple(labels)
 
 
+@lru_cache(maxsize=4096)
+def _bound_tessera_rate(fmt, structure):
+    try:
+        parsed = parse_tessera_format_name(fmt, structure=structure)
+        if parsed is not None:
+            validate_pact_rate(parsed[0].name, parsed[1])
+        return parsed
+    except ValueError as exc:
+        raise CoverageError(f"{fmt}: {exc}") from exc
+
+
 class _Inventory:
     def __init__(self, receipt):
         self.zero = (0,) * receipt.scope.tensor_parallel
@@ -315,7 +327,7 @@ def _bind_option(receipt, labels, option, model_ticks, rank_owners, inventory, l
         rungs = []
         for member in binding.members:
             fmt = option.assignment[member]
-            parsed = parse_tessera_format_name(fmt, structure=op.structure)
+            parsed = _bound_tessera_rate(fmt, op.structure)
             coverage.require((parsed[0].name if parsed else "stock") == op.family, f"{member}/{fmt}: operator family mismatch")
             if parsed:
                 coverage.require(resolve_activation_contract(op.family, candidate_activation(fmt)) == op.activation_contract,
@@ -443,6 +455,9 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     model_ticks = defaultdict(list)
     rank_owners = defaultdict(set)
     for op in receipt.scope.operators.values():
+        if op.family != "stock":
+            for rung in set(op.reference_rungs):
+                _bound_tessera_rate(op.candidate(rung), op.structure)
         for module in op.modules:
             rank_owners[module].add((op.rank, module))
     options = tuple(chain.from_iterable(schedule.blocks))

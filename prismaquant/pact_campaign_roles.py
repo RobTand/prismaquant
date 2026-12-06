@@ -12,6 +12,17 @@ _FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:@(
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 
 
+@lru_cache(maxsize=128)
+def censused_head_owner(architectures, tensor):
+    from tessera.export_serving import construction_entry, mapped_head_owner, offered_head_owners
+
+    entry = construction_entry(architectures)
+    owner = mapped_head_owner(entry, tensor, offered_head_owners(entry), required=True)
+    if owner is None:
+        raise ValueError(f"construction census lacks an output head for {tensor}")
+    return owner
+
+
 def optional_component(tensor):
     if tensor.startswith("model.visual."):
         return "vision"

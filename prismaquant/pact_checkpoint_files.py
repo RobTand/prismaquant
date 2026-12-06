@@ -8,9 +8,9 @@ from stat import S_ISREG
 from struct import unpack
 
 from .contract_checks import Contract, strict_json_loads
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex
 from .pact_campaign_roles import (
-    block_format_key, manifest_role_formats, optional_component, require_distinct_block_owners, routed_rungs,
+    block_format_key, censused_head_owner, manifest_role_formats, optional_component, require_distinct_block_owners, routed_rungs,
 )
 from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -73,7 +73,7 @@ def operative_frame_scales(name, info):
             for group, values in groups.items()}
 
 
-def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, headers):
+def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, headers, *, head):
     from tessera.errors import GrammarError
     from tessera.fused_frame import parse_fused
     from tessera.metadata import module_activation_contract, requires_input_global_scale
@@ -81,7 +81,6 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
 
     require(group["format"] == "TESSERA" and group["targets"] == [name], f"invalid config group at {name}")
     scheme = group["scheme"]
-    head = len(module["roles"]) == 1 and name.split(".")[-1] == "lm_head"
     declared = validate_tessera_scheme(scheme, name, lm_head=head)
     operator = module_activation_contract(module["family"], module, name)
     require(declared["family"] == module["family"] and declared["activation_contract"] == operator
@@ -209,7 +208,17 @@ def require_fixed_source_bytes(expected, actual):
         raise ValueError(f"fixed source tensor roster or byte count differs at {', '.join(changed[:8])}")
 
 
+def require_fixed_source_identity(expected, actual):
+    for name, identity in actual.items():
+        require(expected.get(name) == identity, f"fixed source tensor dtype, shape or content differs at {name}")
+
+
 def verify_catalog_shards(root, recipe, catalog):
+    from .model_profiles import profile_from_config
+
+    config = recipe["config"]
+    profile = profile_from_config(config)
+    head_names = profile.output_head_names()
     owners = recipe["block_owners"]
     require_distinct_block_owners(owners)
     fixed_blocks = recipe["fixed_blocks"]
@@ -224,7 +233,7 @@ def verify_catalog_shards(root, recipe, catalog):
     require(codec.sha256(fixed_source) == catalog.index["fixed_source_sha256"], "fixed source inventory differs from the plan")
     ple = fixed_source["ple_weight_map"]
     components = {shard: key for key, row in catalog.components.items() for shard in row["shards"]}
-    passthrough, offloaded = {}, {}
+    passthrough, offloaded, identities = {}, {}, {}
     frames = {}
     for filename, row in recipe["shards"].items():
         path = str(root / filename)
@@ -240,10 +249,19 @@ def verify_catalog_shards(root, recipe, catalog):
         if row["modules"]:
             (name, module), = row["modules"].items()
             group, = row["groups"].values()
-            remaining.difference_update(verified_module_tensors(name, module, group, root, mapping, remaining, headers))
+            roles = module["roles"]
+            head = len(roles) == 1 and roles[0]["tensor"].removesuffix(".weight") in head_names
+            remaining.difference_update(verified_module_tensors(
+                name, module, group, root, mapping, remaining, headers, head=head))
             runtime = row.get("runtime_module", name)
             require(owners[blocks[filename]] == [name, runtime],
                     f"verified frame identities differ from priced frames at {filename}")
+            if head:
+                expected = censused_head_owner(tuple(config["architectures"]), roles[0]["tensor"])
+                require(name == expected, f"producer module differs from the construction census at {filename}")
+            else:
+                expected = profile.to_vllm_internal_name(blocks[filename])
+            require(runtime == expected, f"runtime module differs from the profile or construction census at {filename}")
             frames[filename] = dict(frame_identity(module, operative_frame_scales(name, module)),
                                     **frame_module_identity(name, runtime), **format_binding)
             require(not remaining, f"unowned tensor in catalog frame {filename}")
@@ -257,8 +275,12 @@ def verify_catalog_shards(root, recipe, catalog):
                 offloaded[name] = filename
             begin, end = header[name]["data_offsets"]
             passthrough[name] = end - begin
+            identities[name] = [header[name]["dtype"], header[name]["shape"],
+                                file_range_sha256hex(path, start + begin, end - begin)]
     require(ple == offloaded, "host PLE shard inventory differs from the source plan")
     require_fixed_source_bytes(fixed_source["bytes"], passthrough)
+    require(fixed_source["tensors"].keys() == passthrough.keys(), "fixed source identity roster differs")
+    require_fixed_source_identity(fixed_source["tensors"], identities)
     return codec.sha256(frames)
 
 

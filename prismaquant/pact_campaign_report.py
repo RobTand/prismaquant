@@ -4,6 +4,7 @@ from fractions import Fraction
 from itertools import groupby
 from pathlib import Path
 
+from .activation_operators import candidate_format
 from .commingling_receipt import ComminglingReceipt, exact_receipt_json
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_campaign_io import (
@@ -123,7 +124,7 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
         require(manifests, "fixed frames require pinned producer manifest evidence")
         for name, ref in manifests.items():
             manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
-            mapped = deployed(plan, topology, manifest, serving_head=True)[0] if plan and topology is not None else {}
+            mapped = deployed(plan, topology, manifest)[0] if plan and topology is not None else {}
             for module, expected in fixed.items():
                 source = mapped[module]["source_module"] if mapped else module
                 info = manifest["modules"].get(source, {})
@@ -207,9 +208,21 @@ def _replay_owner_index(receipt, schedule=None):
                     modules = {use.module for use in option.operators}
                     require(len(modules) == 1, "mixed frame requires one physical module")
                     module, = modules
-                    owners = [(use.operator, use.module) for use in option.operators]
-                    require(sorted(owner_index.setdefault((f"{tag}/{module}", module), owners)) == sorted(owners),
-                            "mixed frame has conflicting census owners")
+                    uses = {receipt["scope"]["operators"][use.operator]["rank"]: use for use in option.operators}
+                    owners = owner_index.setdefault((f"{tag}/{module}", module),
+                                                    [(use.operator, module) for use in option.operators])
+                    for key, _ in owners:
+                        op = receipt["scope"]["operators"][key]
+                        use = uses[op["rank"]]
+                        if key != use.operator:
+                            ref = receipt["scope"]["operators"][use.operator]
+                            require(all(op[field] == ref[field] for field in (
+                                "role_order", "role_rows", "columns", "structure", "family"))
+                                and [candidate_format(f"{op['family']}_R{rung}", op.get("activation_contract"))
+                                     for rung in op["reference_rungs"]] == [option.assignment[m] for m in use.members],
+                                "mixed frame has conflicting census owners")
+                    require({receipt["scope"]["operators"][key]["rank"] for key, _ in owners} == uses.keys(),
+                            "mixed frame has incomplete census owners")
     return owner_index
 
 
