@@ -290,18 +290,27 @@ def synthesize_packed_expert_col_weights(
     added: list[str] = []
     for p in sorted(act_dir.glob("*.pt")):
         qn, X, source_row_indices = _load_act_entry(p)
-        src = profile.source_tensor_name(qn)
+        src_candidates = (profile.source_tensor_name(qn),)
+        if qn != src_candidates[0]:
+            src_candidates = (*src_candidates, qn)
+        src = src_candidates[0]
         split_gate0 = f"{src}.0.gate_proj.weight"
-        packed_gate_up_key = next(
-            (
-                cand for cand in (
-                    f"{src}.gate_up_proj",
-                    f"{src}.gate_up_proj.weight",
-                )
-                if cand in wm
-            ),
-            None,
-        )
+        packed_gate_up_key = None
+        for cand_src in src_candidates:
+            cand_split = f"{cand_src}.0.gate_proj.weight"
+            cand_packed = next(
+                (
+                    cand for cand in (
+                        f"{cand_src}.gate_up_proj",
+                        f"{cand_src}.gate_up_proj.weight",
+                    )
+                    if cand in wm
+                ),
+                None,
+            )
+            if cand_split in wm or cand_packed is not None:
+                src, split_gate0, packed_gate_up_key = cand_src, cand_split, cand_packed
+                break
         if split_gate0 not in wm and packed_gate_up_key is None:
             continue                    # not a supported experts module
         gu_name, dn_name = f"{qn}.gate_up_proj", f"{qn}.down_proj"

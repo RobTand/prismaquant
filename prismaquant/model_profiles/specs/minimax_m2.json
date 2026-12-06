@@ -12,7 +12,24 @@
   },
   "naming": {
     "live_to_recipe": [],
-    "recipe_to_source": [],
+    "recipe_to_source": [
+      {
+        "regex": "^(model[.]layers[.][0-9]+)[.]mlp[.]",
+        "replace": "\\1.block_sparse_moe."
+      },
+      {
+        "regex": "([.]block_sparse_moe[.]experts[.][0-9]+[.])gate_proj(?=$|[.])",
+        "replace": "\\1w1"
+      },
+      {
+        "regex": "([.]block_sparse_moe[.]experts[.][0-9]+[.])down_proj(?=$|[.])",
+        "replace": "\\1w2"
+      },
+      {
+        "regex": "([.]block_sparse_moe[.]experts[.][0-9]+[.])up_proj(?=$|[.])",
+        "replace": "\\1w3"
+      }
+    ],
     "recipe_to_vllm": [
       {
         "regex": "\\.block_sparse_moe\\.experts\\.([0-9]+)\\.w1(?=$|[.])",

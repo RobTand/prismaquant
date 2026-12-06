@@ -12,7 +12,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from .contract_checks import strict_json_loads
 from .digests import SOURCE_SLICE_BLOCK_BYTES, bytes_sha256hex, chunks_sha256hex
 from .io_buffers import MemoryViewReader, private_file_view
-from .safetensors_header import read_descriptor_header
+from . import safetensors_header
 
 
 def load_mapped_weights(raw):
@@ -237,7 +237,7 @@ class DescriptorShardReader:
     """PyTorch safetensors on a borrowed FD with owned or private mapped storage."""
 
     def __init__(self, fd, framework, device="cpu", *, own_cpu_bytes=True,
-                 verify_bytes: Callable[[str, str, int], None] | None = None):
+                 verify_bytes: Callable[[str, str, int], None] | None = None, consume_header=None):
         if framework not in ("pt", "pytorch"):
             raise ValueError("capture source requires a PyTorch safetensors reader")
 
@@ -246,10 +246,12 @@ class DescriptorShardReader:
 
         def record_digest(prefix, blob):
             self.header_digest = chunks_sha256hex((prefix, blob)), len(prefix) + len(blob)
+            if consume_header is not None:
+                consume_header(prefix, blob)
 
         self._verify_bytes = verify_bytes
         self._own_cpu_bytes = own_cpu_bytes
-        header, base, size = read_descriptor_header(fd, loads=decode, consume=record_digest)
+        header, base, size = safetensors_header.read_descriptor_header(fd, loads=decode, consume=record_digest)
         self._metadata = header.pop("__metadata__", None)
         if self._metadata is not None and (type(self._metadata) is not dict
                 or any(type(v) is not str for v in self._metadata.values())):

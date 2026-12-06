@@ -11,41 +11,20 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from fnmatch import fnmatchcase
 from importlib import import_module
 from typing import Any
 
 import torch.nn as nn
 
 from ...contract_checks import _optional_str
+from ...model_structure_metadata import (
+    SPEC_DEFAULT_PRIORITY, NameRewriteRule, SpecMatch, apply_name_rewrites,
+)
 from ...recipe_names import recipe_owner_entries, recipe_owner_name
 from ..spec_documents import read_structure_document, structure_spec_ids
 
 
 SCHEMA = "prismaquant.model_structure.v1"
-
-# ---------------------------------------------------------------------------
-# Detection vocabulary
-# ---------------------------------------------------------------------------
-#
-# `match` is the declarative form of `ModelProfile.matches()`.  It is
-# deliberately tiny: the nine in-tree profiles are predicates over
-# `(model_type in set, architecture glob)`, and the two non-prefix cases
-# (`qwen3.py`'s exact architectures and `qwen3_5_dense.py`'s "not a Moe" veto)
-# need exactly the glob and the negative list below.  Anything richer belongs
-# in Python, not in JSON.
-MATCH_KEYS = frozenset({
-    "model_type",             # exact strings
-    "architectures",          # fnmatch globs (an exact name is a valid glob)
-    "architectures_exclude",  # fnmatch globs; any hit vetoes the whole match
-})
-
-# `priority` orders detection: LOWER is consulted first, like a sort rank.
-# Built-in profiles declare 100..199 in `registry.py`'s historical list order;
-# `ModelProfile.priority` defaults to 0 so a third-party `register_profile()`
-# still wins outright (the documented insert-at-front contract).  A spec that
-# declares no priority resolves after every Python profile.
-SPEC_DEFAULT_PRIORITY = 1000
 
 # ---------------------------------------------------------------------------
 # Export lanes (EXPORT_CONTAINER vocabulary)
@@ -108,111 +87,6 @@ def canonical_export_lane(name: str) -> str:
             f"{retired}"
         )
     return lane
-
-
-@dataclass(frozen=True)
-class SpecMatch:
-    """Declarative detection predicate — the spec form of ``matches()``.
-
-    Verdict: an ``architectures_exclude`` hit vetoes unconditionally; otherwise
-    the profile claims the config when ``model_type`` matches exactly OR any
-    declared architecture glob matches any declared architecture.
-    """
-
-    model_type: tuple[str, ...] = ()
-    architectures: tuple[str, ...] = ()
-    architectures_exclude: tuple[str, ...] = ()
-
-    @classmethod
-    def from_dict(cls, payload: Mapping[str, Any] | None) -> "SpecMatch":
-        payload = payload or {}
-        unknown = sorted(set(payload) - MATCH_KEYS)
-        if unknown:
-            raise ValueError(
-                f"unsupported model-structure match keys: {unknown}; "
-                f"vocabulary is {sorted(MATCH_KEYS)}"
-            )
-        return cls(
-            model_type=tuple(str(v) for v in payload.get("model_type", ())),
-            architectures=tuple(str(v) for v in payload.get("architectures", ())),
-            architectures_exclude=tuple(
-                str(v) for v in payload.get("architectures_exclude", ())
-            ),
-        )
-
-    @property
-    def declared(self) -> bool:
-        return bool(self.model_type or self.architectures)
-
-    def claims(
-        self,
-        model_type: str | None,
-        architectures: Iterable[str] | None,
-    ) -> bool:
-        archs = [str(a) for a in (architectures or ())]
-        for pattern in self.architectures_exclude:
-            if any(fnmatchcase(arch, pattern) for arch in archs):
-                return False
-        if model_type and str(model_type) in self.model_type:
-            return True
-        for pattern in self.architectures:
-            if any(fnmatchcase(arch, pattern) for arch in archs):
-                return True
-        return False
-
-
-@dataclass(frozen=True)
-class NameRewriteRule:
-    """One declarative name rewrite.
-
-    Supported forms:
-      - exact replacement: ``{"exact": "lm_head", "replace": "head"}``
-      - prefix replacement: ``{"prefix": "model.", "replace": ""}``
-      - strip/add prefix: ``{"strip_prefix": "a.", "add_prefix": "b."}``
-      - regex substitution: ``{"regex": "...", "replace": "..."}``
-
-    Rules are applied in file order.  ``stop`` ends the rule chain after a
-    match, which is useful for top-level names that should not flow through
-    later generic regexes.
-    """
-
-    exact: str | None = None
-    prefix: str | None = None
-    strip_prefix: str | None = None
-    regex: str | None = None
-    replace: str = ""
-    add_prefix: str = ""
-    stop: bool = False
-
-    @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> "NameRewriteRule":
-        return cls(
-            exact=_optional_str(payload.get("exact")),
-            prefix=_optional_str(payload.get("prefix")),
-            strip_prefix=_optional_str(payload.get("strip_prefix")),
-            regex=_optional_str(payload.get("regex")),
-            replace=str(payload.get("replace", "")),
-            add_prefix=str(payload.get("add_prefix", "")),
-            stop=bool(payload.get("stop", False)),
-        )
-
-    def apply(self, name: str) -> tuple[str, bool]:
-        if self.exact is not None:
-            if name != self.exact:
-                return name, False
-            return self.replace, True
-        if self.prefix is not None:
-            if not name.startswith(self.prefix):
-                return name, False
-            return self.replace + name[len(self.prefix):], True
-        if self.strip_prefix is not None:
-            if not name.startswith(self.strip_prefix):
-                return name, False
-            return self.add_prefix + name[len(self.strip_prefix):], True
-        if self.regex is not None:
-            new_name, n_subs = re.subn(self.regex, self.replace, name)
-            return new_name, n_subs > 0
-        return name, False
 
 
 @dataclass(frozen=True)
@@ -863,16 +737,6 @@ def iter_structure_specs() -> tuple[ModelStructureSpec, ...]:
         if spec is not None:
             specs.append(spec)
     return tuple(specs)
-
-
-def apply_name_rewrites(name: str, rules: Iterable[NameRewriteRule]) -> str:
-    out = str(name)
-    for rule in rules:
-        out_next, matched = rule.apply(out)
-        out = out_next
-        if matched and rule.stop:
-            break
-    return out
 
 
 def graph_for_profile(model, profile, *, spec: ModelStructureSpec | None = None) -> ModelGraph:

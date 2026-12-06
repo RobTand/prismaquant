@@ -6704,9 +6704,6 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    data = [
-        "//:files/prismaquant/model_profiles/specs",
-    ],
     timeout = "moderate",
 )
 
@@ -14541,6 +14538,7 @@ pq_py_library(
         "//:prismaquant/autoscale",
         "//:prismaquant/cost_streaming",
         "//:prismaquant/file_identity",
+        "//:prismaquant/model_runtime",
         "//:prismaquant/perturbed_x_cache",
         "//:prismaquant/production_weight_cache",
         "//:prismaquant/streamed_model_identity",
@@ -14557,7 +14555,9 @@ pq_py_library(
         ":test_tessera_campaign_packed_lib",
         ":test_tessera_campaign_resume_lib",
         "@pq_pip//pytest",
+        "@pq_pip//safetensors",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -27440,9 +27440,11 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
         "//:prismaquant/memory_management",
+        "//:prismaquant/model_runtime",
         "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_campaign_hessian",
         "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/pact_campaign_wire",
         "//:prismaquant/row_embedding",
         "//:prismaquant/tensor_digests",
@@ -27454,6 +27456,7 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -35681,10 +35684,12 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/model_runtime",
         "//:prismaquant/moe_imatrix",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
