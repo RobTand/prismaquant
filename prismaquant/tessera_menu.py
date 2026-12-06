@@ -748,7 +748,7 @@ def _route_admission(
         measured_allowable = not measured_reason
     recipe = tessera_served_wire_recipe(family, rung, structure=structure, refuse_unattested=False)
     route = tessera_serving_route(family, recipe, rung)
-    serialisable = tessera_rung_is_serialisable(name, structure=structure)
+    serialisable = tessera_rung_is_serialisable(name, structure)
 
     from .tessera_runtime_contract import TesseraContract
 

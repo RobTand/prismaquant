@@ -114,7 +114,7 @@ def clear_serialisable_cache() -> None:
 
 
 @lazily_sized_cache(grid_space_rung_keys)
-def tessera_rung_is_serialisable(name: str, *, structure: str | None = None) -> bool:
+def tessera_rung_is_serialisable(name: str, structure: str | None = None) -> bool:
     """Can the *wire* carry this rung's bytes at all?
 
     Distinct from "does a runtime serve it".  ``_grid_for`` admits any
