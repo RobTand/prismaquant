@@ -6127,6 +6127,7 @@ pq_py_library(
         "prismaquant/pact_campaign_hessian.py",
     ],
     data = [
+        ":files/prismaquant/kernels",
         "prismaquant/pact_campaign_hessian.py",
         "prismaquant/row_embedding.py",
     ],
