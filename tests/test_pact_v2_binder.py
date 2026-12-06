@@ -333,15 +333,21 @@ def test_signed_site_residual_and_hold_for_fused_and_split_readers(tmp_path, fus
     from tests.pact_timing_fixtures import pin_measured_tuples
     wire["ticks_per_ms"] = 3_000_000
     wire["checkpoint_rows"][0]["price"] = price(33)
-    pin_measured_tuples(tmp_path,wire,[(D,[u.operator for u in operators],999_943)])
+    capture = (D, [u.operator for u in operators], 999_943)
+    pin_measured_tuples(tmp_path, wire, [capture])
     whole = best(case.run(caps=cap, schedule=replace(case.schedule, blocks=((measured,),))))
     assert whole["phase_ticks"] == point["phase_ticks"] and whole["breakdown"]["blocks"][0]["site_ticks"] == [{}]
-    pin_measured_tuples(tmp_path, wire, [(D,["gate"],400_000), (D,["up"],600_000)])
+    parts = [(D, ["gate"], 400_000), (D, ["up"], 600_000)]
     wire["site_rows"][0]["price"] = price(-57)
-    assert best(case.run(caps=cap))["phase_ticks"] == point["phase_ticks"]
-    changed = replace(option, phase_ms={D:"0.1"})
-    refused = case.run(caps=cap, schedule=replace(case.schedule, blocks=((changed,),)))
-    assert refused["status"] == "coverage_error" and "isolated reader timings differ" in refused["first_refusal"]
+    repinned = replace(option, phase_ms=measured.phase_ms)
+    for observations, refusal in (([capture], "whole-tuple timing differs"),
+                                  ([capture, *parts], "isolated reader timings differ"),
+                                  (parts, "isolated reader timings differ")):
+        pin_measured_tuples(tmp_path, wire, observations)
+        priced, = best(case.run(caps=cap))["breakdown"]["blocks"]
+        assert (priced["isolated_ticks"], priced["block_ticks"]) == ([1_000_000], [999_943])
+        refused = case.run(caps=cap, schedule=replace(case.schedule, blocks=((repinned,),)))
+        assert refused["status"] == "coverage_error" and refusal in refused["first_refusal"]
 
 
 def test_full_census_preserves_rank_ownership_and_charges_shared_backings_once(tmp_path):

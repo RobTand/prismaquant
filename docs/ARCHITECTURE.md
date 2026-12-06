@@ -25923,7 +25923,7 @@ Each held-out trial names an A/A evidence file. Its `held_out` capture must matc
 For measured whole tuples, Stage 2 seals the synchronous fit times by phase and ordered readers, with each reader's module, lane and reference rungs.
 The receipt rejects a model that contradicts a sealed time for the same module, rank, phase, lane and role rungs.
 Absolute control durations must be nonnegative and must be positive for single-token decode. Role deltas can be signed.
-Stage 3 checks each applicable sealed time for isolated, measured and modeled options. A measured-only campaign retains its producer catalog and exact runtime image.
+Stage 3 checks individual reader times against the isolated sum. It checks a measured or modeled whole-tuple time against the block total after applying the signed site residual. A measured-only campaign retains its producer catalog and exact runtime image.
 Mixed campaigns record per-rung dispatcher checks in the serving census. Archived censuses use the recorded serving runtime for this check.
 Dense BF16 and the output head span R256 through R3584. Routed BF16 ends at R2048.
 Routed FP8_T2 admits R512, R768, R1024, and R1280. E2M1 spans R128 through R1024.
