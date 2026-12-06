@@ -45,8 +45,7 @@ def _cache(tmp_path):
 
 
 def _stub(monkeypatch, name, seen, marker=b"routed"):
-    import types
-    stub = types.SimpleNamespace()
+    stub = SimpleNamespace(text=getattr(owners, name).text)
     stub.encoded = lambda v: seen.append((name, v)) or marker
     stub.sha256 = lambda v: hashlib.sha256(stub.encoded(v)).hexdigest()
     monkeypatch.setattr(owners, name, stub)
