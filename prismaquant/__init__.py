@@ -13,12 +13,6 @@ Older cross-layer allocators are archived under archive/cross_layer_2026-05-09
 for artifact replay and comparison."""
 
 from importlib import import_module
-from importlib.metadata import PackageNotFoundError, version
-
-try:
-    __version__ = version("prismaquant")
-except PackageNotFoundError:
-    __version__ = "0.0.0+unknown"
 
 _LAZY_EXPORTS = {
     "FormatSpec": ".format_registry", "REGISTRY": ".format_registry",
@@ -34,6 +28,15 @@ __all__ = ["__version__", *_LAZY_EXPORTS]
 
 
 def __getattr__(name):
+    if name == "__version__":
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            value = version("prismaquant")
+        except PackageNotFoundError:
+            value = "0.0.0+unknown"
+        globals()[name] = value
+        return value
     module = _LAZY_EXPORTS.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

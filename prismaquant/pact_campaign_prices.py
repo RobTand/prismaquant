@@ -12,14 +12,10 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier
+from .pact_checkpoint_files import frame_identity, frame_price_identity
 from .pact_v2_block import BlockOption
 from .pact_campaign_plan import assignment_tag, deployed, format_entry, is_output_head, local_geometry, require_launch_geometry
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
-
-
-def frame_identity(info, scales, *, modeled=False):
-    digest = modeled_roles_digest if modeled else codec.sha256
-    return dict(roles_sha256=digest(info["roles"]), operative_scales=scales)
 
 
 def priced_frame_identities(priced, modules):
@@ -30,7 +26,7 @@ def priced_frame_identities(priced, modules):
             require(info["container_bytes"] == frame["container_bytes"]
                     and modeled_roles_digest(info["roles"]) == frame["roles_sha256"],
                     f"served modeled frame differs at {name}")
-        identities[name] = {key: frame[key] for key in ("roles_sha256", "operative_scales")}
+        identities[name] = frame_price_identity(frame)
     return identities
 
 

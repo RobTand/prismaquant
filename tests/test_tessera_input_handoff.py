@@ -14,6 +14,7 @@ from prismaquant import tessera_export_lane as lane
 from prismaquant.tessera_campaign import write_export_inputs
 
 UNIT = "model.layers.0.self_attn.o_proj"
+COLUMNS = 256
 POLICY = "legacy_6_over_calibration_amax.v1"
 TRIPLE = {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 4096}
 
@@ -40,7 +41,7 @@ def producer():
 
 def _write(root, h=1.0, scale=1.0):
     return write_export_inputs(
-        root, hessians={UNIT: torch.eye(32) * h} if h is not None else None,
+        root, hessians={UNIT: torch.eye(COLUMNS) * h} if h is not None else None,
         hessian_rows={UNIT: 4}, hessian_identity=TRIPLE,
         static_scales={UNIT: scale} if scale is not None else {},
         static_scale_policy=POLICY)
@@ -85,10 +86,10 @@ def _case(tmp_path, monkeypatch, capsys, *, h=1.0, scale=1.0, bf16=False):
         "input_global_scales": {UNIT + ".input_global_scale": scale} if scale is not None else {}}
     src = tmp_path / "src"
     src.mkdir()
-    weight = torch.randn(64, 32, generator=torch.Generator().manual_seed(0)).bfloat16()
+    weight = torch.randn(64, COLUMNS, generator=torch.Generator().manual_seed(0)).bfloat16()
     save_file({UNIT + ".weight": weight}, str(src / "model.safetensors"))
     (src / "config.json").write_text(json.dumps({"architectures": ["Qwen3ForCausalLM"],
-        "hidden_size": 32, "intermediate_size": 32}))
+        "hidden_size": COLUMNS, "intermediate_size": 32}))
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({UNIT + ".weight": "PASSTHROUGH" if bf16 else {
         "grid": "E2M1x2" if scale is not None else "E4M3", "q256": 896 if scale is not None else 1024}}))
@@ -142,8 +143,8 @@ def test_republication_after_intake_keeps_the_consumed_snapshot(
     out, build, digest = _case(tmp_path, monkeypatch, capsys)
     require = producer.PricedInputsSnapshot.require
 
-    def republish_after_intake(self, activation, scales):
-        require(self, activation, scales)
+    def republish_after_intake(self, activation, scales, *, omitted=()):
+        require(self, activation, scales, omitted=omitted)
         _write(tmp_path, h=2.0, scale=4.0)
         build.write_text("{}")
         assert activation.capture_sha256() == digest

@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
+from functools import lru_cache
 from itertools import chain, product
 from math import ceil
 from pathlib import Path
@@ -22,7 +23,7 @@ from .pact_exact_v2 import (
     PricedExecutionPlan, RankBytes, SolveResult, exact_column, price_assignment, select_balanced_workload_point,
     select_latency_aware_frontier_point, solve_pact_v2,
 )
-from .activation_operators import candidate_activation, resolve_activation_contract
+from .activation_operators import candidate_activation, resolve_activation_contract, validate_pact_rate
 from .tessera_formats import parse_tessera_format_name
 
 SCHEMA = "prismaquant.pact_frontier.v2"
@@ -173,6 +174,17 @@ def _active_labels(receipt, workload):
     return tuple(labels)
 
 
+@lru_cache(maxsize=4096)
+def _bound_tessera_rate(fmt, structure):
+    try:
+        parsed = parse_tessera_format_name(fmt, structure=structure)
+        if parsed is not None:
+            validate_pact_rate(parsed[0].name, parsed[1])
+        return parsed
+    except ValueError as exc:
+        raise CoverageError(f"{fmt}: {exc}") from exc
+
+
 class _Inventory:
     def __init__(self, receipt):
         self.zero = (0,) * receipt.scope.tensor_parallel
@@ -257,6 +269,8 @@ class _Inventory:
             op = receipt.scope.operators[key]
             by_module[m].add(op.format_scope)
             if op.family != "stock":
+                for rung in set(op.reference_rungs):
+                    _bound_tessera_rate(op.candidate(rung), op.structure)
                 owner_families.add(op.family)
         for m, specs in by_module.items():
             coverage.require(len(specs) == 1, f"fixed owner format mismatch across ranks for {m}")
@@ -315,7 +329,7 @@ def _bind_option(receipt, labels, option, whole_ticks, rank_owners, inventory, l
         rungs = []
         for member in binding.members:
             fmt = option.assignment[member]
-            parsed = parse_tessera_format_name(fmt, structure=op.structure)
+            parsed = _bound_tessera_rate(fmt, op.structure)
             coverage.require((parsed[0].name if parsed else "stock") == op.family, f"{member}/{fmt}: operator family mismatch")
             if parsed:
                 coverage.require(resolve_activation_contract(op.family, candidate_activation(fmt)) == op.activation_contract,
@@ -583,7 +597,7 @@ def _published_point(point, binding, fixed_launches):
 
 def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
                     caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
-                    backend="python", max_loss_rel: Number | None = None,
+                    backend="python", max_loss_rel: Number | None = None, format_check=None,
                     balanced_selection: BalancedSelectionPolicy | None = None) -> tuple[dict, _Binding | None, SolveResult]:
     """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
@@ -618,6 +632,12 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         spec = replace(spec, decode_only=True)
     binding = None
     try:
+        if format_check is not None:
+            for fmt in sorted({fmt for menu in bound.blocks for option in menu for fmt in option.assignment.values()}):
+                try:
+                    format_check(fmt)
+                except ValueError as exc:
+                    raise CoverageError(f"{fmt}: {exc}") from exc
         binding = _bind_problem(prices, bound, spec, caps, require_positive_times=bool(selection))
         result = solve_pact_v2(binding.problem, goal=goal, limits=limits, backend=backend)
     except CoverageError as exc:

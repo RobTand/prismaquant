@@ -26072,6 +26072,249 @@ If supplied, `allowed_formats` must match those formats and agree across the pri
 The `a16`, `fp8`, and `blackwell` tiers admit one, two, and three precision families.
 The registry maps hardware names to these menus. Serving still requires the pinned runtime evidence.
 
+**PACT checkpoint catalog (#5869).** Run
+`python -m prismaquant.pact_campaign package SPEC OUT` after the Stage 3 reports.
+Give `variants` three entries, `a16`, `fp8` and `blackwell`. Each entry supplies
+the pinned `prices` and `summary` files and the name of a complete,
+unconstrained `case`. The reports must use the same text-only TP1 census
+and Stage 0–2 inputs. Blackwell must cover every block's candidate formats
+in the pinned topology. Each lower tier must keep all choices it admits
+and use the same prices and frame evidence. Shared fixed frames must use
+an `a16` format. Fixed BF16 and passthrough weights also fit all three tiers.
+Campaign menus and the catalog use the intersection of the platform tier and Tessera wire bounds.
+The tier registry permits BF16 rates from R256 to R3584, FP8 rates from R256 to R2048,
+and FP4 rates from R128 to R1024. The catalog refuses INT8 and unknown formats.
+
+| Tier | Weight families | Hardware target aliases |
+|---|---|---|
+| `a16` | `TESSERA_BF16_K1` | `sm_80`, `sm_86`, `ampere`, `gfx1100`, `gfx1151`, `rdna3`, `rdna3.5`, `apple-silicon`, `m1`, `m2`, `m3`, `m4` |
+| `fp8` | A16 families and `TESSERA_E4M3_K1` | `sm_89`, `ada`, `sm_90`, `hopper`, `gfx1201`, `rdna4`, `gfx942`, `cdna3`, `m5` |
+| `blackwell` | FP8 families and `TESSERA_E2M1_K2` | `sm_100`, `sm_120`, `sm_121`, `gb10` |
+
+The packager replays the solve and reconstructs each point's resident bytes
+from the tensor census. The catalog rejects prices below the fixed resident floor.
+The catalog checks each tier's resident bytes and loss against its frontier point.
+The verifier checks each frontier price against the pinned census projection.
+Publication still requires served validation and serving admission.
+
+Give `exports` a list of `checkpoint` directories and pinned `binding` files
+from `export-arm`. The packager accepts direct and partition-merged Tessera exports.
+Together they must cover all measured block choices. Each fixed or variable
+frame must match the priced role hash and operative activation scales.
+The model profile defines each body module's runtime owner.
+A Qwen4 fused body frame keeps the checkpoint-facing producer module name.
+The Qwen4 output head uses the censused `language_model.lm_head` for the module,
+config target, and wire. Its role keeps the source name `lm_head.weight`.
+Stage 2 and the packager reject unfinished export partitions.
+They check partition records and shard digests for merged exports.
+They compare every config field outside `quantization_config` with the pinned
+source config. Each config group must name its exact producer module.
+The group targets and the ignore list must be disjoint.
+The packager authenticates fixed tensor names, types, shapes, and content
+against the source checkpoint. The verifier checks those same identities.
+Both check host PLE shard ownership.
+The packager reads each fused frame and checks its role names, row counts,
+and cached blob digests. It also reads the physical scale tensors.
+The routed check uses the pinned loader's FP32 reciprocal reduction for `w13` and `w2`.
+Each fused block or routed stack uses one family and activation contract.
+Stage 2 jobs measure uniform-per-block options. The uniform pricing path in
+`tools/pact_runtime_prices.py` prices those options.
+Mixed-rate PACT v2 pricing (#5877) supplies Stage 3 schedules with ordered
+per-role rates within one family and activation contract. The #5869 export,
+package, verify and catalog selection paths accept these priced schedules.
+Dense exports store the ordered rates in `TSRFUSE1` frames. Routed exports
+use `unit_q256`.
+The export plan writes one entry per dense source tensor.
+It checks the tier, weight grid, rate and activation contract of each planned wire entry.
+Its fused scheme writes the rate list in physical role order.
+The plan writes one entry per routed source stack, with the first member's rate
+as `q256` and other rates in `unit_q256`. The override keys omit `.weight`.
+Gate and up must use the same rate in each expert.
+FP8 and BF16 can use multiple expert rate classes.
+NVFP4 can use a separate down rate and requires one class across the stack.
+The verifier checks the routed rate groups, classes and storage expert map.
+Each pin contains `path` and `sha256`. Paths are relative to `SPEC`.
+Give `assets` pins for `tokenizer_config.json`, `tokenizer.json`, and a chat template.
+Use the Transformers revision from the target serving image to package and verify.
+The packager loads the native config and tokenizer with local files and
+`trust_remote_code=False`. It encodes `Hello` and requires at least one token.
+It compiles the chat templates and renders a prompt.
+Vision also requires native image and processor configs. Qwen4 vision requires
+`video_preprocessor_config.json`. The native multimodal processor must load an
+image processor and render a prompt.
+Assets that declare remote code fail the loader check.
+List any additional required filenames in `required_loader_assets`.
+Give `optional_resident_bytes` a receipt pin for each supported optional head.
+Use null for an absent head or an MTP head that the draft loader cannot load.
+Give `flagship` a tier that loads without additional engine arguments.
+The optional decimal `epsilon` defaults to `0.0005` B2 loss.
+
+Each residency receipt uses `prismaquant.pact_checkpoint_catalog.optional_residency.v1`.
+Set `component` to `vision` or `mtp` and `basis` to `unique_cuda_resident_tensors`.
+Use the same TP1 scope for the text-only and enabled measurements.
+Bind the receipt with `scope_digest`, `plan_inputs_sha256`, and `source_files_sha256`.
+Set `baseline_assignment_sha256` to the digest of a replayed point.
+Pin each census with `baseline_census` and `enabled_census`. Use paths
+relative to `SPEC`. Each census repeats the receipt's basis, scope, plan,
+and source digests. Use the replayed digest as `body_assignment_sha256`
+in both records. Set `rank` to zero. Set the baseline census `component`
+to null and the enabled census `component` to the component's name.
+Each census gives unique `backings` with byte counts and logical owners.
+The packager checks their sum against `resident_cuda_bytes` in each census.
+The baseline sum must match the replayed point. The enabled census must
+retain each body backing with the same owners and byte count.
+The packager charges only added backings that belong to the selected head.
+Their sum must cover the component's source passthrough payload.
+The index pins the receipt digest and positive byte count for each selectable
+optional component. The serving recipe records these values.
+An MTP component that the loader refuses has a null resident price.
+
+The packager writes one deterministic safetensors file for each block choice.
+A uniform choice uses its format as its ID. A mixed choice uses the SHA-256
+of its canonical map from logical units to formats.
+Stage 3 price records key each frame by `<choice_id>/<block_module>`.
+Mixed shard names use a digest of the block module and this choice ID.
+Frontier rows use up to 16 bits per choice index. Each block can have up to 65,536 choices.
+Every tier and rung that selects the same choice reuses its shard.
+The output head uses an independent `lm-head-<format>.safetensors`
+file. The fixed base, vision and MTP each use dedicated files. The PLE files
+keep their input names and bytes and charge zero GPU resident bytes.
+The 70–90% card windows use the approved decimal GB steps. The grid clips
+at the first feasible and first minimum-loss point, deduplicates assignments,
+and prunes gains below epsilon. The card aliases use the best retained
+checkpoint within the low, midpoint and high budgets of each clipped window.
+Blackwell card aliases have no edition
+prefix. A16 and FP8 aliases start with `a16-` and `fp8-`. Exact endpoints use `-min`
+and `-max`. Vision adds `-vl` and MTP adds `-mtp` to a tier name.
+Payload bpp divides quantizable container bits by quantizable parameters.
+Disk bpp divides the bits of selected safetensors files by all unique source parameters.
+Resident bpp uses base resident parameters plus the selected optional parameters.
+It excludes host PLE parameters. Qwen4 text-only uses 35,037,607,040 resident parameters.
+
+`OUT/catalog` owns the verified shard and asset bytes, including host PLE.
+`OUT/main` has only the flagship shards, loader metadata and assets, the
+README, and the two selection documents. Each native tier directory has its
+selected shards, loader metadata and assets. Revision trees use regular files.
+Hard links share the frozen bytes within the package. Aliases for the same
+checkpoint also share the three generated loader files. The upload plan records
+the exact files, sizes, and SHA-256 digests for each revision.
+Run `python -m prismaquant.pact_checkpoint_catalog OUT verify` before upload.
+Use `verify --spec SPEC` with the original package spec to authenticate the
+source config, fixed tensors, resident backings and optional residency receipts.
+Keep the spec and its pinned inputs outside the publication.
+Without the spec, verification checks consistency within the publication.
+The verifier checks the published revision roster against the catalog.
+It regenerates the complete config, weight index and serving manifest for each
+published revision and compares their SHA-256 digests with the published bytes.
+The serving recipe pins the source config as canonical JSON without
+`quantization_config`. The verifier checks that digest before it applies the
+catalog's MTP settings, removes `language_model_only`, and regenerates each published config.
+The packager and verifier use the native safetensors parser to check tensor
+types, shapes and byte spans.
+The index pins each frame's priced role hash, operative scales, producer module
+name and vLLM owner. The serving recipe records `runtime_module` when it
+differs from the producer module key.
+The packager and verifier run the pinned Tessera scheme validator for every frame.
+They compare the scheme's geometry and rates with the manifest roles.
+Each routed group must declare the size of its largest wire blob as its stride.
+It checks that all required files are present in the upload plan and revision trees.
+Upload each revision as a complete tree.
+
+Serve a tier with `vllm serve REPO --revision NATIVE_REVISION` on its admitted runtime.
+Use the tier record's `native_revision` for a Hugging Face pull with only
+`--revision`. A null value means that this pull has no native revision.
+Qwen4's multimodal loader needs `--language-model-only` for a text-only
+checkpoint. The model config cannot enforce this argument.
+On Apple Silicon, use `CheckpointCatalog.select(budget, edition="a16", vision=False)`
+to select the Qwen4 text-only tier. The CLI accepts `--platform apple-silicon`
+and `--platform m4` for this selection. The A16 menu can include the BF16
+rungs R2560, R3072 and R3584. Call `materialize(..., acknowledge_engine_args=True)`
+to prepare the text-only checkpoint directly from the catalog.
+An MTP checkpoint needs `--speculative-config` with the specified MTP config.
+The catalog requires a passthrough `lm_head.weight` or tied embeddings for MTP.
+Selection, materialization and publication refuse MTP with a Tessera wire output head.
+The catalog retains the isolated MTP shard when the draft loader refuses it.
+
+Run `python -m prismaquant.pact_checkpoint_catalog OUT select --vram-budget 20
+--edition blackwell --kv-reserve 1 --no-vision` to price a text-only checkpoint.
+Use `--platform sm_90` to select the FP8 tier by hardware target.
+`--platform` accepts tier IDs and hardware aliases in any letter case.
+Use one of `--platform` and `--edition`.
+Use `--vision` and `--mtp` to include those weights. Add `--output CHECKPOINT`
+to make a local checkpoint with verified files. Give
+`--acknowledge-engine-args` if the choice requires engine arguments.
+Pass the manifest's `required_engine_args` to vLLM.
+Run `python -m prismaquant.pact_checkpoint_catalog OUT diff BEFORE AFTER`
+to read the added, removed and reused shard names and the disk byte delta.
+
+The Tessera pull integration uses these JSON schemas. All sizes are bytes.
+File SHA-256 fields are lowercase hex digests of the exact file bytes.
+The source config and optional residency digests use canonical JSON.
+The selector checks the syntax of the serving digest on open. Materialization
+and verification read and check the serving recipe bytes.
+
+| Catalog path | Schema | Fields |
+|---|---|---|
+| `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v2` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `priced_frames_sha256`, `fixed_source_sha256`, `stage0_2` input digests, `text_only_engine_args`, `flagship` tier name, and `tiers`. Each tier records its edition, options, native revision or null, required engine arguments, budget, resident and disk bytes, KV headroom, loss, and three bpp values. |
+| `sensitivity.json` | `prismaquant.pact_checkpoint_catalog.sensitivity.v2` | `blocks` maps each block ID to rows of `[choice_index, shard_index, wire_bytes, resident_bytes, loss_ticks]`. The indexes refer to the `formats` array of choice IDs and the sorted `shards` keys. `mixed_formats` maps each mixed choice ID to its lexically first role format. The selector uses this value to check tier admission. The verifier derives the choice ID and format from the roles in the pinned serving recipe. `shards` and `assets` map filenames to `{bytes, sha256}`. `fixed_formats` maps each fixed Tessera shard to its format. `components` gives each component's shards, resident bytes, parameter count, and optional residency receipt or MTP refusal. The file gives `loss_scale`, `choice_width`, `quantizable_params`, `total_unique_params`, and `frontiers`. |
+| `manifests/serving.json` | `prismaquant.pact_checkpoint_catalog.serving.v1` | Common `config`, `quantization` and `manifest` templates. `shards` maps filenames to `{tensors, payload_bytes, passthrough_bytes, modules, groups}`. `block_owners` binds each block to its producer and runtime names. `fixed_blocks` maps fixed frame shards to block IDs. `fixed_source` gives the Stage 0 tensor byte counts and host PLE weight map. Each mixed shard also gives `role_units`, the map from its manifest tensor names to canonical logical units. |
+
+The original two-edition 232-block Qwen4 CPU fixture serializes 224 tier records.
+Its selector reads 87,876 bytes of `manifests/index.json` and 170,764 bytes
+of `sensitivity.json`, for 258,640 bytes total. The native Blackwell
+minimum vision tier has a 2,864,873-byte weight index and a 16,516,062-byte
+serving manifest. The native Universal minimum vision tier has a
+2,864,873-byte weight index and a 16,483,845-byte serving manifest.
+These sizes use the Qwen4 tensor names and shapes with synthetic prices
+and role records. The selector does not read the native loader files.
+
+The x86 CPU check ran `python3 -m prismaquant.pact_checkpoint_catalog OUT select
+--vram-budget 80 --edition EDITION` in 31 new processes per edition.
+The longest Blackwell run took 71.78 ms. The longest Universal run took 81.43 ms.
+Flux job `f6aaFVQurzb` records both revisions' timings, profiles and CPU load in
+`/mnt/shared/flux-jobs/pq5869-r4fix-latency-PksnT0ep/`.
+
+The three-tier fixture has 232 blocks and one mixed choice per block.
+Its index uses 88,982 bytes and its sensitivity data uses 266,332 bytes.
+Flux job `f6bCLwbx1Z9` timed 31 fresh CPython 3.12 processes per command on one
+allocated x86 CPU. The command was
+`python -m prismaquant.pact_checkpoint_catalog OUT select --vram-budget 80`
+with either option in the table. The job used source checkouts and disabled
+bytecode writes. The baseline's Blackwell and Universal maxima were 97.14 ms
+and 98.27 ms.
+
+| Tier | `--edition` maximum | `--platform` input | `--platform` maximum |
+|---|---:|---|---:|
+| `a16` | 99.81 ms | `SM_80` | 99.23 ms |
+| `fp8` | 95.76 ms | `GFX1201` | 95.80 ms |
+| `blackwell` | 94.90 ms | `GB10` | 94.69 ms |
+
+The command logs, Python profiles and Netdata series are in
+`/mnt/shared/flux-jobs/pq5869-r5-7yAWny3o/bench-installed-release/`.
+
+Each edition's frontier is an array of
+`[resident_bytes, loss_ticks, packed_format_indices]`, ordered by increasing
+resident bytes and decreasing loss. Decode the Base64 string as a little-endian
+integer. Read `choice_width` bits per lexically sorted block, starting at bit zero.
+Each value indexes the block's lexically sorted choice IDs.
+The complete Stage 3 frontier yields an exact budget optimum.
+Block resident bytes record the measured option on the one TP1 rank.
+Two blocks can refer to the same backing. The frontier uses the replay's
+union of selected and fixed storage backings on that rank. The selector
+uses that total and adds the measured deltas for the selected optional heads.
+
+For `tessera pull`, resolve `catalog` to an immutable Hub commit before the
+first download. Verify the index and metadata against that commit and the
+two SHA-256 pins. Subtract the KV reserve and optional head costs from the
+budget. Binary-search the edition's resident column for the last fitting
+point. Fetch its shards, the selected component shards, and the loader assets
+with `huggingface_hub.hf_hub_download` at that commit. Verify each size and
+digest as you copy from the Hub blob cache. Merge the selected shard
+recipes into `config.json`, `model.safetensors.index.json` and
+`tessera_serving_manifest.json`. Use the Tessera producer metadata to
+derive the quantization method and rebuild the module totals.
+Publish the directory after all files pass verification.
+
 Only an admitted proposal or a verified single-format control can win. A digest-pinned historical replay can retain other reference rows for comparison. The selector accepts `auto` or a finite nonnegative tail eta.
 Each priced projection must receive a nonzero cotangent in the fit population. Trial receipts pin the census for their rank and arm. Stage 2 checks token-window disjointness and phase coordinates across arms. The schedule and boundary receipt both price synchronous draws at the slowest rank for each draw. The exporter cuts each parent frame with the Tessera TP slicer. Before starting vLLM, each multi-rank measurement repeats the cut on the mounted checkpoint and verifies the frame size, parent digest, rank digest and ordered role hashes.
 Calibration can supply source token spans in the `source_token_spans` JSON metadata of both pinned ID tensors or in one pinned `source_token_spans` file. The file maps each split to its `ids_sha256` and `rows`. Each row names its `corpus`, `document`, inclusive token `start` and exclusive `end`. Stage 2 rejects fit/gate overlap within a document and incomplete or conflicting coordinates.

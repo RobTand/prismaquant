@@ -667,14 +667,14 @@ def test_large_stock_passthrough_and_fixed_frame_share_storage(tmp_path, ranks):
     assert replay.assignment_sha256 == point["assignment_sha256"]
 
 
-def test_fixed_manifest_multi_rung_full_census_solves_replays_and_refuses_tampered_owners(tmp_path):
+@pytest.mark.parametrize("extra_rung", [832, 3585, 4096])
+def test_fixed_manifest_multi_rung_full_census_solves_replays_and_refuses_tampered_owners(tmp_path, extra_rung):
     observations, tables = hybrid_case(tmp_path)
     scope = observations["scope"]
-    # Add a second BF16 rung (R832) for fixed module "adapter" into the full resident_tensors census.
-    scope["operators"]["fixed0_r832"] = op_row(BF, "adapter", ("proj",), (832,), rank=0)
+    scope["operators"]["extra"] = op_row(BF, "adapter", ("proj",), (extra_rung,), rank=0)
     backings = [{k: v for k, v in row.items() if k != "evidence"} for row in observations["resident_inventory"]]
-    backings.append(dict(rank=0, backing="fixed0_r832/adapter", byte_count=99,
-                         owners=[dict(operator="fixed0_r832", module="adapter", tensor="weight")]))
+    backings.append(dict(rank=0, backing="extra/adapter", byte_count=99,
+                         owners=[dict(operator="extra", module="adapter", tensor="weight")]))
     census = pin(tmp_path, "census_multi_fixed", dict(
         scope_sha256=ComminglingScope.parse(scope).digest(),
         modules={k: op["modules"] for k, op in scope["operators"].items()},
@@ -701,11 +701,17 @@ def test_fixed_manifest_multi_rung_full_census_solves_replays_and_refuses_tamper
     raw = DIRECT_ASCII_STRICT.encoded(doc)
     replay = replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=point["point_id"], **args)
     assert replay.point_id == point["point_id"]
+    if extra_rung > 3584:
+        bad_pin = pin(tmp_path, "bound_extra", dict(built.schedule, fixed_owners=[["extra", "adapter"], ["output", "lm_head"]]))
+        refused = solve_and_publish_v2(**(args | {"schedule": bad_pin}))
+        assert (refused["status"], refused["points"]) == ("coverage_error", [])
+        assert f"{BF}_R{extra_rung}" in refused["first_refusal"]
+        return
 
     # Tampered fixed_owners (missing, duplicate, overlapping block, unknown owner, or omitted on ambiguous scope) fail closed.
     for bad_owners, expected_err in [
         ([["fixed0", "adapter"]], "fixed_owners does not match"),
-        ([["fixed0", "adapter"], ["fixed0_r832", "adapter"], ["output", "lm_head"]], "duplicate fixed owner"),
+        ([["fixed0", "adapter"], ["extra", "adapter"], ["output", "lm_head"]], "duplicate fixed owner"),
         ([["fixed0", "adapter"], ["output", "lm_head"], ["d/conv", "0.conv"]], "overlaps a block module"),
         ([["missing_op", "adapter"], ["output", "lm_head"]], "unknown fixed owner"),
         (None, "duplicate fixed owner"),

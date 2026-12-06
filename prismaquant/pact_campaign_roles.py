@@ -1,0 +1,211 @@
+"""Platform and role identities for the PACT checkpoint catalog."""
+
+from functools import lru_cache
+import re
+
+from .activation_operators import candidate_format, grid_family, resolve_activation_contract
+from .digests import DIRECT_ASCII_STRICT as codec
+from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
+
+
+_FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:@([a-z0-9_]+))?")
+PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+OPTIONAL_HEADS = ("vision", "mtp")
+
+
+def validate_serving_targets(quantization, modules, *, architectures):
+    """Check the checkpoint names that the Tessera loader reads."""
+    groups = quantization.get("config_groups") if isinstance(quantization, dict) else None
+    if not isinstance(groups, dict) or len(groups) != len(modules):
+        raise ValueError("config groups differ from the producer module roster")
+    targets = set()
+    for group in groups.values():
+        names = group.get("targets") if isinstance(group, dict) else None
+        if not isinstance(names, list) or len(names) != 1 or not isinstance(names[0], str):
+            raise ValueError("each config group must name one producer target")
+        targets.add(names[0])
+    if targets != modules.keys():
+        raise ValueError("config targets differ from the producer module roster")
+    ignore = quantization.get("ignore", [])
+    if not isinstance(ignore, list) or any(not isinstance(name, str) for name in ignore):
+        raise ValueError("invalid quantization ignore list")
+    if overlap := targets.intersection(ignore):
+        raise ValueError(f"targets {sorted(overlap)} are both declared and ignored")
+    if not architectures:
+        return
+    from tessera.serving.contract import construction_entry, vllm_module_name
+
+    entry = construction_entry(architectures)
+    if entry is None:
+        return
+
+    def mapped(name):
+        return vllm_module_name(entry, name) if "." in name and not name.startswith("re:") else name
+
+    runtime_targets = {mapped(name) for name in targets}
+    if len(runtime_targets) != len(targets):
+        raise ValueError("multiple declared targets map to the same runtime module")
+    if overlap := runtime_targets.intersection(map(mapped, ignore)):
+        raise ValueError(f"runtime targets {sorted(overlap)} are both declared and ignored")
+
+
+@lru_cache(maxsize=128)
+def censused_head_owner(architectures, tensor):
+    from tessera.export_serving import construction_entry, mapped_head_owner, offered_head_owners
+
+    entry = construction_entry(architectures)
+    owner = mapped_head_owner(entry, tensor, offered_head_owners(entry), required=True)
+    if owner is None:
+        raise ValueError(f"construction census lacks an output head for {tensor}")
+    return owner
+
+
+def optional_component(tensor):
+    if tensor.startswith("model.visual."):
+        return "vision"
+    if tensor.startswith(("mtp.", "model.mtp.")):
+        return "mtp"
+
+
+@lru_cache(maxsize=4096)
+def format_lane(fmt):
+    match = _FORMAT.fullmatch(fmt) if isinstance(fmt, str) else None
+    if match is None:
+        raise ValueError(f"unknown Tessera catalog format {fmt!r}")
+    family, q256, operator = match.groups()
+    if candidate_format(fmt) != fmt:
+        raise ValueError(f"noncanonical Tessera catalog format {fmt!r}")
+    format_family(fmt)
+    rate = int(q256)
+    if rate > _common_body_ceiling(family):
+        # Only the high rates depend on which body the producer selects.
+        if parser := _structure_aware_rate_parser():
+            parser(fmt, structure="dense")
+        else:
+            low, high = _producer_wire_bounds(family)
+            if not low <= rate <= high:
+                raise ValueError(f"{family} body_rate_q256 must be in [{low}, {high}], got {rate}")
+    return family, resolve_activation_contract(family, operator), rate
+
+
+@lru_cache(maxsize=3)
+def _common_body_ceiling(family):
+    from tessera.grammar import Q256_UNIT
+
+    grid, arity = family.removeprefix("TESSERA_").split("_K")
+    if grid.startswith("BF"):
+        bits = int(grid[2:])
+    else:
+        exponent, mantissa = grid[1:].split("M")
+        bits = 1 + int(exponent) + int(mantissa)
+    # TCQ spends one bit from each tuple. WINDOW can also encode these rates.
+    return bits * Q256_UNIT - Q256_UNIT // int(arity)
+
+
+@lru_cache(maxsize=1)
+def _structure_aware_rate_parser():
+    from inspect import signature
+    from .tessera_formats import parse_tessera_format_name
+
+    return parse_tessera_format_name if "structure" in signature(parse_tessera_format_name).parameters else None
+
+
+@lru_cache(maxsize=3)
+def _producer_wire_bounds(family):
+    from tessera.alphabet import BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid
+    from tessera.grammar import Q256_UNIT
+    from tessera.manifest import BodyKind
+    from tessera.wire_recipes import rung_ceiling, tcq_cap_q256, wire_recipe
+
+    base, arity = family.removeprefix("TESSERA_").split("_K")
+    grid = {"BF16": BF16_GRID, "E4M3": E4M3_GRID, "E2M1": E2M1_GRID}[base]
+    if arity != "1":
+        grid = tuple_grid(grid, int(arity))
+    high = rung_ceiling(grid) if wire_recipe(grid).body == BodyKind.WINDOW else tcq_cap_q256(grid)
+    return Q256_UNIT // grid.arity, high
+
+
+def require_distinct_block_owners(owners):
+    if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 for pair in owners.values()):
+        raise ValueError("each block needs one producer and one runtime module owner")
+    for index, kind in enumerate(("producer", "runtime")):
+        names = [pair[index] for pair in owners.values()]
+        if not all(isinstance(name, str) and name for name in names) or len(set(names)) != len(names):
+            raise ValueError(f"invalid or duplicate {kind} module owner")
+
+
+def tier_admits(edition, fmt, *, fixed=False):
+    try:
+        family = fmt if fixed and fmt in ("BF16", "PASSTHROUGH") else format_lane(fmt)[0]
+        return tier_admits_format(edition, family)
+    except (TypeError, ValueError):
+        return False
+
+
+def block_format_key(role_formats):
+    """Use the format for uniform blocks and the role-map digest otherwise."""
+    formats = set(role_formats.values())
+    return next(iter(formats)) if len(formats) == 1 else codec.sha256(role_formats)
+
+
+def routed_rungs(entries):
+    experts = {}
+    for expert, projection, q256 in entries:
+        rates = experts.setdefault(expert, {})
+        if type(expert) is not int or projection in rates:
+            raise ValueError("invalid routed expert projection")
+        rates[projection] = q256
+    if not experts or experts.keys() != set(range(len(experts))) or any(
+            row.keys() != set(PROJECTIONS) for row in experts.values()):
+        raise ValueError("incomplete routed expert projections")
+    return [tuple(experts[e][p] for p in PROJECTIONS) for e in range(len(experts))]
+
+
+def validate_role_formats(role_formats, *, matrix=None):
+    lanes = {format_lane(fmt)[:2] for fmt in role_formats.values()}
+    if len(lanes) != 1:
+        raise ValueError("block members must share one family and activation contract")
+    if matrix is not None:
+        if any(gate != up for gate, up, _ in matrix):
+            raise ValueError("gate and up need the same q256")
+        # Tessera e2m1_expert_rate_reason requires one schedule across experts.
+        if next(iter(lanes))[0] == "TESSERA_E2M1_K2" and len(set(matrix)) != 1:
+            raise ValueError("NVFP4 experts disagree on their rate schedule")
+
+
+_ROLE_FIELDS = ("tensor", "role", "rows", "cols", "row_offset", "source_rows", "padding_rows",
+                "expert", "group", "source_tensor", "source_slice", "source_layout")
+
+
+def role_shape(role):
+    return {k: role[k] for k in _ROLE_FIELDS if k in role}
+
+
+def modeled_roles_digest(roles):
+    return codec.sha256([role_shape(r) | {k: r[k] for k in
+        ("q256", "cached_blob_sha256", "blob_bytes", "wire", "storage_expert") if k in r} for r in roles])
+
+
+def module_role_formats(module, unit_by_tensor):
+    """Bind manifest roles to their canonical assignment units."""
+    from tessera.metadata import ROUTES, module_activation_contract
+
+    family = module["family"]
+    contract = module_activation_contract(family, module, "catalog frame")
+    grid, = ROUTES[family]["grids"]
+    weight = grid_family(grid)
+    formats = {}
+    for role in module["roles"]:
+        unit = unit_by_tensor[role["tensor"]]
+        if role.get("family", family) != family or role.get("grid", grid) != grid or role.get("activation_contract", contract) != contract:
+            raise ValueError(f"manifest role changes the lane at {unit}")
+        q256 = role["q256"]
+        if type(q256) is not int or q256 <= 0:
+            raise ValueError(f"invalid manifest q256 at {unit}")
+        fmt = candidate_format(f"{weight}_R{q256}", contract)
+        if formats.setdefault(unit, fmt) != fmt:
+            raise ValueError(f"dense slices disagree on q256 at {unit}")
+    matrix = (routed_rungs((r["expert"], r["role"], r["q256"]) for r in module["roles"])
+              if module.get("structure") == "routed_moe" else None)
+    validate_role_formats(formats, matrix=matrix)
+    return formats, contract

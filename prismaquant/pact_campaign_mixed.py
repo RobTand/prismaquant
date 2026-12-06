@@ -6,9 +6,10 @@ from pathlib import Path
 
 from tessera.fused_frame import frame_bytes
 
-from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+from .digests import file_sha256hex
 from .pact_campaign_io import catalog_record, require, role_digest, wire_roles
 from .pact_campaign_plan import assignment_tag
+from .pact_campaign_roles import modeled_roles_digest, role_shape
 
 
 def campaign_mixed_specs(raw, planned, order):
@@ -27,19 +28,6 @@ def campaign_mixed_specs(raw, planned, order):
         result[i] = tuple(map(mixed_spec_from_json, value if isinstance(value, list) else [value]))
         require(result[i], "empty mixed spec")
     return result
-
-
-_ROLE_FIELDS = ("tensor", "role", "rows", "cols", "row_offset", "source_rows", "padding_rows",
-                "expert", "group", "source_tensor", "source_slice", "source_layout")
-
-
-def role_shape(role):
-    return {k: role[k] for k in _ROLE_FIELDS if k in role}
-
-
-def modeled_roles_digest(roles):
-    return codec.sha256([role_shape(r) | {k: r[k] for k in
-        ("q256", "cached_blob_sha256", "blob_bytes", "wire", "storage_expert") if k in r} for r in roles])
 
 
 def check_anchor_roles(info, choices, catalog, template):
