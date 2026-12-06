@@ -1,4 +1,5 @@
 """Write the campaign frontier with per-point wire and resident proofs."""
+from collections import defaultdict
 from collections.abc import Mapping
 from fractions import Fraction
 from itertools import groupby
@@ -12,7 +13,7 @@ from .pact_campaign_io import (
     require, require_spark_host, role_digest, source_model_accounting, wire_roles, write,
 )
 from .pact_campaign_plan import deployed, manifest_format
-from .pact_campaign_roles import block_format_key
+from .pact_campaign_roles import EDITIONS, OPTIONAL_HEADS, block_format_key, tier_admits, validate_role_formats
 from .pact_platform_tiers import PLATFORM_TIERS, format_family, platform_tier
 from .pact_v2_binder import PhysicalSchedule, WorkloadSpec, replay_pareto_v2
 from .pact_v2_cli import replay_proposal_bytes
@@ -551,3 +552,179 @@ def catalog_frontier(base, refs):
             and frontier["points"] and all(value is None for value in frontier["caps"].values()),
             "catalog requires a complete, unconstrained Stage 3 frontier")
     return priced, schedule, frontier, _shared_catalog_pins(priced)
+
+
+def _edition_prices(prices, schedule, edition):
+    by_member = {frozenset(members): module for module, members in prices["members"].items()}
+    menus = defaultdict(dict)
+    for options in schedule["blocks"]:
+        for row in options:
+            module = by_member[frozenset(row["assignment"])]
+            formats = row["assignment"]
+            validate_role_formats(formats)
+            require(all(tier_admits(edition, fmt) for fmt in formats.values()),
+                    f"{edition} excludes a candidate format at {module}")
+            fmt = block_format_key(formats)
+            resident, = row["resident_bytes"]
+            require(fmt not in menus[module], "duplicate catalog block choice")
+            require(prices["frames"][f"{fmt}/{module}"]["container_bytes"] == row["wire_bytes"],
+                    f"schedule wire differs from the priced frame at {module}/{fmt}")
+            menus[module][fmt] = row["wire_bytes"], resident, Fraction(row["loss"]), formats
+    require(menus.keys() == prices["members"].keys(), "catalog block prices have incomplete coverage")
+    return menus
+
+
+def _campaign_prices(spec, base):
+    require(spec["variants"].keys() == set(EDITIONS), "supply a16, fp8 and Blackwell reports")
+    variants = {edition: catalog_frontier(base, spec["variants"][edition]) for edition in EDITIONS}
+    black, _, _, provenance = variants["blackwell"]
+    menus = {edition: _edition_prices(prices, schedule, edition)
+             for edition, (prices, schedule, _, _) in variants.items()}
+    require(all(shared == provenance and prices["members"] == black["members"]
+                and prices["fixed_frames"] == black["fixed_frames"] and prices["quantizable_params"] == black["quantizable_params"]
+                for prices, _, _, shared in variants.values()), "editions have different Stage 0–2 inputs")
+    topology = read_pin(Path(black["input_directory"]), black["inputs"]["topology"])
+    roster = {block["module"]: {fmt for _, fmt in block["candidate_formats"]} for block in topology["blocks"]}
+    require(roster.keys() == menus["blackwell"].keys(), "Blackwell block roster differs from topology")
+    for module, full in menus["blackwell"].items():
+        require({fmt for _, _, _, roles in full.values() for fmt in roles.values()} == roster[module],
+                f"Blackwell format menu differs from topology at {module}")
+    fixed = topology["fixed_wire_manifest"]
+    for edition, (prices, _, _, _) in variants.items():
+        allowed = None if prices.get("allowed_formats") is None else set(prices["allowed_formats"])
+        require(allowed is None or all(tier_admits(edition, fmt, fixed=fmt in fixed.values()) for fmt in allowed),
+                f"{edition} declares an excluded format")
+        for module, fmt in fixed.items():
+            require(tier_admits(edition, fmt, fixed=True)
+                    and (allowed is None or fmt in allowed or fmt in ("BF16", "PASSTHROUGH")),
+                    f"{edition} excludes fixed format {fmt} at {module}")
+        keys = [f"{fmt}/{module}" for module, fmt in fixed.items() if fmt not in ("BF16", "PASSTHROUGH")]
+        for module, full in menus["blackwell"].items():
+            expected = {fmt: row for fmt, row in full.items()
+                        if all(tier_admits(edition, f) for f in row[3].values())}
+            require(menus[edition][module] == expected and (
+                allowed is None or all(set(row[3].values()) <= allowed for row in expected.values())),
+                f"{edition} must keep its measured Tessera menu")
+            keys.extend(f"{fmt}/{module}" for fmt in expected)
+        for key in keys:
+            require(black["frames"][key] == prices["frames"][key], f"edition frame evidence differs at {key}")
+    return black, variants, menus, provenance, topology
+
+
+def _resident_backings(priced, prices_path, shards):
+    """Project the replayed TP1 census onto the published frame shards."""
+    source = Path(priced["input_directory"])
+    receipt = exact_receipt_json(pinned_bytes(source, priced["inputs"]["receipt"]))
+    schedule = PhysicalSchedule.read(pin(prices_path.parent, priced["schedule"]))
+    index = _replay_owner_index(receipt, schedule)
+    by_owner = defaultdict(set)
+    for (block, fmt), shard in shards.items():
+        for owner in index[f"{fmt}/{block}", block]:
+            by_owner[owner].add(shard)
+    fixed = set(map(tuple, priced["stock"]))
+    backings = defaultdict(int)
+    for row in receipt["resident_inventory"]:
+        owners = {(owner["operator"], owner["module"]) for owner in row["owners"]}
+        if owners & fixed:
+            backings[()] += row["byte_count"]
+        else:
+            selected = tuple(sorted(set().union(*(by_owner[owner] for owner in owners))))
+            if selected:
+                backings[selected] += row["byte_count"]
+    return [[list(shards), size] for shards, size in sorted(backings.items())]
+
+
+def _catalog_source(priced):
+    from .pact_campaign_offload import authenticated_fixed_source
+
+    base = Path(priced["input_directory"])
+    inputs = priced["inputs"]
+    plan = read_pin(base, inputs["plan_inputs"])
+    require(plan["topology_sha256"] == inputs["topology"]["sha256"]
+            and plan["tensor_parallel"] == 1 and plan["engine_options"].get("language_model_only") is True
+            and not plan["engine_options"].get("speculative_config"), "catalog requires a text-only TP1 Stage 3 baseline")
+    catalog = read_pin(base, inputs["catalog"])
+    require(catalog["plan_inputs"]["sha256"] == inputs["plan_inputs"]["sha256"], "wire catalog plan differs")
+    source_files = read_pin(base, catalog["source_files"])
+    identities, config = authenticated_fixed_source(plan, source_files)
+    fixed = dict(bytes=plan["fixed_source_bytes"], tensors=identities,
+                 ple_weight_map=plan["shared_files"].get("weight_map", {}))
+    return plan, config, fixed
+
+
+def authenticate_catalog_recipe(spec_path, catalog, recipe):
+    """Check the recipe against the external campaign inputs."""
+    path = Path(spec_path).resolve(strict=True)
+    base = path.parent
+    spec = campaign_json(path.read_bytes())
+    priced, variants, _, provenance, _ = _campaign_prices(spec, base)
+    require(catalog.index["stage0_2"] == provenance, "Stage 0–2 provenance differs from the spec")
+    _, config, fixed = _catalog_source(priced)
+    require(codec.encoded(recipe["fixed_source"]) == codec.encoded(fixed),
+            "fixed source inventory differs from the spec")
+    require(codec.sha256(config) == recipe["config_sha256"], "source config differs from the spec")
+    require(recipe["optional_residency"] == _optional_residency(spec, base, priced, variants),
+            "optional residency differs from the spec")
+    shards = {(block, catalog.formats[fmt]): catalog.names[shard]
+              for block, menu in catalog.table["blocks"].items() for fmt, shard, *_ in menu}
+    prices = pin(base, spec["variants"]["blackwell"]["prices"]).path
+    require(recipe["resident_backings"] == _resident_backings(priced, prices, shards),
+            "resident backings differ from the spec")
+
+
+def _optional_residency(spec, base, priced, variants):
+    refs = spec["optional_resident_bytes"]
+    require(refs.keys() == set(OPTIONAL_HEADS), "supply vision and MTP residency receipts or null")
+    inputs = priced["inputs"]
+    catalog = read_pin(Path(priced["input_directory"]), inputs["catalog"])
+    baselines = {point["assignment_sha256"]: point["resident_by_rank"][0]
+                 for _, _, frontier, _ in variants.values() for point in frontier["points"]}
+    result = {}
+    for component, ref in refs.items():
+        if ref is None:
+            continue
+        row = read_pin(base, ref)
+        binding = dict(basis="unique_cuda_resident_tensors", scope_digest=priced["scope_digest"],
+                       plan_inputs_sha256=inputs["plan_inputs"]["sha256"], source_files_sha256=catalog["source_files"]["sha256"])
+        require(row["schema"] == "prismaquant.pact_checkpoint_catalog.optional_residency.v1" and row["component"] == component
+                and all(row[key] == value for key, value in binding.items()),
+                f"{component} resident receipt scope differs")
+        assignment = row["baseline_assignment_sha256"]
+        binding["body_assignment_sha256"] = assignment
+        baseline, _ = _census_resident(base, row["baseline_census"], binding, None)
+        body, head = _census_resident(base, row["enabled_census"], binding, component)
+        require(body == baseline, f"{component} changed the body backings")
+        require(baselines.get(assignment) == sum(baseline.values()) and head > 0,
+                f"{component} resident receipt does not reconcile to the text-only frontier")
+        result[component] = dict(bytes=head, sha256=ref["sha256"])
+    return result
+
+
+def _census_resident(base, ref, binding, component):
+    from .pact_campaign_receipt import canonical_owners
+
+    doc = read_pin(base, ref)
+    require(all(doc[key] == value for key, value in binding.items()) and doc["component"] == component
+            and type(doc["rank"]) is int and doc["rank"] == 0, "optional census scope or body assignment differs")
+    backings, owners, body, head = set(), set(), {}, 0
+    for row in doc["backings"]:
+        name, size = row["backing"], row["byte_count"]
+        logical = canonical_owners(row)
+        require(isinstance(name, str) and name and name not in backings and type(size) is int and size > 0
+                and type(row["rank"]) is int and row["rank"] == 0 and logical
+                and all(isinstance(key, str) and key for owner in logical for key in owner)
+                and len(set(logical)) == len(logical) and owners.isdisjoint(logical),
+                "invalid optional census backing")
+        backings.add(name)
+        owners.update(logical)
+        prefixes = {"visual", "vision"} if component == "vision" else {"mtp"}
+        if component and all(
+                any(key.removeprefix("model.").partition(".")[0] in prefixes for key in (module, tensor))
+                for _, module, tensor in logical):
+            head += size
+        else:
+            body[logical] = size
+    total = sum(body.values()) + head
+    require(type(doc["resident_cuda_bytes"]) is int and 0 < total == doc["resident_cuda_bytes"],
+            "optional census total differs from unique backings")
+    return body, head

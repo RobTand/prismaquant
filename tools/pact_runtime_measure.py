@@ -11,7 +11,8 @@ from prismaquant.campaign_container_spec import TESSERA_CONTRACT_TARGET, TESSERA
 from prismaquant.pact_campaign_io import captured_trace, pinned_campaign_contract, qualified_image, readonly_files
 from prismaquant.pact_campaign_io import require_spark_host, runtime_result, serve_runtime_request, serving_cell_code
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
-from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, write
+from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, source_model_config, write
+from prismaquant.pact_campaign_roles import validate_serving_targets
 from tools.pact_runtime_live import live_probe_worker
 
 
@@ -136,8 +137,11 @@ def measure_arm(stage, spec, base, output):
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
         config = read_pin(checkpoint, dict(path="config.json", sha256=binding["config_sha256"]))
-        require(config["architectures"] == plan["architectures"], "export architectures differ from the plan")
+        quantization = config.pop("quantization_config")
+        require(codec.encoded(config) == codec.encoded(source_model_config(plan)),
+                "export changed the source configuration")
         modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"])
+        validate_serving_targets(quantization, manifest["modules"])
         if stage == "stage2":
             from prismaquant.pact_campaign_jobs import stage2_placement
 

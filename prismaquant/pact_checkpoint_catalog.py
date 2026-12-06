@@ -8,7 +8,7 @@ from collections import namedtuple
 
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_roles import EDITIONS, resolve_platform_tier, tier_admits
+from .pact_campaign_roles import EDITIONS, OPTIONAL_HEADS as HEADS, resolve_platform_tier, tier_admits
 
 GB = 10**9
 INDEX = "manifests/index.json"
@@ -20,7 +20,6 @@ MANIFEST = "tessera_serving_manifest.json"
 LOADER_FILES = (CONFIG, WEIGHT_INDEX, MANIFEST)
 REVISION_README = "README" + ".md"
 UPLOAD_PLAN = "upload-plan.json"
-HEADS = ("vision", "mtp")
 QWEN_VL = {"Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"}
 MTP_HEAD_ERROR = "The pinned MTP draft loader needs passthrough lm_head.weight or tied embeddings. Tessera wire heads need draft-loader support."
 MTP_COUNTS = ("mtp_num_hidden_layers", "num_mtp_layers", "num_nextn_predict_layers")
@@ -89,8 +88,8 @@ def _checked_json(raw, digest, schema):
     return doc
 
 
-def verify_revision_trees(output):
-    """Verify all local revision rosters and file bytes against the upload plan."""
+def verify_revision_trees(output, *, spec=None):
+    """Verify local revisions and authenticate them against the spec path when supplied."""
     from stat import S_ISREG
 
     plan = output / UPLOAD_PLAN
@@ -122,7 +121,7 @@ def verify_revision_trees(output):
             if inode not in digests:
                 digests[inode] = file_sha256hex(path)
             require(digests[inode] == record["sha256"], f"file identity differs for {path}")
-    _verify_catalog_revisions(output, revisions)
+    _verify_catalog_revisions(output, revisions, spec)
     return revisions
 
 
@@ -237,10 +236,25 @@ class CheckpointCatalog:
         require(type(self.table["loss_scale"]) is int and self.table["loss_scale"] > 0, "invalid loss scale")
         require(0 < self.table["quantizable_params"] <= self.table["total_unique_params"], "invalid model counts")
         refs = []
-        for record in self.components.values():
+        self.optional_residency = {}
+        for name, record in self.components.items():
             refs.extend(record["shards"])
-            CHECK.integer(record["resident_bytes"], where="component resident bytes", minimum=0)
+            resident = record["resident_bytes"]
+            if name == "mtp" and record["refusal"]:
+                require(resident is None and record["shards"] and "resident_receipt_sha256" not in record,
+                        "refused MTP must have no resident price")
+            else:
+                CHECK.integer(resident, where="component resident bytes", minimum=0)
+                if name in HEADS and record["shards"]:
+                    require(resident > 0, f"{name} shards require positive resident bytes")
+                    digest = CHECK.sha256(record.get("resident_receipt_sha256"), where=f"{name} residency receipt")
+                    self.optional_residency[name] = dict(bytes=resident, sha256=digest)
+                elif name in HEADS:
+                    require(resident == 0 and "resident_receipt_sha256" not in record,
+                            f"absent {name} cannot have a resident price")
             CHECK.integer(record["params"], where="component parameter count", minimum=0)
+        require(codec.sha256(self.optional_residency) == self.index["optional_residency_sha256"],
+                "optional residency differs from the catalog pin")
         require(sum(row["params"] for row in self.components.values()) == self.table["total_unique_params"]
                 and self.components["base"]["params"] >= self.table["quantizable_params"], "model populations differ")
         require(self.components["ple"]["resident_bytes"] == 0, "host PLE has GPU resident bytes")
@@ -283,6 +297,23 @@ class CheckpointCatalog:
                 previous_resident, previous_loss = resident, loss
             require(rows, f"empty {edition} frontier")
             self.resident[edition] = tuple(row[0] for row in rows)
+        for name, tier in self.index["tiers"].items():
+            extra = sum(head["resident_bytes"] for head in self._heads(tier["vision"], tier["mtp"]))
+            resident = CHECK.integer(tier["resident_bytes"], where=f"{name} resident bytes", minimum=floor) - extra
+            edition = tier["edition"]
+            row = bisect_right(self.resident[edition], resident) - 1
+            require(row >= 0 and self.table["frontiers"][edition][row][:2] == [resident, tier["loss_ticks"]]
+                    and tier["resident_bytes"] <= tier["budget_bytes"],
+                    f"{name} resident bytes differ from its frontier point")
+
+    def _serving_recipe(self, raw):
+        recipe = _checked_json(raw, self.index["serving_sha256"], "serving")
+        config = recipe["config"]
+        require("quantization_config" not in config and codec.sha256(config) == recipe["config_sha256"],
+                "serving recipe config differs from the source config digest")
+        require(codec.sha256(recipe["optional_residency"]) == self.index["optional_residency_sha256"],
+                "optional residency differs from the serving recipe")
+        return recipe
 
     @property
     def frame_formats(self):
@@ -371,7 +402,7 @@ class CheckpointCatalog:
 
         require(not choice.required_engine_args or acknowledge_engine_args is True,
                 f"acknowledge required engine arguments: {' '.join(choice.required_engine_args)}")
-        recipe = _checked_json(Path(fetch(SERVING)).read_bytes(), self.index["serving_sha256"], "serving")
+        recipe = self._serving_recipe(Path(fetch(SERVING)).read_bytes())
         with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as tmp:
             stage = Path(tmp)
             self.write_checkpoint(choice, recipe, stage)
@@ -402,12 +433,16 @@ class CheckpointCatalog:
         return dict(zip(LOADER_FILES, documents, strict=True))
 
 
-def _verify_catalog_revisions(output, revisions):
+def _verify_catalog_revisions(output, revisions, spec):
     from .pact_checkpoint_files import validate_loader_assets, verify_catalog_shards
 
     root = output / "catalog"
     catalog = CheckpointCatalog((root / INDEX).read_bytes(), (root / SENSITIVITY).read_bytes())
-    recipe = _checked_json((root / SERVING).read_bytes(), catalog.index["serving_sha256"], "serving")
+    recipe = catalog._serving_recipe((root / SERVING).read_bytes())
+    if spec is not None:
+        from .pact_campaign_report import authenticate_catalog_recipe
+
+        authenticate_catalog_recipe(spec, catalog, recipe)
     assets = catalog.table["assets"]
     require(revisions["catalog"] == catalog.shards | assets | {
         name: revisions["catalog"][name] for name in (INDEX, SENSITIVITY, SERVING)
@@ -422,6 +457,9 @@ def _verify_catalog_revisions(output, revisions):
     require(verify_catalog_shards(root, recipe, catalog) ==
             catalog.index["priced_frames_sha256"],
             "verified frame identities differ from priced frames")
+    for component, record in catalog.optional_residency.items():
+        payload = sum(recipe["shards"][name]["payload_bytes"] for name in catalog.components[component]["shards"])
+        require(record["bytes"] >= payload > 0, f"{component} resident receipt is below its passthrough payload")
     backings = recipe["resident_backings"]
     require(codec.sha256(backings) == catalog.index["resident_backings_sha256"],
             "resident backings differ from the replayed census")
@@ -514,7 +552,7 @@ def main(argv=None):
        [--vision | --no-vision] [--mtp | --no-mtp] [--kv-reserve GB]
        [--output CHECKPOINT] [--acknowledge-engine-args]
        REPOSITORY diff BEFORE AFTER
-       REPOSITORY verify""")
+       REPOSITORY verify [--spec SPEC]""")
         return
     try:
         require(len(argv) >= 2, "expected REPOSITORY and select, diff, or verify")
@@ -523,13 +561,16 @@ def main(argv=None):
         value_flags = ("budget", "vram-budget", "edition", "platform", "kv-reserve", "output")
         select_options = (*[name + "=" for name in value_flags],
                           "vision", "no-vision", "mtp", "no-mtp", "acknowledge-engine-args")
-        options, operands = gnu_getopt(args, "", select_options if command == "select" else ())
+        options, operands = gnu_getopt(args, "", select_options if command == "select" else
+                                      ("spec=",) if command == "verify" else ())
         require(command in ("select", "diff", "verify") and len(operands) == (2 if command == "diff" else 0),
                 "expected select, diff BEFORE AFTER, or verify")
         if command == "verify":
             from pathlib import Path
 
-            print(f"Verified {len(verify_revision_trees(Path(repository)))} revision trees")
+            require(len(options) <= 1, "verify accepts one --spec")
+            spec = Path(options[0][1]) if options else None
+            print(f"Verified {len(verify_revision_trees(Path(repository), spec=spec))} revision trees")
             return
         flags = {}
         for key, value in options:

@@ -11,6 +11,7 @@ from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex
 from .pact_campaign_roles import (
     block_format_key, censused_head_owner, manifest_role_formats, optional_component, require_distinct_block_owners, routed_rungs,
+    validate_serving_targets,
 )
 from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -397,6 +398,7 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers):
     method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
                                for name, g in groups.items())
     config["quantization_config"] = recipe["quantization"] | dict(quant_method=method, config_groups=groups)
+    validate_serving_targets(config["quantization_config"], modules)
     checkpoint_size = sum(catalog.shards[name]["bytes"] for name in selected)
     payload = sum(recipe["shards"][name]["payload_bytes"] for name in selected)
     passthrough = sum(recipe["shards"][name]["passthrough_bytes"] for name in selected)

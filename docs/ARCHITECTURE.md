@@ -26047,6 +26047,7 @@ and FP4 rates from R128 to R1024. The catalog refuses INT8 and unknown formats.
 
 The packager replays the solve and reconstructs each point's resident bytes
 from the tensor census. The catalog rejects prices below the fixed resident floor.
+The catalog checks each tier's resident bytes and loss against its frontier point.
 The verifier checks each frontier price against the pinned census projection.
 Publication still requires served validation and serving admission.
 
@@ -26058,7 +26059,11 @@ The model profile defines each body module's runtime owner.
 A Qwen4 fused body frame keeps the checkpoint-facing producer module name.
 The Qwen4 output head uses the censused `language_model.lm_head` for the module,
 config target, and wire. Its role keeps the source name `lm_head.weight`.
-Stage 2 checks partition records and shard digests when an export supplies them.
+Stage 2 and the packager reject unfinished export partitions.
+They check partition records and shard digests for merged exports.
+They compare every config field outside `quantization_config` with the pinned
+source config. Each config group must name its exact producer module.
+The group targets and the ignore list must be disjoint.
 The packager authenticates fixed tensor names, types, shapes, and content
 against the source checkpoint. The verifier checks those same identities.
 Both check host PLE shard ownership.
@@ -26114,6 +26119,9 @@ The baseline sum must match the replayed point. The enabled census must
 retain each body backing with the same owners and byte count.
 The packager charges only added backings that belong to the selected head.
 Their sum must cover the component's source passthrough payload.
+The index pins the receipt digest and positive byte count for each selectable
+optional component. The serving recipe records these values.
+An MTP component that the loader refuses has a null resident price.
 
 The packager writes one deterministic safetensors file for each block choice.
 A uniform choice uses its format as its ID. A mixed choice uses the SHA-256
@@ -26145,9 +26153,16 @@ Hard links share the frozen bytes within the package. Aliases for the same
 checkpoint also share the three generated loader files. The upload plan records
 the exact files, sizes, and SHA-256 digests for each revision.
 Run `python -m prismaquant.pact_checkpoint_catalog OUT verify` before upload.
+Use `verify --spec SPEC` with the original package spec to authenticate the
+source config, fixed tensors, resident backings and optional residency receipts.
+Keep the spec and its pinned inputs outside the publication.
+Without the spec, verification checks consistency within the publication.
 The verifier checks the published revision roster against the catalog.
 It regenerates the complete config, weight index and serving manifest for each
 published revision and compares their SHA-256 digests with the published bytes.
+The serving recipe pins the source config as canonical JSON without
+`quantization_config`. The verifier checks that digest before it applies the
+catalog's MTP settings, removes `language_model_only`, and regenerates each published config.
 The packager and verifier use the native safetensors parser to check tensor
 types, shapes and byte spans.
 The index pins each frame's priced role hash, operative scales, producer module
@@ -26187,7 +26202,8 @@ Run `python -m prismaquant.pact_checkpoint_catalog OUT diff BEFORE AFTER`
 to read the added, removed and reused shard names and the disk byte delta.
 
 The Tessera pull integration uses these JSON schemas. All sizes are bytes.
-SHA-256 fields are lowercase hex digests of the exact file bytes.
+File SHA-256 fields are lowercase hex digests of the exact file bytes.
+The source config and optional residency digests use canonical JSON.
 The selector checks the syntax of the serving digest on open. Materialization
 and verification read and check the serving recipe bytes.
 

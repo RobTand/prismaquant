@@ -278,6 +278,9 @@ def jobs(spec, base, output, published):
         elif stage in ("export-arm", "stage2", "stage4") and not mounts:
             target = Path(plan["model"] if stage == "export-arm" else payload["checkpoint"]).resolve(strict=True)
             mount(target, target)
+        if serving and payload.get("kind") != "teacher":
+            config = Path(plan["model"]) / "config.json"
+            mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
         writable = {results}
         if "source_digest_cache" in payload:

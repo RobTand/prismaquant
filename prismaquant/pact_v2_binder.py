@@ -270,6 +270,8 @@ class _Inventory:
             op = receipt.scope.operators[key]
             by_module[m].add(op.format_scope)
             if op.family != "stock":
+                for rung in set(op.reference_rungs):
+                    _bound_tessera_rate(op.candidate(rung), op.structure)
                 owner_families.add(op.family)
         for m, specs in by_module.items():
             coverage.require(len(specs) == 1, f"fixed owner format mismatch across ranks for {m}")
@@ -455,9 +457,6 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
     model_ticks = defaultdict(list)
     rank_owners = defaultdict(set)
     for op in receipt.scope.operators.values():
-        if op.family != "stock":
-            for rung in set(op.reference_rungs):
-                _bound_tessera_rate(op.candidate(rung), op.structure)
         for module in op.modules:
             rank_owners[module].add((op.rank, module))
     options = tuple(chain.from_iterable(schedule.blocks))

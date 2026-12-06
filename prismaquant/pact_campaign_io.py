@@ -95,6 +95,12 @@ def read_pin(root, record):
     return campaign_json(pinned_bytes(root, record))
 
 
+def source_model_config(plan):
+    config = read_pin(Path(plan["model"]), dict(path="config.json", sha256=plan["config_sha256"]))
+    config.pop("quantization_config", None)
+    return config
+
+
 def campaign_case_inputs(spec, case, *, receipt, schedule, scope):
     from .pact_campaign_roles import format_lane
 

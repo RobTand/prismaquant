@@ -10,6 +10,27 @@ from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_
 
 _FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:@([a-z0-9_]+))?")
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+OPTIONAL_HEADS = ("vision", "mtp")
+
+
+def validate_serving_targets(quantization, modules):
+    """Check the checkpoint names that the Tessera loader reads."""
+    groups = quantization.get("config_groups") if isinstance(quantization, dict) else None
+    if not isinstance(groups, dict) or len(groups) != len(modules):
+        raise ValueError("config groups differ from the producer module roster")
+    targets = set()
+    for group in groups.values():
+        names = group.get("targets") if isinstance(group, dict) else None
+        if not isinstance(names, list) or len(names) != 1 or not isinstance(names[0], str):
+            raise ValueError("each config group must name one producer target")
+        targets.add(names[0])
+    if targets != modules.keys():
+        raise ValueError("config targets differ from the producer module roster")
+    ignore = quantization.get("ignore", [])
+    if not isinstance(ignore, list) or any(not isinstance(name, str) for name in ignore):
+        raise ValueError("invalid quantization ignore list")
+    if overlap := targets.intersection(ignore):
+        raise ValueError(f"targets {sorted(overlap)} are both declared and ignored")
 
 
 @lru_cache(maxsize=128)

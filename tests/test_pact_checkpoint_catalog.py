@@ -25,7 +25,7 @@ from prismaquant.pact_campaign_io import campaign_json, write
 from prismaquant.pact_campaign_jobs import require_placement
 from prismaquant.pact_campaign_plan import build_campaign_plan
 from prismaquant.pact_campaign_report import catalog_frontier, report_campaign
-from prismaquant.pact_campaign_roles import block_format_key, format_lane
+from prismaquant.pact_campaign_roles import block_format_key, censused_head_owner, format_lane
 from prismaquant.pact_checkpoint_catalog import (
     CONFIG, INDEX, MANIFEST, MTP_HEAD_ERROR, REVISION_README, SCHEMA, SENSITIVITY, SERVING, UPLOAD_PLAN, WEIGHT_INDEX,
     CheckpointCatalog, encode_choices, gb_bytes, main, required_engine_args, tier_grid, verify_revision_trees,
@@ -332,7 +332,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
     profile = profile_from_config(source_config)
     runtime = {module: profile.to_vllm_internal_name(module) for module in members | fixed_members}
     if head in runtime:
-        runtime[head] = "lm_head" if pure_text else HEAD
+        runtime[head] = censused_head_owner((architecture,), source_keys[head])
     runtime.update(planned.get("runtime_modules", {}))
     optional = ({MTP: 14} if text_mtp else {}) if pure_text else {VISION: 10, MTP: 14}
     fixed_text = {FIXED: np.arange(4, dtype=np.float16).reshape(2, 2)} | (fixed_text or {})
@@ -665,6 +665,9 @@ def test_mtp_accepts_passthrough_or_tied_head(tmp_path, monkeypatch, tied):
     ("wrong-assignment", "census scope or body assignment differs"), ("forged-total", "total differs from unique backings"),
     ("shrunk-body", "vision changed the body backings"), ("foreign-backing", "vision changed the body backings"),
     ("changed-arm", "file identity"),
+    ("source-config", "export changed the source configuration"),
+    ("ignored-target", "both declared and ignored"),
+    ("unfinished-part", "unfinished export_partition"),
 ])
 def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
     spec = _make_campaign(tmp_path, monkeypatch, missing_scale=case == "no-scale", passthrough=case == "mtp-flagship")
@@ -723,6 +726,22 @@ def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
     elif case == "changed-arm":
         arm = tmp_path / "arm-0/model.safetensors"
         arm.write_bytes(arm.read_bytes()[:-1] + b"x")
+    elif case in {"source-config", "ignored-target", "unfinished-part"}:
+        for arm in spec["exports"]:
+            root = tmp_path / arm["checkpoint"]
+            ref = arm["binding"]["path"]
+            binding = _json(tmp_path / ref)
+            if case == "unfinished-part":
+                manifest = _json(root / MANIFEST) | dict(export_partition=dict(index=0, count=2))
+                binding["manifest_sha256"] = _replace(root, MANIFEST, manifest)["sha256"]
+            else:
+                config = _json(root / CONFIG)
+                if case == "source-config":
+                    config["rms_norm_eps"] = 1.0
+                else:
+                    config["quantization_config"]["ignore"] = [HEAD]
+                binding["config_sha256"] = _replace(root, CONFIG, config)["sha256"]
+            arm["binding"] = _replace(tmp_path, ref, binding)
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec)
     assert error in capsys.readouterr().err
@@ -882,7 +901,8 @@ def test_wire_head_refuses_mtp(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("damage", ["missing-shard", "missing-revision", "dangling-manifest", "bad-template",
-                                   "quant-method", "serving-gate", "lanes", "totals", "weight-metadata"])
+                                   "quant-method", "serving-gate", "lanes", "totals", "weight-metadata",
+                                   "source-config", "ignored-target", "unfinished-part"])
 def test_verify_refuses_consistently_repinned_damage(tmp_path, monkeypatch, damage):
     root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
     upload = _json(root / UPLOAD_PLAN)
@@ -896,14 +916,21 @@ def test_verify_refuses_consistently_repinned_damage(tmp_path, monkeypatch, dama
         for filename in upload["revisions"].pop(tier):
             (root / tier / filename).unlink()
         (root / tier).rmdir()
-    elif damage in {"dangling-manifest", "quant-method", "serving-gate", "lanes", "totals", "weight-metadata"}:
-        filename = {"quant-method": CONFIG, "weight-metadata": WEIGHT_INDEX}.get(damage, MANIFEST)
+    elif damage != "bad-template":
+        filename = CONFIG if damage in {"quant-method", "source-config", "ignored-target"} else (
+            WEIGHT_INDEX if damage == "weight-metadata" else MANIFEST)
         path = root / "main" / filename
         doc = _json(path)
         if damage == "dangling-manifest":
             doc["modules"][BODY]["roles"][0]["wire"] = "missing.wire"
         elif damage == "quant-method":
             doc["quantization_config"]["quant_method"] = "awq"
+        elif damage == "source-config":
+            doc["text_config"]["rms_norm_eps"] = 1.0
+        elif damage == "ignored-target":
+            doc["quantization_config"]["ignore"] = [HEAD]
+        elif damage == "unfinished-part":
+            doc["export_partition"] = dict(index=0, count=2)
         elif damage == "serving-gate":
             doc["serving_gate"]["allow_unserveable"] = True
         elif damage == "lanes":
@@ -923,6 +950,70 @@ def test_verify_refuses_consistently_repinned_damage(tmp_path, monkeypatch, dama
     _replace(root, UPLOAD_PLAN, upload)
     with pytest.raises(ValueError, match="shard|revision|manifest|asset"):
         verify_revision_trees(root)
+
+
+@pytest.mark.parametrize("case, error", [
+    ("zero", "positive resident bytes"),
+    ("positive", "optional residency differs from the catalog pin"),
+    ("tier", "a16-min resident bytes differ from its frontier point"),
+])
+def test_catalog_open_and_verify_bind_residency(tmp_path, monkeypatch, case, error):
+    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True))
+    catalog = _open(root)
+    choice = catalog.select(50_000_000_000, "a16", vision=True)
+    assert "vision-00001.safetensors" in choice.shards
+    assert choice.resident_bytes - catalog.select(50_000_000_000, "a16").resident_bytes == 10
+    if case == "tier":
+        catalog.index["tiers"]["a16-min"]["resident_bytes"] -= 1
+    else:
+        catalog.components["vision"]["resident_bytes"] = 0 if case == "zero" else 1
+    sensitivity = codec.encoded(catalog.table)
+    catalog.index["sensitivity_sha256"] = bytes_sha256hex(sensitivity)
+    index = codec.encoded(catalog.index)
+    upload = _json(root / UPLOAD_PLAN)
+    for name, raw in ((SENSITIVITY, sensitivity), (INDEX, index)):
+        path = root / "catalog" / name
+        path.unlink()
+        path.write_bytes(raw)
+        upload["revisions"]["catalog"][name] = dict(bytes=len(raw), sha256=bytes_sha256hex(raw))
+    _replace(root, UPLOAD_PLAN, upload)
+    with pytest.raises(ValueError, match=error):
+        _open(root)
+    with pytest.raises(ValueError, match=error):
+        verify_revision_trees(root)
+
+
+@pytest.mark.parametrize("damage, error", [
+    ("config", "source config differs from the spec"),
+    ("fixed", "fixed source inventory differs from the spec"),
+    ("backings", "resident backings differ from the spec"),
+    ("optional", "optional residency differs from the spec"),
+])
+def test_verify_reauthenticates_external_spec(tmp_path, monkeypatch, capsys, damage, error):
+    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True))
+    spec = tmp_path / "hf.json"
+    main([str(root), "verify", "--spec", str(spec)])
+    assert "Verified" in capsys.readouterr().out
+    recipe = _json(root / "catalog" / SERVING)
+    if damage == "config":
+        recipe["config"]["text_config"]["rms_norm_eps"] = 1.0
+        recipe["config_sha256"] = codec.sha256(recipe["config"])
+    elif damage == "fixed":
+        recipe["fixed_source"]["tensors"][FIXED][2] = "a" * 64
+    elif damage == "backings":
+        recipe["resident_backings"][0][1] -= 1
+    else:
+        receipt = _json(tmp_path / "vision-residency.json")
+        census = _json(tmp_path / receipt["enabled_census"]["path"])
+        census["resident_cuda_bytes"] += 1
+        census["backings"][-1]["byte_count"] += 1
+        receipt["enabled_census"] = _replace(tmp_path, receipt["enabled_census"]["path"], census)
+        spec_doc = _json(spec)
+        spec_doc["optional_resident_bytes"]["vision"] = _replace(tmp_path, "vision-residency.json", receipt)
+        _replace(tmp_path, spec.name, spec_doc)
+    _repin_catalog_recipe(root, recipe)
+    with pytest.raises(ValueError, match=error):
+        verify_revision_trees(root, spec=spec)
 
 
 @pytest.mark.parametrize("tensor, fixed, repin_recipe", [
@@ -1382,6 +1473,11 @@ def test_catalog_verifies_frontier_resident_against_census(tmp_path, monkeypatch
     catalog = _open(root)
     table, index = catalog.table, catalog.index
     table["frontiers"]["a16"][0][0] = 1 if below_floor else catalog.resident["a16"][0] - 1
+    if not below_floor:
+        loss = table["frontiers"]["a16"][0][1]
+        for tier in index["tiers"].values():
+            if tier["edition"] == "a16" and tier["loss_ticks"] == loss:
+                tier["resident_bytes"] -= 1
     raw = codec.encoded(table)
     index["sensitivity_sha256"] = bytes_sha256hex(raw)
     upload = _json(root / UPLOAD_PLAN)
@@ -1641,6 +1737,10 @@ def test_stage2_requires_one_menu_format_per_block():
 
 @pytest.mark.parametrize(("case", "reason"), [
     ("valid", None),
+    ("config-epsilon", "export changed the source configuration"),
+    ("config-target", "config targets differ from the producer module roster"),
+    ("ignored-target", "both declared and ignored"),
+    ("unfinished-part", "unfinished export_partition"),
     ("fixed-family", "fixed frames differ from the uniform bootstrap family"),
     ("wrong-menu", "expected one menu format"),
     ("mixed-roles", "expected one menu format"),
@@ -1662,7 +1762,21 @@ def test_stage2_measurement_validates_placement_before_vllm(tmp_path, monkeypatc
     plan_ref = _replace(tmp_path, "measure-plan.json", plan)
     binding = _json(tmp_path / arm["binding"]["path"]) | dict(index_sha256=None, plan_inputs_sha256=plan_ref["sha256"])
     checkpoint = tmp_path / arm["checkpoint"]
-    _, assignment = deployed(plan, topology, _json(checkpoint / MANIFEST))
+    manifest = _json(checkpoint / MANIFEST)
+    _, assignment = deployed(plan, topology, manifest)
+    if case == "unfinished-part":
+        manifest["export_partition"] = dict(schema="tessera.serving-part.v1", index=0, count=2)
+        binding["manifest_sha256"] = _replace(checkpoint, MANIFEST, manifest)["sha256"]
+    if case in {"config-epsilon", "config-target", "ignored-target"}:
+        config = _json(checkpoint / CONFIG)
+        if case == "config-epsilon":
+            config["text_config"]["rms_norm_eps"] = 1.0
+        elif case == "config-target":
+            groups = config["quantization_config"]["config_groups"]
+            next(row for row in groups.values() if row["targets"] == [HEAD])["targets"] = ["lm_head"]
+        else:
+            config["quantization_config"]["ignore"] = [HEAD]
+        binding["config_sha256"] = _replace(checkpoint, CONFIG, config)["sha256"]
     request = dict(topology=topo_ref, plan_inputs=plan_ref, checkpoint=str(checkpoint), image=QWEN4_IMAGE,
                    assignment=_replace(tmp_path, "assignment.json", assignment),
                    export_binding=_replace(tmp_path, "measure-binding.json", binding),

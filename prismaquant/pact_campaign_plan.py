@@ -657,9 +657,10 @@ def block_owners(plan, topology, *, config=None):
 def deployed(plan, topo, manifest, *, config=None, files=None):
     """Bind producer module and role names to profile units in producer order."""
 
+    require("export_partition" not in manifest, "unfinished export_partition shard")
     if "merged_from" in manifest:
         parts = manifest["merged_from"]
-        require(type(manifest.get("export_identity")) is dict and "export_partition" not in manifest
+        require(type(manifest.get("export_identity")) is dict
                 and type(parts) is list and parts and all(
             type(row) is dict and row.keys() == {"index", "path", "output_sha256"}
             and type(row["index"]) is int and row["index"] == index

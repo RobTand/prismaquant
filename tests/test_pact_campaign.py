@@ -391,11 +391,12 @@ def test_pact_job_binds_only_its_declared_tessera_input(stage, tmp_path, campaig
     from tools.tessera_campaign_container import podman_command
 
     model = tmp_path / "model"
-    model.mkdir()
+    config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
     fmt = BF + "_R1024"
     topo = put("topo", {"blocks": [{"module": "q", "members": ["q"], "candidate_formats": [[fmt, fmt]]}]})
     plan = put("plan", dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1,
-                            stacks={}, fixed_members={}, shared_files={}, architectures=["Qwen4MoeForConditionalGeneration"]))
+                            stacks={}, fixed_members={}, shared_files={}, architectures=[QWEN4_ARCH],
+                            config_sha256=config["sha256"]))
     out = tmp_path / "jobs"
     arm = {"checkpoint": str(model)}
     if stage == "stage2":
@@ -722,7 +723,9 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
         monkeypatch.setenv("PACT_IMAGE_DIGEST", digest)
     checkpoint = tmp_path / "model"
     architectures = ["Glm5NextForConditionalGeneration" if legacy else "Qwen4MoeForConditionalGeneration"]
-    config = write(checkpoint, "config.json", codec.encoded(dict(architectures=architectures)))
+    source_config = dict(architectures=architectures)
+    original_model = tmp_path / "source-model" if stage == "stage2" else checkpoint
+    config = write(original_model, "config.json", codec.encoded(source_config))
     shard = write(checkpoint, "model.safetensors", save({"embed": torch.zeros(1)}))
     fmt = BF + "_R1024"
     assignment = {"q": fmt} if stage == "stage2" else {}
@@ -733,7 +736,7 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
                 topology_sha256=topo["sha256"], tensor_parallel=1, fixed_members={}, expert_units={},
                 source_keys=dict.fromkeys(assignment, "q.weight"),
                 producer_modules=dict.fromkeys(assignment, "q"), runtime_modules=dict.fromkeys(assignment, "q"),
-                model=str(checkpoint), config_sha256=config["sha256"], index_sha256=None)
+                model=str(original_model), config_sha256=config["sha256"], index_sha256=None)
     plan_pin = put("plan", plan)
     source = put("source", {"model.safetensors": shard["sha256"]})
     ids = write(tmp_path, "ids", save({"input_ids": torch.tensor([[1, 2], [3, 4]])}))
@@ -786,6 +789,9 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
         name = "arm.json"
     else:
         monkeypatch.setattr("prismaquant.pact_campaign_offload.bind_export", lambda *a, **kw: [])
+        config = write(checkpoint, "config.json", codec.encoded(source_config | {
+            "quantization_config": {"config_groups": {"q": {"targets": ["q"]}}},
+        }))
         manifest = write(checkpoint, "tessera_serving_manifest.json", codec.encoded({"modules": {
             "q": dict(family="TESSERA_BF16", container_bytes=8, roles=[
                 dict(tensor="q.weight", q256=1024, rows=1, cols=1)]),
@@ -849,6 +855,7 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     for name, path in [(idx,view/idx), ("config.json",body/"config.json"),
                        ("mixed.safetensors",body/"mixed.safetensors"), (shard.name,shard)]:
         assert mounts["/checkpoint/"+name] == (str(path), True)
+    assert mounts[str(src/"config.json")] == (str(src/"config.json"), True)
     assert mounts[str(shared)] == (str(shared), True)
     assert mounts["/run/prismaquant/flux-hostname"] == ("/etc/hostname", True)
     env = dict(capture=dict(image="capture@sha256:"+"d"*64), serving=dict(image=None))
@@ -2394,8 +2401,9 @@ def test_stage2_uniform_jobs_require_valid_placement(tmp_path, campaign_checkout
         dict(module="qkv", members=["q", "k"], candidate_formats=menu),
         dict(module="proj", members=["p"], candidate_formats=menu),
     ], fixed_wire_manifest={}))
+    config = put("config.json", dict(architectures=[QWEN4_ARCH]))
     plan = put("plan", dict(model=str(tmp_path), topology_sha256=topology["sha256"], shared_files={},
-                            tensor_parallel=1, architectures=[QWEN4_ARCH]))
+                            tensor_parallel=1, architectures=[QWEN4_ARCH], config_sha256=config["sha256"]))
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     formats = {
