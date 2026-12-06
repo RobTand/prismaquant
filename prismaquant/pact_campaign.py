@@ -241,6 +241,8 @@ def main(argv=None):
         spec = campaign_solve_json(raw, stage=args.stage) if args.stage in ("solve", "replay", "jobs") else campaign_json(raw)
         base = args.spec.resolve().parent
         output = args.output.absolute()
+        if args.stage == "wire-shard" and "shards" in spec:
+            require(not output.parent.is_symlink() and not output.is_symlink(), "bundle output directory must not be a symlink")
         output.parent.mkdir(parents=True, exist_ok=True)
         from .campaign_container_spec import PACT_CAPTURE_STAGES
         with _staging_dir(output.parent, f".{output.name}-") as tmp, _stage_scratch(

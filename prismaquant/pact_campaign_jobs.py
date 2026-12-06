@@ -11,7 +11,7 @@ from .campaign_container_spec import validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
-from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, serving_cell_code, write
+from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, serving_cell_code, shard_suffix, write
 
 
 def execution_order(spec, base, roster):
@@ -157,7 +157,7 @@ def job_pins(value, base, *, directories=None):
     return value
 
 
-def _bundle_stage1(shards, width, plan):
+def _layer_bundles(shards, width, plan, prefix):
     layers, head = defaultdict(list), []
     for block, shard in shards:
         name = block["module"]
@@ -167,13 +167,42 @@ def _bundle_stage1(shards, width, plan):
             layers[int(match[1])].append(shard)
         else:
             require((tensor := output_head_tensor(plan)) and plan["source_keys"].get(name) == tensor,
-                    f"missing Stage 1 layer index for {name}")
+                    f"missing layer index for {name}")
             head.append(shard)
     if head:
-        layers[max(layers, default=-1) + 1] = head
+        last_layer = max(layers, default=-1)
+        if prefix == "wire":
+            last_layer = max(last_layer, max((s["layer"] for s in plan["stacks"].values() if "layer" in s), default=-1))
+        layers[last_layer + 1] = head
     for chunk, (_, indices) in enumerate(groupby(sorted(layers), key=lambda layer: layer // width)):
         span = list(indices)
-        yield f"b2-chunk-{chunk}-l{span[0]}-{span[-1]}", [shard for layer in span for shard in layers[layer]]
+        yield f"{prefix}-chunk-{chunk}-l{span[0]}-{span[-1]}", [shard for layer in span for shard in layers[layer]]
+
+
+def _bundled_wire_pins(root):
+    parent = root / "wire-bundles"
+    require(not parent.is_symlink(), "bundle output directory must not be a symlink")
+    pins = {}
+    for bundle in sorted(parent.glob("wire-chunk-*")):
+        require(not bundle.is_symlink(), "wire bundle must not be a symlink")
+        pinfile = bundle / "bundle.pin.json"
+        require(not pinfile.is_symlink() and not (bundle / "bundle.json").is_symlink(), "wire bundle pin must be local")
+        manifest = campaign_json(pinfile.read_bytes())
+        require(manifest["path"] == "bundle.json", "invalid wire bundle pin")
+        for ref in read_pin(bundle, manifest)["shards"]:
+            relative = Path(ref["path"])
+            require(len(relative.parts) == 2 and relative.name == "wire-shard.json"
+                    and str(relative) == ref["path"], "invalid bundled wire path")
+            suffix = campaign_label(relative.parts[0])
+            directory = bundle / suffix
+            require(not directory.is_symlink() and suffix not in pins, "ambiguous bundled wire shard")
+            pinfile = directory / "wire-shard.pin.json"
+            require(not pinfile.is_symlink() and not (directory / relative.name).is_symlink(), "wire shard pin must be local")
+            local = campaign_json(pinfile.read_bytes())
+            require(ref == dict(local, path=str(relative)) and local["path"] == relative.name,
+                    "wire shard differs from its bundle pin")
+            pins[suffix] = directory, local
+    return pins
 
 
 def _wire_mount_roots(wires, blocked):
@@ -193,16 +222,17 @@ def jobs(spec, base, output, published):
     serving = stage in PACT_SERVING_STAGES
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
-    bundled = stage == "stage1" and "layers_per_shard" in spec
+    bundled = stage in ("stage1", "wire-shard") and "layers_per_shard" in spec
+    prefix = "wire" if stage == "wire-shard" else "b2"
     if bundled:
         layer_width = spec["layers_per_shard"]
         require(type(layer_width) is int and layer_width >= 1, "invalid layers_per_shard")
-        require(not spec["measurement"].keys() & {"block", "start", "end", "wire_shard"},
-                "bundled Stage 1 has single shard fields")
+        require(not spec["measurement"].keys() & {"block", "start", "end", "wire_shard", "shards"},
+                f"bundled {stage} has single shard fields")
         root = root.resolve()
-    results = root / "b2-bundles" if bundled else root
-    require(not bundled or not results.is_symlink(), "bundle output directory must not be a symlink")
-    def job_row(name, job, **resources):
+    bundle_root = root / f"{prefix}-bundles"
+    require(not bundled or not bundle_root.is_symlink(), "bundle output directory must not be a symlink")
+    def job_row(name, job, results=root, **resources):
         return dict(name=name, spec=job, hosts=1, **SPARK_PLACEMENT, **resources,
                     argv=["python3", "-m", PACT_MODULE, stage, str(published/job["path"]), str(results/name)])
     if stage in ("solve", "select"):
@@ -252,9 +282,10 @@ def jobs(spec, base, output, published):
         directories = {published.resolve()}
         fields = common | inputs
         wires = set()
-        shards = fields.pop("shards") if bundled else None
+        shards = fields.pop("shards") if bundled and "shards" in inputs else None
+        results = bundle_root if shards is not None else root
         payload = job_pins(fields, base, directories=directories)
-        if bundled:
+        if shards is not None:
             payload["shards"] = job_pins(shards, base, directories=wires)
         mounts = {}
         def mount(source, target, readonly=True):
@@ -286,7 +317,7 @@ def jobs(spec, base, output, published):
         writable = {results}
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
-        if bundled:
+        if shards is not None:
             mount(root, root)
             external = {path for path in wires if not path.is_relative_to(root)}
             writable_paths = writable | {path.resolve() for path in writable}
@@ -317,15 +348,15 @@ def jobs(spec, base, output, published):
         launch = dict(pact_stage=stage, container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
                       env=pact_container_environment(stage, image))
         launch_arg = codec.text(launch)
-        if bundled:
+        if shards is not None:
             validate_container(launch)
             validate_pact_mounts(launch, stage, launch["container"]["mounts"], Path(checkout["source"]))
             # Linux allows 32 pages per argument, including the terminator. Use 4 KiB pages.
             require(len(launch_arg) < 128 * 1024,
-                    f"Stage 1 mounts exceed the Linux argument limit ({len(launch_arg) + 1} bytes). "
+                    f"{stage} mounts exceed the Linux argument limit ({len(launch_arg) + 1} bytes). "
                     "Use fewer layers per shard or move the wires to a safe shared directory.")
         job = write(output, f"{name}.json", codec.encoded(payload))
-        row = job_row(name, job, image=image, tensor_parallel=ranks)
+        row = job_row(name, job, results, image=image, tensor_parallel=ranks)
         row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
         rows.append(row)
     if stage in ("capture-routes", "capture-hessians"):
@@ -334,6 +365,7 @@ def jobs(spec, base, output, published):
         width = spec["experts_per_shard"]
         require(type(width) is int and width >= 1, "invalid experts_per_shard")
         shards = []
+        bundled_wires = _bundled_wire_pins(root) if stage == "stage1" else {}
         for b in producer_blocks(plan, topology):
             members = b["members"]
             sizes = [len(list(items)) for _, items in groupby(members, lambda n: plan["expert_units"][n]["expert"])
@@ -341,23 +373,26 @@ def jobs(spec, base, output, published):
             start = 0
             for offset in range(0, len(sizes), width):
                 end = start + sum(sizes[offset:offset+width])
-                suffix = f"{campaign_label(b['module'])}-{start}-{end}"
                 shard = dict(block=b["module"], start=start, end=end)
+                suffix = shard_suffix(shard)
                 if stage == "stage1":
                     directory = root / f"wire-{suffix}"
-                    binding = campaign_json((directory / "wire-shard.pin.json").read_bytes())
+                    if suffix in bundled_wires:
+                        require(not directory.exists() and not directory.is_symlink(), "ambiguous bundled wire shard")
+                        directory, binding = bundled_wires[suffix]
+                    else:
+                        binding = campaign_json((directory / "wire-shard.pin.json").read_bytes())
                     recording = read_pin(directory, binding)
                     require(recording["inputs"]["block"] == b["module"] and recording["inputs"]["start"] == start
                             and recording["inputs"]["end"] == end, "wire shard has different bounds")
                     shard["wire_shard"] = dict(binding, path=str(directory / binding["path"]))
-                prefix = "wire" if stage == "wire-shard" else "b2"
-                if not bundled:
+                if not bundled or (stage == "wire-shard" and b["module"] in plan["stacks"]):
                     add(f"{prefix}-{suffix}", shard, 1)
                 else:
                     shards.append((b, shard))
                 start = end
         if bundled:
-            for name, bundle in _bundle_stage1(shards, layer_width, plan):
+            for name, bundle in _layer_bundles(shards, layer_width, plan, prefix):
                 add(name, dict(shards=bundle), 1)
     elif stage in ("export-arm", "stage2", "stage4"):
         if stage == "stage2":
