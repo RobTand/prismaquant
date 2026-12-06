@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
-from .pact_campaign_io import campaign_label, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
+from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
 
 
 def block_projections(plan, block, members, modules, profile):
@@ -342,27 +342,6 @@ def source_activation_scales(plan, block, scales, device, *, campaign):
     return {member: receipt[group] for group, members in groups.items() for member in members}
 
 
-def _stage1_rosters(plan, topology, spec):
-    from .pact_campaign_wire import shard_roster
-
-    fields = {"block", "start", "end", "wire_shard"}
-    if "shards" not in spec:
-        return [(spec, *shard_roster(plan, topology, spec))]
-    require(not fields & spec.keys(), "bundled Stage 1 has single shard fields")
-    items = spec["shards"]
-    require(isinstance(items, list) and items, "empty or invalid Stage 1 shards")
-    common = {k: v for k, v in spec.items() if k != "shards"}
-    rosters, seen = [], set()
-    for item in items:
-        require(isinstance(item, dict) and item.keys() == fields, "invalid Stage 1 sub-shard")
-        sub_spec = common | item
-        block, members, formats = shard_roster(plan, topology, sub_spec)
-        require(len(set(members)) == len(members) and seen.isdisjoint(members), "overlapping Stage 1 shard members")
-        seen.update(members)
-        rosters.append((sub_spec, block, members, formats))
-    return rosters
-
-
 def _stage1_routes(plan, spec, base, output, fit, layers):
     from safetensors import safe_open
 
@@ -442,14 +421,14 @@ def stage1(spec, base, output, *, device="cuda"):
     from importlib.util import find_spec
     from tessera.alphabet import BF16_GRID
     from .memory_management import release_streamed_anchor_allocator_cache
-    from .pact_campaign_wire import scored_wires, stage1_wire_catalog
+    from .pact_campaign_wire import campaign_rosters, scored_wires, stage1_wire_catalog
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
     from .pact_campaign_plan import output_head_tensor
     from .tensor_digests import token_ids_int32_sha256
 
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "capture")
-    rosters = _stage1_rosters(plan, read_pin(base, spec["topology"]), spec)
+    rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "Stage 1")
     fixed = plan["fixed_members"]
     static = {b["module"]: {fmt for fmt in formats if static_activation_contract_for(fmt)}
               for _, b, _, formats in rosters if b["module"] not in fixed}
@@ -555,7 +534,7 @@ def stage1(spec, base, output, *, device="cuda"):
     trace_ref = spec.get("routing_traces")
     for (sub_spec, block, members, _), cells, (_, cache) in zip(rosters, cells_by_shard, wires, strict=True):
         name, start, end = block["module"], sub_spec["start"], sub_spec["end"]
-        directory = output / f"{campaign_label(name)}-{start}-{end}" if bundled else output
+        directory = output / shard_suffix(sub_spec) if bundled else output
         cost_ref = {}
         if name not in fixed:
             for member, candidates in cells.items():
