@@ -5,11 +5,18 @@ import re
 
 from .activation_operators import candidate_format, grid_weight_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
-from .pact_platform_tiers import TIER_ORDER as EDITIONS, resolve_platform_tier, tier_admits_format
+from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
 
 _FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:@([a-z0-9_]+))?")
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+
+
+def optional_component(tensor):
+    if tensor.startswith("model.visual."):
+        return "vision"
+    if tensor.startswith(("mtp.", "model.mtp.")):
+        return "mtp"
 
 
 @lru_cache(maxsize=4096)
@@ -20,14 +27,69 @@ def format_lane(fmt):
     family, q256, operator = match.groups()
     if candidate_format(fmt) != fmt:
         raise ValueError(f"noncanonical Tessera catalog format {fmt!r}")
-    return family, resolve_activation_contract(family, operator), int(q256)
+    format_family(fmt)
+    rate = int(q256)
+    if rate > _common_body_ceiling(family):
+        # Only the high rates depend on which body the producer selects.
+        if parser := _structure_aware_rate_parser():
+            parser(fmt, structure="dense")
+        else:
+            low, high = _producer_wire_bounds(family)
+            if not low <= rate <= high:
+                raise ValueError(f"{family} body_rate_q256 must be in [{low}, {high}], got {rate}")
+    return family, resolve_activation_contract(family, operator), rate
+
+
+@lru_cache(maxsize=3)
+def _common_body_ceiling(family):
+    from tessera.grammar import Q256_UNIT
+
+    grid, arity = family.removeprefix("TESSERA_").split("_K")
+    if grid.startswith("BF"):
+        bits = int(grid[2:])
+    else:
+        exponent, mantissa = grid[1:].split("M")
+        bits = 1 + int(exponent) + int(mantissa)
+    # TCQ spends one bit from each tuple. WINDOW can also encode these rates.
+    return bits * Q256_UNIT - Q256_UNIT // int(arity)
+
+
+@lru_cache(maxsize=1)
+def _structure_aware_rate_parser():
+    from inspect import signature
+    from .tessera_formats import parse_tessera_format_name
+
+    return parse_tessera_format_name if "structure" in signature(parse_tessera_format_name).parameters else None
+
+
+@lru_cache(maxsize=3)
+def _producer_wire_bounds(family):
+    from tessera.alphabet import BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid
+    from tessera.grammar import Q256_UNIT
+    from tessera.manifest import BodyKind
+    from tessera.wire_recipes import rung_ceiling, tcq_cap_q256, wire_recipe
+
+    base, arity = family.removeprefix("TESSERA_").split("_K")
+    grid = {"BF16": BF16_GRID, "E4M3": E4M3_GRID, "E2M1": E2M1_GRID}[base]
+    if arity != "1":
+        grid = tuple_grid(grid, int(arity))
+    high = rung_ceiling(grid) if wire_recipe(grid).body == BodyKind.WINDOW else tcq_cap_q256(grid)
+    return Q256_UNIT // grid.arity, high
+
+
+def require_distinct_block_owners(owners):
+    if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 for pair in owners.values()):
+        raise ValueError("each block needs one producer and one runtime module owner")
+    for index, kind in enumerate(("producer", "runtime")):
+        names = [pair[index] for pair in owners.values()]
+        if not all(isinstance(name, str) and name for name in names) or len(set(names)) != len(names):
+            raise ValueError(f"invalid or duplicate {kind} module owner")
 
 
 def tier_admits(edition, fmt, *, fixed=False):
     try:
-        if not fixed or fmt not in ("BF16", "PASSTHROUGH"):
-            format_lane(fmt)
-        return tier_admits_format(edition, fmt)
+        family = fmt if fixed and fmt in ("BF16", "PASSTHROUGH") else format_lane(fmt)[0]
+        return tier_admits_format(edition, family)
     except (TypeError, ValueError):
         return False
 

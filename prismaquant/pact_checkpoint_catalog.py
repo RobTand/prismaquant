@@ -417,7 +417,7 @@ def _verify_catalog_revisions(output, revisions):
     require(flagship in published and revisions.keys() == published.keys() | {"main", "catalog"}
             and all(row["native_revision"] == name for name, row in published.items()),
             "published revision roster differs from catalog")
-    require(verify_catalog_shards(root, recipe["shards"], catalog.frame_formats, catalog.mixed_formats) ==
+    require(verify_catalog_shards(root, recipe, catalog) ==
             catalog.index["priced_frames_sha256"],
             "verified frame identities differ from priced frames")
     for edition, budgets in catalog.resident.items():

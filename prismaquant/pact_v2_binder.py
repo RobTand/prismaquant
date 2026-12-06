@@ -587,7 +587,7 @@ def _published_point(point, binding, fixed_launches):
 
 def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
                     caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
-                    backend="python", max_loss_rel: Number | None = None,
+                    backend="python", max_loss_rel: Number | None = None, format_check=None,
                     balanced_selection: BalancedSelectionPolicy | None = None) -> tuple[dict, _Binding | None, SolveResult]:
     """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
@@ -622,6 +622,12 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
         spec = replace(spec, decode_only=True)
     binding = None
     try:
+        if format_check is not None:
+            for fmt in sorted({fmt for menu in bound.blocks for option in menu for fmt in option.assignment.values()}):
+                try:
+                    format_check(fmt)
+                except ValueError as exc:
+                    raise CoverageError(f"{fmt}: {exc}") from exc
         binding = _bind_problem(prices, bound, spec, caps, require_positive_times=bool(selection))
         result = solve_pact_v2(binding.problem, goal=goal, limits=limits, backend=backend)
     except CoverageError as exc:

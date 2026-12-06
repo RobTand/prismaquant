@@ -26035,8 +26035,9 @@ and Stage 0–2 inputs. Blackwell must cover every block's candidate formats
 in the pinned topology. Each lower tier must keep all choices it admits
 and use the same prices and frame evidence. Shared fixed frames must use
 an `a16` format. Fixed BF16 and passthrough weights also fit all three tiers.
-The catalog uses the platform tier registry. The registry permits BF16 rates from R256 to R3584,
-FP8 rates from R256 to R2048, and FP4 rates from R128 to R1024. The catalog refuses INT8 and unknown formats.
+Campaign menus and the catalog use the intersection of the platform tier and Tessera wire bounds.
+The tier registry permits BF16 rates from R256 to R3584, FP8 rates from R256 to R2048,
+and FP4 rates from R128 to R1024. The catalog refuses INT8 and unknown formats.
 
 | Tier | Weight families | Hardware target aliases |
 |---|---|---|
@@ -26055,12 +26056,21 @@ frame must match the priced role hash and operative activation scales.
 Each frame uses the producer module name from the plan. The packager also
 binds the frame to its vLLM owner in `runtime_modules`. These names can differ
 for a Qwen4 fused body module or output head.
+Stage 2 and Stage 4 can read the censused head owner from a checked Tessera
+partition merge. Catalog exports must use the source-facing name.
+The packager and verifier check the fixed source tensor names and byte counts.
+They check the host PLE shard inventory separately.
 The packager reads each fused frame and checks its role names, row counts,
 and cached blob digests. It also reads the physical scale tensors.
 The routed check uses the pinned loader's FP32 reciprocal reduction for `w13` and `w2`.
 Each fused block or routed stack uses one family and activation contract.
-Stage 2 measures one format per block. A Stage 3 assignment can give block
-members different `q256` rates within one family and activation contract.
+Stage 2 jobs measure uniform-per-block options. The uniform pricing path in
+`tools/pact_runtime_prices.py` prices those options.
+Mixed-rate PACT v2 pricing (#5877) supplies Stage 3 schedules with ordered
+per-role rates within one family and activation contract. The #5869 export,
+package, verify and catalog selection paths accept these priced schedules.
+Dense exports store the ordered rates in `TSRFUSE1` frames. Routed exports
+use `unit_q256`.
 The export plan writes one entry per dense source tensor.
 It checks the tier, weight grid, rate and activation contract of each planned wire entry.
 Its fused scheme writes the rate list in physical role order.
@@ -26181,9 +26191,9 @@ and verification read and check the serving recipe bytes.
 
 | Catalog path | Schema | Fields |
 |---|---|---|
-| `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v2` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `priced_frames_sha256`, `stage0_2` input digests, `text_only_engine_args`, `flagship` tier name, and `tiers`. Each tier records its edition, options, native revision or null, required engine arguments, budget, resident and disk bytes, KV headroom, loss, and three bpp values. |
+| `manifests/index.json` | `prismaquant.pact_checkpoint_catalog.index.v2` | `catalog_revision`, `sensitivity_sha256`, `serving_sha256`, `priced_frames_sha256`, `fixed_source_sha256`, `stage0_2` input digests, `text_only_engine_args`, `flagship` tier name, and `tiers`. Each tier records its edition, options, native revision or null, required engine arguments, budget, resident and disk bytes, KV headroom, loss, and three bpp values. |
 | `sensitivity.json` | `prismaquant.pact_checkpoint_catalog.sensitivity.v2` | `blocks` maps each block ID to rows of `[choice_index, shard_index, wire_bytes, resident_bytes, loss_ticks]`. The indexes refer to the `formats` array of choice IDs and the sorted `shards` keys. `mixed_formats` maps each mixed choice ID to its lexically first role format. The selector uses this value to check tier admission. The verifier derives the choice ID and format from the roles in the pinned serving recipe. `shards` and `assets` map filenames to `{bytes, sha256}`. `fixed_formats` maps each fixed Tessera shard to its format. `components` gives each component's shards, resident bytes, parameter count, and optional residency receipt or MTP refusal. The file gives `loss_scale`, `choice_width`, `quantizable_params`, `total_unique_params`, and `frontiers`. |
-| `manifests/serving.json` | `prismaquant.pact_checkpoint_catalog.serving.v1` | Common `config`, `quantization` and `manifest` templates. `shards` maps filenames to `{tensors, payload_bytes, passthrough_bytes, modules, groups}`. Each mixed shard also gives `role_units`, the map from its manifest tensor names to canonical logical units. |
+| `manifests/serving.json` | `prismaquant.pact_checkpoint_catalog.serving.v1` | Common `config`, `quantization` and `manifest` templates. `shards` maps filenames to `{tensors, payload_bytes, passthrough_bytes, modules, groups}`. `block_owners` binds each block to its producer and runtime names. `fixed_blocks` maps fixed frame shards to block IDs. `fixed_source` gives the Stage 0 tensor byte counts and host PLE weight map. Each mixed shard also gives `role_units`, the map from its manifest tensor names to canonical logical units. |
 
 The original two-edition 232-block Qwen4 CPU fixture serializes 224 tier records.
 Its selector reads 87,876 bytes of `manifests/index.json` and 170,764 bytes

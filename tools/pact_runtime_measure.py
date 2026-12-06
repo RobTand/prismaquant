@@ -82,7 +82,6 @@ def measure_arm(stage, spec, base, output):
     measured_environment(plan, spec, "serving")
     identity, contract, contract_raw = serving_identity(plan, spec["image"])
     from prismaquant.pact_campaign_probe import read_tensors
-    from vllm import LLM, SamplingParams
     import torch
 
     topo = read_pin(base, spec["topology"])
@@ -106,6 +105,7 @@ def measure_arm(stage, spec, base, output):
     loader_files = loader_inventory(checkpoint, snapshot=snapshot, readonly=True)
     snapshot.watch(checkpoint/"config.json")
     modules, assignment = {}, {}
+    expected_order = None
     manifest_ref = None
     scales = {}
     if stage == "stage4":
@@ -135,31 +135,24 @@ def measure_arm(stage, spec, base, output):
         readonly_files([manifest_path])
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
-        modules, assignment = deployed(plan, topo, manifest)
+        modules, assignment = deployed(plan, topo, manifest, serving_head=True)
         if stage == "stage2":
-            for name, info in modules.items():
-                require(len(set(info["role_formats"].values())) == 1,
-                        f"Stage 2 requires one format per block at {name}")
+            from prismaquant.pact_campaign_jobs import stage2_placement
+
+            _, expected_order = stage2_placement(spec, base, topo, assignment, spec.get("arm", "Stage 2"))
         if stage == "stage4" and kind == "uniform":
             require(len({info["format"] for info in modules.values()}) == 1, "uniform control requires one exact format")
         rank_frames = bind_export(checkpoint, plan, binding, modules=modules, campaign=spec)
         from tools.pact_runtime_scales import checkpoint_scales
         scales = checkpoint_scales(checkpoint, loader_files, modules)
         require(assignment == read_pin(base, spec["assignment"]), "deployed assignment differs")
-    expected_order = None
-    if stage == "stage2":
-        placement = spec["placement"]
-        require(placement["layout"] == "uniform" or "execution_order" in placement,
-                "mixed measurement needs the bootstrap execution order")
-        if "execution_order" in placement:
-            from prismaquant.pact_campaign_jobs import execution_order
-            expected_order = execution_order(spec | {"execution_order": placement["execution_order"]}, base,
-                                             {b["module"] for b in topo["blocks"]})
     for name, info in modules.items():
         info["fixed"] = name in topo["fixed_wire_manifest"]
         info["local_role_rows"], info["local_shape"] = local_geometry(info, plan)
     names = {name: plan["runtime_modules"][name] for name in modules}
     snapshot.require_unchanged()
+    from vllm import LLM, SamplingParams
+
     llm = LLM(**options)
     snapshot.require_unchanged()
     degree = plan["tensor_parallel"]
@@ -207,7 +200,7 @@ def measure_arm(stage, spec, base, output):
         if "source_token_spans" in spec:
             measurement["source_token_spans_sha256"] = spec["source_token_spans"]["sha256"]
         if expected_order is not None:
-            measurement["execution_order_sha256"] = placement["execution_order"]["sha256"]
+            measurement["execution_order_sha256"] = spec["placement"]["execution_order"]["sha256"]
         if "environment" in spec:
             measurement["environment"] = spec["environment"]
         if trace:
@@ -229,7 +222,7 @@ def measure_arm(stage, spec, base, output):
                 routes[name] = [traces[prefix+k][windows,:length].flatten(0,1).tolist() for k in ("topk_ids", "topk_weights")]
             captured, _ = forward(prompts, mode="capture", routes=routes)
             order = captured[0]["order"]
-            require(expected_order in (None, order) and all(row["order"] == order for row in captured),
+            require(expected_order in (None, tuple(order)) and all(row["order"] == order for row in captured),
                     "execution order differs from bootstrap or across TP ranks")
             rng = Random(f"{spec['seed']}/{spec['arm']}/{phase}")
             draws = [defaultdict(list) for _ in ranks]

@@ -123,7 +123,7 @@ def _realized_wire_formats(prices, schedule, receipt, plan, receipt_dir):
         require(manifests, "fixed frames require pinned producer manifest evidence")
         for name, ref in manifests.items():
             manifest = read_pin(receipt_dir, {"path": ref.path, "sha256": ref.sha256})
-            mapped = deployed(plan, topology, manifest)[0] if plan and topology is not None else {}
+            mapped = deployed(plan, topology, manifest, serving_head=True)[0] if plan and topology is not None else {}
             for module, expected in fixed.items():
                 source = mapped[module]["source_module"] if mapped else module
                 info = manifest["modules"].get(source, {})

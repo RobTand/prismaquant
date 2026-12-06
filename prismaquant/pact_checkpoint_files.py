@@ -9,7 +9,9 @@ from struct import unpack
 
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex
-from .pact_campaign_roles import block_format_key, manifest_role_formats, routed_rungs
+from .pact_campaign_roles import (
+    block_format_key, manifest_role_formats, optional_component, require_distinct_block_owners, routed_rungs,
+)
 from .source_read_plan import read_safetensors_header, tensor_span
 
 
@@ -200,10 +202,31 @@ def frame_module_identity(producer, runtime):
     return identity
 
 
-def verify_catalog_shards(root, shards, frame_formats, mixed_formats):
+def require_fixed_source_bytes(expected, actual):
+    require(all(type(size) is int and size >= 0 for size in expected.values()), "invalid fixed source byte count")
+    if actual != expected:
+        changed = sorted(name for name in expected.keys() | actual.keys() if expected.get(name) != actual.get(name))
+        raise ValueError(f"fixed source tensor roster or byte count differs at {', '.join(changed[:8])}")
 
+
+def verify_catalog_shards(root, recipe, catalog):
+    owners = recipe["block_owners"]
+    require_distinct_block_owners(owners)
+    fixed_blocks = recipe["fixed_blocks"]
+    require(fixed_blocks.keys() == catalog.fixed_formats.keys(), "fixed block owner roster differs")
+    blocks = {catalog.names[shard]: block for block, menu in catalog.table["blocks"].items()
+              for _, shard, *_ in menu}
+    require(blocks.keys().isdisjoint(fixed_blocks) and len(set(fixed_blocks.values())) == len(fixed_blocks)
+            and set(blocks.values()).isdisjoint(fixed_blocks.values()), "frame block owner roster overlaps")
+    blocks.update(fixed_blocks)
+    require(owners.keys() == set(blocks.values()), "producer or runtime module mapping differs from the block roster")
+    fixed_source = recipe["fixed_source"]
+    require(codec.sha256(fixed_source) == catalog.index["fixed_source_sha256"], "fixed source inventory differs from the plan")
+    ple = fixed_source["ple_weight_map"]
+    components = {shard: key for key, row in catalog.components.items() for shard in row["shards"]}
+    passthrough, offloaded = {}, {}
     frames = {}
-    for filename, row in shards.items():
+    for filename, row in recipe["shards"].items():
         path = str(root / filename)
         header, start, size = checked_tensor_header(path)
         tensors = header.keys() - {"__metadata__"}
@@ -213,15 +236,29 @@ def verify_catalog_shards(root, shards, frame_formats, mixed_formats):
         headers = {path: (header, start, size)}
         remaining = set(tensors)
         require(len(row["groups"]) == len(row["modules"]), f"config groups differ in catalog shard {filename}")
-        format_binding = verify_manifest_formats(filename, row, frame_formats.get(filename), mixed_formats)
+        format_binding = verify_manifest_formats(filename, row, catalog.frame_formats.get(filename), catalog.mixed_formats)
         if row["modules"]:
             (name, module), = row["modules"].items()
             group, = row["groups"].values()
             remaining.difference_update(verified_module_tensors(name, module, group, root, mapping, remaining, headers))
+            runtime = row.get("runtime_module", name)
+            require(owners[blocks[filename]] == [name, runtime],
+                    f"verified frame identities differ from priced frames at {filename}")
             frames[filename] = dict(frame_identity(module, operative_frame_scales(name, module)),
-                                    **frame_module_identity(name, row.get("runtime_module", name)), **format_binding)
-        require(not any(name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
-                        for name in remaining), f"unowned wire or scale in catalog shard {filename}")
+                                    **frame_module_identity(name, runtime), **format_binding)
+            require(not remaining, f"unowned tensor in catalog frame {filename}")
+        for name in remaining:
+            require(name not in passthrough, f"duplicate fixed source tensor {name}")
+            component = components.get(filename)
+            require(component == ("ple" if name in ple else optional_component(name) or "base"),
+                    f"wrong checkpoint component for fixed source tensor {name}")
+            if component == "ple":
+                require(header[name]["dtype"] == "BF16", f"host PLE tensor must be BF16 at {name}")
+                offloaded[name] = filename
+            begin, end = header[name]["data_offsets"]
+            passthrough[name] = end - begin
+    require(ple == offloaded, "host PLE shard inventory differs from the source plan")
+    require_fixed_source_bytes(fixed_source["bytes"], passthrough)
     return codec.sha256(frames)
 
 

@@ -4266,6 +4266,7 @@ pq_py_library(
         ":prismaquant/activation_operators",
         ":prismaquant/digests",
         ":prismaquant/pact_platform_tiers",
+        ":prismaquant/tessera_formats",
         "@pq_pip//tessera_quant",
     ],
 )
@@ -9383,6 +9384,7 @@ pq_py_library(
         ":prismaquant/flux_jobs",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
+        ":prismaquant/pact_platform_tiers",
         ":prismaquant/tessera_serving_runtime_pin",
     ],
 )
@@ -11829,7 +11831,6 @@ pq_py_library(
         ":prismaquant/tessera_export_surface",
         ":prismaquant/tessera_formats",
         ":prismaquant/tessera_menu",
-        ":prismaquant/tessera_plan_writer",
         ":prismaquant/tessera_runtime_contract",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
@@ -12360,6 +12361,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
+        ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_exact_v2",
         ":prismaquant/pact_v2_binder",
         ":prismaquant/tensor_digests",
@@ -19021,7 +19023,6 @@ pq_py_library(
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/pact_checkpoint_catalog",
         ":prismaquant/pact_checkpoint_files",
-        ":prismaquant/tessera_formats",
         "@pq_pip//tessera_quant",
     ],
 )

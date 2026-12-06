@@ -185,7 +185,7 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
             manifest_path = artifact["manifest"]["path"]
             require(Path(manifest_path).name == manifest_path, f"{name}: manifest must be beside the served arm")
             manifest = read_pin(arm_dir, artifact["manifest"])
-            modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest)
+            modules, measured = deployed(plan, read_pin(price_root, inputs["topology"]), manifest, serving_head=True)
             require(codec.sha256(measured) == artifact["assignment_sha256"], f"{name}: workload manifest differs")
             labels = dispatch_labels({m: info["format"] for m, info in modules.items()}, scope.tensor_parallel)
             phases = tuple(scope.phases)

@@ -307,7 +307,8 @@ def export_arm(spec, base, output):
     rank_frames = []
     if plan["tensor_parallel"] > 1:
         from .pact_campaign_plan import deployed
-        modules, _ = deployed(plan, topology, campaign_json((checkpoint/"tessera_serving_manifest.json").read_bytes()))
+        modules, _ = deployed(plan, topology, campaign_json((checkpoint/"tessera_serving_manifest.json").read_bytes()),
+                              serving_head=True)
         rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
     write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
           source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha, body_index_sha256=exported["auxiliary_sha256"].get(INDEX),

@@ -5,32 +5,34 @@ from fnmatch import fnmatchcase
 from functools import lru_cache
 from itertools import groupby
 from math import prod
+from os.path import commonprefix
 import re
 
-from .activation_operators import candidate_format, grid_activation_contract, grid_weight_family
+from .activation_operators import candidate_activation, candidate_format, grid_activation_contract, grid_weight_family
 from .source_read_plan import read_artifact_header
 from .lane_declarations import load_lane_spec
 from .model_profiles import detect_profile
 from .output_head import independent_output_head, output_head_aliases
 from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
-from .tessera_plan_writer import parse_entry
 
 from .pact_campaign_io import campaign_json, placement_feasible, read_pin, require, role_digest, write
 from .pact_campaign_roles import (
-    block_format_key, format_lane, manifest_role_formats, resolve_platform_tier, routed_rungs,
-    tier_admits, validate_role_formats,
+    block_format_key, format_lane, manifest_role_formats, optional_component, require_distinct_block_owners,
+    resolve_platform_tier, routed_rungs, tier_admits, validate_role_formats,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes
 
 
 def format_entry(fmt):
-    kind, choice = parse_entry("campaign menu", fmt)
-    if kind != "tessera":
-        raise ValueError(f"unsupported Tessera choice {fmt}")
-    grid, rung, _, activation = choice
+    from .tessera_formats import get_tessera_family
+
+    fmt = candidate_format(fmt)
+    family, _, rung = format_lane(fmt)
+    spec = get_tessera_family(family)
+    grid = spec.base if spec.arity == 1 else f"{spec.base}x{spec.arity}"
     result = {"grid": grid, "q256": rung}
-    if activation is not None:
+    if (activation := candidate_activation(fmt)) is not None:
         result["activation_contract"] = activation
     return result
 
@@ -175,13 +177,6 @@ def checkpoint_parameter_counts(header, *, registered_params=(), registered_buff
                 continue
         counts[k] = prod(row["shape"])
     return counts
-
-
-def optional_component(tensor):
-    if tensor.startswith("model.visual."):
-        return "vision"
-    if tensor.startswith(("mtp.", "model.mtp.")):
-        return "mtp"
 
 
 def _head_source(model, profile):
@@ -469,11 +464,16 @@ def build_campaign_plan(spec, base, output):
         require(type(fixed_wire) is int and fixed_wire >= 0, "fixed_wire must be a nonnegative integer")
     topology = build_sequential_topology(ordered, lambda a, b: f"{a.group_name}->{b.group_name}",
                                          fixed_resident=resident, fixed_wire_manifest=manifest, fixed_wire=fixed_wire)
-    roster = write(output, "topology.json", codec.encoded(asdict(topology)))
+    topology_doc = asdict(topology)
+    runtime_modules = {module: head_runtime if module == head_recipe else profile.to_vllm_internal_name(module)
+                       for module in groups}
+    block_owners(dict(producer_modules=producer_modules, runtime_modules=runtime_modules, stacks=layouts,
+                      fixed_members=fixed_members, source_keys=source_keys, output_head_tensor=head_tensor), topology_doc)
+    roster = write(output, "topology.json", codec.encoded(topology_doc))
     write(output, "plan_inputs.json", codec.encoded(dict(profile=profile.name, pact=asdict(structure.pact), topology_sha256=roster["sha256"],
         config_sha256=bytes_sha256hex(config_bytes), index_sha256=file_sha256hex(source_index) if source_index.exists() else None,
         producer_modules=producer_modules, output_head_tensor=head_tensor,
-        runtime_modules={module: head_runtime if module == head_recipe else profile.to_vllm_internal_name(module) for module in groups},
+        runtime_modules=runtime_modules,
         lane=lane.id, architectures=config["architectures"], engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
@@ -603,7 +603,38 @@ def manifest_format(info):
     return fmt, contract
 
 
-def deployed(plan, topo, manifest):
+def block_owners(plan, topology):
+    blocks = producer_blocks(plan, topology)
+    members = {block["module"]: block["members"] for block in blocks}
+    require(len(members) == len(blocks), "duplicate module in the block roster")
+    dense, runtime = plan.get("producer_modules", {}), plan.get("runtime_modules", {})
+    stacks = {block: row["source"] for block, row in plan.get("stacks", {}).items()}
+    require(dense.keys() == members.keys() - stacks.keys() and stacks.keys() <= members.keys(),
+            "producer module mapping differs from the block roster")
+    require(runtime.keys() == members.keys(), "runtime module mapping differs from the block roster")
+    owners = {block: (native, runtime[block]) for block, native in (dense | stacks).items()}
+    require_distinct_block_owners(owners)
+    output_head = output_head_tensor(plan)
+    for block, native in dense.items():
+        owner = block.split(".")
+        for unit in members[block]:
+            tensor = plan["source_keys"][unit]
+            source = tensor.removesuffix(".weight").split(".")
+            leaf = unit.split(".")
+            shared = len(commonprefix((owner, leaf)))
+            tail = leaf[shared:]
+            if tensor == output_head:
+                expected = source
+            elif not tail:
+                expected = source + owner[shared:]
+            else:
+                require(source[-len(tail):] == tail, f"source tensor differs from the plan at {unit}")
+                expected = source[:-len(tail)] + owner[shared:]
+            require(native == ".".join(expected), f"producer module differs from the source at {block}")
+    return owners
+
+
+def deployed(plan, topo, manifest, *, serving_head=False):
     """Bind producer module and role names to profile units in producer order."""
 
     require(topo is not None or not plan["fixed_members"], "fixed frames require a topology")
@@ -612,12 +643,14 @@ def deployed(plan, topo, manifest):
              if fmt not in ("BF16", "PASSTHROUGH")} if topo is not None else {}
     by_roster = {tuple(members): m for m, members in
                  (expected | {m: plan["fixed_members"][m] for m in fixed}).items()}
-    dense = plan.get("producer_modules", {})
-    stacks = plan.get("stacks", {})
-    sources = dense | {module: info["source"] for module, info in stacks.items()}
     if topo is None:
+        dense = plan.get("producer_modules", {})
+        stacks = plan.get("stacks", {})
+        sources = dense | {module: info["source"] for module, info in stacks.items()}
         by_source = {source: module for module, source in sources.items()}
         require(len(by_source) == len(dense) + len(stacks), "ambiguous producer module mapping")
+    else:
+        owners = block_owners(plan, topo)
     source_keys = {v: k for k,v in plan["source_keys"].items()}
     source_keys.update({v["tensor"]: k for k,v in plan["expert_units"].items()})
     modules, assignment = {}, {}
@@ -625,12 +658,15 @@ def deployed(plan, topo, manifest):
         roles = [source_keys[r["tensor"]] for r in info["roles"]]
         grouped = list(dict.fromkeys(roles))
         if topo is None:
-            require(not by_source or native in by_source, f"unexpected producer module {native}")
-            module = by_source.get(native, native)
+            require(native in by_source, f"unexpected producer module {native}")
+            module = by_source[native]
         else:
             module = by_roster[tuple(grouped)]
-            expected_source = sources.get(module, plan.get("runtime_modules", {}).get(module, native))
-            require(native == expected_source, f"producer module differs from the plan at {module}")
+            producer, runtime = owners[module]
+            # Tessera's checked partition merge writes the censused head owner for vLLM.
+            use_serving_head = (serving_head and native == runtime and manifest.get("merged_from")
+                                and is_output_head(info, plan))
+            require(native == producer or use_serving_head, f"producer module differs from the plan at {module}")
         require(module not in modules, "ambiguous producer module")
         formats, contract = manifest_role_formats(info, source_keys)
         fmt = block_format_key(formats)

@@ -96,6 +96,8 @@ def read_pin(root, record):
 
 
 def campaign_case_inputs(spec, case, *, receipt, schedule, scope):
+    from .pact_campaign_roles import format_lane
+
     policy = case.get("balanced_selection")
     require(policy is None or isinstance(policy, Mapping), "balanced_selection must be a mapping")
     if policy is not None:
@@ -103,7 +105,7 @@ def campaign_case_inputs(spec, case, *, receipt, schedule, scope):
     return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=scope["execution_mode"],
                 goal=spec["goal"], limits=Limits(**spec["limits"]), backend=spec.get("backend", "python"),
                 workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
-                objective=case["objective"], max_loss_rel=case.get("max_loss_rel"),
+                objective=case["objective"], max_loss_rel=case.get("max_loss_rel"), format_check=format_lane,
                 **({"balanced_selection": policy} if policy is not None else {}))
 
 
