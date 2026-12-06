@@ -59,7 +59,7 @@ def legal_rank_shape(fmt, shape, degree, axis, structure):
     from .tessera_formats import parse_tessera_format_name
     from .tessera_menu import shard_shape, tessera_tp_legal
 
-    family, rung = parse_tessera_format_name(fmt)
+    family, rung = parse_tessera_format_name(fmt, structure=structure)
     legal, reason = tessera_tp_legal(family, rung, shape, tp_degree=degree, parallel_kind=axis,
                                      structure=structure, require_attested_world=True)
     if not legal:

@@ -1,0 +1,101 @@
+"""Physical operator bindings and whole-block prices in the schedule wire format."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from decimal import Decimal
+from fractions import Fraction
+
+from .commingling_receipt import SiteKey
+from .contract_checks import Contract
+from .fused_tuple_pruner import EnumeratedTupleCandidate
+from .pact_exact_v2 import CoverageError, Number, RankBytes, exact_column
+from .pact_quality_resolver import QualityGap, QualityResolver, QualityScopeKey
+
+coverage = Contract(CoverageError, "coverage_error: ")
+
+
+@dataclass(frozen=True)
+class OperatorUse:
+    """One receipt operator and physical module. Members follow its role_order."""
+    operator: str
+    module: str
+    members: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SlicedOperatorUse(OperatorUse):
+    """The producer's contiguous wire slices in allocator member order."""
+    member_wire_roles: tuple[tuple[str, ...], ...]
+
+
+def _check_fused_timing(source, sites):
+    coverage.require(source in ("measured_whole_tuple", "lane_additive_fused_v1", "routed_class_additive_v1", "rate_bracket_v1"), f"unknown fused timing source {source!r}")
+    coverage.require(not sites, f"{source} includes the site effect. Only isolated split-reader times can declare sites")
+
+
+@dataclass(frozen=True)
+class BlockOption:
+    """One whole-block price. Phase times exclude edge and checkpoint costs.
+
+    For an isolated option with a site key, phase_ms sums the isolated split readers' times.
+    The binder adds the site's signed residual Ψ once. Whole-tuple and fused lane prices already include it.
+
+    resident_bytes is the whole-option total, as in the tuple pruner. A full census can supply it.
+    A decoded-copy census can instead supplement an explicit non_decoded_resident price.
+    """
+    assignment: Mapping[str, str]
+    loss: Number
+    wire_bytes: int
+    phase_ms: Mapping[str, Number]
+    operators: tuple[OperatorUse, ...]
+    resident_bytes: RankBytes | None
+    scratch_peak: RankBytes
+    activation_peak: RankBytes
+    sites: Mapping[str, tuple[SiteKey, ...]] = field(default_factory=dict)
+    non_decoded_resident: RankBytes | None = None
+    time_source: str = "isolated"
+
+    def __post_init__(self):
+        if self.time_source != "isolated":
+            _check_fused_timing(self.time_source, self.sites)
+        # Keep a binary64 measurement distinct from the JSON decimal that prints the same way.
+        def token(value):
+            if isinstance(value, float):
+                (n,), scale = exact_column((value,))
+                return str(Fraction(n, scale))
+            return str(value) if isinstance(value, (Fraction, Decimal)) else value
+        object.__setattr__(self, "loss", token(self.loss))
+        object.__setattr__(self, "phase_ms", {p: token(ms) for p, ms in self.phase_ms.items()})
+
+    @classmethod
+    def from_json(cls, row):
+        uses = []
+        for u in row["operators"]:
+            fields = dict(u, members=tuple(u["members"]))
+            if "member_wire_roles" in fields:
+                uses.append(SlicedOperatorUse(**fields))
+            else:
+                uses.append(OperatorUse(**fields))
+        return cls(**(row | {
+            "operators": tuple(uses),
+            "sites": {p: tuple((site, tuple(readers), tuple(aliases)) for site, readers, aliases in keys)
+                      for p, keys in row.get("sites", {}).items()},
+        }))
+
+    @classmethod
+    def from_quality(cls, resolver: QualityResolver, scope: QualityScopeKey, fmt: str, **physical):
+        price = resolver.resolve(scope.unit, fmt, scope)
+        if isinstance(price, QualityGap):
+            raise CoverageError(f"{scope.unit}/{fmt}: {price.reason}")
+        return cls({scope.unit: fmt}, price.row["predicted_dloss"], **physical)
+
+    @classmethod
+    def from_fused(cls, candidate: EnumeratedTupleCandidate, *, phases, loss_scale, ticks_per_ms, sites=None, **physical):
+        """Keep the pruner's expanded assignment and whole-tuple price, in their original units."""
+        _check_fused_timing(candidate.provenance, sites)
+        if any(type(s) is not int or s <= 0 for s in (loss_scale, ticks_per_ms)) or len(set(phases)) != len(phases):
+            raise ValueError("fused prices require positive integer scales and unique phases")
+        return cls(dict(candidate.assignment), str(Fraction(candidate.loss, loss_scale)), candidate.wire_bytes,
+                   {p: str(Fraction(t, ticks_per_ms)) for p, t in zip(phases, candidate.phase_ticks, strict=True)},
+                   resident_bytes=candidate.resident_bytes, time_source=candidate.provenance, **physical)

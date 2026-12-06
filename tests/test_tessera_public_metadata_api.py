@@ -1,8 +1,6 @@
 """The producer metadata API supplies facts without importing serving code."""
 import copy
-import os
 from pathlib import Path
-import subprocess
 import sys
 
 import pytest
@@ -10,17 +8,9 @@ from tessera import metadata
 
 from prismaquant import lane_eligibility as lane
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot, RuntimeContractSnapshot
+from tests.tessera_producer_process import run_producer_script
 
 _ROOT = Path(__file__).resolve().parents[1]
-_TESSERA_ROOT = Path(metadata.__file__).resolve().parents[1]
-_FORBID_RUNTIME = '''
-import sys
-class ForbiddenRuntime:
-    def find_spec(self, name, path=None, target=None):
-        if name == 'tessera.serving' or name.startswith('tessera.serving.') or name.split('.')[0] in {'torch', 'transformers', 'triton', 'vllm'}:
-            raise AssertionError('forbidden runtime import: ' + name)
-sys.meta_path.insert(0, ForbiddenRuntime())
-'''
 
 
 @pytest.fixture(scope='module')
@@ -63,12 +53,20 @@ def test_the_public_grammar_returns_caller_owned_record_rows():
 
 
 def test_pinned_metadata_parses_in_a_fresh_serving_free_process(tmp_path):
-    child = _FORBID_RUNTIME + '''
+    child = '''
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 snapshot = installed_runtime_snapshot()
 assert len(snapshot.eligibility.cells) == 38
 assert snapshot.sha256 == 'a65bd3726820ef5f9bea504202020ca18f2efb91a1f83a09ba3ede36481a5bd0'
 snapshot.require_exact_pin()
+from types import SimpleNamespace
+from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_T2
+from prismaquant.commingling_receipt import _admit_rungs, _routed_library
+_admit_rungs(SimpleNamespace(family='TESSERA_BF16_K1', structure='dense'), [2048, 2560, 3072, 3584])
+_admit_rungs(SimpleNamespace(family='TESSERA_E4M3_K1', structure='routed_moe', activation_contract=FP8_T2),
+             [512, 768, 1024, 1280])
+assert _routed_library(('tessera::routed_window_classes', 'native_routed_window_classes_bf16'),
+                       BF16_ACTIVATION_CONTRACT, uniform=False) == 'value'
 from prismaquant.tessera_runtime_contract import TESSERA_DEV_PIN_COMMIT
 from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
 pin = load_tessera_serving_runtime_pin()
@@ -76,19 +74,13 @@ assert pin.commit == pin.producer_commit == TESSERA_DEV_PIN_COMMIT == '47c9d81b1
 assert not any(name == 'tessera.serving' or name.startswith('tessera.serving.') for name in sys.modules)
 print('PUBLIC-METADATA-OK')
 '''
-    environment = dict(os.environ)
-    environment['PYTHONPATH'] = os.pathsep.join(map(str, (_TESSERA_ROOT, _ROOT)))
-    result = subprocess.run([sys.executable, '-c', child], cwd=tmp_path,
-                            env=environment, capture_output=True, text=True)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.strip() == 'PUBLIC-METADATA-OK'
+    assert run_producer_script(tmp_path, child) == 'PUBLIC-METADATA-OK'
 
 
 @pytest.mark.parametrize('consumer', ['fused', 'image'])
 def test_producer_consumers_execute_without_serving_or_tensor_imports(tmp_path, consumer):
-    child = _FORBID_RUNTIME
     if consumer == 'fused':
-        child += '''
+        child = '''
 from tessera.metadata import fused_module
 from prismaquant.tessera_glm_ownership import glm_fused_sibling_group, glm_fused_sibling_leaf_mapping
 expected = [
@@ -124,7 +116,7 @@ for prefix in ('model.layers.0.', 'model.language_model.layers.0.'):
                         tensor_names=[attention + 'b_proj.weight']) is None
 '''
     else:
-        child += '''
+        child = '''
 from copy import deepcopy
 import json
 import os
@@ -208,12 +200,7 @@ assert not any(name == 'tessera.serving' or name.startswith('tessera.serving.') 
                name.split('.')[0] in {'torch', 'transformers', 'triton', 'vllm'} for name in sys.modules)
 print('PUBLIC-CONSUMER-OK')
 '''
-    environment = dict(os.environ)
-    environment['PYTHONPATH'] = os.pathsep.join(map(str, (_ROOT, _ROOT / 'tests', _TESSERA_ROOT)))
-    result = subprocess.run([sys.executable, '-c', child], cwd=tmp_path,
-                            env=environment, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.strip() == 'PUBLIC-CONSUMER-OK'
+    assert run_producer_script(tmp_path, child, include_tests=True) == 'PUBLIC-CONSUMER-OK'
 
 
 def test_package_keeps_the_serving_runtime_outside_the_dependency_boundary():

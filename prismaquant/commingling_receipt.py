@@ -9,10 +9,13 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from functools import cached_property, lru_cache
+from itertools import product
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar
@@ -26,7 +29,7 @@ from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
 __all__ = [
     "COMMINGLING_RECEIPT_SCHEMA", "E4M3_LAYOUT_EVIDENCE", "EdgeKey", "LaunchPair", "PhaseKeys", "SiteKey",
     "BoundaryRow", "CheckpointRow", "ComminglingReceipt", "ComminglingScope", "CoverageReport", "EvidenceRef",
-    "FusedAdditiveModel", "FusedControl", "HeldOutTuple", "LatencyPrice", "OperatorScope", "Phase",
+    "FusedAdditiveModel", "RateBracketModel", "RoutedClassAdditiveModel", "FusedControl", "HeldOutTuple", "LatencyPrice", "OperatorScope", "Phase",
     "ResidentInventoryRow", "SiteRow", "TensorOwner", "classify_interval", "exact_ms", "exact_receipt_json",
     "load_commingling_penalties", "verify_coverage",
 ]
@@ -81,7 +84,7 @@ def _tick_integer(value: Any) -> int:
 
 
 def _record_fields(cls, value):
-    return dict(check.exact_mapping(value, keys=frozenset(f.name for f in fields(cls)), where=cls.__name__))
+    return dict(check.exact_mapping(value, keys=frozenset(f.name for f in fields(cls) if not f.metadata.get("derived")), where=cls.__name__))
 
 
 def _bound_label(value, names, label):
@@ -427,7 +430,7 @@ class CheckpointRow:
         return self.active_set
 
 
-def _latency_rows(kind, raw, scope, evidence):
+def _latency_rows(kind, raw, scope, evidence, models=()):
     rows = []
     for item in _row_array(raw, kind.__name__):
         d = _record_fields(kind, item)
@@ -436,6 +439,7 @@ def _latency_rows(kind, raw, scope, evidence):
         if kind is BoundaryRow:
             check.string(d["edge"], where="edge")
             lanes = {op.launches[phase] for op in scope.operators.values()} | set(scope.fixed_launches[phase])
+            lanes.update(m.lane for m in models if m.phase == phase)
             for side in ("left", "right"):
                 d[side] = _launch_pair(d[side])
                 check.require(d[side] in lanes, f"{side} symbol/decoder outside phase {phase}")
@@ -475,6 +479,52 @@ class HeldOutTuple:
     aa_evidence: str
 
 
+def _rungs(values):
+    return tuple(_positive_coordinate(v, "rung") for v in _row_array(values, "rungs"))
+
+
+def _controls(raw, domain, lane, ref):
+    controls = {}
+    for sample in _row_array(raw, "role controls"):
+        term = _record_fields(FusedControl, sample)
+        q = _positive_coordinate(term["rung"], "rung")
+        check.require(q not in controls, "duplicate fused role controls")
+        check.require(_launch_pair(term["lane"]) == lane, "fused control lane crossing")
+        controls[q] = FusedControl(q, _tick_integer(term["delta_ticks"]), lane)
+    check.require(controls.keys() == set(domain), "incomplete fused role controls")
+    if ref is not None:
+        check.require(ref in controls and controls[ref].delta_ticks == 0, "invalid reference delta")
+    return MappingProxyType(controls)
+
+
+def _trials(raw, evidence):
+    held_out = []
+    for trial in _row_array(raw, "held_out"):
+        t = _record_fields(HeldOutTuple, trial)
+        interval = tuple(map(_tick_integer, _row_array(t["observed_interval_ticks"], "observed_interval_ticks")))
+        band = _tick_integer(t["aa_band_ticks"])
+        check.require(len(interval) == 2 and 0 <= interval[0] <= interval[1], "invalid held-out interval")
+        _bound_label(t["aa_evidence"], evidence, "held-out A/A evidence")
+        check.require(band >= 0, "negative held-out A/A band")
+        held_out.append(HeldOutTuple(check.string(t["stratum"], where="stratum"), _rungs(t["q"]),
+                                     _launch_pair(t["lane"]), interval, band, t["aa_evidence"]))
+    return tuple(held_out)
+
+
+def _residual(trial, predicted):
+    lo, hi = trial.observed_interval_ticks
+    check.require(predicted - trial.aa_band_ticks <= lo and hi <= predicted + trial.aa_band_ticks,
+                  f"held-out {trial.stratum} residual exceeds its A/A band")
+
+
+def _check_held_out_strata(held_out, scope):
+    check.require(held_out and {t.stratum for t in held_out} == set(scope.required_fused_strata),
+                  "missing or unknown held-out stratum")
+    check.require(len({(t.stratum, t.aa_evidence, t.aa_band_ticks) for t in held_out}) == len(scope.required_fused_strata),
+                  "held-out A/A band differs within a stratum")
+    _distinct(((t.stratum, t.q) for t in held_out), "held-out tuple in stratum")
+
+
 @dataclass(frozen=True)
 class FusedAdditiveModel:
     """Add one measured role delta to the reference time for each role in the bound operator."""
@@ -511,57 +561,324 @@ class FusedAdditiveModel:
         d["lane"] = _launch_pair(d["lane"])
         check.require(d["lane"] == op.launches.get(d["phase"]), "fused reference lane differs from phase dispatch")
 
-        def rungs(values):
-            return tuple(_positive_coordinate(v, "rung") for v in _row_array(values, "rungs"))
-
-        d["reference_tuple"] = rungs(d["reference_tuple"])
-        check.require(len(op.role_order) >= 2 and d["reference_tuple"] == op.reference_rungs, "invalid fused reference_tuple")
+        d["reference_tuple"] = _rungs(d["reference_tuple"])
+        check.require(op.structure == "dense" and len(op.role_order) >= 2 and d["reference_tuple"] == op.reference_rungs, "invalid fused reference_tuple")
         d["reference_ticks"] = _tick_integer(d["reference_ticks"])
         check.require(d["reference_ticks"] > 0, "invalid fused reference_ticks")
-        domains = d["covered_rungs"] = tuple(_distinct(rungs(v), "covered rung") for v in _row_array(d["covered_rungs"], "covered_rungs"))
+        domains = d["covered_rungs"] = tuple(_distinct(_rungs(v), "covered rung") for v in _row_array(d["covered_rungs"], "covered_rungs"))
         controls = _row_array(d["role_deltas"], "role_deltas")
         check.require(len(controls) == len(domains) == len(op.role_order), "role domain differs from role_order")
         role_deltas = []
         for domain, ref, measured in zip(domains, op.reference_rungs, controls):
-            terms = []
-            for sample in _row_array(measured, "role controls"):
-                term = _record_fields(FusedControl, sample)
-                terms.append(FusedControl(_positive_coordinate(term["rung"], "rung"),
-                                          _tick_integer(term["delta_ticks"]), _launch_pair(term["lane"])))
-            by_rung = {t.rung: t for t in terms}
-            check.require(len(terms) == len(domain) and by_rung.keys() == set(domain) and ref in by_rung,
-                          "incomplete fused role controls")
-            check.require(all(t.lane == d["lane"] for t in terms), "fused control lane crossing")
-            check.require(by_rung[ref].delta_ticks == 0, "nonzero reference delta")
-            role_deltas.append(MappingProxyType(by_rung))
-        check.require(d["reference_ticks"] + sum(min(t.delta_ticks for t in terms.values()) for terms in role_deltas) >= 0,
-                      "negative runtime in the fused domain")
+            role_deltas.append(_controls(measured, domain, d["lane"], ref))
+        min_fused = d["reference_ticks"] + sum(min(t.delta_ticks for t in terms.values()) for terms in role_deltas)
+        check.require(min_fused >= 0, "negative runtime in the fused domain")
+        check.require(not scope.phases[d["phase"]].single_token_decode or min_fused > 0,
+                      f"{d['phase']}: isolated decode timing must be positive")
         d["role_deltas"] = tuple(role_deltas)
-        held_out = []
-        for trial in _row_array(d["held_out"], "held_out"):
-            t = _record_fields(HeldOutTuple, trial)
-            interval = tuple(map(_tick_integer, _row_array(t["observed_interval_ticks"], "observed_interval_ticks")))
-            band = _tick_integer(t["aa_band_ticks"])
-            check.require(len(interval) == 2 and 0 <= interval[0] <= interval[1], "invalid held-out interval")
-            _bound_label(t["aa_evidence"], evidence, "held-out A/A evidence")
-            check.require(band >= 0, "negative held-out A/A band")
-            held_out.append(HeldOutTuple(check.string(t["stratum"], where="stratum"), rungs(t["q"]),
-                                         _launch_pair(t["lane"]), interval, band, t["aa_evidence"]))
-        d["held_out"] = tuple(held_out)
+        held_out = d["held_out"] = _trials(d["held_out"], evidence)
         model = cls(**d)
-        check.require(held_out and {t.stratum for t in held_out} == set(scope.required_fused_strata),
-                      "missing or unknown held-out stratum")
-        check.require(len({(t.stratum, t.aa_evidence, t.aa_band_ticks) for t in held_out}) == len(scope.required_fused_strata),
-                      "held-out A/A band differs within a stratum")
-        _distinct(((t.stratum, t.q) for t in held_out), "held-out tuple in stratum")
+        _check_held_out_strata(held_out, scope)
+        mixed_control = any(len(set(q)) > 1 and sum(a != b for a, b in zip(q, op.reference_rungs)) >= 2
+                            for q in product(*domains))
         for trial in held_out:
             predicted = model.ticks_for(trial.q, lane=trial.lane)
-            check.require(len(set(trial.q)) > 1 and sum(q != r for q, r in zip(trial.q, op.reference_rungs)) >= 2,
+            check.require((not mixed_control or len(set(trial.q)) > 1) and sum(q != r for q, r in zip(trial.q, op.reference_rungs)) >= 2,
                           "held-out tuple must be mixed and independent of single-role controls")
-            lo, hi = trial.observed_interval_ticks
-            check.require(predicted - trial.aa_band_ticks <= lo and hi <= predicted + trial.aa_band_ticks,
-                          f"held-out {trial.stratum} residual exceeds its A/A band")
+            _residual(trial, predicted)
         return model
+
+
+def require_pricing_pin(scope):
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
+
+    pin = load_tessera_serving_runtime_pin()
+    check.require((scope.tessera_commit, scope.contract_sha256) == (pin.commit, pin.contract_sha256),
+                  "pricing scope differs from the Tessera runtime pin")
+    require_pinned_tessera_runtime(pin)
+
+
+def _model_fields(cls, raw, scope, evidence, kind, predicate):
+    require_pricing_pin(scope)
+    d = _record_fields(cls, raw)
+    check.require((d["kind"], d["predicate"]) == (kind, predicate), "unknown timing model or predicate")
+    op = scope.operators[_bound_label(d["operator"], scope.operators, "operator")]
+    _bound_label(d["phase"], scope.phases, "phase")
+    _bound_label(d["evidence"], evidence, "model evidence")
+    d["lane"] = _launch_pair(d["lane"])
+    d["held_out"] = _trials(d["held_out"], evidence)
+    return d, op
+
+
+@lru_cache(maxsize=1)
+def _pricing_metadata():
+    from .lane_eligibility import _allowable_rung_tables
+    from .tessera_runtime_contract import installed_runtime_snapshot
+
+    snapshot = installed_runtime_snapshot()
+    snapshot.require_exact_pin()
+    rates = {family: _allowable_rung_tables(row, family) for family, row in snapshot.published_formats.items()}
+    launches = defaultdict(set)
+    for cell in snapshot.eligibility.cells:
+        if cell.structure == "routed_moe":
+            launches[cell.activation_contract].update(cell.executes)
+    return rates, launches
+
+
+def _admit_rungs(op, domain):
+    from tessera.window_layout import WINDOW_GEMM_RATE_MAX
+    from tessera.fragment_rates import FRAGMENT_RATES
+    from tessera.metadata import FP8_T2
+    from .tessera_formats import tessera_served_wire_recipe, validate_body_rate_q256
+
+    tables = _pricing_metadata()[0].get(op.family, {})
+    for q in set(domain):
+        check.require(q in tables, f"rung {q} outside family allowable_rungs")
+        if op.structure == "routed_moe":
+            check.require(max(tables[q]) <= WINDOW_GEMM_RATE_MAX, f"unsupported routed rung {q}")
+        recipe = tessera_served_wire_recipe(op.family, q, structure=op.structure, refuse_unattested=False)
+        validate_body_rate_q256(op.family, q, recipe=recipe)
+        if op.structure == "routed_moe" and op.activation_contract == FP8_T2:
+            check.require(q % 256 == 0 and q // 256 in FRAGMENT_RATES, f"unsupported fragment rung {q}")
+
+
+# The contract uses the uniform symbol as the census alias for the class launch.
+_WINDOW_CLASS_SYMBOL = "tessera::routed_window_classes"
+
+
+@lru_cache(maxsize=1)
+def _window_decoders():
+    from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT
+    launches = _pricing_metadata()[1]
+    return {(symbol, decoder): (contract, library)
+            for contract, library, decoder in (
+                (BF16_ACTIVATION_CONTRACT, "value", "native_routed_window_classes_bf16"),
+                (FP8_ACTIVATION_CONTRACT, "e4m3mma", "native_routed_window_classes_e4m3mma"),
+                (FP8_ACTIVATION_CONTRACT, "e4m3", "native_routed_window_classes"))
+            for symbol, observed in launches[contract]
+            if observed == decoder or (library == "e4m3" and observed == "native_routed_fused_window")}
+
+
+@lru_cache(maxsize=32)
+def _window_uniform(lane):
+    if lane in _window_decoders():
+        return True
+    if lane[0] == _WINDOW_CLASS_SYMBOL and any(decoder == lane[1] for _, decoder in _window_decoders()):
+        return False
+    return None
+
+
+def _routed_library(lane, contract, *, uniform):
+    from tessera.metadata import FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2
+    from tessera.regdirect_launch import REGDIRECT_T2_PAIR
+
+    if contract == FP8_T2:
+        check.require(lane == REGDIRECT_T2_PAIR, "wrong register-direct launch")
+        return None
+    if contract in (NVFP4_ACTIVATION_CONTRACT, NVFP4_T2):
+        check.require(uniform and lane in _pricing_metadata()[1][contract], "wrong E2M1 routed launch")
+        return None
+    libraries = {library for (_, decoder), (activation, library) in _window_decoders().items()
+                 if activation == contract and decoder == lane[1]}
+    check.require(_window_uniform(lane) is uniform and len(libraries) == 1, "wrong routed class-count launch pair")
+    return libraries.pop()
+
+
+@lru_cache(maxsize=128)
+def expert_role_indices(role_order):
+    projections = ("gate_proj", "up_proj", "down_proj")
+    groups = defaultdict(dict)
+    for i, role in enumerate(role_order):
+        match = re.search(r"(?:^|\.)([0-9]+)\.([^.]+)$", role)
+        check.require(match and match[2] in projections, f"unknown expert projection {role}")
+        roles = groups[int(match[1])]
+        check.require(match[2] not in roles, f"duplicate projection {role}")
+        roles[match[2]] = i
+    check.require(set(groups) == set(range(len(groups))) and all(set(g) == set(projections) for g in groups.values()),
+                     "incomplete expert roster")
+    return tuple(tuple(groups[e][p] for p in projections) for e in range(len(groups)))
+
+
+@dataclass(frozen=True)
+class RoutedClassAdditiveModel:
+    """Weight projection deltas in original expert order. Each held-out q flattens the expert pairs."""
+    kind: str
+    operator: str
+    phase: str
+    lane: LaunchPair
+    predicate: str
+    reference_q256: int
+    reference_ticks: int
+    covered_w13_rungs: tuple[int, ...]
+    covered_w2_rungs: tuple[int, ...]
+    class_count_bounds: tuple[int, int]
+    routing_histogram: tuple[int, ...]
+    w13_deltas: Mapping[int, FusedControl]
+    w2_deltas: Mapping[int, FusedControl]
+    class_overhead_ticks: Mapping[int, FusedControl]
+    held_out: tuple[HeldOutTuple, ...]
+    evidence: str
+
+    def admits_classes(self, count: int) -> bool:
+        if not self.class_count_bounds[0] <= count <= self.class_count_bounds[1]:
+            return False
+        uniform = _window_uniform(self.lane)
+        return uniform is None or uniform == (count == 1)
+
+    def ticks_for(self, expert_profiles, *, lane: LaunchPair) -> int:
+        check.require(lane == self.lane, "routed lane crossing")
+        pairs = tuple(tuple(p) for p in expert_profiles)
+        check.require(len(pairs) == len(self.routing_histogram), "wrong expert count")
+        k = len(set(pairs))
+        check.require(k in self.class_overhead_ticks, "outside class_count_bounds")
+        check.require(self.admits_classes(k), "wrong routed class-count launch pair")
+        total = 0
+        for pair, count in zip(pairs, self.routing_histogram):
+            check.require(len(pair) == 2 and all(type(q) is int for q in pair)
+                          and pair[0] in self.w13_deltas and pair[1] in self.w2_deltas, "uncovered expert profile")
+            total += count * (self.w13_deltas[pair[0]].delta_ticks + self.w2_deltas[pair[1]].delta_ticks)
+        return self.reference_ticks + round(Fraction(total, sum(self.routing_histogram))) + self.class_overhead_ticks[k].delta_ticks
+
+    @classmethod
+    def parse(cls, raw, scope, evidence):
+        d, op = _model_fields(cls, raw, scope, evidence, "routed_class_additive_v1", "executed_lane_and_routed_classes_v1")
+        ref = _positive_coordinate(d["reference_q256"], "reference_q256")
+        check.require(op.structure == "routed_moe" and set(op.reference_rungs) == {ref}, "invalid routed reference")
+        d["reference_ticks"] = _positive_coordinate(_tick_integer(d["reference_ticks"]), "reference_ticks")
+        weights = d["routing_histogram"] = tuple(check.integer(n, where="expert weight", minimum=0)
+            for n in _row_array(d["routing_histogram"], "routing_histogram"))
+        check.require(len(weights) == len(expert_role_indices(op.role_order)) and sum(weights) > 0, "invalid routing histogram")
+        for module in op.modules:
+            layer = re.search(r"(?:^|\.)layers\.(\d+)\.", module)
+            prefix = f"{layer[1]}/" if layer else ""
+            layer_weights = {k: n for k, n in scope.routing_histogram.items()
+                             if (k.startswith(prefix) if prefix else "/" not in k)}
+            check.require(layer_weights == {f"{prefix}{e}": n for e, n in enumerate(weights)},
+                          "expert weights differ from scope routing histogram")
+        bounds = d["class_count_bounds"] = _rungs(d["class_count_bounds"])
+        check.require(len(bounds) == 2 and bounds[0] <= bounds[1] <= len(weights), "invalid class_count_bounds")
+        base_lib = _routed_library(op.launches[d["phase"]], op.activation_contract, uniform=True)
+        uniform = _window_uniform(d["lane"])
+        check.require(_routed_library(d["lane"], op.activation_contract, uniform=uniform is not False) == base_lib,
+                      "routed library differs from uniform reference")
+        if op.family == "TESSERA_E2M1_K2":
+            check.require(bounds == (1, 1), "E2M1 requires a single expert class")
+        domains = []
+        for group in ("w13", "w2"):
+            key = f"covered_{group}_rungs"
+            domain = d[key] = _distinct(_rungs(d[key]), key)
+            _admit_rungs(op, domain)
+            domains.append(domain)
+            controls = f"{group}_deltas"
+            d[controls] = _controls(d[controls], domain, d["lane"], ref)
+        check.require(bounds[1] <= len(domains[0]) * len(domains[1]), "unreachable class count")
+        d["class_overhead_ticks"] = _controls(d["class_overhead_ticks"], range(bounds[0], bounds[1]+1),
+                                              d["lane"], 1 if bounds[0] == 1 and uniform is not False else None)
+        reachable_ks = [k for k in range(bounds[0], bounds[1] + 1) if uniform is None or uniform == (k == 1)]
+        check.require(reachable_ks, "no reachable routed class count for launch pair")
+        sorted_weights = sorted(weights)
+        total_weight = sum(sorted_weights)
+        pair_deltas = sorted(w13.delta_ticks + w2.delta_ticks
+                             for w13 in d["w13_deltas"].values() for w2 in d["w2_deltas"].values())
+        min_routed = min(
+            d["reference_ticks"]
+            + round(Fraction(
+                (total_weight - sum(sorted_weights[:k - 1])) * pair_deltas[0]
+                + sum(sorted_weights[j] * pair_deltas[k - 1 - j] for j in range(k - 1)),
+                total_weight,
+            ))
+            + d["class_overhead_ticks"][k].delta_ticks
+            for k in reachable_ks
+        )
+        check.require(min_routed >= 0, "negative routed time")
+        check.require(not scope.phases[d["phase"]].single_token_decode or min_routed > 0,
+                      f"{d['phase']}: isolated decode timing must be positive")
+        model = cls(**d)
+        _check_held_out_strata(model.held_out, scope)
+        needs_independent = any(g != d and ref not in (g, d) for g, d in product(*domains))
+        multiclass_stratum = defaultdict(bool)
+        active_multiclass_stratum = defaultdict(bool)
+        independent_stratum = defaultdict(bool)
+        for t in model.held_out:
+            check.require(len(t.q) == 2 * len(weights), "wrong held-out expert count")
+            pairs = tuple(zip(t.q[::2], t.q[1::2]))
+            active_pairs = tuple(pair for pair, w in zip(pairs, weights, strict=True) if w > 0)
+            active_rungs = {q for pair in active_pairs for q in pair}
+            check.require(len(active_rungs) > 1, "routed class held-out trial must mix rungs among routed experts")
+            independent_stratum[t.stratum] |= any(g != d and ref not in (g, d) for g, d in active_pairs)
+            active_multiclass_stratum[t.stratum] |= len(set(active_pairs)) > 1
+            multiclass_stratum[t.stratum] |= (
+                len(set(pairs)) > 1 and (len(active_pairs) == 1 or len(set(active_pairs)) > 1)
+            )
+            _residual(t, model.ticks_for(pairs, lane=t.lane))
+        for stratum in scope.required_fused_strata:
+            check.require(
+                (bounds[1] == 1 or multiclass_stratum[stratum])
+                and (not needs_independent or independent_stratum[stratum] or active_multiclass_stratum[stratum]),
+                "missing independent routed class held-out trial",
+            )
+        return model
+
+
+@dataclass(frozen=True)
+class RateBracketModel:
+    kind: str
+    operator: str
+    phase: str
+    lane: LaunchPair
+    predicate: str
+    anchor_lo_q256: int
+    anchor_hi_q256: int
+    anchor_lo_ticks: int
+    anchor_hi_ticks: int
+    covered_rungs: tuple[int, ...]
+    held_out: tuple[HeldOutTuple, ...]
+    evidence: str
+
+    expected_width: int = field(metadata={"derived": True})
+
+    def ticks_for(self, q_or_rungs, *, lane: LaunchPair) -> int:
+        check.require(lane == self.lane, "rate bracket lane crossing")
+        qs = (q_or_rungs,) if type(q_or_rungs) is int else _rungs(q_or_rungs)
+        check.require(type(q_or_rungs) is int or len(qs) == self.expected_width, "bracket tuple width differs from role_order")
+        check.require(len(set(qs)) == 1 and qs[0] in self.covered_rungs, "outside covered bracket rungs")
+        fraction = Fraction(qs[0] - self.anchor_lo_q256, self.anchor_hi_q256 - self.anchor_lo_q256)
+        return round(self.anchor_lo_ticks + fraction * (self.anchor_hi_ticks - self.anchor_lo_ticks))
+
+    @classmethod
+    def parse(cls, raw, scope, evidence):
+        d, op = _model_fields(cls, raw, scope, evidence, "rate_bracket_v1", "executed_lane_and_rate_bracket_v1")
+        domain = d["covered_rungs"] = _distinct(_rungs(d["covered_rungs"]), "covered bracket rung")
+        lo, hi = (_positive_coordinate(d[f"anchor_{side}_q256"], "anchor") for side in ("lo", "hi"))
+        check.require(domain == tuple(sorted(domain)) and lo < hi and (lo, hi) == (domain[0], domain[-1]),
+                      "invalid bracket endpoints")
+        check.require(set(op.reference_rungs) in ({lo}, {hi}) and d["lane"] == op.launches[d["phase"]],
+                      "bracket anchor differs from reference lane or rung")
+        _admit_rungs(op, domain)
+        if op.structure == "routed_moe":
+            _routed_library(d["lane"], op.activation_contract, uniform=True)
+        for key in ("anchor_lo_ticks", "anchor_hi_ticks"):
+            d[key] = _positive_coordinate(_tick_integer(d[key]), key)
+        model = cls(**d, expected_width=len(op.role_order))
+        check.require(len(domain) == 2 or model.held_out, "missing interior bracket trial")
+        if model.held_out:
+            _check_held_out_strata(model.held_out, scope)
+        for trial in model.held_out:
+            predicted = model.ticks_for(trial.q, lane=trial.lane)
+            check.require(lo < trial.q[0] < hi, "held-out bracket trial must be interior")
+            _residual(trial, predicted)
+        return model
+
+
+def parse_timing_models(raw, scope, evidence):
+    parsers = {"lane_additive_fused_v1": FusedAdditiveModel, "routed_class_additive_v1": RoutedClassAdditiveModel,
+               "rate_bracket_v1": RateBracketModel}
+    models = []
+    for row in _row_array(raw, "fused_models"):
+        kind = _bound_label(check.mapping(row, where="timing model").get("kind"), parsers, "timing model kind")
+        models.append(parsers[kind].parse(row, scope, evidence))
+    _distinct(((m.phase, m.operator, m.kind, m.lane) for m in models), "fused model", allow_empty=True)
+    return tuple(models)
 
 
 @dataclass(frozen=True)
@@ -636,9 +953,16 @@ class ComminglingReceipt:
     site_rows: tuple[SiteRow, ...]
     boundary_rows: tuple[BoundaryRow, ...]
     checkpoint_rows: tuple[CheckpointRow, ...]
-    fused_models: tuple[FusedAdditiveModel, ...]
+    fused_models: tuple[FusedAdditiveModel | RoutedClassAdditiveModel | RateBracketModel, ...]
     inventory_basis: str
     resident_inventory: tuple[ResidentInventoryRow, ...]
+
+    @cached_property
+    def timing_models(self):
+        by_key = defaultdict(list)
+        for m in self.fused_models:
+            by_key[m.phase, m.operator, m.kind].append(m)
+        return MappingProxyType({k: tuple(v) for k, v in by_key.items()})
 
     @property
     def scope_digest(self) -> str:
@@ -694,10 +1018,9 @@ class ComminglingReceipt:
             observed = [dict(r, evidence="resident_tensors") for r in _row_array(census["backings"], "captured backings")]
             captured = _resident_inventory(observed, scope, "resident_tensors", evidence)
             check.require(set(inventory) == set(captured), "resident_tensors backing mismatch")
-        models = tuple(FusedAdditiveModel.parse(m, scope, evidence) for m in _row_array(d["fused_models"], "fused_models"))
-        _distinct(((m.phase, m.operator) for m in models), "fused model", allow_empty=True)
+        models = parse_timing_models(d["fused_models"], scope, evidence)
         return cls(d["schema"], scope, ticks_per_ms, evidence, _latency_rows(SiteRow, d["site_rows"], scope, evidence),
-                   _latency_rows(BoundaryRow, d["boundary_rows"], scope, evidence),
+                   _latency_rows(BoundaryRow, d["boundary_rows"], scope, evidence, models),
                    _latency_rows(CheckpointRow, d["checkpoint_rows"], scope, evidence), models, d["inventory_basis"],
                    inventory)
 

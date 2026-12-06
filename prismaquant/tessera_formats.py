@@ -487,9 +487,9 @@ _STRUCTURES = ("dense", "routed_moe")
 @lazily_sized_cache(recipe_cache_bound)
 def _served_recipe_for(base: str, base_size: int, arity: int, rung: int,
                        structure: str) -> "WireRecipe":
-    from tessera import export as _tessera_export
+    from tessera.wire_recipes import served_recipe
 
-    return _tessera_export.served_recipe(_build_grid(base, base_size, arity), rung, structure)
+    return served_recipe(_build_grid(base, base_size, arity), rung, structure)
 
 
 @lru_cache(maxsize=1)
@@ -1140,7 +1140,7 @@ def _build_grid(base: str, base_size: int, arity: int):
 def _tcq_body_is_reachable(base: str, base_size: int, arity: int) -> bool:
     """Does this grid's wire use the TCQ body at ANY rung?
 
-    Asked of ``tessera.export.recipe_table``, which resolves the recipe at
+    Asked of ``tessera.wire_recipes.recipe_table``, which resolves the recipe at
     every rung of a grid and returns contiguous ranges, so this needs no
     assumption that a family's body is rung-independent -- E2M1x2's is not
     (WINDOW below the coset cap, TCQ at it), and a family that one day varies
@@ -1150,9 +1150,9 @@ def _tcq_body_is_reachable(base: str, base_size: int, arity: int) -> bool:
 
     Sized by :func:`family_cache_bound`: keyed per family, asked per family.
     """
-    from tessera import export as _tessera_export
+    from tessera.wire_recipes import recipe_table
 
-    table = _tessera_export.recipe_table(_build_grid(base, base_size, arity))
+    table = recipe_table(_build_grid(base, base_size, arity))
     return any(BodyKind(entry.recipe.body) is BodyKind.TCQ for entry in table)
 
 
@@ -1650,7 +1650,7 @@ def tessera_group_option_name(family: str, index: int) -> str:
     return key if operator is None else f"{key}@{operator}"
 
 
-def parse_tessera_format_name(name: object) -> "tuple[TesseraFamily, int] | None":
+def parse_tessera_format_name(name: object, *, structure: str | None = None) -> "tuple[TesseraFamily, int] | None":
     """Split ``TESSERA_E2M1_K2_R896`` into family and rung, or return None.
 
     Returns None rather than raising for anything that is not Tessera-shaped,
@@ -1670,7 +1670,8 @@ def parse_tessera_format_name(name: object) -> "tuple[TesseraFamily, int] | None
     operator = candidate_activation(name)
     if operator is not None:
         resolve_activation_contract(spec.name, operator)
-    return (spec, validate_body_rate_q256(spec, rung))
+    recipe = tessera_served_wire_recipe(spec, rung, structure=structure, refuse_unattested=False) if structure is not None else None
+    return (spec, validate_body_rate_q256(spec, rung, recipe=recipe))
 
 
 @dataclass(frozen=True, slots=True)
