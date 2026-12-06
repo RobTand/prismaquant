@@ -118,14 +118,12 @@ def _packaged_table():
 
 
 def test_the_packaged_table_publishes_the_three_platforms():
-    """The reviewed cells use sm_121; AMD declares no cells."""
+    """The pinned cells cover sm_121 and gfx1201."""
     table = _packaged_table()
     assert table.present
     assert table.schema == lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V12
     assert {"sm_121", "gfx1151", "gfx1201"} <= set(table.platforms)
-    assert {cell.platform for cell in table.cells} == {"sm_121"}
-    # The withdrawal is total off sm_121: both AMD platforms ship no cell.
-    assert not [c for c in table.cells if c.platform != "sm_121"]
+    assert {cell.platform for cell in table.cells} == {"sm_121", "gfx1201"}
 
 
 def test_the_cell_roster_matches_the_reviewed_pin_answer():
@@ -138,7 +136,7 @@ def test_the_cell_roster_matches_the_reviewed_pin_answer():
     expected_routed = {row[0] for row in contract.TESSERA_DEV_PIN_ANSWER["cells"]
                        if row[3] == "routed_moe"}
     assert {c.id for c in routed} == expected_routed
-    reviewed = {row[0]: row[-2][1] for row in contract.TESSERA_DEV_PIN_ANSWER["cells"]}
+    reviewed = {row[0]: row[16 + ("launch_scopes" in row[13])][1] for row in contract.TESSERA_DEV_PIN_ANSWER["cells"]}
     for cell in table.cells:
         assert cell.evidence.smoke_status == reviewed[cell.id]
         admits, why = lane.cell_evidence_admits(cell)
@@ -160,15 +158,6 @@ def test_a_declared_platform_with_no_cell_is_still_a_refusal_to_claim():
     answering ``unattested`` for every family on that platform, and export
     fails closed.  Asserted at the table, which is the object that seam reads.
 
-    Narrowed to ``gfx1151`` at v24, when ``gfx1201`` stopped being an example
-    of it.  The property is unchanged and is now carried by the one platform
-    that still has no receipt -- which is the point: this test says what a
-    declared-but-unreceipted platform answers, and a platform that has since
-    been served is no longer one.  Since the v31 withdrawals both AMD
-    platforms are examples again; the assert keeps the ``gfx1151`` spelling
-    because a table that shipped a cell there would be a NEW admission, while
-    ``gfx1201``'s return to no-cell status is already pinned by the roster
-    asserts above.
     """
     table = _packaged_table()
     amd = [c for c in table.cells if c.platform == "gfx1151"]

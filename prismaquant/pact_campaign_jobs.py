@@ -218,7 +218,7 @@ def jobs(spec, base, output, published):
         image = spec["image"]
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
     tessera_mount = None
-    if not capture:
+    if stage != "capture-routes":
         tessera_pin = load_tessera_serving_runtime_pin()
         require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
         tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)

@@ -3514,7 +3514,7 @@ def main(argv: list[str] | None = None, *, measured_runtime_sweep=None):
             research_specs=format_specs if load_serving_profile(target_profile).emulation_only else None)
         require_assignment_rung_allowability(assignment_expanded, target_profile=target_profile,
             context_by_unit=tessera_context_by_unit, rung_allowability=rung_allowability,
-            allowability_scope_by_unit=final_scopes)
+            allowability_scope_by_unit=final_scopes, tp_degree=tp_degree)
         if rung_allowability is not None:
             tessera_menu_widths["rung_allowability_scopes"] = {
                 name: scope for name, scope in final_scopes.items() if scope is not None}

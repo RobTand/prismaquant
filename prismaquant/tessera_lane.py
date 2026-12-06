@@ -567,7 +567,7 @@ def prepare_quality_resolver(*, fit_scope, costs, stats, context_by_unit, rung_a
                     continue
                 unit_scope = unit_allowability_scope(name, unit, stat, context, rung_allowability,
                                                      m=allowability_m, tensor_parallel=tp)
-                admission = _route_admission(name, runtime, serving_context=context, allowability_scope=unit_scope,
+                admission = _route_admission(name, runtime, serving_context=context, tp_degree=tp, allowability_scope=unit_scope,
                     allowability=(rung_allowability or {}).get(family), require_allowability=not profile.emulation_only)
                 if admission.admits(mode) and _tp_legal(
                     family, q, shape, tp_degree=tp, parallel_kind=parallel, require_attested_world=mode == MENU_ATTESTED,

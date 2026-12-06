@@ -98,6 +98,8 @@ def down_convert_lane_table(payload: dict, schema: str) -> dict:
                 fmt.pop("activation_contracts", None)
                 fmt.pop("allowable_rungs", None)
         from prismaquant.tessera_activation_attestation import ROW_TERM_OPS
+        # These pre-v10 fixtures describe the original sm_121 roster.
+        lane["cells"] = [cell for cell in lane["cells"] if cell["platform"] == "sm_121"]
         attested = {cell["platform"] for cell in lane["cells"]}
         aq = payload.get("activation_quantizers")
         if isinstance(aq, dict) and aq.get("schema") == "tessera.activation-quantizer.v3":
@@ -177,13 +179,14 @@ def lane_cells_on_one_image(payload: dict, image: str | None = None, *,
 
     ``image`` defaults to ``versions.default_serve_image`` (dense E4M3 at
     v39). A fixture needing a specific family can instead name ``family``;
-    its portable cells must select exactly one image. A FIXTURE, never an attestation.
+    its portable sm_121 cells must select exactly one image. A FIXTURE, never an attestation.
     """
     payload = copy.deepcopy(payload)
     if family is not None:
         assert image is None, 'fixture must select image or family, not both'
         images = {c['runtime']['image'] for c in payload['lane_eligibility']['cells']
-                  if c['family'] == family and not c['runtime'].get('exact_image_only')}
+                  if c['platform'] == 'sm_121' and c['family'] == family
+                  and not c['runtime'].get('exact_image_only')}
         assert len(images) == 1, f'{family}: fixture needs exactly one image, got {images}'
         image = images.pop()
     if image is None:

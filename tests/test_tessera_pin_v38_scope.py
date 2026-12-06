@@ -107,7 +107,7 @@ def test_glm_image_carries_only_its_qualified_families():
         if cell["runtime"]["image"] == VANILLA_IMAGE:
             assert (cell["family"], cell["structure"], cell["rungs_q256"]) == (
                 "TESSERA_E4M3_K1", "dense", [1024])
-        elif cell not in glm and not cell["runtime"].get("exact_image_only"):
+        elif cell["platform"] == "sm_121" and cell not in glm and not cell["runtime"].get("exact_image_only"):
             assert cell["runtime"]["image"] == (
                 "localhost/prismaquant/spark-vllm-nccl230@sha256:"
                 "5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a")

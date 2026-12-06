@@ -310,32 +310,37 @@ def test_raw_v2_positive_retains_runtime_phase_owner_and_exact_price(tmp_path, m
         card={"build": data[2]}, model_dir=data[3]) == []
 
 
-@pytest.mark.parametrize("owner", ["model.layers.0.self_attn.o_proj", "lm_head"])
-def test_installed_v12_scoped_census_fill_and_replay(tmp_path, monkeypatch, owner):
+@pytest.mark.parametrize("owner,operator,ceiling", [
+    ("model.layers.0.self_attn.o_proj", None, 2), ("lm_head", None, 2),
+    ("model.layers.0.self_attn.o_proj", "e4m3_per_row_unfloored_t2", 1),
+])
+def test_installed_v12_scoped_census_fill_and_replay(tmp_path, monkeypatch, owner, operator, ceiling):
     """Use the exact installed table, not a v10 stand-in, for the v2 policy."""
     loader = receipt._current_scoped_contract
     table, _formats = loader()
     assert table.schema == lane.LANE_ELIGIBILITY_SCHEMA_TESSERA_V12
     cell = next(c for c in table.cells
-                if c.id == "tessera_e4m3_k1_dense_sm121_decode")
-    data = fixture(tmp_path, monkeypatch, structure="dense", owner=owner, image=cell.runtime_image)
+                if (c.id == "tessera_e4m3_k1_dense_sm121_decode" if operator is None else
+                    c.platform == "sm_121" and c.structure == "dense" and c.activation_contract == operator
+                    and c.runtime_exact_image_only))
+    data = fixture(tmp_path, monkeypatch, structure="dense", owner=owner, image=cell.runtime_image, operator=operator)
     # A valid census must name this installed cell's published launches,
     # not the synthetic v10 fixture's torch_window stand-in.
     for phase, regime in (("decode", "decode"), ("prefill", "batch")):
         published = next(c for c in table.cells
                          if c.family == FAMILY and c.structure == "dense"
                          and c.regime == regime and c.runtime_image == cell.runtime_image
-                         and 1024 in c.rungs_q256)
+                         and c.activation_contract == cell.activation_contract and 1024 in c.rungs_q256)
         symbol, decoder = published.executes[0]
         for observation in data[0]["records"][phase].values():
             observation.update(symbol=symbol, decoder=decoder)
     # The fixture creates only artifact/census inputs. Restore the real
     # contract loader before exercising production fill and replay.
     monkeypatch.setattr(receipt, "_current_scoped_contract", loader)
-    _check_census_tp_world(data)
+    _check_census_tp_world(data, ceiling)
 
 
-def _check_census_tp_world(data):
+def _check_census_tp_world(data, ceiling):
     from tessera.serving.census import rank_census_record
 
     census, binding, build, root, _ = data
@@ -356,30 +361,34 @@ def _check_census_tp_world(data):
         binding["layer_config_json"] = _text(recipe)
         build.update(layer_config_sha=_sha(binding["layer_config_json"]), **_scope_fields(scope))
 
-    for tp in (1, 2):
+    for tp in range(1, ceiling + 1):
         bind(tp)
         valid = world(tp)
         record = make((valid, *data[1:]))
         assert record["passed"] and record["served_routes"] == ["TESSERA_FP8"]
         assert _replay_census("route.census", record, card={"build": build}, model_dir=root) == []
-    for bad in (world(1), world(4), census, valid | {"ranks": valid["ranks"][:-1]},
-                valid | {"ranks": valid["ranks"][:-1] + valid["ranks"][:1]}):
+    bad_worlds = [world(ceiling * 2), valid | {"ranks": valid["ranks"][:-1]}]
+    if ceiling == 2:
+        bad_worlds.extend([world(1), census, valid | {"ranks": valid["ranks"][:1] * 2}])
+    for bad in bad_worlds:
         with pytest.raises(receipt.TesseraRouteReceiptError, match="census TP"):
             make((bad, *data[1:]))
         changed = _changed_census(data, record, bad)
         assert any("census TP" in problem for problem in _replay_census(
             "route.census", changed, card={"build": build}, model_dir=root))
 
-    bind(4)
-    with pytest.raises(receipt.TesseraRouteReceiptError, match="tp4_unattested"):
-        make((world(4), *data[1:]))
-    raw = canonical_json_bytes({"census": world(4), "layer_config_json": binding["layer_config_json"]},
-                               where="TP4 receipt")
+    refused_tp = 2 * ceiling
+    bind(refused_tp)
+    reason = f"tp{refused_tp}_unattested"
+    with pytest.raises(receipt.TesseraRouteReceiptError, match=reason):
+        make((world(refused_tp), *data[1:]))
+    raw = canonical_json_bytes({"census": world(refused_tp), "layer_config_json": binding["layer_config_json"]},
+                               where="unattested TP receipt")
     digest = hashlib.sha256(raw).hexdigest()
     _evidence_path(root, digest).write_bytes(raw)
     problems = _replay_census("route.census", record | {"census_evidence_sha256": digest},
                      card={"build": build}, model_dir=root)
-    assert any("tp4_unattested" in problem for problem in problems), problems
+    assert any(reason in problem for problem in problems), problems
 
 
 @pytest.mark.parametrize("operation", ["fill", "replay"])

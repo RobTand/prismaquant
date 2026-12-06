@@ -71,14 +71,17 @@ def routed_catalog_and_times(receipt, uses, blobs):
 
 def routed_size(family, profiles):
     """Count the native storage from each expert's two projection rates."""
+    from hashlib import sha256
     from tessera.export_serving import routed_stack_resident_bytes
-    from tessera.metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
+    from tessera.metadata import REGDIRECT_LIBRARY, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
 
     experts = len(profiles)
     contract = {BF: None, FP8: FP8_T2, FP4: NVFP4_T2}[family]
     projections = ("gate_proj", "up_proj", "down_proj")
     hidden, intermediate = (2048, 512) if experts == 256 else (256, 256)
     native_family = {FP8:TESSERA_FP8, FP4:TESSERA_NVFP4, BF:TESSERA_BF16}[family]
+    # All fixture projections share one L14 table per family.
+    table_sha256 = sha256(bytes((1 << 14) * (2 if family == BF else 1))).hexdigest()
     layouts = []
     for e,(g,d) in enumerate(profiles):
         for proj in projections:
@@ -86,11 +89,12 @@ def routed_size(family, profiles):
             cols = intermediate if down else hidden
             rate = (d if down else g) // (128 if family == FP4 else 256)
             layouts.append(dict(expert=e,group="w2" if down else "w13",projection=proj,rows=hidden if down else intermediate,
-                                cols=cols,rates=(rate,)*cols,window_bits=14))
+                                cols=cols,rates=(rate,)*cols,window_bits=14,table_sha256=table_sha256))
     from tessera.expert_classes import build_expert_metadata
     classes = build_expert_metadata(dict(w13=[[g,g] for g,d in profiles],w2=[[d] for g,d in profiles]))
     return sum(routed_stack_resident_bytes(native_family,experts,layouts,expert_classes=classes["expert_classes"],
-                                           native_library="value" if family == BF else None,activation_contract=contract))
+                                           native_library={BF: "value", FP8: REGDIRECT_LIBRARY, FP4: None}[family],
+                                           activation_contract=contract))
 
 
 def routed_case(root, family, experts, multiclass, *, lfm=False):

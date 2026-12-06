@@ -193,10 +193,6 @@ def _producer_eligible(
     """
     from .tessera_menu import menu_mode, route_admission
 
-    from .tessera_wire_plan import tessera_rung_is_serialisable
-
-    if not tessera_rung_is_serialisable(name):
-        return False
     scope = {"serving_context": serving_context} if serving_context is not None else {}
     return route_admission(name, **scope).admits(menu_mode())
 
@@ -300,7 +296,7 @@ def _encode_planned_unit(
     from tessera.encode import encode_unit
     from tessera.manifest import BodyKind
 
-    parsed = parse_tessera_format_name(name)
+    parsed = parse_tessera_format_name(name, recipe=recipe, structure=structure)
     if parsed is None:
         raise ValueError(f"{name!r} is not a Tessera format name")
     family, rung = parsed
@@ -440,7 +436,8 @@ def synthesize_tessera_spec(
         tessera_serving_route,
     )
 
-    parsed = parse_tessera_format_name(name)
+    structure = serving_context.structure if serving_context else None
+    parsed = parse_tessera_format_name(name, recipe=recipe, structure=structure)
     if parsed is None:
         return None
     from .activation_operators import FP8_T2, NVFP4_T2, candidate_activation, candidate_format, weight_format
@@ -450,8 +447,7 @@ def synthesize_tessera_spec(
     operator = candidate_activation(name)
     wire = _render_wire_recipe(
         family, rung, recipe=recipe,
-        structure=None if serving_context is None else serving_context.structure,
-        refuse_unattested=False)
+        structure=structure, refuse_unattested=False)
     plane = scale_plane_name(wire.scale_plane)
 
     # The price is a function, not a rate -- on every Tessera wire, since
@@ -815,7 +811,7 @@ def rung_accepts_hessian(format_name: str, recipe=None) -> bool:
     """
     from .tessera_formats import parse_tessera_format_name
 
-    parsed = parse_tessera_format_name(format_name)
+    parsed = parse_tessera_format_name(format_name, recipe=recipe)
     if parsed is None:
         raise ValueError(f"{format_name!r} is not a Tessera format name")
     family, rung = parsed
@@ -894,7 +890,7 @@ def _tessera_unit_encode_kwargs(format_name, *, activation_kwargs,
     """The shared single/batch admission and producer keyword contract."""
     from .tessera_formats import parse_tessera_format_name
 
-    parsed = parse_tessera_format_name(format_name)
+    parsed = parse_tessera_format_name(format_name, recipe=recipe)
     if parsed is None:
         raise ValueError(f"{format_name!r} is not a Tessera format name")
     family, rung = parsed
@@ -1085,9 +1081,6 @@ def render_tessera_production(
     # to the encode. Three independent lookups would agree today only because
     # ``_recipe_for`` memoises them; the plane priced and the plane encoded have
     # to be the same object, not the same value by luck.
-    parsed = parse_tessera_format_name(fmt)
-    if parsed is None:
-        raise ValueError(f"{fmt!r} is not a Tessera format name")
     structure = None
     if levers is not None and "tessera_structure_by_unit" in levers:
         structures = levers["tessera_structure_by_unit"]
@@ -1095,6 +1088,9 @@ def render_tessera_production(
                 or structures[qname] is None):
             raise ValueError(f"{qname}: declared Tessera structure map lacks a unit structure")
         structure = structures[qname]
+    parsed = parse_tessera_format_name(fmt, structure=structure)
+    if parsed is None:
+        raise ValueError(f"{fmt!r} is not a Tessera format name")
     wire = _render_wire_recipe(*parsed, structure=structure)
 
     weights_only = bool(levers.get("tessera_weights_only", False)) if levers \

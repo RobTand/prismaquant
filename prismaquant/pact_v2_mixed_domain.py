@@ -312,7 +312,7 @@ def _routed_total(family, contract, library, degree, hidden, intermediate, count
     from tessera.expert_classes import build_expert_metadata
     from tessera.fragment_geometry import regdirect_stack_resident_bytes, require_routed_stack
     from tessera.metadata import FP8_T2, TESSERA_NVFP4
-    from tessera.resident_pricing import lut_stack_resident_bytes, routed_window_unit_resident_bytes
+    from tessera.resident_pricing import routed_fused_table_bytes, routed_window_unit_resident_bytes
     from tessera.serving_plan import family_for
     from tessera.window_geometry import TILE_ROWS
 
@@ -329,17 +329,25 @@ def _routed_total(family, contract, library, degree, hidden, intermediate, count
     if contract == FP8_T2:
         return sum(regdirect_stack_resident_bytes(experts, layouts))
     native = family_for(get_tessera_family(family).payload_grid())
-    if native != TESSERA_NVFP4:
-        return sum(lut_stack_resident_bytes(native, experts, layouts, class_count=len(classes), tile_rows=TILE_ROWS,
-                                            table_element_bytes=1 if library == "e4m3mma" else 2))
-    coverage.require(len(counts) == 1, "experts disagree on their run tables")
     parts = _producer_parts()
-    projections = len({p["projection"] for p in layouts})
-    total = projections * parts.routed_window_part_resident_bytes(experts) + 2 * parts.static_input_scale_bytes(native, contract)
+    recipes = {tessera_served_wire_recipe(family, q, structure="routed_moe", refuse_unattested=False)
+               for pair, _ in counts for q in pair}
+    coverage.require(len(recipes) == 1, "different routed LUT recipes require captured table identities")
+    recipe, = recipes
+    element_bytes = 1 if native == TESSERA_NVFP4 or library == "e4m3mma" else 2
+    table = routed_fused_table_bytes(recipe.window_bits, element_bytes=element_bytes)
+    if native == TESSERA_NVFP4:
+        coverage.require(len(counts) == 1, "experts disagree on their run tables")
+        projections = len({p["projection"] for p in layouts})
+        total = table + projections * parts.routed_window_part_resident_bytes(experts) + 2 * parts.static_input_scale_bytes(native, contract)
+    else:
+        # Each launch price includes the table. All projections share one copy.
+        total = 4 * experts + 8 * len(classes) - (len(layouts) - 1) * table
     for part in layouts:
         total += routed_window_unit_resident_bytes(native, part["rows"], part["cols"], part["rates"],
-                                                  window_bits=part["window_bits"], tile_rows=TILE_ROWS)
-        total += parts.routed_fused_unit_bytes(part["window_bits"], part["cols"], family=native, activation_contract=contract)
+                                                  window_bits=recipe.window_bits, tile_rows=TILE_ROWS)
+        total += parts.routed_fused_unit_bytes(recipe.window_bits, part["cols"], family=native,
+                                              activation_contract=contract, table_element_bytes=element_bytes)
     return total
 
 
