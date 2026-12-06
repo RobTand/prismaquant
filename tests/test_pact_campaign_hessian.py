@@ -157,10 +157,10 @@ def test_published_fit_reference(tmp_path, monkeypatch, width):
     teacher, fit, calibration = fit_fixture(tmp_path, monkeypatch, "", width)
     out = tmp_path / "out"
     pact_campaign.main(["capture-hessians", str(tmp_path / "spec.json"), str(out)])
-    assert teacher.reservations["before fit Hessian pass"] == ([240, 208, 112] if width == 1 else [368, 112])
-    assert len(teacher.reservations["before fit Hessian writes"]) == (3 if width == 1 else 2)
+    assert teacher.reservations["before fit Hessian pass"] == [400]
+    assert len(teacher.reservations["before fit Hessian writes"]) == 1
     assert min(teacher.reservations["before fit Hessian writes"]) >= stage.FINITE_SCRATCH_BYTES
-    assert teacher.calls == len(fit) * (3 if width == 1 else 2)
+    assert teacher.calls == len(fit)
     receipt = campaign_json((out / "hessians.json").read_bytes())
     pin = campaign_json((out / "hessian_capture.pin.json").read_bytes())
     assert pin == receipt["hessian_reference"]
@@ -611,7 +611,7 @@ def test_native_layer_replay_matches_full_forward(model_type, case, tmp_path, mo
         previous = sys.getprofile()
         try:
             sys.setprofile(count_calls if stock else previous)
-            layers = stage._fit_layers(model, None, fit, roster, {}, 2, guard, len(roster))
+            layers = stage._fit_layers(model, None, fit, roster, {}, 2, guard, 2)
             capture = {key: gram for layer in layers for key, gram in layer.items()}
         finally:
             sys.setprofile(previous)

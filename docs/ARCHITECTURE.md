@@ -26152,13 +26152,17 @@ The stage checks the pinned row replica through the final layer. It checks every
 The stage records native layer arguments for supported stock Qwen4, Qwen3, LFM2, and Llama decoders without forward hooks.
 It runs each decoder layer once per fit window.
 It passes the final hidden states through the native model tail and records the actual output-head inputs with the vocabulary projection disabled.
-Other teachers use full forwards in groups of `layers_per_pass`, which defaults to two.
+Fallback captures all selected projections in one native forward per fit window and observes the native head input.
 The stage reserves memory for its hidden states, Gram matrices, work buffers, and host writes.
 It checks free disk space for all entries before it runs the layers.
-Qwen4 reuses the native expert row order and adds float32 Gram matrices in fit window order.
+Qwen4 replay uses the eager expert row order only when the expert module selects eager.
+Grouped and batched experts supply rows from their native matrix operations.
+The stage adds float32 Gram matrices in fit window order.
 Gate and up projections share one Gram computation. Each entry stores the first `max_act_rows` input rows, which defaults to one.
 A routed expert with no fit tokens has an empty input tensor, a zero Gram, and a count and maximum of zero.
-The manifest binds the experts with zero routes. A dense projection without fit rows fails the capture.
+The manifest binds the experts with zero routes. The cache verifies their exact checkpoint names and shapes.
+It validates the whole safetensors layout on the descriptor used to check the shard digest.
+A dense projection without fit rows fails the capture.
 The pinned Tessera reference reader refuses a zero census count.
 The shared I/O pool writes one completed group of layers while the GPU computes the next.
 Pin the resulting `hessian_capture.references.json` using `hessian_capture.pin.json` for `wire-shard` and `export-arm`.

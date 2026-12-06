@@ -2024,9 +2024,8 @@ def _require_checkpoint_experts(census, identity, names):
     requested = set(identity.get('unrouted_experts', ())).intersection(names)
     if not requested:
         return
-    from .mapped_weights import _checked_shard_span
+    from .mapped_weights import DescriptorShardReader
     from .model_structure_metadata import NameRewriteRule, apply_name_rewrites, checkpoint_structure_document
-    from .safetensors_header import read_descriptor_header
 
     root = Path(census['model'])
     source_files = identity['source_files']
@@ -2064,7 +2063,7 @@ def _require_checkpoint_experts(census, identity, names):
     index_data = source_json(index) if index in source_files else None
     weight_map = index_data['weight_map'] if index_data is not None else None
     prefix = profile.get('shard_regexes', {}).get('body_layer_prefix', 'model.layers')
-    owner = {'lfm2_moe': 'feed_forward', 'deepseek_v4': 'ffn'}.get(family, 'mlp')
+    owner = 'feed_forward' if family == 'lfm2_moe' else 'mlp'
     rewrites = tuple(NameRewriteRule.from_dict(rule)
                      for rule in profile.get('naming', {}).get('recipe_to_source', ()))
     if family in {'qwen3_5', 'qwen4_exp'}:
@@ -2073,18 +2072,16 @@ def _require_checkpoint_experts(census, identity, names):
         flat_keys = any(key.startswith(prefix + '.') for key in weight_map or ())
         if (wrapper_keys or text is not config) and flat_keys:
             raise RuntimeError('invalid unrouted expert scope: checkpoint decoder namespace disagrees')
-        if wrapper_keys or text is not config:
-            prefix = wrapper.removesuffix('.')
-    expert_name = re.compile(rf'({re.escape(prefix)}\.(0|[1-9][0-9]*)\.{owner})'
-                             r'\.experts\.(0|[1-9][0-9]*)\.([^.]+)')
+        if not wrapper_keys and text is config:
+            rewrites = ()
+    source_prefix = apply_name_rewrites(prefix + '.', rewrites)
+    expert_name = re.compile(rf'{re.escape(source_prefix)}(0|[1-9][0-9]*)\.[^.]+'
+                             r'\.experts\.(0|[1-9][0-9]*)\.[^.]+')
     packed_spec = profile['packed_experts']
     splits = packed_spec.get('projection_splits', {})
     projections = {leaf: (parent, len(leaves))
                    for parent in packed_spec['param_names']
                    for leaves in (splits.get(parent, (parent,)),) for leaf in leaves}
-    if family == 'deepseek_v4':
-        projections = {apply_name_rewrites(f'model.layers.0.mlp.experts.0.{leaf}.weight', rewrites)
-                       .rsplit('.', 2)[-2]: value for leaf, value in projections.items()}
     headers = {}
 
     def tensor_shape(key):
@@ -2096,36 +2093,39 @@ def _require_checkpoint_experts(census, identity, names):
             raise RuntimeError(f'{shard}: unrouted expert shard has no authenticated digest')
         if shard not in headers:
             path = root / shard
-            with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as handle:
-                prefix_bytes = []
-                header, base, size = read_descriptor_header(handle.fileno(),
-                    consume=lambda prefix, body: prefix_bytes.extend((prefix, body)))
-                handle.seek(base)
+            prefix_bytes = []
+            with (open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as handle,
+                  DescriptorShardReader(handle.fileno(), 'pt',
+                      consume_header=lambda prefix, body: prefix_bytes.extend((prefix, body))) as reader):
+                handle.seek(reader.header_digest[1])
                 blocks = iter(partial(handle.read, SOURCE_HASH_BLOCK_BYTES), b'')
                 if chunks_sha256hex(chain(prefix_bytes, blocks)) != expected:
                     raise RuntimeError(f'{shard}: unrouted expert shard digest differs from capture')
-            headers[shard] = header, base, size
-        header, base, size = headers[shard]
-        span = _checked_shard_span(header.get(key), base, size, native=True)
-        return span[3] if span is not None else ()
+                headers[shard] = {name: reader.tensor_span(name)[3] for name in reader.keys()}
+        return headers[shard].get(key, ())
 
     for name in sorted(requested):
         match = expert_name.fullmatch(name)
-        if (match is None or int(match[2]) not in routed or int(match[3]) >= experts
-                or (kinds is not None and kinds[int(match[2])] == 'dense')):
+        if (match is None or int(match[1]) not in routed or int(match[2]) >= experts
+                or (kinds is not None and kinds[int(match[1])] == 'dense')):
             raise RuntimeError(f'{name}: invalid unrouted expert scope for checkpoint')
-        moe, _, _, projection = match.groups()
-        if projection not in projections:
+        layer, expert = match.groups()
+        moe = f'{prefix}.{layer}.{owner}'
+        weight = name + '.weight'
+        source_projections = {
+            apply_name_rewrites(f'{moe}.experts.{expert}.{leaf}.weight', rewrites): packed
+            for leaf, packed in projections.items()}
+        if weight not in source_projections:
             raise RuntimeError(f'{name}: invalid unrouted expert scope for checkpoint')
-        parent, branches = projections[projection]
+        parent, branches = source_projections[weight]
         shape = (hidden, inter) if parent == 'down_proj' else (inter, hidden)
-        packed = moe + '.experts.' + parent
-        rows, cols = shape[0] * branches, shape[1]
-        layouts = {(experts, rows, cols), (experts, cols, rows)}
+        packed = apply_name_rewrites(f'{moe}.experts.{parent}', rewrites)
+        router = apply_name_rewrites(f'{moe}.gate.weight', rewrites)
+        layout = (experts, shape[0] * branches, shape[1])
         if (tuple(identity['units'][name]) != shape or tuple(census['unit_shapes'][name]) != shape
-                or tensor_shape(f'{moe}.gate.weight') != (experts, hidden)
-                or not (tensor_shape(name + '.weight') == shape
-                        or any(tensor_shape(packed + ext) in layouts for ext in ('', '.weight')))):
+                or tensor_shape(router) != (experts, hidden)
+                or not (tensor_shape(weight) == shape
+                        or any(tensor_shape(packed + ext) == layout for ext in ('', '.weight')))):
             raise RuntimeError(f'{name}: unrouted expert has no matching routed checkpoint tensor')
 
 

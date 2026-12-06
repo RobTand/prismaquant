@@ -41,6 +41,7 @@ LAYER_REPLAY_MODELS = frozenset({
     "lfm2", "lfm2_moe", "llama", "qwen3", "qwen3_moe", "qwen3_5", "qwen3_5_moe",
     "qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
 })
+QWEN4_EXPERT_CLASSES = {"Qwen4MoeTextExperts", "Qwen4ExpTextExperts"}
 
 
 def _capture_roster(plan, topology, profile, modules):
@@ -206,6 +207,34 @@ def _row_lookup_workspace_bytes(model, text_config, seq_len):
     return cpu_bytes, device_bytes
 
 
+def _native_packed_fit_rows(forward, backend, groups, grams, max_rows,
+                            routes, hidden_states, top_k_index, top_k_weights):
+    """Capture input rows in the order used by the native matrix operations."""
+    from transformers.integrations import moe
+
+    require_fit_routes(top_k_index, top_k_weights, routes)
+    grouped = backend == "grouped_mm"
+    operation = "_grouped_linear" if grouped else "_batched_linear"
+    linear = getattr(moe, operation)
+    parents = iter(("gate_up_proj", "down_proj"))
+
+    def capture(x, weight, *args, **kwargs):
+        experts = groups.get(next(parents), {})
+        if experts:
+            if grouped:
+                offsets = [0, *args[0].tolist()]
+                for expert, names in experts.items():
+                    grams[names].accumulate(x[offsets[expert]:offsets[expert + 1]], max_rows)
+            else:
+                ids = top_k_index.flatten()
+                for expert, names in experts.items():
+                    grams[names].accumulate(x[ids == expert], max_rows)
+        return linear(x, weight, *args, **kwargs)
+
+    with patch.object(moe, operation, capture):
+        return forward(hidden_states, top_k_index, top_k_weights)
+
+
 def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
     dense, packed = {}, {}
     for layer in chunk:
@@ -227,16 +256,13 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
     head = getattr(model, "lm_head", None)
     head_names = next(((name,) for name, module in dense.items() if module is head), None)
     head_gram = grams.get(head_names) if forwards is None else None
-    vocab = getattr(text_config, "vocab_size", 0) or getattr(head, "out_features", 0)
+    vocab = max(int(getattr(text_config, "vocab_size", 0) or 0), getattr(head, "out_features", 0))
 
-    forward_workspace = 4 * fit.shape[1] * (max(int(vocab), widest) if forwards is None and head_gram is None else widest)
+    forward_workspace = 4 * fit.shape[1] * (max(vocab, widest) if forwards is None else widest)
     hessian_bytes = sum(4 * cols * cols for cols in widths.values())
     prefix_bytes = sum(4 * cols * max_rows for cols in widths.values())
     workspace_bytes = 4 * widest * (2 * widest + fit.shape[1]) + forward_workspace
     row_cpu_bytes, row_device_bytes = _row_lookup_workspace_bytes(model, text_config, fit.shape[1])
-    fast = {module: groups for module, groups in packed.items()
-            if forwards is not None and type(module).__module__.startswith("transformers.models.qwen4_")
-            and type(module).__name__ in {"Qwen4MoeTextExperts", "Qwen4ExpTextExperts"}}
     reserve_allocation(guard.check, "before fit Hessian pass", cpu_bytes=prefix_bytes + row_cpu_bytes,
                        device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
 
@@ -250,15 +276,26 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
         return ids[sequence], weights[sequence]
 
     stacks = [(module, packed.get(module), partial(routes, module)) for module in traces]
-    direct = {module: _PackedFitRows(module, groups, traces[module][0], grams, max_rows)
-              for module, groups in fast.items()}
+    direct = {}
+    for module, groups in packed.items():
+        backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
+        if backend in {"grouped_mm", "batched_mm"}:
+            direct[module] = partial(_native_packed_fit_rows, module.forward, backend, groups, grams, max_rows)
+        elif (backend == "eager" and forwards is not None
+              and type(module).__module__.startswith("transformers.models.qwen4_")
+              and type(module).__name__ in QWEN4_EXPERT_CLASSES):
+            direct[module] = _PackedFitRows(module, groups, traces[module][0], grams, max_rows)
     if forwards is None:
         forwards = (partial(model, input_ids=ids.unsqueeze(0), use_cache=False) for ids in fit)
+
+    def observe_head(_head, args, kwargs):
+        head_gram.accumulate(args[0] if args else next(iter(kwargs.values())), max_rows)
+
     with torch.no_grad(), ExitStack() as scope:
         taps = dense
         if head_gram is not None:
             taps = {name: layer for name, layer in dense.items() if layer is not head}
-            scope.enter_context(patch.object(head, "forward", partial(head_gram.capture_head, max_rows)))
+            scope.enter_context(head.register_forward_pre_hook(observe_head, with_kwargs=True))
         scope.enter_context(projection_taps(taps, stacks, observe, capture_packed=direct))
         for sequence, forward in enumerate(forwards):
             seen = set()
@@ -330,6 +367,9 @@ def _stock_replay_forwards(model):
                 or module._backward_pre_hooks or module._backward_hooks):
             return False
         cls = type(module)
+        if (cls.__module__.startswith("transformers.models.qwen4_") and cls.__name__ in QWEN4_EXPERT_CLASSES
+                and module.config._experts_implementation != "eager"):
+            return False
         call = native_call
         if isinstance(module, GradientCheckpointingLayer):
             # In eval mode this installed wrapper delegates to PyTorch.
@@ -400,12 +440,10 @@ def _replay_layers(model):
     return config, head, layers
 
 
-def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, width):
+def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width):
     replay = _replay_layers(model)
     if replay is None:
-        layers = list(roster.values())
-        for start in range(0, len(layers), width):
-            yield _fit_chunk(model, fit, layers[start:start+width], traces, max_rows, guard)
+        yield _fit_chunk(model, fit, roster.values(), traces, max_rows, guard)
         return
 
     config, head, layers = replay

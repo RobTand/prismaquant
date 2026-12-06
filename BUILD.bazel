@@ -7279,7 +7279,6 @@ pq_py_library(
         ":prismaquant/model_structure_metadata",
         ":prismaquant/original_source_coordinates",
         ":prismaquant/residency_map",
-        ":prismaquant/safetensors_header",
         ":prismaquant/schemas",
         ":prismaquant/source_load_contract",
         ":prismaquant/stage_inputs",
