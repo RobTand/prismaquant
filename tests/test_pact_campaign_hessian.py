@@ -1049,3 +1049,14 @@ def test_stock_replay_accepts_installed_kernels_decorator_and_rejects_untrusted(
     monkeypatch.setattr(moe, "grouped_mm_experts_forward", patched_grouped)
     monkeypatch.setitem(moe.ALL_EXPERTS_FUNCTIONS, "grouped_mm", patched_grouped)
     assert stage._replay_layers(q4) is None
+
+    # GradientCheckpointingLayer inheriting torch.nn.Module.__call__ (transformers >=5.26) is accepted,
+    # while a monkeypatched __call__ fails closed.
+    from transformers.modeling_layers import GradientCheckpointingLayer
+    monkeypatch.undo()
+    monkeypatch.setattr(GradientCheckpointingLayer, "__call__", torch.nn.Module.__call__)
+    assert stage._replay_layers(model) is not None
+    def custom_gcl_call(self, *args, **kwargs):
+        return torch.nn.Module.__call__(self, *args, **kwargs)
+    monkeypatch.setattr(GradientCheckpointingLayer, "__call__", custom_gcl_call)
+    assert stage._replay_layers(model) is None

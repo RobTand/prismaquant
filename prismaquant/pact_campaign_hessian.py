@@ -432,8 +432,9 @@ def _stock_replay_forwards(model):
     if (native_call is not call_methods["_wrapped_call_impl"]
             or any(not stock_code(method) or method.__code__.co_qualname != f"Module.{name}"
                    for name, method in call_methods.items())
-            or not stock_code(checkpointing_call)
-            or checkpointing_call.__code__.co_qualname != "GradientCheckpointingLayer.__call__"):
+            or (checkpointing_call is not native_call
+                and (not stock_code(checkpointing_call)
+                     or checkpointing_call.__code__.co_qualname != "GradientCheckpointingLayer.__call__"))):
         return False
     checked = set()
     for module in model.modules():
