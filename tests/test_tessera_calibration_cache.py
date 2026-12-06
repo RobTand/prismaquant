@@ -189,6 +189,92 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
                 load()
 
 
+@pytest.mark.parametrize('layout,unit_leaf,valid', [
+    ('packed', 'mlp.experts.{e}.down_proj', True),
+    ('packed', 'mlp.experts.{e}.gate_proj', True),
+    ('packed', 'block_sparse_moe.experts.{e}.w1', False),
+    ('source', 'block_sparse_moe.experts.{e}.w1', True),
+    ('source', 'mlp.experts.{e}.down_proj', False),
+    ('dual_router', 'mlp.experts.{e}.down_proj', False),
+])
+def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path, layout, unit_leaf, valid):
+    from prismaquant.activation_cache_io import write_activation_cache_entry
+    from prismaquant.model_runtime import genuine_weight_initialization
+    from safetensors.torch import save_file
+    from transformers import MiniMaxM2Config, MiniMaxM2ForCausalLM
+
+    cfg = MiniMaxM2Config(hidden_size=16, head_dim=8, rotary_dim=8, num_attention_heads=2,
+        num_key_value_heads=1, num_hidden_layers=1, num_local_experts=8, num_experts_per_tok=1,
+        intermediate_size=12, vocab_size=32, experts_implementation='eager', attn_implementation='eager',
+        tie_word_embeddings=False)
+    with genuine_weight_initialization(), torch.random.fork_rng():
+        torch.manual_seed(85)
+        model = MiniMaxM2ForCausalLM(cfg).eval()
+    source = tmp_path / 'model'
+    source.mkdir()
+    if layout == 'packed':
+        model.save_pretrained(source, save_original_format=False)
+    else:
+        cfg.save_pretrained(source)
+        tensors = {}
+        for key, value in model.state_dict().items():
+            if layout == 'dual_router' and key == 'model.layers.0.mlp.gate.weight':
+                tensors[key] = value.clone()
+            renamed = key.replace('.mlp.', '.block_sparse_moe.')
+            if renamed.endswith('experts.gate_up_proj'):
+                for idx, expert in enumerate(value):
+                    for role, weight in zip(('w1', 'w3'), expert.chunk(2)):
+                        tensors[renamed.removesuffix('gate_up_proj') + f'{idx}.{role}.weight'] = weight.contiguous()
+            elif renamed.endswith('experts.down_proj'):
+                for idx, weight in enumerate(value):
+                    tensors[renamed.removesuffix('down_proj') + f'{idx}.w2.weight'] = weight.contiguous()
+            else:
+                tensors[renamed] = value
+        save_file(tensors, source / 'model.safetensors', metadata={'format': 'pt'})
+    routes = []
+    with torch.no_grad(), model.model.layers[0].mlp.experts.register_forward_pre_hook(
+            lambda _m, args: routes.append(args[1].clone())):
+        model(input_ids=torch.tensor([[1, 2, 3]]), use_cache=False)
+    unused = next(i for i in range(8) if not (routes[0] == i).any())
+    name = f'model.layers.0.{unit_leaf.format(e=unused)}'
+    is_down = name.endswith(('down_proj', 'w2'))
+    out_dim, in_dim = (16, 12) if is_down else (12, 16)
+    x = torch.empty((0, in_dim))
+    h = torch.zeros((in_dim, in_dim))
+    census = dict(model=str(source), counts={name: 0}, max_abs={name: 0.0},
+                  unit_shapes={name: [out_dim, in_dim]}, layer_stride=1,
+                  anchor_groups={'u:' + name: [name]}, **canonical_fields())
+    path = tmp_path / 'census.json'
+    path.write_text(json.dumps(census))
+    capture_id = identity(path, {'fit_ids_sha256': 'draw'}, 2)
+    capture_id['unrouted_experts'] = [name]
+    root = tmp_path / 'capture'
+    manifest = root / 'capture_manifest.json'
+    publish = lambda: cc.publish_capture(root, census_path=path, identity=capture_id,
+        acts={name: x}, hessians={name: h}, counts=census['counts'], maxima={name: 0.0})
+    if valid:
+        assert publish()['path'] == str(manifest)
+    else:
+        with pytest.raises(RuntimeError, match='unrouted expert'):
+            publish()
+        assert not manifest.exists()
+        file = write_activation_cache_entry(root / 'inputs', name, x, source=cc.SOURCE,
+                                            hessian=h, count=0, max_abs=0.0)
+        manifest.write_text(json.dumps(dict(schema=cc.SCHEMA, status='complete', identity=capture_id,
+            entries={name: dict(path=str(file.relative_to(root)), sha256=cc.sha256(file))})))
+    for policy in (None, _verified_policy()):
+        load = lambda: cc.prefetch_capture(manifest, expected_identity=capture_id, census=census,
+            census_path=path, names=[name], device='cpu', expected_sha256=cc.sha256(manifest),
+            verified_load_policy=policy)
+        if valid:
+            (acts, hessians, counts, maxima), _ = load()
+            assert counts == {name: 0} and maxima == {name: 0.0}
+            assert torch.equal(acts[name], x) and torch.equal(hessians[name].view(torch.int32), h.view(torch.int32))
+        else:
+            with pytest.raises(RuntimeError, match='unrouted expert'):
+                load()
+
+
 @pytest.mark.parametrize('value', [None, '', '1', 'true', '00'])
 def test_dev_metadata_drift_uses_stored_capture_without_rehash(capture, monkeypatch, capsys, value):
     root, _path, census, capture_id, acts, hessians, record = capture

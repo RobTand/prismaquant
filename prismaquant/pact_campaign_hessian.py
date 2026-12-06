@@ -207,7 +207,7 @@ def _row_lookup_workspace_bytes(model, text_config, seq_len):
     return cpu_bytes, device_bytes
 
 
-def _native_packed_fit_rows(forward, backend, groups, grams, max_rows,
+def _native_packed_fit_rows(module, forward, backend, groups, grams, max_rows,
                             routes, hidden_states, top_k_index, top_k_weights):
     """Capture input rows in the order used by the native matrix operations."""
     from transformers.integrations import moe
@@ -215,24 +215,75 @@ def _native_packed_fit_rows(forward, backend, groups, grams, max_rows,
     require_fit_routes(top_k_index, top_k_weights, routes)
     grouped = backend == "grouped_mm"
     operation = "_grouped_linear" if grouped else "_batched_linear"
+    impl_name = "grouped_mm_experts_forward" if grouped else "batched_mm_experts_forward"
     linear = getattr(moe, operation)
-    parents = iter(("gate_up_proj", "down_proj"))
+    expected_impl = getattr(moe, impl_name)
+    base_get = moe.ALL_EXPERTS_FUNCTIONS.get_interface
+    require(moe.ALL_EXPERTS_FUNCTIONS.get(backend) is expected_impl,
+            f"unexpected {backend} experts implementation")
+    parent_order = ("gate_up_proj", "down_proj")
+    parent_index = 0
+    active_ids = None
+    foreign_depth = 0
+    seen_parents = set()
+    seen_slots = 0
 
     def capture(x, weight, *args, **kwargs):
-        experts = groups.get(next(parents), {})
+        nonlocal parent_index
+        if foreign_depth:
+            return linear(x, weight, *args, **kwargs)
+        require(active_ids is not None, f"cannot establish {backend} expert row ownership")
+        require(parent_index < len(parent_order), f"unexpected {backend} linear call count")
+        parent = parent_order[parent_index]
+        parent_index += 1
+        seen_parents.add(parent)
+        experts = groups.get(parent, {})
         if experts:
             if grouped:
+                require(weight is getattr(module, parent),
+                        f"{backend} weight differs from {parent}")
                 offsets = [0, *args[0].tolist()]
                 for expert, names in experts.items():
                     grams[names].accumulate(x[offsets[expert]:offsets[expert + 1]], max_rows)
             else:
-                ids = top_k_index.flatten()
+                require(len(x) == len(active_ids),
+                        "batched expert row count differs from routing ids")
                 for expert, names in experts.items():
-                    grams[names].accumulate(x[ids == expert], max_rows)
+                    grams[names].accumulate(x[active_ids == expert], max_rows)
         return linear(x, weight, *args, **kwargs)
 
-    with patch.object(moe, operation, capture):
-        return forward(hidden_states, top_k_index, top_k_weights)
+    def dispatch(inner_self, inner_hidden, inner_ids, inner_weights):
+        nonlocal active_ids, foreign_depth, parent_index, seen_slots
+        if inner_self is not module:
+            foreign_depth += 1
+            try:
+                return expected_impl(inner_self, inner_hidden, inner_ids, inner_weights)
+            finally:
+                foreign_depth -= 1
+        require(active_ids is None, f"nested {backend} expert dispatch")
+        flat_ids = inner_ids.reshape(-1)
+        require(flat_ids.numel() == 0
+                or (int(flat_ids.min()) >= 0 and int(flat_ids.max()) < module.num_experts),
+                f"inner {backend} routing ids out of bounds")
+        active_ids = flat_ids
+        parent_index = 0
+        seen_slots += flat_ids.numel()
+        try:
+            return expected_impl(inner_self, inner_hidden, inner_ids, inner_weights)
+        finally:
+            active_ids = None
+
+    def get_interface(impl, default):
+        fn = base_get(impl, default)
+        return dispatch if fn is expected_impl else fn
+
+    with (patch.object(moe, operation, capture),
+          patch.object(moe, impl_name, dispatch),
+          patch.object(moe.ALL_EXPERTS_FUNCTIONS, "get_interface", get_interface)):
+        out = forward(hidden_states, top_k_index, top_k_weights)
+    require(seen_slots == top_k_index.numel() and set(groups) <= seen_parents,
+            f"native {backend} forward did not establish captured expert row ownership")
+    return out
 
 
 def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
@@ -280,7 +331,8 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
     for module, groups in packed.items():
         backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
         if backend in {"grouped_mm", "batched_mm"}:
-            direct[module] = partial(_native_packed_fit_rows, module.forward, backend, groups, grams, max_rows)
+            direct[module] = partial(_native_packed_fit_rows, module, module.forward, backend,
+                                     groups, grams, max_rows)
         elif (backend == "eager" and forwards is not None
               and type(module).__module__.startswith("transformers.models.qwen4_")
               and type(module).__name__ in QWEN4_EXPERT_CLASSES):

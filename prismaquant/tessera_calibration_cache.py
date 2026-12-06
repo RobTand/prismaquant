@@ -2079,7 +2079,9 @@ def _require_checkpoint_experts(census, identity, names):
                              r'\.experts\.(0|[1-9][0-9]*)\.[^.]+')
     packed_spec = profile['packed_experts']
     splits = packed_spec.get('projection_splits', {})
-    projections = {leaf: (parent, len(leaves))
+    split_parents = {leaf: (parent, len(leaves))
+                     for parent, leaves in splits.items() for leaf in leaves}
+    projections = {leaf: split_parents.get(leaf, (parent, len(leaves)))
                    for parent in packed_spec['param_names']
                    for leaves in (splits.get(parent, (parent,)),) for leaf in leaves}
     headers = {}
@@ -2112,18 +2114,29 @@ def _require_checkpoint_experts(census, identity, names):
         layer, expert = match.groups()
         moe = f'{prefix}.{layer}.{owner}'
         weight = name + '.weight'
-        source_projections = {
-            apply_name_rewrites(f'{moe}.experts.{expert}.{leaf}.weight', rewrites): packed
-            for leaf, packed in projections.items()}
-        if weight not in source_projections:
+        src_router = apply_name_rewrites(f'{moe}.gate.weight', rewrites)
+        hf_moe = f'{source_prefix}{layer}.{owner}'
+        hf_router = f'{hf_moe}.gate.weight'
+        has_src = tensor_shape(src_router) == (experts, hidden)
+        has_hf = hf_router != src_router and tensor_shape(hf_router) == (experts, hidden)
+        if has_src == has_hf:
+            raise RuntimeError(f'{name}: unrouted expert has no matching routed checkpoint tensor')
+        if has_src:
+            namespace_projections = {
+                apply_name_rewrites(f'{moe}.experts.{expert}.{leaf}.weight', rewrites): packed
+                for leaf, packed in projections.items()}
+        else:
+            namespace_projections = {
+                f'{hf_moe}.experts.{expert}.{leaf}.weight': packed
+                for leaf, packed in projections.items()}
+        if weight not in namespace_projections:
             raise RuntimeError(f'{name}: invalid unrouted expert scope for checkpoint')
-        parent, branches = source_projections[weight]
+        parent, branches = namespace_projections[weight]
         shape = (hidden, inter) if parent == 'down_proj' else (inter, hidden)
-        packed = apply_name_rewrites(f'{moe}.experts.{parent}', rewrites)
-        router = apply_name_rewrites(f'{moe}.gate.weight', rewrites)
+        packed = (apply_name_rewrites(f'{moe}.experts.{parent}', rewrites)
+                  if has_src else f'{hf_moe}.experts.{parent}')
         layout = (experts, shape[0] * branches, shape[1])
         if (tuple(identity['units'][name]) != shape or tuple(census['unit_shapes'][name]) != shape
-                or tensor_shape(router) != (experts, hidden)
                 or not (tensor_shape(weight) == shape
                         or any(tensor_shape(packed + ext) == layout for ext in ('', '.weight')))):
             raise RuntimeError(f'{name}: unrouted expert has no matching routed checkpoint tensor')

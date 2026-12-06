@@ -900,3 +900,84 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path, monkeyp
     with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
         stage._fit_chunk(teacher, fit, [[({"lm_head": teacher.lm_head}, None)]], {}, 1, SimpleNamespace(check=refuse_tight_cpu))
     assert teacher.calls == 0
+
+
+@pytest.mark.parametrize("mode", ["stock", "reordered", "direct_bypass"])
+def test_batched_packed_fallback_tracks_matrix_row_order_and_fails_closed(mode):
+    from contextlib import nullcontext
+    from unittest.mock import patch
+    from transformers.integrations import moe
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+    from prismaquant import pact_campaign_probe as probe
+    from prismaquant.model_runtime import genuine_weight_initialization
+
+    cfg = Qwen4ExpTextConfig(
+        vocab_size=64, hidden_size=16, num_hidden_layers=2, hc_count=4, hc_lowrank=4,
+        moe_intermediate_size=32, shared_expert_intermediate_size=20, num_attention_heads=2,
+        num_key_value_heads=1, head_dim=8, linear_conv_kernel_dim=4, linear_key_head_dim=8,
+        linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2, num_experts=8,
+        num_experts_per_tok=4, layer_types=["linear_attention", "full_attention"],
+        indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4,
+        indexer_compress_ratio=2, ple_layer_ids=[1], ngram_size=2, heads_per_ngram=2,
+        ngram_vocab_size_base=29, make_ngram_vocab_size_divisible_by=2, eos_token_id=2,
+        rope_parameters=dict(rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2]),
+        attn_implementation="eager", experts_implementation="batched_mm",
+    )
+    with torch.random.fork_rng(), genuine_weight_initialization():
+        torch.manual_seed(123)
+        model = Qwen4ExpForCausalLM(cfg).eval().to(torch.bfloat16).requires_grad_(False)
+        fit = torch.randint(0, 64, (4, 11))
+    stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
+    last = stacks[1]
+    native = last.forward
+
+    def reordered(x, ids, weights):
+        return native(x.flip([0]), ids.flip([0]), weights.flip([0])).flip([0])
+
+    def direct_bypass(x, ids, weights):
+        flat = ids.reshape(-1)
+        x_rep = x.repeat_interleave(ids.size(-1), dim=0)
+        gu = moe._batched_linear(x_rep, last.gate_up_proj[flat])
+        gate, up = gu.chunk(2, dim=-1)
+        out = moe._batched_linear(last.act_fn(gate) * up, last.down_proj[flat])
+        return (out.view(*ids.shape, -1) * weights.unsqueeze(-1)).sum(dim=1).to(x.dtype)
+
+    override = {"reordered": reordered, "direct_bypass": direct_bypass}.get(mode)
+    guard = SimpleNamespace(check=lambda *_, **__: None)
+    roster = {1: [({}, (last, {"down_proj": {e: (str(e),) for e in range(8)}}))],
+              "head": [({"lm_head": model.lm_head}, None)]}
+    with (patch.object(last, "forward", override) if override is not None else nullcontext()):
+        routes = probe.capture_routes(model, stacks, {"fit": fit})
+        traces = {s: tuple(routes[f"fit.layers.{i}.{k}"] for k in ("topk_ids", "topk_weights"))
+                  for i, s in stacks.items()}
+        if mode == "direct_bypass":
+            with pytest.raises(ValueError, match="cannot establish batched_mm expert row ownership"):
+                list(stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2))
+            return
+        rows = [[] for _ in range(8)]
+        head_rows = []
+        linear = moe._batched_linear
+
+        def observe(x, weight, **kw):
+            if weight.shape[1:] == last.down_proj.shape[1:]:
+                match = (weight[:, None, :, :] == last.down_proj[None, :, :, :]).flatten(2).all(-1)
+                if match.any():
+                    assert match.sum(1).eq(1).all()
+                    for e in range(8):
+                        rows[e].append(x[match[:, e]].detach().float().clone())
+            return linear(x, weight, **kw)
+
+        with (torch.no_grad(), patch.object(moe, "_batched_linear", observe),
+              model.lm_head.register_forward_pre_hook(
+                  lambda _, args: head_rows.append(args[0].reshape(-1, args[0].shape[-1]).float().clone()))):
+            for seq in fit:
+                model(input_ids=seq[None], use_cache=False)
+        actual = {key: v for batch in stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2)
+                  for key, v in batch.items()}
+        expected_head = sum(r.T @ r for r in head_rows)
+        assert torch.equal(actual[("lm_head",)].hessian.view(torch.int32), expected_head.view(torch.int32))
+        for e in range(8):
+            expected = sum((x.T @ x for x in rows[e]), torch.zeros(32, 32))
+            assert actual[(str(e),)].count == sum(len(x) for x in rows[e])
+            assert torch.equal(actual[(str(e),)].hessian.view(torch.int32), expected.view(torch.int32))
