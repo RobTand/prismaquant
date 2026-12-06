@@ -132,10 +132,6 @@ class MiniMaxM2Profile(ModelProfile):
         # prefix remap so this is effectively identity.
         return super().to_vllm_internal_name(name)
 
-    def source_tensor_name(self, model_qname: str) -> str:
-        # HF tree is flat: `model.layers.X.*`. No rewrite needed.
-        return model_qname
-
     def live_to_recipe_name(self, live_qname: str) -> str:
         # No multimodal umbrella. Recipe/live names align.
         return live_qname

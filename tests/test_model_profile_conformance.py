@@ -375,7 +375,10 @@ def test_has_mtp_implies_a_buildable_mtp_module(profile):
 
 _PACKAGE_ROOT = pathlib.Path(prismaquant.__file__).resolve().parent
 STRUCTURE_SPEC_DIR = _PACKAGE_ROOT / "model_profiles" / "specs"
-STRUCTURE_PARSER = _PACKAGE_ROOT / "model_profiles" / "structure/__init__.py"
+STRUCTURE_PARSERS = (
+    _PACKAGE_ROOT / "model_profiles" / "structure/__init__.py",
+    _PACKAGE_ROOT / "model_structure_metadata.py",
+)
 SERVING_SPEC_DIR = _PACKAGE_ROOT / "serving_profile_specs"
 SERVING_PARSERS = (_PACKAGE_ROOT / "serving_profiles.py", _PACKAGE_ROOT / "serving_profile_data.py")
 
@@ -593,7 +596,7 @@ def _structure_field_readers(field_name: str) -> list[str]:
         rf"[\"']{re.escape(field_name)}[\"']")
     readers = []
     for path in _package_sources():
-        if path == STRUCTURE_PARSER:
+        if path in STRUCTURE_PARSERS:
             continue
         text = _source_text(path)
         if field_name in text and (attr.search(text) or dynamic.search(text)):
@@ -686,11 +689,9 @@ def test_every_structure_spec_key_is_parsed(key_path):
     if leaf.startswith(DOC_ONLY_KEY_PREFIX):
         pytest.skip(f"{leaf!r} is documentation-only "
                     "(see DOC_ONLY_KEY_PREFIX)")
-    assert leaf in _string_constants(STRUCTURE_PARSER), (
+    assert any(leaf in _string_constants(parser) for parser in STRUCTURE_PARSERS), (
         f"specs/{{{','.join(STRUCTURE_SPEC_KEYS[key_path])}}} declares "
-        f"{key_path!r}, but {STRUCTURE_PARSER.name} never names it — the "
-        "key is silently dropped at load. Parse it, delete it from the "
-        "spec, or add it to STRUCTURE_DOC_ONLY_KEYS with a reason.")
+        f"{key_path!r}. Add a parser for the key or remove it from the spec.")
 
 
 @pytest.mark.parametrize("key_path", sorted(SERVING_SPEC_KEYS))
@@ -817,7 +818,7 @@ def test_doc_only_convention_holds():
     """The prose convention only stays free if it stays prose. A parser
     that started naming a `_`-prefixed key would make an unreviewed note
     load-bearing — and would make every other note look load-bearing."""
-    for parser, keys in ((STRUCTURE_PARSER, STRUCTURE_SPEC_KEYS),
+    for parser, keys in (*((p, STRUCTURE_SPEC_KEYS) for p in STRUCTURE_PARSERS),
                          *((p, SERVING_SPEC_KEYS) for p in SERVING_PARSERS)):
         parsed_prose = sorted(
             leaf for leaf in {_leaf(k) for k in keys}

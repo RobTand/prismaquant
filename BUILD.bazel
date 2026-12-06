@@ -6126,6 +6126,10 @@ pq_py_library(
     srcs = [
         "prismaquant/pact_campaign_hessian.py",
     ],
+    data = [
+        "prismaquant/pact_campaign_hessian.py",
+        "prismaquant/row_embedding.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_cache_io",
@@ -6133,6 +6137,8 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/exact_activation_contract",
         ":prismaquant/file_identity",
+        ":prismaquant/io_engine",
+        ":prismaquant/layer_streaming",
         ":prismaquant/memory_management",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
@@ -6145,6 +6151,7 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -7267,6 +7274,7 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/mapped_weights",
         ":prismaquant/memory_management",
+        ":prismaquant/model_structure_metadata",
         ":prismaquant/original_source_coordinates",
         ":prismaquant/residency_map",
         ":prismaquant/schemas",
@@ -16127,6 +16135,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/spec_documents",
+        ":prismaquant/model_structure_metadata",
         ":prismaquant/recipe_names",
         "@pq_pip//torch",
     ],
@@ -17502,9 +17511,9 @@ pq_py_library(
     srcs = [
         "prismaquant/model_profiles/spec_documents.py",
     ],
-    data = [
-        ":files/prismaquant/model_profiles/specs",
-        "prismaquant/model_profiles/spec_documents.py",
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/model_structure_metadata",
     ],
 )
 
@@ -18474,6 +18483,21 @@ pq_py_library(
         ":prismaquant/memory_management",
         ":prismaquant/tessera_calibration_cache",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/model_structure_metadata",
+    srcs = [
+        "prismaquant/model_structure_metadata.py",
+    ],
+    data = [
+        ":files/prismaquant/model_profiles/specs",
+        "prismaquant/model_structure_metadata.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
     ],
 )
 

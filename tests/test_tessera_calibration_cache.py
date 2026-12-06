@@ -68,6 +68,229 @@ def _verified_policy():
                 max_buffer_bytes=1024**2, max_scratch_bytes=1024**2)
 
 
+@pytest.mark.parametrize('case', ['dense', 'dense_index', 'dense_alias', 'out_of_range',
+    'routed', 'qwen4', 'max', 'gram', 'signed_gram', 'inputs',
+    'census_bool_max', 'payload_bool_max', 'census_signed_max', 'payload_signed_max',
+    'dense_layer', 'missing_profile', 'leading_zero', 'projection_alias', 'expert_count_alias', 'shard_swap',
+    'census_underflow'])
+def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path, case):
+    from prismaquant.activation_cache_io import write_activation_cache_entry
+    from prismaquant.model_runtime import genuine_weight_initialization
+    from safetensors.torch import save_file
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    source = tmp_path/'source'
+    source.mkdir()
+    config = Qwen3MoeConfig(num_hidden_layers=1, hidden_size=2, head_dim=2, num_attention_heads=1,
+        num_key_value_heads=1, num_experts=8, num_experts_per_tok=1, moe_intermediate_size=4,
+        vocab_size=16, experts_implementation='eager')
+    with torch.random.fork_rng(), torch.no_grad(), genuine_weight_initialization():
+        torch.manual_seed(33)
+        model = Qwen3MoeForCausalLM(config).eval()
+        moe = model.model.layers[0].mlp
+        rows, routes = [], []
+        ids = torch.full((1, 3), 3)
+        with moe.gate.register_forward_pre_hook(lambda _, args: rows.append(args[0])):
+            model(input_ids=ids, use_cache=False)
+        moe.gate.weight.zero_()
+        moe.gate.weight[0].copy_(rows[0].reshape(3, 2)[0])
+        with moe.experts.register_forward_pre_hook(lambda _, args: routes.append(args[1].clone())):
+            model(input_ids=ids, use_cache=False)
+        assert torch.equal(routes[0], torch.zeros(3, 1, dtype=torch.long))
+    tensors = model.state_dict()
+    config = config.to_dict()
+    name = {
+        'dense': 'lm_head', 'dense_index': 'model.decoder.layers.0.fc1',
+        'dense_alias': 'model.layers.0.experts.0.fc1',
+        'out_of_range': 'model.layers.0.mlp.experts.600.gate_proj',
+        'qwen4': 'model.language_model.layers.0.mlp.experts.6.gate_proj',
+        'leading_zero': 'model.layers.0.mlp.experts.06.gate_proj',
+        'projection_alias': 'model.layers.0.mlp.experts.6.w1',
+    }.get(case, 'model.layers.0.mlp.experts.6.gate_proj')
+    if case == 'dense_alias':
+        dense = torch.nn.Linear(2, 4, bias=False, device='meta')
+        dense.weight = torch.nn.Parameter(torch.ones(4, 2))
+        assert torch.equal(dense(torch.ones(3, 2)), torch.full((3, 4), 2.))
+        tensors = {name + '.weight': dense.weight}
+        config = {'model_type': 'opt'}
+    if case == 'qwen4':
+        text = dict(config, model_type='qwen4_exp_text', num_experts=moe.experts.num_experts)
+        text.pop('num_local_experts', None)
+        config = dict(model_type='qwen4_exp', architectures=['Qwen4ExpForConditionalGeneration'], text_config=text)
+        tensors = {key.replace('model.', 'model.language_model.', 1): value for key, value in tensors.items()}
+    if case == 'dense_layer':
+        config['mlp_only_layers'] = [0]
+    if case == 'missing_profile':
+        del config['model_type']
+        config.pop('architectures', None)
+    if case == 'expert_count_alias':
+        config.update(num_experts=2, num_local_experts=2, n_routed_experts=8)
+    (source/'config.json').write_text(json.dumps(config))
+    shard = source/'model.safetensors'
+    save_file({k: v for k, v in tensors.items() if '.experts.' not in k} if case == 'shard_swap'
+              else tensors, shard)
+    census_maximum = {'max': 7.0, 'census_bool_max': False, 'census_signed_max': -0.0}.get(case, 0.0)
+    maximum = {'payload_bool_max': False, 'payload_signed_max': -0.0}.get(case, census_maximum)
+    if case.startswith('census_'):
+        maximum = 0.0
+    x = torch.empty((0, 1 if case == 'inputs' else 2))
+    h = torch.eye(2) if case == 'gram' else torch.zeros(2, 2)
+    if case == 'signed_gram':
+        h[0, 0] = -0.0
+    census = dict(model=str(source), counts={name:0}, max_abs={name:census_maximum}, unit_shapes={name:[4,2]},
+                  layer_stride=1, anchor_groups={'u:'+name:[name]}, **canonical_fields())
+    path = tmp_path/'census.json'
+    raw = json.dumps(census)
+    if case == 'census_underflow':
+        raw = raw.replace(f'"max_abs": {{"{name}": 0.0}}', f'"max_abs": {{"{name}": 1e-999}}')
+        assert '1e-999' in raw
+    path.write_text(raw)
+    capture_id = identity(path, {'fit_ids_sha256':'draw'}, 2)
+    if case == 'shard_swap':
+        save_file(tensors, shard)
+    if case != 'dense':
+        capture_id['unrouted_experts'] = [name]
+    root = tmp_path/'capture'
+    publish = lambda: cc.publish_capture(root, census_path=path, identity=capture_id,
+        acts={name:x}, hessians={name:h}, counts=census['counts'], maxima={name:maximum})
+    manifest = root/'capture_manifest.json'
+    valid = case in ('routed', 'qwen4')
+    if valid:
+        assert publish()['path'] == str(manifest)
+    else:
+        reason = {'dense':'declared unrouted expert', 'dense_index':'invalid unrouted expert scope',
+                  'dense_alias':'unrouted expert scope', 'out_of_range':'invalid unrouted expert scope',
+                  'dense_layer':'invalid unrouted expert scope', 'missing_profile':'invalid unrouted expert scope',
+                  'leading_zero':'invalid unrouted expert scope', 'projection_alias':'invalid unrouted expert scope',
+                  'expert_count_alias':'invalid unrouted expert scope',
+                  'shard_swap':'shard digest differs', 'census_underflow':'rounded to zero',
+                  'inputs':'tensor geometry'}.get(case, 'nonzero statistics')
+        with pytest.raises(RuntimeError, match=reason):
+            publish()
+        assert not manifest.exists()
+        if case == 'dense':
+            with pytest.raises(RuntimeError, match='invalid unrouted expert scope'):
+                cc.validate_capture_contract(dict(schema=cc.SCHEMA, status='complete',
+                    identity=capture_id | dict(unrouted_experts=[name]), entries={name:{}}))
+        # Simulate an older writer that stored the invalid tensors with valid file hashes.
+        file = write_activation_cache_entry(root/'inputs', name, x, source=cc.SOURCE,
+                                            hessian=h, count=0, max_abs=maximum)
+        manifest.write_text(json.dumps(dict(schema=cc.SCHEMA, status='complete', identity=capture_id,
+            entries={name:dict(path=str(file.relative_to(root)), sha256=cc.sha256(file))})))
+    for policy in (None, _verified_policy()):
+        load = lambda: cc.prefetch_capture(manifest, expected_identity=capture_id, census=census, census_path=path,
+            names=[name], device='cpu', expected_sha256=cc.sha256(manifest), verified_load_policy=policy)
+        if valid:
+            (acts, hessians, counts, maxima), _ = load()
+            assert counts == {name:0} and maxima == {name:0.}
+            assert torch.equal(acts[name], x) and torch.equal(hessians[name].view(torch.int32), h.view(torch.int32))
+        else:
+            with pytest.raises(RuntimeError, match=reason):
+                load()
+
+
+@pytest.mark.parametrize('layout,unit_leaf,valid', [
+    ('packed', 'mlp.experts.{e}.down_proj', True),
+    ('packed', 'mlp.experts.{e}.gate_proj', True),
+    ('packed', 'block_sparse_moe.experts.{e}.w1', False),
+    ('source', 'block_sparse_moe.experts.{e}.w1', True),
+    ('source', 'mlp.experts.{e}.down_proj', False),
+    ('dual_router', 'mlp.experts.{e}.down_proj', False),
+    ('dual_router_bad_shape', 'mlp.experts.{e}.down_proj', False),
+    ('dual_router_scalar_source', 'mlp.experts.{e}.down_proj', False),
+    ('dual_router_scalar_packed', 'block_sparse_moe.experts.{e}.w2', False),
+    ('source_bad_w2_plus_packed', 'block_sparse_moe.experts.{e}.w2', False),
+])
+def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path, layout, unit_leaf, valid):
+    from prismaquant.activation_cache_io import write_activation_cache_entry
+    from prismaquant.model_runtime import genuine_weight_initialization
+    from safetensors.torch import save_file
+    from transformers import MiniMaxM2Config, MiniMaxM2ForCausalLM
+
+    cfg = MiniMaxM2Config(hidden_size=16, head_dim=8, rotary_dim=8, num_attention_heads=2,
+        num_key_value_heads=1, num_hidden_layers=1, num_local_experts=8, num_experts_per_tok=1,
+        intermediate_size=12, vocab_size=32, experts_implementation='eager', attn_implementation='eager',
+        tie_word_embeddings=False)
+    with genuine_weight_initialization(), torch.random.fork_rng():
+        torch.manual_seed(85)
+        model = MiniMaxM2ForCausalLM(cfg).eval()
+    source = tmp_path / 'model'
+    source.mkdir()
+    if layout == 'packed':
+        model.save_pretrained(source, save_original_format=False)
+    elif layout in ('dual_router_bad_shape', 'dual_router_scalar_source'):
+        model.save_pretrained(source, save_original_format=False)
+        from safetensors.torch import load_file
+        tensors = load_file(str(source / 'model.safetensors'))
+        extra = torch.tensor(0.0) if layout == 'dual_router_scalar_source' else tensors['model.layers.0.mlp.gate.weight'][:7].clone()
+        tensors['model.layers.0.block_sparse_moe.gate.weight'] = extra
+        save_file(tensors, source / 'model.safetensors', metadata={'format': 'pt'})
+    else:
+        cfg.save_pretrained(source)
+        tensors = {}
+        for key, value in model.state_dict().items():
+            if layout == 'dual_router' and key == 'model.layers.0.mlp.gate.weight':
+                tensors[key] = value.clone()
+            elif layout == 'dual_router_scalar_packed' and key == 'model.layers.0.mlp.gate.weight':
+                tensors[key] = torch.tensor(0.0)
+            renamed = key.replace('.mlp.', '.block_sparse_moe.')
+            if renamed.endswith('experts.gate_up_proj'):
+                for idx, expert in enumerate(value):
+                    for role, weight in zip(('w1', 'w3'), expert.chunk(2)):
+                        tensors[renamed.removesuffix('gate_up_proj') + f'{idx}.{role}.weight'] = weight.contiguous()
+            elif renamed.endswith('experts.down_proj'):
+                if layout == 'source_bad_w2_plus_packed':
+                    tensors[renamed] = value.clone()
+                for idx, weight in enumerate(value):
+                    trimmed = weight[:-1].contiguous() if layout == 'source_bad_w2_plus_packed' else weight.contiguous()
+                    tensors[renamed.removesuffix('down_proj') + f'{idx}.w2.weight'] = trimmed
+            else:
+                tensors[renamed] = value
+        save_file(tensors, source / 'model.safetensors', metadata={'format': 'pt'})
+    routes = []
+    with torch.no_grad(), model.model.layers[0].mlp.experts.register_forward_pre_hook(
+            lambda _m, args: routes.append(args[1].clone())):
+        model(input_ids=torch.tensor([[1, 2, 3]]), use_cache=False)
+    unused = next(i for i in range(8) if not (routes[0] == i).any())
+    name = f'model.layers.0.{unit_leaf.format(e=unused)}'
+    is_down = name.endswith(('down_proj', 'w2'))
+    out_dim, in_dim = (16, 12) if is_down else (12, 16)
+    x = torch.empty((0, in_dim))
+    h = torch.zeros((in_dim, in_dim))
+    census = dict(model=str(source), counts={name: 0}, max_abs={name: 0.0},
+                  unit_shapes={name: [out_dim, in_dim]}, layer_stride=1,
+                  anchor_groups={'u:' + name: [name]}, **canonical_fields())
+    path = tmp_path / 'census.json'
+    path.write_text(json.dumps(census))
+    capture_id = identity(path, {'fit_ids_sha256': 'draw'}, 2)
+    capture_id['unrouted_experts'] = [name]
+    root = tmp_path / 'capture'
+    manifest = root / 'capture_manifest.json'
+    publish = lambda: cc.publish_capture(root, census_path=path, identity=capture_id,
+        acts={name: x}, hessians={name: h}, counts=census['counts'], maxima={name: 0.0})
+    if valid:
+        assert publish()['path'] == str(manifest)
+    else:
+        with pytest.raises(RuntimeError, match='unrouted expert'):
+            publish()
+        assert not manifest.exists()
+        file = write_activation_cache_entry(root / 'inputs', name, x, source=cc.SOURCE,
+                                            hessian=h, count=0, max_abs=0.0)
+        manifest.write_text(json.dumps(dict(schema=cc.SCHEMA, status='complete', identity=capture_id,
+            entries={name: dict(path=str(file.relative_to(root)), sha256=cc.sha256(file))})))
+    for policy in (None, _verified_policy()):
+        load = lambda: cc.prefetch_capture(manifest, expected_identity=capture_id, census=census,
+            census_path=path, names=[name], device='cpu', expected_sha256=cc.sha256(manifest),
+            verified_load_policy=policy)
+        if valid:
+            (acts, hessians, counts, maxima), _ = load()
+            assert counts == {name: 0} and maxima == {name: 0.0}
+            assert torch.equal(acts[name], x) and torch.equal(hessians[name].view(torch.int32), h.view(torch.int32))
+        else:
+            with pytest.raises(RuntimeError, match='unrouted expert'):
+                load()
+
+
 @pytest.mark.parametrize('value', [None, '', '1', 'true', '00'])
 def test_dev_metadata_drift_uses_stored_capture_without_rehash(capture, monkeypatch, capsys, value):
     root, _path, census, capture_id, acts, hessians, record = capture
