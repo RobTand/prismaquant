@@ -259,12 +259,13 @@ impl Ring {
             .filter(Result::is_err)
             .count();
         let done = std::mem::take(&mut *shared.done.lock().map_err(|_| Fault::Args)?);
+        // Every op has run once the workers are joined; an unfinished one would be a bug.
         let first = done
             .into_values()
-            .find_map(|result| result.map_or(Some(Err(Fault::Args)), Result::err).map(Err));
+            .find_map(|result| result.map_or(Some(Fault::Args), Result::err));
         match (joined, first) {
+            (_, Some(fault)) => Err(fault),
             (0, None) => Ok(()),
-            (_, Some(Err(fault))) => Err(fault),
             _ => Err(Fault::Args),
         }
     }
@@ -287,7 +288,8 @@ mod tests {
             .open(&path)
             .unwrap();
         std::fs::remove_file(&path).unwrap();
-        Box::leak(Box::new(file)).as_fd()
+        let file: &'static File = Box::leak(Box::new(file));
+        file.as_fd()
     }
 
     /// A `len`-byte buffer at an `align`-multiple address.
@@ -361,7 +363,8 @@ mod tests {
     fn close_drains_every_op_before_the_first_error() {
         let fd = leak_file(&std::env::temp_dir(), "ro");
         let path = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd));
-        let read_only = Box::leak(Box::new(File::open(path).unwrap())).as_fd();
+        let read_only: &'static File = Box::leak(Box::new(File::open(path).unwrap()));
+        let read_only = read_only.as_fd();
         let ring = Ring::new(read_only, 2, 1, false, 4096).unwrap();
         for i in 0..6u64 {
             ring.submit(Op::Write(aligned(4096, 4096, 1)), i * 4096)
