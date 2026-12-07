@@ -18,16 +18,13 @@ from typing import NamedTuple
 
 
 class Config(NamedTuple):
-    """One tile schedule. Each schedule is deterministic; the table below picks one per GEMM shape."""
+    """One deterministic tile schedule. The default won a 33-schedule GB10 sweep on all four Qwen4 expert GEMM
+    shapes within noise (f6zrhrHQCjy, f6zsnwCqhmy): 1.5-1.7x the 64x64x32 two-stage schedule, 11-14 TFLOPs."""
     bm: int = 64
-    bn: int = 64
-    bk: int = 32
+    bn: int = 128
+    bk: int = 64
     warps: int = 4
-    stages: int = 2
-
-
-#: Schedule per (K, N), chosen from a GB10 sweep; any other shape runs the default.
-CONFIGS = {}
+    stages: int = 3
 
 
 @triton.jit
@@ -79,7 +76,7 @@ def grouped_mm(a, b, *, offs, config=None):
             or not (a.is_cuda or os.environ.get("TRITON_INTERPRET") == "1")):
         raise ValueError("grouped_mm takes int32 offs and same-dtype CUDA operands (CPU only under TRITON_INTERPRET)")
     c = torch.zeros(a.shape[0], b.shape[2], device=a.device, dtype=a.dtype)
-    config = config or CONFIGS.get((a.shape[1], b.shape[2]), Config())
+    config = config or Config()
     group, row, end, capacity = _tiles(offs, a.shape[0], config.bm)
     _grouped_kernel[(capacity, triton.cdiv(b.shape[2], config.bn))](
         a, b, c, group, row, end, b.shape[2], a.stride(0), a.stride(1), b.stride(0), b.stride(1), b.stride(2),
