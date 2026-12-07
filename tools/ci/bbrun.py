@@ -221,12 +221,14 @@ def agent_command(command, repo, cloud=False, arch="amd64"):
                            '--remote_local_fallback', '--spawn_strategy', '--strategy',
                            '--test_strategy')) for arg in command):
         raise RemoteError('pool routing overrides are forbidden; request coordinator approval for --cloud')
-    return command + [
+    # Bazel reads every word after '--' as a target pattern, so the flags go before it.
+    end = command.index('--') if '--' in command else len(command)
+    return command[:end] + [
         '--remote_executor=grpcs://remote.buildbuddy.io',
         '--remote_local_fallback=false',
         '--spawn_strategy=remote,local',
         *pool_headers(cloud, arch),
-    ]
+    ] + command[end:]
 
 
 def run_and_record(command, mode, result_path, *, bazel_receipt=None, targets=None):
@@ -1927,9 +1929,14 @@ def routing_selftest():
             cloud = agent_command(command, args.repo, cloud=True, arch=arch)
             assert cloud == routed[:-2] + pool_headers(True), 'cloud must override the self-hosted platform'
             assert cloud[-1].endswith('Pool=default') and 'use-self-hosted-executors=false' in cloud[-2]
+            patterns = ['--', '//tests/...', '-//tests:test_graph_impact']
+            for selected in (False, True):
+                split = agent_command(command + patterns, args.repo, cloud=selected, arch=arch)
+                assert split == agent_command(command, args.repo, cloud=selected, arch=arch) + patterns, \
+                    'routing flags must precede the end-of-options marker'
     print('routing selftest: PASS (repo split; explicit architectures; runner and actions; '
           'runner stays cloud; mandatory local actions allowed; no remote error fallback; '
-          'caller strategy/pool overrides refused; explicit cloud headers)')
+          'caller strategy/pool overrides refused; explicit cloud headers; flags before --)')
 
 
 def full_history_selftest():
