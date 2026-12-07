@@ -92,7 +92,7 @@ def _validate_normalized_abs_path(raw: object, crate: str) -> str:
     return raw
 
 
-def _open_regular_nofollow(art_path: str, *, crate: str) -> int:
+def _open_artifact_nofollow(art_path: str, *, crate: str) -> int:
     parts = [part for part in art_path.split("/") if part]
     if not parts:
         raise RustEnvError(f"crate {crate!r} path must name a file: {art_path!r}")
@@ -119,7 +119,7 @@ def _open_regular_nofollow(art_path: str, *, crate: str) -> int:
 
 
 def _verify_artifact_fd(art_path: str, expected_sha256: str, *, crate: str, verify_sha256: bool) -> None:
-    fd = _open_regular_nofollow(art_path, crate=crate)
+    fd = _open_artifact_nofollow(art_path, crate=crate)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
