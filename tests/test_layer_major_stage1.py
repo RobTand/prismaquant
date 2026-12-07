@@ -10,8 +10,8 @@ import torch
 from prismaquant.hardware_tiers import Capability, planes, scratch_tiers
 from prismaquant.layer_major import LayerMajor
 from prismaquant.layer_streaming import _get_layer_list
-from prismaquant.pact_campaign_probe import (
-    _b2_windows, _stage1_route_at, _trace_unrouted, capture_routes, measure_b2, projection_taps)
+from prismaquant.pact_campaign_probe import _stage1_route_at, _trace_unrouted, capture_routes, measure_b2, projection_taps
+from tests.full_model_b2 import full_model_windows
 from tests.priced_model_screen import priced_model_screen  # noqa: F401
 
 FP8 = "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"
@@ -85,9 +85,9 @@ def layer_of(name, count):
 
 def run_full(model, fit, dense, stacks, weights, traces):
     packed = [(module, groups, partial(_stage1_route_at, traces[at])) for module, groups, at in stacks.values()]
-    windows = list(_b2_windows(model, fit, dense, packed, PROBES, SEED))
-    b2 = measure_b2(model, fit, dense, packed, None, {(n, FP8): w * 0.875 for n, w in weights.items()},
-                    dict.fromkeys(weights, (FP8,)), {}, PROBES, SEED, _trace_unrouted(stacks, traces), windows=windows)
+    windows = list(full_model_windows(model, fit, dense, packed, PROBES, SEED))
+    b2 = measure_b2(fit, dense, {(n, FP8): w * 0.875 for n, w in weights.items()},
+                    dict.fromkeys(weights, (FP8,)), {}, PROBES, _trace_unrouted(stacks, traces), windows=windows)
     return {(s, names): (x, g) for s, window in enumerate(windows) for names, x, _, g in window}, b2
 
 
@@ -110,8 +110,8 @@ def run_layer_major(model, fit, dense, stacks, traces, place, waves=1, attest=No
             for window in sweep.windows(layer, tap, expected=dense_at.keys(), propagate=wave == 0):
                 windows.append(window)
                 taps.update(((len(windows) - 1, n), (x, g)) for n, x, _, g in window)
-            scores, counts = measure_b2(None, fit, dense_at, None, None, {(n, FP8): w * 0.875 for n, w in weights.items()},
-                                        dict.fromkeys(weights, (FP8,)), {}, PROBES, SEED,
+            scores, counts = measure_b2(fit, dense_at, {(n, FP8): w * 0.875 for n, w in weights.items()},
+                                        dict.fromkeys(weights, (FP8,)), {}, PROBES,
                                         _trace_unrouted({at: s for at, s in stacks.items() if at == layer}, traces),
                                         windows=windows)
             assert seen.setdefault(layer, counts) == counts

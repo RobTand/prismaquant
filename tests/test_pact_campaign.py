@@ -26,7 +26,8 @@ from prismaquant.pact_campaign_jobs import jobs
 from prismaquant.pact_campaign_offload import arm_view, bind_export, body_source
 from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan, shared_files
 from prismaquant.pact_campaign_prices import assemble_prices, cost_table
-from prismaquant.pact_campaign_probe import measure_b2, source_activation_scales
+from prismaquant.pact_campaign_probe import source_activation_scales
+from tests.full_model_b2 import measure_full_model
 from prismaquant.pact_campaign_select import select, verify_workload_dispatch
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
@@ -323,7 +324,7 @@ def test_frozen_independent_projection_b2_and_missing_cotangent():
     fit = torch.tensor([[0, 1], [1, 2]])
     renders = {("ple", fmt): torch.zeros(3, 3)}
     disconnect = False
-    values, seen = measure_b2(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
+    values, seen = measure_full_model(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
     expected = 0.
     for i, ids in enumerate(fit):
         rows = model.emb(ids).unsqueeze(0)
@@ -337,7 +338,7 @@ def test_frozen_independent_projection_b2_and_missing_cotangent():
     assert seen == {"ple": 2}
     disconnect = True
     with pytest.raises(ValueError, match="no gradient"):
-        measure_b2(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
+        measure_full_model(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
 
 
 @pytest.fixture
@@ -1917,13 +1918,13 @@ def test_zero_cotangent_and_exact_render_have_different_evidence():
     fmt = "TESSERA_BF16_K1_R1024"
     args = (model, torch.tensor([[0,1],[2,1]]), {"ple":model.proj}, None, None,
             {("ple",fmt):model.proj.weight}, [fmt], {}, 2, 5774)
-    assert measure_b2(*args)[0] == {("ple",fmt):0.}
-    assert measure_b2(*args[:7], {"ple":0.125}, *args[8:])[0] == {("ple",fmt):0.}
+    assert measure_full_model(*args)[0] == {("ple",fmt):0.}
+    assert measure_full_model(*args[:7], {"ple":0.125}, *args[8:])[0] == {("ple",fmt):0.}
     with pytest.raises(ValueError, match="dense owner marked unrouted"):
-        measure_b2(*args, unrouted=frozenset({"ple"}))
+        measure_full_model(*args, unrouted=frozenset({"ple"}))
     model.factor = 0.
     with pytest.raises(ValueError, match="nonzero cotangent"):
-        measure_b2(*args)
+        measure_full_model(*args)
 
 
 def test_serving_refuses_writable_shared_shard(tmp_path):
@@ -1989,11 +1990,11 @@ def test_packed_cotangent_is_checked_after_splitting():
     args = (model, torch.tensor([[0,1]]), {}, (model.experts, {"gate_up":{0:("gate","up")}}),
             lambda _: (ids,weights), {(n,fmt):torch.eye(3) for n in ("gate","up")}, [fmt], {}, 2, 5774)
     with pytest.raises(ValueError, match="nonzero cotangent.*up"):
-        measure_b2(*args)
+        measure_full_model(*args)
     with pytest.raises(ValueError, match="trace-unrouted owner received a gradient"):
-        measure_b2(*args, unrouted=frozenset({"up"}))
+        measure_full_model(*args, unrouted=frozenset({"up"}))
     with pytest.raises(ValueError, match="received no gradient"):
-        measure_b2(*args[:5], args[5] | {("absent", fmt):torch.eye(3)}, *args[6:])
+        measure_full_model(*args[:5], args[5] | {("absent", fmt):torch.eye(3)}, *args[6:])
 
 
 def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
@@ -2561,7 +2562,7 @@ def test_mixed_b2_uses_only_the_static_candidate_maximum():
     static = "TESSERA_E2M1_K2_R896"
 
     def prices(formats, maxima, structures=None):
-        return measure_b2(model, torch.tensor([[0, 1], [2, 3]]), {"proj": model.proj}, None, None,
+        return measure_full_model(model, torch.tensor([[0, 1], [2, 3]]), {"proj": model.proj}, None, None,
                           {("proj", fmt): model.proj.weight for fmt in formats}, formats, maxima, 2, 5774,
                           structures=structures)[0]
 
@@ -2616,7 +2617,7 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     calls = Mock(wraps=qdq)
     monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", calls)
     args = (teacher, torch.arange(4).reshape(1, 4), {"p": proj}, None, None, renders, formats, maxima, 1, 21)
-    assert measure_b2(*args)[0] == reference
+    assert measure_full_model(*args)[0] == reference
     calls.reset_mock()
     monkeypatch.setattr(probe, "STAGE1_TILE_ELEMENTS", 48)
     matmuls = []
@@ -2626,7 +2627,7 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
                 matmuls.append(args[0].shape[0])
             return func(*args, **(kwargs or {}))
     with Matmuls():
-        values, counts = measure_b2(*args)
+        values, counts = measure_full_model(*args)
     assert values == pytest.approx(reference, rel=1e-5) and counts == {"p": 1}
     assert [call.args[1].name for call in calls.call_args_list] == [formats[i] for i in (1, 3, 4)]
     assert Counter(matmuls) == {3: 12, 2: 4}  # One W and three distinct A products per tile.
@@ -2667,7 +2668,7 @@ def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):
             expected[n, fmt] = sum(z * z for z in values) / 6
     calls = Mock(wraps=qdq)
     monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", calls)
-    scores, seen = measure_b2(teacher, ids, dense, None, None, renders, formats, maxima, 3, 9)
+    scores, seen = measure_full_model(teacher, ids, dense, None, None, renders, formats, maxima, 3, 9)
     assert scores == pytest.approx(expected, rel=2e-5, abs=1e-12)
     assert seen == dict.fromkeys(dense, 1)
     assert [c.args[1].name for c in calls.call_args_list] == [dynamic, STATIC_NVFP4, STATIC_NVFP4]

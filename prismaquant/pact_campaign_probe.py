@@ -131,39 +131,8 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
     return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
 
-def _b2_windows(model, fit_ids, dense, packed, probes, seed):
-    """Full-model B2 windows: one forward and one backward per probe for each sequence."""
-    import torch
-    from .layer_major import probe_draws
-
-    captured = []
-    def observe(names, x, weights, out):
-        captured.append((out.requires_grad_(True), names, x, weights))
-
-    stacks = [(module, groups, lambda lookup=lookup: lookup(sequence)) for module, groups, lookup in packed]
-    with projection_taps(dense, stacks, observe):
-        for sequence, ids in enumerate(fit_ids):
-            logits = model(input_ids=ids.unsqueeze(0), use_cache=False).logits
-            names = [name for _, group, _, _ in captured for name in group]
-            require(len(names) == len(set(names)) and dense.keys() <= set(names), "incomplete or repeated dense taps")
-            outputs = [out for out, *_ in captured]
-            gradients = [[] for _ in outputs]
-            for i, scalar in enumerate(probe_draws(logits, probes, seed, sequence, fit_ids.numel()) if captured else ()):
-                require(scalar.requires_grad, f"priced owners have no gradient: {names[:3]}")
-                grads = torch.autograd.grad(scalar, outputs, retain_graph=i + 1 < probes, allow_unused=True)
-                require(all(g is not None for g in grads), f"priced projection has no gradient: {names[:3]}")
-                for group, g in zip(gradients, grads, strict=True):
-                    group.append(g.detach())
-            inputs = {x: x.detach() for _, _, x, _ in captured}
-            window = [(group_names, inputs[x], weights, torch.stack(group).reshape(probes, -1, out.shape[-1]))
-                      for (out, group_names, x, weights), group in zip(captured, gradients, strict=True)]
-            captured.clear()
-            yield window
-
-
-def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed, unrouted=frozenset(),
-               *, structures=None, windows=None):
-    """Accumulate half the squared joint W+A+WA projection per sequence and probe."""
+def measure_b2(fit_ids, dense, renders, formats, maxima, probes, unrouted=frozenset(), *, structures=None, windows):
+    """Accumulate half the squared joint W+A+WA projection per sequence and probe over tap ``windows``."""
     import torch
     from .format_registry import get_format
     from .joint_served_activation import format_activation_maxima
@@ -185,10 +154,6 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
         contracts[name] = groups
     totals, seen = {}, {}
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
-    if packed and not isinstance(packed[0], tuple):
-        packed = [(*packed, routes)]
-    if windows is None:
-        windows = _b2_windows(model, fit_ids, dense, packed or (), probes, seed)
 
     def accumulate(window):
         deltas, uses = {}, defaultdict(int)
@@ -533,6 +498,10 @@ def _stage1(spec, base, output, device, lifetime):
         plan, spec, base, output, lifetime, device=device, resource_check=guard.check)
     progress("teacher head ready")
     window_device, window_host = window
+
+    def install(layer, ahead=None, load=install):
+        progress(f"install layer {layer}")
+        load(layer, ahead)
     from .layer_streaming import _get_layer_list
     config = getattr(model.config, "text_config", model.config)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
@@ -668,8 +637,7 @@ def _stage1(spec, base, output, device, lifetime):
                         formats_by_shard[i].append(fmt)
                     menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
                              if layer_of[i] == layer and block["module"] not in fixed for member in members}
-                    scores, counts = measure_b2(None, fit, dense_at, None, None, renders, menus, maxima,
-                                                spec["k_probes"], spec["seed_base"], unrouted,
+                    scores, counts = measure_b2(fit, dense_at, renders, menus, maxima, spec["k_probes"], unrouted,
                                                 structures=member_structures, windows=windows)
                     require(counts_at is None or counts_at == counts, "gradient counts differ across Stage 1 waves")
                     counts_at = counts
