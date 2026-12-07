@@ -92,14 +92,34 @@ def _validate_normalized_abs_path(raw: object, crate: str) -> str:
     return raw
 
 
-def _verify_artifact_fd(art_path: str, expected_sha256: str, *, crate: str, verify_sha256: bool) -> None:
-    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+def _open_regular_nofollow(art_path: str, *, crate: str) -> int:
+    parts = [part for part in art_path.split("/") if part]
+    if not parts:
+        raise RustEnvError(f"crate {crate!r} path must name a file: {art_path!r}")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    leaf_flags = (
+        os.O_RDONLY
+        | os.O_NOFOLLOW
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd = os.open("/", dir_flags)
     try:
-        fd = os.open(art_path, flags)
+        for part in parts[:-1]:
+            next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return os.open(parts[-1], leaf_flags, dir_fd=dir_fd)
     except OSError as exc:
         raise RustEnvError(
             f"crate {crate!r} artifact cannot be opened without following symlinks: {art_path} ({exc})"
         ) from exc
+    finally:
+        os.close(dir_fd)
+
+
+def _verify_artifact_fd(art_path: str, expected_sha256: str, *, crate: str, verify_sha256: bool) -> None:
+    fd = _open_regular_nofollow(art_path, crate=crate)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -210,6 +230,10 @@ def load_rust_env(
                     f"crate {name!r} requires {exp_mode_env}={exp_mode_val!r}, got {mode_env!r}={mode_value!r}"
                 )
 
+        if exp_sha_env is None and not verify_files:
+            raise RustEnvError(
+                f"crate {name!r} has no consumer sha256 pin and cannot be exported with verify_files=False"
+            )
         if verify_files or verify_sha256:
             # Always verify SHA-256 for unpinned consumers (exp_sha_env is None).
             must_hash = verify_sha256 or (exp_sha_env is None)

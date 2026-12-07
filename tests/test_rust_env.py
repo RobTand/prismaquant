@@ -18,11 +18,43 @@ from prismaquant.rust_env import (
 )
 
 
+EXPECTED_CRATE_CONTRACT: dict[str, tuple[str, str | None, tuple[str, str] | None]] = {
+    "pact-solve-rs": ("PACT_SOLVE_RS", "PACT_SOLVE_RS_SHA256", None),
+    "pq-alloc-candidates-rs": ("PQ_ALLOC_CANDIDATES_RS", "PQ_ALLOC_CANDIDATES_RS_SHA256", None),
+    "pq-allocator-core-rs": (
+        "PQ_ALLOCATOR_CORE_RS_LIB",
+        "PQ_ALLOCATOR_CORE_RS_SHA256",
+        ("PQ_ALLOCATOR_CORE_ENGINE", "rust"),
+    ),
+    "pq-anchored-cost-rs": (
+        "PQ_ANCHORED_COST_RS_LIB",
+        "PQ_ANCHORED_COST_RS_SHA256",
+        ("PQ_ANCHORED_COST_ENGINE", "rust"),
+    ),
+    "pq-frontier-trace-rs": ("PQ_FRONTIER_TRACE_RS", "PQ_FRONTIER_TRACE_RS_SHA256", None),
+    "pq-graph-rs": ("PQ_GRAPH_RS_BIN", None, None),
+    "pq-joint-quanta-rs": (
+        "PQ_JOINT_QUANTA_RS",
+        "PQ_JOINT_QUANTA_RS_SHA256",
+        ("PQ_JOINT_QUANTA_RS_MODE", "rust"),
+    ),
+    "pq-measured-prices-rs": (
+        "PRISMAQUANT_MEASURED_PRICES_RS",
+        "PRISMAQUANT_MEASURED_PRICES_RS_SHA256",
+        None,
+    ),
+    "pq-rate-surface-rs": ("PQ_RATE_SURFACE_RS", "PQ_RATE_SURFACE_RS_SHA256", None),
+    "pq-resource-report-rs": ("PQ_RESOURCE_REPORT_RS", "PQ_RESOURCE_REPORT_RS_SHA256", None),
+    "pq-shipcard-rs": ("PQ_SHIPCARD_RS", "PQ_SHIPCARD_RS_SHA256", None),
+    "pq-tessera-allocator-rs": ("PQ_TESSERA_ALLOCATOR_RS", None, None),
+}
+
+
 def _write_full_manifest(tmp_path: Path, *, arch: str | None = None) -> tuple[Path, dict[str, Path], dict[str, str]]:
     crates_doc: dict[str, dict[str, object]] = {}
     paths: dict[str, Path] = {}
     shas: dict[str, str] = {}
-    for name, (path_env, sha_env, mode_pair) in sorted(KNOWN_CRATES.items()):
+    for name, (path_env, sha_env, mode_pair) in sorted(EXPECTED_CRATE_CONTRACT.items()):
         payload = f"fake-elf-{name}".encode("utf-8")
         art = tmp_path / name
         art.write_bytes(payload)
@@ -61,10 +93,17 @@ def _write_full_manifest(tmp_path: Path, *, arch: str | None = None) -> tuple[Pa
 def test_all_12_crates_and_25_env_keys(tmp_path: Path) -> None:
     manifest, paths, shas = _write_full_manifest(tmp_path)
     env = load_rust_env(manifest)
-    assert len(KNOWN_CRATES) == 12
-    assert len(ALLOWED_ENV_KEYS) == 25
-    assert set(env) == ALLOWED_ENV_KEYS
-    for name, (path_env, sha_env, mode_pair) in KNOWN_CRATES.items():
+    expected_keys = {
+        key
+        for path_env, sha_env, mode_pair in EXPECTED_CRATE_CONTRACT.values()
+        for key in (path_env, sha_env, mode_pair[0] if mode_pair is not None else None)
+        if key is not None
+    }
+    assert KNOWN_CRATES == EXPECTED_CRATE_CONTRACT
+    assert ALLOWED_ENV_KEYS == expected_keys
+    assert len(expected_keys) == 25
+    assert set(env) == expected_keys
+    for name, (path_env, sha_env, mode_pair) in EXPECTED_CRATE_CONTRACT.items():
         assert env[path_env] == str(paths[name])
         if sha_env is not None:
             assert env[sha_env] == shas[name]
@@ -143,7 +182,22 @@ def test_arch_mismatch_symlink_and_unpinned_tamper_rejection(tmp_path: Path) -> 
     with pytest.raises(RustEnvError, match="without following symlinks"):
         load_rust_env(manifest, expected_arch="sparc64", crates=["pact-solve-rs"])
 
-    # Unpinned consumer (pq-tessera-allocator-rs) MUST still verify SHA-256 even when verify_sha256=False
+    # Symlinked parent directory rejection (component-wise O_NOFOLLOW)
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    real_file = real_dir / "pq-shipcard-rs"
+    real_file.write_bytes(paths["pq-shipcard-rs"].read_bytes())
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    doc = json.loads(manifest.read_text(encoding="utf-8"))
+    doc["crates"]["pq-shipcard-rs"]["path"] = str(link_dir / "pq-shipcard-rs")
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(RustEnvError, match="without following symlinks"):
+        load_rust_env(manifest, expected_arch="sparc64", crates=["pq-shipcard-rs"])
+
+    # Unpinned consumer (pq-tessera-allocator-rs) refuses verify_files=False and verifies SHA-256 even when verify_sha256=False
+    with pytest.raises(RustEnvError, match="cannot be exported with verify_files=False"):
+        load_rust_env(manifest, expected_arch="sparc64", verify_files=False, crates=["pq-tessera-allocator-rs"])
     paths["pq-tessera-allocator-rs"].write_bytes(b"tampered-unpinned")
     with pytest.raises(RustEnvError, match="sha256 mismatch"):
         load_rust_env(manifest, expected_arch="sparc64", verify_sha256=False, crates=["pq-tessera-allocator-rs"])
