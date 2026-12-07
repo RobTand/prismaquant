@@ -42,6 +42,21 @@ def require_fit_routes(top_k_index, top_k_weights, routes):
         require(torch.equal(top_k_weights, expected_weights), "native routing weights differ from calibration")
 
 
+def _resolved_expert_backend(module):
+    """Return the effective Transformers expert backend name and registry callable."""
+    from transformers.integrations import moe
+
+    backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
+    impl = moe.ALL_EXPERTS_FUNCTIONS.get(backend)
+    if impl is moe.grouped_mm_experts_forward:
+        return "grouped_mm", impl
+    if impl is moe.batched_mm_experts_forward:
+        return "batched_mm", impl
+    if backend == "eager" and impl is None:
+        return "eager", None
+    return None, impl
+
+
 def _packed_forward_tap(module, groups, observe, routes):
     import torch
     from torch.nn import functional as F
@@ -65,6 +80,130 @@ def _packed_forward_tap(module, groups, observe, routes):
             with patch.object(F, "linear", tapped):
                 return original(hidden_states, top_k_index, top_k_weights)
         return original(hidden_states, top_k_index, top_k_weights)
+
+    return patch.object(module, "forward", forward)
+
+
+def _grouped_backward_stack(module):
+    """Whether a stack runs the eager SiLU-gated loop whose backward the grouped GEMMs reproduce."""
+    import torch
+    from transformers.activations import SiLUActivation
+    from transformers.integrations import moe
+
+    return (getattr(module, "has_gate", None) is True and not module.has_bias and not module.is_transposed
+            and module.is_concatenated and type(module)._apply_gate is moe._default_apply_gate
+            and isinstance(module.act_fn, (SiLUActivation, torch.nn.SiLU)) and hasattr(torch.nn.functional, "grouped_mm")
+            and _resolved_expert_backend(module)[0] == "eager")
+
+
+def _expert_rows(top_k_index, num_experts):
+    """Order (token, slot) pairs by expert, then slot, then token, as the eager expert loop does."""
+    import torch
+    tokens, slots = top_k_index.shape
+    flat = top_k_index.T.reshape(-1)
+    order = torch.sort(flat, stable=True).indices
+    experts = torch.arange(num_experts, device=flat.device, dtype=flat.dtype)
+    ends = torch.searchsorted(flat[order], experts, right=True).int()
+    return order % tokens, order % tokens * slots + order // tokens, ends
+
+
+@cache
+def _grouped_backward():
+    import torch
+    from torch.nn import functional as F
+
+    class GroupedBackward(torch.autograd.Function):
+        """The native expert forward, and its pullback as three grouped GEMMs over sorted rows.
+
+        Optional zero ``taps`` stand for the gate/up and down outputs in sorted row order;
+        their gradients are those outputs' cotangents.
+        """
+        @staticmethod
+        def forward(module, forward, parents, hidden, ids, weights, *taps):
+            with torch.no_grad():
+                return forward(hidden, ids, weights)
+
+        @staticmethod
+        def setup_context(ctx, inputs, output):
+            module, _, parents, hidden, ids, weights, *_ = inputs
+            ctx.module, ctx.parents = module, parents
+            ctx.save_for_backward(hidden, ids, weights)
+
+        @staticmethod
+        def backward(ctx, grad):
+            hidden, ids, weights = ctx.saved_tensors
+            module, needs = ctx.module, ctx.needs_input_grad
+            up_w, down_w = module.gate_up_proj, module.down_proj
+            tokens, pairs, ends = _expert_rows(ids, module.num_experts)
+            gate, up = F.grouped_mm(hidden[tokens], up_w.transpose(-2, -1), offs=ends).chunk(2, -1)
+            act = F.silu(gate)
+            rows = grad[tokens]
+            down = (rows * weights.reshape(-1)[pairs].unsqueeze(-1)).to(rows.dtype)
+            mid = F.grouped_mm(down, down_w, offs=ends)
+            gate_up = torch.cat([torch.ops.aten.silu_backward(mid * up, gate), mid * act], -1)
+            inverse = torch.empty_like(pairs).index_copy_(0, pairs, torch.arange(len(pairs), device=pairs.device))
+            d_hidden = d_weights = None
+            if needs[3]:
+                d_rows = F.grouped_mm(gate_up, up_w, offs=ends)[inverse]
+                d_hidden = d_rows.reshape(*ids.shape, -1).float().sum(-2).to(hidden.dtype)
+            if needs[5]:
+                out = F.grouped_mm(act * up, down_w.transpose(-2, -1), offs=ends)
+                d_weights = (out.float() * rows.float()).sum(-1)[inverse].reshape(ids.shape).to(weights.dtype)
+            taps = {"gate_up_proj": gate_up, "down_proj": down}
+            return None, None, None, d_hidden, None, d_weights, *(taps[p] for p in ctx.parents)
+
+    return GroupedBackward
+
+
+def _grouped_backward_tap(module, groups, record, routes=None):
+    """Run a stack's native forward and its grouped pullback.
+
+    With ``groups``, ``record(tap, rows)`` receives one zero tap per projection in sorted row order and
+    ``(names, x, weights, (start, end))`` for each routed tapped expert.
+    """
+    import torch
+    from torch.nn import functional as F
+    from .sensitivity_probe import _packed_expert_slice_index
+
+    require(not any(p.requires_grad for p in (module.gate_up_proj, module.down_proj)), "trainable expert weights")
+    native, linear, function = module.forward, F.linear, _grouped_backward()
+    parents = tuple(p for p in ("gate_up_proj", "down_proj") if p in groups)
+    require(parents == tuple(groups), "unexpected packed expert parameter")
+
+    def forward(hidden_states, top_k_index, top_k_weights):
+        if routes is not None:
+            require_fit_routes(top_k_index, top_k_weights, routes)
+        if not parents:
+            return function.apply(module, native, (), hidden_states, top_k_index, top_k_weights)
+        inputs = {}
+
+        def tapped(x, weight, bias=None):
+            for parent in parents:
+                expert = _packed_expert_slice_index(weight, getattr(module, parent))
+                if expert in groups[parent]:
+                    inputs[parent, expert] = x
+                    break
+            return linear(x, weight, bias)
+
+        def run(*args):
+            with patch.object(F, "linear", tapped):
+                return native(*args)
+
+        options = dict(device=hidden_states.device, dtype=hidden_states.dtype)
+        taps = [torch.zeros(top_k_index.numel(), getattr(module, p).shape[-2], **options, requires_grad=True)
+                for p in parents]
+        out = function.apply(module, run, parents, hidden_states, top_k_index, top_k_weights, *taps)
+        counts = torch.bincount(top_k_index.reshape(-1), minlength=module.num_experts).tolist()
+        starts = [0]
+        for count in counts:
+            starts.append(starts[-1] + count)
+        for parent, tap in zip(parents, taps):
+            routed = [e for e in sorted(groups[parent]) if counts[e]]
+            require(all((parent, e) in inputs for e in routed), "routed expert missed its native projection")
+            names = groups[parent]
+            record(tap, [(names[e], inputs[parent, e], getattr(module, parent)[e].chunk(len(names[e]), 0),
+                          (starts[e], starts[e + 1])) for e in routed])
+        return out
 
     return patch.object(module, "forward", forward)
 
@@ -132,7 +271,9 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
     return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
 
-def _b2_pullbacks(logits, outputs, draws, probes, stream, names):
+def _b2_pullbacks(logits, outputs, draws, probes, stream, names, probe_batch=None):
+    """Yield each probe's cotangents: one backward per probe, a CUDA graph replay, or
+    ``probe_batch`` probes per batched (vmap) backward."""
     import torch
 
     def gradients(output, **kwargs):
@@ -141,6 +282,15 @@ def _b2_pullbacks(logits, outputs, draws, probes, stream, names):
         require(all(g is not None for g in grads), f"priced projection has no gradient: {names[:3]}")
         return grads
 
+    if probe_batch:
+        require(stream is None, "batched probes replace the backward graph")
+        draws, done = iter(draws), 0
+        while done < probes:
+            chunk = [next(draws) for _ in range(min(probe_batch, probes - done))]
+            done += len(chunk)
+            seeds = torch.stack([torch.autograd.grad(scalar, logits, retain_graph=True)[0] for scalar in chunk])
+            yield from zip(*gradients(logits, grad_outputs=seeds, is_grads_batched=True, retain_graph=done < probes))
+        return
     if stream is None:
         for i, scalar in enumerate(draws):
             yield gradients(scalar, retain_graph=i + 1 < probes)
@@ -169,36 +319,52 @@ def _b2_draws(logits, probes, seed, row, tokens):
                                 distribution="rademacher", global_row_offset=row, token_count_override=tokens)
 
 
-def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=False, defer_logits=False, rows=None):
-    """Yield each sequence's taps. ``rows`` (global fit rows) selects one sequence chunk."""
+def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=False, defer_logits=False, rows=None,
+                grouped_backward=True, probe_batch=None):
+    """Yield each sequence's taps. ``rows`` (global fit rows) selects one sequence chunk.
+
+    With ``grouped_backward``, every eager SiLU-gated expert stack keeps its exact native forward
+    and pulls back through grouped GEMMs; a tapped stack then holds two cotangent taps, not one per expert.
+    """
     import torch
 
     stream = torch.cuda.Stream(device=fit_ids.device) if graph_replay else None
     captured = []
     def observe(names, x, weights, out):
-        captured.append((out.requires_grad_(True), names, x, weights))
+        captured.append((out.requires_grad_(True), [(names, x, weights, None)]))
 
     stacks = [(module, groups, lambda lookup=lookup: lookup(sequence)) for module, groups, lookup in packed]
+    grouped = {m for m in model.modules() if _grouped_backward_stack(m)} if grouped_backward else set()
     def capture(sequence, ids):
         logits = model(input_ids=ids.unsqueeze(0), use_cache=False).logits
-        names = [name for _, group, _, _ in captured for name in group]
+        names = [name for _, parts in captured for group, *_ in parts for name in group]
         require(len(names) == len(set(names)) and dense.keys() <= set(names), "incomplete or repeated dense taps")
         if not captured:
             return []
         if defer_logits and stream is None and len(captured) == 1 and captured[0][0] is logits:
-            _, group, x, weights = captured[0]
+            (group, x, weights, _), = captured[0][1]
             return [(group, x.detach(), weights, _SavedLogits(logits.detach(), probes, seed, sequence, fit_ids.numel()))]
         draws = _b2_draws(logits, probes, seed, sequence, fit_ids.numel())
-        outputs = [out for out, *_ in captured]
+        outputs = [out for out, _ in captured]
         gradients = [[] for _ in outputs]
-        for grads in _b2_pullbacks(logits, outputs, draws, probes, stream, names):
+        for grads in _b2_pullbacks(logits, outputs, draws, probes, stream, names, probe_batch):
             for group, g in zip(gradients, grads, strict=True):
                 group.append(g.detach())
-        inputs = {x: x.detach() for _, _, x, _ in captured}
-        return [(names, inputs[x], weights, torch.stack(group).reshape(probes, -1, out.shape[-1]))
-                for (out, names, x, weights), group in zip(captured, gradients, strict=True)]
+        inputs = {x: x.detach() for _, parts in captured for _, x, _, _ in parts}
+        window = []
+        for (out, parts), group in zip(captured, gradients, strict=True):
+            g = torch.stack(group).reshape(probes, -1, out.shape[-1])
+            window += [(names, inputs[x], weights, g if span is None else g[:, slice(*span)])
+                       for names, x, weights, span in parts]
+        return window
 
-    with projection_taps(dense, stacks, observe):
+    with ExitStack() as taps:
+        taps.enter_context(projection_taps(dense, [s for s in stacks if s[0] not in grouped], observe))
+        for module, groups, routes in stacks:
+            if module in grouped:
+                taps.enter_context(_grouped_backward_tap(module, groups, lambda tap, parts: captured.append((tap, parts)), routes))
+        for module in grouped - {s[0] for s in stacks}:
+            taps.enter_context(_grouped_backward_tap(module, {}, None))
         for sequence in range(len(fit_ids)) if rows is None else rows:
             ids = fit_ids[sequence]
             if stream is None:

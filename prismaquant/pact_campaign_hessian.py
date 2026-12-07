@@ -31,7 +31,7 @@ from .layer_streaming import _get_layer_list
 from .memory_management import reserve_allocation
 from .pact_campaign_io import INDEX, campaign_fit_draw, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
 from .pact_campaign_plan import producer_blocks
-from .pact_campaign_probe import block_projections, campaign_capture_guard, native_teacher, projection_taps, require_fit_routes
+from .pact_campaign_probe import _resolved_expert_backend, block_projections, campaign_capture_guard, native_teacher, projection_taps, require_fit_routes
 from .source_read_plan import read_artifact_header
 from .streaming_initialization import _prefix_layer_index
 from .staged_tier_policy import policy_is_active
@@ -205,21 +205,6 @@ def _row_lookup_workspace_bytes(model, text_config, seq_len):
         # Device: transferred unique rows, inverse index, and gathered output tensor.
         device_bytes += (unique_rows + ids_count) * table.embedding_dim * dst_elem + ids_count * 8
     return cpu_bytes, device_bytes
-
-
-def _resolved_expert_backend(module):
-    """Return the effective Transformers expert backend name and registry callable."""
-    from transformers.integrations import moe
-
-    backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
-    impl = moe.ALL_EXPERTS_FUNCTIONS.get(backend)
-    if impl is moe.grouped_mm_experts_forward:
-        return "grouped_mm", impl
-    if impl is moe.batched_mm_experts_forward:
-        return "batched_mm", impl
-    if backend == "eager" and impl is None:
-        return "eager", None
-    return None, impl
 
 
 def _native_packed_fit_rows(module, forward, backend, expected_impl, groups, grams, max_rows,
