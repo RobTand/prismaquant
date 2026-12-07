@@ -76,7 +76,7 @@ class NonFiniteJsonError(ValueError):
         self.constant = constant
 
 
-def _verified_bytes(path: str, pin: str) -> bytes:
+def _catalog_verified_bytes(path: str, pin: str) -> bytes:
     try:
         fd = _open_nofollow(path)
     except OSError as exc:
@@ -93,8 +93,8 @@ def _verified_bytes(path: str, pin: str) -> bytes:
     return data
 
 
-def _open_library(path: str, pin: str) -> ctypes.CDLL | CatalogRsError:
-    data = _verified_bytes(path, pin)
+def _catalog_open_library(path: str, pin: str) -> ctypes.CDLL | CatalogRsError:
+    data = _catalog_verified_bytes(path, pin)
     fd = _alloc_core_memfd()
     try:
         with os.fdopen(fd, "wb", closefd=False) as sink:
@@ -143,7 +143,7 @@ def catalog_rs_engine() -> ctypes.CDLL | None:
         raise CatalogRsError(f"{LIB_ENV} must be a normalized absolute path, not {path!r}") from exc
     with _load_lock:
         if (path, pin) not in _loaded:
-            _loaded[path, pin] = _open_library(path, pin)
+            _loaded[path, pin] = _catalog_open_library(path, pin)
         lib = _loaded[path, pin]
     if isinstance(lib, CatalogRsError):
         raise lib
