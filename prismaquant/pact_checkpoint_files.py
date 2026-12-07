@@ -3,7 +3,6 @@
 from collections import defaultdict
 from contextlib import ExitStack
 from ctypes import c_float
-import hashlib
 import os
 from math import isfinite
 from os import fstat
@@ -42,41 +41,28 @@ def checked_tensor_header(path):
 
 def pinned_shard_identities(path, digest, layout, copy=None):
     """Hash one shard in a single read; return its tensor identities when the bytes equal the pin and layout."""
+    from .digests import IncrementalSha256, SafetensorsSpanDigests
     from .staged_manifest import open_regular
 
-    whole = hashlib.sha256()
     with ExitStack() as stack:
         source = stack.enter_context(os.fdopen(open_regular(str(path)), "rb"))
         target = copy and stack.enter_context(copy.open("xb"))
-
-        def take(count, sink):
-            while count:
-                chunk = source.read(min(count, 1 << 24))
-                require(chunk, f"short read from {path}")
-                whole.update(chunk)
-                sink(chunk)
-                if target:
-                    target.write(chunk)
-                count -= len(chunk)
-
-        raw = bytearray()
-        take(8, raw.extend)
-        length = int.from_bytes(raw, "little")
-        require(length <= 100_000_000, f"safetensors header is too large at {path}")
-        take(length, raw.extend)
-        header = loader_json(bytes(raw[8:]))
-        require(isinstance(header, dict), f"invalid safetensors header at {path}")
-        header.pop("__metadata__", None)
-        require(header == layout, f"MTP source tensor layout differs at {path.name}")
-        identities = {}
-        for name, row in sorted(header.items(), key=lambda item: item[1]["data_offsets"]):
-            tensor = hashlib.sha256()
-            take(row["data_offsets"][1] - row["data_offsets"][0], tensor.update)
-            identities[name] = [row["dtype"], row["shape"], tensor.hexdigest()]
-        require(not source.read(1) and whole.hexdigest() == digest, f"file identity differs for {path.name}")
+        whole, spans, head = IncrementalSha256(), SafetensorsSpanDigests(fstat(source.fileno()).st_size), bytearray()
+        while chunk := source.read(1 << 24):
+            whole.update(chunk)
+            spans.update(chunk)
+            if target:
+                target.write(chunk)
+            if len(head) < 8 or len(head) < 8 + int.from_bytes(head[:8], "little") <= 100_000_008:
+                head += chunk
+    record = spans.record()
+    require(whole.hexdigest() == digest and record, f"file identity differs for {path.name}")
+    header = loader_json(bytes(head[8:8 + int.from_bytes(head[:8], "little")]))
+    header.pop("__metadata__", None)
+    require(header == layout, f"MTP source tensor layout differs at {path.name}")
     if copy:
         copy.chmod(0o444)
-    return identities
+    return {name: [row["dtype"], row["shape"], record["tensor_sha256"][name]] for name, row in header.items()}
 
 
 def tensor_parts(checkpoint, mapping, keys, headers):
