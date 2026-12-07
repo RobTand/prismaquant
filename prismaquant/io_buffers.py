@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import weakref
 
+from . import io_rs
 from .digests import bytes_sha256hex
 
 # The memfd seal numbers are Linux UAPI and ABI-fixed since kernel 3.11
@@ -256,11 +257,11 @@ class SealedBuffer:
     mapping until the last storage alias is released.
     """
 
-    __slots__ = ("size", "_file", "_map")
+    __slots__ = ("size", "_file", "_map", "_digest")
 
     def __init__(self, size: int):
         self.size = int(size)
-        self._map = self._file = None
+        self._map = self._file = self._digest = None
         # Not `with`: CPython 3.12 emits a line event on a `with` exit outside
         # its handler, so an interrupt there would skip the close. Once the file
         # owns the memfd the stack's close is gated off.
@@ -290,11 +291,20 @@ class SealedBuffer:
         target = self._map
         if self._fd is None or (self.size and target is None):
             raise RuntimeError("sealed io buffer is not writable")
+        self._digest = None
         if target is not None:
             target[:] = payload
 
     def fill(self, fd: int, *, source_offset: int = 0, require_eof: bool = True) -> bool:
-        """Read ``fd`` from offset 0 into the buffer; whether it held exactly ``size`` bytes."""
+        """Read ``fd`` from offset 0 into the buffer; whether it held exactly ``size`` bytes.
+
+        With ``pq-io-rs`` configured the read hashes on the same pass, and
+        :meth:`seal` reuses that digest instead of reading the bytes again.
+        """
+        if self.size and io_rs.library() is not None:
+            address, _ = io_rs.buffer_address(self._map)
+            self._digest = io_rs.read_hash_into(fd, source_offset, address, self.size, require_eof)
+            return self._digest is not None
         offset = 0
         if self.size:
             view = memoryview(self._map)
@@ -310,14 +320,16 @@ class SealedBuffer:
 
     def seal(self) -> str:
         """Hash the bytes read, drop the writable mapping and seal; the SHA-256 hex."""
+        digest = self._digest
         if self._map is None:
             digest = bytes_sha256hex(b"")
         else:
-            view = memoryview(self._map)
-            try:
-                digest = bytes_sha256hex(view)
-            finally:
-                view.release()
+            if digest is None:
+                view = memoryview(self._map)
+                try:
+                    digest = bytes_sha256hex(view)
+                finally:
+                    view.release()
             self._map.close()
             self._map = None
         fcntl.fcntl(self._fd, _F_ADD_SEALS, _SEALS)
@@ -382,6 +394,8 @@ def copy_extent(source_fd, destination_fd, source_offset, length, *, chunk_bytes
     from .digests import chunks_sha256hex
     if type(chunk_bytes) is not int or chunk_bytes <= 0:
         raise ValueError('copy chunk size must be a positive integer')
+    if io_rs.library() is not None:
+        return io_rs.copy_hash(source_fd, destination_fd, source_offset, length)
 
     def copied_chunks():
         copied = 0
