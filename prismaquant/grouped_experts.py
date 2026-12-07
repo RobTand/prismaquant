@@ -123,7 +123,7 @@ def use(model):
     from transformers.integrations import moe
     moe.ALL_EXPERTS_FUNCTIONS[IMPLEMENTATION] = _experts_forward
     stacks = [m for m in model.modules() if getattr(m, "has_gate", None) is not None]
-    if not stacks or not all(map(supports, stacks)):
+    if not all(map(supports, stacks)):  # a model without expert stacks has nothing to replace
         raise ValueError("the grouped expert block supports only frozen SiLU-gated concatenated stacks")
     for stack in stacks:
         stack.config._experts_implementation = IMPLEMENTATION

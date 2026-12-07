@@ -405,6 +405,7 @@ def _measure_arm(stage, spec, base, output):
 def route_capture_job(spec, base, output):
     require_spark_host()
     from safetensors.torch import save_file
+    from prismaquant.pact_campaign_plan import campaign_experts
     from prismaquant.pact_campaign_probe import capture_routes, native_teacher, read_tensors
     from prismaquant.digests import file_sha256hex
 
@@ -420,7 +421,7 @@ def route_capture_job(spec, base, output):
     splits = {k: read_tensors(base, spec[k+"_ids"])["input_ids"].long().cuda() for k in ("fit", "gate")}
     path = output / "routing_traces.safetensors"
     # The batch is a campaign property: Stage 1 checks these routes against forwards of the same batch.
-    save_file(capture_routes(model, stacks, splits, batch=spec.get("sequence_batch", 1)), path)
+    save_file(capture_routes(model, stacks, splits, batch=campaign_experts(plan)[1]), path)
     write(output, "routes.json", codec.encoded(dict(inputs=spec, routing_traces={
         "path": path.name, "sha256": file_sha256hex(path), "byte_count": path.stat().st_size})))
 
