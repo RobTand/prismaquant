@@ -2609,6 +2609,19 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     assert Counter(matmuls) == {3: 12, 2: 4}  # One W and three distinct A products per tile.
 
 
+def test_b2_replay_owns_its_logit_seed(monkeypatch):
+    from prismaquant.pact_campaign_probe import _b2_pullbacks
+
+    # The identity pullback has no kernels. Its native result aliases the seed.
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Mock)
+    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
+    logits = torch.tensor([2., 3.], requires_grad=True)
+    expected = torch.tensor([[1., -1.], [3., 2.], [-2., 4.]])
+    draws = ((logits * row).sum() for row in expected)
+    observed = [g for g, in _b2_pullbacks(logits, [logits], draws, 3, object(), ["head"])]
+    assert torch.equal(torch.stack(observed), expected)
+
+
 def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):
     from prismaquant import perturbed_x_cache
     from prismaquant.kl_fisher import fisher_probe_scalar

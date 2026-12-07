@@ -135,8 +135,8 @@ def _b2_pullbacks(logits, outputs, draws, probes, stream, names):
     # Warm the native backward on the stream that ran the forward. Each route
     # has its own saved tensors, so the graph belongs to this sequence alone.
     seeds = (torch.autograd.grad(scalar, logits, retain_graph=True)[0] for scalar in draws)
-    static = next(seeds)
-    yield gradients(logits, grad_outputs=static, retain_graph=True)
+    yield gradients(logits, grad_outputs=next(seeds), retain_graph=True)
+    static = torch.empty_like(logits)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         buffers = gradients(logits, grad_outputs=static, retain_graph=True)
@@ -628,7 +628,8 @@ def stage1(spec, base, output, *, device="cuda"):
         release_streamed_anchor_allocator_cache(fit.device)
     replay_spaces = spaces
     graph_replay = False
-    if scored_layers and fit.is_cuda and spec["k_probes"] >= 8 and getattr(config, "model_type", None) == "qwen4_moe_text":
+    if (fit.is_cuda and scored_layers and min(scored_layers) < config.num_hidden_layers
+            and spec["k_probes"] >= 8 and getattr(config, "model_type", None) == "qwen4_moe_text"):
         # The private pool needs one native backward workspace and one fixed logit cotangent.
         extra = _stage1_graph_bytes(config, config.num_hidden_layers, fit.shape[1], width, dense, stacks, traces)
         graph_replay = reserve_allocation(guard.reservation_probe(), "Stage 1 backward graph", device_bytes=graph + extra)
@@ -642,7 +643,7 @@ def stage1(spec, base, output, *, device="cuda"):
     result, seen = {}, None
     replay = None
     with ExitStack() as scope:
-        if spaces and not waves:
+        if spaces and (not waves or not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces)):
             reserve_allocation(guard.check, "Stage 1 teacher capture", device_bytes=graph)
             replay = _B2Replay(scope, {k: w for weights in weights_by_shard for k, w in weights.items()}, guard, fit.device)
             progress(f"capture {len(fit)} sequences, backward graph={graph_replay}")
@@ -661,7 +662,7 @@ def stage1(spec, base, output, *, device="cuda"):
             spaces = replay_spaces
             waves = stage1_waves(spaces, guard)
         while waves:
-            if not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces):
+            if replay is not None and not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces):
                 remaining = {key: spaces[key] for wave in waves for key in wave}
                 waves = stage1_waves(remaining, guard)
             wave = waves.pop(0)
