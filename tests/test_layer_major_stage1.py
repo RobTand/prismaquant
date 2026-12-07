@@ -294,7 +294,7 @@ def test_streamed_teacher_equals_resident_teacher_with_one_layer_installed(tmp_p
     full_taps, full_b2 = run_full(resident, fit, dense, stacks, weights, traces)
     del resident, dense, stacks, weights
     with ExitStack() as scope:
-        model, install, release, attest, _ = scope.enter_context(
+        model, install, release, attest, _, _ = scope.enter_context(
             streaming_model.streamed_source_model(str(root), offload_folder=str(tmp_path / "streamed"), **load))
         layers = _get_layer_list(model)[1]
         installed = []
@@ -430,3 +430,48 @@ def test_priced_expert_stacks_must_compute_through_f_linear():
     experts.config._experts_implementation = "eager"
     _require_tappable_experts({"stack": (experts, {}, 0)})
     _require_tappable_experts({"stack": (tiny("qwen4_exp")[0].model.layers[0].mlp.experts, {}, 0)})
+
+
+def test_boundary_perturbation_moves_every_bf16_value():
+    """hidden + 1 rounds back to 4096 in BF16; the sign flip still exposes the skip."""
+    from types import SimpleNamespace
+    from prismaquant.layer_major import verify_boundary
+
+    class Layer(torch.nn.Module):
+        def forward(self, hidden, skip):
+            return hidden + skip
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([Layer(), Layer(), Layer()])
+
+        def forward(self, input_ids, use_cache):
+            hidden, first = torch.full(input_ids.shape, 4096.0, dtype=torch.bfloat16), None
+            assert torch.equal(hidden + 1, hidden)
+            for layer in self.model.layers:
+                out = layer(hidden, skip=hidden if first is None else first)
+                first, hidden = out if first is None else first, out
+            return SimpleNamespace(logits=hidden)
+
+    with pytest.raises(ValueError, match="value that an earlier layer computes"):
+        verify_boundary(Model(), torch.tensor([1, 2]))
+
+
+def test_a_yielded_window_is_free_before_the_next_forward():
+    from contextlib import nullcontext
+    from weakref import ref
+
+    model, fit = tiny("qwen3_moe")
+    dense, stacks, weights, traces, _ = priced(model, fit)
+    sweep = LayerMajor(model, fit, 0, PROBES, SEED, lambda *_: {})
+    sweep.forward()
+    layer = next(iter(sweep.reverse()))
+    held, alive = [], []
+    model.register_forward_pre_hook(lambda *_: alive.append(any(r() is not None for r in held)))
+    tap = partial(projection_taps, {n: m for n, m in dense.items() if layer_of(n, sweep.count) == layer}, [])
+    for window in sweep.windows(layer, lambda s, observe: tap(observe), propagate=True):
+        held[:] = [ref(t) for _, x, _, g in window for t in (x, g)]
+        del window
+    assert held and alive and not any(alive)

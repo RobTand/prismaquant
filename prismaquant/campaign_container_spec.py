@@ -99,12 +99,18 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
     if spec.get("env") != pact_container_environment(stage, image, tiers):
         raise RuntimeError("PACT container environment or PYTHONPATH differs from the stage")
     for tier in json.loads(tiers or "[]"):
-        path = PurePosixPath(tier["path"])
-        if (stage != "stage1" or PurePosixPath("/mnt/shared") in (path, *path.parents)
-                or type(tier.get("max_bytes")) is not int or tier["max_bytes"] <= 0
+        path = Path(tier["path"])
+        # The resolved directory decides: a symlink must not lead into the pool, the pins or the checkout.
+        resolved = path.resolve()
+        protected = (Path("/mnt/shared"), Path(TESSERA_PINS_ROOT).resolve(), Path(checkout).resolve())
+        inputs = [Path(m[side]) if side == "target" else Path(m[side]).resolve()
+                  for m in mounts if m.get("readonly") for side in ("source", "target")]
+        if (stage != "stage1" or type(tier.get("max_bytes")) is not int or tier["max_bytes"] <= 0
+                or any(mount_paths_overlap(place, root) for place in (path, resolved) for root in protected)
+                or any(mount_paths_overlap(place, other) for place in (path, resolved) for other in inputs)
                 or not any(mount == dict(source=str(path), target=str(path), readonly=False) for mount in mounts)):
-            raise RuntimeError("a Stage 1 scratch tier needs a writable identity mount outside /mnt/shared "
-                               "and a positive max_bytes")
+            raise RuntimeError("a Stage 1 scratch tier needs a writable identity mount outside /mnt/shared, the pins, "
+                               "the checkout and every read-only mount, and a positive max_bytes")
     expected = None
     if stage != "capture-routes":
         pin_path = checkout / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"

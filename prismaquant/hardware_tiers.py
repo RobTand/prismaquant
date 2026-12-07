@@ -94,7 +94,11 @@ def planes(tiers, scope):
         slot = math.prod(shape) * dtype.itemsize
         total = slot * len(keys)
         for i, tier in enumerate(tiers):
-            if not tier.admits(placed[i] + total):
+            try:
+                if not tier.admits(placed[i] + total):
+                    continue
+            except OSError as error:  # an unreadable directory, such as a missing mount
+                print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
                 continue
             if tier.name in ("device", "pinned"):
                 placed[i] += total

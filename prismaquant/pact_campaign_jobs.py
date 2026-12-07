@@ -355,7 +355,7 @@ def jobs(spec, base, output, published):
         launch = dict(pact_stage=stage, container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
                       env=pact_container_environment(stage, image, tiers and codec.text(tiers)))
         launch_arg = codec.text(launch)
-        if shards is not None:
+        if shards is not None or tiers:
             validate_container(launch)
             validate_pact_mounts(launch, stage, launch["container"]["mounts"], Path(checkout["source"]))
             # Linux allows 32 pages per argument, including the terminator. Use 4 KiB pages.

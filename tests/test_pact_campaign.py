@@ -3950,7 +3950,7 @@ def test_sliced_window_decode_matches_pinned_reader(monkeypatch, family, rate):
 
 @pytest.mark.parametrize("width, wires", [(2, mode) for mode in ("local", "symlink", "absolute")]
                          + [(width, "local") for width in ("omitted", None, 0, -1, True, "2")])
-def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
+def test_stage1_layer_jobs(tmp_path, tmp_path_factory, campaign_checkout, put, width, wires):
     model, outside = tmp_path / "model", tmp_path / "external"
     external, work = outside / "producer", (outside if wires == "symlink" else tmp_path) / "work"
     model.mkdir()
@@ -3981,7 +3981,9 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
                 work_dir=str(work), experts_per_shard=1)
     if width != "omitted":
         spec["layers_per_shard"] = width
-    tiers = [dict(path=str(tmp_path / "nvme"), bytes_per_second=1.5e9, max_bytes=1 << 30)] if width == 2 else None
+    # A tier lies outside every read-only input mount, and the planner mounts the pinned inputs' base read only.
+    tiers = ([dict(path=str(tmp_path_factory.mktemp("nvme")), bytes_per_second=1.5e9, max_bytes=1 << 30)]
+             if width == 2 else None)
     if tiers:
         spec["scratch_tiers"] = tiers
     if width not in ("omitted", 2):
@@ -4004,9 +4006,16 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
             assert dict(source=tiers[0]["path"], target=tiers[0]["path"], readonly=False) in launch["container"]["mounts"]
             import json
             from prismaquant.campaign_container_spec import validate_pact_mounts
-            for bad in ([dict(tiers[0], max_bytes=0)], [dict(tiers[0], path="/mnt/shared/spill")]):
+            link = tmp_path / "pinned-tier"
+            link.is_symlink() or link.symlink_to(tmp_path / "pins", target_is_directory=True)
+            # Refused: no ceiling, the pool, a symlink into the pins, the checkout, a read-only input.
+            for bad in ([dict(tiers[0], max_bytes=0)], [dict(tiers[0], path="/mnt/shared/spill")],
+                        [dict(tiers[0], path=str(link))], [dict(tiers[0], path=str(campaign_checkout[0] / "tier"))],
+                        [dict(tiers[0], path=str(work / "tier"))]):
                 forged = launch | dict(env=launch["env"] | dict(PRISMAQUANT_SCRATCH_TIERS=json.dumps(
-                    bad, sort_keys=True, separators=(",", ":"))))
+                    bad, sort_keys=True, separators=(",", ":"))), container=launch["container"] | dict(
+                        mounts=[*launch["container"]["mounts"],
+                                dict(source=bad[0]["path"], target=bad[0]["path"], readonly=False)]))
                 with pytest.raises(RuntimeError, match="scratch tier needs a writable identity mount"):
                     validate_pact_mounts(forged, "stage1", forged["container"]["mounts"], campaign_checkout[0])
     if width == "omitted":
@@ -4147,7 +4156,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
         return memory.CaptureMemoryGuard("cpu", cgroup_root=tmp_path, membership=tmp_path / "membership", device_bytes=budget)
     # The fixture teacher stays resident: install and release keep every layer.
     teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"]), lambda *_: None,
-                                 lambda _: None, lambda: dict(status="completed"), (0, 0)))
+                                 lambda _: None, lambda: dict(status="completed"), (0, 0), lambda: 0))
     snapshot = Mock(wraps=probe.pinned_snapshot)
     monkeypatch.setattr(probe, "streamed_teacher", teacher)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
@@ -4253,7 +4262,8 @@ def test_stage1_reads_only_the_installed_layer(tmp_path, stage1_bundle):
         release(i)
         layer.experts.register_forward_pre_hook(lambda *_, i=i: observed.append((i, sorted(resident))))
     model, profile, files, *_ = run.teacher.return_value
-    run.teacher.return_value = (model, profile, files, install, release, lambda: dict(status="completed"), (0, 0))
+    run.teacher.return_value = (model, profile, files, install, release, lambda: dict(status="completed"), (0, 0),
+                                lambda: 0)
     assert documents() == expected
     assert observed and all(installed == [i] for i, installed in observed) and not resident
 
@@ -4356,6 +4366,7 @@ def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monke
     from prismaquant import pact_campaign_probe, pact_campaign_wire
 
     run = stage1_bundle
+    scored_wires = pact_campaign_wire.scored_wires
     spec = run.spec | {"shards": run.parts}
     out = tmp_path / "refused"
     out.mkdir()
@@ -4373,11 +4384,16 @@ def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monke
     assert not list(out.iterdir())
     # Before any layer is installed, the guard sees the teacher's layer window.
     monkeypatch.setattr(run.model.config, "vocab_size", 4096)
-    model, profile, files, install, release, attest, _ = run.teacher.return_value
-    run.teacher.return_value = (model, profile, files, install, release, attest, (1280 << 10, 0))
+    model, profile, files, install, release, attest, _, inflight = run.teacher.return_value
+    run.teacher.return_value = (model, profile, files, install, release, attest, (1280 << 10, 0), inflight)
     with pytest.raises(RuntimeError, match="capture device memory refusal"):
         run.stage(spec, tmp_path, out, device="cpu")
     assert not list(out.iterdir())
+    # A successor prefetch still in flight is charged to the reverse plan until it lands.
+    monkeypatch.setattr(pact_campaign_wire, "scored_wires", scored_wires)
+    run.teacher.return_value = (model, profile, files, install, release, attest, (0, 0), lambda: 1280 << 10)
+    with pytest.raises(RuntimeError, match="capture device memory refusal"):
+        run.stage(spec, tmp_path, out, device="cpu")
 
 
 def test_signed_latency_decomposition_conserves_each_tick():

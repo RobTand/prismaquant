@@ -26517,13 +26517,15 @@ The layer input cotangents replace the ones above them in a second plane, so eac
 Plane writes and the next sequence's reads run on the IO engine pool while the layer computes: each plane has one
 write in flight, and a read of a slot first waits for that slot's write. The head draws one logit cotangent at a time.
 The sweep's exit joins every read and write before the planes close, and an error of the sweep stays the primary one.
+Reverse wave planning also charges a successor layer whose prefetch has not landed yet.
 Each recompute checks the native route IDs and weights against its fit row.
 `hardware_tiers.planes` puts the two cotangent planes first, then the layer inputs, on the fastest tier that admits them:
 device memory, then pinned host RAM below a discrete device only, then each directory that the host declares in
 `PRISMAQUANT_SCRATCH_TIERS` (a JSON list) in decreasing `bytes_per_second` (default: the job temporary directory).
 The Stage 1 `jobs` request may declare `scratch_tiers`; the planner seals them into the launch environment with a
 writable identity mount each, never into the payload, so placement changes no shard digest. The launch refuses a
-tier under `/mnt/shared` or without a positive `max_bytes`.
+tier without a positive `max_bytes`, or whose path or resolved path overlaps `/mnt/shared`, the Tessera pins, the
+checkout or a read-only mount.
 A directory keeps 10 % of its file system free and holds at most its declared `max_bytes`; an `rdma` tier must declare
 it. Disk tiers use `ExactCotangentScratch`, which accepts a local disk, and for a tier declared `rdma: true` only an NFS
 mount with `proto=rdma`, such as a RAM disk exported by another host. Never declare a ZFS export as a scratch tier.

@@ -321,7 +321,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
 def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check):
     """Stage 1's teacher: the head resident and one decoder layer installed at a time (no R1 limit).
 
-    Returns ``(model, profile, source_files, install, release, attest, window)``; ``scope`` owns the stream.
+    Returns ``(model, profile, source_files, install, release, attest, window, inflight)``; ``scope`` owns the stream.
     """
     from .streaming_model import streamed_source_model
     hooks = []
@@ -528,8 +528,8 @@ def _stage1(spec, base, output, device, lifetime):
         print(f"[stage1] {monotonic() - start:.3f}s {message}", flush=True)
 
     guard = campaign_capture_guard(device)
-    progress("load teacher")
-    model, profile, source_files, install, release, attest, window = streamed_teacher(
+    progress(f"device {capability(device)}, load teacher")
+    model, profile, source_files, install, release, attest, window, inflight = streamed_teacher(
         plan, spec, base, output, lifetime, device=device, resource_check=guard.check)
     progress("teacher head ready")
     window_device, window_host = window
@@ -643,13 +643,16 @@ def _stage1(spec, base, output, device, lifetime):
                 def taps(sequence, observe, dense_at=dense_at, stacks_at=stacks_at):
                     return projection_taps(dense_at, [(module, groups, partial(_stage1_route_at, traces[at], sequence))
                                                       for module, groups, at in stacks_at], observe)
-                reserve_allocation(guard.check, "Stage 1 layer recompute", device_bytes=recompute[layer])
-                layer_spaces = {key: item for key, item in spaces.items() if layer_of[key[0]] == layer}
+                # The next layer's prefetch is not in the guard's reading until it lands: charge it to every wave.
+                pending = inflight()
+                reserve_allocation(guard.check, "Stage 1 layer recompute", device_bytes=recompute[layer] + pending)
+                layer_spaces = {key: item._replace(decode=item.decode + pending, score=item.score + pending)
+                                for key, item in spaces.items() if layer_of[key[0]] == layer}
                 waves = stage1_waves(layer_spaces, guard) if layer_spaces else [[]]
                 counts_at, propagate = None, True
                 while waves:
-                    if layer_spaces and not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces):
-                        waves = stage1_waves({key: spaces[key] for wave in waves for key in wave}, guard)
+                    if layer_spaces and not reserve_stage1_wave(guard.reservation_probe(), waves[0], layer_spaces):
+                        waves = stage1_waves({key: layer_spaces[key] for wave in waves for key in wave}, guard)
                     wave = waves.pop(0)
                     windows = sweep.windows(layer, taps, expected=dense_at.keys(), propagate=propagate)
                     propagate = False
@@ -657,7 +660,7 @@ def _stage1(spec, base, output, device, lifetime):
                         for _ in windows:
                             pass
                         continue
-                    reserve_stage1_wave(guard.check, wave, spaces)
+                    reserve_stage1_wave(guard.check, wave, layer_spaces)
                     renders, formats_by_shard = {}, defaultdict(list)
                     progress(f"layer {layer}: decode {len(wave)} shard-format pairs")
                     for i, fmt in wave:

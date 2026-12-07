@@ -399,6 +399,8 @@ class ExactCotangentScratch:
         self._written = set()
         self._sealed = set()
         self._bounce_lock = threading.Lock()
+        # Serializes leaving O_DIRECT; each call reads ``_direct`` once and keeps that snapshot.
+        self._mode_lock = threading.Lock()
         self._readers = threading.Condition()
         self._reading = 0
         self.tensor_bytes = 0
@@ -464,25 +466,28 @@ class ExactCotangentScratch:
         import fcntl
         if error.errno != errno.EINVAL:
             raise error
-        fd = self._file.fileno()
-        fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~os.O_DIRECT)
-        self._direct = None
+        with self._mode_lock:
+            if self._direct is not None:
+                fd = self._file.fileno()
+                fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~os.O_DIRECT)
+                self._direct = None
 
     def _drop_pages(self, fd=None):
         os.posix_fadvise(self._file.fileno() if fd is None else fd, 0, 0,
                          os.POSIX_FADV_DONTNEED)
 
-    def _on_grid(self, tensor):
-        return self._direct is None or tensor.data_ptr() % self._direct[0] == 0
+    def _on_grid(self, tensor, direct=None):
+        direct = self._direct if direct is None else direct
+        return direct is None or tensor.data_ptr() % direct[0] == 0
 
-    def _device_buffer(self, tensor, size):
+    def _device_buffer(self, tensor, size, direct):
         """A view the device may fill or drain: the tensor's own bytes when
         its address is on the memory grid, else the reused bounce buffer.
 
         The caller holds ``_bounce_lock`` whenever the tensor is off the
         grid: the bounce buffer is one buffer for every thread."""
         import mmap
-        if tensor.data_ptr() % self._direct[0] == 0:
+        if tensor.data_ptr() % direct[0] == 0:
             return memoryview(tensor.view(torch.uint8).reshape(-1).numpy()), False
         if self._bounce is None:
             # Page-aligned, which is on any memory grid a device reports.
@@ -498,8 +503,8 @@ class ExactCotangentScratch:
         import mmap
 
         _offset, size, shape, dtype = self._slots[key]
-        block = mmap.PAGESIZE if self._direct is None else max(
-            int(self._direct[0]), 1)
+        direct = self._direct
+        block = mmap.PAGESIZE if direct is None else max(int(direct[0]), 1)
         return _aligned_buffer(size, block, False).view(dtype).view(shape)
 
     def seal(self, keys):
@@ -516,11 +521,11 @@ class ExactCotangentScratch:
                 f"cotangent scratch cannot seal a slot it does not hold: {missing[0]!r}")
         self._sealed.update(keys)
 
-    def _direct_io(self, call, view, offset, size, what, fd):
+    def _direct_io(self, call, view, offset, size, what, fd, direct):
         done = 0
         while done < size:
             moved = call(fd, [view[done:]], offset + done)
-            if moved <= 0 or moved % self._direct[1]:
+            if moved <= 0 or moved % direct[1]:
                 # A resumed direct call would start off the grid.
                 raise RuntimeError(f"cotangent scratch short direct {what}")
             done += moved
@@ -572,17 +577,18 @@ class ExactCotangentScratch:
         if (out.device.type != 'cpu' or out.dtype != dtype
                 or tuple(out.shape) != shape or not out.is_contiguous()):
             raise ValueError("cotangent scratch read target differs from its slot")
-        if self._direct is not None:
-            on_grid = self._on_grid(out)
+        direct = self._direct
+        if direct is not None:
+            on_grid = self._on_grid(out, direct)
             if not on_grid and not bounce:
                 raise RuntimeError(
                     "cotangent scratch read target is off the direct-I/O grid and "
                     "the caller refused the shared bounce buffer")
             try:
                 with (nullcontext() if on_grid else self._bounce_lock):
-                    view, bounced = self._device_buffer(out, size)
+                    view, bounced = self._device_buffer(out, size, direct)
                     try:
-                        self._direct_io(os.preadv, view, offset, size, "read", fd)
+                        self._direct_io(os.preadv, view, offset, size, "read", fd, direct)
                         if bounced:
                             target = memoryview(out.view(torch.uint8).reshape(-1).numpy())
                             try:
@@ -621,10 +627,11 @@ class ExactCotangentScratch:
         self._written.discard(key)
         # At most one slot-sized compaction, as in the exact-entry writer.
         compact = tensor.detach().contiguous()
-        if self._direct is not None:
+        direct = self._direct
+        if direct is not None:
             try:
-                with (nullcontext() if self._on_grid(compact) else self._bounce_lock):
-                    view, bounced = self._device_buffer(compact, size)
+                with (nullcontext() if self._on_grid(compact, direct) else self._bounce_lock):
+                    view, bounced = self._device_buffer(compact, size, direct)
                     try:
                         if bounced:
                             source = memoryview(compact.view(torch.uint8).reshape(-1).numpy())
@@ -633,7 +640,7 @@ class ExactCotangentScratch:
                             finally:
                                 source.release()
                         self._direct_io(os.pwritev, view, offset, size, "write",
-                                        self._file.fileno())
+                                        self._file.fileno(), direct)
                         self._written.add(key)
                     finally:
                         view.release()

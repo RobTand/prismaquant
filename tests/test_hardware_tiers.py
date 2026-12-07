@@ -151,3 +151,29 @@ def test_a_refused_tier_falls_through_and_einval_on_data_calls_leaves_o_direct(t
         value = torch.arange(1024, dtype=torch.float32) / 3
         plane[0, 0] = value
         assert refused and plane.store._direct is None and torch.equal(plane[0, 0], value)
+
+
+def test_an_unreadable_tier_falls_through_and_a_sibling_fallback_keeps_each_call_whole(tmp_path, monkeypatch):
+    import errno
+    from prismaquant.perturbed_x_cache import ExactCotangentScratch
+
+    nvme = tmp_path / "nvme"
+    nvme.mkdir()
+    tiers = scratch_tiers(Capability("cuda", True, 0),
+                          [dict(path=str(tmp_path / "unmounted"), bytes_per_second=9 * GB),
+                           dict(path=str(nvme), bytes_per_second=1 * GB)],
+                          admits_device=lambda n: False, admits_host=None)
+    monkeypatch.setattr(perturbed_x_cache, "_direct_io_alignment", lambda fd: (512, 512))
+    with ExitStack() as scope:
+        plane = planes(tiers, scope)("cotangent", (1024,), torch.float32, [(0, 0)])
+        store = plane.store
+        assert store._direct is not None
+        # A sibling worker leaves O_DIRECT while this call is between its mode check and its buffer.
+        buffer = ExactCotangentScratch._device_buffer
+        def sibling_falls_back(self, tensor, size, direct):
+            self._buffered(OSError(errno.EINVAL, "sibling"))
+            return buffer(self, tensor, size, direct)
+        monkeypatch.setattr(ExactCotangentScratch, "_device_buffer", sibling_falls_back)
+        value = torch.arange(1024, dtype=torch.float32) + 0.5
+        plane[0, 0] = value
+        assert store._direct is None and torch.equal(plane[0, 0], value)

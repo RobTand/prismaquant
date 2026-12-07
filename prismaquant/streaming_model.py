@@ -2183,7 +2183,7 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
                           replica_binding=None):
     """The source model with its head resident and one decoder layer installed at a time.
 
-    Yields ``(model, install, release, attest, window)``. The guard admits the
+    Yields ``(model, install, release, attest, window, inflight)``. The guard admits the
     head and two layers, never the whole body. ``install(layer, ahead)`` admits
     and installs ``layer`` through the source cache, then admits and prefetches
     ``ahead`` (or nothing): the caller names the next layer, so no other read is
@@ -2191,7 +2191,8 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
     bytes of two layers and their largest decode transients: a caller that admits
     work before a layer is installed adds them. ``attest()`` refuses when a source
     file changed since the model opened, and returns the initialization contract
-    once a walk has installed every layer.
+    once a walk has installed every layer. ``inflight()`` is the device bytes of a
+    prefetch not yet delivered: the guard's reading does not hold them yet.
     """
     from .file_identity import file_stat_signature
 
@@ -2203,7 +2204,15 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
             demand.admit(resource_check, torch.device(device), demand.final_bytes[str(layer)], label,
                          windows=(str(layer),))
 
+        ahead_of = []
+
+        def inflight():
+            with context._inflight_lock:
+                future = context._inflight.get(ahead_of[0]) if ahead_of else None
+            return demand.final_bytes[str(ahead_of[0])] if future is not None and not future.done() else 0
+
         def install(layer, ahead=None):
+            ahead_of[:] = [ahead] if ahead is not None else []
             admit(layer, f"streamed_source:before_layer:{layer}")
             context.schedule_prefetch(layer)
             context.install(layer, require_prefetched=True, prefetch_following=False,
@@ -2225,4 +2234,4 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
         cpu, device_bytes = demand._window_transients(layers)
         window = sum(sorted((demand.final_bytes[layer] for layer in layers), reverse=True)[:2]) + device_bytes, cpu
         context.model.requires_grad_(False)
-        yield context.model, install, context.unload, attest, window
+        yield context.model, install, context.unload, attest, window, inflight

@@ -76,7 +76,7 @@ def verify_boundary(model, ids):
     import torch
     last = len(_layers(model)) - 1
 
-    def record(shift):
+    def record(moved):
         calls = []
 
         def replace(i, *args, **kwargs):
@@ -84,7 +84,8 @@ def verify_boundary(model, ids):
             calls.append(_arguments(args, kwargs))
             if i == last:
                 raise _Stop
-            return hidden + shift
+            # A sign flip, or one for a zero, changes every element in any dtype; hidden + 1 can round back in BF16.
+            return torch.where(hidden == 0, torch.ones_like(hidden), -hidden) if moved else hidden
         try:
             _run(model, ids, replace)
         except _Stop:
@@ -98,7 +99,7 @@ def verify_boundary(model, ids):
             return type(a) is type(b) and len(a) == len(b) and all(map(same, a, b))
         return a == b
 
-    for (args, kwargs), (moved, moved_kw) in zip(record(0), record(1), strict=True):
+    for (args, kwargs), (moved, moved_kw) in zip(record(False), record(True), strict=True):
         if not (kwargs.keys() == moved_kw.keys() and same(args, moved) and all(same(kwargs[k], moved_kw[k]) for k in kwargs)):
             raise ValueError("a decoder layer receives a value that an earlier layer computes")
 
@@ -284,3 +285,4 @@ class LayerMajor:
             del captured, outputs, pulled, below, grads, g, out, inputs, h0, h, call, draws
             incoming = None
             yield window
+            del window  # the consumer's drop then frees it before the next forward
