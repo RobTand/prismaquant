@@ -62,6 +62,14 @@ def gb_bytes(value):
 
 
 def encode_choices(indices, width):
+    import os
+
+    if os.environ.get("PQ_CATALOG_RS") is not None:
+        from .catalog_rs import rs_encode_choices
+
+        encoded = rs_encode_choices(indices, width)
+        if encoded is not None:
+            return encoded
     size = (len(indices) * width + 7) // 8
     packed = sum(index << (i * width) for i, index in enumerate(indices))
     return b2a_base64(packed.to_bytes(size, "little"), newline=False).decode("ascii")
@@ -103,6 +111,8 @@ def verify_revision_trees(output, *, spec=None):
         require(required <= files.keys(), f"missing required files in revision {name}")
     require({p.name for p in output.iterdir()} == revisions.keys() | {UPLOAD_PLAN}, "revision roster differs")
     digests = {}
+    unique_inodes = {}
+    verified_paths = []
     for name, files in revisions.items():
         require(flat_filename(name), "invalid revision name")
         root = output / name
@@ -118,9 +128,22 @@ def verify_revision_trees(output, *, spec=None):
             record = files[filename]
             require(S_ISREG(stat.st_mode) and stat.st_size == record["bytes"], f"file identity differs for {path}")
             inode = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-            if inode not in digests:
-                digests[inode] = file_sha256hex(path)
-            require(digests[inode] == record["sha256"], f"file identity differs for {path}")
+            if inode not in unique_inodes:
+                unique_inodes[inode] = str(path)
+            verified_paths.append((path, inode, record["sha256"]))
+    import os
+
+    if os.environ.get("PQ_CATALOG_RS") is not None and unique_inodes:
+        from .catalog_rs import rs_hash_files_parallel
+
+        inode_keys = list(unique_inodes)
+        hashed = rs_hash_files_parallel([unique_inodes[k] for k in inode_keys])
+        if hashed is not None:
+            digests.update(zip(inode_keys, hashed, strict=True))
+    for path, inode, expected_sha in verified_paths:
+        if inode not in digests:
+            digests[inode] = file_sha256hex(path)
+        require(digests[inode] == expected_sha, f"file identity differs for {path}")
     _verify_catalog_revisions(output, revisions, spec)
     return revisions
 
@@ -342,14 +365,24 @@ class CheckpointCatalog:
         row = bisect_right(self.resident[edition], cap - extra) - 1
         require(row >= 0, f"{edition} requires at least {self.resident[edition][0] + extra} resident bytes")
         resident, loss, indices = self.table["frontiers"][edition][row]
-        packed = int.from_bytes(a2b_base64(indices, strict_mode=True), "little")
-        mask = (1 << self.choice_width) - 1
-        require(packed >> (self.choice_width * len(self.menus)) == 0, "unused frontier choice bits are set")
+        import os
+
+        decoded_choices = None
+        if os.environ.get("PQ_CATALOG_RS") is not None:
+            from .catalog_rs import rs_decode_choices
+
+            decoded_choices = rs_decode_choices(indices, len(self.menus), self.choice_width)
+        if decoded_choices is None:
+            packed = int.from_bytes(a2b_base64(indices, strict_mode=True), "little")
+            mask = (1 << self.choice_width) - 1
+            require(packed >> (self.choice_width * len(self.menus)) == 0, "unused frontier choice bits are set")
+            decoded_choices = []
+            for _ in self.menus:
+                decoded_choices.append(packed & mask)
+                packed >>= self.choice_width
         formats, shards, wire, assigned_loss = [], [], 0, 0
         allowed = self.allowed[edition]
-        for menu in self.menus:
-            choice = packed & mask
-            packed >>= self.choice_width
+        for menu, choice in zip(self.menus, decoded_choices, strict=True):
             require(choice < len(menu), "frontier references a missing format")
             fmt_index, shard, nbytes, _, ticks = menu[choice]
             fmt = self.formats[fmt_index]

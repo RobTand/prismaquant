@@ -48,6 +48,31 @@ def strict_json_loads(
     ``json.JSONDecodeError`` (a ``ValueError``) and undecodable bytes raise
     ``UnicodeDecodeError``; the caller wraps both in its own refusal.
     """
+    if isinstance(text, (bytes, str)):
+        import os
+
+        if os.environ.get("PQ_CATALOG_RS") is not None:
+            from .catalog_rs import (
+                DuplicateJsonKeyError,
+                NonFiniteJsonError,
+                rs_strict_json_validate_and_hash,
+            )
+
+            raw = text if isinstance(text, bytes) else text.encode("utf-8")
+            try:
+                validated = rs_strict_json_validate_and_hash(
+                    raw, reject_constants=constant is not None,
+                )
+            except DuplicateJsonKeyError as exc:
+                raise duplicate(exc.key) from None
+            except NonFiniteJsonError as exc:
+                if constant is not None:
+                    raise constant(exc.constant) from None
+            except ValueError:
+                validated = None
+            if validated is not None:
+                return json.loads(text)
+
     if constant is None:
         return json.loads(text, object_pairs_hook=unique_json_object(duplicate))
 

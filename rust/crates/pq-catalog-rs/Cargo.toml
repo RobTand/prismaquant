@@ -1,0 +1,41 @@
+[package]
+name = "pq-catalog-rs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Canonical strict JSON digest/validator and CheckpointCatalog engine for PrismaQuant"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22.1"
+hex = "0.4.3"
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["arbitrary_precision", "raw_value"] }
+sha2 = "0.10.9"
+simdutf8 = "0.1.5"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+overflow-checks = true
+
+# Self-contained: this crate is its own workspace root.
+[workspace]
