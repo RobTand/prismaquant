@@ -90,7 +90,9 @@ def grouped_mm(a, b, *, offs, rows=None, scale=None, config=None):
         raise ValueError("grouped_mm takes int32 offs and same-dtype CUDA operands (CPU only under TRITON_INTERPRET)")
     out_rows = a.shape[0] if rows is None else rows.numel()
     c = torch.zeros(out_rows, b.shape[2], device=a.device, dtype=a.dtype)
-    config = config or Config()
+    # FP32 tiles take twice the bytes: the swept BF16 schedule needs 112 KiB of shared memory there, over
+    # GB10's 99 KiB (f6zxn7xGShd), so FP32 halves the K step.
+    config = config or (Config(bk=32) if a.dtype == torch.float32 else Config())
     group, row, end, capacity = _tiles(offs, out_rows, config.bm)
     _grouped_kernel[(capacity, triton.cdiv(b.shape[2], config.bn))](
         a, b, c, group, row, end, c if rows is None else rows, c if scale is None else scale, b.shape[2],
