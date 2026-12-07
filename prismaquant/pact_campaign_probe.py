@@ -221,18 +221,16 @@ class SpillTier(NamedTuple):
     """One place a replay window may live, in the caller's priority order.
 
     ``root=None`` is pinned host memory, a tier only beside a discrete GPU: on unified
-    memory a host copy frees nothing. A directory keeps ``reserve`` bytes of its file
-    system free. ``local=False`` admits a root the caller declared outside local disk
-    (tmpfs, NFS-RDMA), which writes with direct I/O where the file takes it.
+    memory a host copy frees nothing. A directory is local disk and keeps ``reserve``
+    bytes of its file system free.
     """
     root: str | None
     max_bytes: int | None = None
     reserve: int = 64 << 30
-    local: bool = True
 
 
 def stage1_spill_tiers(device):
-    """Pinned host memory beside a discrete GPU, then each ``PRISMAQUANT_SPILL_ROOTS`` root (job scratch by default)."""
+    """Pinned host memory beside a discrete GPU, then each local ``PRISMAQUANT_SPILL_ROOTS`` root (job scratch by default)."""
     import os
     import tempfile
     import torch
@@ -243,7 +241,7 @@ def stage1_spill_tiers(device):
     if target.type == "cuda" and not _use_host_available_for_uma(target) and (info := _host_memory_info()):
         tiers.append(SpillTier(None, info[0] // 2))
     declared = [root for root in os.environ.get("PRISMAQUANT_SPILL_ROOTS", "").split(os.pathsep) if root]
-    return tiers + ([SpillTier(root, local=False) for root in declared] or [SpillTier(tempfile.gettempdir())])
+    return tiers + [SpillTier(root) for root in declared or [tempfile.gettempdir()]]
 
 
 def _window_layout(window):
@@ -334,7 +332,7 @@ class _B2Replay:
             if tier.root is None:
                 return True
             record = dict(name="cotangent-0-0", dtype="torch.uint8", shape=(size,), tensor_bytes=size)
-            return ExactCotangentScratch([record], directory=tier.root, max_bytes=size, local_only=tier.local)
+            return ExactCotangentScratch([record], directory=tier.root, max_bytes=size)
         return None
 
     def room(self):

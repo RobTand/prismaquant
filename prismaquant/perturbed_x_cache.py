@@ -382,7 +382,7 @@ class ExactCotangentScratch:
             raise ValueError("cotangent scratch requires local disk (NFS/tmpfs/overlay refused)")
         return resolved
 
-    def __init__(self, records, *, directory, max_bytes, max_tensor_bytes=None, local_only=True):
+    def __init__(self, records, *, directory, max_bytes, max_tensor_bytes=None):
         import tempfile
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("cotangent scratch requires a positive byte ceiling")
@@ -422,9 +422,7 @@ class ExactCotangentScratch:
             self.max_slot_bytes = max(self.max_slot_bytes, size)
         if not self._slots or self.tensor_bytes > max_bytes:
             raise RuntimeError("cotangent scratch exceeds its sealed disk byte ceiling")
-        # ``local_only=False`` is a spill root its caller declared (a tmpfs or
-        # NFS-RDMA tier): direct I/O where the file takes it, else synced pages.
-        root = self._require_local_disk(directory) if local_only else Path(directory).resolve(strict=True)
+        root = self._require_local_disk(directory)
         self._file = tempfile.TemporaryFile(prefix='pq-cotangent-', dir=root)
         self._direct = None
         self._bounce = None

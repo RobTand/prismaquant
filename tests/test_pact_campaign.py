@@ -4981,7 +4981,7 @@ def test_b2_replay_writes_direct_or_synced_buffered_pages(tmp_path, monkeypatch,
     from prismaquant import perturbed_x_cache
     from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
 
-    if not direct:  # tmpfs and some NFS mounts refuse O_DIRECT: the file keeps synced, dropped pages.
+    if not direct:  # A file system without O_DIRECT keeps synced, dropped pages.
         monkeypatch.setattr(perturbed_x_cache, "_direct_io_alignment", Mock(side_effect=OSError(22, "EINVAL")))
     synced = Mock(wraps=os.fdatasync)
     dropped = Mock(wraps=os.posix_fadvise)
@@ -4991,7 +4991,7 @@ def test_b2_replay_writes_direct_or_synced_buffered_pages(tmp_path, monkeypatch,
     weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
     window = [(("w",), torch.randn(1, 5, 8, generator=gen), (weight,), torch.randn(3, 5, 4, generator=gen))]
     guard = SimpleNamespace(check=lambda *a, **kw: True)
-    with _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0, local=False)]) as replay:
+    with _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0)]) as replay:
         replay.write(window)
         replay.finish()
         (_, _, store), = replay.windows
@@ -5015,9 +5015,9 @@ def test_stage1_spill_tiers_follow_memory_topology_and_declared_roots(tmp_path, 
     host = [] if unified else [SpillTier(None, 20 << 30)]
     assert stage1_spill_tiers("cuda") == host + [SpillTier(str(tmp_path))]
     assert stage1_spill_tiers("cpu") == [SpillTier(str(tmp_path))]
-    fast, slow = tmp_path / "rdma-ramdisk", tmp_path / "nvme1"
+    fast, slow = tmp_path / "nvme0", tmp_path / "nvme1"
     monkeypatch.setenv("PRISMAQUANT_SPILL_ROOTS", os.pathsep.join([str(fast), str(slow)]))
-    assert stage1_spill_tiers("cuda") == host + [SpillTier(str(fast), local=False), SpillTier(str(slow), local=False)]
+    assert stage1_spill_tiers("cuda") == host + [SpillTier(str(fast)), SpillTier(str(slow))]
 
 
 def test_b2_replay_keeps_host_tier_windows_in_pinned_memory_without_files(tmp_path):
