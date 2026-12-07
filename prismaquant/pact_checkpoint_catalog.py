@@ -137,12 +137,19 @@ def verify_revision_trees(output, *, spec=None):
         from .catalog_rs import rs_hash_files_parallel
 
         inode_keys = list(unique_inodes)
-        hashed = rs_hash_files_parallel([unique_inodes[k] for k in inode_keys])
+        entries = [(unique_inodes[k], k[0], k[1], k[2]) for k in inode_keys]
+        hashed = rs_hash_files_parallel(entries)
         if hashed is not None:
             digests.update(zip(inode_keys, hashed, strict=True))
     for path, inode, expected_sha in verified_paths:
         if inode not in digests:
             digests[inode] = file_sha256hex(path)
+        else:
+            st = path.lstat()
+            require(
+                S_ISREG(st.st_mode) and (st.st_dev, st.st_ino, st.st_size) == inode[:3],
+                f"file identity differs for {path}",
+            )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
     _verify_catalog_revisions(output, revisions, spec)
     return revisions

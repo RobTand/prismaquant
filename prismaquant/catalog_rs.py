@@ -19,7 +19,7 @@ import threading
 
 LIB_ENV = "PQ_CATALOG_RS"
 SHA_ENV = "PQ_CATALOG_RS_SHA256"
-ABI_VERSION = 1
+ABI_VERSION = 2
 
 _F_ADD_SEALS, _SEALS = 1033, 0x1 | 0x2 | 0x4 | 0x8
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -31,7 +31,7 @@ _SIGNATURES = {
     "canonical_encode_and_hash": [_P, _S, _U8, _U8, _P, _P, _S, _P, _P, _S, _P],
     "encode_choices": [_P, _S, _U32, _P, _S, _P],
     "decode_choices": [_P, _S, _S, _U32, _P],
-    "hash_files_parallel": [_P, _S, _S, _P, _P, _S, _P],
+    "hash_files_parallel": [_P, _S, _S, _P, _P, _P, _P, _P, _S, _P],
 }
 
 _ERR_INVALID_UTF8 = 2
@@ -45,6 +45,7 @@ _ERR_INDEX_OUT_OF_RANGE = 9
 _ERR_INVALID_BASE64 = 10
 _ERR_UNUSED_BITS = 11
 _ERR_IO = 12
+_ERR_IDENTITY_MISMATCH = 13
 
 _loaded: dict[tuple[str, str], ctypes.CDLL | CatalogRsError] = {}
 _load_lock = threading.Lock()
@@ -140,11 +141,13 @@ def _open_library(path: str, pin: str) -> ctypes.CDLL | CatalogRsError:
     try:
         lib.pqcat_abi_version.restype = ctypes.c_uint32
         if lib.pqcat_abi_version() != ABI_VERSION:
+            os.close(fd)
             return CatalogRsError("pq-catalog-rs ABI version differs")
         for name, argtypes in _SIGNATURES.items():
             fn = getattr(lib, f"pqcat_{name}")
             fn.restype, fn.argtypes = ctypes.c_int32, argtypes
     except AttributeError as exc:
+        os.close(fd)
         return CatalogRsError(f"pq-catalog-rs lacks a symbol: {exc}")
     return lib
 
@@ -168,11 +171,16 @@ def catalog_rs_engine() -> ctypes.CDLL | None:
     return lib
 
 
+def _exact_bytes(data: bytes | bytearray | memoryview) -> bytes:
+    """Coerce bytes subclasses / buffer views to exact ``bytes`` before FFI."""
+    return data if type(data) is bytes else bytes(data)
+
+
 def rs_bytes_sha256hex(data: bytes | bytearray | memoryview) -> str | None:
     lib = catalog_rs_engine()
     if lib is None:
         return None
-    raw = bytes(data) if not isinstance(data, bytes) else data
+    raw = _exact_bytes(data)
     out = ctypes.create_string_buffer(64)
     rc = lib.pqcat_bytes_sha256_hex(raw, len(raw), out)
     if rc != 0:
@@ -197,6 +205,7 @@ def rs_strict_json_validate_and_hash(raw: bytes, *, reject_constants: bool = Tru
     lib = catalog_rs_engine()
     if lib is None:
         return None
+    raw = _exact_bytes(raw)
     out_hex = ctypes.create_string_buffer(64)
     err_buf = ctypes.create_string_buffer(256)
     err_len = ctypes.c_size_t(0)
@@ -215,6 +224,7 @@ def rs_canonical_encode_and_hash(
     lib = catalog_rs_engine()
     if lib is None:
         return None
+    raw = _exact_bytes(raw)
     out_hex = ctypes.create_string_buffer(64)
     out_cap = max(len(raw) * 2, 256)
     out_buf = ctypes.create_string_buffer(out_cap)
@@ -243,12 +253,15 @@ def rs_encode_choices(indices: Sequence[int], width: int) -> str | None:
     lib = catalog_rs_engine()
     if lib is None:
         return None
-    if not (1 <= width <= 16):
-        return None
-    try:
-        arr = array("I", indices)
-    except (OverflowError, TypeError):
-        return None
+    if type(width) is not int or not (1 <= width <= 16):
+        raise ValueError("invalid frontier choice width")
+    max_val = 1 << width
+    items = []
+    for idx in indices:
+        if not isinstance(idx, int) or isinstance(idx, bool) or not (0 <= idx < max_val):
+            raise ValueError("invalid frontier choice index")
+        items.append(idx)
+    arr = array("I", items)
     n = len(arr)
     byte_len = (n * width + 7) // 8
     b64_cap = max(4 * ((byte_len + 2) // 3), 4)
@@ -271,9 +284,9 @@ def rs_decode_choices(b64: str, count: int, width: int) -> list[int] | None:
     lib = catalog_rs_engine()
     if lib is None:
         return None
-    if not (1 <= width <= 16):
-        return None
-    raw_b64 = b64.encode("ascii")
+    if type(width) is not int or not (1 <= width <= 16):
+        raise ValueError("invalid frontier choice width")
+    raw_b64 = _exact_bytes(b64.encode("ascii"))
     out = array("I", [0]) * count
     addr = out.buffer_info()[0] if count else 0
     rc = lib.pqcat_decode_choices(raw_b64, len(raw_b64), count, width, addr)
@@ -288,20 +301,30 @@ def rs_decode_choices(b64: str, count: int, width: int) -> list[int] | None:
     return list(out)
 
 
-def rs_hash_files_parallel(paths: Sequence[str]) -> list[str] | None:
+def rs_hash_files_parallel(entries: Sequence[tuple[str, int, int, int]]) -> list[str] | None:
+    """Hash ``(path, st_dev, st_ino, st_size)`` entries in parallel with O_NOFOLLOW + fstat."""
     lib = catalog_rs_engine()
     if lib is None:
         return None
-    if not paths:
+    if not entries:
         return []
+    paths = [e[0] for e in entries]
+    devs = array("Q", (e[1] for e in entries))
+    inos = array("Q", (e[2] for e in entries))
+    sizes = array("Q", (e[3] for e in entries))
     joined = "\0".join(paths).encode("utf-8")
-    count = len(paths)
+    count = len(entries)
     out_hex = ctypes.create_string_buffer(count * 64)
     err_buf = ctypes.create_string_buffer(512)
     err_len = ctypes.c_size_t(0)
     rc = lib.pqcat_hash_files_parallel(
-        joined, len(joined), count, out_hex, err_buf, len(err_buf), ctypes.byref(err_len),
+        joined, len(joined), count,
+        devs.buffer_info()[0], inos.buffer_info()[0], sizes.buffer_info()[0],
+        out_hex, err_buf, len(err_buf), ctypes.byref(err_len),
     )
+    if rc == _ERR_IDENTITY_MISMATCH:
+        msg = err_buf.raw[: err_len.value].decode("utf-8", errors="replace")
+        raise ValueError(f"file identity differs for {msg}")
     if rc == _ERR_IO:
         msg = err_buf.raw[: err_len.value].decode("utf-8", errors="replace")
         raise OSError(msg)

@@ -1,13 +1,25 @@
 #![forbid(unsafe_code)]
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _, alphabet,
+    engine::{GeneralPurpose, GeneralPurposeConfig},
+};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use thiserror::Error;
 
 const FILE_BLOCK_BYTES: usize = 8 << 20;
+
+/// Match Python `binascii.a2b_base64(..., strict_mode=True)` which accepts nonzero
+/// trailing padding bits (e.g. `AB==` for a 1-byte payload).
+const B64_PYTHON_STRICT: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CatalogError {
@@ -19,6 +31,8 @@ pub enum CatalogError {
     InvalidBase64,
     #[error("unused frontier choice bits are set")]
     UnusedBitsSet,
+    #[error("file identity differs for {0}")]
+    IdentityMismatch(String),
     #[error("I/O error for {path}: {message}")]
     Io { path: String, message: String },
 }
@@ -60,7 +74,7 @@ pub fn encode_choices(indices: &[u32], width: u32) -> Result<String, CatalogErro
         }
     }
 
-    Ok(STANDARD.encode(&buf))
+    Ok(B64_PYTHON_STRICT.encode(&buf))
 }
 
 /// Strictly base64-decode and unpack `count` bit-packed `width`-bit choices (little-endian).
@@ -69,7 +83,7 @@ pub fn decode_choices(b64: &str, count: usize, width: u32) -> Result<Vec<u32>, C
     if width == 0 || width > 16 {
         return Err(CatalogError::InvalidWidth);
     }
-    let raw = STANDARD
+    let raw = B64_PYTHON_STRICT
         .decode(b64.as_bytes())
         .map_err(|_| CatalogError::InvalidBase64)?;
     let total_bits = count
@@ -116,14 +130,36 @@ pub fn bytes_sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Stream-hash a single file in 8 MiB chunks.
-pub fn file_sha256(path: &str) -> Result<[u8; 32], CatalogError> {
-    let mut file = File::open(path).map_err(|e| CatalogError::Io {
+/// Stream-hash a single regular file opened with `O_NOFOLLOW`, verifying its open fd's
+/// `(dev, ino, size)` matches the caller's stat record before and during hashing.
+pub fn file_sha256_checked(
+    path: &str,
+    expected_dev: u64,
+    expected_ino: u64,
+    expected_size: u64,
+) -> Result<[u8; 32], CatalogError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts.open(path).map_err(|e| CatalogError::Io {
         path: path.to_string(),
         message: e.to_string(),
     })?;
+    let meta = file.metadata().map_err(|e| CatalogError::Io {
+        path: path.to_string(),
+        message: e.to_string(),
+    })?;
+    if !meta.file_type().is_file() || meta.len() != expected_size {
+        return Err(CatalogError::IdentityMismatch(path.to_string()));
+    }
+    #[cfg(unix)]
+    if meta.dev() != expected_dev || meta.ino() != expected_ino {
+        return Err(CatalogError::IdentityMismatch(path.to_string()));
+    }
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; FILE_BLOCK_BYTES];
+    let mut total: u64 = 0;
     loop {
         let n = file.read(&mut buf).map_err(|e| CatalogError::Io {
             path: path.to_string(),
@@ -132,9 +168,13 @@ pub fn file_sha256(path: &str) -> Result<[u8; 32], CatalogError> {
         if n == 0 {
             break;
         }
+        total = total.saturating_add(n as u64);
         if let Some(slice) = buf.get(..n) {
             hasher.update(slice);
         }
+    }
+    if total != expected_size {
+        return Err(CatalogError::IdentityMismatch(path.to_string()));
     }
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
@@ -142,9 +182,15 @@ pub fn file_sha256(path: &str) -> Result<[u8; 32], CatalogError> {
     Ok(out)
 }
 
-/// Hash multiple files in parallel using Rayon.
-pub fn hash_files_parallel(paths: &[String]) -> Result<Vec<[u8; 32]>, CatalogError> {
-    paths.par_iter().map(|p| file_sha256(p)).collect()
+/// Hash multiple files in parallel using Rayon, verifying each open fd against its
+/// expected `(dev, ino, size)` with `O_NOFOLLOW`.
+pub fn hash_files_parallel_checked(
+    entries: &[(String, u64, u64, u64)],
+) -> Result<Vec<[u8; 32]>, CatalogError> {
+    entries
+        .par_iter()
+        .map(|(p, dev, ino, size)| file_sha256_checked(p, *dev, *ino, *size))
+        .collect()
 }
 
 #[cfg(test)]
@@ -167,6 +213,13 @@ mod tests {
     }
 
     #[test]
+    fn accepts_nonzero_base64_padding_bits_like_python() {
+        // "AB==" decodes to b"\x00" in Python a2b_base64(..., strict_mode=True)
+        let decoded = decode_choices("AB==", 1, 1);
+        assert_eq!(decoded, Ok(vec![0]));
+    }
+
+    #[test]
     fn parallel_file_hashing_matches_bytes() {
         let dir = tempfile::tempdir().ok();
         assert!(dir.is_some());
@@ -175,17 +228,35 @@ mod tests {
             let p2 = d.path().join("b.bin");
             let _ = std::fs::write(&p1, b"hello world");
             let _ = std::fs::write(&p2, b"prismaquant catalog");
-            let paths = vec![
-                p1.to_string_lossy().into_owned(),
-                p2.to_string_lossy().into_owned(),
-            ];
-            let hashes = hash_files_parallel(&paths).unwrap_or_default();
-            assert_eq!(hashes.len(), 2);
-            assert_eq!(hashes.first().copied(), Some(bytes_sha256(b"hello world")));
-            assert_eq!(
-                hashes.get(1).copied(),
-                Some(bytes_sha256(b"prismaquant catalog"))
-            );
+            let m1 = std::fs::metadata(&p1).ok();
+            let m2 = std::fs::metadata(&p2).ok();
+            if let (Some(m1), Some(m2)) = (m1, m2) {
+                #[cfg(unix)]
+                let entries = vec![
+                    (
+                        p1.to_string_lossy().into_owned(),
+                        m1.dev(),
+                        m1.ino(),
+                        m1.len(),
+                    ),
+                    (
+                        p2.to_string_lossy().into_owned(),
+                        m2.dev(),
+                        m2.ino(),
+                        m2.len(),
+                    ),
+                ];
+                #[cfg(unix)]
+                {
+                    let hashes = hash_files_parallel_checked(&entries).unwrap_or_default();
+                    assert_eq!(hashes.len(), 2);
+                    assert_eq!(hashes.first().copied(), Some(bytes_sha256(b"hello world")));
+                    assert_eq!(
+                        hashes.get(1).copied(),
+                        Some(bytes_sha256(b"prismaquant catalog"))
+                    );
+                }
+            }
         }
     }
 }

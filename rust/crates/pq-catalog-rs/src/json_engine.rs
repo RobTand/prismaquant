@@ -79,6 +79,9 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| JsonError::Syntax("truncated \\u escape".to_string()))?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err(JsonError::Syntax("invalid hex in \\u escape".to_string()));
+        }
         let s = std::str::from_utf8(slice)
             .map_err(|_| JsonError::Syntax("invalid \\u escape".to_string()))?;
         let val = u16::from_str_radix(s, 16)
@@ -588,7 +591,7 @@ fn write_escaped_str(s: &str, ensure_ascii: bool, out: &mut Vec<u8>) {
                 let esc = format!("\\u{:04x}", c as u32);
                 out.extend_from_slice(esc.as_bytes());
             }
-            c if ensure_ascii && !c.is_ascii() => {
+            c if ensure_ascii && ((c as u32) >= 0x7F) => {
                 let code = c as u32;
                 if code <= 0xFFFF {
                     let esc = format!("\\u{:04x}", code);

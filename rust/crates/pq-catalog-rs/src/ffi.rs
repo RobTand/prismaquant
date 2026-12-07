@@ -5,13 +5,13 @@
 #![allow(unsafe_code)]
 
 use crate::catalog::{
-    CatalogError, bytes_sha256, decode_choices, encode_choices, hash_files_parallel,
+    CatalogError, bytes_sha256, decode_choices, encode_choices, hash_files_parallel_checked,
 };
 use crate::json_engine::{JsonError, canonical_encode_and_hash, strict_json_validate_and_hash};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 // Status codes
 const OK: i32 = 0;
@@ -27,6 +27,7 @@ const ERR_INDEX_OUT_OF_RANGE: i32 = 9;
 const ERR_INVALID_BASE64: i32 = 10;
 const ERR_UNUSED_BITS: i32 = 11;
 const ERR_IO: i32 = 12;
+const ERR_IDENTITY_MISMATCH: i32 = 13;
 const ERR_PANIC: i32 = 99;
 
 #[unsafe(no_mangle)]
@@ -90,6 +91,11 @@ fn map_catalog_err(
         CatalogError::IndexOutOfRange => ERR_INDEX_OUT_OF_RANGE,
         CatalogError::InvalidBase64 => ERR_INVALID_BASE64,
         CatalogError::UnusedBitsSet => ERR_UNUSED_BITS,
+        CatalogError::IdentityMismatch(path) => {
+            // SAFETY: forwarded from FFI caller.
+            unsafe { write_msg(&path, err_buf, err_cap, err_len) };
+            ERR_IDENTITY_MISMATCH
+        }
         CatalogError::Io { path, message } => {
             let full = format!("{path}: {message}");
             // SAFETY: forwarded from FFI caller.
@@ -305,16 +311,21 @@ pub unsafe extern "C" fn pqcat_decode_choices(
     })
 }
 
-/// Hash `count` NUL-separated UTF-8 file paths in `paths_buf[..paths_len]` in parallel using Rayon.
+/// Hash `count` NUL-separated UTF-8 file paths in `paths_buf[..paths_len]` in parallel using Rayon,
+/// opening each with `O_NOFOLLOW` and verifying its open fd matches `(devs[i], inos[i], sizes[i])`.
 /// Writes `count * 64` lowercase ASCII hex bytes into `out_hex`.
 ///
 /// # Safety
-/// `paths_buf` readable for `paths_len` bytes; `out_hex` writable for `count * 64` bytes.
+/// `paths_buf` readable for `paths_len` bytes; `devs`, `inos`, `sizes` readable for `count` u64s;
+/// `out_hex` writable for `count * 64` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pqcat_hash_files_parallel(
     paths_buf: *const u8,
     paths_len: usize,
     count: usize,
+    devs: *const u64,
+    inos: *const u64,
+    sizes: *const u64,
     out_hex: *mut u8,
     err_buf: *mut u8,
     err_cap: usize,
@@ -324,11 +335,19 @@ pub unsafe extern "C" fn pqcat_hash_files_parallel(
         if count == 0 {
             return OK;
         }
-        if paths_buf.is_null() || out_hex.is_null() {
+        if paths_buf.is_null()
+            || devs.is_null()
+            || inos.is_null()
+            || sizes.is_null()
+            || out_hex.is_null()
+        {
             return ERR_ARGS;
         }
         // SAFETY: validated above.
         let raw = unsafe { slice::from_raw_parts(paths_buf, paths_len) };
+        let dev_slice = unsafe { slice::from_raw_parts(devs, count) };
+        let ino_slice = unsafe { slice::from_raw_parts(inos, count) };
+        let size_slice = unsafe { slice::from_raw_parts(sizes, count) };
         let Ok(text) = std::str::from_utf8(raw) else {
             return ERR_INVALID_UTF8;
         };
@@ -336,7 +355,14 @@ pub unsafe extern "C" fn pqcat_hash_files_parallel(
         if paths.len() != count {
             return ERR_ARGS;
         }
-        match hash_files_parallel(&paths) {
+        let entries: Vec<(String, u64, u64, u64)> = paths
+            .into_iter()
+            .zip(dev_slice.iter().copied())
+            .zip(ino_slice.iter().copied())
+            .zip(size_slice.iter().copied())
+            .map(|(((p, d), i), s)| (p, d, i, s))
+            .collect();
+        match hash_files_parallel_checked(&entries) {
             Ok(digests) => {
                 // SAFETY: caller guarantees `count * 64` writable bytes.
                 let dst = unsafe { slice::from_raw_parts_mut(out_hex, count * 64) };
