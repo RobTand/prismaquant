@@ -5,7 +5,7 @@ from typing import NamedTuple
 
 from .memory_management import reserve_allocation
 from .pact_campaign_io import wire_roles
-from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
+from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, STAGE1_WIRE_READ_AHEAD
 
 
 class Stage1Space(NamedTuple):
@@ -23,10 +23,11 @@ class Stage1Space(NamedTuple):
 
 def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack=True):
     """Charge source hashing and one producer role decode at a time."""
-    host = decode = score = 0
+    host = decode = score = wires = 0
     for name, w in weights.items():
         host = max(host, w.nbytes * (1 if w.is_contiguous() else 2) if cuda else 0)
         parts = wire_roles(records[name])
+        wires += sum(part["blob_bytes"] for part in parts)
         for part in parts:
             identity = part["identity"]
             rows = identity.get("dense_slice", {}).get("source_rows", w.shape[0])
@@ -54,6 +55,7 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
         if graph_bytes:
             tile = min(w.numel(), max(w.shape[1], STAGE1_TILE_ELEMENTS))
             score = max(score, graph_bytes + 32 * tile)
+    host += min(STAGE1_WIRE_READ_AHEAD, wires)  # Verified wires waiting for the decode.
     if cuda:
         host += sigma_bytes
     else:

@@ -26522,6 +26522,7 @@ Before decoding, it checks the largest layer recompute against the guard.
 For each layer it plans the waves of that layer's shard-format pairs against the CPU cap, device envelope and physical host floor.
 It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.
 Each later wave of a layer recomputes the layer from its kept input and writes no cotangents.
+The wire decode reads and hashes the pinned wires on the I/O engine ahead of the serial GPU decode, in catalog order.
 After each wave, it returns retired CUDA allocations to the host. Before each decode wave, it reads the guard again.
 If a wave exceeds the current budget, it replans the remaining shard-format pairs of that layer.
 The scoring budget of a layer includes its saved activations, tapped outputs and their cotangents, the probe cotangents

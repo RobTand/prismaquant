@@ -833,6 +833,11 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     assert campaign_json((view / idx).read_bytes()) == dict(metadata=dict(total_size=28),
         weight_map=dict(weight="mixed.safetensors",ngram="rows.safetensors"))
     assert Path(campaign_json((view / "mounts.json").read_bytes())[shard.name]["source"]).samefile(shard)
+    rows = shard.read_bytes()
+    shard.write_bytes(rows[:-1] + bytes([rows[-1] ^ 1]))
+    with pytest.raises(ValueError, match="shared shard digest differs"):
+        arm_view(view_spec, tmp_path, tmp_path/"tampered")
+    shard.write_bytes(rows)
     block = dict(module="weight", members=["weight"], candidate_formats=[[BF + "_R1024", BF + "_R1024"]])
     topo = write(tmp_path, "topology.json", codec.encoded({"blocks": [block]}))
     job_plan = write(tmp_path, "job-plan.json", codec.encoded(plan | dict(
@@ -2135,6 +2140,25 @@ def test_export_binding_checks_every_shard(tmp_path, case, put):
         bind_export(tmp_path, plan, dict(binding, files=files))
 
 
+@pytest.mark.parametrize("tampered", range(4))
+def test_parallel_export_binding_refuses_a_flipped_byte_in_any_shard(tmp_path, monkeypatch, put, tampered):
+    monkeypatch.setenv("PRISMAQUANT_SOURCE_HASH_THREADS", "4")
+    shards = [tmp_path/f"model-{i}.safetensors" for i in range(4)]
+    for i, shard in enumerate(shards):
+        save_file({f"w{i}": torch.full((64,), float(i))}, shard)
+    tensors = {f"w{i}": shard.name for i, shard in enumerate(shards)}
+    binding = dict(tensors=tensors, files={s.name: file_sha256hex(s) for s in shards},
+                   config_sha256=put("config.json", {})["sha256"],
+                   index_sha256=put("model.safetensors.index.json", {"weight_map": tensors})["sha256"])
+    plan = dict(tensor_parallel=1, shared_files={})
+    bind_export(tmp_path, plan, binding)
+    data = bytearray(shards[tampered].read_bytes())
+    data[-1] ^= 1
+    shards[tampered].write_bytes(data)
+    with pytest.raises(ValueError, match="served body"):
+        bind_export(tmp_path, plan, binding)
+
+
 def test_stage4_plan_precedes_model_load(tmp_path):
     from prismaquant.pact_campaign_gold import stage4_scope
     scope = receipt_fixture(tmp_path)["scope"]
@@ -2479,7 +2503,7 @@ def test_native_loader_scopes_unplanned_replica_on_failure(tmp_path, monkeypatch
                         lambda dev, *a, **kw: real_guard(dev, *a, cgroup_root=cgroup, membership=membership, **kw))
     monkeypatch.setenv("PRISMAQUANT_NGRAM_DIR", "/unplanned-replica")
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
-    monkeypatch.setattr(producer, "campaign_source", lambda *args: {"files":{}})
+    monkeypatch.setattr(producer, "campaign_source", lambda *args, receipt: {"files":{}})
     class LoadStopped(Exception):
         pass
     def observe(*args, **kwargs):
@@ -4919,3 +4943,76 @@ def test_multiprobe_b2_scoring_stays_within_wave_tile_budget():
     tiny_dw = (tiny_r.float() - tiny_w.float()).bfloat16().float()
     tiny_expected = torch.stack([((tiny_g[p].float().T @ tiny_x) * tiny_dw).sum() for p in range(16)])
     assert torch.allclose(tiny_scored["fmt"], tiny_expected, rtol=1e-4, atol=1e-4)
+
+
+
+def test_campaign_source_reload_binds_again_without_a_second_receipt(tmp_path, monkeypatch, put):
+    import tessera.serving_parts
+    import tessera.source_digest_cache
+    from prismaquant.pact_campaign_wire import campaign_source
+
+    plan = dict(model=str(tmp_path), config_sha256="c" * 64, index_sha256="i" * 64)
+    files = {"model.safetensors": "a" * 64}
+    spec = dict(source_digest_cache=str(tmp_path / "digests"), source_files=put("files.json", files))
+    identity = dict(files=files, config_sha256=plan["config_sha256"],
+                    auxiliary_sha256={"model.safetensors.index.json": plan["index_sha256"]})
+    seen = Mock(side_effect=lambda *a, **kw: identity)
+    monkeypatch.setattr(tessera.serving_parts, "source_identity", seen)
+    monkeypatch.setattr(tessera.source_digest_cache, "SourceDigestCache",
+                        lambda *a, **kw: SimpleNamespace(receipt=lambda: {"hits": 1}))
+    out = tmp_path / "out"
+    assert campaign_source(plan, spec, tmp_path, out) == identity
+    assert campaign_source(plan, spec, tmp_path, out, receipt=False) == identity
+    assert seen.call_count == 2 and [p.name for p in out.iterdir()] == ["source_digest_receipt.json"]
+    # A tensor changed after the first load changes the identity, and the reload refuses.
+    identity = dict(identity, files={"model.safetensors": "b" * 64})
+    with pytest.raises(ValueError, match="original body source identity differs"):
+        campaign_source(plan, spec, tmp_path, out, receipt=False)
+
+
+@pytest.mark.parametrize("read_ahead", [256 << 20, 1])
+def test_scored_wires_reads_ahead_and_refuses_tampered_or_foreign_wires(tmp_path, monkeypatch, read_ahead):
+    import tessera.tensor_digest
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.digests import bytes_sha256hex
+
+    # A wire larger than the look-ahead (the Qwen4 head's 636 MB BF16 wire) is read when the decode asks.
+    monkeypatch.setattr(wire, "STAGE1_WIRE_READ_AHEAD", read_ahead)
+
+    monkeypatch.setattr(tessera.tensor_digest, "tensor_identity", lambda t: f"id-{t.shape[0]}-{t.float().sum().item()}")
+    monkeypatch.setattr(wire, "_decode_role", lambda raw, weight, recipe: torch.frombuffer(
+        bytearray(raw), dtype=torch.bfloat16).view(weight.shape).clone())
+    weights = {"a": torch.arange(8, dtype=torch.bfloat16).view(2, 4), "b": torch.ones(4, 4, dtype=torch.bfloat16)}
+    catalog = {}
+    for fmt, scale in (("f1", 2), ("f2", 3)):
+        rendered = {name: w * scale for name, w in weights.items()}
+        records = {}
+        for name, w in weights.items():
+            parts = [rendered[name]] if name == "a" else list(rendered[name].split(2))
+            roles = []
+            for k, part in enumerate(parts):
+                raw = part.contiguous().view(torch.uint8).numpy().tobytes()
+                (tmp_path / f"{fmt}-{name}-{k}").write_bytes(raw)
+                source = w if len(parts) == 1 else w.narrow(0, 2 * k, 2)
+                identity = dict(source=tessera.tensor_digest.tensor_identity(source), recipe={})
+                if len(parts) > 1:
+                    identity["dense_slice"] = dict(source_rows=2, row_offset=2 * k, padding_rows=0, tensor="b.weight")
+                digest = bytes_sha256hex(raw)
+                roles.append(dict(file=f"{fmt}-{name}-{k}", blob_sha256=digest, source_wire_sha256=digest,
+                                  blob_bytes=len(raw), identity=identity))
+            records[name] = roles[0] if len(roles) == 1 else roles
+        catalog[fmt] = records
+    keys = {"a": "a.weight", "b": "b.weight"}
+    renders, cells = wire.scored_wires(weights, ["f1", "f2"], tmp_path, deepcopy(catalog), keys, {})
+    for fmt, scale in (("f1", 2), ("f2", 3)):
+        for name, w in weights.items():
+            assert torch.equal(renders[name, fmt], w * scale)
+            digests = [r["blob_sha256"] for r in wire.wire_roles(catalog[fmt][name])]
+            assert cells[name][fmt] == dict(shape=list(w.shape), wire_sha256=role_digest(digests))
+    foreign = deepcopy(catalog)
+    foreign["f2"]["b"][1]["identity"]["source"] = "id-of-another-tensor"
+    with pytest.raises(ValueError, match="wire differs from native source"):
+        wire.scored_wires(weights, ["f2"], tmp_path, foreign, keys, {})
+    (tmp_path / "f2-b-1").write_bytes(b"\0" * catalog["f2"]["b"][1]["blob_bytes"])
+    with pytest.raises(RuntimeError, match="checksum changed"):
+        wire.scored_wires(weights, ["f2"], tmp_path, deepcopy(catalog), keys, {})
