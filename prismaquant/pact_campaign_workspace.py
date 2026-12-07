@@ -62,7 +62,7 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
     return Stage1Space(sum(w.nbytes for w in weights.values()), host, decode, score)
 
 
-def stage1_waves(spaces, guard):
+def stage1_waves(spaces, guard, *, single=False):
     """Try one wave first. Find the fewest bins if the full roster exceeds a limit."""
     fits = guard.reservation_probe()
     total = sum(item.renders for item in spaces.values())
@@ -88,6 +88,8 @@ def stage1_waves(spaces, guard):
         deadline = min(max_payload, capacity(item.host) - item.decode)
         score_limit = capacity(0) - item.score
         if item.renders > min(deadline, score_limit):
+            if single:
+                return []
             item.check(guard.check)  # Publish the live guard's indivisible refusal.
             return stage1_waves(spaces, guard)  # A reclaimer made room. Read it again.
         groups[item.renders, deadline, score_limit].append(key)
@@ -118,6 +120,8 @@ def stage1_waves(spaces, guard):
     bins = greedy()
     if len(bins) == 1:
         return bins
+    if single:
+        return []
     for count in range(max(2, (total + max_payload - 1) // max_payload), len(bins)):
         trial = [[] for _ in range(count)]
         loads = [(0, max_payload)] * count
