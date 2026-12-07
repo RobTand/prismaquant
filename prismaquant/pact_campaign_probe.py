@@ -1,5 +1,5 @@
 """Price native teacher projections against the exact Tessera wires they export."""
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from contextlib import ExitStack, contextmanager
 from functools import cache, partial
 from pathlib import Path
@@ -146,9 +146,17 @@ def _b2_pullbacks(logits, outputs, draws, probes, stream, names):
         yield tuple(g.clone() for g in buffers)
 
 
-def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=False):
-    import torch
+_SavedLogits = namedtuple("_SavedLogits", "tensor probes seed row tokens")
+
+
+def _b2_draws(logits, probes, seed, row, tokens):
     from .kl_fisher import fisher_probe_scalars
+    return fisher_probe_scalars(logits, seeds=range(seed, seed + probes), token_scope="all",
+                                distribution="rademacher", global_row_offset=row, token_count_override=tokens)
+
+
+def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=False, defer_logits=False):
+    import torch
 
     stream = torch.cuda.Stream(device=fit_ids.device) if graph_replay else None
     captured = []
@@ -162,9 +170,10 @@ def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=Fal
         require(len(names) == len(set(names)) and dense.keys() <= set(names), "incomplete or repeated dense taps")
         if not captured:
             return []
-        sampling = dict(token_scope="all", distribution="rademacher", global_row_offset=sequence,
-                        token_count_override=fit_ids.numel())
-        draws = fisher_probe_scalars(logits, seeds=range(seed, seed + probes), **sampling)
+        if defer_logits and stream is None and len(captured) == 1 and captured[0][0] is logits:
+            _, group, x, weights = captured[0]
+            return [(group, x.detach(), weights, _SavedLogits(logits.detach(), probes, seed, sequence, fit_ids.numel()))]
+        draws = _b2_draws(logits, probes, seed, sequence, fit_ids.numel())
         outputs = [out for out, *_ in captured]
         gradients = [[] for _ in outputs]
         for grads in _b2_pullbacks(logits, outputs, draws, probes, stream, names):
@@ -206,11 +215,15 @@ class _B2Replay:
         from .perturbed_x_cache import ExactCotangentScratch
 
         layouts, by_dtype = {}, defaultdict(list)
-        for t in dict.fromkeys(t for _, x, _, g in window for t in (x, g)):
-            parts = by_dtype[t.dtype]
-            layouts[t] = t.dtype, len(parts)
-            parts.append(t)
-        taps = [(names, layouts[x], layouts[g]) for names, x, _, g in window]
+        def layout(t):
+            if t not in layouts:
+                parts = by_dtype[t.dtype]
+                layouts[t] = t.dtype, len(parts)
+                parts.append(t)
+            return layouts[t]
+
+        taps = [(names, layout(x), g._replace(tensor=layout(g.tensor)) if isinstance(g, _SavedLogits) else layout(g))
+                for names, x, _, g in window]
         planes = {}
         for dtype, parts in by_dtype.items():
             size = sum(t.nbytes for t in parts)
@@ -237,7 +250,16 @@ class _B2Replay:
             del host
             for i, (part, shape) in enumerate(zip(flat.split([s.numel() for s in shapes]), shapes, strict=True)):
                 tensors[dtype, i] = part.view(shape)
-        return [(names, tensors[x], tuple(self.weights[n] for n in names), tensors[g]) for names, x, g in taps]
+        def gradient(ref):
+            if not isinstance(ref, _SavedLogits):
+                return tensors[ref]
+            import torch
+            logits = tensors[ref.tensor].detach().requires_grad_()
+            draws = _b2_draws(logits, ref.probes, ref.seed, ref.row, ref.tokens)
+            grads = _b2_pullbacks(logits, [logits], draws, ref.probes, None, ["logits"])
+            return torch.stack([g for g, in grads]).reshape(ref.probes, -1, logits.shape[-1])
+
+        return [(names, tensors[x], tuple(self.weights[n] for n in names), gradient(g)) for names, x, g in taps]
 
     def __iter__(self):
         return (self._read(taps, planes) for taps, planes in self.windows)
@@ -637,8 +659,9 @@ def stage1(spec, base, output, *, device="cuda"):
             spaces = {k: s._replace(score=s.score + extra) for k, s in spaces.items()}
             graph += extra
 
-    def teacher_windows():
-        return _b2_windows(model, fit, dense, packed, spec["k_probes"], spec["seed_base"], graph_replay=graph_replay)
+    def teacher_windows(*, defer_logits=False):
+        return _b2_windows(model, fit, dense, packed, spec["k_probes"], spec["seed_base"],
+                           graph_replay=graph_replay, defer_logits=defer_logits)
     waves = stage1_waves(spaces, guard, single=True) if spaces else []
     result, seen = {}, None
     replay = None
@@ -648,7 +671,7 @@ def stage1(spec, base, output, *, device="cuda"):
             replay = _B2Replay(scope, {k: w for weights in weights_by_shard for k, w in weights.items()}, guard, fit.device)
             progress(f"capture {len(fit)} sequences, backward graph={graph_replay}")
             spill_seconds = 0.
-            for i, window in enumerate(teacher_windows(), 1):
+            for i, window in enumerate(teacher_windows(defer_logits=True), 1):
                 spilling = monotonic()
                 replay.write(window)
                 spill_seconds += monotonic() - spilling

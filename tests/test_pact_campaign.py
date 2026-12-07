@@ -2,7 +2,7 @@ import os
 import struct
 import subprocess
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -2607,6 +2607,32 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     assert values == pytest.approx(reference, rel=1e-5) and counts == {"p": 1}
     assert [call.args[1].name for call in calls.call_args_list] == [formats[i] for i in (1, 3, 4)]
     assert Counter(matmuls) == {3: 12, 2: 4}  # One W and three distinct A products per tile.
+
+
+@pytest.mark.parametrize("head_is_logits", [False, True])
+def test_b2_replays_exact_output_head_draws_from_one_logit_row(tmp_path, monkeypatch, head_is_logits):
+    import tempfile
+    from prismaquant.pact_campaign_probe import _B2Replay, _b2_windows
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5919)
+        head = torch.nn.Linear(3, 5, bias=False).requires_grad_(False)
+    ids = torch.tensor([[0, 1], [2, 0]])
+    def teacher(input_ids, **_):
+        logits = head(torch.nn.functional.one_hot(input_ids, 3).float())
+        return SimpleNamespace(logits=logits if head_is_logits else logits * 2)
+
+    args = (teacher, ids, {"head": head}, [], 4, 7000)
+    expected = list(_b2_windows(*args))
+    with ExitStack() as scope:
+        replay = _B2Replay(scope, {"head": head.weight}, SimpleNamespace(check=lambda *a, **kw: True), "cpu")
+        for window in _b2_windows(*args, defer_logits=True):
+            replay.write(window)
+        size = sum(store.tensor_bytes for _, planes in replay.windows for store, _ in planes.values())
+        assert size == ids.numel() * (3 + (5 if head_is_logits else 4 * 5)) * 4
+        for [(names, x, _, g)], [(_, original_x, _, original_g)] in zip(replay, expected, strict=True):
+            assert names == ("head",) and torch.equal(x, original_x) and torch.equal(g, original_g)
 
 
 def test_b2_replay_owns_its_logit_seed(monkeypatch):
