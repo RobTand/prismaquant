@@ -833,6 +833,11 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     assert campaign_json((view / idx).read_bytes()) == dict(metadata=dict(total_size=28),
         weight_map=dict(weight="mixed.safetensors",ngram="rows.safetensors"))
     assert Path(campaign_json((view / "mounts.json").read_bytes())[shard.name]["source"]).samefile(shard)
+    rows = shard.read_bytes()
+    shard.write_bytes(rows[:-1] + bytes([rows[-1] ^ 1]))
+    with pytest.raises(ValueError, match="shared shard digest differs"):
+        arm_view(view_spec, tmp_path, tmp_path/"tampered")
+    shard.write_bytes(rows)
     block = dict(module="weight", members=["weight"], candidate_formats=[[BF + "_R1024", BF + "_R1024"]])
     topo = write(tmp_path, "topology.json", codec.encoded({"blocks": [block]}))
     job_plan = write(tmp_path, "job-plan.json", codec.encoded(plan | dict(
@@ -2133,6 +2138,25 @@ def test_export_binding_checks_every_shard(tmp_path, case, put):
         bind_export(tmp_path, plan, binding)
     if case == "unbound-shard":
         bind_export(tmp_path, plan, dict(binding, files=files))
+
+
+@pytest.mark.parametrize("tampered", range(4))
+def test_parallel_export_binding_refuses_a_flipped_byte_in_any_shard(tmp_path, monkeypatch, put, tampered):
+    monkeypatch.setenv("PRISMAQUANT_SOURCE_HASH_THREADS", "4")
+    shards = [tmp_path/f"model-{i}.safetensors" for i in range(4)]
+    for i, shard in enumerate(shards):
+        save_file({f"w{i}": torch.full((64,), float(i))}, shard)
+    tensors = {f"w{i}": shard.name for i, shard in enumerate(shards)}
+    binding = dict(tensors=tensors, files={s.name: file_sha256hex(s) for s in shards},
+                   config_sha256=put("config.json", {})["sha256"],
+                   index_sha256=put("model.safetensors.index.json", {"weight_map": tensors})["sha256"])
+    plan = dict(tensor_parallel=1, shared_files={})
+    bind_export(tmp_path, plan, binding)
+    data = bytearray(shards[tampered].read_bytes())
+    data[-1] ^= 1
+    shards[tampered].write_bytes(data)
+    with pytest.raises(ValueError, match="served body"):
+        bind_export(tmp_path, plan, binding)
 
 
 def test_stage4_plan_precedes_model_load(tmp_path):

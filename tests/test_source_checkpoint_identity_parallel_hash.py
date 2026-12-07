@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from prismaquant import streamed_model_identity as model_identity
+from prismaquant.digests import file_sha256hex
 
 _SHARDS = 6
 
@@ -140,3 +141,37 @@ def test_thread_override_and_default(monkeypatch):
     assert model_identity.source_identity_hash_threads() == 1
     monkeypatch.delenv("PRISMAQUANT_SOURCE_HASH_THREADS")
     assert model_identity.source_identity_hash_threads() == len(os.sched_getaffinity(0))
+
+
+def test_sha256_files_equals_serial_digests_in_input_order(tmp_path, monkeypatch):
+    _, paths = _write_checkpoint(tmp_path, stride=5 * 1024 * 1024)
+    paths = paths[::-1]
+    serial = [file_sha256hex(path) for path in paths]
+    for threads in (1, 4):
+        monkeypatch.setenv("PRISMAQUANT_SOURCE_HASH_THREADS", str(threads))
+        assert model_identity.sha256_files(paths) == serial
+
+
+def test_sha256_files_workers_follow_cpu_affinity(tmp_path, monkeypatch):
+    _, paths = _write_checkpoint(tmp_path)
+    monkeypatch.delenv("PRISMAQUANT_SOURCE_HASH_THREADS", raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1})
+    barrier = threading.Barrier(2, timeout=30)
+    workers = set()
+    real = model_identity._file_sha256
+
+    def gated(path):
+        workers.add(threading.current_thread().name)
+        barrier.wait()
+        return real(path)
+
+    monkeypatch.setattr(model_identity, "_file_sha256", gated)
+    assert model_identity.sha256_files(paths) == [file_sha256hex(path) for path in paths]
+    assert len(workers) == 2
+
+
+def test_sha256_files_refuses_a_missing_file(tmp_path):
+    _, paths = _write_checkpoint(tmp_path)
+    paths[2].unlink()
+    with pytest.raises(FileNotFoundError):
+        model_identity.sha256_files(paths)

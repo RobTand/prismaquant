@@ -162,6 +162,15 @@ def _hash_one_source_shard(path: Path, fingerprint: dict[str, object]) -> str:
     return digest
 
 
+def sha256_files(paths) -> list[str]:
+    """Whole-file SHA-256 of each path in input order, on the source-shard pool.
+
+    Each file must keep its stat fingerprint while it is read; the first
+    failure in input order is the one raised.
+    """
+    return _hash_source_shards([(Path(p), _streamed_identity_stat_fingerprint(Path(p))) for p in paths])
+
+
 def _hash_source_shards(
     work: list[tuple[Path, dict[str, object]]],
 ) -> list[str]:

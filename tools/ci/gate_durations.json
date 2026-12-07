@@ -1,6 +1,6 @@
 {
   "schema": "prismaquant.gate_durations.v2",
-  "source": "Bazel amd64 post-merge record invocations 2cf52843-de52-490b-9e17-529fba2c21f4, 30f18765-05ce-4ca4-92e1-93b429d391af, 90ed84fb-4c06-436d-9f50-b7483e6d34f8, df3cabbf-f790-44f3-b7e8-fe069e8b9790. Sum executor seconds across test shards. Keep the largest total for each file. Use BuildBuddy amd64 invocation 85546924-9e01-4058-8b4f-9682a6c40045 for the unsharded quality prefill dry run. Use BuildBuddy amd64 invocation 887d0a2d-57bf-46df-9531-00229ce4b4a7 for tests/test_pact_campaign.py.",
+  "source": "Bazel amd64 post-merge record invocations 2cf52843-de52-490b-9e17-529fba2c21f4, 30f18765-05ce-4ca4-92e1-93b429d391af, 90ed84fb-4c06-436d-9f50-b7483e6d34f8, df3cabbf-f790-44f3-b7e8-fe069e8b9790. Sum executor seconds across test shards. Keep the largest total for each file. Use BuildBuddy amd64 invocation 85546924-9e01-4058-8b4f-9682a6c40045 for the unsharded quality prefill dry run. Use BuildBuddy amd64 invocation 887d0a2d-57bf-46df-9531-00229ce4b4a7 for tests/test_pact_campaign.py. Use BuildBuddy amd64 invocation 9841068d-7a54-415d-9a8b-739bfd0ab319 for tests/test_pact_checkpoint_catalog.py.",
   "hosted_runs": [
     41285636094,
     41290209398
@@ -668,6 +668,7 @@
     "tests/test_packed_static_rows_r9_audit.py": 22.7,
     "tests/test_pact_allocator_replay.py": 23.2,
     "tests/test_pact_campaign.py": 421.7,
+    "tests/test_pact_checkpoint_catalog.py": 229.7,
     "tests/test_pact_constrained.py": 34.9,
     "tests/test_pact_frontier_intervals.py": 23.3,
     "tests/test_pact_frontier_profile_adapter.py": 16.7,
