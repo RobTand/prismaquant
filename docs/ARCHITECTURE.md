@@ -26506,6 +26506,8 @@ The reverse sweep starts at the output head: it draws the Fisher probe cotangent
 It then recomputes one layer at a time, last to first, from its kept input. One backward per probe and sequence gives
 the cotangents of that layer's taps and of its input. The worker scores the taps at once and writes no taps to scratch.
 The layer input cotangents replace the ones above them in a second plane, so each layer reads one plane and writes the other.
+Plane writes and the next sequence's reads run on the IO engine pool while the layer computes: each plane has one
+write in flight, and a read of a slot first waits for that slot's write.
 After the forward sweep, the source initialization audit must be complete.
 Each recompute checks the native route IDs and weights against its fit row.
 `hardware_tiers.planes` puts the two cotangent planes first, then the layer inputs, on the fastest tier that admits them:
@@ -26523,7 +26525,7 @@ Each later wave of a layer recomputes the layer from its kept input and writes n
 After each wave, it returns retired CUDA allocations to the host. Before each decode wave, it reads the guard again.
 If a wave exceeds the current budget, it replans the remaining shard-format pairs of that layer.
 The scoring budget of a layer includes its saved activations, tapped outputs and their cotangents, the probe cotangents
-of its input and output rows, and Fisher buffers at the head.
+of its input and output rows with one read ahead and one write behind, and Fisher buffers at the head.
 Stage 1 scores large projections in output-row tiles. It sums the weight and activation terms separately in FP32 and adds them before squaring.
 Probes share each rendered weight delta. Projections with the same input, quantizer and effective static maximum share an activation delta.
 BF16 activations skip that product. [Qwen4 Stage 1 timing, parity, and energy measurements](measurements/2026-12-07-qwen4-stage1-b2-gb10.md)

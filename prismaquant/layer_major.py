@@ -73,6 +73,46 @@ def probe_draws(logits, probes, seed, row, tokens):
                                 distribution="rademacher", global_row_offset=row, token_count_override=tokens)
 
 
+class _Overlap:
+    """Plane reads ahead and writes behind on the IO engine while the layer computes.
+
+    Each plane has one write in flight and each slot at most one read ahead: one
+    sequence of I/O hides behind one sequence of compute. A read of a slot first
+    waits, on this thread, for that slot's write.
+    """
+
+    def __init__(self, device):
+        self.device, self.writes, self.reads = device, {}, {}
+
+    def put(self, plane, key, tensor):
+        from .io_engine import ENGINE
+        self.reads.pop((id(plane), key), None)
+        if last := self.writes.pop(id(plane), None):
+            last[1].result()
+        self.writes[id(plane)] = key, ENGINE.submit(plane.__setitem__, key, tensor)
+
+    def _settle(self, plane, key):
+        if self.writes.get(id(plane), (None,))[0] == key:
+            self.writes.pop(id(plane))[1].result()
+
+    def ahead(self, plane, key):
+        from .io_engine import ENGINE
+        self._settle(plane, key)
+        self.reads[id(plane), key] = ENGINE.submit(plane.__getitem__, key)
+
+    def get(self, plane, key):
+        if read := self.reads.pop((id(plane), key), None):
+            return read.result().to(self.device)
+        self._settle(plane, key)
+        return plane[key].to(self.device)
+
+    def drain(self):
+        for _, write in self.writes.values():
+            write.result()
+        self.writes.clear()
+        self.reads.clear()
+
+
 class LayerMajor:
     """Layer inputs and probe cotangents for one exact reverse sweep.
 
@@ -87,17 +127,16 @@ class LayerMajor:
         self.install, self.release = install or (lambda _: None), release or (lambda _: None)
         h0, _ = layer_call(model, fit[0], 0)
         rows = range(len(fit))
+        self.io = _Overlap(fit.device)
         # The hot cotangent planes take the fastest tier first.
         self.grads = place("cotangent", (probes, *h0.shape), h0.dtype, [(p, s) for p in (0, 1) for s in rows])
-        slots = sorted({self._slot(layer) for layer in range(self.count + 1)})
+        # Layer 0 takes its input from the model's own embedding, which is cheaper than a plane.
+        slots = sorted({self._slot(layer) for layer in range(1, self.count + 1)})
         self.hidden = place("boundary", tuple(h0.shape), h0.dtype, [(i, s) for i in slots for s in rows])
 
     def _slot(self, layer):
         # Inputs below the first scored layer roll through two slots.
         return layer - self.first + 2 if layer >= self.first else layer % 2
-
-    def _read(self, plane, key):
-        return plane[key].to(self.fit.device)
 
     def forward(self):
         """Run each layer once over every sequence. Keep inputs from the first scored layer on."""
@@ -108,23 +147,26 @@ class LayerMajor:
                 with torch.no_grad():
                     for s, ids in enumerate(self.fit):
                         h0, (args, kwargs) = layer_call(self.model, ids, layer)
-                        if layer == 0 and self.first == 0:
-                            self.hidden[self._slot(0), s] = h0
-                        h = h0 if layer == 0 else self._read(self.hidden, (self._slot(layer), s))
+                        h = h0 if layer == 0 else self.io.get(self.hidden, (self._slot(layer), s))
+                        if layer and s + 1 < len(self.fit):
+                            self.io.ahead(self.hidden, (self._slot(layer), s + 1))
                         out = self.layers[layer](h, *args, **kwargs)
                         require(isinstance(out, torch.Tensor) and out.shape == h.shape and out.dtype == h.dtype,
                                 "a decoder layer output differs from its input boundary")
-                        self.hidden[self._slot(layer + 1), s] = out
+                        self.io.put(self.hidden, (self._slot(layer + 1), s), out)
             finally:
                 self.release(layer)
+        self.io.drain()
 
     def reverse(self):
         """The output head, then each layer from the last down to the first scored one."""
         yield self.count
+        self.io.drain()
         for layer in range(self.count - 1, self.first - 1, -1):
             self.install(layer)
             try:
                 yield layer
+                self.io.drain()
             finally:
                 self.release(layer)
 
@@ -137,8 +179,15 @@ class LayerMajor:
         import torch
         head = layer == self.count
         for s, ids in enumerate(self.fit):
-            h = self._read(self.hidden, (self._slot(layer), s)).detach().requires_grad_(True)
-            call = None if head else layer_call(self.model, ids, layer)[1]
+            h0, call = (None, None) if head else layer_call(self.model, ids, layer)
+            h = (h0 if layer == 0 else self.io.get(self.hidden, (self._slot(layer), s))).detach().requires_grad_(True)
+            if not head:
+                incoming = self.io.get(self.grads, ((layer + 1) % 2, s))
+            if s + 1 < len(self.fit):
+                if layer:
+                    self.io.ahead(self.hidden, (self._slot(layer), s + 1))
+                if not head:
+                    self.io.ahead(self.grads, ((layer + 1) % 2, s + 1))
             captured = []
 
             def observe(names, x, weights, out):
@@ -148,9 +197,9 @@ class LayerMajor:
                 out = tail_logits(self.model, ids, h) if head else self.layers[layer](h, *call[0], **call[1])
             names = [name for _, group, _, _ in captured for name in group]
             require(len(names) == len(set(names)) and expected <= set(names), "incomplete or repeated taps")
-            incoming = ([torch.autograd.grad(d, out, retain_graph=True)[0]
-                         for d in probe_draws(out, self.probes, self.seed, s, self.fit.numel())] if head
-                        else self._read(self.grads, ((layer + 1) % 2, s)))
+            if head:
+                incoming = [torch.autograd.grad(d, out, retain_graph=True)[0]
+                            for d in probe_draws(out, self.probes, self.seed, s, self.fit.numel())]
             outputs = [o for o, *_ in captured]
             pulled, below = [], []
             for p in range(self.probes):
@@ -160,11 +209,11 @@ class LayerMajor:
                 pulled.append(grads)
                 below.append(g)
             if propagate:
-                self.grads[layer % 2, s] = torch.stack(below)
+                self.io.put(self.grads, (layer % 2, s), torch.stack(below))
             inputs = {x: x.detach() for _, _, x, _ in captured}
             window = [(group_names, inputs[x], weights,
                        torch.stack([probe[k] for probe in pulled]).reshape(self.probes, -1, o.shape[-1]))
                       for k, (o, group_names, x, weights) in enumerate(captured)]
             # Release this sequence's graph and cotangents before the next forward.
-            del captured, outputs, pulled, below, grads, g, incoming, out, inputs
+            del captured, outputs, pulled, below, grads, g, incoming, out, inputs, h0
             yield window

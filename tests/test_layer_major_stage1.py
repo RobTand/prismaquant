@@ -198,6 +198,79 @@ def test_layer_major_refuses_state_carried_across_layers():
         layer_call(Model(), torch.tensor([1, 2]), 1)
 
 
+def test_plane_writes_and_reads_overlap_the_neighbouring_sequence():
+    """A write of sequence 0 finishes after sequence 1 starts; a read of sequence 1 starts before sequence 0."""
+    from collections import Counter
+    from threading import Event
+
+    model, fit = tiny("qwen3_moe")
+    layers = _get_layer_list(model)[1]
+    second, ahead, observed, calls = Event(), Event(), [], Counter()
+
+    class Boundary(dict):
+        def __setitem__(self, key, value):
+            if key == (3, 0):  # layer 0 output of sequence 0
+                observed.append(("write of 0 waited for 1", second.wait(60)))
+            super().__setitem__(key, value)
+
+        def __getitem__(self, key):
+            if key == (3, 1):
+                ahead.set()
+            return super().__getitem__(key)
+
+    def count(layer, *_):
+        calls[layer] += 1
+        if layer == 0 and calls[0] == 2:
+            second.set()
+        if layer == 1 and calls[1] == 1:
+            observed.append(("read of 1 ran ahead of 0", ahead.wait(60)))
+
+    for i in (0, 1):
+        layers[i].mlp.register_forward_pre_hook(partial(count, i))
+    LayerMajor(model, fit, 0, PROBES, SEED, lambda name, *_: Boundary() if name == "boundary" else {}).forward()
+    assert observed == [("write of 0 waited for 1", True), ("read of 1 ran ahead of 0", True)]
+
+
+def test_reverse_sweep_reads_ahead_and_writes_behind():
+    """In a reverse layer, the cotangent read of sequence 1 runs ahead of sequence 0 and its write behind it."""
+    from collections import Counter
+    from contextlib import nullcontext
+    from threading import Event
+
+    model, fit = tiny("qwen3_moe")
+    layers = _get_layer_list(model)[1]
+    last = len(layers) - 1
+    below, above = last % 2, (last + 1) % 2
+    second, ahead, observed, calls = Event(), Event(), [], Counter()
+
+    class Cotangent(dict):
+        def __setitem__(self, key, value):
+            if key == (below, 0):
+                observed.append(("write of 0 waited for 1", second.wait(60)))
+            super().__setitem__(key, value)
+
+        def __getitem__(self, key):
+            if key == (above, 1):
+                ahead.set()
+            return super().__getitem__(key)
+
+    def count(*_):
+        # The forward sweep calls the last layer once per sequence; then the reverse sweep recomputes it.
+        calls[0] += 1
+        if calls[0] == len(fit) + 1:
+            observed.append(("read of 1 ran ahead of 0", ahead.wait(60)))
+        if calls[0] == len(fit) + 2:
+            second.set()
+
+    layers[last].mlp.register_forward_pre_hook(count)
+    sweep = LayerMajor(model, fit, last, PROBES, SEED, lambda name, *_: Cotangent() if name == "cotangent" else {})
+    sweep.forward()
+    for layer in sweep.reverse():
+        for _ in sweep.windows(layer, lambda s, observe: nullcontext(), propagate=True):
+            pass
+    assert observed == [("read of 1 ran ahead of 0", True), ("write of 0 waited for 1", True)]
+
+
 def test_streamed_teacher_equals_resident_teacher_with_one_layer_installed(tmp_path, monkeypatch):
     import test_mtp_module_arch as arch
     from prismaquant import streaming_model

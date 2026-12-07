@@ -447,7 +447,8 @@ def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, pro
     head = 9 * config.vocab_size if layer == config.num_hidden_layers else 0
     saved = _stage1_saved_activations(config, layer, tokens) - _stage1_saved_activations(config, layer + 1, tokens)
     # Logits and Fisher buffers at the head, input QDQ and deltas, tapped outputs and their cotangents.
-    return 4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved + 2 * (probes + 1) * boundary
+    # Rows: the input, its gradient, the cotangents above and below, and one read ahead and one write behind.
+    return 4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved + (4 * probes + 3) * boundary
 
 
 def _trace_unrouted(stacks, traces):
