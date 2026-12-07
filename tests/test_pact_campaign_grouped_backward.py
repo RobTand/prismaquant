@@ -1,5 +1,4 @@
 """The grouped expert pullback keeps the native forward and reproduces its cotangents."""
-from contextlib import contextmanager
 from functools import partial
 
 import pytest
@@ -12,16 +11,6 @@ from tests.priced_model_screen import priced_model_screen  # noqa: F401
 
 DYNAMIC_FP8 = FP8 + "_R1024@e4m3_per_row_unfloored_t2"
 ROLES = (("gate_up_proj", ("gate", "up")), ("down_proj", ("down",)))
-
-
-@contextmanager
-def native_vmap_only():
-    """Fail on any op that vmap would run as a per-sample loop."""
-    torch._C._functorch._set_vmap_fallback_enabled(False)
-    try:
-        yield
-    finally:
-        torch._C._functorch._set_vmap_fallback_enabled(True)
 
 
 def tiny(arch, dtype=torch.float32, backend="eager"):
@@ -76,8 +65,8 @@ def test_grouped_pullback_matches_eager_autograd_with_unrouted_experts():
         grouped = stack(hidden, ids, weights)
     assert torch.equal(grouped, eager)
     leaves = [tap for tap, _ in taps]
-    with native_vmap_only():
-        batched = torch.autograd.grad(grouped, [hidden, weights, *leaves], cotangent, is_grads_batched=True)
+    batched = list(zip(*(torch.autograd.grad(grouped, [hidden, weights, *leaves], g, retain_graph=True)
+                         for g in cotangent)))
     parts = [(names, x, span, i) for i, (_, rows) in enumerate(taps) for names, x, _, span in rows]
     assert {names for names, *_ in parts} == reference.keys()
     assert not any(n.startswith("0.3.") for names in reference for n in names)
@@ -111,30 +100,24 @@ def scores(model, fit, tapped, routes, **options):
 
 @pytest.mark.parametrize("arch", ["qwen4", "qwen3_moe"])
 @pytest.mark.parametrize("tapped", [[0], [1], [0, 1]])
-def test_b2_grouped_pullback_and_batched_probes_match_native_scores(arch, tapped, monkeypatch):
+def test_b2_grouped_pullback_matches_native_scores(arch, tapped, monkeypatch):
     applied = []
     original = probe._grouped_backward()
     monkeypatch.setattr(probe, "_grouped_backward", lambda: applied.append(1) or original)
     fit = torch.randint(0, 64, (3, 17), generator=torch.Generator().manual_seed(5))
-    results = {}
-    for dtype in (torch.float32, torch.bfloat16):
+    for dtype, tolerance in ((torch.float32, 1e-6), (torch.bfloat16, 2e-2)):
         model = tiny(arch, dtype)
         stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
         assert all(map(probe._grouped_backward_stack, stacks.values()))
         routes = probe.capture_routes(model, stacks, {"fit": fit})
-        with native_vmap_only():
-            for options in ({"grouped_backward": False}, {}, {"probe_batch": 3}):
-                applied.clear()
-                results[dtype, str(options)] = scores(model, fit, tapped, routes, **options)
-                assert len(applied) == (0 if "grouped_backward" in options else 2)
-    for dtype, tolerance in ((torch.float32, 1e-6), (torch.bfloat16, 2e-2)):
-        native, seen = results[dtype, str({"grouped_backward": False})]
-        for options in ({}, {"probe_batch": 3}):
-            grouped, grouped_seen = results[dtype, str(options)]
-            assert grouped_seen == seen and grouped.keys() == native.keys()
-            assert grouped == pytest.approx(native, rel=tolerance, abs=1e-12)
-            if dtype == torch.float32:
-                assert sorted(native, key=native.get) == sorted(grouped, key=grouped.get)
+        native, seen = scores(model, fit, tapped, routes)
+        assert not applied
+        grouped, grouped_seen = scores(model, fit, tapped, routes, grouped_backward=True)
+        assert len(applied) == 2 and grouped_seen == seen and grouped.keys() == native.keys()
+        assert grouped == pytest.approx(native, rel=tolerance, abs=1e-12)
+        if dtype == torch.float32:
+            assert sorted(native, key=native.get) == sorted(grouped, key=grouped.get)
+        applied.clear()
 
 
 @pytest.mark.parametrize("arch", ["qwen4", "qwen3_moe"])
@@ -150,13 +133,12 @@ def test_grouped_teacher_taps_hold_stock_grouped_routes_and_scores(arch):
         assert torch.equal(probe._grouped_forward(stack, hidden, ids, weights, {}), stack(hidden, ids, weights))
         stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
         routes = probe.capture_routes(model, stacks, {"fit": fit})
-        with native_vmap_only():
-            grouped = scores(model, fit, [0, 1], routes, probe_batch=2)
+        grouped = scores(model, fit, [0, 1], routes, grouped_backward=True)
         if dtype == torch.float32:
             eager = tiny(arch, dtype)
             eager_routes = probe.capture_routes(eager, {i: l.mlp.experts for i, l in enumerate(eager.model.layers)},
                                                 {"fit": fit})
-            native = scores(eager, fit, [0, 1], eager_routes, grouped_backward=False)
+            native = scores(eager, fit, [0, 1], eager_routes)
             assert grouped[1] == native[1] and grouped[0] == pytest.approx(native[0], rel=1e-5, abs=1e-12)
 
 
@@ -169,14 +151,31 @@ def test_grouped_windows_round_trip_through_spill_tiers(tmp_path):
     routes = probe.capture_routes(model, stacks, {"fit": fit})
     trace = {k: routes[f"fit.layers.0.{k}"] for k in ("topk_ids", "topk_weights")}
     args = (model, fit, {"lm_head": model.lm_head}, [(stacks[0], expert_groups(0), partial(probe._stage1_route_at, trace))], 3, 7)
-    expected = list(probe._b2_windows(*args))
+    expected = list(probe._b2_windows(*args, grouped_backward=True))
     weights = {name: w for window in expected for names, _, ws, _ in window for name, w in zip(names, ws)}
     guard = SimpleNamespace(check=lambda *a, **kw: True)
     with probe._B2Replay(weights, guard, "cpu", [probe.SpillTier(str(tmp_path), reserve=0)]) as replay:
-        for window in probe._b2_windows(*args, defer_logits=True):
+        for window in probe._b2_windows(*args, defer_logits=True, grouped_backward=True):
             replay.write(window)
         replay.finish()
         for got, want in zip(replay, expected, strict=True):
             assert [n for n, *_ in got] == [n for n, *_ in want]
             for (_, x, _, g), (_, wx, _, wg) in zip(got, want, strict=True):
                 assert torch.equal(x, wx) and torch.equal(g, wg)
+
+
+def test_grouped_pullback_drops_sentinel_experts_like_the_stock_grouped_forward():
+    stack = tiny("qwen4", backend="grouped_mm").model.layers[0].mlp.experts
+    generator = torch.Generator().manual_seed(13)
+    ids = torch.stack([torch.randperm(8, generator=generator)[:4] for _ in range(9)])
+    ids[::3, 0] = 8  # expert-parallel sentinel
+    hidden = torch.randn(9, 16, generator=generator, requires_grad=True)
+    weights = torch.rand(9, 4, generator=generator, requires_grad=True)
+    cotangent = torch.randn(9, 16, generator=generator)
+    stock = stack(hidden, ids, weights)
+    expected = torch.autograd.grad(stock, [hidden, weights], cotangent)
+    with probe._grouped_backward_tap(stack, {}, None):
+        grouped = stack(hidden, ids, weights)
+    assert torch.equal(grouped, stock)
+    for got, want in zip(torch.autograd.grad(grouped, [hidden, weights], cotangent), expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
