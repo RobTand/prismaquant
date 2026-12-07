@@ -5129,6 +5129,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/catalog_rs",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_report",
@@ -17405,6 +17406,18 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/residency_map",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/catalog_rs",
+    srcs = [
+        "prismaquant/catalog_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/allocator_core_rs",
+        ":prismaquant/digests",
     ],
 )
 

@@ -12292,6 +12292,19 @@ pq_py_library(
     ],
 )
 
+pq_py_library(
+    name = "test_catalog_rs_lib",
+    srcs = [
+        "test_catalog_rs.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/catalog_rs",
+        "//:prismaquant/digests",
+        "@pq_pip//pytest",
+    ],
+)
+
 filegroup(
     name = "files/fixtures/pq3017",
     srcs = glob(["fixtures/pq3017/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
@@ -21066,6 +21079,16 @@ pq_py_library(
         "//:prismaquant/joint_replay_spill",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_catalog_rs",
+    path = "tests/test_catalog_rs.py",
+    library = ":test_catalog_rs_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(
