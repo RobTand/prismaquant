@@ -35872,6 +35872,10 @@ pq_py_library(
     srcs = [
         "test_rust_env.py",
     ],
+    data = [
+        "//tools/bazel:runtime.py",
+        "test_rust_env.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/rust_env",
@@ -40263,6 +40267,7 @@ pq_py_test(
     path = "tests/test_rust_env.py",
     library = ":test_rust_env_lib",
     deps = [
+        "//:prismaquant/__init__",
         ":conftest",
     ],
     timeout = "moderate",
