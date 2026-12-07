@@ -103,7 +103,6 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
     for start in range(0, weight.shape[0], step):
         tile = slice(start, start + step)
         source = weight[tile].detach()
-        work = torch.empty(source.shape, dtype=torch.float32, device=source.device)
         # One probe shares its outer product across formats. Multiple probes
         # share the projected perturbation across cotangents without a 3D product.
         if single:
@@ -125,6 +124,7 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
             for fmt in formats:
                 rendered = renders[name, fmt][tile].detach()
                 require(rendered.dtype == source.dtype, f"render dtype differs from source for {name}")
+                work = torch.empty_like(rendered, dtype=torch.float32)  # The render's layout, as .float() kept it.
                 dw = torch.sub(rendered, source, out=work)  # Rounds as (r.float() - s.float()).to(s.dtype).
                 w = (gw * dw).sum() if single else dot_probes(rows @ dw.T)
                 w_sum[fmt] = w_sum[fmt] + w if fmt in w_sum else w

@@ -2748,6 +2748,44 @@ def test_b2_unit_scores_do_not_depend_on_wave_mates(monkeypatch, probes, tile):
     assert packed_ops == set().union(*(ops for _, ops in alone))
 
 
+def test_b2_delta_tile_keeps_each_render_layout():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant.pact_campaign_probe import _projection_scores
+
+    generator = torch.Generator().manual_seed(5933)
+    weight = torch.randn(11, 16, generator=generator).bfloat16()
+    renders = {("p", f): torch.randn(16, 11, generator=generator).bfloat16().T for f in "wa"}  # Column-major.
+    rows = torch.randn(5, 16, generator=generator).bfloat16().float()
+    dx, g = torch.randn(5, 16, generator=generator), torch.randn(3, 5, 11, generator=generator)
+
+    def products(score):
+        layouts = []
+        class Layouts(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func is torch.ops.aten.mm.default:
+                    layouts.append(args[1].stride())
+                return func(*args, **(kwargs or {}))
+        with Layouts():
+            return score(), layouts
+
+    def reference():  # The FP32 round trip at ab7348b7d8 keeps the render's layout.
+        expected = {}
+        for fmt in "wa":
+            rendered = renders["p", fmt].float()
+            dw = (rendered - weight.float()).to(weight.dtype).float()
+            expected[fmt] = g.reshape(3, -1) @ (rows @ dw.T).reshape(-1)
+            if fmt == "a":
+                expected[fmt] = expected[fmt] + g.reshape(3, -1) @ (dx @ rendered.T).reshape(-1)
+        return expected
+
+    scores, layouts = products(lambda: _projection_scores("p", weight, g, rows, rows, renders,
+                                                          {None: (None, ["w"]), "k": (None, ["a"])}, {},
+                                                          deltas={"k": dx}))
+    expected, reference_layouts = products(reference)
+    assert layouts == reference_layouts == [(11, 1)] * 3
+    assert all(torch.equal(scores[fmt], expected[fmt]) for fmt in "wa")
+
+
 def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):
     from prismaquant import perturbed_x_cache
     from prismaquant.kl_fisher import fisher_probe_scalar
