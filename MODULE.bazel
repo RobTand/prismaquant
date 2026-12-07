@@ -3,6 +3,7 @@ module(name = "prismaquant")
 bazel_dep(name = "rules_python", version = "2.4.6")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "toolchains_buildbuddy", version = "0.0.4")
+bazel_dep(name = "rules_rust", version = "0.75.0")
 
 # gcc 13 from the remote image, for amd64 and arm64 executors alike, as on TL3.
 # Without an arm64 cc toolchain an arm64 run resolves no test (PB's first one
@@ -49,3 +50,59 @@ use_repo(pip, "pq_pip")
 # The hosted gate has no tests/__init__.py; an implicit one would change imports.
 rules_python_config = use_extension("@rules_python//python/extensions:config.bzl", "config")
 rules_python_config.explicit_init_py(default = True)
+
+# The rust/crates engines. Every crate pins its edition; 1.88 is the highest
+# rust-version a crate names. The toolchains cover amd64 and arm64 executors.
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(versions = ["1.88.0"])
+use_repo(rust, "rust_toolchains")
+register_toolchains("@rust_toolchains//:all")
+
+# One crate_universe hub per Cargo.lock, so every crate keeps its exact pins and features.
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates_pact_solve",
+    cargo_lockfile = "//:rust/Cargo.lock",
+    manifests = ["//:rust/Cargo.toml", "//:rust/crates/pact-solve-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_alloc_candidates",
+    cargo_lockfile = "//:rust/crates/pq-alloc-candidates-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-alloc-candidates-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_catalog",
+    cargo_lockfile = "//:rust/crates/pq-catalog-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-catalog-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_graph",
+    cargo_lockfile = "//:rust/crates/pq-graph-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-graph-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_joint_quanta",
+    cargo_lockfile = "//:rust/crates/pq-joint-quanta-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-joint-quanta-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_measured_prices",
+    cargo_lockfile = "//:rust/crates/pq-measured-prices-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-measured-prices-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_rate_surface",
+    cargo_lockfile = "//:rust/crates/pq-rate-surface-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-rate-surface-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_shipcard",
+    cargo_lockfile = "//:rust/crates/pq-shipcard-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-shipcard-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_tessera_allocator",
+    cargo_lockfile = "//:rust/crates/pq-tessera-allocator-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-tessera-allocator-rs/Cargo.toml"],
+)
+use_repo(crate, "crates_pact_solve", "crates_alloc_candidates", "crates_catalog", "crates_graph", "crates_joint_quanta", "crates_measured_prices", "crates_rate_surface", "crates_shipcard", "crates_tessera_allocator")
