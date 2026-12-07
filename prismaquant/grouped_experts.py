@@ -13,7 +13,7 @@ rows, and returns two zero ``taps`` whose gradients are the gate/up and down out
 from functools import cache
 
 
-def grouped_mm(a, b, *, offs):
+def _gemm(a, b, *, offs):
     import os
     import torch
     if a.is_cuda or os.environ.get("TRITON_INTERPRET") == "1":
@@ -51,9 +51,9 @@ def _function():
         def forward(up_w, down_w, hidden, ids, weights, record, *taps):
             tokens, pairs, ends, inverse = expert_rows(ids, up_w.shape[0])
             x = hidden[tokens]
-            gate, up = grouped_mm(x, up_w.transpose(-2, -1), offs=ends).chunk(2, -1)
+            gate, up = _gemm(x, up_w.transpose(-2, -1), offs=ends).chunk(2, -1)
             mid = F.silu(gate) * up
-            out = grouped_mm(mid, down_w.transpose(-2, -1), offs=ends)
+            out = _gemm(mid, down_w.transpose(-2, -1), offs=ends)
             if record is not None:
                 record.update(rows=tokens, ends=ends, gate_up_proj=x, down_proj=mid)
             weighted = out * weights.reshape(-1)[pairs].unsqueeze(-1).to(out.dtype)
@@ -69,18 +69,18 @@ def _function():
         def backward(ctx, grad):
             up_w, down_w, hidden, ids, weights = ctx.saved_tensors
             tokens, pairs, ends, inverse = expert_rows(ids, up_w.shape[0])
-            gate, up = grouped_mm(hidden[tokens], up_w.transpose(-2, -1), offs=ends).chunk(2, -1)
+            gate, up = _gemm(hidden[tokens], up_w.transpose(-2, -1), offs=ends).chunk(2, -1)
             act = F.silu(gate)
             rows = grad[tokens].to(up_w.dtype)
             down = rows * weights.reshape(-1)[pairs].unsqueeze(-1).to(rows.dtype)
-            mid = grouped_mm(down, down_w, offs=ends)
+            mid = _gemm(down, down_w, offs=ends)
             gate_up = torch.cat([torch.ops.aten.silu_backward(mid * up, gate), mid * act], -1)
             d_hidden = d_weights = None
             if ctx.needs_input_grad[2]:
-                d_hidden = grouped_mm(gate_up, up_w, offs=ends)[inverse].view(*ids.shape, -1).float().sum(-2)
+                d_hidden = _gemm(gate_up, up_w, offs=ends)[inverse].view(*ids.shape, -1).float().sum(-2)
                 d_hidden = d_hidden.to(hidden.dtype)
             if ctx.needs_input_grad[4]:
-                out = grouped_mm(act * up, down_w.transpose(-2, -1), offs=ends)
+                out = _gemm(act * up, down_w.transpose(-2, -1), offs=ends)
                 d_weights = (out.float() * rows.float()).sum(-1)[inverse].view(ids.shape).to(weights.dtype)
             return None, None, d_hidden, None, d_weights, None, *(gate_up, down)[:ctx.taps]
 
@@ -113,7 +113,7 @@ def supports(module):
 IMPLEMENTATION = "prismaquant_grouped"
 
 
-def _dispatch(self, hidden_states, top_k_index, top_k_weights):
+def _experts_forward(self, hidden_states, top_k_index, top_k_weights):
     return experts(self, hidden_states, top_k_index, top_k_weights)
 
 
@@ -121,7 +121,7 @@ def use(model):
     """Run every expert stack of ``model`` through this block. A campaign property: its traces, Hessians
     and Stage 1 must share it, because the grouped and eager forwards round differently."""
     from transformers.integrations import moe
-    moe.ALL_EXPERTS_FUNCTIONS[IMPLEMENTATION] = _dispatch
+    moe.ALL_EXPERTS_FUNCTIONS[IMPLEMENTATION] = _experts_forward
     stacks = [m for m in model.modules() if getattr(m, "has_gate", None) is not None]
     if not stacks or not all(map(supports, stacks)):
         raise ValueError("the grouped expert block supports only frozen SiLU-gated concatenated stacks")
