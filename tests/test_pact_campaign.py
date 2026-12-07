@@ -2608,45 +2608,6 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     assert Counter(matmuls) == {3: 12, 2: 4}  # One W and three distinct A products per tile.
 
 
-@pytest.mark.parametrize("head_is_logits", [False, True])
-def test_b2_replays_exact_output_head_draws_from_one_logit_row(tmp_path, monkeypatch, head_is_logits):
-    import tempfile
-    from prismaquant.pact_campaign_probe import _B2Replay, _b2_windows
-
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(5919)
-        head = torch.nn.Linear(3, 5, bias=False).requires_grad_(False)
-    ids = torch.tensor([[0, 1], [2, 0]])
-    def teacher(input_ids, **_):
-        logits = head(torch.nn.functional.one_hot(input_ids, 3).float())
-        return SimpleNamespace(logits=logits if head_is_logits else logits * 2)
-
-    args = (teacher, ids, {"head": head}, [], 4, 7000)
-    expected = list(_b2_windows(*args))
-    with ExitStack() as scope:
-        replay = _B2Replay(scope, {"head": head.weight}, SimpleNamespace(check=lambda *a, **kw: True), "cpu")
-        for window in _b2_windows(*args, defer_logits=True):
-            replay.write(window)
-        size = sum(store.tensor_bytes for _, planes in replay.windows for store, _ in planes.values())
-        assert size == ids.numel() * (3 + (5 if head_is_logits else 4 * 5)) * 4
-        for [(names, x, _, g)], [(_, original_x, _, original_g)] in zip(replay, expected, strict=True):
-            assert names == ("head",) and torch.equal(x, original_x) and torch.equal(g, original_g)
-
-
-def test_b2_replay_owns_its_logit_seed(monkeypatch):
-    from prismaquant.pact_campaign_probe import _b2_pullbacks
-
-    # The identity pullback has no kernels. Its native result aliases the seed.
-    monkeypatch.setattr(torch.cuda, "CUDAGraph", Mock)
-    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
-    logits = torch.tensor([2., 3.], requires_grad=True)
-    expected = torch.tensor([[1., -1.], [3., 2.], [-2., 4.]])
-    draws = ((logits * row).sum() for row in expected)
-    observed = [g for g, in _b2_pullbacks(logits, [logits], draws, 3, object(), ["head"])]
-    assert torch.equal(torch.stack(observed), expected)
-
-
 def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):
     from prismaquant import perturbed_x_cache
     from prismaquant.kl_fisher import fisher_probe_scalar
@@ -3847,10 +3808,10 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     assert campaign_capture_guard("cuda").device_bytes == 7 << 30
 
 
-@pytest.mark.parametrize("layers, count", [(0, 1), (1, 2), (2, 4), (3, 6)])
-def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers, count):
+@pytest.mark.parametrize("layers", [0, 1, 2, 3])
+def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers):
     from prismaquant import memory_management as memory
-    from prismaquant.pact_campaign_probe import _stage1_graph_bytes
+    from prismaquant.pact_campaign_probe import _stage1_layer_bytes
     from prismaquant.pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
 
     gib = 1 << 30
@@ -3876,7 +3837,7 @@ def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers, count):
     dense, stacks, traces, rosters = {}, {}, {}, []
     if not layers:
         dense["head"] = SimpleNamespace(out_features=248320)
-        rosters.append(({"head": weight((248320,2048))}, dense_rates))
+        rosters.append((40, {"head": weight((248320,2048))}, dense_rates))
     for layer in range(layers):
         shapes = [[(32,2048)]*2, [(8192,2048),(4096,2048)], [(2048,4096)], [(2048,512)], [(512,2048)]*2]
         if layer == 1:
@@ -3884,41 +3845,49 @@ def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers, count):
         for block, group in enumerate(shapes):
             weights = {(layer,block,i): weight(shape) for i,shape in enumerate(group)}
             dense.update({n: SimpleNamespace(out_features=w.shape[0]) for n,w in weights.items()})
-            rosters.append((weights, dense_rates))
+            rosters.append((layer, weights, dense_rates))
         shapes = [(512,2048),(512,2048),(2048,512)]
-        rosters.append(({(e,i): weight(shape) for e in range(256) for i,shape in enumerate(shapes)}, routed_rates))
+        rosters.append((layer, {(e,i): weight(shape) for e in range(256) for i,shape in enumerate(shapes)}, routed_rates))
         module = SimpleNamespace(gate_up=weight((256,1024,2048)), down=weight((256,2048,512)))
         stacks[layer] = module, ("gate_up","down"), layer
         traces[layer] = {"topk_ids": torch.empty((256,512,8), device="meta")}
-    graph = _stage1_graph_bytes(config, 0 if layers else 40, 512, 4096 if layers else 2048, dense, stacks, traces)
-    spaces = {}
-    for i,(weights, rates) in enumerate(rosters):
-        for grid, rungs in rates.items():
-            for rate in rungs:
-                recipe = dict(grid=grid, q256=rate, body="window", window_bits=14)
-                # Body bytes plus an upper bound for row scales, tables and metadata.
-                records = {n: dict(blob_bytes=w.numel()*rate//2048 + 2*w.shape[0] + (1<<20),
-                                   identity=dict(recipe=recipe)) for n,w in weights.items()}
-                spaces[i,grid,rate] = stage1_space(weights, records, cuda=True, sigma_bytes=1<<20, graph_bytes=graph)
-    waves = stage1_waves(spaces, guard)
-    assert len(waves) == count and Counter(key for wave in waves for key in wave) == Counter(spaces.keys())
-    requests = []
-    def check(label, **kwargs):
-        reading = guard.check(label, **kwargs)
-        requests.append((reading["future_allocation_bytes"], reading["future_device_allocation_bytes"]))
-        return reading
-    check.separates_cpu_and_device_reservations = True
-    peaks = []
-    for wave in waves:
-        requests.clear()
-        assert reserve_stage1_wave(check, wave, spaces)
-        peaks.append((max(device for _, device in requests), max(cpu+device for cpu,device in requests)))
-    print(f"Qwen4 v83 layers={layers} (device, physical) wave bytes={peaks}")
+    boundary = 512 * 2048 * 4 * 2
+    plans = []
+    for at in sorted({layer for layer, _, _ in rosters}, reverse=True):
+        graph = _stage1_layer_bytes(config, at, 512, 4096 if layers else 2048,
+                                    {n: m for n, m in dense.items() if (40 if n == "head" else n[0]) == at},
+                                    [stack for stack in stacks.values() if stack[2] == at], traces, 16, boundary)
+        spaces = {}
+        for i, (layer, weights, rates) in enumerate(rosters):
+            for grid, rungs in rates.items():
+                for rate in rungs if layer == at else ():
+                    recipe = dict(grid=grid, q256=rate, body="window", window_bits=14)
+                    # Body bytes plus an upper bound for row scales, tables and metadata.
+                    records = {n: dict(blob_bytes=w.numel()*rate//2048 + 2*w.shape[0] + (1<<20),
+                                       identity=dict(recipe=recipe)) for n,w in weights.items()}
+                    spaces[i,grid,rate] = stage1_space(weights, records, cuda=True, sigma_bytes=1<<20, graph_bytes=graph)
+        waves = stage1_waves(spaces, guard)
+        assert Counter(key for wave in waves for key in wave) == Counter(spaces.keys())
+        requests = []
+        def check(label, **kwargs):
+            reading = guard.check(label, **kwargs)
+            requests.append((reading["future_allocation_bytes"], reading["future_device_allocation_bytes"]))
+            return reading
+        check.separates_cpu_and_device_reservations = True
+        peaks = []
+        for wave in waves:
+            requests.clear()
+            assert reserve_stage1_wave(check, wave, spaces)
+            peaks.append((max(device for _, device in requests), max(cpu+device for cpu,device in requests)))
+        assert all(device <= budget and physical <= budget for device, physical in peaks)
+        plans.append((at, len(waves), peaks))
+    print(f"Qwen4 v83 layers={layers} (layer, waves, (device, physical) bytes)={plans}")
+    # One layer's menu fits one wave on the GB10 budget.
+    assert [(at, count) for at, count, _ in plans] == ([(at, 1) for at in reversed(range(layers))] or [(40, 1)])
     if not layers:
-        assert 25*gib < peaks[0][0] <= peaks[0][1] < 28*gib
-    if layers == 1:
-        assert all(physical < budget - 3*gib for _, physical in peaks)
-    assert all(device <= budget and physical <= budget for device, physical in peaks)
+        assert 33*gib < plans[0][2][0][0] <= plans[0][2][0][1] < 34*gib
+    else:
+        assert all(physical < budget - 3*gib for _, _, peaks in plans for _, physical in peaks)
 
 
 def test_stage1_packs_the_minimum_number_of_waves():
@@ -4146,6 +4115,13 @@ def stage1_bundle(tmp_path, monkeypatch, put):
                            forwards=forwards, stage=probe.stage1, model=model)
 
 
+def assert_layer_major(forwards, reverse_passes):
+    """One forward pass per layer, then whole passes over both sequences from the last layer down."""
+    rows = [(0, 1, 0), (2, 4, 6)]
+    passes = [layer for layer, count in zip((1, 0), reverse_passes) for _ in range(count)]
+    assert forwards == [(layer, row) for layer in [0, 1, *passes] for row in rows]
+
+
 def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundle):
     from prismaquant.pact_campaign_jobs import join_stage1
 
@@ -4172,9 +4148,9 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     bundled.mkdir()
     with run.model.register_forward_pre_hook(check_prior):
         run.stage(run.spec | {"shards": run.parts}, tmp_path, bundled, device="cpu")
-    assert released == [True]
+    assert released and all(released)
     assert run.teacher.call_count == run.snapshot.call_count == 1
-    assert run.forwards == [(layer, row) for row in ((0, 1, 0), (2, 4, 6)) for layer in (0, 1)]
+    assert_layer_major(run.forwards, reverse_passes=[1, 1])
     refs = read_pin(bundled, read_pin(bundled, file_pin(bundled / "bundle.pin.json")))["shards"]
     assert [ref["sha256"] for ref in refs] == [ref["sha256"] for ref in single]
     expected_counts = [[2], [2, 2], [1, 1], [0, 0], [2, 2]]
@@ -4196,13 +4172,13 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     for shards, name in ((single, "joined-single"), (flat, "joined-bundle")):
         join_stage1(run.spec | {"shards": shards}, tmp_path, tmp_path / name)
     assert (tmp_path / "joined-single/catalog.json").read_bytes() == (tmp_path / "joined-bundle/catalog.json").read_bytes()
-    fixed = tmp_path / "fixed-only"
+    fixed, layer_calls = tmp_path / "fixed-only", len(run.forwards)
     run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
-    assert run.teacher.call_count == 2 and len(run.forwards) == 4
+    assert run.teacher.call_count == 2 and len(run.forwards) == layer_calls
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
 
 
-@pytest.mark.parametrize("pressure", ["capacity", "retired", "after-plan"])
+@pytest.mark.parametrize("pressure", ["capacity", "retired", "after-plan", "disk"])
 def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bundle, pressure):
     from prismaquant import memory_management as memory, pact_campaign_probe as probe
     from prismaquant import pact_campaign_wire as wire, pact_campaign_workspace as workspace
@@ -4250,7 +4226,7 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         return {p.relative_to(tmp_path): p.read_bytes() for root in (out, joined) for p in root.rglob("*.json")}
 
     expected = documents()
-    assert waves == [[16]]
+    assert waves == [[6], [10]]
     expected_decodes = decoded.copy()
     decoded.clear()
     out.rename(tmp_path / "control")
@@ -4258,8 +4234,19 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
     renders.clear()
     releases.clear()
     run.forwards.clear()
-    budget = max(s.renders + max(s.decode, s.score) for s in spaces)
-    if pressure != "capacity":
+    budget = 2 << 20 if pressure == "disk" else max(s.renders + max(s.decode, s.score) for s in spaces)
+    homes = []
+    if pressure == "disk":
+        # The device refuses the planes, so they go to the declared local disk.
+        import json
+        from prismaquant import hardware_tiers, perturbed_x_cache
+        tiers, scratch = hardware_tiers.scratch_tiers, perturbed_x_cache.ExactCotangentScratch
+        monkeypatch.setattr(hardware_tiers, "scratch_tiers",
+                            lambda cap, declared, **kw: tiers(cap, declared, **kw | dict(admits_device=lambda n: False)))
+        monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch",
+                            lambda *a, **kw: homes.append(kw["directory"]) or scratch(*a, **kw))
+        monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path), bytes_per_second=1)]))
+    elif pressure != "capacity":
         mib = 1 << 20
         budget = (17 if pressure == "after-plan" else 9) * mib
         monkeypatch.setattr(workspace, "stage1_space", lambda *args, graph_bytes, **kw:
@@ -4267,21 +4254,22 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         # The first release retires the fixed wire. The second leaves 2 MiB of CUDA state.
         def reserved(_):
             retired = 2 * mib if len(releases) >= 2 else 0
-            return retired + (8 * mib if pressure == "after-plan" and len(waves) >= 2 else 0)
+            # After this run plans layer 0, 10 MiB more CUDA state forces a replan before its first wave.
+            return retired + (10 * mib if pressure == "after-plan" and len(waves) >= 4 else 0)
         monkeypatch.setattr(torch.cuda, "memory_reserved", reserved)
     guard = run.guard(budget)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda _: guard)
     assert documents() == expected
     assert decoded == expected_decodes and set(decoded.values()) == {1}
     assert guard.failure is None
-    if pressure != "capacity":
-        assert waves[1:] == [[16] if pressure == "after-plan" else [], [6, 5, 5]]
-        assert len(releases) == 4
-    else:
-        assert waves[1] == [] and len(waves[2]) >= 2
-        assert len(releases) == 1 + len(waves[2])
-    assert releases[0] > 0 and releases[1] == 0 and all(count > 0 for count in releases[2:])
-    assert run.forwards == [(layer, row) for row in ((0, 1, 0), (2, 4, 6)) for layer in (0, 1)]
+    # Per layer, last first: the planned waves, the renders each scored wave released, and the recomputes.
+    plans, released, passes = {"capacity": ([[3, 3], [4, 3, 3]], [6, 6, 6, 5, 5], [2, 3]),
+                               "retired": ([[6], [5, 5]], [12, 8, 8], [1, 2]),
+                               "after-plan": ([[6], [10], [4, 3, 3]], [12, 6, 5, 5], [1, 3]),
+                               "disk": ([[6], [10]], [12, 16], [1, 1])}[pressure]
+    assert homes == ([str(tmp_path)] * 2 if pressure == "disk" else [])
+    assert (pressure, waves[2:], releases, run.forwards) == (pressure, plans, [1, *released], run.forwards)
+    assert_layer_major(run.forwards, reverse_passes=passes)
 
 
 def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):
@@ -4850,7 +4838,7 @@ def test_multiprobe_b2_scoring_stays_within_wave_tile_budget():
     cfg = SimpleNamespace(num_hidden_layers=1, hidden_size=in_dim, vocab_size=out_dim,
                           num_attention_heads=1, head_dim=in_dim, layer_types=())
     dense = {"head": SimpleNamespace(out_features=out_dim)}
-    graph = probe._stage1_graph_bytes(cfg, 1, tokens, in_dim, dense, {}, {}, probes)
+    graph = probe._stage1_layer_bytes(cfg, 1, tokens, in_dim, dense, [], {}, probes, 0)
     rec = {"head": dict(blob_bytes=16, identity=dict(recipe=dict(body="window", window_bits=8, q256=512)))}
     space = stage1_space({"head": weight}, rec, cuda=False, sigma_bytes=0, graph_bytes=graph)
     max_temp_bytes = 0
@@ -4882,52 +4870,3 @@ def test_multiprobe_b2_scoring_stays_within_wave_tile_budget():
     tiny_dw = (tiny_r.float() - tiny_w.float()).bfloat16().float()
     tiny_expected = torch.stack([((tiny_g[p].float().T @ tiny_x) * tiny_dw).sum() for p in range(16)])
     assert torch.allclose(tiny_scored["fmt"], tiny_expected, rtol=1e-4, atol=1e-4)
-
-
-def test_b2_replay_write_copies_noncontiguous_taps_without_extra_allocation(tmp_path, monkeypatch):
-    from contextlib import ExitStack
-    from torch.utils._python_dispatch import TorchDispatchMode
-    from prismaquant.pact_campaign_probe import _B2Replay
-    from prismaquant.perturbed_x_cache import ExactCotangentScratch
-
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr("tempfile.tempdir", None)
-    gen = torch.Generator().manual_seed(5919)
-    base_x = torch.randn(1, 256, 512, generator=gen, dtype=torch.bfloat16)
-    strided_x = base_x.transpose(1, 2)
-    assert not strided_x.is_contiguous() and strided_x.shape == (1, 512, 256)
-    grad = torch.randn(2, 512, 256, generator=gen, dtype=torch.bfloat16)
-    weight = torch.randn(256, 256, generator=gen, dtype=torch.bfloat16)
-    reserved = []
-    guard = SimpleNamespace(check=lambda label, *, reserve_bytes=0, **kw: reserved.append((label, reserve_bytes)) or True)
-    recording = False
-    allocs = []
-    orig_aligned = ExactCotangentScratch.aligned_buffer
-
-    def wrapped_aligned(self, key):
-        nonlocal recording
-        buf = orig_aligned(self, key)
-        recording = True
-        return buf
-
-    monkeypatch.setattr(ExactCotangentScratch, "aligned_buffer", wrapped_aligned)
-
-    class TrackAlloc(TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            out = func(*args, **(kwargs or {}))
-            if recording and isinstance(out, torch.Tensor) and func in (
-                torch.ops.aten.empty.memory_format, torch.ops.aten.cat.default,
-                torch.ops.aten.clone.default, torch.ops.aten.contiguous.default,
-            ):
-                allocs.append((str(func), out.numel() * out.element_size()))
-            return out
-
-    with ExitStack() as scope:
-        replay = _B2Replay(scope, {"head": weight}, guard, "cpu")
-        with TrackAlloc():
-            replay.write([(["head"], strided_x, (weight,), grad)])
-        assert recording and allocs == []
-        assert reserved == [("Stage 1 tap spill", 2 * (strided_x.nbytes + grad.nbytes))]
-        (names, rx, rweights, rg), = next(iter(replay))
-        assert names == ["head"] and torch.equal(rx, strided_x) and torch.equal(rg, grad)
-        assert rweights == (weight,)

@@ -18087,7 +18087,7 @@ pq_py_library(
         ":prismaquant/format_registry",
         ":prismaquant/hardware_tiers",
         ":prismaquant/joint_served_activation",
-        ":prismaquant/kl_fisher",
+        ":prismaquant/layer_major",
         ":prismaquant/memory_management",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -18733,6 +18733,20 @@ pq_py_library(
     name = "experiments/glm_nfs_row_read",
     srcs = [
         "experiments/glm_nfs_row_read.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/layer_major",
+    srcs = [
+        "prismaquant/layer_major.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/kl_fisher",
+        ":prismaquant/layer_streaming",
+        ":prismaquant/pact_campaign_io",
+        "@pq_pip//torch",
     ],
 )
 

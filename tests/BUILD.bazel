@@ -1284,6 +1284,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/layer_major",
         "//:prismaquant/tessera_joint_aura",
         "//:tools/__init__",
         "//:tools/derive_retained_window_budget",
@@ -8362,6 +8363,7 @@ pq_py_library(
         "//:prismaquant/fla_config_pin",
         "//:prismaquant/footprint",
         "//:prismaquant/format_registry",
+        "//:prismaquant/hardware_tiers",
         "//:prismaquant/joint_served_activation",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/lane_eligibility",
@@ -18886,6 +18888,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
+        "//:prismaquant/layer_major",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
@@ -20093,6 +20096,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/capture_layer_chain",
+        "//:prismaquant/layer_major",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
@@ -33967,6 +33971,25 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_layer_major_stage1_lib",
+    srcs = [
+        "test_layer_major_stage1.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/hardware_tiers",
+        "//:prismaquant/layer_major",
+        "//:prismaquant/layer_streaming",
+        "//:prismaquant/model_runtime",
+        "//:prismaquant/pact_campaign_probe",
+        ":priced_model_screen",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
     name = "test_tessera_campaign_requests_lib",
     srcs = [
         "test_tessera_campaign_requests.py",
@@ -39962,6 +39985,23 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_layer_major_stage1",
+    path = "tests/test_layer_major_stage1.py",
+    library = ":test_layer_major_stage1_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
