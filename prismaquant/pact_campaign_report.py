@@ -719,8 +719,8 @@ def _resident_backings(priced, prices_path, shards):
     return [[list(shards), size] for shards, size in sorted(backings.items())]
 
 
-def _catalog_source(priced):
-    from .pact_campaign_offload import authenticated_fixed_source
+def _catalog_source(spec, spec_base, priced):
+    from .pact_campaign_offload import authenticated_fixed_source, mtp_source_identities
 
     base = Path(priced["input_directory"])
     inputs = priced["inputs"]
@@ -734,6 +734,9 @@ def _catalog_source(priced):
     identities, config = authenticated_fixed_source(plan, source_files)
     fixed = dict(bytes=plan["fixed_source_bytes"], tensors=identities,
                  ple_weight_map=plan["shared_files"].get("weight_map", {}))
+    if (override := spec.get("mtp_source")) is not None:
+        fixed["mtp_source"], fixed["tensors"] = mtp_source_identities(
+            plan, spec_base / override["directory"], override, source_files, identities)
     return plan, config, fixed
 
 
@@ -744,7 +747,7 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
     spec = campaign_json(path.read_bytes())
     priced, variants, _, provenance, _ = _campaign_prices(spec, base)
     require(catalog.index["stage0_2"] == provenance, "Stage 0–2 provenance differs from the spec")
-    _, config, fixed = _catalog_source(priced)
+    _, config, fixed = _catalog_source(spec, base, priced)
     require(codec.encoded(recipe["fixed_source"]) == codec.encoded(fixed),
             "fixed source inventory differs from the spec")
     require(codec.sha256(config) == recipe["config_sha256"], "source config differs from the spec")

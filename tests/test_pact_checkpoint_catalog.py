@@ -670,6 +670,61 @@ def test_mtp_accepts_passthrough_or_tied_head(tmp_path, monkeypatch, tied):
     assert required_engine_args(dict(architectures=["Qwen3ForCausalLM"]), False) == ()
 
 
+NEW_MTP = np.arange(7, 0, -1, dtype=np.float16)
+
+
+def _mtp_source(root, spec, damage=None):
+    from safetensors.torch import load_file as load_torch_file
+
+    source = root / "mtp-update"
+    source.mkdir()
+    config = (root / "source" / CONFIG).read_bytes()
+    (source / CONFIG).write_bytes(config + b" " * (damage == "config"))
+    tensors = load_torch_file(root / "source" / "original.safetensors")
+    tensors[MTP] = torch.from_numpy({"dtype": NEW_MTP.astype(np.float32)[:3], "shape": NEW_MTP[:6].reshape(2, 3)
+                                     }.get(damage, NEW_MTP).copy())
+    if damage == "body":
+        tensors[FIXED] = tensors[FIXED] + 1
+    save_torch_file(tensors, source / "original.safetensors")
+    digest = file_sha256hex(source / "original.safetensors")
+    files = {"other.safetensors" if damage == "file" else "original.safetensors": "0" * 64 if damage == "pin" else digest}
+    spec["mtp_source"] = dict(directory=source.name, revision="" if damage == "revision" else "e45bb952", files=files)
+    return digest
+
+
+def test_package_takes_mtp_from_pinned_source(tmp_path, monkeypatch):
+    spec = _make_campaign(tmp_path, monkeypatch, passthrough=True)
+    digest = _mtp_source(tmp_path, spec)
+    root = _package(tmp_path, spec)
+    shard = root / "catalog" / "mtp-00001.safetensors"
+    np.testing.assert_array_equal(load_file(shard)[MTP], NEW_MTP)
+    catalog = _open(root)
+    assert catalog.shards["mtp-00001.safetensors"]["sha256"] == file_sha256hex(shard)
+    serving = _json(root / "catalog" / SERVING)
+    assert serving["fixed_source"]["mtp_source"] == dict(revision="e45bb952", files={"original.safetensors": digest})
+    assert serving["fixed_source"]["tensors"][MTP][2] == bytes_sha256hex(NEW_MTP.tobytes())
+    verify_revision_trees(root, spec=tmp_path / "hf.json")
+    dest = tmp_path / "mtp-tier"
+    catalog.materialize(catalog.select(gb_bytes("21"), "blackwell", mtp=True), (root / "catalog").joinpath, dest,
+                        acknowledge_engine_args=True)
+    np.testing.assert_array_equal(load_file(dest / "mtp-00001.safetensors")[MTP], NEW_MTP)
+
+
+@pytest.mark.parametrize("damage, error", [
+    ("body", f"MTP source changes {FIXED}"), ("config", "config or index differs"),
+    ("dtype", f"MTP source changes {MTP}"), ("shape", f"MTP source changes {MTP}"),
+    ("pin", "MTP source file identity differs"), ("file", "revision and plan source shards"),
+    ("revision", "revision and plan source shards"),
+])
+def test_package_refuses_unsafe_mtp_source(tmp_path, monkeypatch, capsys, damage, error):
+    spec = _make_campaign(tmp_path, monkeypatch, passthrough=True)
+    _mtp_source(tmp_path, spec, damage)
+    with pytest.raises(SystemExit, match="2"):
+        _package(tmp_path, spec)
+    assert error in capsys.readouterr().err
+    assert not (tmp_path / "hf").exists()
+
+
 @pytest.mark.parametrize("case, error", [
     ("zero-flag", "zero engine arguments"), ("mtp", MTP_HEAD_ERROR.split(".")[0]),
     ("mtp-flagship", "zero engine arguments"), ("fp8-as-blackwell", "Blackwell format menu differs"),

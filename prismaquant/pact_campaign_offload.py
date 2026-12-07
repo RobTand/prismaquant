@@ -99,6 +99,33 @@ def authenticated_fixed_source(plan, expected_files):
     return identities, config
 
 
+def mtp_source_mapping(root, files):
+    return {key: name for name in sorted(files) for key in read_safetensors_header(str(root / name))[0]
+            if key != "__metadata__"}
+
+
+def mtp_source_identities(plan, root, override, source_files, identities):
+    """Take MTP identities from a second source whose other bytes equal the plan source."""
+    from .pact_campaign_roles import optional_component
+
+    model, files = Path(plan["model"]), override["files"]
+    require(isinstance(override["revision"], str) and override["revision"] and files
+            and files.keys() <= source_files.keys(), "MTP source must name a revision and plan source shards")
+    require(file_sha256hex(root / "config.json") == plan["config_sha256"]
+            and (plan["index_sha256"] is None or file_sha256hex(root / INDEX) == plan["index_sha256"]),
+            "MTP source config or index differs from the plan source")
+    mapping = mtp_source_mapping(root, files)
+    require(mapping == mtp_source_mapping(model, files), "MTP source shard roster differs from the plan source")
+    mtp = {key for key in identities.keys() | mapping.keys() if optional_component(key) == "mtp"}
+    require(mtp and mtp <= mapping.keys() & identities.keys(), "MTP source shards must hold every passthrough MTP tensor")
+    old, new = passthrough_identity(model, mapping, mapping), passthrough_identity(root, mapping, mapping)
+    for key in mapping:
+        require(old[key][:2] == new[key][:2] and (key in mtp or old[key] == new[key]), f"MTP source changes {key}")
+    require(all(file_sha256hex(root / name) == digest for name, digest in files.items()), "MTP source file identity differs")
+    stamp = dict(revision=override["revision"], files=dict(sorted(files.items())))
+    return stamp, identities | {key: new[key] for key in mtp}
+
+
 def composed_index(body, mapping, shared):
     payload = sum(end-start for name in set(mapping.values())
                   for row in read_tensor_header(body/name).values() for start,end in [row["data_offsets"]])

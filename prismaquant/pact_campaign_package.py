@@ -130,9 +130,11 @@ def _producer_evidence(doc):
 
 def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fixed, fixed_floor, residency,
                   fixed_source, config):
-    from .pact_campaign_offload import passthrough_identity
+    from .pact_campaign_offload import mtp_source_mapping, passthrough_identity
     from .pact_campaign_plan import deployed, is_output_head
 
+    override = spec.get("mtp_source")
+    mtp_root = override and base / override["directory"]
     inputs = priced["inputs"]
     inputs_root = Path(priced["input_directory"])
     catalog = read_pin(inputs_root, inputs["catalog"])
@@ -197,11 +199,15 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                     pending[name] = (parts, {native: original}, {group: scheme}, role_units, plan["runtime_modules"][block])
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remainder), "unowned wire or scale in export")
-            parts = tensor_parts(frozen, mapped, remainder, headers)
+            # A pinned MTP source replaces the arm's MTP bytes; _catalog_source verified it.
+            swapped = {name for name in remainder if optional_component(name) == "mtp"} if override else set()
+            parts = tensor_parts(frozen, mapped, remainder - swapped, headers)
+            if swapped:
+                parts |= tensor_parts(mtp_root, mtp_source_mapping(mtp_root, override["files"]), swapped, {})
             expected_body = fixed_source["bytes"].keys() - fixed_source["ple_weight_map"].keys()
             require_fixed_source_bytes({name: fixed_source["bytes"][name] for name in expected_body},
                                        {name: end - begin for name, (_, (_, begin, end)) in parts.items()})
-            require_fixed_source_identity(fixed_source["tensors"], passthrough_identity(frozen, mapped, remainder))
+            require_fixed_source_identity(fixed_source["tensors"], passthrough_identity(frozen, mapped, remainder - swapped))
             if components is None:
                 payloads, components, mtp_duplicate = _components(
                     fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()), config, residency)
@@ -342,7 +348,7 @@ def package_campaign(spec, base, output):
     required_assets = {"tokenizer_config.json", *spec.get("required_loader_assets", [])}
     require(required_assets <= spec["assets"].keys(), "missing required loader assets")
     priced, variants, menus, provenance, topology = _campaign_prices(spec, base)
-    plan, config, fixed_source = _catalog_source(priced)
+    plan, config, fixed_source = _catalog_source(spec, base, priced)
     owners = block_owners(plan, topology, config=config)
     catalog_root = output / "catalog"
     catalog_root.mkdir()
