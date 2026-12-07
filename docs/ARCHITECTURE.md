@@ -585,7 +585,27 @@ read the published file. Actual native consumers still authenticate that file
 against the argv digest. No new executor, publication schema or runtime
 qualification follows from a hypothetical row.
 
-As of: 2026-11-08, native staged reads with declared metadata fences.
+As of: 2026-12-07, opt-in Rust byte movement (`pq-io-rs`).
+Source: `rust/crates/pq-io-rs`, `prismaquant/io_rs.py`, `io_buffers.SealedBuffer.fill`,
+`io_buffers.copy_extent` and `pact_campaign_package._stable_shard`. The library loads by default:
+`io_rs.PINS` names the published build and its SHA-256 per machine architecture, and
+`PQ_IO_RS` (a normalized absolute path) with its `PQ_IO_RS_SHA256` names another. Python runs
+only where the pinned file does not exist (the cloud CI gate, until a Bazel Rust build provides
+the library). With the library loaded, a sealed-buffer fill
+hashes on the pass that reads it and `seal` reuses that digest, `copy_extent` (and so
+`publish_copy`, `freeze_file` and the staged materializer) copies and hashes in Rust, and
+`_stable_shard` writes its header and tensor spans and hashes them in Rust. `_stable_shard`
+returns the shard's file record from the bytes as written, on both engines, so `_put_shard` no
+longer reads the shard back. The library takes descriptors and buffers only: every open,
+`O_NOFOLLOW`, stat fence and error text stays in Python. SHA-256 is OpenSSL's `EVP` from the
+system `libcrypto.so.3`, the code `hashlib` runs (AVX2 on dl380g10, which has no SHA-NI; ARMv8
+SHA2 on GB10). `io_rs.hash_files`, `io_rs.check_safetensors_header` (the reference
+`safetensors` tiling rules, stricter than `read_safetensors_header`) and `io_rs.SpillRing` (a
+bounded ticketed read/write queue over caller buffers, `O_DIRECT` with a counted fallback to
+buffered IO, close drains before it raises) are new APIs that no existing caller uses yet. A bad
+configuration raises `IoRsError`; there is no silent fallback. `io_rs.calls` counts the
+answers.
+
 Source: `prismaquant/io_engine.py`, based on `f4d4166b7`.
 Retained PWC windows keep their explicit canonical regular-file metadata fence
 before and after native staged reads. Payload bytes still come from the staged
