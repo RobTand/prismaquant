@@ -102,7 +102,7 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
     w_sum, a_sum = {}, {}
     for start in range(0, weight.shape[0], step):
         tile = slice(start, start + step)
-        source = weight[tile].detach().float()
+        source = weight[tile].detach()
         # One probe shares its outer product across formats. Multiple probes
         # share the projected perturbation across cotangents without a 3D product.
         if single:
@@ -122,38 +122,39 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
             if single and key is not None:
                 ga = grad.T @ dx[key]
             for fmt in formats:
-                rendered = renders[name, fmt][tile].float()
-                dw = (rendered - source).to(weight.dtype).float()
+                rendered = renders[name, fmt][tile].detach()
+                require(rendered.dtype == source.dtype, f"render dtype differs from source for {name}")
+                work = torch.empty_like(rendered, dtype=torch.float32)  # The render's layout, as .float() kept it.
+                dw = torch.sub(rendered, source, out=work)  # Rounds as (r.float() - s.float()).to(s.dtype).
                 w = (gw * dw).sum() if single else dot_probes(rows @ dw.T)
-                w_sum[fmt] = w_sum.get(fmt, 0) + w
+                w_sum[fmt] = w_sum[fmt] + w if fmt in w_sum else w
                 if key is not None:
-                    a = (ga * rendered).sum() if single else dot_probes(dx[key] @ rendered.T)
-                    a_sum[fmt] = a_sum.get(fmt, 0) + a
+                    a = (ga * rendered).sum() if single else dot_probes(dx[key] @ work.copy_(rendered).T)
+                    a_sum[fmt] = a_sum[fmt] + a if fmt in a_sum else a
     return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
 
-def _b2_pullbacks(logits, outputs, draws, probes, stream, names):
+def _b2_pullbacks(logits, outputs, seeds, probes, stream, names):
     import torch
 
-    def gradients(output, **kwargs):
-        require(output.requires_grad, f"priced owners have no gradient: {names[:3]}")
-        grads = torch.autograd.grad(output, outputs, allow_unused=True, **kwargs)
+    def gradients(seed, **kwargs):
+        require(logits.requires_grad, f"priced owners have no gradient: {names[:3]}")
+        grads = torch.autograd.grad(logits, outputs, grad_outputs=seed, allow_unused=True, **kwargs)
         require(all(g is not None for g in grads), f"priced projection has no gradient: {names[:3]}")
         return grads
 
     if stream is None:
-        for i, scalar in enumerate(draws):
-            yield gradients(scalar, retain_graph=i + 1 < probes)
+        for i, seed in enumerate(seeds):
+            yield gradients(seed, retain_graph=i + 1 < probes)
         return
 
     # Warm the native backward on the stream that ran the forward. Each route
     # has its own saved tensors, so the graph belongs to this sequence alone.
-    seeds = (torch.autograd.grad(scalar, logits, retain_graph=True)[0] for scalar in draws)
-    yield gradients(logits, grad_outputs=next(seeds), retain_graph=True)
+    yield gradients(next(seeds), retain_graph=True)
     static = torch.empty_like(logits)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        buffers = gradients(logits, grad_outputs=static, retain_graph=True)
+        buffers = gradients(static, retain_graph=True)
     for seed in seeds:
         static.copy_(seed)
         graph.replay()
@@ -164,9 +165,9 @@ _SavedLogits = namedtuple("_SavedLogits", "tensor probes seed row tokens")
 
 
 def _b2_draws(logits, probes, seed, row, tokens):
-    from .kl_fisher import fisher_probe_scalars
-    return fisher_probe_scalars(logits, seeds=range(seed, seed + probes), token_scope="all",
-                                distribution="rademacher", global_row_offset=row, token_count_override=tokens)
+    from .kl_fisher import fisher_probe_logit_gradients
+    return fisher_probe_logit_gradients(logits, seeds=range(seed, seed + probes), token_scope="all",
+                                        distribution="rademacher", global_row_offset=row, token_count_override=tokens)
 
 
 def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=False, defer_logits=False, rows=None):
@@ -406,10 +407,9 @@ class _B2Replay:
         def gradient(ref):
             if not isinstance(ref, _SavedLogits):
                 return tensor(ref)
-            logits = tensor(ref.tensor).detach().requires_grad_()
+            logits = tensor(ref.tensor)  # The head's pullback is the identity.
             draws = _b2_draws(logits, ref.probes, ref.seed, ref.row, ref.tokens)
-            grads = _b2_pullbacks(logits, [logits], draws, ref.probes, None, ["logits"])
-            return torch.stack([g for g, in grads]).reshape(ref.probes, -1, logits.shape[-1])
+            return torch.stack(list(draws)).reshape(ref.probes, -1, logits.shape[-1])
 
         return [(names, tensor(x), tuple(self.weights[n] for n in names), gradient(g)) for names, x, g in taps]
 
@@ -497,7 +497,7 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
         for names, x, weights, gradient in window:
             rows = x.reshape(-1, x.shape[-1]).float()
             for name, w, g in zip(names, weights, gradient.split([w.shape[0] for w in weights], -1), strict=True):
-                seen[name] = seen.get(name, 0) + g.any().long()
+                seen[name] = seen.get(name, 0) + g.any()
                 if not menus[name]:
                     continue
                 scores = _projection_scores(name, w, g.squeeze(0), x, rows, renders, contracts[name],
