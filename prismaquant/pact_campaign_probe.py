@@ -93,27 +93,40 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
         if key is not None and key not in dx:
             qx = _activation_qdq(x, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
             dx[key] = qx.reshape_as(rows).float() - rows
-    step = max(1, STAGE1_TILE_ELEMENTS // max(weight.shape[1], rows.shape[0]))
+    tile_budget = min(weight.numel(), max(weight.shape[1], STAGE1_TILE_ELEMENTS))
+    single = g.ndim == 2
+    grad_width = rows.shape[0] if single else g.shape[0] * rows.shape[0]
+    step = max(1, tile_budget // max(weight.shape[1], grad_width))
+    probe_step = 1 if single else max(1, tile_budget // max(1, rows.shape[0] * step))
     w_sum, a_sum = {}, {}
     for start in range(0, weight.shape[0], step):
         tile = slice(start, start + step)
-        grad = g[..., tile].float()
         source = weight[tile].detach().float()
         # One probe shares its outer product across formats. Multiple probes
-        # share the projected perturbation across cotangents.
-        single = grad.ndim == 2
+        # share the projected perturbation across cotangents without a 3D product.
         if single:
+            grad = g[..., tile].float()
             gw = grad.T @ rows
+        elif probe_step >= g.shape[0]:
+            grad_flat = g[..., tile].float().reshape(g.shape[0], -1)
+
+        def dot_probes(projected):
+            flat = projected.reshape(-1)
+            if probe_step >= g.shape[0]:
+                return grad_flat @ flat
+            return torch.cat([g[p:p + probe_step, :, tile].float().reshape(-1, flat.numel()) @ flat
+                              for p in range(0, g.shape[0], probe_step)])
+
         for key, (_, formats) in contracts.items():
             if single and key is not None:
                 ga = grad.T @ dx[key]
             for fmt in formats:
                 rendered = renders[name, fmt][tile].float()
                 dw = (rendered - source).to(weight.dtype).float()
-                w = (gw * dw).sum() if single else (grad * (rows @ dw.T)).sum((-1, -2))
+                w = (gw * dw).sum() if single else dot_probes(rows @ dw.T)
                 w_sum[fmt] = w_sum.get(fmt, 0) + w
                 if key is not None:
-                    a = (ga * rendered).sum() if single else (grad * (dx[key] @ rendered.T)).sum((-1, -2))
+                    a = (ga * rendered).sum() if single else dot_probes(dx[key] @ rendered.T)
                     a_sum[fmt] = a_sum.get(fmt, 0) + a
     return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
@@ -233,7 +246,15 @@ class _B2Replay:
                                                 tensor_bytes=size)], directory=tempfile.gettempdir(), max_bytes=size)
             self.scope.callback(store.close)
             host = store.aligned_buffer((0, 0))
-            host.copy_(torch.cat([t.reshape(-1) for t in parts]))
+            dst = host if torch.device(self.device).type == "cpu" else torch.empty(shape, dtype=dtype, device=self.device)
+            offset = 0
+            for t in parts:
+                end = offset + t.numel()
+                dst[offset:end].view(t.shape).copy_(t)
+                offset = end
+            if dst is not host:
+                host.copy_(dst)
+                del dst
             store[0, 0] = host
             del host
             planes[dtype] = store, [t.shape for t in parts]

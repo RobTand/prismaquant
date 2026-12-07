@@ -4817,3 +4817,100 @@ def test_wire_chunks_bound_wide_hessians_and_large_heads():
         chunks = list(_wire_chunks(units, {"weight": shape}, plane_count=2))
         assert [len(chunk) for chunk in chunks] == widths
         assert [unit for chunk in chunks for unit in chunk] == units
+
+
+def test_multiprobe_b2_scoring_stays_within_wave_tile_budget():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant import pact_campaign_probe as probe
+    from prismaquant.pact_campaign_workspace import stage1_space
+
+    probes, tokens, out_dim, in_dim = 16, 256, 2048, 128
+    gen = torch.Generator().manual_seed(5919)
+    weight = torch.randn(out_dim, in_dim, generator=gen, dtype=torch.bfloat16)
+    rendered = torch.randn(out_dim, in_dim, generator=gen, dtype=torch.bfloat16)
+    rows = torch.randn(tokens, in_dim, generator=gen, dtype=torch.float32)
+    grad = torch.randn(probes, tokens, out_dim, generator=gen, dtype=torch.bfloat16)
+    cfg = SimpleNamespace(num_hidden_layers=1, hidden_size=in_dim, vocab_size=out_dim,
+                          num_attention_heads=1, head_dim=in_dim, layer_types=())
+    dense = {"head": SimpleNamespace(out_features=out_dim)}
+    graph = probe._stage1_graph_bytes(cfg, 1, tokens, in_dim, dense, {}, {}, probes)
+    rec = {"head": dict(blob_bytes=16, identity=dict(recipe=dict(body="window", window_bits=8, q256=512)))}
+    space = stage1_space({"head": weight}, rec, cuda=False, sigma_bytes=0, graph_bytes=graph)
+    max_temp_bytes = 0
+
+    class PeakAlloc(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            nonlocal max_temp_bytes
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor):
+                max_temp_bytes = max(max_temp_bytes, out.numel() * out.element_size())
+            return out
+
+    contracts = {None: (SimpleNamespace(static_activation_contract=None), ["fmt"])}
+    with PeakAlloc():
+        scored = probe._projection_scores("head", weight, grad, rows, rows, {("head", "fmt"): rendered}, contracts, {})
+    assert max_temp_bytes <= 4 * weight.numel()
+    assert grad.nbytes + max_temp_bytes < space.renders + space.score
+    dw = (rendered.float() - weight.float()).bfloat16().float()
+    expected = torch.stack([((grad[p].float().T @ rows) * dw).sum() for p in range(probes)])
+    assert torch.allclose(scored["fmt"], expected, rtol=1e-4, atol=1e-4)
+
+    # Tiny weight with large K*T exercises probe chunking too.
+    tiny_w = torch.randn(2, 16, generator=gen, dtype=torch.bfloat16)
+    tiny_r = torch.randn(2, 16, generator=gen, dtype=torch.bfloat16)
+    tiny_x = torch.randn(64, 16, generator=gen, dtype=torch.float32)
+    tiny_g = torch.randn(16, 64, 2, generator=gen, dtype=torch.bfloat16)
+    tiny_scored = probe._projection_scores("tiny", tiny_w, tiny_g, tiny_x, tiny_x,
+                                           {("tiny", "fmt"): tiny_r}, contracts, {})
+    tiny_dw = (tiny_r.float() - tiny_w.float()).bfloat16().float()
+    tiny_expected = torch.stack([((tiny_g[p].float().T @ tiny_x) * tiny_dw).sum() for p in range(16)])
+    assert torch.allclose(tiny_scored["fmt"], tiny_expected, rtol=1e-4, atol=1e-4)
+
+
+def test_b2_replay_write_copies_noncontiguous_taps_without_extra_allocation(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant.pact_campaign_probe import _B2Replay
+    from prismaquant.perturbed_x_cache import ExactCotangentScratch
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr("tempfile.tempdir", None)
+    gen = torch.Generator().manual_seed(5919)
+    base_x = torch.randn(1, 256, 512, generator=gen, dtype=torch.bfloat16)
+    strided_x = base_x.transpose(1, 2)
+    assert not strided_x.is_contiguous() and strided_x.shape == (1, 512, 256)
+    grad = torch.randn(2, 512, 256, generator=gen, dtype=torch.bfloat16)
+    weight = torch.randn(256, 256, generator=gen, dtype=torch.bfloat16)
+    reserved = []
+    guard = SimpleNamespace(check=lambda label, *, reserve_bytes=0, **kw: reserved.append((label, reserve_bytes)) or True)
+    recording = False
+    allocs = []
+    orig_aligned = ExactCotangentScratch.aligned_buffer
+
+    def wrapped_aligned(self, key):
+        nonlocal recording
+        buf = orig_aligned(self, key)
+        recording = True
+        return buf
+
+    monkeypatch.setattr(ExactCotangentScratch, "aligned_buffer", wrapped_aligned)
+
+    class TrackAlloc(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if recording and isinstance(out, torch.Tensor) and func in (
+                torch.ops.aten.empty.memory_format, torch.ops.aten.cat.default,
+                torch.ops.aten.clone.default, torch.ops.aten.contiguous.default,
+            ):
+                allocs.append((str(func), out.numel() * out.element_size()))
+            return out
+
+    with ExitStack() as scope:
+        replay = _B2Replay(scope, {"head": weight}, guard, "cpu")
+        with TrackAlloc():
+            replay.write([(["head"], strided_x, (weight,), grad)])
+        assert recording and allocs == []
+        assert reserved == [("Stage 1 tap spill", 2 * (strided_x.nbytes + grad.nbytes))]
+        (names, rx, rweights, rg), = next(iter(replay))
+        assert names == ["head"] and torch.equal(rx, strided_x) and torch.equal(rg, grad)
+        assert rweights == (weight,)
