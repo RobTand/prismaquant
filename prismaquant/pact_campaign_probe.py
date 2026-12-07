@@ -262,10 +262,11 @@ def _window_layout(window):
 class _B2Replay:
     """Keep exact native tap values in spill tiers until the last render wave of a sequence chunk.
 
-    Non-blocking copies on the capture stream pack each window into one pinned slab, and an
-    IO-engine task writes it to the first tier with room, so the GPU never waits for the disk.
-    Two slabs alternate; the replay reads the next window into the free one while the current
-    one is scored. ``room`` says whether another window of the largest size seen still fits.
+    Each window is copied once into a host slab, and an IO-engine task writes it to the first
+    tier with room, so the capture thread never waits for the disk. Two slabs alternate; the
+    replay reads the next window into the free one while the current one is scored. Ring slabs
+    are pageable and exactly sized: the pinned allocator rounds to a power of two, which on
+    unified memory would hold up to twice each window. ``room`` says whether the chunk may continue.
     """
     SLABS = 2
 
@@ -299,11 +300,10 @@ class _B2Replay:
             self._settle()
             while not self._free.empty():
                 self._free.get()
-            pinned = self.device.type == "cuda"
             reserve_allocation(self.guard.check, "Stage 1 tap spill",
-                               cpu_bytes=self.SLABS * _host_buffer_bytes(size, 4096, pinned))
+                               cpu_bytes=self.SLABS * _host_buffer_bytes(size, 4096, False))
             for _ in range(self.SLABS):
-                self._free.put((_aligned_buffer(size, 4096, pinned), None))
+                self._free.put((_aligned_buffer(size, 4096, False), None))
             self._slab_bytes = size
         slab, event = self._free.get()
         if event is not None:
