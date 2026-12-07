@@ -396,16 +396,16 @@ def source_activation_scales(plan, block, scales, device, *, campaign):
 
 
 def _require_tappable_experts(stacks):
-    """Refuse before any sweep when a priced expert stack does not compute through ``F.linear``.
+    """Refuse before any sweep when a priced expert stack runs a backend no tap observes.
 
     A dispatching experts class (``use_experts_implementation``) runs its own
     forward only for the eager backend; a grouped or batched backend never calls
-    ``F.linear``, so its taps would refuse only after a whole sweep.
+    ``F.linear``, so its taps would refuse only after a whole sweep. ``prismaquant_grouped`` has its own tap.
     """
     for module, _, layer in stacks.values():
         backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
-        require(not hasattr(type(module).forward, "__wrapped__") or backend in (None, "eager"),
-                f"layer {layer} experts run the {backend} backend, which the F.linear tap cannot observe")
+        require(not hasattr(type(module).forward, "__wrapped__") or backend in (None, "eager", "prismaquant_grouped"),
+                f"layer {layer} experts run the {backend} backend, which no Stage 1 tap can observe")
 
 
 def _stage1_routes(plan, spec, base, output, fit, layers):

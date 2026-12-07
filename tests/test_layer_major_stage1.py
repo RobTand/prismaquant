@@ -425,7 +425,7 @@ def test_priced_expert_stacks_must_compute_through_f_linear():
 
     experts = tiny("qwen3_moe")[0].model.layers[0].mlp.experts
     experts.config._experts_implementation = "grouped_mm"
-    with pytest.raises(ValueError, match="grouped_mm backend, which the F.linear tap cannot observe"):
+    with pytest.raises(ValueError, match="grouped_mm backend, which no Stage 1 tap can observe"):
         _require_tappable_experts({"stack": (experts, {}, 0)})
     experts.config._experts_implementation = "eager"
     _require_tappable_experts({"stack": (experts, {}, 0)})
