@@ -65,7 +65,6 @@ def __getattr__(name: str):
 
 
 def solve_case(name, *, root, inputs):
-    require_spark_host()
     name = campaign_label(name)
     doc = _stage_attr("solve_and_publish_v2")(**inputs)
     if not doc["complete"]:
@@ -86,7 +85,6 @@ def solve_case(name, *, root, inputs):
 
 
 def solve_campaign(spec, base, output, *, schedule_base=None):
-    require_spark_host()
     receipt = pin(base, spec["receipt"])
     scope = read_pin(base, spec["scope"])
     cases = spec["cases"]
