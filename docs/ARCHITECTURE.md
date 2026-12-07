@@ -26489,6 +26489,9 @@ The bundle mounts the work directory and each safe shared external wire director
 Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
 It writes results under `work_dir/b2-bundles`.
 The worker loads the teacher once. It computes the native taps once per fit sequence and shares the Fisher distribution across probes.
+For Qwen4 MoE on CUDA with at least eight probes, the worker reserves space for a backward graph.
+When it fits, the first probe warms the native backward kernels. The remaining probes replay them on the same sequence and stream.
+Each forward pass checks the native route IDs and weights against its fit row.
 Before decoding, it checks all waves against the CPU cap, device envelope and physical host floor.
 It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.
 If the full menu fits, the worker scores it in one wave.

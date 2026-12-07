@@ -523,6 +523,7 @@ def _trace_unrouted(stacks, traces):
 
 
 def stage1(spec, base, output, *, device="cuda"):
+    from time import monotonic
     require_spark_host()
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from importlib.util import find_spec
@@ -561,8 +562,14 @@ def stage1(spec, base, output, *, device="cuda"):
     calibration = read_pin(base, spec["calibration"])
     require(calibration["fit_ids_sha256"] == token_ids_int32_sha256(fit) and calibration["fit_tokens"] == fit.numel(),
             "Hessian and B2 draws differ")
+    start = monotonic()
+    def progress(message):
+        print(f"[stage1] {monotonic() - start:.3f}s {message}", flush=True)
+
     guard = campaign_capture_guard(device)
+    progress("load teacher")
     model, profile, source_files = native_teacher(plan, spec, base, output, device=device, resource_check=guard.check)
+    progress("teacher ready")
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
     weights_by_shard, dense, stacks = [], {}, {}
     for _, block, members, _ in rosters:
@@ -638,9 +645,17 @@ def stage1(spec, base, output, *, device="cuda"):
         if spaces and not waves:
             reserve_allocation(guard.check, "Stage 1 teacher capture", device_bytes=graph)
             replay = _B2Replay(scope, {k: w for weights in weights_by_shard for k, w in weights.items()}, guard, fit.device)
-            for window in teacher_windows():
+            progress(f"capture {len(fit)} sequences, backward graph={graph_replay}")
+            spill_seconds = 0.
+            for i, window in enumerate(teacher_windows(), 1):
+                spilling = monotonic()
                 replay.write(window)
+                spill_seconds += monotonic() - spilling
                 del window
+                if i % 16 == 0:
+                    progress(f"captured {i}/{len(fit)}")
+            stored = sum(store.tensor_bytes for _, planes in replay.windows for store, _ in planes.values())
+            progress(f"capture complete, scratch={stored} bytes, write={spill_seconds:.3f}s")
             model = modules = None
             release_streamed_anchor_allocator_cache(fit.device)
             spaces = replay_spaces
@@ -653,17 +668,20 @@ def stage1(spec, base, output, *, device="cuda"):
             reserve_stage1_wave(guard.check, wave, spaces)
             renders = {}
             formats_by_shard = defaultdict(list)
+            progress(f"decode {len(wave)} shard-format pairs")
             for i, fmt in wave:
                 renders.update(decode(i, fmt))
                 formats_by_shard[i].append(fmt)
             menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
                      if block["module"] not in fixed for member in members}
+            progress("score wave")
             scores, counts = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
                                         spec["k_probes"], spec["seed_base"], unrouted, structures=member_structures,
                                         windows=teacher_windows() if replay is None else replay)
             require(seen is None or seen == counts, "gradient counts differ across Stage 1 waves")
             seen = counts
             result.update(scores)
+            progress("wave complete")
             del renders
             if waves:
                 release_streamed_anchor_allocator_cache(fit.device)
