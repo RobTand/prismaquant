@@ -38,6 +38,16 @@ BAZEL_ERROR_CLASS = re.compile(
     r'Build did NOT complete successfully|Server terminated abruptly|Bazel ran out of memory and crashed)\b')
 # dl380g10 has 40 physical cores; the rest of the host uses some (Fleet lead 3, 2026-11-19: load1 101 at 52 actions).
 AMD64_TASK_BUDGET = 36
+# BuildBuddy's free cloud x64 executors: 16 of their 20 cores.
+CLOUD_TASK_BUDGET = 16
+# bbrun.pool_headers(cloud=True); tests/test_prequeue.py keeps the two equal.
+CLOUD_HEADERS = ['--remote_exec_header=x-buildbuddy-platform.use-self-hosted-executors=false',
+                 '--remote_exec_header=x-buildbuddy-platform.Pool=default']
+
+
+def cloud_shard(index, count):
+    """The lowest third of a multi-shard amd64 PR run, at least one shard, runs on cloud x64."""
+    return count > 1 and index < max(1, count // 3)
 
 
 class GateError(RuntimeError):
@@ -135,8 +145,10 @@ def estimated_test_durations(tests, durations):
     return {label: measured.get(label, default) for label in tests}
 
 
-def partition_population(population, *, shard_count=8, tests=None, durations=None):
-    """Balance measured test time when available, otherwise stride by count."""
+def partition_population(population, *, shard_count=8, tests=None, durations=None, cloud=False):
+    """Balance measured test time when available, otherwise stride by count.
+
+    With cloud, each cloud shard takes the longest tests that fit its equal share of the time."""
     labels = sorted(set(population))
     if not labels:
         raise GateError('full population is empty')
@@ -155,8 +167,12 @@ def partition_population(population, *, shard_count=8, tests=None, durations=Non
         estimated = estimated_test_durations(tests, durations)
         if estimated:
             loads = [0] * count
+            front = sum(cloud_shard(index, count) for index in range(count)) if cloud else 0
+            target = sum(estimated.values()) / count
             for label in sorted(tests, key=lambda label: (-estimated[label], label)):
-                index = min(range(count), key=lambda index: (loads[index], len(shards[index]), index))
+                index = min(range(front), key=lambda index: (loads[index], len(shards[index]), index), default=None)
+                if index is None or shards[index] and loads[index] + estimated[label] > target:
+                    index = min(range(front, count), key=lambda index: (loads[index], len(shards[index]), index))
                 shards[index].append(label)
                 loads[index] += estimated[label]
             for label in sorted(set(labels) - tests):
@@ -300,7 +316,7 @@ def load_shard_manifest(reference, fetch):
         targets = shards[index]
         if partition_digest(targets) != reference['partition_sha256']:
             raise GateError('shard manifest partition digest does not match')
-        return {**reference, 'targets': targets, 'tests': sorted(set(targets) & set(tests))}
+        return {**reference, 'targets': targets, 'tests': sorted(set(targets) & set(tests)), 'shards': len(shards)}
     except (ValueError, KeyError, TypeError, AttributeError, OSError):
         raise GateError('shard manifest is malformed or unavailable') from None
 
@@ -376,9 +392,14 @@ def execute_shard(manifest, *, root=None, runner=subprocess.run, fetch=None):
     patterns, bep = private / 'targets.txt', private / 'events.jsonl'
     patterns.write_text('\n'.join(targets) + '\n')
     config = 'remote' if architecture == 'amd64' else 'remote-arm64'
-    # A record shard keeps 16, so that it leaves room for gates on the shared executor.
-    jobs = min(16, AMD64_TASK_BUDGET // manifest.get('concurrent_shards', 1)) if architecture == 'amd64' else 16
+    count = manifest.get('shards', 1)
+    # Records run one shard at a time and feed gate_durations.json, so they stay on one pool.
+    cloud = manifest['mode'] == 'pr' and architecture == 'amd64' and cloud_shard(manifest['index'], count)
+    # Concurrent shards share their pool's budget. A record shard keeps 16, so that it leaves room for gates.
+    peers = min(manifest.get('concurrent_shards', 1), sum(cloud_shard(i, count) == cloud for i in range(count)))
+    jobs = min(16, (CLOUD_TASK_BUDGET if cloud else AMD64_TASK_BUDGET) // peers) if architecture == 'amd64' else 16
     command = ['bazel', 'test' if tests else 'build', '--config=' + config, '--config=ci', f'--jobs={jobs}',
+               *(CLOUD_HEADERS if cloud else []),
                '--spawn_strategy=remote,local', '--remote_local_fallback=false',
                # A PR or queue shard stops at its first failed test; a record lists every failure.
                '--keep_going' if manifest['mode'] == 'main' else '--nokeep_going',

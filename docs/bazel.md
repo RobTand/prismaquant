@@ -128,6 +128,21 @@ to BuildBuddy's hosted arm64 executors, with no fallback. Remote Bazel runners
 keep their existing four-CPU cloud placement. Hosted pytest exception lanes stay
 on GitHub-hosted runners.
 
+An amd64 PR or queue gate with two or more shards also uses BuildBuddy's cloud
+x64 executors. Post-merge records stay on `selfhosted-amd64`, because they run one
+shard at a time and give the times in `tools/ci/gate_durations.json`.
+The lowest third of the shards, at least one, send the remote execution headers
+`use-self-hosted-executors=false` and `Pool=default` (`bbrun.pool_headers`).
+The other shards stay on `selfhosted-amd64`. The planner fills the cloud shards
+with the longest tests, up to their share of the estimated time, and balances the
+rest across the self-hosted shards. Bazel computes the action key on the client
+from the platform properties. The headers are request metadata that BuildBuddy
+applies after those properties, so they do not change the key. Thus both pools
+read and write the same action-cache entries: the prequeue and gate shard counts
+and pool splits can differ without a cache miss. Prequeue starts its shards in
+pairs of one cloud and one self-hosted shard and sends `--cloud` to `bbrun.py`
+for each cloud shard.
+
 PR fallback submits six amd64 shards. For an impacted PR, each shard budget is
 one sixth of the full eligible test count or estimated test time. The planner
 runs the selection itself if it fits both budgets. A selection with only build
@@ -136,9 +151,11 @@ Empty selections submit no execution work.
 For larger selections, the planner divides each selected total by its budget
 and rounds up. It takes the greater count, capped at six and at the number of
 selected tests. Each child runs one partition. Post-merge records and
-development runs submit one shard at a time. Each amd64 shard sets `--jobs` to
-36 divided by its batch size, rounded down, with a maximum of 16: 6 for a
-six-shard PR gate and 16 for a record shard. Each arm64
+development runs submit one shard at a time. Concurrent amd64 shards share the
+budget of their pool: 36 jobs on `selfhosted-amd64` and 16 on cloud x64. Each
+shard sets `--jobs` to its pool budget divided by the number of its pool's shards
+in the batch, rounded down, with a maximum of 16: 8 for each cloud shard and 9
+for each self-hosted shard of a six-shard PR gate, and 16 for a record shard. Each arm64
 shard uses `--jobs=16`. Each child runner has a 55-minute request cap and a
 58-minute controller deadline. GitHub allows 140 minutes for the job.
 Mergify applies its separate 90-minute check timeout.
@@ -156,7 +173,7 @@ bound gate overlap. There is no shared GitHub job concurrency group, because
 GitHub cancels an older pending job when a newer one queues, causing Mergify
 to see a failed check and dequeue it. For Bazel, lock or workflow changes, one
 batch-draft fallback controller with six shards can submit six Remote
-Bazel runs per repo. Extra runs queue on the self-hosted executors
+Bazel runs per repo. Extra runs queue on the executors of their pool
 rather than fail; this appears as longer shards, not errors. This exception does
 not permit concurrent agent or development runs.
 
