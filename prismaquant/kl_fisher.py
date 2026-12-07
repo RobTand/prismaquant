@@ -115,6 +115,22 @@ def fisher_probe_scalar(
     Callers must also supply the global token normalizer. None preserves the
     legacy generator and exact draws; it is not the row-indexed reference.
     """
+    return next(fisher_probe_scalars(logits, seeds=(seed,), token_scope=token_scope, temperature=temperature,
+                                     distribution=distribution, token_count_override=token_count_override,
+                                     global_row_offset=global_row_offset))
+
+
+def fisher_probe_scalars(
+    logits: torch.Tensor,
+    *,
+    seeds,
+    token_scope: str = "last",
+    temperature: float = 1.0,
+    distribution: str = "gaussian",
+    token_count_override: int | None = None,
+    global_row_offset: int | None = None,
+):
+    """Draw each scalar from the same teacher distribution and global token count."""
     temp = float(temperature)
     if not math.isfinite(temp) or temp <= 0.0:
         raise ValueError("temperature must be positive")
@@ -145,24 +161,26 @@ def fisher_probe_scalar(
             else:
                 target.bernoulli_(0.5, generator=generator).mul_(2.0).sub_(1.0)
 
-        if global_row_offset is None:
-            # Keep the original Gaussian operator as well as its seed/layout.
-            generator.manual_seed(int(seed))
-            if distribution == "gaussian":
-                noise = torch.randn(probs.shape, generator=generator,
-                                    device=probs.device, dtype=torch.float32)
+    for seed in seeds:
+        with torch.no_grad():
+            if global_row_offset is None:
+                # Keep the original Gaussian operator as well as its seed/layout.
+                generator.manual_seed(int(seed))
+                if distribution == "gaussian":
+                    noise = torch.randn(probs.shape, generator=generator,
+                                        device=probs.device, dtype=torch.float32)
+                else:
+                    noise = torch.empty_like(probs, dtype=torch.float32)
+                    fill_noise(noise, int(seed))
             else:
                 noise = torch.empty_like(probs, dtype=torch.float32)
-                fill_noise(noise, int(seed))
-        else:
-            noise = torch.empty_like(probs, dtype=torch.float32)
-            for local_row in range(selected.shape[0]):
-                domain = (f"{ROW_PROBE_LAYOUT}:{int(seed)}:{token_scope}:"
-                          f"{global_row_offset + local_row}:"
-                          f"{selected.shape[1]}:{selected.shape[2]}")
-                row_seed = int.from_bytes(hashlib.sha256(domain.encode("ascii")).digest()[:8], "little")
-                fill_noise(noise[local_row], row_seed)
-        root_noise = root * noise
-        probe = root_noise - probs * root_noise.sum(dim=-1, keepdim=True)
-        probe = probe / math.sqrt(float(token_count))
-    return torch.sum(scaled * probe)
+                for local_row in range(selected.shape[0]):
+                    domain = (f"{ROW_PROBE_LAYOUT}:{int(seed)}:{token_scope}:"
+                              f"{global_row_offset + local_row}:"
+                              f"{selected.shape[1]}:{selected.shape[2]}")
+                    row_seed = int.from_bytes(hashlib.sha256(domain.encode("ascii")).digest()[:8], "little")
+                    fill_noise(noise[local_row], row_seed)
+            root_noise = root * noise
+            probe = root_noise - probs * root_noise.sum(dim=-1, keepdim=True)
+            probe = probe / math.sqrt(float(token_count))
+        yield torch.sum(scaled * probe)

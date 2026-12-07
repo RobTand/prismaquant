@@ -84,111 +84,125 @@ def projection_taps(dense, packed, observe, *, capture_packed=None):
         yield
 
 
-def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima):
+def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, deltas=None):
     import torch
     from .perturbed_x_cache import _activation_qdq
 
-    dx = {}
+    dx = {} if deltas is None else deltas
     for key, (spec, _) in contracts.items():
-        if key is not None:
+        if key is not None and key not in dx:
             qx = _activation_qdq(x, spec, maxima if spec.static_activation_contract else {}, name, fp32=True)
             dx[key] = qx.reshape_as(rows).float() - rows
-            del qx
-    step = max(1, STAGE1_TILE_ELEMENTS // weight.shape[1])
+    step = max(1, STAGE1_TILE_ELEMENTS // max(weight.shape[1], rows.shape[0]))
     w_sum, a_sum = {}, {}
     for start in range(0, weight.shape[0], step):
         tile = slice(start, start + step)
-        grad = g[:, tile].T
-        gw = grad @ rows
+        grad = g[..., tile]
         source = weight[tile].detach().float()
+        # One probe shares its outer product across formats. Multiple probes
+        # share the projected perturbation across cotangents.
+        single = grad.ndim == 2
+        if single:
+            gw = grad.T @ rows
         for key, (_, formats) in contracts.items():
-            ga = None if key is None else grad @ dx[key]
+            if single and key is not None:
+                ga = grad.T @ dx[key]
             for fmt in formats:
                 rendered = renders[name, fmt][tile].float()
                 dw = (rendered - source).to(weight.dtype).float()
-                w_sum[fmt] = w_sum.get(fmt, 0) + (gw * dw).sum(dtype=torch.float32)
-                if ga is not None:
-                    a_sum[fmt] = a_sum.get(fmt, 0) + (ga * rendered).sum(dtype=torch.float32)
-                del rendered, dw
-            del ga
+                w = (gw * dw).sum() if single else (grad * (rows @ dw.T)).sum((-1, -2))
+                w_sum[fmt] = w_sum.get(fmt, 0) + w
+                if key is not None:
+                    a = (ga * rendered).sum() if single else (grad * (dx[key] @ rendered.T)).sum((-1, -2))
+                    a_sum[fmt] = a_sum.get(fmt, 0) + a
     return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
 
-def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed, unrouted=frozenset(),
-               *, structures=None):
-    """Accumulate half the squared joint W+A+WA projection per sequence and probe."""
+def _b2_windows(model, fit_ids, dense, packed, probes, seed):
     import torch
-    from .format_registry import get_format
-    from .joint_served_activation import FORMAT_MAXIMA_KEY, format_activation_maxima
-    from .kl_fisher import fisher_probe_scalar
-    from .perturbed_x_cache import _activation_max_abs_lookup
+    from .kl_fisher import fisher_probe_scalar, fisher_probe_scalars
 
-    menus = formats if isinstance(formats, dict) else dict.fromkeys((name for name, _ in renders), formats)
-    menus = {name: tuple(dict.fromkeys(menu)) for name, menu in menus.items()}
-    spec_for = cache(get_format)
-    require(unrouted.isdisjoint(dense), "dense owner marked unrouted")
-    @cache
-    def contract_groups(menu, owner, structure):
-        groups = {}
-        for fmt in menu:
-            spec = spec_for(fmt, structure=structure)
-            maximum = (_activation_max_abs_lookup(format_activation_maxima(maxima, spec), owner)
-                       if owner is not None and spec.static_activation_contract else None)
-            key = (spec.activation_contract or spec.activation_quantize_dequantize, spec.act_bits,
-                   spec.act_group_size, spec.static_activation_contract, maximum) if spec.act_quant_changes_input else None
-            groups.setdefault(key, (spec, []))[1].append(fmt)
-        return groups
-    # Without format overrides, every static format for an owner uses the same maximum.
-    scoped = (maxima or {}).get(FORMAT_MAXIMA_KEY)
-    contracts = {name: contract_groups(menu, name if scoped else None, structures[name] if structures is not None else None)
-                 for name, menu in menus.items()}
-    totals, seen = {}, {}
     captured = []
-    require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
-
     def observe(names, x, weights, out):
-        # A frozen projection of rows fetched with integer IDs has no upstream grad_fn.
-        captured.append((out.requires_grad_(True), names, x.detach(), weights))
+        captured.append((out.requires_grad_(True), names, x, weights))
 
-    if packed and not isinstance(packed[0], tuple):
-        packed = [(*packed, routes)]
-    stacks = [(module, groups, lambda lookup=lookup: lookup(sequence))
-              for module, groups, lookup in packed or ()]
-    def accumulate(grads, active):
-        for (_, group, x, weights), grad in zip(captured, grads, strict=True):
-            require(grad is not None, f"priced projection has no gradient: {group}")
-            rows = x.reshape(-1, x.shape[-1]).float()
-            for name, w, g in zip(group, weights, grad.split([w.shape[0] for w in weights], -1), strict=True):
-                g = g.detach().reshape(-1, w.shape[0]).float()
-                active[name] = g.any() | active.get(name, False)
-                if not menus[name]:
-                    continue
-                scores = _projection_scores(name, w, g, x, rows, renders, contracts[name], maxima)
-                for fmt, z in scores.items():
-                    key = name, fmt
-                    totals[key] = totals.get(key, 0) + z.double().square() / (2 * probes)
-
-    def score_window(sequence, ids):
+    stacks = [(module, groups, lambda lookup=lookup: lookup(sequence)) for module, groups, lookup in packed]
+    def capture(sequence, ids):
         logits = model(input_ids=ids.unsqueeze(0), use_cache=False).logits
         names = [name for _, group, _, _ in captured for name in group]
         require(len(names) == len(set(names)) and dense.keys() <= set(names), "incomplete or repeated dense taps")
         if not captured:
-            return  # This token window did not route to this expert shard.
-        active = {}
+            return []
+        sampling = dict(token_scope="all", distribution="rademacher", global_row_offset=sequence,
+                        token_count_override=fit_ids.numel())
+        draws = ((fisher_probe_scalar(logits, seed=seed, **sampling),) if probes == 1 else
+                 fisher_probe_scalars(logits, seeds=range(seed, seed + probes), **sampling))
         outputs = [out for out, *_ in captured]
-        for probe in range(probes):
-            scalar = fisher_probe_scalar(logits, seed=seed + probe, token_scope="all", distribution="rademacher",
-                                         global_row_offset=sequence, token_count_override=fit_ids.numel())
+        gradients = [[] for _ in outputs]
+        for idx, scalar in enumerate(draws):
             require(scalar.requires_grad, f"priced owners have no gradient: {names[:3]}")
-            accumulate(torch.autograd.grad(scalar, outputs, retain_graph=probe + 1 < probes, allow_unused=True), active)
-            del scalar
-        for name, present in active.items():
-            seen[name] = seen.get(name, 0) + present.long()
+            grads = torch.autograd.grad(scalar, outputs, retain_graph=idx + 1 < probes, allow_unused=True)
+            for group, g in zip(gradients, grads, strict=True):
+                require(g is not None, f"priced projection has no gradient: {names[:3]}")
+                group.append(g.detach())
+        inputs = {x: x.detach() for _, _, x, _ in captured}
+        return [(names, inputs[x], weights, torch.stack(group).reshape(probes, -1, out.shape[-1]))
+                for (out, names, x, weights), group in zip(captured, gradients, strict=True)]
 
     with projection_taps(dense, stacks, observe):
         for sequence, ids in enumerate(fit_ids):
-            score_window(sequence, ids)
+            window = capture(sequence, ids)
             captured.clear()
+            yield window
+            del window
+
+
+def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed, unrouted=frozenset(),
+               *, structures=None, windows=None):
+    """Accumulate half the squared joint W+A+WA projection per sequence and probe."""
+    import torch
+    from .format_registry import get_format
+    from .joint_served_activation import format_activation_maxima
+    from .perturbed_x_cache import _activation_max_abs_lookup
+
+    menus = formats if isinstance(formats, dict) else dict.fromkeys((name for name, _ in renders), formats)
+    spec_for = cache(get_format)
+    require(unrouted.isdisjoint(dense), "dense owner marked unrouted")
+    contracts = {}
+    for name, menu in menus.items():
+        groups = {}
+        for fmt in dict.fromkeys(menu):
+            spec = spec_for(fmt, structure=structures[name] if structures is not None else None)
+            maximum = (_activation_max_abs_lookup(format_activation_maxima(maxima, spec), name)
+                       if spec.static_activation_contract else None)
+            key = (spec.activation_contract or spec.activation_quantize_dequantize, spec.act_bits,
+                   spec.act_group_size, spec.static_activation_contract, maximum) if spec.act_quant_changes_input else None
+            groups.setdefault(key, (spec, []))[1].append(fmt)
+        contracts[name] = groups
+    totals, seen = {}, {}
+    require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
+    if packed and not isinstance(packed[0], tuple):
+        packed = [(*packed, routes)]
+    if windows is None:
+        windows = _b2_windows(model, fit_ids, dense, packed or (), probes, seed)
+
+    def accumulate(window):
+        deltas = {}
+        for names, x, weights, gradient in window:
+            rows = x.reshape(-1, x.shape[-1]).float()
+            for name, w, g in zip(names, weights, gradient.split([w.shape[0] for w in weights], -1), strict=True):
+                seen[name] = seen.get(name, 0) + g.any().long()
+                if not menus[name]:
+                    continue
+                scores = _projection_scores(name, w, g.squeeze(0).float(), x, rows, renders, contracts[name],
+                                            maxima, deltas=deltas.setdefault(x, {}))
+                for fmt, z in scores.items():
+                    key = name, fmt
+                    totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
+
+    for window in windows:
+        accumulate(window)
+        del window
     seen = {name:count.item() for name,count in seen.items()}
     require(unrouted.isdisjoint(seen) and not any(n in unrouted for n, _ in totals),
             "trace-unrouted owner received a gradient")

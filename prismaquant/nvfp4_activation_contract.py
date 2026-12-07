@@ -1498,15 +1498,14 @@ def nvfp4_e2m1_code(normalized: _this.torch.Tensor) -> _this.torch.Tensor:
     return index | (torch.signbit(normalized).to(index.dtype) << 3)
 
 
-def nvfp4_two_term_parts(rows):
+def _nvfp4_two_terms(rows, *, pack):
     """Return packed E2M1, row multipliers, UE4M3 and FP32 values per term."""
     torch = _this.torch
     if rows.ndim != 2 or not rows.shape[1] or rows.shape[1] % 16:
         raise ValueError("dynamic NVFP4 requires complete rows of group-16 inputs")
     x = rows.float()
     limit = torch.finfo(torch.float32).max
-    parts = []
-    for _ in range(2):
+    for term in range(2):
         peak = x.abs().amax(dim=1, keepdim=True)
         torch._assert_async(peak.isfinite().all(), "expected finite FP32 activations and residuals")
         multiplier = torch.where((peak.double() / 2688).float() == 0, 1.,
@@ -1517,19 +1516,27 @@ def nvfp4_two_term_parts(rows):
         group_codes = scale.to(torch.float8_e4m3fn)
         scale = group_codes.float()
         normalized = torch.where(scale == 0, 0., ((groups * multiplier.unsqueeze(-1)) / scale).clamp(-6, 6))
-        code = nvfp4_e2m1_code(normalized)
-        packed = (code[..., ::2] | (code[..., 1::2] << 4)).flatten(1).to(torch.uint8)
-        values = _e2m1_positive_table(x.device)[code & 7]
-        values = torch.copysign(values, normalized)
+        magnitude = nvfp4_e2m1_magnitude_index(normalized)
+        values = torch.copysign(_e2m1_positive_table(x.device)[magnitude], normalized)
         decoded = ((values * scale) / multiplier.unsqueeze(-1)).clamp(-limit, limit).flatten(1)
-        parts.append((packed, multiplier, group_codes.flatten(1), decoded))
-        x = x - decoded
-    return tuple(parts)
+        if pack:
+            code = magnitude | (torch.signbit(normalized).to(magnitude.dtype) << 3)
+            packed = (code[..., ::2] | (code[..., 1::2] << 4)).flatten(1).to(torch.uint8)
+            yield packed, multiplier, group_codes.flatten(1), decoded
+        else:
+            yield decoded
+        if term == 0:
+            x = x - decoded
+
+
+def nvfp4_two_term_parts(rows):
+    """Return packed E2M1, row multipliers, UE4M3 and FP32 values per term."""
+    return tuple(_nvfp4_two_terms(rows, pack=True))
 
 
 def nvfp4_two_term_qdq(x):
-    hi, lo = nvfp4_two_term_parts(x.reshape(-1, x.shape[-1]))
-    return (hi[3] + lo[3]).reshape(x.shape)
+    hi, lo = _nvfp4_two_terms(x.reshape(-1, x.shape[-1]), pack=False)
+    return (hi + lo).reshape(x.shape)
 
 
 class ActivationScaleContractError(RuntimeError):
