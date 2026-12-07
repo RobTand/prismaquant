@@ -586,12 +586,6 @@ def git_blob_sha1hex(data: bytes | bytearray | memoryview) -> str:
 
 
 def bytes_sha256hex(data: bytes | bytearray | memoryview) -> str:
-    if os.environ.get("PQ_CATALOG_RS") is not None:
-        from .catalog_rs import rs_bytes_sha256hex
-
-        digest = rs_bytes_sha256hex(data)
-        if digest is not None:
-            return digest
     return hashlib.sha256(data).hexdigest()
 
 
