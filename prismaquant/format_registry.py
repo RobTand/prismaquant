@@ -345,7 +345,7 @@ def parse_family_rung(fmt: object):
     return family_hook(family, "parse_format_name")(fmt)
 
 
-def get_format(name: str) -> FormatSpec:
+def get_format(name: str, *, structure: str | None = None) -> FormatSpec:
     canonical = canonical_format_name(name)
     if canonical not in REGISTRY:
         # A lane family's rungs are parameters of the family, not registry
@@ -366,7 +366,7 @@ def get_format(name: str) -> FormatSpec:
         if family is not None:
             from .lane_spec import family_hook
 
-            spec = family_hook(family, "synthesize_format")(canonical)
+            spec = family_hook(family, "synthesize_format")(canonical, structure=structure)
             if spec is not None:
                 return spec
         from .stock_formats import _refuse_unknown_format

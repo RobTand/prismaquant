@@ -2530,9 +2530,10 @@ def test_mixed_b2_uses_only_the_static_candidate_maximum():
     dynamic = "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2"
     static = "TESSERA_E2M1_K2_R896"
 
-    def prices(formats, maxima):
+    def prices(formats, maxima, structures=None):
         return measure_b2(model, torch.tensor([[0, 1], [2, 3]]), {"proj": model.proj}, None, None,
-                          {("proj", fmt): model.proj.weight for fmt in formats}, formats, maxima, 2, 5774)[0]
+                          {("proj", fmt): model.proj.weight for fmt in formats}, formats, maxima, 2, 5774,
+                          structures=structures)[0]
 
     reference = prices([dynamic], {})
     mixed = prices([bf16, dynamic, static], {"proj": 2.})
@@ -2544,6 +2545,12 @@ def test_mixed_b2_uses_only_the_static_candidate_maximum():
     scoped = prices([static, other], maxima)
     assert scoped == prices([static], {"proj": 2.}) | prices([other], {"proj": 5.})
     assert scoped["proj", static] != scoped["proj", other]
+    full = FP4 + "_R1024"
+    t2 = "@e2m1_group16_ue4m3_dynamic_t2"
+    for structure in ("dense", "routed_moe"):
+        costs = prices([static, full, static + t2, full + t2], {"proj": 2.}, {"proj": structure})
+        assert costs["proj", full] == costs["proj", static] > 0
+        assert costs["proj", full + t2] == costs["proj", static + t2] > 0
 
 
 def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
@@ -2618,12 +2625,12 @@ def test_stage1_binds_registered_quantizer_before_calibration(tmp_path, monkeypa
     from prismaquant import nvfp4_activation_contract as owner
     from prismaquant import pact_campaign_probe as probe
 
-    static = "TESSERA_E2M1_K2_R896"
-    dynamic = "TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2"
+    static = "TESSERA_E2M1_K2_R1024"
+    dynamic = static + "@e2m1_group16_ue4m3_dynamic_t2"
     fmt = dynamic if case == "dynamic" else static
     block = dict(module="q", members=["q"], candidate_formats=[["choice", fmt]])
     topo = write(tmp_path, "topo", codec.encoded(dict(blocks=[block])))
-    plan = write(tmp_path, "plan", codec.encoded(dict(fixed_members={}, topology_sha256=topo["sha256"])))
+    plan = write(tmp_path, "plan", codec.encoded(dict(stacks={}, fixed_members={}, topology_sha256=topo["sha256"])))
     spec = dict(block="q", start=0, end=1, plan_inputs=plan, topology=topo, fit_ids={"path":"ids"})
     calls = []
     def register(*, require, context):
@@ -3969,8 +3976,8 @@ def stage1_bundle(tmp_path, monkeypatch, put):
     profile = SimpleNamespace(live_to_recipe_name=lambda name: name,
                               packed_expert_parent_for_projection=lambda role: "gate_up",
                               packed_expert_projection_names=lambda parent: ("gate", "up"))
-    menus = [BF + "_R1024", FP8 + "_R1024@e4m3_per_row_unfloored_t2",
-             FP4 + "_R896@e2m1_group16_ue4m3_dynamic_t2", FP8 + "_R1088@e4m3_per_row_unfloored_t2"]
+    menus = [BF + "_R2560", FP8 + "_R2048@e4m3_per_row_unfloored_t2",
+             FP4 + "_R1024@e2m1_group16_ue4m3_dynamic_t2", FP4 + "_R384@e2m1_group16_ue4m3_dynamic_t2"]
     dense, fixed = "layers.0.dense", "layers.1.fixed"
     blocks = [dict(module=dense, layer_index=0, members=[dense], candidate_formats=[[f, f] for f in menus])]
     stacks, units, bounds = {}, {}, [(dense, 0, 1)]

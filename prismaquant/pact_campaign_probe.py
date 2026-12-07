@@ -114,7 +114,8 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima):
     return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
 
-def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed, unrouted=frozenset()):
+def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed, unrouted=frozenset(),
+               *, structures=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe."""
     import torch
     from .format_registry import get_format
@@ -124,13 +125,13 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
 
     menus = formats if isinstance(formats, dict) else dict.fromkeys((name for name, _ in renders), formats)
     menus = {name: tuple(dict.fromkeys(menu)) for name, menu in menus.items()}
-    specs = {fmt: get_format(fmt) for fmt in dict.fromkeys(fmt for menu in menus.values() for fmt in menu)}
+    spec_for = cache(get_format)
     require(unrouted.isdisjoint(dense), "dense owner marked unrouted")
     @cache
-    def contract_groups(menu, owner):
+    def contract_groups(menu, owner, structure):
         groups = {}
         for fmt in menu:
-            spec = specs[fmt]
+            spec = spec_for(fmt, structure=structure)
             maximum = (_activation_max_abs_lookup(format_activation_maxima(maxima, spec), owner)
                        if owner is not None and spec.static_activation_contract else None)
             key = (spec.activation_contract or spec.activation_quantize_dequantize, spec.act_bits,
@@ -139,7 +140,8 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
         return groups
     # Without format overrides, every static format for an owner uses the same maximum.
     scoped = (maxima or {}).get(FORMAT_MAXIMA_KEY)
-    contracts = {name: contract_groups(menu, name if scoped else None) for name, menu in menus.items()}
+    contracts = {name: contract_groups(menu, name if scoped else None, structures[name] if structures is not None else None)
+                 for name, menu in menus.items()}
     totals, seen = {}, {}
     captured = []
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
@@ -430,9 +432,13 @@ def stage1(spec, base, output, *, device="cuda"):
     measured_environment(plan, spec, "capture")
     rosters = campaign_rosters(plan, read_pin(base, spec["topology"]), spec, "Stage 1")
     fixed = plan["fixed_members"]
-    static = {b["module"]: {fmt for fmt in formats if static_activation_contract_for(fmt)}
-              for _, b, _, formats in rosters if b["module"] not in fixed}
-    quantizers = {name: bind_joint_served_quantizer({name: fmts}, context="PACT Stage 1 B2")
+    block_menus = {b["module"]: formats for _, b, _, formats in rosters if b["module"] not in fixed}
+    structures = {name: "routed_moe" if name in plan["stacks"] else "dense" for name in block_menus}
+    member_structures = {m: structures[b["module"]] for _, b, members, _ in rosters if b["module"] not in fixed
+                         for m in members}
+    static = {name: {fmt for fmt in menu if static_activation_contract_for(fmt, structure=structures[name])}
+              for name, menu in block_menus.items()}
+    quantizers = {name: bind_joint_served_quantizer({name: fmts}, context="PACT Stage 1 B2", structure_by_qname=structures)
                   for name, fmts in static.items()}
     fit = read_tensors(base, spec["fit_ids"])["input_ids"].long().to(device)
     input_globals = {}
@@ -522,7 +528,7 @@ def stage1(spec, base, output, *, device="cuda"):
         menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
                  if block["module"] not in fixed for member in members}
         scores, counts = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
-                                    spec["k_probes"], spec["seed_base"], unrouted)
+                                    spec["k_probes"], spec["seed_base"], unrouted, structures=member_structures)
         require(seen is None or seen == counts, "gradient counts differ across Stage 1 waves")
         seen = counts
         result.update(scores)
