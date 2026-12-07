@@ -6089,6 +6089,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/source_read_plan",
+        ":prismaquant/streamed_model_identity",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tessera_serving_runtime_pin",
         "@pq_pip//safetensors",
