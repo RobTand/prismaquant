@@ -1,0 +1,34 @@
+[package]
+name = "pq-io-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Fused pread+SHA-256 (OpenSSL EVP), copy+SHA-256, safetensors shard streaming and an async spill ring for prismaquant.io_rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rayon = "=1.12.0"
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "thin"
+panic = "unwind"
+overflow-checks = true
+
+# Self-contained: this crate is its own workspace root.
+[workspace]
