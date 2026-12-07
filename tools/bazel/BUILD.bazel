@@ -1,4 +1,5 @@
 load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -67,4 +68,22 @@ py_library(
         "python_runner.py",
         "runtime.py",
     ],
+)
+
+# The rust/crates engines. Their sources are files of the root package, so each
+# target lists them; a missing file fails the compile.
+_ALLOCATOR_CORE = ["//:rust/crates/pq-allocator-core-rs/src/" + name for name in ["lib.rs", "ffi.rs"]]
+
+rust_shared_library(
+    name = "pq_allocator_core_rs",
+    srcs = _ALLOCATOR_CORE,
+    crate_root = "//:rust/crates/pq-allocator-core-rs/src/lib.rs",
+    edition = "2021",
+)
+
+rust_test(
+    name = "pq_allocator_core_rs_test",
+    srcs = _ALLOCATOR_CORE,
+    crate_root = "//:rust/crates/pq-allocator-core-rs/src/lib.rs",
+    edition = "2021",
 )
