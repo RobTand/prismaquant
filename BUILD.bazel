@@ -6266,6 +6266,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/exact_activation_contract",
         ":prismaquant/file_identity",
+        ":prismaquant/grouped_experts",
         ":prismaquant/io_engine",
         ":prismaquant/layer_streaming",
         ":prismaquant/memory_management",
