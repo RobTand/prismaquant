@@ -11,8 +11,25 @@ from prismaquant import format_registry
 from prismaquant.joint_aura import activation_identity
 from prismaquant.joint_served_activation import (
     FORMAT, FORMAT_MAXIMA_KEY, derive_policy, verify_policy, activate_policy,
-    joint_activation_maxima, operator_policy_record, policy_group, require_priced_activation,
+    bind_joint_served_quantizer, joint_activation_maxima, operator_policy_record, policy_group, require_priced_activation,
+    static_activation_contract_for,
 )
+
+
+@pytest.mark.parametrize("structure", ["dense", "routed_moe"])
+def test_served_window_activation_at_the_full_payload_rate(structure):
+    dynamic = "@e2m1_group16_ue4m3_dynamic_t2"
+    full = "TESSERA_E2M1_K2_R1024"
+    reference = static_activation_contract_for(FORMAT, structure=structure)
+    assert reference.measured_as_served
+    assert static_activation_contract_for(full, structure=structure) == reference
+    for fmt in (FORMAT + dynamic, full + dynamic):
+        assert static_activation_contract_for(fmt, structure=structure) is None
+        assert bind_joint_served_quantizer({"unit": [fmt]}, structure_by_qname={"unit": structure}) is None
+    with pytest.raises(ValueError, match=r"\[128, 1024\], got 1152"):
+        static_activation_contract_for("TESSERA_E2M1_K2_R1152" + dynamic, structure=structure)
+    with pytest.raises(ValueError, match=r"\[128, 896\], got 1024"):
+        static_activation_contract_for(full + dynamic)
 
 
 def write(path, value, binary=False):

@@ -45,11 +45,11 @@ def is_tessera_format_name(name: object) -> bool:
 
 # -- format family hooks (format_registry) ---------------------------------
 
-def synthesize_format(canonical: str):
+def synthesize_format(canonical: str, *, structure: str | None = None):
     """A ``FormatSpec`` for one Tessera rung, or ``None`` for a non-rung."""
     from .tessera_render import synthesize_tessera_spec
 
-    return synthesize_tessera_spec(canonical)
+    return synthesize_tessera_spec(canonical, structure=structure)
 
 
 def format_admitted_in_contexts(canonical: str, contexts) -> bool:
