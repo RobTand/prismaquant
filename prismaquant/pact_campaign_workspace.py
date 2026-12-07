@@ -5,7 +5,7 @@ from typing import NamedTuple
 
 from .memory_management import reserve_allocation
 from .pact_campaign_io import wire_roles
-from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
+from .pact_campaign_wire import STAGE1_TILE_ELEMENTS, STAGE1_WIRE_READ_AHEAD
 
 
 class Stage1Space(NamedTuple):
@@ -54,6 +54,7 @@ def stage1_space(weights, records, *, cuda, sigma_bytes, graph_bytes, gpu_unpack
         if graph_bytes:
             tile = min(w.numel(), max(w.shape[1], STAGE1_TILE_ELEMENTS))
             score = max(score, graph_bytes + 32 * tile)
+    host += STAGE1_WIRE_READ_AHEAD  # Verified wires waiting for the decode.
     if cuda:
         host += sigma_bytes
     else:

@@ -43,7 +43,9 @@ def campaign_rosters(plan, topology, spec, stage):
     return rosters
 
 
-def campaign_source(plan, spec, base, output):
+def campaign_source(plan, spec, base, output, *, receipt=True):
+    """Identify the source checkpoint and bind it to the plan. A teacher reload identifies it again
+    (``receipt=False``): the job's one digest receipt is already written."""
     from tessera.serving_parts import source_identity
     from tessera.source_digest_cache import SourceDigestCache
 
@@ -53,7 +55,8 @@ def campaign_source(plan, spec, base, output):
     cache = SourceDigestCache(path, source=source)
     identity = source_identity(source, workers=1, digest_cache=cache)
     bind_source(plan, identity, read_pin(base, spec["source_files"]))
-    write(output, "source_digest_receipt.json", codec.encoded(cache.receipt()))
+    if receipt:
+        write(output, "source_digest_receipt.json", codec.encoded(cache.receipt()))
     return identity
 
 
@@ -350,7 +353,8 @@ def _decode_role(raw, weight, recipe):
     return result
 
 
-#: Wire bytes read and hashed ahead of the serial GPU decode (one file is always admitted).
+#: Wire bytes read and hashed ahead of the serial GPU decode. A larger wire is read only when the
+#: decode asks for it, inside the per-role staging that ``stage1_space`` charges.
 STAGE1_WIRE_READ_AHEAD = 256 << 20
 
 
@@ -391,7 +395,8 @@ def scored_wires(weights, formats, root, catalog, source_keys, identities):
                          decoder=lambda raw, receipt, staged: ((bytes(raw), receipt["sha256"]), None))
                for i, (name, fmt, _, record, _) in enumerate(roles)]
     renders, cells, decoded, digests = {}, defaultdict(dict), [], []
-    budget = FixedBudget(buffer_bytes=STAGE1_WIRE_READ_AHEAD, headroom=STAGE1_WIRE_READ_AHEAD)
+    largest = max((entry.size for entry in entries), default=0)
+    budget = FixedBudget(buffer_bytes=max(STAGE1_WIRE_READ_AHEAD, largest), headroom=STAGE1_WIRE_READ_AHEAD)
     with read_stream(entries, budget=budget) as stream:
         for i, (name, fmt, count, record, role_weight) in enumerate(roles):
             (delivered,) = stream.take(i)

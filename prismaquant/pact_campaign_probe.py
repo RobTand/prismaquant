@@ -281,7 +281,7 @@ class _B2Replay:
         import queue
         import torch
         self.weights, self.guard, self.device, self.tiers = weights, guard, torch.device(device), list(tiers)
-        self.windows, self.largest, self._pending = [], 0, []
+        self.windows, self.largest, self._pending, self._ahead = [], 0, [], None
         self._free, self._slab_bytes = queue.SimpleQueue(), 0
 
     def __enter__(self):
@@ -415,9 +415,10 @@ class _B2Replay:
         from .io_engine import ENGINE
         from .memory_management import reserve_allocation
         self.finish()
-        ahead = ENGINE.submit(self._load, self.windows[0]) if self.windows else None
+        self._ahead = ENGINE.submit(self._load, self.windows[0]) if self.windows else None
         for i, (taps, size, store) in enumerate(self.windows):
-            host, slab = ahead.result()
+            host, slab = self._ahead.result()
+            self._ahead = None
             if release and slab is not None:
                 store.close()
             reserve_allocation(self.guard.check, "Stage 1 tap replay", device_bytes=size)
@@ -426,7 +427,8 @@ class _B2Replay:
             if slab is not None:
                 self._free.put((slab, self._event()))
             del slab
-            ahead = ENGINE.submit(self._load, self.windows[i + 1]) if i + 1 < len(self.windows) else None
+            if i + 1 < len(self.windows):
+                self._ahead = ENGINE.submit(self._load, self.windows[i + 1])
             window = self._unpack(taps, flat)
             del flat
             yield window
@@ -436,7 +438,11 @@ class _B2Replay:
         return self.replay()
 
     def close(self):
+        """Join the read ahead and drain the writes before the files close and the slabs go."""
         try:
+            ahead, self._ahead = self._ahead, None
+            if ahead is not None:
+                ahead.exception()
             self._settle()
         finally:
             for _, _, store in self.windows:
@@ -560,8 +566,8 @@ def campaign_capture_guard(device):
 
 
 def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None,
-                   prefetch_headroom=None, source_files=None):
-    """Load the resident teacher. A reload passes the ``source_files`` its job already identified."""
+                   prefetch_headroom=None, reload=False):
+    """Load the resident teacher. A ``reload`` identifies the source again without a second receipt."""
     require_spark_host()
     import os
     import torch
@@ -578,9 +584,8 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
               else campaign_json(config_path.read_bytes()))
     profile = detect_profile(str(source), config=config)
     from .pact_campaign_wire import campaign_source
-    if source_files is None:
-        source_files = (read_pin(base, spec["source_files"]) if source_authentication is not None
-                        else campaign_source(plan, spec, base, output)["files"])
+    source_files = (read_pin(base, spec["source_files"]) if source_authentication is not None
+                    else campaign_source(plan, spec, base, output, receipt=not reload)["files"])
     if shared := plan["shared_files"]:
         require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
                 "offloaded teacher requires a native-only profile with file-backed row loading")
@@ -785,10 +790,10 @@ def stage1(spec, base, output, *, device="cuda"):
 
     guard = campaign_capture_guard(device)
 
-    def load_teacher(source_files=None):
+    def load_teacher(reload=False):
         progress("load teacher")
         model, profile, source_files = native_teacher(plan, spec, base, output, device=device, resource_check=guard.check,
-                                                      source_files=source_files)
+                                                      reload=reload)
         progress("teacher ready")
         modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
         weights_by_shard, dense, stacks = [], {}, {}
@@ -829,6 +834,7 @@ def stage1(spec, base, output, *, device="cuda"):
             request = stage1_space(weights, catalog[fmt], cuda=fit.device.type != "cpu",
                                    sigma_bytes=sigma, graph_bytes=0 if fixed_block else graph, gpu_unpack=gpu_unpack)
             (fixed_work if fixed_block else spaces)[i, fmt] = request
+    del weights
 
     if spaces:
         reserve_allocation(guard.check, "Stage 1 teacher capture", device_bytes=graph)
@@ -875,7 +881,8 @@ def stage1(spec, base, output, *, device="cuda"):
                     weights_by_shard = dense = stacks = packed = replay.weights = None
                     identities[:] = [{} for _ in rosters]
                     release_streamed_anchor_allocator_cache(fit.device)
-                    model, _, weights_by_shard, dense, stacks = load_teacher(source_files)
+                    model, reloaded, weights_by_shard, dense, stacks = load_teacher(reload=True)
+                    require(reloaded == source_files, "teacher source changed between sequence chunks")
                     packed = [(module, groups, partial(_stage1_route_at, traces[layer]))
                               for module, groups, layer in stacks.values()]
                     replay.weights = {k: w for weights in weights_by_shard for k, w in weights.items()}

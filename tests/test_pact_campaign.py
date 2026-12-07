@@ -4937,10 +4937,79 @@ def test_stage1_sequence_chunks_keep_every_document_bit_exact(tmp_path, monkeypa
     # One row per chunk: each row is captured once, the teacher reloads for the second chunk,
     # and the FP64 sums carry across chunks in row order.
     assert rooms == [1] and run.teacher.call_count == 3 and run.forwards == [(0, 1, 0), (2, 4, 6)]
-    # The reload reuses the source identity of the job's first load, whose receipt is written once.
-    first, reload = (call.kwargs["source_files"] for call in run.teacher.call_args_list[1:])
-    assert first is None and reload == read_pin(tmp_path, run.spec["source_files"])
+    # The reload identifies the source again; only the first load writes the job's receipt.
+    assert [call.kwargs["reload"] for call in run.teacher.call_args_list[1:]] == [False, True]
     assert not [p for p in tmp_path.iterdir() if p.name.startswith("pq-cotangent-")]
+    if split:
+        return
+    # A reload that reads another source refuses before anything is published.
+    model, profile, files = run.teacher.return_value
+    run.teacher.side_effect = [run.teacher.return_value, (model, profile, dict(files, teacher="b" * 64))]
+    with pytest.raises(ValueError, match="teacher source changed between sequence chunks"):
+        documents("mutated")
+    assert not list((tmp_path / "mutated").rglob("*.json"))
+
+
+def test_campaign_source_reload_binds_again_without_a_second_receipt(tmp_path, monkeypatch, put):
+    import tessera.serving_parts
+    import tessera.source_digest_cache
+    from prismaquant.pact_campaign_wire import campaign_source
+
+    plan = dict(model=str(tmp_path), config_sha256="c" * 64, index_sha256="i" * 64)
+    files = {"model.safetensors": "a" * 64}
+    spec = dict(source_digest_cache=str(tmp_path / "digests"), source_files=put("files.json", files))
+    identity = dict(files=files, config_sha256=plan["config_sha256"],
+                    auxiliary_sha256={"model.safetensors.index.json": plan["index_sha256"]})
+    seen = Mock(side_effect=lambda *a, **kw: identity)
+    monkeypatch.setattr(tessera.serving_parts, "source_identity", seen)
+    monkeypatch.setattr(tessera.source_digest_cache, "SourceDigestCache",
+                        lambda *a, **kw: SimpleNamespace(receipt=lambda: {"hits": 1}))
+    out = tmp_path / "out"
+    assert campaign_source(plan, spec, tmp_path, out) == identity
+    assert campaign_source(plan, spec, tmp_path, out, receipt=False) == identity
+    assert seen.call_count == 2 and [p.name for p in out.iterdir()] == ["source_digest_receipt.json"]
+    # A tensor changed after the first load changes the identity, and the reload refuses.
+    identity = dict(identity, files={"model.safetensors": "b" * 64})
+    with pytest.raises(ValueError, match="original body source identity differs"):
+        campaign_source(plan, spec, tmp_path, out, receipt=False)
+
+
+def test_b2_replay_teardown_joins_the_read_ahead_before_closing(tmp_path, monkeypatch):
+    import threading
+    from prismaquant import perturbed_x_cache
+    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
+
+    gen = torch.Generator().manual_seed(5774)
+    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
+    windows = [[(("w",), torch.randn(1, 3, 8, generator=gen), (weight,), torch.randn(2, 3, 4, generator=gen))]
+               for _ in range(3)]
+    guard = SimpleNamespace(check=lambda *a, **kw: True)
+    replay = _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0)])
+    for window in windows:
+        replay.write(window)
+    replay.finish()
+    entered, gate, reads = threading.Event(), threading.Event(), []
+    real = perturbed_x_cache.ExactCotangentScratch.read_into
+    def read_into(store, *a, **kw):
+        reads.append(store)
+        if len(reads) == 2:  # The read ahead of the second window waits inside the worker.
+            entered.set()
+            assert gate.wait(30)
+        return real(store, *a, **kw)
+    monkeypatch.setattr(perturbed_x_cache.ExactCotangentScratch, "read_into", read_into)
+    monkeypatch.setattr(_B2Replay, "_unpack", Mock(side_effect=RuntimeError("scoring failed")))
+    with pytest.raises(RuntimeError, match="scoring failed"):
+        next(replay.replay())
+    assert entered.wait(30)
+    closing = threading.Thread(target=replay.close)
+    closing.start()
+    closing.join(0.2)
+    assert closing.is_alive()  # Teardown waits for the worker instead of closing its file.
+    gate.set()
+    closing.join(30)
+    assert not closing.is_alive() and replay._ahead is None and not replay.windows
+    assert all(store._file is None for store in reads)
+
 
 
 def test_b2_replay_tiers_overflow_release_and_surface_writer_failures(tmp_path, monkeypatch):
@@ -5050,10 +5119,14 @@ def test_b2_replay_keeps_host_tier_windows_in_pinned_memory_without_files(tmp_pa
             assert torch.equal(got[0][1], want[0][1]) and torch.equal(got[0][3], want[0][3])
 
 
-def test_scored_wires_reads_ahead_and_refuses_tampered_or_foreign_wires(tmp_path, monkeypatch):
+@pytest.mark.parametrize("read_ahead", [256 << 20, 1])
+def test_scored_wires_reads_ahead_and_refuses_tampered_or_foreign_wires(tmp_path, monkeypatch, read_ahead):
     import tessera.tensor_digest
     from prismaquant import pact_campaign_wire as wire
     from prismaquant.digests import bytes_sha256hex
+
+    # A wire larger than the look-ahead (the Qwen4 head's 636 MB BF16 wire) is read when the decode asks.
+    monkeypatch.setattr(wire, "STAGE1_WIRE_READ_AHEAD", read_ahead)
 
     monkeypatch.setattr(tessera.tensor_digest, "tensor_identity", lambda t: f"id-{t.shape[0]}-{t.float().sum().item()}")
     monkeypatch.setattr(wire, "_decode_role", lambda raw, weight, recipe: torch.frombuffer(
