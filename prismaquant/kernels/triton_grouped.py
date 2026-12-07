@@ -28,9 +28,10 @@ class Config(NamedTuple):
 
 
 @triton.jit
-def _grouped_kernel(a, b, c, tile_group, tile_row, tile_end, N,
+def _grouped_kernel(a, b, c, tile_group, tile_row, tile_end, gather, scale, N,
                     sam, sak, sbe, sbk, sbn, scm, scn,
-                    K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PRECISION: tl.constexpr):
+                    K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PRECISION: tl.constexpr,
+                    GATHER: tl.constexpr, SCALE: tl.constexpr):
     t = tl.program_id(0)
     g = tl.load(tile_group + t)
     row0 = tl.load(tile_row + t)
@@ -41,10 +42,16 @@ def _grouped_kernel(a, b, c, tile_group, tile_row, tile_end, N,
     row_ok = rows < row_end
     col_ok = cols < N
     acc = tl.zeros((BM, BN), dtype=tl.float32)
+    # Output row r reads input row gather[r]: the row gather happens in the load, not in a copy.
+    source = tl.load(gather + rows, mask=row_ok, other=0) if GATHER else rows
+    if SCALE:
+        factor = tl.load(scale + rows, mask=row_ok, other=0.0)
     # A padding tile has row0 == row_end, so every load is masked out.
     for k0 in range(0, K, BK):
         k = k0 + ks
-        x = tl.load(a + rows[:, None] * sam + k[None, :] * sak, mask=row_ok[:, None] & (k[None, :] < K), other=0.0)
+        x = tl.load(a + source[:, None] * sam + k[None, :] * sak, mask=row_ok[:, None] & (k[None, :] < K), other=0.0)
+        if SCALE:
+            x = (x * factor[:, None]).to(a.dtype.element_ty)
         w = tl.load(b + g * sbe + k[:, None] * sbk + cols[None, :] * sbn,
                     mask=(k[:, None] < K) & col_ok[None, :], other=0.0)
         acc += tl.dot(x, w, input_precision=PRECISION)
@@ -68,20 +75,28 @@ def _tiles(offs, rows, BM):
     return group.int(), torch.where(live, row, 0).int(), torch.where(live, ends[group], 0).int(), capacity
 
 
-def grouped_mm(a, b, *, offs, config=None):
-    """``a`` (S, K) by grouped ``b`` (E, K, N), any strides; rows at or past ``offs[-1]`` are zero."""
+def grouped_mm(a, b, *, offs, rows=None, scale=None, config=None):
+    """``a`` (S, K) by grouped ``b`` (E, K, N), any strides; rows at or past ``offs[-1]`` are zero.
+
+    With ``rows`` (S,), output row r multiplies input row ``a[rows[r]]``, and with ``scale`` (S,) that row times
+    ``scale[r]`` rounded to ``a``'s dtype: the products of ``a[rows] * scale[:, None]``, read inside the kernel.
+    """
     if a.dim() != 2 or b.dim() != 3 or offs.dim() != 1 or offs.numel() != b.shape[0] or a.shape[1] != b.shape[1]:
         raise ValueError("grouped_mm takes a (S, K), b (E, K, N) and offs (E,)")
+    if scale is not None and (rows is None or scale.shape != rows.shape or scale.dtype != a.dtype):
+        raise ValueError("grouped_mm scales gathered rows by one factor of a's dtype per row")
     if (offs.dtype != torch.int32 or a.dtype != b.dtype or len({a.device, b.device, offs.device}) != 1
             or not (a.is_cuda or os.environ.get("TRITON_INTERPRET") == "1")):
         raise ValueError("grouped_mm takes int32 offs and same-dtype CUDA operands (CPU only under TRITON_INTERPRET)")
-    c = torch.zeros(a.shape[0], b.shape[2], device=a.device, dtype=a.dtype)
+    out_rows = a.shape[0] if rows is None else rows.numel()
+    c = torch.zeros(out_rows, b.shape[2], device=a.device, dtype=a.dtype)
     config = config or Config()
-    group, row, end, capacity = _tiles(offs, a.shape[0], config.bm)
+    group, row, end, capacity = _tiles(offs, out_rows, config.bm)
     _grouped_kernel[(capacity, triton.cdiv(b.shape[2], config.bn))](
-        a, b, c, group, row, end, b.shape[2], a.stride(0), a.stride(1), b.stride(0), b.stride(1), b.stride(2),
+        a, b, c, group, row, end, c if rows is None else rows, c if scale is None else scale, b.shape[2],
+        a.stride(0), a.stride(1), b.stride(0), b.stride(1), b.stride(2),
         c.stride(0), c.stride(1), K=a.shape[1], BM=config.bm, BN=config.bn, BK=config.bk,
-        num_warps=config.warps, num_stages=config.stages,
+        GATHER=rows is not None, SCALE=scale is not None, num_warps=config.warps, num_stages=config.stages,
         # FP32 operands keep FP32 products: Triton's default TF32 rounds them to 10 mantissa bits (GB10 f6zX2ZpUw9q).
         PRECISION="ieee" if a.dtype == torch.float32 else "tf32")
     return c

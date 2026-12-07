@@ -13,13 +13,15 @@ rows, and returns two zero ``taps`` whose gradients are the gate/up and down out
 from functools import cache
 
 
-def _gemm(a, b, *, offs):
+def _gemm(a, b, *, offs, rows=None, scale=None):
+    """Grouped ``a[rows] * scale`` by ``b``; on CUDA the gather and the scale happen inside the GEMM's loads."""
     import os
-    import torch
     if a.is_cuda or os.environ.get("TRITON_INTERPRET") == "1":
         from .kernels.triton_grouped import grouped_mm as kernel
-        return kernel(a, b, offs=offs)
+        return kernel(a, b, offs=offs, rows=rows, scale=scale)
     # The CPU reference (tests, development): one matmul per group; rows past the last end stay zero.
+    if rows is not None:
+        a = a[rows] if scale is None else a[rows] * scale.unsqueeze(-1)
     out = a.new_zeros(len(a), b.shape[-1])
     start = 0
     for group, end in enumerate(offs.tolist()):
@@ -50,12 +52,11 @@ def _function():
         @staticmethod
         def forward(up_w, down_w, hidden, ids, weights, record, *taps):
             tokens, pairs, ends, inverse = expert_rows(ids, up_w.shape[0])
-            x = hidden[tokens]
-            gate, up = _gemm(x, up_w.transpose(-2, -1), offs=ends).chunk(2, -1)
+            gate, up = _gemm(hidden, up_w.transpose(-2, -1), offs=ends, rows=tokens).chunk(2, -1)
             mid = F.silu(gate) * up
             out = _gemm(mid, down_w.transpose(-2, -1), offs=ends)
             if record is not None:
-                record.update(rows=tokens, ends=ends, gate_up_proj=x, down_proj=mid)
+                record.update(rows=tokens, ends=ends, gate_up_proj=hidden[tokens], down_proj=mid)
             weighted = out * weights.reshape(-1)[pairs].unsqueeze(-1).to(out.dtype)
             return weighted[inverse].view(*ids.shape, -1).float().sum(-2).to(hidden.dtype)
 
@@ -69,11 +70,14 @@ def _function():
         def backward(ctx, grad):
             up_w, down_w, hidden, ids, weights = ctx.saved_tensors
             tokens, pairs, ends, inverse = expert_rows(ids, up_w.shape[0])
-            gate, up = _gemm(hidden[tokens], up_w.transpose(-2, -1), offs=ends).chunk(2, -1)
+            gate, up = _gemm(hidden, up_w.transpose(-2, -1), offs=ends, rows=tokens).chunk(2, -1)
             act = F.silu(gate)
-            rows = grad[tokens].to(up_w.dtype)
-            down = rows * weights.reshape(-1)[pairs].unsqueeze(-1).to(rows.dtype)
-            mid = _gemm(down, down_w, offs=ends)
+            grad = grad.to(up_w.dtype)
+            routed = weights.reshape(-1)[pairs].to(grad.dtype)
+            # A tapped stack needs the down cotangent rows; otherwise the gather and the routing weight are fused.
+            down = grad[tokens] * routed.unsqueeze(-1) if ctx.taps else None
+            mid = (_gemm(down, down_w, offs=ends) if ctx.taps
+                   else _gemm(grad, down_w, offs=ends, rows=tokens, scale=routed))
             gate_up = torch.cat([torch.ops.aten.silu_backward(mid * up, gate), mid * act], -1)
             d_hidden = d_weights = None
             if ctx.needs_input_grad[2]:
@@ -81,7 +85,7 @@ def _function():
                 d_hidden = d_hidden.to(hidden.dtype)
             if ctx.needs_input_grad[4]:
                 out = _gemm(act * up, down_w.transpose(-2, -1), offs=ends)
-                d_weights = (out.float() * rows.float()).sum(-1)[inverse].view(ids.shape).to(weights.dtype)
+                d_weights = (out.float() * grad[tokens].float()).sum(-1)[inverse].view(ids.shape).to(weights.dtype)
             return None, None, d_hidden, None, d_weights, None, *(gate_up, down)[:ctx.taps]
 
     return Experts
