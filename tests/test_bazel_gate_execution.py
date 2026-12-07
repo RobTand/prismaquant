@@ -258,14 +258,14 @@ def test_full_partition_balances_measured_test_time_and_keeps_every_build_target
                                                shard_count=4, durations=durations)
 
 
-def test_cloud_shards_take_the_longest_tests_up_to_their_share():
+def test_cloud_shards_take_the_longest_tests_that_fit_their_share():
     tests = [f'//tests:test_{index}' for index in range(12)]
-    durations = dict(zip(tests, [60, 50, 40, 30, 20, 20, 20, 20, 20, 20, 20, 20]))
+    durations = dict(zip(tests, [40, 39, 38, 37, 36, 35, 6, 5, 4, 3, 2, 1]))
     shards = gate.partition_population(tests, tests=tests, shard_count=6, durations=durations, cloud=True)
     assert [gate.cloud_shard(index, 6) for index in range(6)] == [True, True, False, False, False, False]
-    # The two cloud shards take the longest tests until they hold a third of the 340 s; the rest balance.
-    assert sorted(label for shard in shards[:2] for label in shard) == tests[:3]
-    assert [sum(map(durations.get, shard)) for shard in shards] == [60, 90, 50, 60, 40, 40]
+    # The two cloud shards take the two longest tests, then fill to the 41 s share with the shortest.
+    assert shards[:2] == [sorted([tests[0], tests[11]]), sorted([tests[1], tests[10]])]
+    assert [sum(map(durations.get, shard)) for shard in shards] == [41] * 6
     assert not gate.cloud_shard(0, 1)
 
 

@@ -147,7 +147,7 @@ def estimated_test_durations(tests, durations):
 def partition_population(population, *, shard_count=8, tests=None, durations=None, cloud=False):
     """Balance measured test time when available, otherwise stride by count.
 
-    With cloud, the cloud shards take the longest tests up to their share of the time."""
+    With cloud, each cloud shard takes the longest tests that fit its equal share of the time."""
     labels = sorted(set(population))
     if not labels:
         raise GateError('full population is empty')
@@ -167,10 +167,11 @@ def partition_population(population, *, shard_count=8, tests=None, durations=Non
         if estimated:
             loads = [0] * count
             front = sum(cloud_shard(index, count) for index in range(count)) if cloud else 0
-            share = sum(estimated.values()) * front / count
+            target = sum(estimated.values()) / count
             for label in sorted(tests, key=lambda label: (-estimated[label], label)):
-                pool = range(front) if sum(loads[:front]) < share or not all(shards[:front]) else range(front, count)
-                index = min(pool, key=lambda index: (loads[index], len(shards[index]), index))
+                index = min(range(front), key=lambda index: (loads[index], len(shards[index]), index), default=None)
+                if index is None or shards[index] and loads[index] + estimated[label] > target:
+                    index = min(range(front, count), key=lambda index: (loads[index], len(shards[index]), index))
                 shards[index].append(label)
                 loads[index] += estimated[label]
             for label in sorted(set(labels) - tests):
