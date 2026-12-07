@@ -121,24 +121,22 @@ fn checked<T>(ptr: *const T, len: usize) -> Result<(), Fault> {
 /// `ptr` addresses `len` initialized `T` the caller does not mutate during the call.
 unsafe fn input<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], Fault> {
     checked(ptr, len)?;
+    if len == 0 {
+        return Ok(&[]);
+    }
     // SAFETY: `checked` accepted (ptr, len); the caller contract covers the rest.
-    Ok(if len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(ptr, len) }
-    })
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 /// # Safety
 /// `ptr` addresses `len` writable `T` nothing else accesses until the borrow ends.
 unsafe fn output<'a, T>(ptr: *mut T, len: usize) -> Result<&'a mut [T], Fault> {
     checked(ptr, len)?;
+    if len == 0 {
+        return Ok(&mut []);
+    }
     // SAFETY: as for `input`, exclusively.
-    Ok(if len == 0 {
-        &mut []
-    } else {
-        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
-    })
+    Ok(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
 }
 
 fn put<T: Copy>(out: *mut T, value: T) -> Result<(), Fault> {
@@ -331,10 +329,12 @@ pub extern "C" fn pqio_ring_submit(
     out_ticket: *mut u64,
 ) -> i32 {
     guarded(|| {
-        // SAFETY: the caller lends `len` bytes until the op's wait or the ring's close.
+        let len = size(len)?;
         let op = match kind {
-            0 => Op::Write(unsafe { input(buf.cast_const(), size(len)?) }?),
-            1 => Op::Read(unsafe { output(buf, size(len)?) }?),
+            // SAFETY: the caller lends `len` bytes until the op's wait or the ring's close.
+            0 => Op::Write(unsafe { input(buf.cast_const(), len) }?),
+            // SAFETY: as above, exclusively.
+            1 => Op::Read(unsafe { output(buf, len) }?),
             _ => return Err(Fault::Args),
         };
         // SAFETY: a live ring handle (contract above).
@@ -353,12 +353,10 @@ pub extern "C" fn pqio_ring_wait(ring: *const Ring, ticket: u64) -> i32 {
 /// `[direct ops, buffered ops, O_DIRECT fallbacks, bytes written, bytes read]`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pqio_ring_counters(ring: *const Ring, out: *mut u64) -> i32 {
-    // SAFETY: a live ring handle and a 5-slot output.
     guarded(|| {
-        put(
-            out.cast::<[u64; 5]>(),
-            unsafe { ring_ref(ring) }?.counters(),
-        )
+        // SAFETY: a live ring handle (contract above).
+        let counters = unsafe { ring_ref(ring) }?.counters();
+        put(out.cast::<[u64; 5]>(), counters)
     })
 }
 

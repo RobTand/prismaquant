@@ -39,18 +39,21 @@ impl Op {
     }
 }
 
-const DIRECT_OPS: usize = 0;
-const BUFFERED_OPS: usize = 1;
-const FALLBACKS: usize = 2;
-const WRITTEN: usize = 3;
-const READ: usize = 4;
+#[derive(Default)]
+struct Counters {
+    direct_ops: AtomicU64,
+    buffered_ops: AtomicU64,
+    fallbacks: AtomicU64,
+    written: AtomicU64,
+    read: AtomicU64,
+}
 
 struct Shared {
     fd: BorrowedFd<'static>,
     align: u64,
     direct: AtomicBool,
     flags: Mutex<()>,
-    counters: [AtomicU64; 5],
+    counters: Counters,
     /// Submitted tickets not yet waited for: `None` while running, then the result.
     done: Mutex<BTreeMap<u64, Option<Result<(), Fault>>>>,
     finished: Condvar,
@@ -75,7 +78,7 @@ impl Shared {
         if self.direct.load(Ordering::Acquire) {
             fcntl_setfl(self.fd, fcntl_getfl(self.fd)? - OFlags::DIRECT)?;
             self.direct.store(false, Ordering::Release);
-            self.counters.get(FALLBACKS).map(|c| bump(c, 1));
+            bump(&self.counters.fallbacks, 1);
         }
         Ok(())
     }
@@ -83,7 +86,9 @@ impl Shared {
     fn aligned(&self, op: &Op, offset: u64) -> bool {
         let bytes = op.bytes();
         let a = self.align;
-        offset % a == 0 && bytes.len() as u64 % a == 0 && (bytes.as_ptr() as u64) % a == 0
+        offset.is_multiple_of(a)
+            && (bytes.len() as u64).is_multiple_of(a)
+            && (bytes.as_ptr() as u64).is_multiple_of(a)
     }
 
     fn transfer(&self, op: &mut Op, offset: u64) -> Result<(), Fault> {
@@ -121,20 +126,22 @@ impl Shared {
             result = self.transfer(&mut op, offset);
         }
         if result.is_ok() {
-            let kind = if direct && self.direct.load(Ordering::Acquire) {
-                DIRECT_OPS
-            } else {
-                BUFFERED_OPS
-            };
+            let c = &self.counters;
+            let still_direct = direct && self.direct.load(Ordering::Acquire);
+            bump(
+                if still_direct {
+                    &c.direct_ops
+                } else {
+                    &c.buffered_ops
+                },
+                1,
+            );
             let moved = if matches!(op, Op::Write(_)) {
-                WRITTEN
+                &c.written
             } else {
-                READ
+                &c.read
             };
-            self.counters.get(kind).map(|c| bump(c, 1));
-            self.counters
-                .get(moved)
-                .map(|c| bump(c, op.bytes().len() as u64));
+            bump(moved, op.bytes().len() as u64);
         }
         result
     }
@@ -183,7 +190,7 @@ impl Ring {
         if direct {
             match fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::DIRECT) {
                 Ok(()) => shared.direct.store(true, Ordering::Release),
-                Err(Errno::INVAL) => shared.counters.get(FALLBACKS).map_or((), |c| bump(c, 1)),
+                Err(Errno::INVAL) => bump(&shared.counters.fallbacks, 1),
                 Err(errno) => return Err(errno.into()),
             }
         }
@@ -238,10 +245,17 @@ impl Ring {
     }
 
     pub fn counters(&self) -> [u64; 5] {
-        self.shared
-            .counters
-            .each_ref()
-            .map(|c| c.load(Ordering::Relaxed))
+        {
+            let c = &self.shared.counters;
+            [
+                &c.direct_ops,
+                &c.buffered_ops,
+                &c.fallbacks,
+                &c.written,
+                &c.read,
+            ]
+            .map(|n| n.load(Ordering::Relaxed))
+        }
     }
 
     /// Drain every op, join the workers, then return the first failure by ticket.
@@ -341,22 +355,11 @@ mod tests {
     fn writes_and_reads_round_trip_with_and_without_direct() {
         let dir = std::env::temp_dir();
         let buffered = round_trip(&dir, false, false);
-        assert_eq!(
-            (
-                buffered[DIRECT_OPS],
-                buffered[BUFFERED_OPS],
-                buffered[FALLBACKS]
-            ),
-            (0, 16, 0)
-        );
-        assert_eq!((buffered[WRITTEN], buffered[READ]), (8 * 12288, 8 * 12288));
+        assert_eq!(buffered, [0, 16, 0, 8 * 12288, 8 * 12288]);
         let direct = round_trip(&dir, true, false);
-        assert_eq!(direct[DIRECT_OPS] + direct[BUFFERED_OPS], 16);
+        assert_eq!(direct[0] + direct[1], 16);
         let forced = round_trip(&dir, true, true);
-        assert_eq!(
-            (forced[DIRECT_OPS], forced[BUFFERED_OPS], forced[FALLBACKS]),
-            (0, 16, 1)
-        );
+        assert_eq!(forced[..3], [0, 16, 1]);
     }
 
     #[test]
