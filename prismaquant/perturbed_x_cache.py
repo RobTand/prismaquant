@@ -366,23 +366,27 @@ class ExactCotangentScratch:
     CLOSE_READER_WAIT_S = 60.0
 
     @staticmethod
-    def _require_local_disk(root):
+    def _require_scratch_root(root, rdma=False):
+        """A local disk, or with ``rdma`` a declared NFS mount over RDMA."""
         root = Path(root)
         if not root.is_absolute() or not root.is_dir() or root.is_symlink():
             raise ValueError("cotangent scratch requires an existing absolute local directory")
         resolved = root.resolve(strict=True)
-        matches = []
-        for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        matches = [(0, '', '')]
+        for line in _mountinfo().splitlines():
             left, right = line.split(' - ', 1)
-            fields = left.split()
+            fields, (fstype, _source, options) = left.split(), right.split()[:3]
             mount = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), fields[4]))
             if resolved == mount or mount in resolved.parents:
-                matches.append((len(mount.parts), right.split()[0]))
-        if not matches or max(matches)[1] not in {'ext4', 'xfs', 'btrfs', 'zfs'}:
-            raise ValueError("cotangent scratch requires local disk (NFS/tmpfs/overlay refused)")
-        return resolved
+                matches.append((len(mount.parts), fstype, options))
+        _, fstype, options = max(matches)
+        if fstype in {'ext4', 'xfs', 'btrfs', 'zfs'} or (
+                rdma and fstype in {'nfs', 'nfs4'} and 'proto=rdma' in options.split(',')):
+            return resolved
+        raise ValueError("cotangent scratch requires local disk or a declared RDMA tier "
+                         "(other NFS, tmpfs and overlay refused)")
 
-    def __init__(self, records, *, directory, max_bytes, max_tensor_bytes=None):
+    def __init__(self, records, *, directory, max_bytes, max_tensor_bytes=None, rdma=False):
         import tempfile
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("cotangent scratch requires a positive byte ceiling")
@@ -422,7 +426,7 @@ class ExactCotangentScratch:
             self.max_slot_bytes = max(self.max_slot_bytes, size)
         if not self._slots or self.tensor_bytes > max_bytes:
             raise RuntimeError("cotangent scratch exceeds its sealed disk byte ceiling")
-        root = self._require_local_disk(directory)
+        root = self._require_scratch_root(directory, rdma)
         self._file = tempfile.TemporaryFile(prefix='pq-cotangent-', dir=root)
         self._direct = None
         self._bounce = None
@@ -439,18 +443,19 @@ class ExactCotangentScratch:
         """Switch the file to ``O_DIRECT`` when every slot is on its grid.
 
         Returns ``(memory, offset)`` alignment, or ``None`` to keep the
-        buffered path: a file system without direct I/O, or a slot size
-        that is not a whole number of its offset blocks.
+        buffered path: a file system without direct I/O, one that refuses
+        ``O_DIRECT`` (``EINVAL``), or a slot size that is not a whole number
+        of its offset blocks.
         """
         import fcntl
         fd = self._file.fileno()
         try:
             memory, offset = _direct_io_alignment(fd)
+            if any(size % offset for _start, size, _shape, _dtype in self._slots.values()):
+                return None
+            fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_DIRECT)
         except (OSError, RuntimeError):
             return None
-        if any(size % offset for _start, size, _shape, _dtype in self._slots.values()):
-            return None
-        fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_DIRECT)
         return memory, offset
 
     def _drop_pages(self, fd=None):
@@ -899,6 +904,10 @@ def _direct_io_block(fd):
     if block & (block - 1):
         raise RuntimeError(f"Stage B spill direct-I/O alignment {block} is not a power of two")
     return block
+
+
+def _mountinfo():
+    return Path('/proc/self/mountinfo').read_text()
 
 
 def _direct_io_alignment(fd):

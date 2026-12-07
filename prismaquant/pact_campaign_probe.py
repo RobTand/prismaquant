@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
-from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write, require_spark_host
+from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write
 
 
 def block_projections(plan, block, members, modules, profile):
@@ -354,7 +354,7 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
 
 
 def campaign_capture_guard(device):
-    """Split CPU cgroup and CUDA device envelopes for Spark capture stages."""
+    """Split CPU cgroup and CUDA device envelopes for capture stages."""
     import math
     import torch
     from .memory_management import (
@@ -367,8 +367,10 @@ def campaign_capture_guard(device):
     target = torch.device(device)
     if target.type != "cuda":
         return CaptureMemoryGuard(target)
-    total = int(torch.cuda.get_device_properties(target).total_memory)
-    reserve = max(DEFAULT_HOST_FLOOR_BYTES + CaptureMemoryGuard.MARGIN_BYTES, total // 8)
+    from .hardware_tiers import capability
+    unified, total = capability(target)[1:]
+    # A unified pool holds the host floor. A discrete device keeps only a fraction back.
+    reserve = max(DEFAULT_HOST_FLOOR_BYTES + CaptureMemoryGuard.MARGIN_BYTES, total // 8) if unified else total // 8
     device_bytes = total - reserve
     require(device_bytes > 0, "CUDA device memory too small for capture guard reserve")
     tighter_existing = False
@@ -389,7 +391,6 @@ def campaign_capture_guard(device):
 
 def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None,
                    prefetch_headroom=None):
-    require_spark_host()
     import os
     import torch
     from .model_profiles import detect_profile
@@ -567,7 +568,6 @@ def _trace_unrouted(stacks, traces):
 
 def stage1(spec, base, output, *, device="cuda"):
     from time import monotonic
-    require_spark_host()
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from importlib.util import find_spec
     from tessera.alphabet import BF16_GRID

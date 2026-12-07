@@ -2461,7 +2461,6 @@ def test_readonly_inventory_precedes_first_header_read(tmp_path):
 
 
 def test_native_loader_scopes_unplanned_replica_on_failure(tmp_path, monkeypatch):
-    monkeypatch.setattr("prismaquant.pact_campaign_probe.require_spark_host", lambda: None)
     import prismaquant.pact_campaign_wire as producer
     from prismaquant import memory_management, streaming_model
     from prismaquant.pact_campaign_probe import native_teacher
@@ -2708,7 +2707,6 @@ def test_b2_tiles_reduce_weight_and_activation_separately_in_fp32(monkeypatch):
 
 @pytest.mark.parametrize("case", ["static-unavailable", "static-registered", "dynamic"])
 def test_stage1_binds_registered_quantizer_before_calibration(tmp_path, monkeypatch, case):
-    monkeypatch.setattr("prismaquant.pact_campaign_probe.require_spark_host", lambda: None)
     from prismaquant import nvfp4_activation_contract as owner
     from prismaquant import pact_campaign_probe as probe
 
@@ -3771,7 +3769,8 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
             super().__init__(dev, *a, cgroup_root=cgroup, membership=membership, **kw)
 
     monkeypatch.setattr(memory_management, "CaptureMemoryGuard", _BoundGuard)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(total_memory=gb10_total))
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda _dev: SimpleNamespace(total_memory=gb10_total, is_integrated=True))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev: 2_100_000_000)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
@@ -3841,6 +3840,11 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     (cgroup / "job/memory.max").write_text(str(2_342_641_664 + real_guard.MARGIN_BYTES + (2 << 20)))
     with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
         workspace.check(looser_guard.check)
+    # A discrete 8 GiB card keeps an eighth back. The host floor lives in host RAM, not in VRAM.
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda _dev: SimpleNamespace(total_memory=8 << 30, is_integrated=False))
+    allocator_state["fractions"][0] = 1.0
+    assert campaign_capture_guard("cuda").device_bytes == 7 << 30
 
 
 @pytest.mark.parametrize("layers, count", [(0, 1), (1, 2), (2, 4), (3, 6)])
@@ -4017,6 +4021,7 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
 
 @pytest.fixture
 def stage1_bundle(tmp_path, monkeypatch, put):
+    from functools import partial
     from tessera.export import encode_linear_planes, served_recipe
     from tessera.fixture_build import fixture_build
     from tessera.tensor_digest import tensor_identity
@@ -4040,28 +4045,40 @@ def stage1_bundle(tmp_path, monkeypatch, put):
             return x + out * weights
 
     ids, forwards = torch.tensor([[0, 1, 0], [2, 4, 6]]), []
+    class Layer(torch.nn.Module):
+        def __init__(self, index, **modules):
+            super().__init__()
+            self.index = index
+            for name, module in modules.items():
+                self.add_module(name, module)
+
+        def forward(self, x, input_ids):
+            forwards.append((self.index, tuple(input_ids.flatten().tolist())))
+            x = self.dense(x[0]) if self.index == 0 else x[0]
+            route = input_ids[0, :, None] % 2 if self.index == 0 else torch.ones_like(input_ids[0, :, None])
+            return self.experts(x, route, torch.full_like(route, 0.5, dtype=x.dtype)).unsqueeze(0)
+
     class Teacher(torch.nn.Module):
         config = SimpleNamespace(vocab_size=4096, hidden_size=32, num_hidden_layers=2)
         def __init__(self):
             super().__init__()
-            self.emb = torch.nn.Embedding(8, 32, dtype=torch.bfloat16)
-            self.layers = torch.nn.ModuleList([torch.nn.ModuleDict(dict(
-                dense=torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16), experts=Experts())),
-                torch.nn.ModuleDict(dict(experts=Experts(), fixed=torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)))])
+            linear = partial(torch.nn.Linear, 32, 32, bias=False, dtype=torch.bfloat16)
+            self.model = torch.nn.Module()
+            self.model.emb = torch.nn.Embedding(8, 32, dtype=torch.bfloat16)
+            self.model.layers = torch.nn.ModuleList([Layer(0, dense=linear(), experts=Experts()),
+                                                     Layer(1, experts=Experts(), fixed=linear())])
 
         def forward(self, input_ids, use_cache):
-            forwards.append(tuple(input_ids.flatten().tolist()))
-            x = self.layers[0]["dense"](self.emb(input_ids[0]))
-            for i, layer in enumerate(self.layers):
-                route = input_ids[0, :, None] % 2 if i == 0 else torch.ones_like(input_ids[0, :, None])
-                x = layer["experts"](x, route, torch.full_like(route, 0.5, dtype=x.dtype))
-            logits = self.layers[1]["fixed"](x).unsqueeze(0)
+            x = self.model.emb(input_ids)
+            for layer in self.model.layers:
+                x = layer(x, input_ids=input_ids)
+            logits = self.model.layers[1].fixed(x)
             return SimpleNamespace(logits=logits.repeat(1, 1, self.config.vocab_size // logits.shape[-1]))
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(5774)
         model = Teacher().requires_grad_(False)
-    profile = SimpleNamespace(live_to_recipe_name=lambda name: name,
+    profile = SimpleNamespace(live_to_recipe_name=lambda name: name.removeprefix("model."),
                               packed_expert_parent_for_projection=lambda role: "gate_up",
                               packed_expert_projection_names=lambda parent: ("gate", "up"))
     menus = [BF + "_R2560", FP8 + "_R2048@e4m3_per_row_unfloored_t2",
@@ -4080,7 +4097,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
     plan = dict(topology_sha256=topo_ref["sha256"], fixed_members={fixed: [fixed]}, stacks=stacks,
                 expert_units=units, source_keys={n: n + ".weight" for n in (dense, fixed)})
     save_file(dict(input_ids=ids), tmp_path / "ids")
-    save_file(probe.capture_routes(model, dict(enumerate(layer["experts"] for layer in model.layers)),
+    save_file(probe.capture_routes(model, dict(enumerate(layer.experts for layer in model.model.layers)),
                                    {"fit": ids}), tmp_path / "routes")
     spec = dict(plan_inputs=put("plan.json", plan), topology=topo_ref, fit_ids=file_pin(tmp_path / "ids"),
                 source_files=put("source.json", {"teacher": "a" * 64}), image=QWEN4_IMAGE, capture_image=QWEN4_IMAGE,
@@ -4094,7 +4111,8 @@ def stage1_bundle(tmp_path, monkeypatch, put):
         for j, (name, start, end) in enumerate([*bounds, (fixed, 0, 1)]):
             item = dict(block=name, start=start, end=end)
             block, members, formats = shard_roster(plan, topo, spec | item)
-            weights, _, packed = probe.block_projections(plan, block, members, dict(model.named_modules()), profile)
+            modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
+            weights, _, packed = probe.block_projections(plan, block, members, modules, profile)
             catalog = {}
             for fmt in formats:
                 family, rung = fmt.split("@")[0].split("_R")
@@ -4121,7 +4139,6 @@ def stage1_bundle(tmp_path, monkeypatch, put):
         return memory.CaptureMemoryGuard("cpu", cgroup_root=tmp_path, membership=tmp_path / "membership", device_bytes=budget)
     teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"])))
     snapshot = Mock(wraps=probe.pinned_snapshot)
-    monkeypatch.setattr(probe, "require_spark_host", lambda: None)
     monkeypatch.setattr(probe, "native_teacher", teacher)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
     monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
@@ -4157,7 +4174,7 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
         run.stage(run.spec | {"shards": run.parts}, tmp_path, bundled, device="cpu")
     assert released == [True]
     assert run.teacher.call_count == run.snapshot.call_count == 1
-    assert run.forwards == [(0, 1, 0), (2, 4, 6)]
+    assert run.forwards == [(layer, row) for row in ((0, 1, 0), (2, 4, 6)) for layer in (0, 1)]
     refs = read_pin(bundled, read_pin(bundled, file_pin(bundled / "bundle.pin.json")))["shards"]
     assert [ref["sha256"] for ref in refs] == [ref["sha256"] for ref in single]
     expected_counts = [[2], [2, 2], [1, 1], [0, 0], [2, 2]]
@@ -4181,7 +4198,7 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     assert (tmp_path / "joined-single/catalog.json").read_bytes() == (tmp_path / "joined-bundle/catalog.json").read_bytes()
     fixed = tmp_path / "fixed-only"
     run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
-    assert run.teacher.call_count == len(run.forwards) == 2
+    assert run.teacher.call_count == 2 and len(run.forwards) == 4
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
 
 
@@ -4264,7 +4281,7 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         assert waves[1] == [] and len(waves[2]) >= 2
         assert len(releases) == 1 + len(waves[2])
     assert releases[0] > 0 and releases[1] == 0 and all(count > 0 for count in releases[2:])
-    assert run.forwards == [(0, 1, 0), (2, 4, 6)]
+    assert run.forwards == [(layer, row) for row in ((0, 1, 0), (2, 4, 6)) for layer in (0, 1)]
 
 
 def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):

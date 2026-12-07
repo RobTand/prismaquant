@@ -81,7 +81,6 @@ def fit_fixture(tmp_path, monkeypatch, case, width):
     monkeypatch.setattr(memory_management, "CaptureMemoryGuard", lambda _: guard)
     monkeypatch.setattr(stage, "require_spark_host", lambda: None)
     monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
-    monkeypatch.setattr("prismaquant.pact_campaign_probe.require_spark_host", lambda: None)
     def mounted(paths):
         assert all(p.is_file() for p in paths)
     monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", mounted)

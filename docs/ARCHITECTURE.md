@@ -26355,9 +26355,11 @@ PACT capture stages (`capture-routes`, `capture-hessians`, `stage1`) export
 `FLA_CACHE_MODE=strict` and resolve `FLA_CONFIG_DIR` per installed Triton minor
 (`prismaquant/fla_configs/gb10` for Triton 3.6, `gb10-triton-3.8` for Triton 3.8)
 so GB10 FLA Triton kernels run bitwise-identically across fresh container processes
-without applying Triton 3.8 pins onto Triton 3.6 runtimes. On CUDA Spark hosts,
-`campaign_capture_guard` splits the CPU cgroup cap from the device envelope
-(`total_memory - max(host_floor + margin, total_memory // 8)`), enforces that
+without applying Triton 3.8 pins onto Triton 3.6 runtimes. On CUDA devices,
+`campaign_capture_guard` splits the CPU cgroup cap from the device envelope.
+`hardware_tiers.capability` reads unified memory from the device, never from a host name.
+A unified device keeps `max(host_floor + margin, total_memory // 8)` back; a discrete
+device keeps `total_memory // 8` back, because its host floor is in host RAM. The guard enforces that
 CUDA allocator fraction via `enforce_device_envelope` while preserving any
 tighter existing allocator limit, keeps the unified physical `MemAvailable`
 floor enforced over CPU + device reservations, accounts for `RowEmbedding` host

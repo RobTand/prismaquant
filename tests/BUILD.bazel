@@ -19630,7 +19630,6 @@ pq_py_test(
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_jobs",
         "//:prismaquant/pact_campaign_offload",
-        "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/shipcard",
         "//:prismaquant/tessera_contract_resource",
@@ -27108,7 +27107,6 @@ pq_py_test(
         "//:prismaquant/__init__",
         "//:prismaquant/kernels/__init__",
         "//:prismaquant/pact_campaign_io",
-        "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/row_embedding",
         "//:prismaquant/streaming_model",
         "//:tools/__init__",
@@ -30519,6 +30517,20 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_hardware_tiers_lib",
+    srcs = [
+        "test_hardware_tiers.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/hardware_tiers",
+        "//:prismaquant/perturbed_x_cache",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_library(
@@ -46781,6 +46793,21 @@ pq_py_test(
         ":conftest",
     ],
     shard_count = 3,
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_hardware_tiers",
+    path = "tests/test_hardware_tiers.py",
+    library = ":test_hardware_tiers_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
     timeout = "moderate",
 )
 

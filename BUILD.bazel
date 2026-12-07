@@ -8924,6 +8924,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/hardware_tiers",
+    srcs = [
+        "prismaquant/hardware_tiers.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/io_spans",
+        ":prismaquant/memory_management",
+        ":prismaquant/perturbed_x_cache",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/pact_quality_types",
     srcs = [
         "prismaquant/pact_quality_types.py",
@@ -18071,6 +18085,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/format_registry",
+        ":prismaquant/hardware_tiers",
         ":prismaquant/joint_served_activation",
         ":prismaquant/kl_fisher",
         ":prismaquant/memory_management",

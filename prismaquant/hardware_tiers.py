@@ -1,0 +1,105 @@
+"""Device capability and bandwidth-ordered scratch tiers.
+
+The facts come from the device, never from a host name. On unified memory the
+device and the host share one physical pool: a host copy frees nothing, so host
+RAM is never a spill tier there. Below a discrete device, pinned host RAM is the
+first tier. Storage tiers follow in their declared bandwidth order. The scratch
+store refuses network and RAM file systems, except a tier declared ``rdma``: an
+NFS mount over RDMA, such as a RAM disk on another host. Never declare a ZFS
+export as a spill tier.
+"""
+import math
+import shutil
+from collections.abc import Callable
+from typing import NamedTuple
+
+
+class Capability(NamedTuple):
+    kind: str  # "cuda", "mps" or "cpu"
+    unified: bool  # one physical pool serves the device and the host
+    device_bytes: int
+
+
+def capability(device):
+    import torch
+    from .io_spans import host_memory
+    from .memory_management import _use_host_available_for_uma
+
+    device = torch.device(device)
+    if device.type == "cuda":
+        total = torch.cuda.get_device_properties(device).total_memory
+        return Capability("cuda", _use_host_available_for_uma(device), int(total))
+    return Capability(device.type, True, host_memory()[1])
+
+
+class Tier(NamedTuple):
+    name: str  # "device", "pinned" or a scratch directory
+    bytes_per_second: float
+    admits: Callable[[int], bool]  # whether the tier can hold this many bytes of planes
+    rdma: bool = False
+
+
+def scratch_tiers(cap, declared, *, admits_device, admits_host, headroom=0.10):
+    """Memory first, then each declared directory, fastest first.
+
+    A directory keeps ``headroom`` of its file system free and holds at most
+    its declared ``max_bytes``. An ``rdma`` tier declares ``max_bytes``: the hosts
+    that share it must not each claim all of its free bytes.
+    """
+    for d in declared:
+        if set(d) - {"path", "bytes_per_second", "max_bytes", "rdma"} or (d.get("rdma") and "max_bytes" not in d):
+            raise ValueError(f"invalid scratch tier {d}: an rdma tier declares max_bytes")
+    def admits_disk(path, cap=math.inf):
+        def admits(nbytes):
+            usage = shutil.disk_usage(path)
+            return nbytes <= min(cap, usage.free - headroom * usage.total)
+        return admits
+
+    memory = [Tier("device", math.inf, admits_device)]
+    if not cap.unified:
+        memory.append(Tier("pinned", math.inf, admits_host))
+    disks = sorted(declared, key=lambda tier: -tier.get("bytes_per_second", 0))
+    return memory + [Tier(d["path"], d.get("bytes_per_second", 0), admits_disk(d["path"], d.get("max_bytes", math.inf)),
+                          d.get("rdma", False)) for d in disks]
+
+
+class _Resident(dict):
+    def __init__(self, pinned):
+        super().__init__()
+        self.pinned = pinned
+
+    def __setitem__(self, key, tensor):
+        super().__setitem__(key, tensor.detach().cpu().pin_memory() if self.pinned else tensor.detach())
+
+
+class _Disk:
+    def __init__(self, store):
+        self.store = store
+
+    def __setitem__(self, key, tensor):
+        self.store[key] = tensor.detach().cpu()
+
+    def __getitem__(self, key):
+        return self.store[key]
+
+
+def planes(tiers, scope):
+    """Put each requested plane on the fastest tier that admits it, in request order."""
+    placed = [0] * len(tiers)
+
+    def place(name, shape, dtype, keys):
+        slot = math.prod(shape) * dtype.itemsize
+        total = slot * len(keys)
+        for i, tier in enumerate(tiers):
+            if tier.admits(placed[i] + total):
+                placed[i] += total
+                if tier.name in ("device", "pinned"):
+                    return _Resident(tier.name == "pinned")
+                from .perturbed_x_cache import ExactCotangentScratch
+                store = ExactCotangentScratch([dict(name=f"cotangent-{a}-{b}", dtype=str(dtype), shape=list(shape),
+                                                    tensor_bytes=slot) for a, b in keys],
+                                              directory=tier.name, max_bytes=total, rdma=tier.rdma)
+                scope.callback(store.close)
+                return _Disk(store)
+        raise RuntimeError(f"no scratch tier admits the {name} plane ({total} bytes)")
+    return place
