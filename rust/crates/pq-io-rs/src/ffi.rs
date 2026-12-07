@@ -105,14 +105,36 @@ fn size(len: u64) -> Result<usize, Fault> {
         .ok_or(Fault::Args)
 }
 
-/// `len` elements at `ptr`: null only when empty, aligned, and not wrapping.
-fn checked<T>(ptr: *const T, len: usize) -> Result<(), Fault> {
-    let bytes = len
+/// The byte range `[start, end)` of `len` elements at `ptr`: null only when
+/// empty, aligned, and not wrapping.
+fn span<T>(ptr: *const T, len: usize) -> Result<(usize, usize), Fault> {
+    let start = ptr as usize;
+    let end = len
         .checked_mul(size_of::<T>())
-        .filter(|&b| b <= isize::MAX as usize);
-    let fits = bytes.is_some_and(|b| (ptr as usize).checked_add(b).is_some());
-    if len > 0 && (ptr.is_null() || !ptr.is_aligned() || !fits) {
+        .filter(|&b| b <= isize::MAX as usize)
+        .and_then(|b| start.checked_add(b))
+        .ok_or(Fault::Args)?;
+    if len > 0 && (ptr.is_null() || !ptr.is_aligned()) {
         return Err(Fault::Args);
+    }
+    Ok((start, end))
+}
+
+/// Refuse when an output range overlaps another output or any input. Run it
+/// before any slice exists: a `&mut [T]` aliasing another reference is undefined
+/// behavior even unused. Empty ranges overlap nothing.
+fn disjoint(outputs: &[(usize, usize)], inputs: &[(usize, usize)]) -> Result<(), Fault> {
+    let meet =
+        |a: &(usize, usize), b: &(usize, usize)| a.0 < a.1 && b.0 < b.1 && a.0 < b.1 && b.0 < a.1;
+    for (i, out) in outputs.iter().enumerate() {
+        if outputs
+            .iter()
+            .skip(i + 1)
+            .chain(inputs)
+            .any(|other| meet(out, other))
+        {
+            return Err(Fault::Args);
+        }
     }
     Ok(())
 }
@@ -120,18 +142,18 @@ fn checked<T>(ptr: *const T, len: usize) -> Result<(), Fault> {
 /// # Safety
 /// `ptr` addresses `len` initialized `T` the caller does not mutate during the call.
 unsafe fn input<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], Fault> {
-    checked(ptr, len)?;
+    span(ptr, len)?;
     if len == 0 {
         return Ok(&[]);
     }
-    // SAFETY: `checked` accepted (ptr, len); the caller contract covers the rest.
+    // SAFETY: `span` accepted (ptr, len); the caller contract covers the rest.
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 /// # Safety
 /// `ptr` addresses `len` writable `T` nothing else accesses until the borrow ends.
 unsafe fn output<'a, T>(ptr: *mut T, len: usize) -> Result<&'a mut [T], Fault> {
-    checked(ptr, len)?;
+    span(ptr.cast_const(), len)?;
     if len == 0 {
         return Ok(&mut []);
     }
@@ -163,11 +185,23 @@ pub extern "C" fn pqio_read_hash(
 ) -> i32 {
     guarded(|| {
         let file = fd(fd_)?;
+        let len_ = size(len)?;
+        disjoint(
+            &[
+                if dst.is_null() {
+                    (0, 0)
+                } else {
+                    span(dst.cast_const(), len_)?
+                },
+                span(out.cast_const().cast::<Sha>(), 1)?,
+            ],
+            &[],
+        )?;
         let digest = if dst.is_null() {
             fused::hash_range(file, offset, len, eof != 0)?
         } else {
             // SAFETY: the caller lends `len` writable bytes at `dst` for the call.
-            fused::read_hash_into(file, offset, unsafe { output(dst, size(len)?) }?, eof != 0)?
+            fused::read_hash_into(file, offset, unsafe { output(dst, len_) }?, eof != 0)?
         };
         put(out.cast::<Sha>(), digest)
     })
@@ -198,11 +232,23 @@ pub extern "C" fn pqio_write_concat(
     out_total: *mut u64,
 ) -> i32 {
     guarded(|| {
-        let n = size(n)?;
-        // SAFETY: caller-owned read-only arrays of the stated lengths.
+        let (n, head_len) = (size(n)?, size(head_len)?);
+        disjoint(
+            &[
+                span(out.cast_const().cast::<Sha>(), 1)?,
+                span(out_total.cast_const(), 1)?,
+            ],
+            &[
+                span(head, head_len)?,
+                span(fds, n)?,
+                span(begins, n)?,
+                span(ends, n)?,
+            ],
+        )?;
+        // SAFETY: caller-owned read-only arrays of the stated lengths, disjoint from the outputs.
         let (head, fds, begins, ends) = unsafe {
             (
-                input(head, size(head_len)?)?,
+                input(head, head_len)?,
                 input(fds, n)?,
                 input(begins, n)?,
                 input(ends, n)?,
@@ -237,7 +283,14 @@ pub extern "C" fn pqio_hash_files(
 ) -> i32 {
     guarded(|| {
         let n = size(n)?;
-        // SAFETY: caller-owned arrays: `n` inputs each, `n` digests and statuses out.
+        disjoint(
+            &[
+                span(out.cast_const().cast::<Sha>(), n)?,
+                span(out_status.cast_const(), n)?,
+            ],
+            &[span(fds, n)?, span(lens, n)?],
+        )?;
+        // SAFETY: caller-owned arrays: `n` inputs each, `n` digests and statuses out; disjoint.
         let (fds, lens, digests, statuses) = unsafe {
             (
                 input(fds, n)?,
@@ -269,20 +322,47 @@ pub extern "C" fn pqio_check_header(
     out_tensors: *mut u64,
 ) -> i32 {
     let mut refusal = 0;
-    let code = guarded(|| match header::check(fd(fd_)?, size_, max_bytes)? {
-        Ok(checked) => {
-            put(out_base, checked.base)?;
-            put(out_tensors, checked.tensors as u64)
-        }
-        Err(fault) => {
-            refusal = 10 + fault as i32;
-            Ok(())
-        }
+    let code = guarded(|| {
+        disjoint(
+            &[
+                span(out_base.cast_const(), 1)?,
+                span(out_tensors.cast_const(), 1)?,
+            ],
+            &[],
+        )?;
+        header_answer(
+            fd(fd_)?,
+            size_,
+            max_bytes,
+            out_base,
+            out_tensors,
+            &mut refusal,
+        )
     });
     if code == 0 && refusal != 0 {
         refusal
     } else {
         code
+    }
+}
+
+fn header_answer(
+    file: BorrowedFd<'_>,
+    size_: u64,
+    max_bytes: u64,
+    out_base: *mut u64,
+    out_tensors: *mut u64,
+    refusal: &mut i32,
+) -> Result<(), Fault> {
+    match header::check(file, size_, max_bytes)? {
+        Ok(checked) => {
+            put(out_base, checked.base)?;
+            put(out_tensors, checked.tensors as u64)
+        }
+        Err(fault) => {
+            *refusal = 10 + fault as i32;
+            Ok(())
+        }
     }
 }
 
@@ -330,6 +410,19 @@ pub extern "C" fn pqio_ring_submit(
 ) -> i32 {
     guarded(|| {
         let len = size(len)?;
+        // Every check that can fail runs before the ring owns the buffer: an
+        // error after `submit` would leave a worker using memory the caller freed.
+        let (buffer, ticket) = (
+            span(buf.cast_const(), len)?,
+            span(out_ticket.cast_const(), 1)?,
+        );
+        match kind {
+            0 => disjoint(&[ticket], &[buffer])?,
+            1 => disjoint(&[ticket, buffer], &[])?,
+            _ => return Err(Fault::Args),
+        }
+        // SAFETY: a live ring handle (contract above).
+        let ring = unsafe { ring_ref(ring) }?;
         let op = match kind {
             // SAFETY: the caller lends `len` bytes until the op's wait or the ring's close.
             0 => Op::Write(unsafe { input(buf.cast_const(), len) }?),
@@ -337,9 +430,7 @@ pub extern "C" fn pqio_ring_submit(
             1 => Op::Read(unsafe { output(buf, len) }?),
             _ => return Err(Fault::Args),
         };
-        // SAFETY: a live ring handle (contract above).
-        let ticket = unsafe { ring_ref(ring) }?.submit(op, offset)?;
-        put(out_ticket, ticket)
+        put(out_ticket, ring.submit(op, offset)?)
     })
 }
 
@@ -369,4 +460,44 @@ pub extern "C" fn pqio_ring_close(ring: *mut Ring) -> i32 {
     // SAFETY: `ring` came from `pqio_ring_new`; the caller closes it once, with no call in flight.
     let ring = unsafe { Box::from_raw(ring) };
     guarded(move || ring.close())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_outputs_and_a_bad_ticket_slot_are_refused_before_any_work() {
+        assert_eq!(disjoint(&[(0, 8), (8, 16)], &[(16, 24)]), Ok(()));
+        assert_eq!(disjoint(&[(0, 8), (4, 12)], &[]), Err(Fault::Args));
+        assert_eq!(disjoint(&[(0, 8)], &[(7, 9)]), Err(Fault::Args));
+        assert_eq!(
+            disjoint(&[(5, 5)], &[(0, 9)]),
+            Ok(()),
+            "an empty range overlaps nothing"
+        );
+        // hash_files with its status array inside its digest array.
+        let (fds, lens) = ([0i32], [0u64]);
+        let mut scratch = [0u64; 8];
+        let digests = scratch.as_mut_ptr().cast::<u8>();
+        let statuses = scratch[1..].as_mut_ptr().cast::<i32>();
+        let code = pqio_hash_files(1, fds.as_ptr(), lens.as_ptr(), 1, digests, statuses);
+        assert_eq!(code, Fault::Args.status());
+        // A ring never takes an op whose ticket slot is null or overlaps its buffer.
+        let mut ring = std::ptr::null_mut();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&file);
+        assert_eq!(pqio_ring_new(raw, 1, 1, 0, 4096, &mut ring), 0);
+        let mut buf = [0u64; 4];
+        let base = buf.as_mut_ptr();
+        let null_ticket = pqio_ring_submit(ring, 1, base.cast(), 32, 0, std::ptr::null_mut());
+        assert_eq!(null_ticket, Fault::Args.status());
+        let inside = pqio_ring_submit(ring, 1, base.cast(), 32, 0, base.cast());
+        assert_eq!(inside, Fault::Args.status());
+        let mut counters = [0u64; 5];
+        assert_eq!(pqio_ring_counters(ring, counters.as_mut_ptr()), 0);
+        assert_eq!(counters, [0; 5], "no op ran");
+        assert_eq!(pqio_ring_close(ring), 0);
+    }
 }

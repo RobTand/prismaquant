@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Verify pq-io-rs inside a Flux job (never on a fleet host):
-#   CORES=12 MEM=24 rust/flux-rust.sh LABEL bash rust/crates/pq-io-rs/flux-check.sh [bench]
+#   CORES=8 MEM=16 rust/flux-rust.sh LABEL bash rust/crates/pq-io-rs/flux-check.sh [full|bench GiB|quick TEST...]
 # Rust checks, the release library and its SHA-256 into $OUT, the Python suites
-# with PQ_IO_RS unset and set, the BUILD and graph checks, and with `bench` the
-# throughput benchmark.
+# on the Python engine and on this build, the BUILD and graph checks, and with
+# `bench` the throughput benchmark. `quick` runs tests/test_io_rs.py and the
+# named test files in place of the suites, for a fix that touches only those.
 set -euo pipefail
 crate=rust/crates/pq-io-rs
 cargo=(--locked --manifest-path "$crate/Cargo.toml")
@@ -23,6 +24,8 @@ suites=(tests/test_io_rs.py tests/test_io_engine.py tests/test_io_engine_sealed_
         tests/test_pwc_sealed_nonstream_1295.py tests/test_pwc_file_load_receipts.py tests/test_pwc_window_load_1210.py
         tests/test_safetensors_reader_owner.py tests/test_safetensors_prefix_owner_1800.py
         tests/test_alloc_candidates_rs.py tests/test_capture_original_material.py)
+mode=${1:-full}
+[[ $mode == quick ]] && suites=(tests/test_io_rs.py "${@:2}")
 echo "== suites, Python engine"
 PYTHONPATH=$PYTHONPATH:$crate "$py" -m pytest -q -p no:cacheprovider -p no:xdist -p io_rs_python_engine "${suites[@]}"
 echo "== suites, this build named by PQ_IO_RS"
@@ -38,7 +41,7 @@ echo "== repository checks"
 echo "== suites, default pin (PINS)"
 "$py" -c "from prismaquant import io_rs; print('default library loaded:', io_rs.library() is not None)"
 "$py" -m pytest -q -p no:cacheprovider -p no:xdist tests/test_io_rs.py
-if [[ ${1:-} == bench ]]; then
+if [[ $mode == bench ]]; then
     echo "== benchmark"
     PQ_IO_RS=$lib PQ_IO_RS_SHA256=$sha "$py" "$crate/bench.py" "$TMPDIR" "${2:-4}"
 fi

@@ -249,3 +249,110 @@ def test_spill_ring_concurrent_submitters(engine, tmp_path):
     finally:
         os.close(fd)
     assert not errors and all(data[i * 8192] == i // 8 for i in range(48))
+
+
+def test_default_pin_falls_back_only_on_a_clean_absence(monkeypatch, tmp_path):
+    machine = os.uname().machine
+    monkeypatch.delenv(io_rs.LIB_ENV, raising=False)
+    monkeypatch.delenv(io_rs.SHA_ENV, raising=False)
+
+    def pinned(path):
+        monkeypatch.setattr(io_rs, "PINS", {machine: (str(path), GOOD_PIN)})
+        monkeypatch.setattr(io_rs, "_cache", {})
+        return io_rs.library()
+
+    assert pinned(tmp_path / "absent" / "lib.so") is None
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "lib.so").write_bytes(b"x")
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o000)
+    try:
+        for path, match in [(tmp_path / "link" / "lib.so", "cannot open"),  # a symlinked parent
+                            (locked / "lib.so", "cannot open"),  # EACCES, not absence
+                            (tmp_path / "real" / "lib.so", "mismatch")]:  # present, wrong bytes
+            if path.parent == locked and os.geteuid() == 0:
+                continue
+            with pytest.raises(io_rs.IoRsError, match=match):
+                pinned(path)
+    finally:
+        locked.chmod(0o700)
+
+
+def test_failed_refill_leaves_no_digest(engine, tmp_path):
+    (tmp_path / "full").write_bytes(_data(8192))
+    (tmp_path / "short").write_bytes(_data(8191, 3))
+    buffer = SealedBuffer(8192)
+    try:
+        with open(tmp_path / "full", "rb") as full, open(tmp_path / "short", "rb") as short:
+            assert buffer.fill(full.fileno())
+            assert not buffer.fill(short.fileno())
+        assert buffer._digest is None
+        assert buffer.seal() == hashlib.sha256(_data(8191, 3) + _data(8192)[8191:]).hexdigest()
+    finally:
+        buffer.close()
+
+
+def test_stable_shard_opens_each_source_once(engine, tmp_path, monkeypatch):
+    source = tmp_path / "s.bin"
+    source.write_bytes(_data(4096))
+    parts = {f"t{i}": ({"dtype": "U8", "shape": [100]}, (str(source), i * 100, i * 100 + 100)) for i in range(20)}
+    opened, real_open = [], open
+
+    def counting(path, *args, **kwargs):
+        opened.append(str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", counting)
+    _stable_shard(tmp_path / "out.safetensors", parts)
+    assert opened.count(str(source)) == (1 if engine == "rust" else 20)
+
+
+@pytest.mark.skipif(not LIB, reason="the gate guards the native ring handle")
+def test_close_waits_for_native_calls_and_refuses_later_ones(tmp_path):
+    fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
+    ring = io_rs.SpillRing(fd, workers=2, depth=2)
+    outcomes, start = [], threading.Barrier(5)
+
+    def hammer():
+        start.wait()
+        try:
+            while True:
+                ring.wait(ring.write(bytes(4096), 0))
+                ring.counters
+        except io_rs.IoRsError as exc:
+            outcomes.append(str(exc))
+        except BaseException as exc:  # noqa: BLE001 -- asserted below
+            outcomes.append(repr(exc))
+
+    threads = [threading.Thread(target=hammer) for _ in range(4)]
+    try:
+        for t in threads:
+            t.start()
+        start.wait()
+        ring.close()
+        for t in threads:
+            t.join(30)
+    finally:
+        os.close(fd)
+    assert outcomes == ["spill ring is closed"] * 4, outcomes
+    with pytest.raises(io_rs.IoRsError, match="closed"):
+        ring.counters
+
+
+@pytest.mark.skipif(not LIB, reason="only a native ring has workers that do not cross a fork")
+def test_a_forked_child_cannot_use_an_inherited_ring(tmp_path):
+    fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
+    try:
+        with io_rs.SpillRing(fd) as ring:
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    ring.counters
+                    os._exit(1)
+                except io_rs.IoRsError:
+                    os._exit(0 if io_rs.library() is not None else 2)
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+    finally:
+        os.close(fd)

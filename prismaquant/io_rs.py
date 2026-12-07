@@ -32,6 +32,7 @@ from __future__ import annotations
 from collections import Counter
 from itertools import count
 import ctypes
+import errno
 import fcntl
 import os
 import stat
@@ -69,6 +70,15 @@ _cache: dict = {}
 _lock = threading.Lock()
 
 
+def _io_rs_after_fork() -> None:
+    """A child inherits ``_lock`` in whatever state a parent thread held it; give it a fresh one."""
+    global _lock
+    _lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_io_rs_after_fork)
+
+
 class IoRsError(RuntimeError):
     """A configuration fault or an internal library error: never a fallback."""
 
@@ -85,8 +95,12 @@ def _memfd() -> int:
     return fd
 
 
-def _io_rs_load(path: str, pin: str) -> ctypes.CDLL:
-    """Open ``path`` refusing every symlink, hold its bytes to ``pin``, and load them sealed."""
+def _io_rs_load(path: str, pin: str, absent_ok: bool) -> ctypes.CDLL | None:
+    """Open ``path`` refusing every symlink, hold its bytes to ``pin``, and load them sealed.
+
+    ``None`` only with ``absent_ok`` and a clean ``ENOENT`` on the no-follow
+    walk; a symlink, a permission error or any other failure raises.
+    """
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
     at = os.open("/", flags | os.O_DIRECTORY)
     try:
@@ -96,6 +110,8 @@ def _io_rs_load(path: str, pin: str) -> ctypes.CDLL:
             os.close(parent)
         fd = os.open(leaf, flags | os.O_NONBLOCK, dir_fd=at)
     except OSError as exc:
+        if absent_ok and exc.errno == errno.ENOENT:
+            return None
         raise IoRsError(f"cannot open {LIB_ENV} {path!r}: {exc}") from exc
     finally:
         os.close(at)
@@ -124,21 +140,12 @@ def _io_rs_load(path: str, pin: str) -> ctypes.CDLL:
     return lib  # the memfd stays open: the loader caches its name
 
 
-def _io_rs_pinned() -> tuple[str, str] | None:
-    """This architecture's pinned library, or ``None`` where its file does not exist (read once)."""
-    with _lock:
-        if "pinned" not in _cache:
-            pinned = PINS.get(os.uname().machine)
-            _cache["pinned"] = pinned if pinned is not None and os.path.lexists(pinned[0]) else None
-        return _cache["pinned"]
-
-
 def library() -> ctypes.CDLL | None:
     """The verified library, or ``None`` where neither the environment nor :data:`PINS` names one."""
     path, pin = os.environ.get(LIB_ENV), os.environ.get(SHA_ENV)
-    if path is None and pin is None:
-        pinned = _io_rs_pinned()
-        if pinned is None:
+    absent_ok = path is None and pin is None
+    if absent_ok:
+        if (pinned := PINS.get(os.uname().machine)) is None:
             return None
         path, pin = pinned
     if path is None:
@@ -147,13 +154,14 @@ def library() -> ctypes.CDLL | None:
         raise IoRsError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
     if not path.startswith("/") or path.startswith("//") or os.path.normpath(path) != path:
         raise IoRsError(f"{LIB_ENV} must be a normalized absolute path, not {path!r}")
+    key = (path, pin, absent_ok)
     with _lock:
-        if (path, pin) not in _cache:
+        if key not in _cache:
             try:
-                _cache[path, pin] = _io_rs_load(path, pin)
+                _cache[key] = _io_rs_load(path, pin, absent_ok)
             except IoRsError as exc:
-                _cache[path, pin] = exc
-        lib = _cache[path, pin]
+                _cache[key] = exc
+        lib = _cache[key]
     if isinstance(lib, IoRsError):
         raise lib
     return lib
@@ -181,20 +189,31 @@ def _u64s(values) -> ctypes.Array:
     return (ctypes.c_uint64 * len(values))(*values)
 
 
-def buffer_address(buffer) -> tuple[int, int]:
-    """``(address, nbytes)`` of a writable contiguous buffer, holding no export after return."""
+def _io_rs_view(buffer, writable: bool) -> tuple[object, int, int]:
+    """``(owner, address, nbytes)`` of a contiguous buffer; ``owner`` holds its export.
+
+    While ``owner`` lives the buffer cannot be resized, closed or unmapped, so
+    a native call or a queued op may use ``address``. ``bytes`` (read-only)
+    is immutable already and is its own owner.
+    """
+    if isinstance(buffer, bytes) and not writable:
+        return buffer, ctypes.cast(ctypes.c_char_p(buffer), _P).value or 0, len(buffer)
     view = memoryview(buffer)
+    if view.readonly or not view.c_contiguous:
+        raise ValueError("pq-io-rs needs bytes or a writable contiguous buffer")
+    if not view.nbytes:
+        return None, 0, 0
+    owner = (ctypes.c_char * view.nbytes).from_buffer(view)
+    return owner, ctypes.addressof(owner), view.nbytes
+
+
+def read_hash_into_buffer(fd: int, offset: int, buffer, eof: bool) -> str | None:
+    """:func:`read_hash_into` the whole of a writable ``buffer``, holding its export for the call."""
+    owner, address, length = _io_rs_view(buffer, True)
     try:
-        if view.readonly or not view.c_contiguous:
-            raise ValueError("pq-io-rs needs a writable contiguous buffer")
-        if not view.nbytes:
-            return 0, 0
-        anchor = ctypes.c_char.from_buffer(view)
-        address = ctypes.addressof(anchor)
-        del anchor
-        return address, view.nbytes
+        return read_hash_into(fd, offset, address, length, eof)
     finally:
-        view.release()
+        del owner
 
 
 def read_hash_into(fd: int, offset: int, address: int, length: int, eof: bool) -> str | None:
@@ -271,14 +290,17 @@ def check_safetensors_header(fd: int, *, max_bytes: int = 100_000_000) -> tuple[
 class SpillRing:
     """Queued reads and writes on caller buffers over one open descriptor.
 
-    Each op returns a ticket. The caller keeps the buffer alive and
-    untouched until :meth:`wait` on that ticket, or :meth:`close`, returns;
-    the ring holds a reference to it until then. :meth:`close` drains every
-    op before it raises the first failure, by ticket, among ops not waited
-    for. ``O_DIRECT`` is used when ``direct`` and the file system and every
-    op allow it; ``counters`` reports the fallback. The ring does not verify
-    bytes: the reader holds them to the digest it recorded. Without the
-    library each op runs at submit, in the calling thread.
+    Each op returns a ticket. The ring holds the buffer's export until
+    :meth:`wait` on that ticket, or :meth:`close`, returns, so the buffer
+    cannot be resized or unmapped under a queued op; the caller must not
+    write to it meanwhile. :meth:`close` stops new calls, waits for every
+    native call in flight on other threads, drains every op, and raises the
+    first failure, by ticket, among ops not waited for. ``O_DIRECT`` is used
+    when ``direct`` and the file system and every op allow it; ``counters``
+    reports the fallback. The ring does not verify bytes: the reader holds
+    them to the digest it recorded. Without the library each op runs at
+    submit, in the calling thread. A ring is refused in a forked child: its
+    workers did not cross the fork.
     """
 
     _KEYS = ("direct_ops", "buffered_ops", "direct_fallbacks", "bytes_written", "bytes_read")
@@ -287,6 +309,7 @@ class SpillRing:
                  align: int = 4096):
         self._lib, self._fd, self._owners, self._results = library(), fd, {}, {}
         self._tickets, self._counts = count(), dict.fromkeys(self._KEYS, 0)
+        self._pid, self._gate, self._inflight, self._handle = os.getpid(), threading.Condition(), 0, None
         if self._lib is not None:
             handle = ctypes.c_void_p()
             _check(self._lib.pqio_ring_new(fd, workers or min(4, len(os.sched_getaffinity(0))), depth,
@@ -299,21 +322,37 @@ class SpillRing:
     def __exit__(self, *exc):
         self.close()
 
+    def _same_process(self) -> None:
+        if os.getpid() != self._pid:
+            raise IoRsError("a SpillRing is not usable in a forked child")
+
+    def _native(self, name: str, *args) -> int:
+        """Call ``pqio_ring_<name>`` on the live handle; :meth:`close` waits for the call to return."""
+        with self._gate:
+            self._same_process()
+            if self._handle is None:
+                raise IoRsError("spill ring is closed")
+            self._inflight += 1
+            handle = self._handle
+        try:
+            return getattr(self._lib, f"pqio_ring_{name}")(handle, *args)
+        finally:
+            with self._gate:
+                self._inflight -= 1
+                self._gate.notify_all()
+
     def _submit(self, kind: int, buffer, offset: int, address: int | None, nbytes: int | None) -> int:
+        owner = buffer
         if address is None:
-            if isinstance(buffer, bytes) and not kind:
-                address, nbytes = ctypes.cast(ctypes.c_char_p(buffer), _P).value, len(buffer)
-            else:
-                address, nbytes = buffer_address(buffer)
+            owner, address, nbytes = _io_rs_view(buffer, bool(kind))
         if self._lib is None:
-            return self._run(kind, address, nbytes, offset, buffer)
+            return self._run(kind, address, nbytes, offset)
         ticket = ctypes.c_uint64()
-        _check(self._lib.pqio_ring_submit(self._handle, kind, address, nbytes, offset, ctypes.byref(ticket)),
-               "ring_submit")
-        self._owners[ticket.value] = buffer
+        _check(self._native("submit", kind, address, nbytes, offset, ctypes.byref(ticket)), "ring_submit")
+        self._owners[ticket.value] = owner
         return ticket.value
 
-    def _run(self, kind, address, nbytes, offset, buffer) -> int:
+    def _run(self, kind, address, nbytes, offset) -> int:
         view = (ctypes.c_char * nbytes).from_address(address) if nbytes else bytearray(0)
         ticket = next(self._tickets)
         try:
@@ -339,6 +378,12 @@ class SpillRing:
         """Queue a read into ``buffer`` (or ``nbytes`` at ``address``) from ``offset``."""
         return self._submit(1, buffer, offset, address, nbytes)
 
+    @staticmethod
+    def _raise_op(code: int, what: str) -> None:
+        if code in (TRUNCATED, SHORT_WRITE):
+            raise RuntimeError("spill read truncated" if code == TRUNCATED else "spill short write")
+        _check(code, what)
+
     def wait(self, ticket: int) -> None:
         """Block until ``ticket`` completes; raise its failure."""
         if self._lib is None:
@@ -349,19 +394,17 @@ class SpillRing:
                 raise error
             return
         try:
-            code = self._lib.pqio_ring_wait(self._handle, ticket)
+            code = self._native("wait", ticket)
         finally:
             self._owners.pop(ticket, None)
-        if code in (TRUNCATED, SHORT_WRITE):
-            raise RuntimeError("spill read truncated" if code == TRUNCATED else "spill short write")
-        _check(code, "ring_wait")
+        self._raise_op(code, "ring_wait")
 
     @property
     def counters(self) -> dict[str, int]:
         if self._lib is None:
             return dict(self._counts)
         out = (ctypes.c_uint64 * 5)()
-        _check(self._lib.pqio_ring_counters(self._handle, out), "ring_counters")
+        _check(self._native("counters", out), "ring_counters")
         return dict(zip(self._KEYS, out))
 
     def close(self) -> None:
@@ -372,13 +415,15 @@ class SpillRing:
             if errors:
                 raise errors[0]
             return
-        handle, self._handle = getattr(self, "_handle", None), None
-        if handle is None:
-            return
+        with self._gate:
+            self._same_process()
+            handle, self._handle = self._handle, None
+            if handle is None:
+                return
+            while self._inflight:
+                self._gate.wait()
         try:
             code = self._lib.pqio_ring_close(handle)
         finally:
             self._owners.clear()
-        if code in (TRUNCATED, SHORT_WRITE):
-            raise RuntimeError("spill read truncated" if code == TRUNCATED else "spill short write")
-        _check(code, "ring_close")
+        self._raise_op(code, "ring_close")

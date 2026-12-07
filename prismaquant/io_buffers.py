@@ -301,9 +301,9 @@ class SealedBuffer:
         With ``pq-io-rs`` configured the read hashes on the same pass, and
         :meth:`seal` reuses that digest instead of reading the bytes again.
         """
+        self._digest = None  # a failed refill must not leave an earlier fill's digest for seal()
         if self.size and io_rs.library() is not None:
-            address, _ = io_rs.buffer_address(self._map)
-            self._digest = io_rs.read_hash_into(fd, source_offset, address, self.size, require_eof)
+            self._digest = io_rs.read_hash_into_buffer(fd, source_offset, self._map, require_eof)
             return self._digest is not None
         offset = 0
         if self.size:

@@ -79,7 +79,9 @@ def _stable_shard(destination, parts):
     with destination.open("xb") as output:
         if io_rs.library() is not None:
             with ExitStack() as stack:
-                fds = {path: stack.enter_context(open(path, "rb")).fileno() for path, _, _ in spans}
+                # One descriptor per source file, however many of its spans the shard takes.
+                fds = {path: stack.enter_context(open(path, "rb")).fileno()
+                       for path in dict.fromkeys(path for path, _, _ in spans)}
                 written = io_rs.write_concat(output.fileno(), head, [(fds[p], b, e) for p, b, e in spans])
             require(written is not None, f"short tensor read from one of {sorted(fds)}")
             sha256, size = written
