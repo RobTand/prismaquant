@@ -760,6 +760,8 @@ def test_fit_chunk_reserves_row_embedding_cpu_lookup_workspace(tmp_path, monkeyp
             self._t, self.shape = tensor, tensor.shape
         def __iter__(self):
             return iter(self._t)
+        def __getitem__(self, rows):
+            return self._t[rows]
 
     def run_recording(model, fit_obj):
         recorded = []
