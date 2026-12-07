@@ -421,10 +421,13 @@ def _stage1_wire_hash_workers() -> int:
         return max(1, os.cpu_count() or 1)
 
 
-def _verify_stage1_wire_file(path: Path, expected_sha256: str, expected_bytes: int) -> bool:
+def _verify_stage1_wire_file(
+    path: Path, blob_sha256: str, source_wire_sha256: str, expected_bytes: int
+) -> bool:
     from .digests import file_sha256hex
 
-    return path.stat().st_size == expected_bytes and file_sha256hex(path) == expected_sha256
+    digest = file_sha256hex(path)
+    return digest == blob_sha256 == source_wire_sha256 and path.stat().st_size == expected_bytes
 
 
 def _verify_stage1_wires(
@@ -437,8 +440,7 @@ def _verify_stage1_wires(
     if pool is None or len(checks) == 1:
         for path, blob_sha256, source_wire_sha256, blob_bytes in checks:
             require(
-                blob_sha256 == source_wire_sha256
-                and _verify_stage1_wire_file(path, blob_sha256, blob_bytes),
+                _verify_stage1_wire_file(path, blob_sha256, source_wire_sha256, blob_bytes),
                 "corrupt Stage 1 wire",
             )
         return
@@ -450,15 +452,13 @@ def _verify_stage1_wires(
         nonlocal next_idx
         while next_idx < limit:
             path, blob_sha256, source_wire_sha256, blob_bytes = checks[next_idx]
-            if blob_sha256 == source_wire_sha256:
-                submitted[next_idx] = pool.submit(
-                    _verify_stage1_wire_file, path, blob_sha256, blob_bytes
-                )
+            submitted[next_idx] = pool.submit(
+                _verify_stage1_wire_file, path, blob_sha256, source_wire_sha256, blob_bytes
+            )
             next_idx += 1
 
     try:
-        for i, (_, blob_sha256, source_wire_sha256, _) in enumerate(checks):
-            require(blob_sha256 == source_wire_sha256, "corrupt Stage 1 wire")
+        for i in range(len(checks)):
             _submit_up_to(min(len(checks), i + window))
             require(submitted.pop(i).result(), "corrupt Stage 1 wire")
     except BaseException:
@@ -496,18 +496,18 @@ def join_stage1(spec, base, output):
             roster = set(block["members"][shard["start"]:shard["end"]])
             require(roster and roster.isdisjoint(seen), "wrong B2 shard roster")
             seen.update(roster)
-            checks = []
             for fmt, group in table.items():
                 require(group.keys() == roster and all(fmt in units[n] for n in group), "wrong wire shard roster")
+                checks = []
                 for n, record in group.items():
                     for role in wire_roles(record):
                         path = root / role["file"]
                         checks.append((path, role["blob_sha256"], role["source_wire_sha256"], role["blob_bytes"]))
                         role["rel_path"] = str(path)
                     catalog.setdefault(fmt, {})[n] = record
-            if len(checks) > 1 and workers > 1 and pool is None:
-                pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
-            _verify_stage1_wires(checks, pool, workers)
+                if len(checks) > 1 and workers > 1 and pool is None:
+                    pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+                _verify_stage1_wires(checks, pool, workers)
             if shard["block"] not in plan["fixed_members"]:
                 cost = read_pin(root, shard["sensitivity"])
                 require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == cost["per_unit"].keys(),

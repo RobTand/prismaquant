@@ -5463,3 +5463,72 @@ def test_join_stage1_hashes_wires_in_parallel_with_deterministic_errors(tmp_path
     with jobs.ThreadPoolExecutor(max_workers=2) as pool:
         with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
             jobs._verify_stage1_wires(checks_bad_size, pool, 2)
+
+    # 3. Post-hash st_size check catches a wire that grows while being hashed.
+    growing = tmp_path / "growing.tessera"
+    growing.write_bytes(b"initial")
+    growing_sha = real_hash(growing)
+    growing_len = len(b"initial")
+
+    def grow_during_hash(path):
+        digest = real_hash(path)
+        if path == growing:
+            with path.open("ab") as fh:
+                fh.write(b"X")
+        return digest
+
+    monkeypatch.setattr(digests, "file_sha256hex", grow_during_hash)
+    with jobs.ThreadPoolExecutor(max_workers=2) as pool:
+        with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
+            jobs._verify_stage1_wires(
+                [(w0, h0, h0, len(b"ok-zero")), (growing, growing_sha, growing_sha, growing_len)],
+                pool,
+                2,
+            )
+    monkeypatch.setattr(digests, "file_sha256hex", real_hash)
+
+    # 4. Exact original precedence: missing file raises FileNotFoundError even when metadata digests disagree.
+    with jobs.ThreadPoolExecutor(max_workers=2) as pool:
+        with pytest.raises(FileNotFoundError):
+            jobs._verify_stage1_wires(
+                [(w0, h0, h0, len(b"ok-zero")), (missing, "a" * 64, "b" * 64, 1)],
+                pool,
+                2,
+            )
+
+    # 5. Exact format-order precedence: corrupt wire in format 0 fails before invalid roster in format 1.
+    multi_ref = next(
+        ref for ref in shard_refs
+        if len(read_pin(Path(ref["path"]).parent, read_pin(tmp_path, ref)["cache"])["catalog"]) >= 2
+    )
+    shard_dir = Path(multi_ref["path"]).parent
+    shard_doc = read_pin(tmp_path, multi_ref)
+    cache_doc = read_pin(shard_dir, shard_doc["cache"])
+    fmts = list(cache_doc["catalog"])
+    first_rec = next(iter(cache_doc["catalog"][fmts[0]].values()))
+    first_role = jobs.wire_roles(first_rec)[0]
+    first_role["blob_sha256"] = "0" * 64
+    first_role["source_wire_sha256"] = "0" * 64
+    cache_doc["catalog"][fmts[1]] = {}
+    new_cache = shard_dir / "cache-prec.json"
+    new_cache_bytes = digests.DIRECT_ASCII_STRICT.encoded(cache_doc)
+    new_cache.write_bytes(new_cache_bytes)
+    new_shard = shard_dir / "shard-prec.json"
+    shard_doc["cache"] = {
+        "path": new_cache.name,
+        "sha256": digests.bytes_sha256hex(new_cache_bytes),
+        "byte_count": len(new_cache_bytes),
+    }
+    new_shard_bytes = digests.DIRECT_ASCII_STRICT.encoded(shard_doc)
+    new_shard.write_bytes(new_shard_bytes)
+    prec_refs = [
+        {
+            "path": str(new_shard),
+            "sha256": digests.bytes_sha256hex(new_shard_bytes),
+            "byte_count": len(new_shard_bytes),
+        }
+        if r is multi_ref else r
+        for r in shard_refs
+    ]
+    with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
+        jobs.join_stage1(run.spec | {"shards": prec_refs}, tmp_path, tmp_path / "joined-prec")
