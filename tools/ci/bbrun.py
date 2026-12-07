@@ -10,8 +10,9 @@ bbrun.py artifacts INVOCATION_ID [--fetch NAME --out PATH]
 bbrun.py --selftest
 
 TL3 uses cloud actions. PrismaBuild, PrismaQuant and Tessera use our self-hosted
-CPU pools, chosen by --arch, with no automatic cloud fallback. --cloud is an
-explicit coordinator-approved override. Remote Bazel runners stay in cloud.
+CPU pools, chosen by --arch, with no automatic cloud fallback. --cloud sends
+the actions to BuildBuddy's cloud executors; prequeue uses it for its cloud
+shards, and other callers need coordinator approval. Remote Bazel runners stay in cloud.
 Legacy invocations without a mode still run bazel test. Agent test commands
 require --jobs=16 after configs. Step commands exec through an environment
 allowlist. A repo script may skip its own secret scan only when
@@ -202,9 +203,18 @@ def repo_name(repo):
     return repo.rstrip('/').rsplit('/', 1)[-1].removesuffix('.git').lower()
 
 
+def pool_headers(cloud, arch='amd64'):
+    """Headers that pick one BuildBuddy pool. BuildBuddy applies them after the
+    platform properties and keeps them out of the action digest, so both pools
+    read and fill the same action cache."""
+    pool, selfhosted = ('default', 'false') if cloud else ('selfhosted-' + arch, 'true')
+    return [f'--remote_exec_header=x-buildbuddy-platform.use-self-hosted-executors={selfhosted}',
+            f'--remote_exec_header=x-buildbuddy-platform.Pool={pool}']
+
+
 def agent_command(command, repo, cloud=False, arch="amd64"):
     """Keep TL3 cloud capacity separate from the other repositories."""
-    if repo_name(repo) not in SELFHOSTED_REPOS or cloud or command[:2] not in (['bazel', 'test'], ['bazel', 'build']):
+    if repo_name(repo) not in SELFHOSTED_REPOS or command[:2] not in (['bazel', 'test'], ['bazel', 'build']):
         return command
     if any(arg.startswith(('--remote_header', '--remote_exec_header', '--remote_run_header',
                            '--remote_default_exec_properties', '--remote_executor',
@@ -215,8 +225,7 @@ def agent_command(command, repo, cloud=False, arch="amd64"):
         '--remote_executor=grpcs://remote.buildbuddy.io',
         '--remote_local_fallback=false',
         '--spawn_strategy=remote,local',
-        '--remote_exec_header=x-buildbuddy-platform.use-self-hosted-executors=true',
-        f'--remote_exec_header=x-buildbuddy-platform.Pool=selfhosted-{arch}',
+        *pool_headers(cloud, arch),
     ]
 
 
@@ -1915,10 +1924,12 @@ def routing_selftest():
                     raise AssertionError('caller bypassed repository pool routing')
             args.cloud = True
             assert 'Pool' not in build_run_request(args)['platform_properties']
-            assert agent_command(command, args.repo, cloud=True, arch=arch) == command
+            cloud = agent_command(command, args.repo, cloud=True, arch=arch)
+            assert cloud == routed[:-2] + pool_headers(True), 'cloud must override the self-hosted platform'
+            assert cloud[-1].endswith('Pool=default') and 'use-self-hosted-executors=false' in cloud[-2]
     print('routing selftest: PASS (repo split; explicit architectures; runner and actions; '
           'runner stays cloud; mandatory local actions allowed; no remote error fallback; '
-          'caller strategy/pool overrides refused; explicit cloud opt-out)')
+          'caller strategy/pool overrides refused; explicit cloud headers)')
 
 
 def full_history_selftest():
