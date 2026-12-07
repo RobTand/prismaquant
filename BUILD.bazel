@@ -18118,6 +18118,7 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 

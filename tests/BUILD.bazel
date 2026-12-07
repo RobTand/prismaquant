@@ -8724,6 +8724,23 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_pact_campaign_grouped_backward",
+    path = "tests/test_pact_campaign_grouped_backward.py",
+    library = ":test_pact_campaign_grouped_backward_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_mtp_card_rebase_1610",
     path = "tests/test_mtp_card_rebase_1610.py",
     library = ":test_mtp_card_rebase_1610_lib",
@@ -48024,6 +48041,23 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_pact_campaign_grouped_backward_lib",
+    srcs = [
+        "test_pact_campaign_grouped_backward.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/model_runtime",
+        "//:prismaquant/pact_campaign_probe",
+        ":pact_v2_fixtures",
+        ":priced_model_screen",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
 )
 
 pq_py_test(

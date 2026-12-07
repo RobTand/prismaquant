@@ -85,7 +85,7 @@ def _packed_forward_tap(module, groups, observe, routes):
 
 
 def _grouped_backward_stack(module):
-    """Whether a stack runs the eager SiLU-gated loop whose backward the grouped GEMMs reproduce."""
+    """Whether a stack runs a SiLU-gated eager loop or grouped GEMMs whose backward the grouped GEMMs reproduce."""
     import torch
     from transformers.activations import SiLUActivation
     from transformers.integrations import moe
@@ -93,7 +93,7 @@ def _grouped_backward_stack(module):
     return (getattr(module, "has_gate", None) is True and not module.has_bias and not module.is_transposed
             and module.is_concatenated and type(module)._apply_gate is moe._default_apply_gate
             and isinstance(module.act_fn, (SiLUActivation, torch.nn.SiLU)) and hasattr(torch.nn.functional, "grouped_mm")
-            and _resolved_expert_backend(module)[0] == "eager")
+            and _resolved_expert_backend(module)[0] in {"eager", "grouped_mm"})
 
 
 def _expert_rows(top_k_index, num_experts):
@@ -104,7 +104,9 @@ def _expert_rows(top_k_index, num_experts):
     order = torch.sort(flat, stable=True).indices
     experts = torch.arange(num_experts, device=flat.device, dtype=flat.dtype)
     ends = torch.searchsorted(flat[order], experts, right=True).int()
-    return order % tokens, order % tokens * slots + order // tokens, ends
+    pairs = order % tokens * slots + order // tokens
+    inverse = torch.empty_like(pairs).index_copy_(0, pairs, torch.arange(len(pairs), device=pairs.device))
+    return order % tokens, pairs, ends, inverse
 
 
 @cache
@@ -134,14 +136,13 @@ def _grouped_backward():
             hidden, ids, weights = ctx.saved_tensors
             module, needs = ctx.module, ctx.needs_input_grad
             up_w, down_w = module.gate_up_proj, module.down_proj
-            tokens, pairs, ends = _expert_rows(ids, module.num_experts)
+            tokens, pairs, ends, inverse = _expert_rows(ids, module.num_experts)
             gate, up = F.grouped_mm(hidden[tokens], up_w.transpose(-2, -1), offs=ends).chunk(2, -1)
             act = F.silu(gate)
             rows = grad[tokens]
             down = (rows * weights.reshape(-1)[pairs].unsqueeze(-1)).to(rows.dtype)
             mid = F.grouped_mm(down, down_w, offs=ends)
             gate_up = torch.cat([torch.ops.aten.silu_backward(mid * up, gate), mid * act], -1)
-            inverse = torch.empty_like(pairs).index_copy_(0, pairs, torch.arange(len(pairs), device=pairs.device))
             d_hidden = d_weights = None
             if needs[3]:
                 d_rows = F.grouped_mm(gate_up, up_w, offs=ends)[inverse]
@@ -155,11 +156,23 @@ def _grouped_backward():
     return GroupedBackward
 
 
+def _grouped_forward(module, hidden, ids, weights, rows):
+    """Transformers' grouped expert forward over the eager row order; ``rows`` receives each projection input."""
+    from torch.nn import functional as F
+
+    tokens, pairs, ends, inverse = _expert_rows(ids, module.num_experts)
+    rows["gate_up_proj"] = x = hidden[tokens].to(module.gate_up_proj.dtype)
+    rows["down_proj"] = mid = module._apply_gate(F.grouped_mm(x, module.gate_up_proj.transpose(-2, -1), offs=ends))
+    out = F.grouped_mm(mid, module.down_proj.transpose(-2, -1), offs=ends) * weights.reshape(-1)[pairs].unsqueeze(-1)
+    return out[inverse].view(*ids.shape, -1).sum(-2).to(hidden.dtype)
+
+
 def _grouped_backward_tap(module, groups, record, routes=None):
     """Run a stack's native forward and its grouped pullback.
 
     With ``groups``, ``record(tap, rows)`` receives one zero tap per projection in sorted row order and
-    ``(names, x, weights, (start, end))`` for each routed tapped expert.
+    ``(names, x, weights, (start, end))`` for each routed tapped expert. A grouped stack's tapped
+    forward runs :func:`_grouped_forward`, which the routing check holds to the native one.
     """
     import torch
     from torch.nn import functional as F
@@ -175,7 +188,7 @@ def _grouped_backward_tap(module, groups, record, routes=None):
             require_fit_routes(top_k_index, top_k_weights, routes)
         if not parents:
             return function.apply(module, native, (), hidden_states, top_k_index, top_k_weights)
-        inputs = {}
+        inputs, sorted_rows = {}, {}
 
         def tapped(x, weight, bias=None):
             for parent in parents:
@@ -186,6 +199,8 @@ def _grouped_backward_tap(module, groups, record, routes=None):
             return linear(x, weight, bias)
 
         def run(*args):
+            if _resolved_expert_backend(module)[0] == "grouped_mm":
+                return _grouped_forward(module, *args, sorted_rows)
             with patch.object(F, "linear", tapped):
                 return native(*args)
 
@@ -193,12 +208,10 @@ def _grouped_backward_tap(module, groups, record, routes=None):
         taps = [torch.zeros(top_k_index.numel(), getattr(module, p).shape[-2], **options, requires_grad=True)
                 for p in parents]
         out = function.apply(module, run, parents, hidden_states, top_k_index, top_k_weights, *taps)
-        counts = torch.bincount(top_k_index.reshape(-1), minlength=module.num_experts).tolist()
-        starts = [0]
-        for count in counts:
-            starts.append(starts[-1] + count)
+        starts = [0, *_expert_rows(top_k_index, module.num_experts)[2].tolist()]
+        inputs.update(((p, e), rows[starts[e]:starts[e + 1]]) for p, rows in sorted_rows.items() for e in groups[p])
         for parent, tap in zip(parents, taps):
-            routed = [e for e in sorted(groups[parent]) if counts[e]]
+            routed = [e for e in sorted(groups[parent]) if starts[e + 1] > starts[e]]
             require(all((parent, e) in inputs for e in routed), "routed expert missed its native projection")
             names = groups[parent]
             record(tap, [(names[e], inputs[parent, e], getattr(module, parent)[e].chunk(len(names[e]), 0),
@@ -334,7 +347,8 @@ def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=Fal
         captured.append((out.requires_grad_(True), [(names, x, weights, None)]))
 
     stacks = [(module, groups, lambda lookup=lookup: lookup(sequence)) for module, groups, lookup in packed]
-    grouped = {m for m in model.modules() if _grouped_backward_stack(m)} if grouped_backward else set()
+    teacher = grouped_backward and isinstance(model, torch.nn.Module)
+    grouped = {m for m in model.modules() if _grouped_backward_stack(m)} if teacher else set()
     def capture(sequence, ids):
         logits = model(input_ids=ids.unsqueeze(0), use_cache=False).logits
         names = [name for _, parts in captured for group, *_ in parts for name in group]
@@ -735,8 +749,12 @@ def campaign_capture_guard(device):
 
 
 def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None,
-                   prefetch_headroom=None, reload=False):
-    """Load the resident teacher. A ``reload`` identifies the source again without a second receipt."""
+                   prefetch_headroom=None, reload=False, experts_implementation=None):
+    """Load the resident teacher. A ``reload`` identifies the source again without a second receipt.
+
+    ``experts_implementation`` overrides the loaded expert backend. It is a campaign property: its routing traces, Hessians and Stage 1 must
+    share it, because routed experts round differently under each backend.
+    """
     require_spark_host()
     import os
     import torch
@@ -779,6 +797,9 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
             replica_binding=shared["row_binding"] if shared and source_authentication is not None else None,
             prefetch_headroom=prefetch_headroom,
             attn_implementation="eager").eval().requires_grad_(False)
+    for module in model.modules():
+        if experts_implementation is not None and getattr(module, "has_gate", None) is not None:
+            module.config._experts_implementation = experts_implementation
     if shared:
         from .row_embedding import RowEmbedding
         table, = [m for name,m in model.named_modules() if name.endswith(profile.file_backed_embedding)]

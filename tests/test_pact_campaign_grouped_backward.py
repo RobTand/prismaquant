@@ -24,7 +24,7 @@ def native_vmap_only():
         torch._C._functorch._set_vmap_fallback_enabled(True)
 
 
-def tiny(arch, dtype=torch.float32):
+def tiny(arch, dtype=torch.float32, backend="eager"):
     if arch == "qwen4":
         from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig as Config
         from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM as Model
@@ -40,7 +40,7 @@ def tiny(arch, dtype=torch.float32):
         extra = dict(intermediate_size=32, decoder_sparse_step=1, mlp_only_layers=[])
     config = Config(vocab_size=64, hidden_size=16, num_hidden_layers=2, moe_intermediate_size=32,
                     num_attention_heads=2, num_key_value_heads=1, head_dim=8, num_experts=8, num_experts_per_tok=4,
-                    attn_implementation="eager", experts_implementation="eager", **extra)
+                    attn_implementation="eager", experts_implementation=backend, **extra)
     with torch.random.fork_rng(), genuine_weight_initialization():
         torch.manual_seed(123)
         return Model(config).eval().to(dtype).requires_grad_(False)
@@ -134,3 +134,25 @@ def test_b2_grouped_pullback_and_batched_probes_match_native_scores(arch, tapped
             assert grouped == pytest.approx(native, rel=tolerance, abs=1e-12)
             if dtype == torch.float32:
                 assert sorted(native, key=native.get) == sorted(grouped, key=grouped.get)
+
+
+@pytest.mark.parametrize("arch", ["qwen4", "qwen3_moe"])
+def test_grouped_teacher_taps_hold_stock_grouped_routes_and_scores(arch):
+    fit = torch.randint(0, 64, (3, 17), generator=torch.Generator().manual_seed(5))
+    for dtype in (torch.float32, torch.bfloat16):
+        model = tiny(arch, dtype, "grouped_mm")
+        stack = model.model.layers[0].mlp.experts
+        hidden = torch.randn(17, 16, dtype=dtype)
+        ids = torch.stack([torch.randperm(8)[:4] for _ in range(17)])
+        weights = torch.rand(17, 4, dtype=dtype)
+        assert torch.equal(probe._grouped_forward(stack, hidden, ids, weights, {}), stack(hidden, ids, weights))
+        stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
+        routes = probe.capture_routes(model, stacks, {"fit": fit})
+        with native_vmap_only():
+            grouped = scores(model, fit, [0, 1], routes, probe_batch=2)
+        if dtype == torch.float32:
+            eager = tiny(arch, dtype)
+            eager_routes = probe.capture_routes(eager, {i: l.mlp.experts for i, l in enumerate(eager.model.layers)},
+                                                {"fit": fit})
+            native = scores(eager, fit, [0, 1], eager_routes, grouped_backward=False)
+            assert grouped[1] == native[1] and grouped[0] == pytest.approx(native[0], rel=1e-5, abs=1e-12)

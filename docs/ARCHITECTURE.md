@@ -26491,6 +26491,10 @@ It writes results under `work_dir/b2-bundles`.
 The worker loads the teacher once. It computes the native taps once per fit sequence and shares the Fisher distribution across probes.
 For Qwen4 MoE decoder layers on CUDA with at least eight probes, the worker reserves space for a backward graph.
 When it fits, the first probe warms the native backward kernels. The remaining probes replay them on the same sequence and stream.
+Each SiLU-gated Transformers expert stack (eager or `grouped_mm`, no bias, not transposed) keeps its native forward and pulls back through one autograd Function: three grouped GEMMs over rows in the eager loop's (expert, slot, token) order.
+A tapped stack records two zero taps in that row order, one per projection. The capture splits their cotangents per routed expert, so each window keeps one row per tapped expert projection.
+The expert backend is a campaign property: grouped and eager experts round differently, and the route check compares the teacher with traces of its own backend.
+`_b2_windows(probe_batch=N)` runs N probes per batched (`is_grads_batched`) backward instead of the graph replay. Stage 1 does not select it yet.
 Each forward pass checks the native route IDs and weights against its fit row.
 Before decoding, it checks all waves against the CPU cap, device envelope and physical host floor.
 It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.
