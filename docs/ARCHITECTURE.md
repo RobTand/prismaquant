@@ -587,8 +587,11 @@ qualification follows from a hypothetical row.
 
 As of: 2026-12-07, opt-in Rust byte movement (`pq-io-rs`).
 Source: `rust/crates/pq-io-rs`, `prismaquant/io_rs.py`, `io_buffers.SealedBuffer.fill`,
-`io_buffers.copy_extent` and `pact_campaign_package._stable_shard`. The default is Python. With
-`PQ_IO_RS` (a normalized absolute path) and its `PQ_IO_RS_SHA256` set, a sealed-buffer fill
+`io_buffers.copy_extent` and `pact_campaign_package._stable_shard`. The library loads by default:
+`io_rs.PINS` names the published build and its SHA-256 per machine architecture, and
+`PQ_IO_RS` (a normalized absolute path) with its `PQ_IO_RS_SHA256` names another. Python runs
+only where the pinned file does not exist (the cloud CI gate, until a Bazel Rust build provides
+the library). With the library loaded, a sealed-buffer fill
 hashes on the pass that reads it and `seal` reuses that digest, `copy_extent` (and so
 `publish_copy`, `freeze_file` and the staged materializer) copies and hashes in Rust, and
 `_stable_shard` writes its header and tensor spans and hashes them in Rust. `_stable_shard`

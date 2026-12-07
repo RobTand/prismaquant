@@ -1,10 +1,14 @@
 """ctypes bridge to the ``pq-io-rs`` cdylib (standard library and ``digests`` only).
 
-``PQ_IO_RS`` names the library and ``PQ_IO_RS_SHA256`` pins its bytes. With
-both unset, :func:`library` is ``None`` and every caller runs its Python
-reference. A configuration that is set but wrong raises on every call, never
-falls back: a silent fallback would leave no way to say which engine moved the
-bytes. The bytes that were hashed are the bytes that run, copied into a sealed
+The library loads by default. :data:`PINS` names, per machine architecture,
+the published library and the SHA-256 of its bytes; ``PQ_IO_RS`` and
+``PQ_IO_RS_SHA256`` name another build instead. :func:`library` is ``None``,
+and every caller runs its Python reference, only where the pinned file does
+not exist (a host without the shared mount, such as the cloud CI gate, until
+the Bazel build provides the library). A pinned file that is not the pinned
+bytes, and an environment configuration that is set but wrong, raise on every
+call and never fall back: a silent fallback would leave no way to say which
+engine moved the bytes. The bytes that were hashed are the bytes that run, copied into a sealed
 memfd and loaded from that descriptor, which stays open for the process.
 
 The library takes descriptors the caller opened and fenced, and caller
@@ -55,7 +59,13 @@ _SIGNATURES = {
     "ring_counters": [_P, _P],
     "ring_close": [_P],
 }
-_cache: dict[tuple[str, str], object] = {}
+#: ``os.uname().machine`` -> (library path, SHA-256 of its bytes), built and published by
+#: ``rust/crates/pq-io-rs/flux-check.sh``.
+PINS = {
+    "x86_64": ("/mnt/shared/rust-bins/x86_64/pq-io-rs-74bb2042d860/libpq_io_rs.so",
+               "74bb2042d860bf02f082385613ec854b742405e004618a0851adc7309dbd2319"),
+}
+_cache: dict = {}
 _lock = threading.Lock()
 
 
@@ -114,11 +124,23 @@ def _io_rs_load(path: str, pin: str) -> ctypes.CDLL:
     return lib  # the memfd stays open: the loader caches its name
 
 
+def _pinned() -> tuple[str, str] | None:
+    """This architecture's pinned library, or ``None`` where its file does not exist (read once)."""
+    with _lock:
+        if "pinned" not in _cache:
+            pinned = PINS.get(os.uname().machine)
+            _cache["pinned"] = pinned if pinned is not None and os.path.lexists(pinned[0]) else None
+        return _cache["pinned"]
+
+
 def library() -> ctypes.CDLL | None:
-    """The verified library, or ``None`` when neither variable is set."""
+    """The verified library, or ``None`` where neither the environment nor :data:`PINS` names one."""
     path, pin = os.environ.get(LIB_ENV), os.environ.get(SHA_ENV)
     if path is None and pin is None:
-        return None
+        pinned = _pinned()
+        if pinned is None:
+            return None
+        path, pin = pinned
     if path is None:
         raise IoRsError(f"{SHA_ENV} is set without {LIB_ENV}")
     if not is_sha256hex(pin):

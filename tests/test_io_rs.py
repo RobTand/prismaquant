@@ -1,7 +1,8 @@
 """pq-io-rs bridge: fail-closed configuration and byte-exact engine parity.
 
 The configuration tests always run. Each parity test runs the Python
-reference with ``PQ_IO_RS`` cleared and, when the job set it, the Rust engine
+reference with ``io_rs.library`` patched to ``None`` and, where a library
+loads (the pinned build or the one ``PQ_IO_RS`` names), the Rust engine
 on the same inputs, and compares bytes, digests, records and exceptions. The
 ``calls`` counters prove which engine answered.
 """
@@ -21,7 +22,7 @@ from prismaquant.io_buffers import SealedBuffer, copy_extent
 from prismaquant.io_engine import read_file
 from prismaquant.pact_campaign_package import _stable_shard
 
-LIB = os.environ.get(io_rs.LIB_ENV)
+LIB = io_rs.library() is not None  # the pinned build, or the one PQ_IO_RS names
 ENGINES = ["python", "rust"] if LIB else ["python"]
 GOOD_PIN = "0" * 64
 
@@ -30,8 +31,7 @@ GOOD_PIN = "0" * 64
 def engine(request, monkeypatch):
     """Select an engine; yield its name; prove afterwards which one answered."""
     if request.param == "python":
-        monkeypatch.delenv(io_rs.LIB_ENV, raising=False)
-        monkeypatch.delenv(io_rs.SHA_ENV, raising=False)
+        monkeypatch.setattr(io_rs, "library", lambda: None)
     before = sum(io_rs.calls.values())
     yield request.param
     answered = sum(io_rs.calls.values()) - before

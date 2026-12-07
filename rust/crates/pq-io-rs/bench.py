@@ -25,15 +25,12 @@ from prismaquant.pact_campaign_package import _stable_shard
 
 SCRATCH, GIB = Path(sys.argv[1]), float(sys.argv[2]) if len(sys.argv) > 2 else 4.0
 WORKERS = len(os.sched_getaffinity(0))
-LIB, PIN = os.environ[io_rs.LIB_ENV], os.environ[io_rs.SHA_ENV]
+RUST = io_rs.library
+assert RUST() is not None, "no pq-io-rs library: set PQ_IO_RS and PQ_IO_RS_SHA256, or run where PINS resolves"
 
 
 def engine(name):
-    if name == "rust":
-        os.environ[io_rs.LIB_ENV], os.environ[io_rs.SHA_ENV] = LIB, PIN
-    else:
-        os.environ.pop(io_rs.LIB_ENV, None)
-        os.environ.pop(io_rs.SHA_ENV, None)
+    io_rs.library = RUST if name == "rust" else (lambda: None)
 
 
 def timed(fn):
