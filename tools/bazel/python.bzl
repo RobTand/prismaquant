@@ -35,7 +35,7 @@ def _unique(labels):
 _RUST_READERS = ["prismaquant/" + module for module in [
     "alloc_candidates_rs", "allocator_core_rs", "anchored_cost_rs", "catalog_rs", "frontier_trace_rs",
     "joint_quanta_rs", "measured_prices_rs", "pact_checkpoint_catalog", "pact_solve_rs", "resource_report_rs",
-    "rust_env", "shipcard_rs", "tessera_allocator", "tessera_rate_surface",
+    "shipcard_rs", "tessera_allocator", "tessera_rate_surface",
 ]]
 
 def pq_py_library(name, srcs, deps = [], data = [], **kwargs):
