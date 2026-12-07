@@ -1,5 +1,5 @@
 load("@rules_python//python:py_library.bzl", "py_library")
-load("@rules_rust//rust:defs.bzl", "rust_shared_library", "rust_test")
+load(":rust.bzl", "pq_crate")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -71,19 +71,47 @@ py_library(
 )
 
 # The rust/crates engines. Their sources are files of the root package, so each
-# target lists them; a missing file fails the compile.
-_ALLOCATOR_CORE = ["//:rust/crates/pq-allocator-core-rs/src/" + name for name in ["lib.rs", "ffi.rs"]]
+# crate lists them; a missing file fails the compile. Each crate keeps its own
+# Cargo.lock and crate_universe hub: one workspace would unify serde_json's
+# arbitrary_precision and float_roundtrip features and change parsed numbers.
+pq_crate("pact-solve-rs", "2024", "bin", ["main.rs", "bounds.rs", "integer.rs", "model.rs", "skyline.rs"],
+         deps = ["@crates_pact_solve//:" + name for name in ["anyhow", "indexmap", "num", "serde", "serde_json", "smallvec"]],
+         integration = ["wire.rs"])
 
-rust_shared_library(
-    name = "pq_allocator_core_rs",
-    srcs = _ALLOCATOR_CORE,
-    crate_root = "//:rust/crates/pq-allocator-core-rs/src/lib.rs",
-    edition = "2021",
-)
+pq_crate("pq-allocator-core-rs", "2021", "cdylib", ["lib.rs", "ffi.rs"])
 
-rust_test(
-    name = "pq_allocator_core_rs_test",
-    srcs = _ALLOCATOR_CORE,
-    crate_root = "//:rust/crates/pq-allocator-core-rs/src/lib.rs",
-    edition = "2021",
-)
+pq_crate("pq-alloc-candidates-rs", "2021", "lib+bin", ["lib.rs", "main.rs"],
+         deps = ["@crates_alloc_candidates//:serde", "@crates_alloc_candidates//:serde_json"])
+
+pq_crate("pq-anchored-cost-rs", "2021", "cdylib", ["lib.rs", "ffi.rs", "fsum.rs", "libm.rs", "shape.rs"])
+
+pq_crate("pq-catalog-rs", "2024", "cdylib", ["lib.rs", "catalog.rs", "ffi.rs", "json_engine.rs"],
+         deps = ["@crates_catalog//:" + name for name in ["base64", "hex", "libc", "rayon", "serde", "serde_json", "sha2", "simdutf8", "thiserror"]],
+         dev_deps = ["@crates_catalog//:tempfile"])
+
+pq_crate("pq-frontier-trace-rs", "2024", "bin", ["main.rs", "json.rs", "trace.rs"], integration = ["wire.rs"])
+
+pq_crate("pq-graph-rs", "2024", "bin", ["main.rs", "checkout.rs", "graph.rs", "paths.rs", "profile.rs", "render.rs", "scan.rs"],
+         deps = ["@crates_graph//:" + name for name in ["anyhow", "fixedbitset", "rayon", "regex", "ruff_python_ast", "ruff_python_parser",
+                                                         "ruff_source_file", "ruff_text_size", "rustc-hash", "rustix", "serde", "serde_json",
+                                                         "sha2", "unicode-ident"]],
+         dev_deps = ["@crates_graph//:tempfile"],
+         compile_data = ["python_builtins.txt", "python_stdlib.txt"])
+
+pq_crate("pq-joint-quanta-rs", "2024", "cdylib", ["lib.rs", "draw.rs", "pysum.rs"], deps = ["@crates_joint_quanta//:sha2"])
+
+pq_crate("pq-measured-prices-rs", "2021", "bin", ["main.rs", "bootstrap.rs", "mt.rs"],
+         deps = ["@crates_measured_prices//:serde", "@crates_measured_prices//:serde_json"])
+
+pq_crate("pq-rate-surface-rs", "2021", "lib+bin", ["lib.rs", "main.rs"],
+         deps = ["@crates_rate_surface//:serde", "@crates_rate_surface//:serde_json"])
+
+pq_crate("pq-resource-report-rs", "2021", "lib+bin", ["lib.rs", "main.rs", "check.rs", "json.rs", "recompute.rs"],
+         integration = ["outcomes.rs"])
+
+pq_crate("pq-shipcard-rs", "2024", "bin", ["main.rs", "fsx.rs", "identity.rs", "json.rs", "verify.rs"],
+         deps = ["@crates_shipcard//:ring", "@crates_shipcard//:rustix"])
+
+pq_crate("pq-tessera-allocator-rs", "2024", "bin", ["main.rs", "exact.rs", "frontier.rs", "refine.rs"],
+         deps = ["@crates_tessera_allocator//:" + name for name in ["num-bigint", "num-integer", "num-traits", "serde", "serde_json"]],
+         integration = ["wire.rs"])

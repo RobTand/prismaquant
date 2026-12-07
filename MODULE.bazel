@@ -57,3 +57,52 @@ rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(versions = ["1.88.0"])
 use_repo(rust, "rust_toolchains")
 register_toolchains("@rust_toolchains//:all")
+
+# One crate_universe hub per Cargo.lock, so every crate keeps its exact pins and features.
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "crates_pact_solve",
+    cargo_lockfile = "//:rust/Cargo.lock",
+    manifests = ["//:rust/Cargo.toml", "//:rust/crates/pact-solve-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_alloc_candidates",
+    cargo_lockfile = "//:rust/crates/pq-alloc-candidates-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-alloc-candidates-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_catalog",
+    cargo_lockfile = "//:rust/crates/pq-catalog-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-catalog-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_graph",
+    cargo_lockfile = "//:rust/crates/pq-graph-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-graph-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_joint_quanta",
+    cargo_lockfile = "//:rust/crates/pq-joint-quanta-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-joint-quanta-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_measured_prices",
+    cargo_lockfile = "//:rust/crates/pq-measured-prices-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-measured-prices-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_rate_surface",
+    cargo_lockfile = "//:rust/crates/pq-rate-surface-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-rate-surface-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_shipcard",
+    cargo_lockfile = "//:rust/crates/pq-shipcard-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-shipcard-rs/Cargo.toml"],
+)
+crate.from_cargo(
+    name = "crates_tessera_allocator",
+    cargo_lockfile = "//:rust/crates/pq-tessera-allocator-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-tessera-allocator-rs/Cargo.toml"],
+)
+use_repo(crate, "crates_pact_solve", "crates_alloc_candidates", "crates_catalog", "crates_graph", "crates_joint_quanta", "crates_measured_prices", "crates_rate_surface", "crates_shipcard", "crates_tessera_allocator")
