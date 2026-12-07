@@ -14,7 +14,20 @@ import torch
 import triton
 import triton.language as tl
 
-BM, BN, BK = 64, 64, 32
+from typing import NamedTuple
+
+
+class Config(NamedTuple):
+    """One tile schedule. Each schedule is deterministic; the table below picks one per GEMM shape."""
+    bm: int = 64
+    bn: int = 64
+    bk: int = 32
+    warps: int = 4
+    stages: int = 2
+
+
+#: Schedule per (K, N), chosen from a GB10 sweep; any other shape runs the default.
+CONFIGS = {}
 
 
 @triton.jit
@@ -42,7 +55,7 @@ def _grouped_kernel(a, b, c, tile_group, tile_row, tile_end, N,
              mask=row_ok[:, None] & col_ok[None, :])
 
 
-def _tiles(offs, rows):
+def _tiles(offs, rows, BM):
     """Per M tile: (group, first row, end row), padded to the static count ceil(rows/BM) + groups."""
     groups = offs.numel()
     ends = offs.long()
@@ -58,7 +71,7 @@ def _tiles(offs, rows):
     return group.int(), torch.where(live, row, 0).int(), torch.where(live, ends[group], 0).int(), capacity
 
 
-def grouped_mm(a, b, *, offs):
+def grouped_mm(a, b, *, offs, config=None):
     """``a`` (S, K) by grouped ``b`` (E, K, N), any strides; rows at or past ``offs[-1]`` are zero."""
     if a.dim() != 2 or b.dim() != 3 or offs.dim() != 1 or offs.numel() != b.shape[0] or a.shape[1] != b.shape[1]:
         raise ValueError("grouped_mm takes a (S, K), b (E, K, N) and offs (E,)")
@@ -66,10 +79,12 @@ def grouped_mm(a, b, *, offs):
             or not (a.is_cuda or os.environ.get("TRITON_INTERPRET") == "1")):
         raise ValueError("grouped_mm takes int32 offs and same-dtype CUDA operands (CPU only under TRITON_INTERPRET)")
     c = torch.zeros(a.shape[0], b.shape[2], device=a.device, dtype=a.dtype)
-    group, row, end, capacity = _tiles(offs, a.shape[0])
-    _grouped_kernel[(capacity, triton.cdiv(b.shape[2], BN))](
+    config = config or CONFIGS.get((a.shape[1], b.shape[2]), Config())
+    group, row, end, capacity = _tiles(offs, a.shape[0], config.bm)
+    _grouped_kernel[(capacity, triton.cdiv(b.shape[2], config.bn))](
         a, b, c, group, row, end, b.shape[2], a.stride(0), a.stride(1), b.stride(0), b.stride(1), b.stride(2),
-        c.stride(0), c.stride(1), K=a.shape[1], BM=BM, BN=BN, BK=BK,
+        c.stride(0), c.stride(1), K=a.shape[1], BM=config.bm, BN=config.bn, BK=config.bk,
+        num_warps=config.warps, num_stages=config.stages,
         # FP32 operands keep FP32 products: Triton's default TF32 rounds them to 10 mantissa bits (GB10 f6zX2ZpUw9q).
         PRECISION="ieee" if a.dtype == torch.float32 else "tf32")
     return c
