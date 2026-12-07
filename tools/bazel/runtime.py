@@ -1,4 +1,5 @@
 """Give a remote test the environment the hosted gate gives a shard."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -50,6 +51,34 @@ def gate_environment(environ, root, scratch):
     # gate_run puts tools/ci first; the gate workflow sets PYTHONPATH=. at the root.
     environment['PYTHONPATH'] = os.pathsep.join([str(root / 'tools/ci'), str(root)])
     return environment
+
+
+# //tools/bazel:rust_bins (tools/bazel/rust.bzl): each engine's runfiles path and SHA-256.
+RUST_BINS = '_main/tools/bazel/rust_bins.json'
+
+
+def rust_engines(environ, private):
+    """prismaquant/rust_env.py's variables for the Rust engines in this test's runfiles.
+
+    Local runfiles are symlinks into Bazel's output base, so each path resolves to
+    its real file. rust_env then opens that file without following links and checks
+    the SHA-256 the build recorded. A crate rust_env does not know stays unused.
+    """
+    runfiles = environ.get('RUNFILES_DIR') or environ.get('TEST_SRCDIR')
+    if not runfiles or not Path(runfiles, RUST_BINS).is_file():
+        return {}
+    from prismaquant import rust_env
+    built = json.loads(Path(runfiles, RUST_BINS).read_text())
+    crates = {}
+    for name, entry in built['crates'].items():
+        if name in rust_env.KNOWN_CRATES:
+            path_env, sha_env, mode = rust_env.KNOWN_CRATES[name]
+            crates[name] = {'path': os.path.realpath(Path(runfiles, entry['path'])), 'sha256': entry['sha256'],
+                            'path_env': path_env, 'sha256_env': sha_env,
+                            **({'mode_env': mode[0], 'mode_value': mode[1]} if mode else {})}
+    manifest = private / 'rust_bins_manifest.json'
+    manifest.write_text(json.dumps({'schema': rust_env.MANIFEST_SCHEMA, 'arch': built['arch'], 'crates': crates}))
+    return rust_env.load_rust_env(manifest)
 
 
 def short_scratch(private):
@@ -104,6 +133,7 @@ def prepare_remote_test(root):
         if not link.exists():
             link.symlink_to(script.resolve())
     variables = gate_environment(os.environ, root, scratch)
+    variables.update(rust_engines(os.environ, Path(os.environ['TEST_TMPDIR']).resolve()))
     # Tests run python3, python and those scripts from PATH.
     variables['PATH'] = os.pathsep.join([str(environment / 'bin'), os.environ.get('PATH', '/usr/bin:/bin')])
     return scratch, variables

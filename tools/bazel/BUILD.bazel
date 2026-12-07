@@ -1,5 +1,5 @@
 load("@rules_python//python:py_library.bzl", "py_library")
-load(":rust.bzl", "pq_crate")
+load(":rust.bzl", "pq_crate", "rust_bins")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -115,3 +115,28 @@ pq_crate("pq-shipcard-rs", "2024", "bin", ["main.rs", "fsx.rs", "identity.rs", "
 pq_crate("pq-tessera-allocator-rs", "2024", "bin", ["main.rs", "exact.rs", "frontier.rs", "refine.rs"],
          deps = ["@crates_tessera_allocator//:" + name for name in ["num-bigint", "num-integer", "num-traits", "serde", "serde_json"]],
          integration = ["wire.rs"])
+
+# The engines for the Python tests: each engine reader carries them as data
+# (tools/bazel/python.bzl), and tools/bazel/runtime.py loads them.
+rust_bins(
+    name = "rust_bins",
+    arch = select({
+        "@platforms//cpu:aarch64": "aarch64",
+        "@platforms//cpu:x86_64": "x86_64",
+    }),
+    crates = {
+        ":pact_solve_rs": "pact-solve-rs",
+        ":pq_alloc_candidates_rs_bin": "pq-alloc-candidates-rs",
+        ":pq_allocator_core_rs": "pq-allocator-core-rs",
+        ":pq_anchored_cost_rs": "pq-anchored-cost-rs",
+        ":pq_catalog_rs": "pq-catalog-rs",
+        ":pq_frontier_trace_rs": "pq-frontier-trace-rs",
+        ":pq_graph_rs": "pq-graph-rs",
+        ":pq_joint_quanta_rs": "pq-joint-quanta-rs",
+        ":pq_measured_prices_rs": "pq-measured-prices-rs",
+        ":pq_rate_surface_rs_bin": "pq-rate-surface-rs",
+        ":pq_resource_report_rs_bin": "pq-resource-report-rs",
+        ":pq_shipcard_rs": "pq-shipcard-rs",
+        ":pq_tessera_allocator_rs": "pq-tessera-allocator-rs",
+    },
+)

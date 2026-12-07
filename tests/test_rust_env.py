@@ -201,3 +201,32 @@ def test_arch_mismatch_symlink_and_unpinned_tamper_rejection(tmp_path: Path) -> 
     paths["pq-tessera-allocator-rs"].write_bytes(b"tampered-unpinned")
     with pytest.raises(RustEnvError, match="sha256 mismatch"):
         load_rust_env(manifest, expected_arch="sparc64", verify_sha256=False, crates=["pq-tessera-allocator-rs"])
+
+
+def test_bazel_runtime_loads_runfiles_engines_through_rust_env(tmp_path):
+    import importlib.util
+    import platform
+
+    spec = importlib.util.spec_from_file_location('bazel_runtime', Path(__file__).parents[1] / 'tools/bazel/runtime.py')
+    runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runtime)
+    output = tmp_path / 'output' / 'pact-solve-rs'
+    output.parent.mkdir()
+    output.write_bytes(b'engine')
+    runfiles = tmp_path / 'runfiles'
+    link = runfiles / '_main/tools/bazel/pact-solve-rs'
+    link.parent.mkdir(parents=True)
+    link.symlink_to(output)  # a local runfiles tree links into the output base
+
+    def engines(digest):
+        (runfiles / runtime.RUST_BINS).write_text(json.dumps({
+            'schema': 'prismaquant.rust_bins_runfiles.v1', 'arch': platform.machine(), 'crates': {
+                'pact-solve-rs': {'path': '_main/tools/bazel/pact-solve-rs', 'sha256': digest},
+                'unknown-rs': {'path': '_main/tools/bazel/unknown-rs', 'sha256': digest}}}))
+        return runtime.rust_engines({'RUNFILES_DIR': str(runfiles)}, tmp_path)
+
+    digest = hashlib.sha256(b'engine').hexdigest()
+    assert engines(digest) == {'PACT_SOLVE_RS': str(output.resolve()), 'PACT_SOLVE_RS_SHA256': digest}
+    with pytest.raises(RustEnvError, match='sha256 mismatch'):
+        engines('b' * 64)
+    assert runtime.rust_engines({'RUNFILES_DIR': str(tmp_path / 'absent')}, tmp_path) == {}
