@@ -86,7 +86,7 @@ writes to its counters (Stage B: ``counters.json``'s ``io_engine`` block).
 """
 from __future__ import annotations
 
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait as wait_futures
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -1235,3 +1235,75 @@ class FixedBudget:
 
     def headroom_bytes(self, held_bytes: int) -> int:
         return self._headroom - held_bytes
+
+
+def _digest_verify_workers() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:
+        return max(1, os.cpu_count() or 1)
+
+
+def _verify_file_digest_entry(
+    path: Path, expected_sha256: str, secondary_sha256: str, expected_bytes: int
+) -> bool:
+    from .digests import file_sha256hex
+
+    digest = file_sha256hex(path)
+    return digest == expected_sha256 == secondary_sha256 and path.stat().st_size == expected_bytes
+
+
+class DigestVerifyPool:
+    """Affinity-bounded parallel whole-file SHA-256 and post-hash size verifier (PQ #1294)."""
+
+    def __init__(self, workers: int | None = None):
+        self._workers = _digest_verify_workers() if workers is None else max(1, int(workers))
+        self._pool: ThreadPoolExecutor | None = None
+
+    def __enter__(self) -> DigestVerifyPool:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._pool = None
+
+    def verify(
+        self,
+        checks: list[tuple[Path, str, str, int]],
+        *,
+        error_message: str = "corrupt file",
+    ) -> None:
+        if not checks:
+            return
+        if self._workers <= 1 or len(checks) == 1:
+            for path, primary_sha, secondary_sha, expected_bytes in checks:
+                if not _verify_file_digest_entry(path, primary_sha, secondary_sha, expected_bytes):
+                    raise ValueError(error_message)
+            return
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=self._workers)
+        window = max(4, self._workers * 4)
+        submitted: dict[int, Future[bool]] = {}
+        next_idx = 0
+
+        def _submit_up_to(limit: int) -> None:
+            nonlocal next_idx
+            while next_idx < limit:
+                path, primary_sha, secondary_sha, expected_bytes = checks[next_idx]
+                submitted[next_idx] = self._pool.submit(
+                    _verify_file_digest_entry, path, primary_sha, secondary_sha, expected_bytes
+                )
+                next_idx += 1
+
+        try:
+            for i in range(len(checks)):
+                _submit_up_to(min(len(checks), i + window))
+                if not submitted.pop(i).result():
+                    raise ValueError(error_message)
+        except BaseException:
+            for fut in submitted.values():
+                fut.cancel()
+            if submitted:
+                wait_futures(submitted.values())
+            raise
