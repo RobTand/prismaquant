@@ -129,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.shell:
         print(format_shell_exports(env))
     else:
-        print(json.dumps(env, indent=2, sort_keys=True))
+        print(json.dumps(env, indent=2))
     return 0
 
 
