@@ -250,7 +250,8 @@ def select(spec, base, output, *, frontier_base=None, replay_recipe=None):
     if ack := spec.get("acknowledge_outstanding_uniform_control"):
         flags += ["--acknowledge-outstanding-uniform-control", ack]
     with chdir(output):
-        if select_frontier(flags, _campaign_controls=controls, _recorded_wave2c=historical):
+        if select_frontier(flags, _campaign_controls=controls, _recorded_wave2c=historical,
+                           _campaign_structures=None if historical else roles):
             raise ValueError("frontier selection failed")
     summary_path = output / "selection.json"
     if historical:

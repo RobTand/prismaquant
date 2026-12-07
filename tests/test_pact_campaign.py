@@ -2002,7 +2002,9 @@ def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
         path.write_bytes(codec.encoded(assignment))
         return dict(path=str(path), assignment_sha256=assignment_serialization_sha256(assignment))
 
-    assignment = {"q": "TESSERA_E4M3_K1_R1088"}
+    full = "TESSERA_E2M1_K2_R1024@e2m1_group16_ue4m3_dynamic_t2"
+    structures = {"q": "dense", "expert": "routed_moe"}
+    assignment = dict.fromkeys(structures, full)
     served = set(assignment.values())
     assert uniform_control_standing(served, list(served), historical=False, name="reference") == {}
     with pytest.raises(ValueError, match="mixed reference requires served PACT promotion"):
@@ -2024,7 +2026,12 @@ def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
     eligible_row = dict(label="eligible", bpp=4.1, kl=.2, bpp_scope=PACT_V2_PAYLOAD_BPP_SCOPE,
                         mse={"predicted_dloss_sum":2}, **assignment_ref("eligible", assignment))
     (tmp_path/"validation").write_bytes(codec.encoded({"results":[reference, eligible_row]}))
-    assert main(args, _campaign_controls=[reference, eligible_row]) == 0
+    assert main(args, _campaign_controls=[reference, eligible_row], _campaign_structures=structures) == 0
+    emitted = campaign_json((tmp_path/"selected").read_bytes())
+    for unit in structures:
+        assert emitted[unit]["tessera_body"] == "WINDOW"
+        assert emitted[unit]["tessera_body_rate_q256"] == 1024
+        assert emitted[unit]["activation_contract"] == full.split("@")[1]
     summary = campaign_json((tmp_path/"summary").read_bytes())
     assert summary["selected"]["label"] == "eligible" and summary["selected"]["kl"] == .2
     assert [p["label"] for p in summary["frontier"]] == ["eligible"]
@@ -3035,8 +3042,9 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     monkeypatch.setattr(selection, "build_validated_frontier_row", lambda *args, **kwargs: {
         "label": "pact", "bpp": bpp, "kl": 0., "kl_stderr": 0., "kl_max": 0.,
         "kl_p95": 0., "kl_p99": 0., "ppl": 1., **({} if historical else {"quantizable_params": params})})
-    def publish_summary(argv, *, _campaign_controls, _recorded_wave2c):
+    def publish_summary(argv, *, _campaign_controls, _recorded_wave2c, _campaign_structures):
         assert _recorded_wave2c is historical
+        assert _campaign_structures == (None if historical else {"q": scope["structure"]})
         control, = _campaign_controls
         assert control["label"] == "control"
         row = {"label": "pact", "bpp": 1.0, "quantizable_bpp": 1.0}
