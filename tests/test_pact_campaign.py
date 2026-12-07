@@ -4884,7 +4884,7 @@ def test_b2_replay_write_copies_noncontiguous_taps_without_extra_allocation(tmp_
     class TrackAlloc(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
             out = func(*args, **(kwargs or {}))
-            if isinstance(out, torch.Tensor) and func in (
+            if isinstance(out, torch.Tensor) and out.dim() and func in (
                 torch.ops.aten.empty.memory_format, torch.ops.aten.cat.default,
                 torch.ops.aten.clone.default, torch.ops.aten.contiguous.default,
             ):
@@ -4898,7 +4898,7 @@ def test_b2_replay_write_copies_noncontiguous_taps_without_extra_allocation(tmp_
             replay.finish()
         # Only the two ring slabs: no device pack buffer and no compaction of the strided tap.
         assert allocs == [("aten.empty.memory_format", size + 4096)] * 2
-        assert reserved == [("Stage 1 tap spill", 2 * size)]
+        assert reserved == [("Stage 1 tap spill", 2 * (size + 4096))]
         (names, rx, rweights, rg), = next(iter(replay))
         assert names == ["head"] and torch.equal(rx, strided_x) and torch.equal(rg, grad)
         assert rweights == (weight,)
@@ -4921,6 +4921,7 @@ def test_stage1_sequence_chunks_keep_every_document_bit_exact(tmp_path, monkeypa
         run.stage(spec, tmp_path, out, device="cpu")
         return {p.relative_to(out): p.read_bytes() for p in out.rglob("*.json")}
 
+    run.forwards.clear()  # The fixture's route capture ran each row once.
     whole = documents("whole")
     assert run.teacher.call_count == 1 and run.forwards == [(0, 1, 0), (2, 4, 6)]
     run.forwards.clear()

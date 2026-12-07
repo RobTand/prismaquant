@@ -295,14 +295,17 @@ class _B2Replay:
     def _slab(self, size):
         """A free ring slab, reallocated (and charged) for a window larger than any before it."""
         from .activation_cache_io import _aligned_buffer
+        from .joint_replay_spill import _host_buffer_bytes
         from .memory_management import reserve_allocation
         if size > self._slab_bytes:
             self._settle()
             while not self._free.empty():
                 self._free.get()
-            reserve_allocation(self.guard.check, "Stage 1 tap spill", cpu_bytes=self.SLABS * size)
+            pinned = self.device.type == "cuda"
+            reserve_allocation(self.guard.check, "Stage 1 tap spill",
+                               cpu_bytes=self.SLABS * _host_buffer_bytes(size, 4096, pinned))
             for _ in range(self.SLABS):
-                self._free.put((_aligned_buffer(size, 4096, self.device.type == "cuda"), None))
+                self._free.put((_aligned_buffer(size, 4096, pinned), None))
             self._slab_bytes = size
         slab, event = self._free.get()
         if event is not None:
@@ -318,7 +321,9 @@ class _B2Replay:
             if tier.max_bytes is not None and tier.max_bytes < size:
                 continue
             if tier.root is None:
-                if not reserve_allocation(self.guard.reservation_probe(), "Stage 1 host spill", cpu_bytes=size):
+                from .joint_replay_spill import _host_buffer_bytes
+                if not reserve_allocation(self.guard.reservation_probe(), "Stage 1 host spill",
+                                          cpu_bytes=_host_buffer_bytes(size, 4096, self.device.type == "cuda")):
                     continue
             elif shutil.disk_usage(tier.root).free - tier.reserve < size:
                 continue
