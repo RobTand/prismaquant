@@ -105,8 +105,15 @@ and `float_roundtrip` and change how numbers are parsed. After a `Cargo.toml`,
 `--lockfile_mode=error`.
 
 The gate population includes every `rust_test`, so the merge gate and the
-post-merge records build and test the crates on both pools. The Python bridges
-still find their engines through the variables in `prismaquant/rust_env.py`.
+post-merge records build and test the crates on both pools.
+
+`rust_bins` writes each engine's runfiles path and SHA-256. Each module that
+reads an engine variable of `prismaquant/rust_env.py` carries it as data
+(`tools/bazel/python.bzl`). Before pytest starts, `tools/bazel/runtime.py`
+resolves each path to its real file and sets the variables through
+`rust_env.load_rust_env`, which opens the file without following links and
+checks its SHA-256. Every Python test that imports such a module runs the
+Bazel-built engine.
 
 ## Python bridge and baseline maintenance
 

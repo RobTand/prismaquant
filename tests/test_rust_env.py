@@ -36,7 +36,7 @@ EXPECTED_CRATE_CONTRACT: dict[str, tuple[str, str | None, tuple[str, str] | None
     "pq-joint-quanta-rs": (
         "PQ_JOINT_QUANTA_RS",
         "PQ_JOINT_QUANTA_RS_SHA256",
-        ("PQ_JOINT_QUANTA_RS_MODE", "rust"),
+        ("PQ_JOINT_QUANTA_RS_MODE", "auto"),
     ),
     "pq-measured-prices-rs": (
         "PRISMAQUANT_MEASURED_PRICES_RS",
