@@ -10,7 +10,7 @@ from .commingling_receipt import ComminglingReceipt, exact_receipt_json
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .pact_campaign_io import (
     campaign_case_inputs, campaign_json, campaign_label, campaign_solve_json, catalog_record, pin, pinned_bytes, read_pin, recorded_wave2c,
-    require, require_spark_host, role_digest, source_model_accounting, wire_roles, write,
+    require, role_digest, source_model_accounting, wire_roles, write,
 )
 from .pact_campaign_mixed import require_producer_catalog, frame_key, modeled_frame, wire_cells
 from .pact_campaign_plan import deployed, manifest_format
@@ -227,8 +227,6 @@ def _replay_campaign_frontier(root, case, solve, name, sources):
     raw = pinned_bytes(root, case["frontier"])
     frontier = campaign_json(raw)
     inputs = campaign_case_inputs(solve, solve["cases"][name], **sources)
-    if inputs["backend"] == "rust":
-        require_spark_host()
     replay_pareto_v2(frontier, raw, case["frontier"]["sha256"], point_id=None, **inputs)
     point_ids = [p["point_id"] for p in frontier["points"]]
     proofs = case["points"]
