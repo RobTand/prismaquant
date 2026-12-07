@@ -127,6 +127,8 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
         assert test[0] == 'test' and test[1][-2:] == [first, second]
         # The gate's pool split: the heavier shard runs on cloud x64, paired with a self-hosted shard.
         assert [command[2] for command in executor.commands] == [False, True, False, False]
+        # A gate cloud shard sends the headers that bbrun --cloud sends for a prequeue cloud shard.
+        assert bazel_gate.CLOUD_HEADERS == bbrun.pool_headers(cloud=True)
         # The shard writes the remote action-cache entry that the queue gate reads: same test flags as the gate.
         # A recycled runner's local action cache must not stand in for that execution (#5856).
         assert {'--noremote_accept_cached', '--nouse_action_cache', *gate_test_flags} <= set(test[1])

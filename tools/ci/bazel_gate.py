@@ -26,7 +26,6 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.ci import bazel_artifacts as artifacts
-from tools.ci.bbrun import pool_headers
 from prismaquant.digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex, text_sha256hex
 
 SCHEMA = 'prismaquant.bazel-gate.v1'
@@ -41,6 +40,9 @@ BAZEL_ERROR_CLASS = re.compile(
 AMD64_TASK_BUDGET = 36
 # BuildBuddy's free cloud x64 executors: 16 of their 20 cores.
 CLOUD_TASK_BUDGET = 16
+# bbrun.pool_headers(cloud=True); tests/test_prequeue.py keeps the two equal.
+CLOUD_HEADERS = ['--remote_exec_header=x-buildbuddy-platform.use-self-hosted-executors=false',
+                 '--remote_exec_header=x-buildbuddy-platform.Pool=default']
 
 
 def cloud_shard(index, count):
@@ -397,7 +399,7 @@ def execute_shard(manifest, *, root=None, runner=subprocess.run, fetch=None):
     peers = min(manifest.get('concurrent_shards', 1), sum(cloud_shard(i, count) == cloud for i in range(count)))
     jobs = min(16, (CLOUD_TASK_BUDGET if cloud else AMD64_TASK_BUDGET) // peers) if architecture == 'amd64' else 16
     command = ['bazel', 'test' if tests else 'build', '--config=' + config, '--config=ci', f'--jobs={jobs}',
-               *(pool_headers(cloud=True) if cloud else []),
+               *(CLOUD_HEADERS if cloud else []),
                '--spawn_strategy=remote,local', '--remote_local_fallback=false',
                # A PR or queue shard stops at its first failed test; a record lists every failure.
                '--keep_going' if manifest['mode'] == 'main' else '--nokeep_going',

@@ -777,7 +777,7 @@ def test_build_only_partitions_survive_the_cli_and_controller_handoff(
     monkeypatch.setattr(gate.artifacts, 'scan_runtime_available', lambda: True)
     from argparse import Namespace
     from types import SimpleNamespace
-    from tools.ci import bbrun, remote_gate
+    from tools.ci import remote_gate
     population = [f'//prismaquant:library_{index}' for index in range(build_count)]
     if include_test:
         population.append(LABEL)
@@ -799,7 +799,7 @@ def test_build_only_partitions_survive_the_cli_and_controller_handoff(
             jobs = amd64_jobs[manifest['index']] if amd64 else 16
             assert [arg for arg in command if arg.startswith('--jobs=')] == [f'--jobs={jobs}']
             cloud = mode == 'pr' and amd64 and gate.cloud_shard(manifest['index'], len(amd64_jobs))
-            assert (set(bbrun.pool_headers(cloud=True)) <= set(command)) is cloud
+            assert (set(gate.CLOUD_HEADERS) <= set(command)) is cloud
             calls.append((list(manifest['tests']), command[1]))
             report = Path(next(word.split('=', 1)[1] for word in command
                                if word.startswith('--build_event_json_file=')))
