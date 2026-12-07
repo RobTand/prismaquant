@@ -26488,16 +26488,19 @@ Each job groups producer shards by consecutive decoder layer ranges, including f
 The bundle mounts the work directory and each safe shared external wire directory read-only.
 Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
 It writes results under `work_dir/b2-bundles`.
-The worker loads the teacher once. Each resident wave uses one forward pass per fit sequence and one backward pass per probe.
+The worker loads the teacher once. It computes the native taps once per fit sequence and shares the Fisher distribution across probes.
 Before decoding, it checks all waves against the CPU cap, device envelope and physical host floor.
 It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.
 If the full menu fits, the worker scores it in one wave.
 Otherwise it finds the fewest waves that fit and assigns renders to the least-loaded wave when that packing fits.
 Between waves, it returns retired CUDA allocations to the host. Before each decode wave, it reads the guard again.
-If the next wave exceeds the available memory, it replans the remaining shard-format pairs. Each wave uses the same taps, draws and probe seeds.
+For multiple waves, it writes exact tap inputs and cotangents to job-local scratch on the first pass.
+It releases the teacher and replans remaining renders against the guard. Later waves read the same tap values.
+If a wave exceeds the current budget, it replans the remaining shard-format pairs.
 The scoring budget includes Fisher buffers, input rows, tapped outputs, cotangents and saved activations from the first tap to the head.
 Stage 1 scores large projections in output-row tiles. It sums the weight and activation terms separately in FP32 and adds them before squaring.
-Formats that use the same activation quantizer and effective static maximum share an activation delta. BF16 activations skip that product.
+Probes share each rendered weight delta. Projections with the same input, quantizer and effective static maximum share an activation delta.
+BF16 activations skip that product.
 It reconstructs large WINDOW roles in row slices with the pinned Tessera decoder.
 A routed projection receives zero B2 and zero gradient sequences only when its expert is absent from the pinned fit trace.
 Each live routed stack must match that trace. A tap for an absent expert or a missing nonzero cotangent for any other owner refuses pricing.

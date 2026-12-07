@@ -4178,8 +4178,9 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         assert waves[1:] == [[8, 8], [4, 4]]
         assert len(releases) == 3
     else:
-        assert len(waves) == 2 and len(releases) == len(waves[1]) >= 2
-    assert len(run.forwards) == 2 * len(releases)
+        assert len(releases) == len(waves[1]) >= 2
+        assert [n for plan in waves[2:] for n in plan] == (waves[1][1:] if len(waves[1]) > 2 else [])
+    assert run.forwards == [(0, 1, 0), (2, 4, 6)]
 
 
 def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):

@@ -97,7 +97,7 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
     w_sum, a_sum = {}, {}
     for start in range(0, weight.shape[0], step):
         tile = slice(start, start + step)
-        grad = g[..., tile]
+        grad = g[..., tile].float()
         source = weight[tile].detach().float()
         # One probe shares its outer product across formats. Multiple probes
         # share the projected perturbation across cotangents.
@@ -157,6 +157,61 @@ def _b2_windows(model, fit_ids, dense, packed, probes, seed):
             del window
 
 
+class _B2Replay:
+    """Keep exact native tap values on local disk until the last render wave."""
+
+    def __init__(self, scope, weights, guard, device):
+        self.scope, self.weights, self.guard, self.device = scope, weights, guard, device
+        self.windows = []
+
+    def record(self, windows):
+        import tempfile
+        import torch
+        from .memory_management import reserve_allocation
+        from .perturbed_x_cache import ExactCotangentScratch
+
+        for window in windows:
+            tensors = dict.fromkeys(t for _, x, _, g in window for t in (x, g))
+            layouts, by_dtype = {}, defaultdict(list)
+            for t in tensors:
+                parts = by_dtype[t.dtype]
+                layouts[t] = t.dtype, len(parts)
+                parts.append(t)
+            taps = [(names, layouts[x], layouts[g]) for names, x, _, g in window]
+            planes = {}
+            for dtype, parts in by_dtype.items():
+                size = sum(t.nbytes for t in parts)
+                reserve_allocation(self.guard.check, "Stage 1 tap spill", cpu_bytes=2 * size, device_bytes=size)
+                shape = (size // parts[0].element_size(),)
+                scratch = ExactCotangentScratch([dict(name="cotangent-0-0", dtype=str(dtype), shape=shape,
+                                                      tensor_bytes=size)], directory=tempfile.gettempdir(), max_bytes=size)
+                self.scope.callback(scratch.close)
+                scratch[0, 0] = torch.cat([t.reshape(-1) for t in parts]).cpu()
+                planes[dtype] = scratch, [t.shape for t in parts]
+            self.windows.append((taps, planes))
+            # The generator must not keep the previous window alive during the next forward.
+            del by_dtype, layouts, tensors
+            if window:
+                del parts, t
+            yield window
+            del window
+
+    def __iter__(self):
+        from .memory_management import reserve_allocation
+        for taps, planes in self.windows:
+            size = sum(store.tensor_bytes for store, _ in planes.values())
+            reserve_allocation(self.guard.check, "Stage 1 tap replay", cpu_bytes=2 * size, device_bytes=size)
+            tensors = {}
+            for dtype, (store, shapes) in planes.items():
+                flat = store[0, 0].to(self.device)
+                for i, (part, shape) in enumerate(zip(flat.split([s.numel() for s in shapes]), shapes, strict=True)):
+                    tensors[dtype, i] = part.view(shape)
+            yield [(names, tensors[x], tuple(self.weights[n] for n in names), tensors[g]) for names, x, g in taps]
+            del tensors
+            if planes:
+                del flat, part
+
+
 def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed, unrouted=frozenset(),
                *, structures=None, windows=None):
     """Accumulate half the squared joint W+A+WA projection per sequence and probe."""
@@ -187,18 +242,23 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
         windows = _b2_windows(model, fit_ids, dense, packed or (), probes, seed)
 
     def accumulate(window):
-        deltas = {}
+        deltas, uses = {}, defaultdict(int)
+        for _, x, _, _ in window:
+            uses[x] += 1
         for names, x, weights, gradient in window:
             rows = x.reshape(-1, x.shape[-1]).float()
             for name, w, g in zip(names, weights, gradient.split([w.shape[0] for w in weights], -1), strict=True):
                 seen[name] = seen.get(name, 0) + g.any().long()
                 if not menus[name]:
                     continue
-                scores = _projection_scores(name, w, g.squeeze(0).float(), x, rows, renders, contracts[name],
+                scores = _projection_scores(name, w, g.squeeze(0), x, rows, renders, contracts[name],
                                             maxima, deltas=deltas.setdefault(x, {}))
                 for fmt, z in scores.items():
                     key = name, fmt
                     totals[key] = totals.get(key, 0) + z.double().square().sum() / (2 * probes)
+            uses[x] -= 1
+            if not uses[x]:
+                deltas.pop(x, None)
 
     for window in windows:
         accumulate(window)
@@ -412,12 +472,12 @@ def _stage1_saved_activations(config, first_layer, tokens):
     return 4 * (block + attention + hyper)
 
 
-def _stage1_graph_bytes(config, first, tokens, width, dense, stacks, traces):
+def _stage1_graph_bytes(config, first, tokens, width, dense, stacks, traces, probes=1):
     tapped = sum(module.out_features for module in dense.values()) + sum(
         traces[layer]["topk_ids"].shape[-1] * sum(getattr(module, parent).shape[-2] for parent in groups)
         for module, groups, layer in stacks.values())
     # Logits, Fisher buffers, input QDQ and deltas, tapped outputs and their cotangents.
-    return (4 * tokens * (9 * config.vocab_size + 12 * width + 2 * tapped + 4)
+    return (4 * tokens * (9 * config.vocab_size + 12 * width + (1 + probes) * tapped + 4)
             + _stage1_saved_activations(config, first, tokens))
 
 
@@ -496,7 +556,7 @@ def stage1(spec, base, output, *, device="cuda"):
                      else b.get("layer_index", 0) for _, b, _, _ in rosters if b["module"] not in fixed]
     width = max((w.shape[1] for (_, b, _, _), weights in zip(rosters, weights_by_shard, strict=True)
                  if b["module"] not in fixed for w in weights.values()), default=0)
-    graph = _stage1_graph_bytes(config, min(scored_layers), fit.shape[1], width, dense, stacks, traces) if scored_layers else 0
+    graph = _stage1_graph_bytes(config, min(scored_layers), fit.shape[1], width, dense, stacks, traces, spec["k_probes"]) if scored_layers else 0
     sigma = 16 * len(set(BF16_GRID.values)) + 8
     spaces, fixed_work, wires = {}, {}, []
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
@@ -528,27 +588,38 @@ def stage1(spec, base, output, *, device="cuda"):
     if fixed_work and waves:
         release_streamed_anchor_allocator_cache(fit.device)
     result, seen = {}, None
-    while waves:
-        if not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces):
-            remaining = {key: spaces[key] for wave in waves for key in wave}
-            waves = stage1_waves(remaining, guard)
-        wave = waves.pop(0)
-        reserve_stage1_wave(guard.check, wave, spaces)
-        renders = {}
-        formats_by_shard = defaultdict(list)
-        for i, fmt in wave:
-            renders.update(decode(i, fmt))
-            formats_by_shard[i].append(fmt)
-        menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
-                 if block["module"] not in fixed for member in members}
-        scores, counts = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
-                                    spec["k_probes"], spec["seed_base"], unrouted, structures=member_structures)
-        require(seen is None or seen == counts, "gradient counts differ across Stage 1 waves")
-        seen = counts
-        result.update(scores)
-        del renders
-        if waves:
-            release_streamed_anchor_allocator_cache(fit.device)
+    replay = None
+    with ExitStack() as scope:
+        while waves:
+            if not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces):
+                remaining = {key: spaces[key] for wave in waves for key in wave}
+                waves = stage1_waves(remaining, guard)
+            wave = waves.pop(0)
+            reserve_stage1_wave(guard.check, wave, spaces)
+            renders = {}
+            formats_by_shard = defaultdict(list)
+            for i, fmt in wave:
+                renders.update(decode(i, fmt))
+                formats_by_shard[i].append(fmt)
+            menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
+                     if block["module"] not in fixed for member in members}
+            windows = replay
+            if replay is None and waves:
+                replay = _B2Replay(scope, {k: w for weights in weights_by_shard for k, w in weights.items()}, guard, fit.device)
+                windows = replay.record(_b2_windows(model, fit, dense, packed, spec["k_probes"], spec["seed_base"]))
+            scores, counts = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
+                                        spec["k_probes"], spec["seed_base"], unrouted, structures=member_structures, windows=windows)
+            require(seen is None or seen == counts, "gradient counts differ across Stage 1 waves")
+            seen = counts
+            result.update(scores)
+            del renders
+            if waves:
+                del windows
+                retire_teacher = model is not None
+                model = modules = None
+                release_streamed_anchor_allocator_cache(fit.device)
+                if retire_teacher and len(waves) > 1:
+                    waves = stage1_waves({key: spaces[key] for wave in waves for key in wave}, guard)
     bundled = "shards" in spec
     refs = []
     trace_ref = spec.get("routing_traces")

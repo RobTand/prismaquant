@@ -760,6 +760,8 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
                                     target=str(PACT_KERNEL_CACHE_TARGET), readonly=False)]
             pact_cache_env = {key: str(PACT_KERNEL_CACHE_TARGET / subdir)
                               for key, subdir in PACT_KERNEL_CACHE_ENV}
+            if stage == "stage1":
+                pact_cache_env["TMPDIR"] = str(PACT_KERNEL_CACHE_TARGET)
     for mount in [workspace, *mounts]:
         value = f"type=bind,src={mount['source']},dst={mount['target']}"
         if mount.get("readonly", False):

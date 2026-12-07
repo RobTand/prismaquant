@@ -1516,11 +1516,14 @@ def _nvfp4_two_terms(rows, *, pack):
         group_codes = scale.to(torch.float8_e4m3fn)
         scale = group_codes.float()
         normalized = torch.where(scale == 0, 0., ((groups * multiplier.unsqueeze(-1)) / scale).clamp(-6, 6))
-        magnitude = nvfp4_e2m1_magnitude_index(normalized)
+        if pack:
+            code = nvfp4_e2m1_code(normalized)
+            magnitude = code & 7
+        else:
+            magnitude = nvfp4_e2m1_magnitude_index(normalized)
         values = torch.copysign(_e2m1_positive_table(x.device)[magnitude], normalized)
         decoded = ((values * scale) / multiplier.unsqueeze(-1)).clamp(-limit, limit).flatten(1)
         if pack:
-            code = magnitude | (torch.signbit(normalized).to(magnitude.dtype) << 3)
             packed = (code[..., ::2] | (code[..., 1::2] << 4)).flatten(1).to(torch.uint8)
             yield packed, multiplier, group_codes.flatten(1), decoded
         else:
