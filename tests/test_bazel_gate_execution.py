@@ -258,6 +258,17 @@ def test_full_partition_balances_measured_test_time_and_keeps_every_build_target
                                                shard_count=4, durations=durations)
 
 
+def test_cloud_shards_take_the_longest_tests_that_fit_their_share():
+    tests = [f'//tests:test_{index}' for index in range(12)]
+    durations = dict(zip(tests, [40, 39, 38, 37, 36, 35, 6, 5, 4, 3, 2, 1]))
+    shards = gate.partition_population(tests, tests=tests, shard_count=6, durations=durations, cloud=True)
+    assert [gate.cloud_shard(index, 6) for index in range(6)] == [True, True, False, False, False, False]
+    # The two cloud shards take the two longest tests, then fill to the 41 s share with the shortest.
+    assert shards[:2] == [sorted([tests[0], tests[11]]), sorted([tests[1], tests[10]])]
+    assert [sum(map(durations.get, shard)) for shard in shards] == [41] * 6
+    assert not gate.cloud_shard(0, 1)
+
+
 def test_full_partition_uses_median_for_untimed_tests_and_count_without_timings():
     tests = [f'//tests:test_{index}' for index in range(8)]
     durations = dict.fromkeys(tests[:4], 40)
@@ -754,10 +765,11 @@ def test_shard_cli_uploads_only_its_scanned_result(tmp_path, monkeypatch, scan_f
 
 
 @pytest.mark.parametrize('mode,include_test,build_exit,passes,build_count,amd64_jobs', [
-    ('pr', False, 0, True, 1, 16), ('pr', True, 0, True, 1, 16),
-    ('pr', True, 0, True, 5, 6),
-    ('main', True, 0, True, 1, 16), ('main', False, 0, False, 1, 16),
-    ('pr', True, 1, False, 1, 16),
+    ('pr', False, 0, True, 1, [16]), ('pr', True, 0, True, 1, [16, 16]),
+    # Six concurrent shards: two cloud x64 shards share 16 jobs, four self-hosted shards share 36.
+    ('pr', True, 0, True, 5, [8, 8, 9, 9, 9, 9]),
+    ('main', True, 0, True, 1, [16, 16]), ('main', False, 0, False, 1, [16]),
+    ('pr', True, 1, False, 1, [16, 16]),
 ])
 def test_build_only_partitions_survive_the_cli_and_controller_handoff(
         tmp_path, monkeypatch, mode, include_test, build_exit, passes, build_count, amd64_jobs):
@@ -783,8 +795,11 @@ def test_build_only_partitions_survive_the_cli_and_controller_handoff(
     execute = gate.execute_shard
     def run_partition(manifest):
         def bazel(command, **kwargs):
-            jobs = amd64_jobs if manifest['architecture'] == 'amd64' else 16
+            amd64 = manifest['architecture'] == 'amd64'
+            jobs = amd64_jobs[manifest['index']] if amd64 else 16
             assert [arg for arg in command if arg.startswith('--jobs=')] == [f'--jobs={jobs}']
+            cloud = mode == 'pr' and amd64 and gate.cloud_shard(manifest['index'], len(amd64_jobs))
+            assert (set(gate.CLOUD_HEADERS) <= set(command)) is cloud
             calls.append((list(manifest['tests']), command[1]))
             report = Path(next(word.split('=', 1)[1] for word in command
                                if word.startswith('--build_event_json_file=')))
@@ -952,7 +967,7 @@ def test_shard_refusal_reports_bazel_abort_without_private_values(tmp_path, monk
 def test_aborted_run_refusal_always_names_error_class(tmp_path, monkeypatch, capsys):
     sentinel = 'private-value-must-never-be-logged'
     manifest = {'mode': 'pr', 'head': 'a' * 40, 'branch': 'probe',
-                'architecture': 'amd64', 'targets': [LABEL], 'tests': [LABEL],
+                'architecture': 'amd64', 'index': 0, 'targets': [LABEL], 'tests': [LABEL],
                 'require_execution': False}
     monkeypatch.setenv('BUILDBUDDY_ARTIFACTS_DIRECTORY', str(tmp_path / 'upload'))
     monkeypatch.setenv('PQ_BAZEL_SHARD', '{}')
