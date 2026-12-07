@@ -118,10 +118,39 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
     return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
 
-def _b2_windows(model, fit_ids, dense, packed, probes, seed):
+def _b2_pullbacks(logits, outputs, draws, probes, stream, names):
+    import torch
+
+    def gradients(output, **kwargs):
+        require(output.requires_grad, f"priced owners have no gradient: {names[:3]}")
+        grads = torch.autograd.grad(output, outputs, allow_unused=True, **kwargs)
+        require(all(g is not None for g in grads), f"priced projection has no gradient: {names[:3]}")
+        return grads
+
+    if stream is None:
+        for i, scalar in enumerate(draws):
+            yield gradients(scalar, retain_graph=i + 1 < probes)
+        return
+
+    # Warm the native backward on the stream that ran the forward. Each route
+    # has its own saved tensors, so the graph belongs to this sequence alone.
+    seeds = (torch.autograd.grad(scalar, logits, retain_graph=True)[0] for scalar in draws)
+    static = next(seeds)
+    yield gradients(logits, grad_outputs=static, retain_graph=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        buffers = gradients(logits, grad_outputs=static, retain_graph=True)
+    for seed in seeds:
+        static.copy_(seed)
+        graph.replay()
+        yield tuple(g.clone() for g in buffers)
+
+
+def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=False):
     import torch
     from .kl_fisher import fisher_probe_scalars
 
+    stream = torch.cuda.Stream(device=fit_ids.device) if graph_replay else None
     captured = []
     def observe(names, x, weights, out):
         captured.append((out.requires_grad_(True), names, x, weights))
@@ -138,11 +167,8 @@ def _b2_windows(model, fit_ids, dense, packed, probes, seed):
         draws = fisher_probe_scalars(logits, seeds=range(seed, seed + probes), **sampling)
         outputs = [out for out, *_ in captured]
         gradients = [[] for _ in outputs]
-        for idx, scalar in enumerate(draws):
-            require(scalar.requires_grad, f"priced owners have no gradient: {names[:3]}")
-            grads = torch.autograd.grad(scalar, outputs, retain_graph=idx + 1 < probes, allow_unused=True)
+        for grads in _b2_pullbacks(logits, outputs, draws, probes, stream, names):
             for group, g in zip(gradients, grads, strict=True):
-                require(g is not None, f"priced projection has no gradient: {names[:3]}")
                 group.append(g.detach())
         inputs = {x: x.detach() for _, _, x, _ in captured}
         return [(names, inputs[x], weights, torch.stack(group).reshape(probes, -1, out.shape[-1]))
@@ -150,7 +176,17 @@ def _b2_windows(model, fit_ids, dense, packed, probes, seed):
 
     with projection_taps(dense, stacks, observe):
         for sequence, ids in enumerate(fit_ids):
-            window = capture(sequence, ids)
+            if stream is None:
+                window = capture(sequence, ids)
+            else:
+                caller = torch.cuda.current_stream(fit_ids.device)
+                stream.wait_stream(caller)
+                with torch.cuda.stream(stream):
+                    window = capture(sequence, ids)
+                caller.wait_stream(stream)
+                for _, x, _, g in window:
+                    x.record_stream(caller)
+                    g.record_stream(caller)
             captured.clear()
             yield window
             del window
@@ -491,7 +527,7 @@ def stage1(spec, base, output, *, device="cuda"):
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from importlib.util import find_spec
     from tessera.alphabet import BF16_GRID
-    from .memory_management import release_streamed_anchor_allocator_cache
+    from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
     from .pact_campaign_wire import campaign_rosters, scored_wires, stage1_wire_catalog
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
     from .pact_campaign_plan import output_head_tensor
@@ -565,7 +601,8 @@ def stage1(spec, base, output, *, device="cuda"):
                                    sigma_bytes=sigma, graph_bytes=0 if fixed_block else graph, gpu_unpack=gpu_unpack)
             (fixed_work if fixed_block else spaces)[i, fmt] = request
 
-    waves = stage1_waves(spaces, guard) if spaces else []
+    if spaces:
+        reserve_allocation(guard.check, "Stage 1 teacher capture", device_bytes=graph)
     for request in fixed_work.values():
         request.check(guard.check)
 
@@ -580,20 +617,33 @@ def stage1(spec, base, output, *, device="cuda"):
 
     for i, fmt in fixed_work:
         decode(i, fmt)
-    if fixed_work and waves:
+    if fixed_work and spaces:
         release_streamed_anchor_allocator_cache(fit.device)
+    replay_spaces = spaces
+    graph_replay = False
+    if scored_layers and fit.is_cuda and spec["k_probes"] >= 8 and getattr(config, "model_type", None) == "qwen4_moe_text":
+        # The private pool needs one native backward workspace and one fixed logit cotangent.
+        extra = _stage1_graph_bytes(config, config.num_hidden_layers, fit.shape[1], width, dense, stacks, traces)
+        graph_replay = reserve_allocation(guard.reservation_probe(), "Stage 1 backward graph", device_bytes=graph + extra)
+        if graph_replay:
+            spaces = {k: s._replace(score=s.score + extra) for k, s in spaces.items()}
+            graph += extra
+
+    def teacher_windows():
+        return _b2_windows(model, fit, dense, packed, spec["k_probes"], spec["seed_base"], graph_replay=graph_replay)
+    waves = stage1_waves(spaces, guard, single=True) if spaces else []
     result, seen = {}, None
     replay = None
     with ExitStack() as scope:
-        if len(waves) > 1:
-            from .memory_management import reserve_allocation
+        if spaces and not waves:
             reserve_allocation(guard.check, "Stage 1 teacher capture", device_bytes=graph)
             replay = _B2Replay(scope, {k: w for weights in weights_by_shard for k, w in weights.items()}, guard, fit.device)
-            for window in _b2_windows(model, fit, dense, packed, spec["k_probes"], spec["seed_base"]):
+            for window in teacher_windows():
                 replay.write(window)
                 del window
             model = modules = None
             release_streamed_anchor_allocator_cache(fit.device)
+            spaces = replay_spaces
             waves = stage1_waves(spaces, guard)
         while waves:
             if not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces):
@@ -609,7 +659,8 @@ def stage1(spec, base, output, *, device="cuda"):
             menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
                      if block["module"] not in fixed for member in members}
             scores, counts = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
-                                        spec["k_probes"], spec["seed_base"], unrouted, structures=member_structures, windows=replay)
+                                        spec["k_probes"], spec["seed_base"], unrouted, structures=member_structures,
+                                        windows=teacher_windows() if replay is None else replay)
             require(seen is None or seen == counts, "gradient counts differ across Stage 1 waves")
             seen = counts
             result.update(scores)

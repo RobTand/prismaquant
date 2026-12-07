@@ -4165,8 +4165,8 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         spaces.append(request)
         return request
 
-    def record_waves(*args):
-        result = plan(*args)
+    def record_waves(*args, **kwargs):
+        result = plan(*args, **kwargs)
         waves.append([len(wave) for wave in result])
         return result
 
@@ -4216,10 +4216,10 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
     assert decoded == expected_decodes and set(decoded.values()) == {1}
     assert guard.failure is None
     if retained:
-        assert waves[1:] == [[8, 8], [6, 5, 5]]
+        assert waves[1:] == [[], [6, 5, 5]]
         assert len(releases) == 4
     else:
-        assert waves[1] == waves[2] and len(waves[2]) >= 2
+        assert waves[1] == [] and len(waves[2]) >= 2
         assert len(releases) == 1 + len(waves[2])
     assert releases[0] > 0 and releases[1] == 0 and all(count > 0 for count in releases[2:])
     assert run.forwards == [(0, 1, 0), (2, 4, 6)]
