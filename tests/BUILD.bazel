@@ -4669,6 +4669,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/digests",
         "//:prismaquant/streamed_model_identity",
         "@pq_pip//pytest",
     ],
