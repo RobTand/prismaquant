@@ -338,7 +338,8 @@ class _B2Replay:
         return None
 
     def room(self):
-        return self._place(self.largest, create=False) is not None
+        # Routing changes a window's tensor count and so its padding: leave a second window of slack.
+        return self._place(2 * self.largest, create=False) is not None
 
     def _settle(self, *, wait=True):
         for future in [f for f in self._pending if wait or f.done()]:

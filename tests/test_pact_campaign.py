@@ -4951,11 +4951,11 @@ def test_b2_replay_tiers_overflow_release_and_surface_writer_failures(tmp_path, 
         stores.append((Path(directory).name, real(records, directory=directory, **kw)))
         return stores[-1][1]
     monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch", scratch)
-    tiers = [SpillTier(str(first), max_bytes=4096, reserve=0), SpillTier(str(second), max_bytes=8192, reserve=0)]
+    tiers = [SpillTier(str(first), max_bytes=4096, reserve=0), SpillTier(str(second), max_bytes=12288, reserve=0)]
     with _B2Replay({"w": weight}, guard, "cpu", tiers) as replay:
         for i, window in enumerate(windows):
             replay.write(window)
-            assert replay.room() == (i < 2)
+            assert replay.room() == (i < 2)  # Room means two more windows of the largest size.
         assert [name for name, _ in stores] == ["nvme0", "nvme1", "nvme1"]
         for _ in range(2):  # Every wave of a chunk replays the same bytes.
             for got, want in zip(replay, windows, strict=True):
