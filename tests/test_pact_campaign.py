@@ -2693,6 +2693,61 @@ def test_b2_logit_cotangents_equal_autograd_of_each_probe_scalar():
         assert names == ("head",) and torch.equal(g, expected.squeeze(1)) and not torch.equal(g[0], g[1])
 
 
+def test_b2_source_dtype_delta_rounds_like_the_fp32_round_trip():
+    finite = torch.arange(1 << 16, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    finite = finite[finite.isfinite()]  # Both signed zeros, subnormals and every exponent gap.
+    generator = torch.Generator().manual_seed(5925)
+    for _ in range(4):
+        source = finite[torch.randperm(finite.numel(), generator=generator)]
+        fused = torch.sub(finite, source, out=torch.empty(finite.shape))
+        reference = (finite.float() - source.float()).to(torch.bfloat16).float()
+        assert torch.equal(fused.view(torch.int32), reference.view(torch.int32))
+
+
+@pytest.mark.parametrize("probes", [1, 3])
+@pytest.mark.parametrize("tile", [None, 48, 16])
+def test_b2_unit_scores_do_not_depend_on_wave_mates(monkeypatch, probes, tile):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant import pact_campaign_probe as probe
+    from tests.priced_model_screen import bind_priced_model_screen
+
+    bind_priced_model_screen()
+    if tile is not None:
+        monkeypatch.setattr(probe, "STAGE1_TILE_ELEMENTS", tile)  # 16 also splits the probes.
+    formats = [BF + "_R1024", FP8 + "_R1024@e4m3_per_row_unfloored_t2", FP8 + "_R1088@e4m3_per_row_unfloored_t2",
+               FP4 + "_R896@e2m1_group16_ue4m3_dynamic_t2", STATIC_NVFP4]
+    generator = torch.Generator().manual_seed(5925)
+    x = torch.randn(12, 16, generator=generator).bfloat16()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5925)
+        dense = {n: torch.nn.Linear(16, 11, bias=False, dtype=torch.bfloat16).requires_grad_(False) for n in "pq"}
+    renders = {(n, f): torch.randn(11, 16, generator=generator).bfloat16() for n in dense for f in formats}
+    def teacher(input_ids, **_):
+        return SimpleNamespace(logits=sum(m(x[input_ids]) for m in dense.values()))
+
+    def wave(menu):
+        signatures = set()
+        class Trace(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                signatures.add((func, tuple((a.dtype, tuple(a.shape), a.stride()) for a in args
+                                            if isinstance(a, torch.Tensor))))
+                return func(*args, **(kwargs or {}))
+        with Trace():
+            scores = measure_b2(teacher, torch.arange(12).reshape(2, 6), dense, None, None,
+                                {k: r for k, r in renders.items() if k[1] in menu}, menu,
+                                {"p": 1.5, "q": 2.5}, probes, 21)[0]
+        return scores, signatures
+
+    packed, packed_ops = wave(formats)
+    alone = [wave([fmt]) for fmt in formats]
+    assert packed == {k: v for scores, _ in alone for k, v in scores.items()}
+    assert len(packed) == 10 and min(packed.values()) > 0
+    for first, second in ((formats[:2], formats[2:]), (formats[::2], formats[1::2]), (formats[::-1], [])):
+        assert packed == wave(first)[0] | (wave(second)[0] if second else {})
+    # No operation in a packed wave has a shape that the formats alone lack.
+    assert packed_ops == set().union(*(ops for _, ops in alone))
+
+
 def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):
     from prismaquant import perturbed_x_cache
     from prismaquant.kl_fisher import fisher_probe_scalar

@@ -102,7 +102,8 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
     w_sum, a_sum = {}, {}
     for start in range(0, weight.shape[0], step):
         tile = slice(start, start + step)
-        source = weight[tile].detach().float()
+        source = weight[tile].detach()
+        work = torch.empty(source.shape, dtype=torch.float32, device=source.device)
         # One probe shares its outer product across formats. Multiple probes
         # share the projected perturbation across cotangents without a 3D product.
         if single:
@@ -122,13 +123,14 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
             if single and key is not None:
                 ga = grad.T @ dx[key]
             for fmt in formats:
-                rendered = renders[name, fmt][tile].float()
-                dw = (rendered - source).to(weight.dtype).float()
+                rendered = renders[name, fmt][tile].detach()
+                require(rendered.dtype == source.dtype, f"render dtype differs from source for {name}")
+                dw = torch.sub(rendered, source, out=work)  # Rounds as (r.float() - s.float()).to(s.dtype).
                 w = (gw * dw).sum() if single else dot_probes(rows @ dw.T)
-                w_sum[fmt] = w_sum.get(fmt, 0) + w
+                w_sum[fmt] = w_sum[fmt] + w if fmt in w_sum else w
                 if key is not None:
-                    a = (ga * rendered).sum() if single else dot_probes(dx[key] @ rendered.T)
-                    a_sum[fmt] = a_sum.get(fmt, 0) + a
+                    a = (ga * rendered).sum() if single else dot_probes(dx[key] @ work.copy_(rendered).T)
+                    a_sum[fmt] = a_sum[fmt] + a if fmt in a_sum else a
     return {fmt: w_sum[fmt] + a_sum[fmt] if fmt in a_sum else w_sum[fmt] for fmt in w_sum}
 
 
@@ -495,7 +497,7 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
         for names, x, weights, gradient in window:
             rows = x.reshape(-1, x.shape[-1]).float()
             for name, w, g in zip(names, weights, gradient.split([w.shape[0] for w in weights], -1), strict=True):
-                seen[name] = seen.get(name, 0) + g.any().long()
+                seen[name] = seen.get(name, 0) + g.any()
                 if not menus[name]:
                     continue
                 scores = _projection_scores(name, w, g.squeeze(0), x, rows, renders, contracts[name],
