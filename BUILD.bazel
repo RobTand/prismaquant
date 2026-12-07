@@ -5400,6 +5400,13 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/rust_env",
+    srcs = [
+        "prismaquant/rust_env.py",
+    ],
+)
+
+pq_py_library(
     name = "tools/tp2_budget_plan",
     srcs = [
         "tools/tp2_budget_plan.py",
