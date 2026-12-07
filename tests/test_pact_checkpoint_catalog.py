@@ -3,6 +3,8 @@
 from base64 import b64decode
 from dataclasses import asdict
 from itertools import combinations, product
+import os
+import re
 import subprocess
 import sys
 
@@ -674,12 +676,15 @@ NEW_MTP = np.arange(7, 0, -1, dtype=np.float16)
 
 
 def _mtp_source(root, spec, damage=None):
+    """Stage an updated MTP source and bind the MTP residency census to it unless the census is stale."""
     from safetensors.torch import load_file as load_torch_file
 
     source = root / "mtp-update"
     source.mkdir()
     config = (root / "source" / CONFIG).read_bytes()
     (source / CONFIG).write_bytes(config + b" " * (damage == "config"))
+    if damage == "extra-index":
+        (source / WEIGHT_INDEX).write_bytes(b"{}")
     tensors = load_torch_file(root / "source" / "original.safetensors")
     tensors[MTP] = torch.from_numpy({"dtype": NEW_MTP.astype(np.float32)[:3], "shape": NEW_MTP[:6].reshape(2, 3)
                                      }.get(damage, NEW_MTP).copy())
@@ -687,21 +692,37 @@ def _mtp_source(root, spec, damage=None):
         tensors[FIXED] = tensors[FIXED] + 1
     save_torch_file(tensors, source / "original.safetensors")
     digest = file_sha256hex(source / "original.safetensors")
+    if damage == "symlink-shard":
+        (source / "original.safetensors").rename(root / "moved.safetensors")
+        (source / "original.safetensors").symlink_to(root / "moved.safetensors")
+    directory = {"dotdot": "mtp-update/../mtp-update", "symlink-dir": "linked"}.get(damage, source.name)
+    if damage == "symlink-dir":
+        (root / "linked").symlink_to(source)
     files = {"other.safetensors" if damage == "file" else "original.safetensors": "0" * 64 if damage == "pin" else digest}
-    spec["mtp_source"] = dict(directory=source.name, revision="" if damage == "revision" else "e45bb952", files=files)
-    return digest
+    override = dict(directory=directory, revision={"revision": "", "space-revision": "  "}.get(damage, "e45bb952"),
+                    files=list(files) if damage == "files-list" else files)
+    spec["mtp_source"] = override
+    stamp = dict(revision="e45bb952", files={"original.safetensors": digest})
+    if damage != "stale-census":
+        receipt = _json(root / spec["optional_resident_bytes"]["mtp"]["path"])
+        census = _json(root / receipt["enabled_census"]["path"])
+        census["mtp_source_sha256"] = receipt["mtp_source_sha256"] = codec.sha256(stamp)
+        receipt["enabled_census"] = _replace(root, "mtp-census-updated.json", census)
+        spec["optional_resident_bytes"]["mtp"] = _replace(root, "mtp-residency-updated.json", receipt)
+    return stamp
 
 
 def test_package_takes_mtp_from_pinned_source(tmp_path, monkeypatch):
     spec = _make_campaign(tmp_path, monkeypatch, passthrough=True)
-    digest = _mtp_source(tmp_path, spec)
+    stamp = _mtp_source(tmp_path, spec)
     root = _package(tmp_path, spec)
     shard = root / "catalog" / "mtp-00001.safetensors"
     np.testing.assert_array_equal(load_file(shard)[MTP], NEW_MTP)
     catalog = _open(root)
     assert catalog.shards["mtp-00001.safetensors"]["sha256"] == file_sha256hex(shard)
+    assert not list((root / "catalog").glob(".mtp-*"))
     serving = _json(root / "catalog" / SERVING)
-    assert serving["fixed_source"]["mtp_source"] == dict(revision="e45bb952", files={"original.safetensors": digest})
+    assert serving["fixed_source"]["mtp_source"] == stamp
     assert serving["fixed_source"]["tensors"][MTP][2] == bytes_sha256hex(NEW_MTP.tobytes())
     verify_revision_trees(root, spec=tmp_path / "hf.json")
     dest = tmp_path / "mtp-tier"
@@ -711,10 +732,13 @@ def test_package_takes_mtp_from_pinned_source(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("damage, error", [
-    ("body", f"MTP source changes {FIXED}"), ("config", "config or index differs"),
-    ("dtype", f"MTP source changes {MTP}"), ("shape", f"MTP source changes {MTP}"),
-    ("pin", "MTP source file identity differs"), ("file", "revision and plan source shards"),
-    ("revision", "revision and plan source shards"),
+    ("body", f"MTP source changes non-MTP tensors ['{FIXED}']"), ("config", "config or index differs"),
+    ("extra-index", "config or index differs"),
+    ("dtype", "MTP source tensor layout differs"), ("shape", "MTP source tensor layout differs"),
+    ("pin", "file identity differs for original.safetensors"), ("file", "must be plan source shards"),
+    ("revision", "invalid MTP source"), ("space-revision", "invalid MTP source"), ("files-list", "invalid MTP source"),
+    ("dotdot", "invalid MTP source"), ("symlink-dir", "must not pass through a symlink"),
+    ("symlink-shard", "Too many levels of symbolic links"), ("stale-census", "mtp resident receipt scope differs"),
 ])
 def test_package_refuses_unsafe_mtp_source(tmp_path, monkeypatch, capsys, damage, error):
     spec = _make_campaign(tmp_path, monkeypatch, passthrough=True)
@@ -723,6 +747,44 @@ def test_package_refuses_unsafe_mtp_source(tmp_path, monkeypatch, capsys, damage
         _package(tmp_path, spec)
     assert error in capsys.readouterr().err
     assert not (tmp_path / "hf").exists()
+
+
+@pytest.mark.parametrize("damage", [None, "one-shard", "two-shards", "index", "quantized-body", "fifo"])
+def test_indexed_mtp_source_needs_every_mtp_shard(tmp_path, damage):
+    from prismaquant.pact_campaign_offload import mtp_source_identities, passthrough_identity
+
+    shards = {"a.safetensors": ("mtp.a.weight", "body.a.weight"), "b.safetensors": ("mtp.b.weight", "body.b.weight"),
+              "c.safetensors": ("mtp.c.weight",)}
+    mapping = {key: name for name, keys in shards.items() for key in keys}
+    model, source = tmp_path / "model", tmp_path / "update"
+    for root, step in ((model, 1), (source, -1)):
+        root.mkdir()
+        (root / CONFIG).write_bytes(b'{"architectures": []}')
+        (root / WEIGHT_INDEX).write_bytes(codec.encoded(dict(weight_map=mapping)) + b" " * (root == source and damage == "index"))
+        for name, keys in shards.items():
+            save_file({key: np.arange(4, dtype=np.float16)[::step if key.startswith("mtp.") else 1].copy()
+                       + (root == source and damage == "quantized-body" and key == "body.b.weight") for key in keys},
+                      root / name)
+    if damage == "fifo":
+        (source / "c.safetensors").unlink()
+        os.mkfifo(source / "c.safetensors")
+    plan = dict(model=str(model), config_sha256=file_sha256hex(model / CONFIG), index_sha256=file_sha256hex(model / WEIGHT_INDEX))
+    files = {name: "0" * 64 if damage == "fifo" and name == "c.safetensors" else file_sha256hex(source / name)
+             for name in list(shards)[:{"one-shard": 1, "two-shards": 2}.get(damage, 3)]}
+    identities = passthrough_identity(model, mapping, ("mtp.a.weight", "mtp.b.weight", "mtp.c.weight", "body.a.weight"))
+    override = dict(directory=source.name, revision="e45bb952", files=files)
+    args = (plan, tmp_path, override, dict.fromkeys(shards, "pinned"), identities)
+    if damage is None:
+        stamp, result = mtp_source_identities(*args)
+        assert stamp == dict(revision="e45bb952", files=files)
+        assert result["body.a.weight"] == identities["body.a.weight"]
+        assert all(result[key] == passthrough_identity(source, mapping, (key,))[key] != identities[key]
+                   for key in ("mtp.a.weight", "mtp.b.weight", "mtp.c.weight"))
+        return
+    error = {"index": "config or index differs", "quantized-body": "changes non-MTP tensors ['body.b.weight']",
+             "fifo": "expected a regular file"}.get(damage, "hold every passthrough MTP tensor")
+    with pytest.raises(ValueError, match=re.escape(error)):
+        mtp_source_identities(*args)
 
 
 @pytest.mark.parametrize("case, error", [

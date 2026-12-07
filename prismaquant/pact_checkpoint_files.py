@@ -1,7 +1,10 @@
 """Check frozen PACT checkpoint tensors and native loader assets."""
 
 from collections import defaultdict
+from contextlib import ExitStack
 from ctypes import c_float
+import hashlib
+import os
 from math import isfinite
 from os import fstat
 from stat import S_ISREG
@@ -35,6 +38,52 @@ def checked_tensor_header(path):
     except SafetensorError as exc:
         raise ValueError(f"invalid safetensors at {path}: {exc}") from exc
     return header, start, size
+
+
+def open_regular(path):
+    """Open one regular file without following a final symlink or blocking on a FIFO."""
+    handle = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    if not S_ISREG(fstat(handle.fileno()).st_mode):
+        handle.close()
+        raise ValueError(f"expected a regular file at {path}")
+    return handle
+
+
+def pinned_shard_identities(path, digest, layout, copy=None):
+    """Hash one shard in a single read; return its tensor identities when the bytes equal the pin and layout."""
+    whole = hashlib.sha256()
+    with ExitStack() as stack:
+        source = stack.enter_context(open_regular(path))
+        target = copy and stack.enter_context(copy.open("xb"))
+
+        def take(count, sink):
+            while count:
+                chunk = source.read(min(count, 1 << 24))
+                require(chunk, f"short read from {path}")
+                whole.update(chunk)
+                sink(chunk)
+                if target:
+                    target.write(chunk)
+                count -= len(chunk)
+
+        raw = bytearray()
+        take(8, raw.extend)
+        length = int.from_bytes(raw, "little")
+        require(length <= 100_000_000, f"safetensors header is too large at {path}")
+        take(length, raw.extend)
+        header = loader_json(bytes(raw[8:]))
+        require(isinstance(header, dict), f"invalid safetensors header at {path}")
+        header.pop("__metadata__", None)
+        require(header == layout, f"MTP source tensor layout differs at {path.name}")
+        identities = {}
+        for name, row in sorted(header.items(), key=lambda item: item[1]["data_offsets"]):
+            tensor = hashlib.sha256()
+            take(row["data_offsets"][1] - row["data_offsets"][0], tensor.update)
+            identities[name] = [row["dtype"], row["shape"], tensor.hexdigest()]
+        require(not source.read(1) and whole.hexdigest() == digest, f"file identity differs for {path.name}")
+    if copy:
+        copy.chmod(0o444)
+    return identities
 
 
 def tensor_parts(checkpoint, mapping, keys, headers):

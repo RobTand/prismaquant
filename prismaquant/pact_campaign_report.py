@@ -735,8 +735,7 @@ def _catalog_source(spec, spec_base, priced):
     fixed = dict(bytes=plan["fixed_source_bytes"], tensors=identities,
                  ple_weight_map=plan["shared_files"].get("weight_map", {}))
     if (override := spec.get("mtp_source")) is not None:
-        fixed["mtp_source"], fixed["tensors"] = mtp_source_identities(
-            plan, spec_base / override["directory"], override, source_files, identities)
+        fixed["mtp_source"], fixed["tensors"] = mtp_source_identities(plan, spec_base, override, source_files, identities)
     return plan, config, fixed
 
 
@@ -761,7 +760,12 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
 
 
 def _optional_residency(spec, base, priced, variants):
+    from .pact_campaign_offload import mtp_source_stamp
+
     refs = spec["optional_resident_bytes"]
+    # An MTP head from a second source binds its enabled census to that source; the body baseline keeps Stage 0-3.
+    head_source = {} if (override := spec.get("mtp_source")) is None else dict(
+        mtp_source_sha256=codec.sha256(mtp_source_stamp(base, override)[1]))
     require(refs.keys() == set(OPTIONAL_HEADS), "supply vision and MTP residency receipts or null")
     inputs = priced["inputs"]
     catalog = read_pin(Path(priced["input_directory"]), inputs["catalog"])
@@ -774,13 +778,14 @@ def _optional_residency(spec, base, priced, variants):
         row = read_pin(base, ref)
         binding = dict(basis="unique_cuda_resident_tensors", scope_digest=priced["scope_digest"],
                        plan_inputs_sha256=inputs["plan_inputs"]["sha256"], source_files_sha256=catalog["source_files"]["sha256"])
+        head_binding = head_source if component == "mtp" else {}
         require(row["schema"] == "prismaquant.pact_checkpoint_catalog.optional_residency.v1" and row["component"] == component
-                and all(row[key] == value for key, value in binding.items()),
+                and all(row.get(key) == value for key, value in (binding | head_binding).items()),
                 f"{component} resident receipt scope differs")
         assignment = row["baseline_assignment_sha256"]
         binding["body_assignment_sha256"] = assignment
         baseline, _ = _census_resident(base, row["baseline_census"], binding, None)
-        body, head = _census_resident(base, row["enabled_census"], binding, component)
+        body, head = _census_resident(base, row["enabled_census"], binding | head_binding, component)
         require(body == baseline, f"{component} changed the body backings")
         require(baselines.get(assignment) == sum(baseline.values()) and head > 0,
                 f"{component} resident receipt does not reconcile to the text-only frontier")
@@ -792,7 +797,7 @@ def _census_resident(base, ref, binding, component):
     from .pact_campaign_receipt import canonical_owners
 
     doc = read_pin(base, ref)
-    require(all(doc[key] == value for key, value in binding.items()) and doc["component"] == component
+    require(all(doc.get(key) == value for key, value in binding.items()) and doc["component"] == component
             and type(doc["rank"]) is int and doc["rank"] == 0, "optional census scope or body assignment differs")
     backings, owners, body, head = set(), set(), {}, 0
     for row in doc["backings"]:

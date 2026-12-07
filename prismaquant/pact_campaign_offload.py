@@ -4,7 +4,7 @@ from pathlib import Path
 import os
 import stat
 
-from .digests import DIRECT_ASCII_STRICT as codec, file_range_sha256hex, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write, require_spark_host
 from .pact_campaign_roles import validate_serving_targets
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
@@ -99,30 +99,53 @@ def authenticated_fixed_source(plan, expected_files):
     return identities, config
 
 
-def mtp_source_mapping(root, files):
-    return {key: name for name in sorted(files) for key in read_safetensors_header(str(root / name))[0]
-            if key != "__metadata__"}
+def mtp_source_stamp(base, override):
+    """Validate the spec's MTP source and return its directory and catalog stamp."""
+    require(isinstance(override, dict), "invalid MTP source")
+    revision, files, directory = (override.get(key) for key in ("revision", "files", "directory"))
+    require(isinstance(revision, str) and revision and not revision.isspace() and isinstance(files, dict) and files
+            and all(isinstance(name, str) and isinstance(digest, str) for name, digest in files.items())
+            and isinstance(directory, str) and directory and ".." not in Path(directory).parts, "invalid MTP source")
+    root = base / directory
+    require(not any(path.is_symlink() for path in (root, *root.parents)[:len(Path(directory).parts)]),
+            "MTP source directory must not pass through a symlink")
+    return root, dict(revision=revision, files=dict(sorted(files.items())))
 
 
-def mtp_source_identities(plan, root, override, source_files, identities):
+def read_mtp_source(plan, base, override, copy=None):
+    """Read each pinned MTP source shard once; return its stamp, tensor map and tensor identities."""
+    from .pact_checkpoint_files import checked_tensor_header, pinned_shard_identities
+
+    root, stamp = mtp_source_stamp(base, override)
+    model, mapping, identities = Path(plan["model"]), {}, {}
+    for name, digest in stamp["files"].items():
+        layout = {key: row for key, row in checked_tensor_header(str(model / name))[0].items() if key != "__metadata__"}
+        require(mapping.keys().isdisjoint(layout), f"duplicate tensor in MTP source shard {name}")
+        mapping.update(dict.fromkeys(layout, name))
+        identities |= pinned_shard_identities(root / name, digest, layout, copy and copy / name)
+    return stamp, mapping, identities
+
+
+def mtp_source_identities(plan, base, override, source_files, identities):
     """Take MTP identities from a second source whose other bytes equal the plan source."""
     from .pact_campaign_roles import optional_component
+    from .pact_checkpoint_files import open_regular
 
-    model, files = Path(plan["model"]), override["files"]
-    require(isinstance(override["revision"], str) and override["revision"] and files
-            and files.keys() <= source_files.keys(), "MTP source must name a revision and plan source shards")
-    require(file_sha256hex(root / "config.json") == plan["config_sha256"]
-            and (plan["index_sha256"] is None or file_sha256hex(root / INDEX) == plan["index_sha256"]),
+    root, stamp = mtp_source_stamp(base, override)
+    require(stamp["files"].keys() <= source_files.keys(), "MTP source files must be plan source shards")
+    digests = {}
+    for name in ("config.json", INDEX):
+        if name == "config.json" or os.path.lexists(root / name):
+            with open_regular(root / name) as handle:
+                digests[name] = bytes_sha256hex(handle.read())
+    require(digests["config.json"] == plan["config_sha256"] and digests.get(INDEX) == plan["index_sha256"],
             "MTP source config or index differs from the plan source")
-    mapping = mtp_source_mapping(root, files)
-    require(mapping == mtp_source_mapping(model, files), "MTP source shard roster differs from the plan source")
-    mtp = {key for key in identities.keys() | mapping.keys() if optional_component(key) == "mtp"}
-    require(mtp and mtp <= mapping.keys() & identities.keys(), "MTP source shards must hold every passthrough MTP tensor")
-    old, new = passthrough_identity(model, mapping, mapping), passthrough_identity(root, mapping, mapping)
-    for key in mapping:
-        require(old[key][:2] == new[key][:2] and (key in mtp or old[key] == new[key]), f"MTP source changes {key}")
-    require(all(file_sha256hex(root / name) == digest for name, digest in files.items()), "MTP source file identity differs")
-    stamp = dict(revision=override["revision"], files=dict(sorted(files.items())))
+    _, mapping, new = read_mtp_source(plan, base, override)
+    mtp = {key for key in identities.keys() | new.keys() if optional_component(key) == "mtp"}
+    require(mtp and mtp <= new.keys() & identities.keys(), "MTP source shards must hold every passthrough MTP tensor")
+    old = passthrough_identity(Path(plan["model"]), mapping, mapping)
+    changed = sorted(key for key in new if key not in mtp and old[key] != new[key])
+    require(not changed, f"MTP source changes non-MTP tensors {changed}")
     return stamp, identities | {key: new[key] for key in mtp}
 
 

@@ -128,13 +128,23 @@ def _producer_evidence(doc):
                 pricing_backend=platform if is_rdna_pricing_backend(platform) else "cuda")
 
 
+def _mtp_source_parts(spec, base, plan, scratch):
+    """Copy the pinned MTP source shards once into package storage and return their MTP tensor parts."""
+    from .pact_campaign_offload import read_mtp_source
+
+    if (override := spec.get("mtp_source")) is None:
+        return {}
+    _, mapping, _ = read_mtp_source(plan, base, override, copy=scratch)
+    return tensor_parts(scratch, mapping, {name for name in mapping if optional_component(name) == "mtp"}, {})
+
+
 def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fixed, fixed_floor, residency,
-                  fixed_source, config):
-    from .pact_campaign_offload import mtp_source_mapping, passthrough_identity
+                  fixed_source, config, scratch):
+    from .pact_campaign_offload import passthrough_identity
     from .pact_campaign_plan import deployed, is_output_head
 
-    override = spec.get("mtp_source")
-    mtp_root = override and base / override["directory"]
+    # _catalog_source verified each pinned MTP source shard; the copy passes the same file digests.
+    mtp_parts = _mtp_source_parts(spec, base, plan, scratch)
     inputs = priced["inputs"]
     inputs_root = Path(priced["input_directory"])
     catalog = read_pin(inputs_root, inputs["catalog"])
@@ -199,11 +209,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                     pending[name] = (parts, {native: original}, {group: scheme}, role_units, plan["runtime_modules"][block])
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remainder), "unowned wire or scale in export")
-            # A pinned MTP source replaces the arm's MTP bytes; _catalog_source verified it.
-            swapped = {name for name in remainder if optional_component(name) == "mtp"} if override else set()
-            parts = tensor_parts(frozen, mapped, remainder - swapped, headers)
-            if swapped:
-                parts |= tensor_parts(mtp_root, mtp_source_mapping(mtp_root, override["files"]), swapped, {})
+            swapped = remainder & mtp_parts.keys()
+            parts = tensor_parts(frozen, mapped, remainder - swapped, headers) | {name: mtp_parts[name] for name in swapped}
             expected_body = fixed_source["bytes"].keys() - fixed_source["ple_weight_map"].keys()
             require_fixed_source_bytes({name: fixed_source["bytes"][name] for name in expected_body},
                                        {name: end - begin for name, (_, (_, begin, end)) in parts.items()})
@@ -387,9 +394,10 @@ def package_campaign(spec, base, output):
             "fixed resident floors differ")
     recipe = {}
     residency = _optional_residency(spec, base, priced, variants)
-    shards, components, quant, manifest, mtp_duplicate = _arm_variants(
-        spec, base, catalog_root, recipe, priced, plan, topology, expected | fixed, fixed, fixed_floor, residency,
-        fixed_source, config)
+    with TemporaryDirectory(prefix=".mtp-", dir=catalog_root) as scratch:
+        shards, components, quant, manifest, mtp_duplicate = _arm_variants(
+            spec, base, catalog_root, recipe, priced, plan, topology, expected | fixed, fixed, fixed_floor, residency,
+            fixed_source, config, Path(scratch))
     require(plan["quantizable_params"] == priced["quantizable_params"]
             and config["architectures"] == plan["architectures"], "export and price population differ from the plan")
     text_args = required_engine_args(config, False)
