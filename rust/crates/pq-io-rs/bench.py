@@ -111,7 +111,7 @@ def main():
 
     case("sealed read_file", size, {"python": ("python", sealed), "rust": ("rust", sealed)}, same)
 
-    span = (1 << 30) // 4
+    span = min((1 << 30) // 4, per - 4096)  # four spans, each inside one source file
     parts = {f"t{i}": ({"dtype": "U8", "shape": [span]}, (str(files[i]), 4096, 4096 + span)) for i in range(4)}
     counter = iter(range(10**6))
 
@@ -125,7 +125,7 @@ def main():
         finally:
             path.unlink()
 
-    case("stable shard 1 GiB", 4 * span, {
+    case(f"stable shard {4 * span >> 20} MiB", 4 * span, {
         "python_write_then_rehash (old)": ("python", lambda: shard(True)),
         "python_fused": ("python", shard),
         "rust_fused": ("rust", shard),
