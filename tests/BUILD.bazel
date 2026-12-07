@@ -16046,23 +16046,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_layer_major_batch_lib",
-    srcs = [
-        "test_layer_major_batch.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/grouped_experts",
-        "//:prismaquant/layer_major",
-        "//:prismaquant/pact_campaign_probe",
-        ":priced_model_screen",
-        ":test_layer_major_stage1_lib",
-        "@pq_pip//pytest",
-        "@pq_pip//torch",
-    ],
-)
-
 pq_py_test(
     name = "test_native_moe_panel",
     path = "tests/test_native_moe_panel.py",
@@ -34061,6 +34044,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/cost_streaming",
+        "//:prismaquant/grouped_experts",
         "//:prismaquant/hardware_tiers",
         "//:prismaquant/layer_major",
         "//:prismaquant/layer_streaming",
@@ -39432,23 +39416,6 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_layer_major_batch",
-    path = "tests/test_layer_major_batch.py",
-    library = ":test_layer_major_batch_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pact_runtime_rank_frames",
-        "//:tools/pact_runtime_scales",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
