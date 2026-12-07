@@ -86,6 +86,28 @@ temporary copy of the raw dependency export with query edges for blame,
 preserving the gate's selection graph. The released v42 CLI does not
 implement `explain`; the adapter reports that error explicitly.
 
+## Rust crates
+
+`MODULE.bazel` adds `rules_rust` with the Rust 1.88 toolchain for amd64 and arm64
+executors. `tools/bazel/BUILD.bazel` calls the `pq_crate` macro of
+`tools/bazel/rust.bzl` once for each crate in `rust/crates/`. The macro declares
+the crate's cdylib, library or binary, a `rust_test` for its unit tests, and one
+`rust_test` for each file under its `tests/` directory. An integration test gets
+`CARGO_BIN_EXE_<crate>` as a runfiles path to the binary, as Cargo gives it.
+
+The crate sources are files of the root package, so each crate lists them. A
+missing file fails the compile. Each `Cargo.lock` has its own `crate_universe`
+hub (`@crates_<name>`). This keeps the exact pins and features of each crate:
+one Cargo workspace would unify the `serde_json` features `arbitrary_precision`
+and `float_roundtrip` and change how numbers are parsed. After a `Cargo.toml`,
+`Cargo.lock` or `MODULE.bazel` change, regenerate `MODULE.bazel.lock` with
+`bazel mod deps --lockfile_mode=update` in a Flux job, because CI uses
+`--lockfile_mode=error`.
+
+The gate population includes every `rust_test`, so the merge gate and the
+post-merge records build and test the crates on both pools. The Python bridges
+still find their engines through the variables in `prismaquant/rust_env.py`.
+
 ## Python bridge and baseline maintenance
 
 Until generated BUILD files are available, run:

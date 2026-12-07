@@ -46,7 +46,7 @@ def test_bazel_tools_globs_exclude_generated_files(tmp_path):
                     for path in glob(pattern, root_dir=tmp_path, recursive=True)}
         return sorted(path for path in files if path not in excluded and (tmp_path / path).is_file())
 
-    scope = dict.fromkeys(('load', 'package', 'platform', 'py_library'), lambda *args, **kwargs: None)
+    scope = dict.fromkeys(('load', 'package', 'platform', 'py_library', 'pq_crate'), lambda *args, **kwargs: None)
     scope.update(glob=expand, exports_files=exported.extend,
                  filegroup=lambda name, srcs: groups.update({name: srcs}))
     exec(compile(build.read_text(), str(build), 'exec'), scope)
