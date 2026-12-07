@@ -1,6 +1,7 @@
 """Price native teacher projections against the exact Tessera wires they export."""
 from collections import defaultdict, namedtuple
-from contextlib import ExitStack, contextmanager
+from typing import NamedTuple
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import cache, partial
 from pathlib import Path
 from unittest.mock import patch
@@ -168,7 +169,8 @@ def _b2_draws(logits, probes, seed, row, tokens):
                                 distribution="rademacher", global_row_offset=row, token_count_override=tokens)
 
 
-def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=False, defer_logits=False):
+def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=False, defer_logits=False, rows=None):
+    """Yield each sequence's taps. ``rows`` (global fit rows) selects one sequence chunk."""
     import torch
 
     stream = torch.cuda.Stream(device=fit_ids.device) if graph_replay else None
@@ -197,7 +199,8 @@ def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=Fal
                 for (out, names, x, weights), group in zip(captured, gradients, strict=True)]
 
     with projection_taps(dense, stacks, observe):
-        for sequence, ids in enumerate(fit_ids):
+        for sequence in range(len(fit_ids)) if rows is None else rows:
+            ids = fit_ids[sequence]
             if stream is None:
                 window = capture(sequence, ids)
             else:
@@ -214,81 +217,252 @@ def _b2_windows(model, fit_ids, dense, packed, probes, seed, *, graph_replay=Fal
             del window
 
 
+class SpillTier(NamedTuple):
+    """One place a replay window may live, in the caller's priority order.
+
+    ``root=None`` is pinned host memory, a tier only beside a discrete GPU: on unified
+    memory a host copy frees nothing. A directory is local disk and keeps ``reserve``
+    bytes of its file system free.
+    """
+    root: str | None
+    max_bytes: int | None = None
+    reserve: int = 64 << 30
+
+
+def stage1_spill_tiers(device):
+    """Pinned host memory beside a discrete GPU, then each local ``PRISMAQUANT_SPILL_ROOTS`` root (job scratch by default)."""
+    import os
+    import tempfile
+    import torch
+    from .memory_management import _host_memory_info, _use_host_available_for_uma
+
+    target = torch.device(device)
+    tiers = []
+    if target.type == "cuda" and not _use_host_available_for_uma(target) and (info := _host_memory_info()):
+        tiers.append(SpillTier(None, info[0] // 2))
+    declared = [root for root in os.environ.get("PRISMAQUANT_SPILL_ROOTS", "").split(os.pathsep) if root]
+    return tiers + [SpillTier(root) for root in declared or [tempfile.gettempdir()]]
+
+
+def _host_slab_bytes(size, pinned):
+    """Host bytes ``_aligned_buffer(size, 4096, pinned)`` holds: one grid block more, and the
+    pinned allocator rounds a request up to a power of two."""
+    request = size + 4096
+    return 1 << (request - 1).bit_length() if pinned else request
+
+
+def _window_layout(window):
+    """Place each distinct tensor of one window at a 64-byte offset of one byte plane."""
+    offsets, parts, end = {}, [], 0
+    def place(t):
+        nonlocal end
+        if t not in offsets:
+            offsets[t] = end, t.dtype, tuple(t.shape)
+            parts.append(t)
+            end += -(-t.nbytes // 64) * 64
+        return offsets[t]
+    taps = [(names, place(x), g._replace(tensor=place(g.tensor)) if isinstance(g, _SavedLogits) else place(g))
+            for names, x, _, g in window]
+    return taps, parts, offsets, max(4096, -(-end // 4096) * 4096)
+
+
 class _B2Replay:
-    """Keep exact native tap values on local disk until the last render wave."""
+    """Keep exact native tap values in spill tiers until the last render wave of a sequence chunk.
 
-    def __init__(self, scope, weights, guard, device):
-        self.scope, self.weights, self.guard, self.device = scope, weights, guard, device
-        self.windows = []
+    Each window is copied once into a host slab, and an IO-engine task writes it to the first
+    tier with room, so the capture thread never waits for the disk. Two slabs alternate; the
+    replay reads the next window into the free one while the current one is scored. Ring slabs
+    are pageable and exactly sized: the pinned allocator rounds to a power of two, which on
+    unified memory would hold up to twice each window. ``room`` says whether the chunk may continue.
+    """
+    SLABS = 2
 
-    def write(self, window):
-        import tempfile
+    def __init__(self, weights, guard, device, tiers):
+        import queue
         import torch
+        self.weights, self.guard, self.device, self.tiers = weights, guard, torch.device(device), list(tiers)
+        self.windows, self.largest, self._pending, self._ahead = [], 0, [], None
+        self._free, self._slab_bytes = queue.SimpleQueue(), 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _event(self):
+        import torch
+        if self.device.type != "cuda":
+            return None
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(self.device))
+        return event
+
+    def _slab(self, size):
+        """A free ring slab, reallocated (and charged) for a window larger than any before it."""
+        from .activation_cache_io import _aligned_buffer
+        from .memory_management import reserve_allocation
+        if size > self._slab_bytes:
+            self._settle()
+            while not self._free.empty():
+                self._free.get()
+            reserve_allocation(self.guard.check, "Stage 1 tap spill", cpu_bytes=self.SLABS * _host_slab_bytes(size, False))
+            for _ in range(self.SLABS):
+                self._free.put((_aligned_buffer(size, 4096, False), None))
+            self._slab_bytes = size
+        slab, event = self._free.get()
+        if event is not None:
+            event.synchronize()
+        return slab
+
+    def _place(self, size, *, create):
+        """The first tier with room: a scratch file, ``True`` for pinned host memory, or ``None``."""
+        import shutil
         from .memory_management import reserve_allocation
         from .perturbed_x_cache import ExactCotangentScratch
+        for i, tier in enumerate(self.tiers):
+            if tier.max_bytes is not None and tier.max_bytes < size:
+                continue
+            if tier.root is None:
+                if not reserve_allocation(self.guard.reservation_probe(), "Stage 1 host spill",
+                                          cpu_bytes=_host_slab_bytes(size, self.device.type == "cuda")):
+                    continue
+            elif shutil.disk_usage(tier.root).free - tier.reserve < size:
+                continue
+            if not create:
+                return True
+            if tier.max_bytes is not None:
+                self.tiers[i] = tier._replace(max_bytes=tier.max_bytes - size)
+            if tier.root is None:
+                return True
+            record = dict(name="cotangent-0-0", dtype="torch.uint8", shape=(size,), tensor_bytes=size)
+            return ExactCotangentScratch([record], directory=tier.root, max_bytes=size)
+        return None
 
-        layouts, by_dtype = {}, defaultdict(list)
-        def layout(t):
-            if t not in layouts:
-                parts = by_dtype[t.dtype]
-                layouts[t] = t.dtype, len(parts)
-                parts.append(t)
-            return layouts[t]
+    def room(self):
+        # Routing changes a window's tensor count and so its padding: leave a second window of slack.
+        return self._place(2 * self.largest, create=False) is not None
 
-        taps = [(names, layout(x), g._replace(tensor=layout(g.tensor)) if isinstance(g, _SavedLogits) else layout(g))
-                for names, x, _, g in window]
-        planes = {}
-        for dtype, parts in by_dtype.items():
-            size = sum(t.nbytes for t in parts)
-            reserve_allocation(self.guard.check, "Stage 1 tap spill", cpu_bytes=size, device_bytes=size)
-            shape = (size // parts[0].element_size(),)
-            store = ExactCotangentScratch([dict(name="cotangent-0-0", dtype=str(dtype), shape=shape,
-                                                tensor_bytes=size)], directory=tempfile.gettempdir(), max_bytes=size)
-            self.scope.callback(store.close)
-            host = store.aligned_buffer((0, 0))
-            dst = host if torch.device(self.device).type == "cpu" else torch.empty(shape, dtype=dtype, device=self.device)
-            offset = 0
-            for t in parts:
-                end = offset + t.numel()
-                dst[offset:end].view(t.shape).copy_(t)
-                offset = end
-            if dst is not host:
-                host.copy_(dst)
-                del dst
-            store[0, 0] = host
-            del host
-            planes[dtype] = store, [t.shape for t in parts]
-        self.windows.append((taps, planes))
+    def _settle(self, *, wait=True):
+        """Collect finished writes, or with ``wait`` every write, then raise the first failure."""
+        settled = [f for f in self._pending if wait or f.done()]
+        self._pending = [f for f in self._pending if f not in settled]
+        first = next((error for error in [f.exception() for f in settled] if error is not None), None)
+        if first is not None:
+            raise first
 
-    def _read(self, taps, planes):
-        from .memory_management import reserve_allocation
-        size = sum(store.tensor_bytes for store, _ in planes.values())
-        reserve_allocation(self.guard.check, "Stage 1 tap replay", cpu_bytes=size, device_bytes=size)
+    def write(self, window):
+        from .activation_cache_io import _aligned_buffer
+        from .io_engine import ENGINE
+        self._settle(wait=False)
+        taps, parts, offsets, size = _window_layout(window)
+        self.largest = max(self.largest, size)
+        store = self._place(size, create=True)
+        require(store is not None, f"no spill tier holds a {size}-byte Stage 1 window")
+        cuda = self.device.type == "cuda"
+        slab = _aligned_buffer(size, 4096, cuda) if store is True else self._slab(size)
+        for t in parts:
+            offset, dtype, shape = offsets[t]
+            slab[offset:offset + t.nbytes].view(dtype).view(shape).copy_(t, non_blocking=cuda)
+        event = self._event()
+        if store is True:
+            self.windows.append((taps, size, (slab, event)))
+            return
+
+        def flush():
+            try:
+                if event is not None:
+                    event.synchronize()
+                store[0, 0] = slab[:size]
+            finally:
+                self._free.put((slab, None))
+        self.windows.append((taps, size, store))
+        self._pending.append(ENGINE.submit(flush))
+
+    def finish(self):
+        """Wait for the writes in flight and surface the first failure."""
+        self._settle()
+
+    def _load(self, entry):
+        _, size, store = entry
+        if isinstance(store, tuple):
+            slab, event = store
+            if event is not None:
+                event.synchronize()
+            return slab, None
+        slab = self._slab(size)
+        store.read_into((0, 0), slab[:size])
+        return slab[:size], slab
+
+    def _unpack(self, taps, flat):
+        import torch
         tensors = {}
-        for dtype, (store, shapes) in planes.items():
-            host = store.aligned_buffer((0, 0))
-            flat = store.read_into((0, 0), host, bounce=False).to(self.device)
-            del host
-            for i, (part, shape) in enumerate(zip(flat.split([s.numel() for s in shapes]), shapes, strict=True)):
-                tensors[dtype, i] = part.view(shape)
+        def tensor(ref):
+            if ref not in tensors:
+                offset, dtype, shape = ref
+                tensors[ref] = flat[offset:offset + torch.Size(shape).numel() * dtype.itemsize].view(dtype).view(shape)
+            return tensors[ref]
+
         def gradient(ref):
             if not isinstance(ref, _SavedLogits):
-                return tensors[ref]
-            import torch
-            logits = tensors[ref.tensor].detach().requires_grad_()
+                return tensor(ref)
+            logits = tensor(ref.tensor).detach().requires_grad_()
             draws = _b2_draws(logits, ref.probes, ref.seed, ref.row, ref.tokens)
             grads = _b2_pullbacks(logits, [logits], draws, ref.probes, None, ["logits"])
             return torch.stack([g for g, in grads]).reshape(ref.probes, -1, logits.shape[-1])
 
-        return [(names, tensors[x], tuple(self.weights[n] for n in names), gradient(g)) for names, x, g in taps]
+        return [(names, tensor(x), tuple(self.weights[n] for n in names), gradient(g)) for names, x, g in taps]
+
+    def replay(self, *, release=False):
+        """Yield each window on the device while the next one is read. ``release`` frees each file once read."""
+        from .io_engine import ENGINE
+        from .memory_management import reserve_allocation
+        self.finish()
+        self._ahead = ENGINE.submit(self._load, self.windows[0]) if self.windows else None
+        for i, (taps, size, store) in enumerate(self.windows):
+            host, slab = self._ahead.result()
+            self._ahead = None
+            if release and slab is not None:
+                store.close()
+            reserve_allocation(self.guard.check, "Stage 1 tap replay", device_bytes=size)
+            flat = host.to(self.device, non_blocking=True, copy=True)
+            del host
+            if slab is not None:
+                self._free.put((slab, self._event()))
+            del slab
+            if i + 1 < len(self.windows):
+                self._ahead = ENGINE.submit(self._load, self.windows[i + 1])
+            window = self._unpack(taps, flat)
+            del flat
+            yield window
+            del window
 
     def __iter__(self):
-        return (self._read(taps, planes) for taps, planes in self.windows)
+        return self.replay()
+
+    def close(self):
+        """Join the read ahead and drain the writes before the files close and the slabs go."""
+        try:
+            ahead, self._ahead = self._ahead, None
+            if ahead is not None:
+                ahead.exception()
+            self._settle()
+        finally:
+            for _, _, store in self.windows:
+                if not isinstance(store, tuple):
+                    store.close()
+            self.windows.clear()
+            self._free = type(self._free)()
+            self._slab_bytes = 0
 
 
 def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed, unrouted=frozenset(),
-               *, structures=None, windows=None):
-    """Accumulate half the squared joint W+A+WA projection per sequence and probe."""
+               *, structures=None, windows=None, totals=None):
+    """Accumulate half the squared joint W+A+WA projection per sequence and probe.
+
+    With ``totals``, add one sequence chunk to the caller's FP64 sums and return its gradient counts;
+    :func:`b2_scores` reads the sums after the last chunk. Rows are added in order either way.
+    """
     import torch
     from .format_registry import get_format
     from .joint_served_activation import format_activation_maxima
@@ -308,7 +482,8 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
                    spec.act_group_size, spec.static_activation_contract, maximum) if spec.act_quant_changes_input else None
             groups.setdefault(key, (spec, []))[1].append(fmt)
         contracts[name] = groups
-    totals, seen = {}, {}
+    own = totals is None
+    totals, seen = {} if own else totals, {}
     require(probes > 0 and fit_ids.ndim == 2 and fit_ids.numel() > 0, "empty B2 calibration")
     if packed and not isinstance(packed[0], tuple):
         packed = [(*packed, routes)]
@@ -337,20 +512,26 @@ def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, 
     for window in windows:
         accumulate(window)
         del window
-    seen = {name:count.item() for name,count in seen.items()}
+    seen = {name: count.item() for name, count in seen.items()}
+    return b2_scores(totals, seen, menus, unrouted) if own else seen
+
+
+def b2_scores(totals, seen, menus, unrouted):
+    """Check and read the FP64 sums once every sequence chunk has been added in row order."""
     require(unrouted.isdisjoint(seen) and not any(n in unrouted for n, _ in totals),
             "trace-unrouted owner received a gradient")
     result = {key: value.item() for key, value in totals.items()}
+    seen = dict(seen)
     for name in unrouted.intersection(menus):
         seen[name] = 0
         result.update(((name, fmt), 0.0) for fmt in menus[name])
-    missing = set(renders) - result.keys()
+    missing = {(name, fmt) for name, menu in menus.items() for fmt in menu} - result.keys()
     require(not missing, f"priced owners received no gradient: {sorted(missing)[:3]}")
     inactive = [n for n, count in seen.items() if not count and n not in unrouted]
     require(not inactive, f"priced owners have no nonzero cotangent: {inactive[:3]}")
     from math import isfinite
     require(all(isfinite(v) for v in result.values()), "nonfinite B2")
-    return result, dict(seen)
+    return result, seen
 
 
 def campaign_capture_guard(device):
@@ -388,7 +569,8 @@ def campaign_capture_guard(device):
 
 
 def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None,
-                   prefetch_headroom=None):
+                   prefetch_headroom=None, reload=False):
+    """Load the resident teacher. A ``reload`` identifies the source again without a second receipt."""
     require_spark_host()
     import os
     import torch
@@ -406,7 +588,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
     profile = detect_profile(str(source), config=config)
     from .pact_campaign_wire import campaign_source
     source_files = (read_pin(base, spec["source_files"]) if source_authentication is not None
-                    else campaign_source(plan, spec, base, output)["files"])
+                    else campaign_source(plan, spec, base, output, receipt=not reload)["files"])
     if shared := plan["shared_files"]:
         require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
                 "offloaded teacher requires a native-only profile with file-backed row loading")
@@ -610,24 +792,29 @@ def stage1(spec, base, output, *, device="cuda"):
         print(f"[stage1] {monotonic() - start:.3f}s {message}", flush=True)
 
     guard = campaign_capture_guard(device)
-    progress("load teacher")
-    model, profile, source_files = native_teacher(plan, spec, base, output, device=device, resource_check=guard.check)
-    progress("teacher ready")
-    modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
-    weights_by_shard, dense, stacks = [], {}, {}
-    for _, block, members, _ in rosters:
-        weights, block_dense, packed = block_projections(plan, block, members, modules, profile)
-        weights_by_shard.append(weights)
-        name = block["module"]
-        if name in fixed:
-            continue
-        dense.update(block_dense)
-        if packed:
-            module, groups = packed
-            _, merged, _ = stacks.setdefault(name, (module, defaultdict(dict), block["layer_index"]))
-            for parent, experts in groups.items():
-                merged[parent].update(experts)
 
+    def load_teacher(reload=False):
+        progress("load teacher")
+        model, profile, source_files = native_teacher(plan, spec, base, output, device=device, resource_check=guard.check,
+                                                      reload=reload)
+        progress("teacher ready")
+        modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
+        weights_by_shard, dense, stacks = [], {}, {}
+        for _, block, members, _ in rosters:
+            weights, block_dense, packed = block_projections(plan, block, members, modules, profile)
+            weights_by_shard.append(weights)
+            name = block["module"]
+            if name in fixed:
+                continue
+            dense.update(block_dense)
+            if packed:
+                module, groups = packed
+                _, merged, _ = stacks.setdefault(name, (module, defaultdict(dict), block["layer_index"]))
+                for parent, experts in groups.items():
+                    merged[parent].update(experts)
+        return model, source_files, weights_by_shard, dense, stacks
+
+    model, source_files, weights_by_shard, dense, stacks = load_teacher()
     traces = _stage1_routes(plan, spec, base, output, fit, dict.fromkeys(layer for _, _, layer in stacks.values())) if stacks else {}
     packed = [(module, groups, partial(_stage1_route_at, traces[layer])) for module, groups, layer in stacks.values()]
     unrouted = _trace_unrouted(stacks, traces)
@@ -650,6 +837,7 @@ def stage1(spec, base, output, *, device="cuda"):
             request = stage1_space(weights, catalog[fmt], cuda=fit.device.type != "cpu",
                                    sigma_bytes=sigma, graph_bytes=0 if fixed_block else graph, gpu_unpack=gpu_unpack)
             (fixed_work if fixed_block else spaces)[i, fmt] = request
+    del weights
 
     if spaces:
         reserve_allocation(guard.check, "Stage 1 teacher capture", device_bytes=graph)
@@ -680,56 +868,83 @@ def stage1(spec, base, output, *, device="cuda"):
             spaces = {k: s._replace(score=s.score + extra) for k, s in spaces.items()}
             graph += extra
 
-    def teacher_windows(*, defer_logits=False):
+    def teacher_windows(*, defer_logits=False, rows=None):
         return _b2_windows(model, fit, dense, packed, spec["k_probes"], spec["seed_base"],
-                           graph_replay=graph_replay, defer_logits=defer_logits)
+                           graph_replay=graph_replay, defer_logits=defer_logits, rows=rows)
     waves = stage1_waves(spaces, guard, single=True) if spaces else []
-    result, seen = {}, None
-    replay = None
-    with ExitStack() as scope:
-        if spaces and (not waves or not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces)):
-            reserve_allocation(guard.check, "Stage 1 teacher capture", device_bytes=graph)
-            replay = _B2Replay(scope, {k: w for weights in weights_by_shard for k, w in weights.items()}, guard, fit.device)
-            progress(f"capture {len(fit)} sequences, backward graph={graph_replay}")
-            spill_seconds = 0.
-            for i, window in enumerate(teacher_windows(defer_logits=True), 1):
-                spilling = monotonic()
-                replay.write(window)
-                spill_seconds += monotonic() - spilling
-                del window
-                if i % 16 == 0:
-                    progress(f"captured {i}/{len(fit)}")
-            stored = sum(store.tensor_bytes for _, planes in replay.windows for store, _ in planes.values())
-            progress(f"capture complete, scratch={stored} bytes, write={spill_seconds:.3f}s")
-            model = modules = None
-            release_streamed_anchor_allocator_cache(fit.device)
-            spaces = replay_spaces
-            waves = stage1_waves(spaces, guard)
-        while waves:
-            if replay is not None and not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces):
-                remaining = {key: spaces[key] for wave in waves for key in wave}
-                waves = stage1_waves(remaining, guard)
-            wave = waves.pop(0)
-            reserve_stage1_wave(guard.check, wave, spaces)
-            renders = {}
-            formats_by_shard = defaultdict(list)
-            progress(f"decode {len(wave)} shard-format pairs")
-            for i, fmt in wave:
-                renders.update(decode(i, fmt))
-                formats_by_shard[i].append(fmt)
-            menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
-                     if block["module"] not in fixed for member in members}
-            progress("score wave")
-            scores, counts = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
-                                        spec["k_probes"], spec["seed_base"], unrouted, structures=member_structures,
-                                        windows=teacher_windows() if replay is None else replay)
-            require(seen is None or seen == counts, "gradient counts differ across Stage 1 waves")
-            seen = counts
-            result.update(scores)
-            progress("wave complete")
-            del renders
-            if waves:
+    replayed = bool(spaces) and (not waves or not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces))
+    tiers = stage1_spill_tiers(fit.device) if replayed else ()
+    # Sequence chunks bound the spill: B2 adds rows in order, so the FP64 sums carry across chunks unchanged.
+    rows, totals, seen, priced = range(len(fit)), {}, {}, defaultdict(dict)
+    while True:
+        with _B2Replay({k: w for weights in weights_by_shard for k, w in weights.items()}, guard, fit.device,
+                       tiers) if replayed else nullcontext() as replay:
+            if replayed:
+                if model is None:
+                    weights_by_shard = dense = stacks = packed = replay.weights = None
+                    identities[:] = [{} for _ in rosters]
+                    release_streamed_anchor_allocator_cache(fit.device)
+                    model, reloaded, weights_by_shard, dense, stacks = load_teacher(reload=True)
+                    require(reloaded == source_files, "teacher source changed between sequence chunks")
+                    packed = [(module, groups, partial(_stage1_route_at, traces[layer]))
+                              for module, groups, layer in stacks.values()]
+                    replay.weights = {k: w for weights in weights_by_shard for k, w in weights.items()}
+                reserve_allocation(guard.check, "Stage 1 teacher capture", device_bytes=graph)
+                progress(f"capture rows {rows.start}..{rows.stop - 1}, backward graph={graph_replay}")
+                spill_seconds, captured = 0., 0
+                windows = teacher_windows(defer_logits=True, rows=rows)
+                for window in windows:
+                    spilling = monotonic()
+                    replay.write(window)
+                    spill_seconds += monotonic() - spilling
+                    del window
+                    captured += 1
+                    if captured % 16 == 0:
+                        progress(f"captured {rows.start + captured}/{len(fit)}")
+                    if captured < len(rows) and not replay.room():
+                        break
+                windows.close()
+                replay.finish()
+                rows = rows[captured:]
+                stored = sum(size for _, size, _ in replay.windows)
+                progress(f"capture complete, rows={captured}, scratch={stored} bytes, write={spill_seconds:.3f}s")
+                model = None
                 release_streamed_anchor_allocator_cache(fit.device)
+                spaces = replay_spaces
+                waves = stage1_waves(spaces, guard)
+            counted = None
+            while waves:
+                if replay is not None and not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces):
+                    remaining = {key: spaces[key] for wave in waves for key in wave}
+                    waves = stage1_waves(remaining, guard)
+                wave = waves.pop(0)
+                reserve_stage1_wave(guard.check, wave, spaces)
+                renders = {}
+                formats_by_shard = defaultdict(list)
+                progress(f"decode {len(wave)} shard-format pairs")
+                for i, fmt in wave:
+                    renders.update(decode(i, fmt))
+                    formats_by_shard[i].append(fmt)
+                menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
+                         if block["module"] not in fixed for member in members}
+                progress("score wave")
+                counts = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
+                                    spec["k_probes"], spec["seed_base"], unrouted, structures=member_structures,
+                                    windows=teacher_windows() if replay is None else replay.replay(release=not waves),
+                                    totals=totals)
+                require(counted is None or counted == counts, "gradient counts differ across Stage 1 waves")
+                counted = counts
+                for member, menu in menus.items():
+                    priced[member].update(dict.fromkeys(menu))
+                progress("wave complete")
+                del renders
+                if waves or rows:
+                    release_streamed_anchor_allocator_cache(fit.device)
+            for name, count in (counted or {}).items():
+                seen[name] = seen.get(name, 0) + count
+        if not (replayed and rows):
+            break
+    result, seen = b2_scores(totals, seen, {m: list(menu) for m, menu in priced.items()}, unrouted)
     bundled = "shards" in spec
     refs = []
     trace_ref = spec.get("routing_traces")

@@ -2480,7 +2480,7 @@ def test_native_loader_scopes_unplanned_replica_on_failure(tmp_path, monkeypatch
                         lambda dev, *a, **kw: real_guard(dev, *a, cgroup_root=cgroup, membership=membership, **kw))
     monkeypatch.setenv("PRISMAQUANT_NGRAM_DIR", "/unplanned-replica")
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
-    monkeypatch.setattr(producer, "campaign_source", lambda *args: {"files":{}})
+    monkeypatch.setattr(producer, "campaign_source", lambda *args, receipt: {"files":{}})
     class LoadStopped(Exception):
         pass
     def observe(*args, **kwargs):
@@ -2610,11 +2610,9 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
 
 
 @pytest.mark.parametrize("head_is_logits", [False, True])
-def test_b2_replays_exact_output_head_draws_from_one_logit_row(tmp_path, monkeypatch, head_is_logits):
-    import tempfile
-    from prismaquant.pact_campaign_probe import _B2Replay, _b2_windows
+def test_b2_replays_exact_output_head_draws_from_one_logit_row(tmp_path, head_is_logits):
+    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay, _b2_windows, _window_layout
 
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(5919)
         head = torch.nn.Linear(3, 5, bias=False).requires_grad_(False)
@@ -2625,12 +2623,13 @@ def test_b2_replays_exact_output_head_draws_from_one_logit_row(tmp_path, monkeyp
 
     args = (teacher, ids, {"head": head}, [], 4, 7000)
     expected = list(_b2_windows(*args))
-    with ExitStack() as scope:
-        replay = _B2Replay(scope, {"head": head.weight}, SimpleNamespace(check=lambda *a, **kw: True), "cpu")
+    guard = SimpleNamespace(check=lambda *a, **kw: True)
+    with _B2Replay({"head": head.weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0)]) as replay:
+        stored = 0
         for window in _b2_windows(*args, defer_logits=True):
+            stored += sum(t.nbytes for t in _window_layout(window)[1])
             replay.write(window)
-        size = sum(store.tensor_bytes for _, planes in replay.windows for store, _ in planes.values())
-        assert size == ids.numel() * (3 + (5 if head_is_logits else 4 * 5)) * 4
+        assert stored == ids.numel() * (3 + (5 if head_is_logits else 4 * 5)) * 4
         for [(names, x, _, g)], [(_, original_x, _, original_g)] in zip(replay, expected, strict=True):
             assert names == ("head",) and torch.equal(x, original_x) and torch.equal(g, original_g)
 
@@ -4125,6 +4124,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
     monkeypatch.setattr(probe, "native_teacher", teacher)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
     monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
+    monkeypatch.setattr(probe, "stage1_spill_tiers", lambda device: [probe.SpillTier(str(tmp_path), reserve=0)])
     return SimpleNamespace(spec=spec, parts=parts, guard=guard, teacher=teacher, snapshot=snapshot,
                            forwards=forwards, stage=probe.stage1, model=model)
 
@@ -4867,14 +4867,10 @@ def test_multiprobe_b2_scoring_stays_within_wave_tile_budget():
     assert torch.allclose(tiny_scored["fmt"], tiny_expected, rtol=1e-4, atol=1e-4)
 
 
-def test_b2_replay_write_copies_noncontiguous_taps_without_extra_allocation(tmp_path, monkeypatch):
-    from contextlib import ExitStack
+def test_b2_replay_write_copies_noncontiguous_taps_without_extra_allocation(tmp_path):
     from torch.utils._python_dispatch import TorchDispatchMode
-    from prismaquant.pact_campaign_probe import _B2Replay
-    from prismaquant.perturbed_x_cache import ExactCotangentScratch
+    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
 
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr("tempfile.tempdir", None)
     gen = torch.Generator().manual_seed(5919)
     base_x = torch.randn(1, 256, 512, generator=gen, dtype=torch.bfloat16)
     strided_x = base_x.transpose(1, 2)
@@ -4883,34 +4879,326 @@ def test_b2_replay_write_copies_noncontiguous_taps_without_extra_allocation(tmp_
     weight = torch.randn(256, 256, generator=gen, dtype=torch.bfloat16)
     reserved = []
     guard = SimpleNamespace(check=lambda label, *, reserve_bytes=0, **kw: reserved.append((label, reserve_bytes)) or True)
-    recording = False
     allocs = []
-    orig_aligned = ExactCotangentScratch.aligned_buffer
-
-    def wrapped_aligned(self, key):
-        nonlocal recording
-        buf = orig_aligned(self, key)
-        recording = True
-        return buf
-
-    monkeypatch.setattr(ExactCotangentScratch, "aligned_buffer", wrapped_aligned)
 
     class TrackAlloc(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
             out = func(*args, **(kwargs or {}))
-            if recording and isinstance(out, torch.Tensor) and func in (
+            if isinstance(out, torch.Tensor) and out.dim() and func in (
                 torch.ops.aten.empty.memory_format, torch.ops.aten.cat.default,
                 torch.ops.aten.clone.default, torch.ops.aten.contiguous.default,
             ):
                 allocs.append((str(func), out.numel() * out.element_size()))
             return out
 
-    with ExitStack() as scope:
-        replay = _B2Replay(scope, {"head": weight}, guard, "cpu")
+    size = strided_x.nbytes + grad.nbytes
+    with _B2Replay({"head": weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0)]) as replay:
         with TrackAlloc():
             replay.write([(["head"], strided_x, (weight,), grad)])
-        assert recording and allocs == []
-        assert reserved == [("Stage 1 tap spill", 2 * (strided_x.nbytes + grad.nbytes))]
+            replay.finish()
+        # Only the two ring slabs: no device pack buffer and no compaction of the strided tap.
+        assert allocs == [("aten.empty.memory_format", size + 4096)] * 2
+        assert reserved == [("Stage 1 tap spill", 2 * (size + 4096))]
         (names, rx, rweights, rg), = next(iter(replay))
         assert names == ["head"] and torch.equal(rx, strided_x) and torch.equal(rg, grad)
         assert rweights == (weight,)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_stage1_sequence_chunks_keep_every_document_bit_exact(tmp_path, monkeypatch, stage1_bundle, split):
+    from prismaquant import pact_campaign_probe as probe
+    from prismaquant import pact_campaign_workspace as workspace
+
+    run = stage1_bundle
+    spec = run.spec | {"shards": run.parts}
+    plan, waves = workspace.stage1_waves, []
+    def planned(*a, single=False):
+        # The teacher does not fit beside the renders: capture, release it, then score from the spill.
+        # ``split`` scores one shard-format pair per wave, so each chunk replays its spill many times.
+        found = [] if single else [[key] for wave in plan(*a) for key in wave] if split else plan(*a)
+        waves.append(len(found))
+        return found
+    monkeypatch.setattr(workspace, "stage1_waves", planned)
+
+    def documents(name):
+        out = tmp_path / name
+        out.mkdir()
+        run.stage(spec, tmp_path, out, device="cpu")
+        return {p.relative_to(out): p.read_bytes() for p in out.rglob("*.json")}
+
+    run.forwards.clear()  # The fixture's route capture ran each row once.
+    whole = documents("whole")
+    assert run.teacher.call_count == 1 and run.forwards == [(0, 1, 0), (2, 4, 6)]
+    assert max(waves) > 1 or not split
+    run.forwards.clear()
+    rooms = []
+    monkeypatch.setattr(probe._B2Replay, "room", lambda self: rooms.append(len(self.windows)) or False)
+    assert documents("chunked") == whole
+    # One row per chunk: each row is captured once, the teacher reloads for the second chunk,
+    # and the FP64 sums carry across chunks in row order.
+    assert rooms == [1] and run.teacher.call_count == 3 and run.forwards == [(0, 1, 0), (2, 4, 6)]
+    # The reload identifies the source again; only the first load writes the job's receipt.
+    assert [call.kwargs["reload"] for call in run.teacher.call_args_list[1:]] == [False, True]
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("pq-cotangent-")]
+    if split:
+        return
+    # A reload that reads another source refuses before anything is published.
+    model, profile, files = run.teacher.return_value
+    run.teacher.side_effect = [run.teacher.return_value, (model, profile, dict(files, teacher="b" * 64))]
+    with pytest.raises(ValueError, match="teacher source changed between sequence chunks"):
+        documents("mutated")
+    assert not list((tmp_path / "mutated").rglob("*.json"))
+
+
+def test_campaign_source_reload_binds_again_without_a_second_receipt(tmp_path, monkeypatch, put):
+    import tessera.serving_parts
+    import tessera.source_digest_cache
+    from prismaquant.pact_campaign_wire import campaign_source
+
+    plan = dict(model=str(tmp_path), config_sha256="c" * 64, index_sha256="i" * 64)
+    files = {"model.safetensors": "a" * 64}
+    spec = dict(source_digest_cache=str(tmp_path / "digests"), source_files=put("files.json", files))
+    identity = dict(files=files, config_sha256=plan["config_sha256"],
+                    auxiliary_sha256={"model.safetensors.index.json": plan["index_sha256"]})
+    seen = Mock(side_effect=lambda *a, **kw: identity)
+    monkeypatch.setattr(tessera.serving_parts, "source_identity", seen)
+    monkeypatch.setattr(tessera.source_digest_cache, "SourceDigestCache",
+                        lambda *a, **kw: SimpleNamespace(receipt=lambda: {"hits": 1}))
+    out = tmp_path / "out"
+    assert campaign_source(plan, spec, tmp_path, out) == identity
+    assert campaign_source(plan, spec, tmp_path, out, receipt=False) == identity
+    assert seen.call_count == 2 and [p.name for p in out.iterdir()] == ["source_digest_receipt.json"]
+    # A tensor changed after the first load changes the identity, and the reload refuses.
+    identity = dict(identity, files={"model.safetensors": "b" * 64})
+    with pytest.raises(ValueError, match="original body source identity differs"):
+        campaign_source(plan, spec, tmp_path, out, receipt=False)
+
+
+def test_b2_replay_teardown_drains_every_write_before_closing(tmp_path, monkeypatch):
+    import threading
+    from prismaquant import perturbed_x_cache
+    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
+
+    gen = torch.Generator().manual_seed(5774)
+    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
+    window = [(("w",), torch.randn(1, 3, 8, generator=gen), (weight,), torch.randn(2, 3, 4, generator=gen))]
+    gates, wrote = [threading.Event(), threading.Event()], {}
+    def setitem(store, key, tensor):
+        i = [entry[2] for entry in replay.windows].index(store)
+        assert gates[i].wait(30)
+        if i == 0:
+            raise OSError("first write failed")
+        wrote[i] = store._file is not None  # The second write still owns an open file.
+    monkeypatch.setattr(perturbed_x_cache.ExactCotangentScratch, "__setitem__", setitem)
+    replay = _B2Replay({"w": weight}, SimpleNamespace(check=lambda *a, **kw: True), "cpu",
+                       [SpillTier(str(tmp_path), reserve=0)])
+    replay.write(window)
+    replay.write(window)
+    failures = []
+    def close():
+        try:
+            replay.close()
+        except OSError as error:
+            failures.append(error)
+    closing = threading.Thread(target=close)
+    closing.start()
+    gates[0].set()
+    closing.join(0.2)
+    assert closing.is_alive() and all(store._file is not None for _, _, store in replay.windows)
+    gates[1].set()
+    closing.join(30)
+    assert not closing.is_alive() and wrote == {1: True} and [str(e) for e in failures] == ["first write failed"]
+    assert not replay.windows
+
+
+def test_b2_replay_teardown_joins_the_read_ahead_before_closing(tmp_path, monkeypatch):
+    import threading
+    from prismaquant import perturbed_x_cache
+    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
+
+    gen = torch.Generator().manual_seed(5774)
+    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
+    windows = [[(("w",), torch.randn(1, 3, 8, generator=gen), (weight,), torch.randn(2, 3, 4, generator=gen))]
+               for _ in range(3)]
+    guard = SimpleNamespace(check=lambda *a, **kw: True)
+    replay = _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0)])
+    for window in windows:
+        replay.write(window)
+    replay.finish()
+    entered, gate, reads = threading.Event(), threading.Event(), []
+    real = perturbed_x_cache.ExactCotangentScratch.read_into
+    def read_into(store, *a, **kw):
+        reads.append(store)
+        if len(reads) == 2:  # The read ahead of the second window waits inside the worker.
+            entered.set()
+            assert gate.wait(30)
+        return real(store, *a, **kw)
+    monkeypatch.setattr(perturbed_x_cache.ExactCotangentScratch, "read_into", read_into)
+    monkeypatch.setattr(_B2Replay, "_unpack", Mock(side_effect=RuntimeError("scoring failed")))
+    with pytest.raises(RuntimeError, match="scoring failed"):
+        next(replay.replay())
+    assert entered.wait(30)
+    closing = threading.Thread(target=replay.close)
+    closing.start()
+    closing.join(0.2)
+    assert closing.is_alive()  # Teardown waits for the worker instead of closing its file.
+    gate.set()
+    closing.join(30)
+    assert not closing.is_alive() and replay._ahead is None and not replay.windows
+    assert all(store._file is None for store in reads)
+
+
+
+def test_b2_replay_tiers_overflow_release_and_surface_writer_failures(tmp_path, monkeypatch):
+    from prismaquant import perturbed_x_cache
+    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
+
+    gen = torch.Generator().manual_seed(5774)
+    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
+    windows = [[(("w",), torch.randn(1, 3, 8, generator=gen, dtype=torch.bfloat16), (weight,),
+                 torch.randn(2, 3, 4, generator=gen, dtype=torch.bfloat16))] for _ in range(3)]
+    guard = SimpleNamespace(check=lambda *a, **kw: True, reservation_probe=lambda: (lambda *a, **kw: True))
+    first, second = tmp_path / "nvme0", tmp_path / "nvme1"
+    first.mkdir(), second.mkdir()
+    stores = []
+    real = perturbed_x_cache.ExactCotangentScratch
+    def scratch(records, *, directory, **kw):
+        stores.append((Path(directory).name, real(records, directory=directory, **kw)))
+        return stores[-1][1]
+    monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch", scratch)
+    tiers = [SpillTier(str(first), max_bytes=4096, reserve=0), SpillTier(str(second), max_bytes=12288, reserve=0)]
+    with _B2Replay({"w": weight}, guard, "cpu", tiers) as replay:
+        for i, window in enumerate(windows):
+            replay.write(window)
+            assert replay.room() == (i < 2)  # Room means two more windows of the largest size.
+        assert [name for name, _ in stores] == ["nvme0", "nvme1", "nvme1"]
+        for _ in range(2):  # Every wave of a chunk replays the same bytes.
+            for got, want in zip(replay, windows, strict=True):
+                assert all(torch.equal(a, b) for a, b in zip(got[0][1::2], want[0][1::2], strict=True))
+        list(replay.replay(release=True))
+        assert all(store._file is None for _, store in stores)
+    with pytest.raises(ValueError, match="no spill tier holds"):
+        _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(first), max_bytes=1, reserve=0)]).write(windows[0])
+
+    # A failed background write surfaces at the next settle point, and close leaves no file open.
+    monkeypatch.setattr(real, "__setitem__", lambda *a: (_ for _ in ()).throw(OSError("disk gone")))
+    stores.clear()
+    replay = _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(first), reserve=0)])
+    replay.write(windows[0])
+    with pytest.raises(OSError, match="disk gone"):
+        replay.finish()
+    replay.close()
+    assert stores and all(store._file is None for _, store in stores)
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_b2_replay_writes_direct_or_synced_buffered_pages(tmp_path, monkeypatch, direct):
+    from prismaquant import perturbed_x_cache
+    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
+
+    if not direct:  # A file system without O_DIRECT keeps synced, dropped pages.
+        monkeypatch.setattr(perturbed_x_cache, "_direct_io_alignment", Mock(side_effect=OSError(22, "EINVAL")))
+    synced = Mock(wraps=os.fdatasync)
+    dropped = Mock(wraps=os.posix_fadvise)
+    monkeypatch.setattr(os, "fdatasync", synced)
+    monkeypatch.setattr(os, "posix_fadvise", dropped)
+    gen = torch.Generator().manual_seed(5774)
+    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
+    window = [(("w",), torch.randn(1, 5, 8, generator=gen), (weight,), torch.randn(3, 5, 4, generator=gen))]
+    guard = SimpleNamespace(check=lambda *a, **kw: True)
+    with _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0)]) as replay:
+        replay.write(window)
+        replay.finish()
+        (_, _, store), = replay.windows
+        assert direct or store._direct is None
+        (_, x, _, g), = next(iter(replay))
+        assert torch.equal(x, window[0][1]) and torch.equal(g, window[0][3])
+    if not direct:
+        assert synced.call_count >= 2 and dropped.call_count >= 2
+
+
+@pytest.mark.parametrize("unified", [True, False])
+def test_stage1_spill_tiers_follow_memory_topology_and_declared_roots(tmp_path, monkeypatch, unified):
+    import tempfile
+    from prismaquant import memory_management as memory
+    from prismaquant.pact_campaign_probe import SpillTier, stage1_spill_tiers
+
+    monkeypatch.setattr(memory, "_use_host_available_for_uma", lambda device=None: unified)
+    monkeypatch.setattr(memory, "_host_memory_info", lambda: (40 << 30, 64 << 30))
+    monkeypatch.delenv("PRISMAQUANT_SPILL_ROOTS", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    host = [] if unified else [SpillTier(None, 20 << 30)]
+    assert stage1_spill_tiers("cuda") == host + [SpillTier(str(tmp_path))]
+    assert stage1_spill_tiers("cpu") == [SpillTier(str(tmp_path))]
+    fast, slow = tmp_path / "nvme0", tmp_path / "nvme1"
+    monkeypatch.setenv("PRISMAQUANT_SPILL_ROOTS", os.pathsep.join([str(fast), str(slow)]))
+    assert stage1_spill_tiers("cuda") == host + [SpillTier(str(fast)), SpillTier(str(slow))]
+
+
+def test_b2_replay_keeps_host_tier_windows_in_pinned_memory_without_files(tmp_path):
+    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
+
+    gen = torch.Generator().manual_seed(5774)
+    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
+    windows = [[(("w",), torch.randn(1, 3, 8, generator=gen), (weight,), torch.randn(2, 3, 4, generator=gen))]
+               for _ in range(2)]
+    admitted = []
+    guard = SimpleNamespace(check=lambda *a, **kw: True,
+                            reservation_probe=lambda: (lambda label, **kw: admitted.append(label) or True))
+    tiers = [SpillTier(None, max_bytes=4096), SpillTier(str(tmp_path), reserve=0)]
+    with _B2Replay({"w": weight}, guard, "cpu", tiers) as replay:
+        for window in windows:
+            replay.write(window)
+        # Host memory holds the first window; the directory takes the overflow.
+        assert isinstance(replay.windows[0][2], tuple) and not isinstance(replay.windows[1][2], tuple)
+        assert admitted == ["Stage 1 host spill"]
+        for got, want in zip(replay, windows, strict=True):
+            assert torch.equal(got[0][1], want[0][1]) and torch.equal(got[0][3], want[0][3])
+
+
+@pytest.mark.parametrize("read_ahead", [256 << 20, 1])
+def test_scored_wires_reads_ahead_and_refuses_tampered_or_foreign_wires(tmp_path, monkeypatch, read_ahead):
+    import tessera.tensor_digest
+    from prismaquant import pact_campaign_wire as wire
+    from prismaquant.digests import bytes_sha256hex
+
+    # A wire larger than the look-ahead (the Qwen4 head's 636 MB BF16 wire) is read when the decode asks.
+    monkeypatch.setattr(wire, "STAGE1_WIRE_READ_AHEAD", read_ahead)
+
+    monkeypatch.setattr(tessera.tensor_digest, "tensor_identity", lambda t: f"id-{t.shape[0]}-{t.float().sum().item()}")
+    monkeypatch.setattr(wire, "_decode_role", lambda raw, weight, recipe: torch.frombuffer(
+        bytearray(raw), dtype=torch.bfloat16).view(weight.shape).clone())
+    weights = {"a": torch.arange(8, dtype=torch.bfloat16).view(2, 4), "b": torch.ones(4, 4, dtype=torch.bfloat16)}
+    catalog = {}
+    for fmt, scale in (("f1", 2), ("f2", 3)):
+        rendered = {name: w * scale for name, w in weights.items()}
+        records = {}
+        for name, w in weights.items():
+            parts = [rendered[name]] if name == "a" else list(rendered[name].split(2))
+            roles = []
+            for k, part in enumerate(parts):
+                raw = part.contiguous().view(torch.uint8).numpy().tobytes()
+                (tmp_path / f"{fmt}-{name}-{k}").write_bytes(raw)
+                source = w if len(parts) == 1 else w.narrow(0, 2 * k, 2)
+                identity = dict(source=tessera.tensor_digest.tensor_identity(source), recipe={})
+                if len(parts) > 1:
+                    identity["dense_slice"] = dict(source_rows=2, row_offset=2 * k, padding_rows=0, tensor="b.weight")
+                digest = bytes_sha256hex(raw)
+                roles.append(dict(file=f"{fmt}-{name}-{k}", blob_sha256=digest, source_wire_sha256=digest,
+                                  blob_bytes=len(raw), identity=identity))
+            records[name] = roles[0] if len(roles) == 1 else roles
+        catalog[fmt] = records
+    keys = {"a": "a.weight", "b": "b.weight"}
+    renders, cells = wire.scored_wires(weights, ["f1", "f2"], tmp_path, deepcopy(catalog), keys, {})
+    for fmt, scale in (("f1", 2), ("f2", 3)):
+        for name, w in weights.items():
+            assert torch.equal(renders[name, fmt], w * scale)
+            digests = [r["blob_sha256"] for r in wire.wire_roles(catalog[fmt][name])]
+            assert cells[name][fmt] == dict(shape=list(w.shape), wire_sha256=role_digest(digests))
+    foreign = deepcopy(catalog)
+    foreign["f2"]["b"][1]["identity"]["source"] = "id-of-another-tensor"
+    with pytest.raises(ValueError, match="wire differs from native source"):
+        wire.scored_wires(weights, ["f2"], tmp_path, foreign, keys, {})
+    (tmp_path / "f2-b-1").write_bytes(b"\0" * catalog["f2"]["b"][1]["blob_bytes"])
+    with pytest.raises(RuntimeError, match="checksum changed"):
+        wire.scored_wires(weights, ["f2"], tmp_path, deepcopy(catalog), keys, {})
