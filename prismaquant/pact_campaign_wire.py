@@ -6,7 +6,7 @@ from itertools import batched, groupby
 from pathlib import Path
 
 from .activation_operators import grid_activation_contract, requires_input_global_scale
-from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
+from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE
 from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
 from .pact_campaign_plan import output_head_tensor, producer_blocks
@@ -350,21 +350,25 @@ def _decode_role(raw, weight, recipe):
     return result
 
 
+#: Wire bytes read and hashed ahead of the serial GPU decode (one file is always admitted).
+STAGE1_WIRE_READ_AHEAD = 256 << 20
+
+
 def scored_wires(weights, formats, root, catalog, source_keys, identities):
+    """Decode each pinned wire in order while the IO engine reads and hashes the next ones."""
     import torch
     from tessera.tensor_digest import tensor_identity
-    renders, cells = {}, defaultdict(dict)
+    from .io_engine import FixedBudget, ReadEntry, read_stream
+    roles = []
     for name, weight in weights.items():
         if name not in identities:
             identities[name] = tensor_identity(weight)
-        original = identities[name]
         for fmt in formats:
             parts = wire_roles(catalog[fmt][name])
-            decoded, digests = [], []
             offset = 0
             for record in parts:
                 identity = record["identity"]
-                role_weight, actual = weight, original
+                role_weight, actual = weight, identities[name]
                 if len(parts) > 1:
                     section = identity["dense_slice"]
                     count = section["source_rows"]
@@ -377,16 +381,30 @@ def scored_wires(weights, formats, root, catalog, source_keys, identities):
                         identities[section_key] = tensor_identity(role_weight)
                     actual = identities[section_key]
                     offset += count
-                path = root / record["file"]
-                raw = path.read_bytes()
-                digest = bytes_sha256hex(raw)
-                require(identity["source"] == actual and digest == record["source_wire_sha256"] == record["blob_sha256"]
-                        and len(raw) == record["blob_bytes"], f"wire differs from native source or cache for {name}")
-                decoded.append(_decode_role(raw, role_weight, identity.get("recipe", {})))
-                del raw
-                digests.append(digest)
-                record.update(file=str(path), rel_path=str(path))
+                require(identity["source"] == actual and record["source_wire_sha256"] == record["blob_sha256"],
+                        f"wire differs from native source or cache for {name}")
+                roles.append((name, fmt, len(parts), record, role_weight))
             require(len(parts) == 1 or offset == weight.shape[0], f"incomplete wire slices for {name}")
-            renders[name, fmt] = decoded[0] if len(parts) == 1 else torch.cat(decoded)
-            cells[name][fmt] = dict(shape=list(weight.shape), wire_sha256=role_digest(digests))
+    entries = [ReadEntry(key=(name, fmt, i), path=str(root / record["file"]), size=record["blob_bytes"],
+                         limit=record["blob_bytes"], held_bytes=record["blob_bytes"],
+                         expected_sha256=record["blob_sha256"], group=i,
+                         decoder=lambda raw, receipt, staged: ((bytes(raw), receipt["sha256"]), None))
+               for i, (name, fmt, _, record, _) in enumerate(roles)]
+    renders, cells, decoded, digests = {}, defaultdict(dict), [], []
+    budget = FixedBudget(buffer_bytes=STAGE1_WIRE_READ_AHEAD, headroom=STAGE1_WIRE_READ_AHEAD)
+    with read_stream(entries, budget=budget) as stream:
+        for i, (name, fmt, count, record, role_weight) in enumerate(roles):
+            (delivered,) = stream.take(i)
+            raw, digest = delivered.value
+            require(len(raw) == record["blob_bytes"], f"wire differs from native source or cache for {name}")
+            decoded.append(_decode_role(raw, role_weight, record["identity"].get("recipe", {})))
+            del raw, delivered
+            stream.release()
+            digests.append(digest)
+            path = str(root / record["file"])
+            record.update(file=path, rel_path=path)
+            if len(decoded) == count:
+                renders[name, fmt] = decoded[0] if count == 1 else torch.cat(decoded)
+                cells[name][fmt] = dict(shape=list(weights[name].shape), wire_sha256=role_digest(digests))
+                decoded, digests = [], []
     return renders, cells
