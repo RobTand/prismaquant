@@ -6,4 +6,4 @@ the environment is still loaded and checked.
 """
 from prismaquant import io_rs
 
-io_rs._pinned = lambda: None
+io_rs._io_rs_pinned = lambda: None

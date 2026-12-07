@@ -124,7 +124,7 @@ def _io_rs_load(path: str, pin: str) -> ctypes.CDLL:
     return lib  # the memfd stays open: the loader caches its name
 
 
-def _pinned() -> tuple[str, str] | None:
+def _io_rs_pinned() -> tuple[str, str] | None:
     """This architecture's pinned library, or ``None`` where its file does not exist (read once)."""
     with _lock:
         if "pinned" not in _cache:
@@ -137,7 +137,7 @@ def library() -> ctypes.CDLL | None:
     """The verified library, or ``None`` where neither the environment nor :data:`PINS` names one."""
     path, pin = os.environ.get(LIB_ENV), os.environ.get(SHA_ENV)
     if path is None and pin is None:
-        pinned = _pinned()
+        pinned = _io_rs_pinned()
         if pinned is None:
             return None
         path, pin = pinned
