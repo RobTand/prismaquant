@@ -5404,6 +5404,10 @@ pq_py_library(
     srcs = [
         "prismaquant/rust_env.py",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
 )
 
 pq_py_library(

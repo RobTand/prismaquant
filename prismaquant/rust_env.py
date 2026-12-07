@@ -6,40 +6,25 @@ call :func:`load_rust_env` or :func:`format_shell_exports` against a published
 bridge receives its exact artifact path, SHA-256 pin, and engine mode without
 duplicating paths or hashes in shell scripts.
 
-Imports only the Python standard library so it remains a leaf of the import
-graph.
+Imports only the Python standard library and ``prismaquant.digests`` (itself
+stdlib-only) so it remains a leaf of the import graph.
 """
 from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable, Mapping
-import hashlib
 import json
 from pathlib import Path
 import shlex
 import sys
+
+from .digests import file_sha256hex, is_sha256hex
 
 MANIFEST_SCHEMA = "prismaquant.rust_bins_manifest.v1"
 
 
 class RustEnvError(ValueError):
     """Raised when a Rust binary manifest or its referenced artifacts fail validation."""
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _is_sha256_hex(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(ch in "0123456789abcdef" for ch in value)
-    )
 
 
 def load_rust_env(
@@ -94,7 +79,7 @@ def load_rust_env(
             raise RustEnvError(f"crate {name!r} path must be an absolute string")
         if not isinstance(path_env, str) or not path_env:
             raise RustEnvError(f"crate {name!r} missing path_env")
-        if not _is_sha256_hex(sha256):
+        if not is_sha256hex(sha256):
             raise RustEnvError(f"crate {name!r} has invalid lowercase sha256")
 
         art_path = Path(art_path_raw)
@@ -102,7 +87,7 @@ def load_rust_env(
             if not art_path.is_file():
                 raise RustEnvError(f"crate {name!r} artifact is not a regular file: {art_path}")
         if verify_sha256:
-            actual = _sha256_file(art_path)
+            actual = file_sha256hex(art_path)
             if actual != sha256:
                 raise RustEnvError(
                     f"crate {name!r} sha256 mismatch for {art_path}: expected {sha256}, got {actual}"
