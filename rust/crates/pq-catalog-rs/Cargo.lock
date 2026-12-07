@@ -168,6 +168,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "hex",
+ "libc",
  "rayon",
  "serde",
  "serde_json",
