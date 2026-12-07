@@ -745,7 +745,8 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        flock(&contender, FlockOperation::NonBlockingLockExclusive)?;
+        // A child that another test thread forks keeps the lock until it execs; wait for that.
+        flock(&contender, FlockOperation::LockExclusive)?;
         assert_eq!(fs::read_to_string(first)?, "someone's edit");
         let backup = fs::read_dir(root)?
             .collect::<std::io::Result<Vec<_>>>()?
