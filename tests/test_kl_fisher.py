@@ -2,7 +2,7 @@ import torch
 import pytest
 import torch.nn.functional as F
 
-from prismaquant.kl_fisher import fisher_probe_scalar, fisher_quadratic_form
+from prismaquant.kl_fisher import fisher_probe_logit_gradients, fisher_probe_scalar, fisher_quadratic_form
 
 
 def _forward_kl(teacher_logits, student_logits, *, temperature=1.0, token_scope="last"):
@@ -203,3 +203,26 @@ def test_causal_probe_refuses_a_single_token_without_changing_logits():
         fisher_probe_scalar(logits, seed=7, token_scope="causal")
     assert torch.equal(logits.detach(), before)
     assert logits.grad is None
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("scope", ["all", "last", "causal"])
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+@pytest.mark.parametrize("distribution", ["gaussian", "rademacher"])
+@pytest.mark.parametrize("row_offset", [None, 3])
+def test_closed_form_logit_gradient_is_bit_identical_to_autograd(dtype, scope, temperature, distribution, row_offset):
+    logits = (torch.randn(2, 5, 37, generator=torch.Generator().manual_seed(5925)) * 4).to(dtype)
+    leaf = logits.requires_grad_(True)
+    sampling = dict(token_scope=scope, temperature=temperature, distribution=distribution)
+    if row_offset is not None:
+        sampling.update(global_row_offset=row_offset, token_count_override=64)
+    seeds, bits = [7000, 7001, 7002], torch.int16 if dtype == torch.bfloat16 else torch.int32
+    closed = []
+    # Autograd runs between yields, so a leaked no_grad would fail here.
+    for seed, gradient in zip(seeds, fisher_probe_logit_gradients(leaf, seeds=seeds, **sampling), strict=True):
+        closed.append(gradient)
+        expected, = torch.autograd.grad(fisher_probe_scalar(leaf, seed=seed, **sampling), leaf)
+        assert not gradient.requires_grad and gradient.dtype == dtype
+        assert torch.equal(gradient.view(bits), expected.view(bits))
+    assert len({g.untyped_storage().data_ptr() for g in closed}) == len(seeds)
+    assert leaf.grad is None

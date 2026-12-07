@@ -2603,7 +2603,8 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     g = torch.randn(4, 11, generator=generator).bfloat16()
     def teacher(input_ids, **_):
         return SimpleNamespace(logits=proj(x[input_ids]))
-    monkeypatch.setattr("prismaquant.kl_fisher.fisher_probe_scalar", lambda out, **kw: (out * g).sum())
+    monkeypatch.setattr("prismaquant.kl_fisher.fisher_probe_logit_gradients",
+                        lambda logits, *, seeds, **kw: (g.reshape(logits.shape).clone() for _ in seeds))
     maxima = {"p": 1.5}
     qdq = perturbed_x_cache._activation_qdq
     reference = {}
@@ -2666,9 +2667,30 @@ def test_b2_replay_owns_its_logit_seed(monkeypatch):
     monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
     logits = torch.tensor([2., 3.], requires_grad=True)
     expected = torch.tensor([[1., -1.], [3., 2.], [-2., 4.]])
-    draws = ((logits * row).sum() for row in expected)
-    observed = [g for g, in _b2_pullbacks(logits, [logits], draws, 3, object(), ["head"])]
+    seeds = (row.clone() for row in expected)
+    observed = [g for g, in _b2_pullbacks(logits, [logits], seeds, 3, object(), ["head"])]
     assert torch.equal(torch.stack(observed), expected)
+
+
+def test_b2_logit_cotangents_equal_autograd_of_each_probe_scalar():
+    from prismaquant.kl_fisher import fisher_probe_scalar
+    from prismaquant.pact_campaign_probe import _b2_windows
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5925)
+        head = torch.nn.Linear(3, 5, bias=False).requires_grad_(False)
+    ids = torch.tensor([[0, 1], [2, 0]])
+    def teacher(input_ids, **_):
+        return SimpleNamespace(logits=head(torch.nn.functional.one_hot(input_ids, 3).float()))
+
+    windows = list(_b2_windows(teacher, ids, {"head": head}, [], 4, 7000))
+    for row, [(names, x, _, g)] in enumerate(windows):
+        logits = head(x).requires_grad_()
+        expected = torch.stack([torch.autograd.grad(fisher_probe_scalar(
+            logits, seed=seed, token_scope="all", distribution="rademacher", global_row_offset=row,
+            token_count_override=ids.numel()), logits)[0] for seed in range(7000, 7004)])
+        # The head's pullback is the identity, so a shared seed buffer would repeat one probe.
+        assert names == ("head",) and torch.equal(g, expected.squeeze(1)) and not torch.equal(g[0], g[1])
 
 
 def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):

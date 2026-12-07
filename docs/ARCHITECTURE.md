@@ -26489,6 +26489,7 @@ The bundle mounts the work directory and each safe shared external wire director
 Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
 It writes results under `work_dir/b2-bundles`.
 The worker loads the teacher once. It computes the native taps once per fit sequence and shares the Fisher distribution across probes.
+It builds each probe's logit cotangent in closed form, bit for bit the autograd gradient of `fisher_probe_scalar`, and starts the backward at the logits.
 For Qwen4 MoE decoder layers on CUDA with at least eight probes, the worker reserves space for a backward graph.
 When it fits, the first probe warms the native backward kernels. The remaining probes replay them on the same sequence and stream.
 Each forward pass checks the native route IDs and weights against its fit row.
