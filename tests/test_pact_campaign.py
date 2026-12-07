@@ -2480,7 +2480,7 @@ def test_native_loader_scopes_unplanned_replica_on_failure(tmp_path, monkeypatch
                         lambda dev, *a, **kw: real_guard(dev, *a, cgroup_root=cgroup, membership=membership, **kw))
     monkeypatch.setenv("PRISMAQUANT_NGRAM_DIR", "/unplanned-replica")
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
-    monkeypatch.setattr(producer, "campaign_source", lambda *args: {"files":{}})
+    monkeypatch.setattr(producer, "campaign_source", lambda *args, receipt: {"files":{}})
     class LoadStopped(Exception):
         pass
     def observe(*args, **kwargs):
