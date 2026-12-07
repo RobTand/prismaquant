@@ -20,7 +20,7 @@ BM, BN, BK = 64, 64, 32
 @triton.jit
 def _grouped_kernel(a, b, c, tile_group, tile_row, tile_end, N,
                     sam, sak, sbe, sbk, sbn, scm, scn,
-                    K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+                    K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PRECISION: tl.constexpr):
     t = tl.program_id(0)
     g = tl.load(tile_group + t)
     row0 = tl.load(tile_row + t)
@@ -37,7 +37,7 @@ def _grouped_kernel(a, b, c, tile_group, tile_row, tile_end, N,
         x = tl.load(a + rows[:, None] * sam + k[None, :] * sak, mask=row_ok[:, None] & (k[None, :] < K), other=0.0)
         w = tl.load(b + g * sbe + k[:, None] * sbk + cols[None, :] * sbn,
                     mask=(k[:, None] < K) & col_ok[None, :], other=0.0)
-        acc += tl.dot(x, w)
+        acc += tl.dot(x, w, input_precision=PRECISION)
     tl.store(c + rows[:, None] * scm + cols[None, :] * scn, acc.to(c.dtype.element_ty),
              mask=row_ok[:, None] & col_ok[None, :])
 
@@ -69,5 +69,7 @@ def grouped_mm(a, b, *, offs):
     group, row, end, capacity = _tiles(offs, a.shape[0])
     _grouped_kernel[(capacity, triton.cdiv(b.shape[2], BN))](
         a, b, c, group, row, end, b.shape[2], a.stride(0), a.stride(1), b.stride(0), b.stride(1), b.stride(2),
-        c.stride(0), c.stride(1), K=a.shape[1], BM=BM, BN=BN, BK=BK)
+        c.stride(0), c.stride(1), K=a.shape[1], BM=BM, BN=BN, BK=BK,
+        # FP32 operands keep FP32 products: Triton's default TF32 rounds them to 10 mantissa bits (GB10 f6zX2ZpUw9q).
+        PRECISION="ieee" if a.dtype == torch.float32 else "tf32")
     return c
