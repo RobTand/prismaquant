@@ -2,7 +2,7 @@ import os
 import struct
 import subprocess
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -2609,6 +2609,86 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     assert Counter(matmuls) == {3: 12, 2: 4}  # One W and three distinct A products per tile.
 
 
+@pytest.mark.parametrize("head_is_logits", [False, True])
+def test_b2_replays_exact_output_head_draws_from_one_logit_row(tmp_path, monkeypatch, head_is_logits):
+    import tempfile
+    from prismaquant.pact_campaign_probe import _B2Replay, _b2_windows
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5919)
+        head = torch.nn.Linear(3, 5, bias=False).requires_grad_(False)
+    ids = torch.tensor([[0, 1], [2, 0]])
+    def teacher(input_ids, **_):
+        logits = head(torch.nn.functional.one_hot(input_ids, 3).float())
+        return SimpleNamespace(logits=logits if head_is_logits else logits * 2)
+
+    args = (teacher, ids, {"head": head}, [], 4, 7000)
+    expected = list(_b2_windows(*args))
+    with ExitStack() as scope:
+        replay = _B2Replay(scope, {"head": head.weight}, SimpleNamespace(check=lambda *a, **kw: True), "cpu")
+        for window in _b2_windows(*args, defer_logits=True):
+            replay.write(window)
+        size = sum(store.tensor_bytes for _, planes in replay.windows for store, _ in planes.values())
+        assert size == ids.numel() * (3 + (5 if head_is_logits else 4 * 5)) * 4
+        for [(names, x, _, g)], [(_, original_x, _, original_g)] in zip(replay, expected, strict=True):
+            assert names == ("head",) and torch.equal(x, original_x) and torch.equal(g, original_g)
+
+
+def test_b2_replay_owns_its_logit_seed(monkeypatch):
+    from prismaquant.pact_campaign_probe import _b2_pullbacks
+
+    # The identity pullback has no kernels. Its native result aliases the seed.
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Mock)
+    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
+    logits = torch.tensor([2., 3.], requires_grad=True)
+    expected = torch.tensor([[1., -1.], [3., 2.], [-2., 4.]])
+    draws = ((logits * row).sum() for row in expected)
+    observed = [g for g, in _b2_pullbacks(logits, [logits], draws, 3, object(), ["head"])]
+    assert torch.equal(torch.stack(observed), expected)
+
+
+def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):
+    from prismaquant import perturbed_x_cache
+    from prismaquant.kl_fisher import fisher_probe_scalar
+    from tests.priced_model_screen import bind_priced_model_screen
+
+    bind_priced_model_screen()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5919)
+        dense = {n: torch.nn.Linear(16, 16, bias=False).requires_grad_(False) for n in ("a", "b", "c")}
+    ids = torch.tensor([[1, 2, 3]])
+    x = torch.nn.functional.one_hot(ids, 16).float() + torch.arange(16) / 11
+    dynamic = FP8 + "_R1024@e4m3_per_row_unfloored_t2"
+    formats, maxima = (dynamic, STATIC_NVFP4), {"a": 2., "b": 2., "c": 5.}
+    renders = {(n, f): mod.weight * 0.875 for n, mod in dense.items() for f in formats}
+    def teacher(**_):
+        return SimpleNamespace(logits=sum(mod(x) for mod in dense.values()))
+
+    from prismaquant.format_registry import get_format
+    qdq = perturbed_x_cache._activation_qdq
+    logits = teacher().logits.requires_grad_()
+    expected = {}
+    for n, mod in dense.items():
+        for fmt in formats:
+            spec = get_format(fmt)
+            dx = qdq(x, spec, maxima if spec.static_activation_contract else {}, n, fp32=True) - x
+            perturbation = x @ (renders[n, fmt] - mod.weight).T + dx @ renders[n, fmt].T
+            values = []
+            for seed in range(9, 12):
+                scalar = fisher_probe_scalar(logits, seed=seed, token_scope="all", distribution="rademacher",
+                                             global_row_offset=0, token_count_override=ids.numel())
+                grad, = torch.autograd.grad(scalar, logits)
+                values.append((grad * perturbation).sum().item())
+            expected[n, fmt] = sum(z * z for z in values) / 6
+    calls = Mock(wraps=qdq)
+    monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", calls)
+    scores, seen = measure_b2(teacher, ids, dense, None, None, renders, formats, maxima, 3, 9)
+    assert scores == pytest.approx(expected, rel=2e-5, abs=1e-12)
+    assert seen == dict.fromkeys(dense, 1)
+    assert [c.args[1].name for c in calls.call_args_list] == [dynamic, STATIC_NVFP4, STATIC_NVFP4]
+
+
 def test_b2_tiles_reduce_weight_and_activation_separately_in_fp32(monkeypatch):
     from prismaquant import pact_campaign_probe as probe, perturbed_x_cache
 
@@ -4105,8 +4185,8 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
 
 
-@pytest.mark.parametrize("retained", [False, True])
-def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bundle, retained):
+@pytest.mark.parametrize("pressure", ["capacity", "retired", "after-plan"])
+def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bundle, pressure):
     from prismaquant import memory_management as memory, pact_campaign_probe as probe
     from prismaquant import pact_campaign_wire as wire, pact_campaign_workspace as workspace
     from prismaquant.pact_campaign_jobs import join_stage1
@@ -4124,8 +4204,8 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         spaces.append(request)
         return request
 
-    def record_waves(*args):
-        result = plan(*args)
+    def record_waves(*args, **kwargs):
+        result = plan(*args, **kwargs)
         waves.append([len(wave) for wave in result])
         return result
 
@@ -4136,7 +4216,7 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         return result
 
     def release(device):
-        assert device.type == "cpu" and renders and all(r() is None for r in renders)
+        assert device.type == "cpu" and all(r() is None for r in renders)
         releases.append(len(renders))
         renders.clear()
 
@@ -4162,24 +4242,29 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
     releases.clear()
     run.forwards.clear()
     budget = max(s.renders + max(s.decode, s.score) for s in spaces)
-    if retained:
+    if pressure != "capacity":
         mib = 1 << 20
-        budget = 9 * mib
+        budget = (17 if pressure == "after-plan" else 9) * mib
         monkeypatch.setattr(workspace, "stage1_space", lambda *args, graph_bytes, **kw:
                             workspace.Stage1Space(mib, score=mib if graph_bytes else 0))
         # The first release retires the fixed wire. The second leaves 2 MiB of CUDA state.
-        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 2 * mib if len(releases) >= 2 else 0)
+        def reserved(_):
+            retired = 2 * mib if len(releases) >= 2 else 0
+            return retired + (8 * mib if pressure == "after-plan" and len(waves) >= 2 else 0)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", reserved)
     guard = run.guard(budget)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda _: guard)
     assert documents() == expected
     assert decoded == expected_decodes and set(decoded.values()) == {1}
     assert guard.failure is None
-    if retained:
-        assert waves[1:] == [[8, 8], [4, 4]]
-        assert len(releases) == 3
+    if pressure != "capacity":
+        assert waves[1:] == [[16] if pressure == "after-plan" else [], [6, 5, 5]]
+        assert len(releases) == 4
     else:
-        assert len(waves) == 2 and len(releases) == len(waves[1]) >= 2
-    assert len(run.forwards) == 2 * len(releases)
+        assert waves[1] == [] and len(waves[2]) >= 2
+        assert len(releases) == 1 + len(waves[2])
+    assert releases[0] > 0 and releases[1] == 0 and all(count > 0 for count in releases[2:])
+    assert run.forwards == [(0, 1, 0), (2, 4, 6)]
 
 
 def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):
@@ -4732,3 +4817,100 @@ def test_wire_chunks_bound_wide_hessians_and_large_heads():
         chunks = list(_wire_chunks(units, {"weight": shape}, plane_count=2))
         assert [len(chunk) for chunk in chunks] == widths
         assert [unit for chunk in chunks for unit in chunk] == units
+
+
+def test_multiprobe_b2_scoring_stays_within_wave_tile_budget():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant import pact_campaign_probe as probe
+    from prismaquant.pact_campaign_workspace import stage1_space
+
+    probes, tokens, out_dim, in_dim = 16, 256, 2048, 128
+    gen = torch.Generator().manual_seed(5919)
+    weight = torch.randn(out_dim, in_dim, generator=gen, dtype=torch.bfloat16)
+    rendered = torch.randn(out_dim, in_dim, generator=gen, dtype=torch.bfloat16)
+    rows = torch.randn(tokens, in_dim, generator=gen, dtype=torch.float32)
+    grad = torch.randn(probes, tokens, out_dim, generator=gen, dtype=torch.bfloat16)
+    cfg = SimpleNamespace(num_hidden_layers=1, hidden_size=in_dim, vocab_size=out_dim,
+                          num_attention_heads=1, head_dim=in_dim, layer_types=())
+    dense = {"head": SimpleNamespace(out_features=out_dim)}
+    graph = probe._stage1_graph_bytes(cfg, 1, tokens, in_dim, dense, {}, {}, probes)
+    rec = {"head": dict(blob_bytes=16, identity=dict(recipe=dict(body="window", window_bits=8, q256=512)))}
+    space = stage1_space({"head": weight}, rec, cuda=False, sigma_bytes=0, graph_bytes=graph)
+    max_temp_bytes = 0
+
+    class PeakAlloc(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            nonlocal max_temp_bytes
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor):
+                max_temp_bytes = max(max_temp_bytes, out.numel() * out.element_size())
+            return out
+
+    contracts = {None: (SimpleNamespace(static_activation_contract=None), ["fmt"])}
+    with PeakAlloc():
+        scored = probe._projection_scores("head", weight, grad, rows, rows, {("head", "fmt"): rendered}, contracts, {})
+    assert max_temp_bytes <= 4 * weight.numel()
+    assert grad.nbytes + max_temp_bytes < space.renders + space.score
+    dw = (rendered.float() - weight.float()).bfloat16().float()
+    expected = torch.stack([((grad[p].float().T @ rows) * dw).sum() for p in range(probes)])
+    assert torch.allclose(scored["fmt"], expected, rtol=1e-4, atol=1e-4)
+
+    # Tiny weight with large K*T exercises probe chunking too.
+    tiny_w = torch.randn(2, 16, generator=gen, dtype=torch.bfloat16)
+    tiny_r = torch.randn(2, 16, generator=gen, dtype=torch.bfloat16)
+    tiny_x = torch.randn(64, 16, generator=gen, dtype=torch.float32)
+    tiny_g = torch.randn(16, 64, 2, generator=gen, dtype=torch.bfloat16)
+    tiny_scored = probe._projection_scores("tiny", tiny_w, tiny_g, tiny_x, tiny_x,
+                                           {("tiny", "fmt"): tiny_r}, contracts, {})
+    tiny_dw = (tiny_r.float() - tiny_w.float()).bfloat16().float()
+    tiny_expected = torch.stack([((tiny_g[p].float().T @ tiny_x) * tiny_dw).sum() for p in range(16)])
+    assert torch.allclose(tiny_scored["fmt"], tiny_expected, rtol=1e-4, atol=1e-4)
+
+
+def test_b2_replay_write_copies_noncontiguous_taps_without_extra_allocation(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant.pact_campaign_probe import _B2Replay
+    from prismaquant.perturbed_x_cache import ExactCotangentScratch
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr("tempfile.tempdir", None)
+    gen = torch.Generator().manual_seed(5919)
+    base_x = torch.randn(1, 256, 512, generator=gen, dtype=torch.bfloat16)
+    strided_x = base_x.transpose(1, 2)
+    assert not strided_x.is_contiguous() and strided_x.shape == (1, 512, 256)
+    grad = torch.randn(2, 512, 256, generator=gen, dtype=torch.bfloat16)
+    weight = torch.randn(256, 256, generator=gen, dtype=torch.bfloat16)
+    reserved = []
+    guard = SimpleNamespace(check=lambda label, *, reserve_bytes=0, **kw: reserved.append((label, reserve_bytes)) or True)
+    recording = False
+    allocs = []
+    orig_aligned = ExactCotangentScratch.aligned_buffer
+
+    def wrapped_aligned(self, key):
+        nonlocal recording
+        buf = orig_aligned(self, key)
+        recording = True
+        return buf
+
+    monkeypatch.setattr(ExactCotangentScratch, "aligned_buffer", wrapped_aligned)
+
+    class TrackAlloc(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if recording and isinstance(out, torch.Tensor) and func in (
+                torch.ops.aten.empty.memory_format, torch.ops.aten.cat.default,
+                torch.ops.aten.clone.default, torch.ops.aten.contiguous.default,
+            ):
+                allocs.append((str(func), out.numel() * out.element_size()))
+            return out
+
+    with ExitStack() as scope:
+        replay = _B2Replay(scope, {"head": weight}, guard, "cpu")
+        with TrackAlloc():
+            replay.write([(["head"], strided_x, (weight,), grad)])
+        assert recording and allocs == []
+        assert reserved == [("Stage 1 tap spill", 2 * (strided_x.nbytes + grad.nbytes))]
+        (names, rx, rweights, rg), = next(iter(replay))
+        assert names == ["head"] and torch.equal(rx, strided_x) and torch.equal(rg, grad)
+        assert rweights == (weight,)
