@@ -128,13 +128,16 @@ to BuildBuddy's hosted arm64 executors, with no fallback. Remote Bazel runners
 keep their existing four-CPU cloud placement. Hosted pytest exception lanes stay
 on GitHub-hosted runners.
 
-An amd64 run with two or more shards also uses BuildBuddy's cloud x64 executors.
+An amd64 PR or queue gate with two or more shards also uses BuildBuddy's cloud
+x64 executors. Post-merge records stay on `selfhosted-amd64`, because they run one
+shard at a time and give the times in `tools/ci/gate_durations.json`.
 The lowest third of the shards, at least one, send the remote execution headers
 `use-self-hosted-executors=false` and `Pool=default` (`bbrun.pool_headers`).
 The other shards stay on `selfhosted-amd64`. The planner fills the cloud shards
 with the longest tests, up to their share of the estimated time, and balances the
-rest across the self-hosted shards. BuildBuddy applies header properties after the
-platform properties and does not put them in the action digest. Thus both pools
+rest across the self-hosted shards. Bazel computes the action key on the client
+from the platform properties. The headers are request metadata that BuildBuddy
+applies after those properties, so they do not change the key. Thus both pools
 read and write the same action-cache entries: the prequeue and gate shard counts
 and pool splits can differ without a cache miss. Prequeue starts its shards in
 pairs of one cloud and one self-hosted shard and sends `--cloud` to `bbrun.py`
@@ -170,7 +173,7 @@ bound gate overlap. There is no shared GitHub job concurrency group, because
 GitHub cancels an older pending job when a newer one queues, causing Mergify
 to see a failed check and dequeue it. For Bazel, lock or workflow changes, one
 batch-draft fallback controller with six shards can submit six Remote
-Bazel runs per repo. Extra runs queue on the self-hosted executors
+Bazel runs per repo. Extra runs queue on the executors of their pool
 rather than fail; this appears as longer shards, not errors. This exception does
 not permit concurrent agent or development runs.
 

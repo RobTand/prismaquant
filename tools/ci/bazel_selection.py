@@ -560,7 +560,7 @@ def selection_manifest(decision, populations, *, hosted, base, head, mode,
                     document['inline'] = True
                 count = min(count, max(1, min(len(selected_tests), demand)))
             shards = partition_population(labels, tests=selected_tests, shard_count=count,
-                durations=costs, cloud=architecture == 'amd64') if labels else []
+                durations=costs, cloud=mode == 'pr' and architecture == 'amd64') if labels else []
         except (GateError, KeyError) as error:
             raise SelectionError('cannot partition queried population') from error
         document['architectures'][architecture] = {

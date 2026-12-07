@@ -1203,7 +1203,7 @@ def report(client, invocation_id, record, log_file=None, *, deadline=None, print
         save(client, log_file, output.encode())
     if 'no registered executors in pool' in output:
         print('Self-hosted pool unavailable: failing without cloud fallback. '
-              'Only a coordinator-approved --cloud run may use cloud actions.', flush=True)
+              'Only a --cloud run (a prequeue cloud shard or coordinator approval) uses cloud actions.', flush=True)
     if print_log:
         print(output, end='' if output.endswith('\n') else '\n', flush=True)
     return 0 if passed else 1

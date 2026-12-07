@@ -44,8 +44,7 @@ CLOUD_TASK_BUDGET = 16
 
 
 def cloud_shard(index, count):
-    """Longest-first packing puts the slowest tests in the lowest indexes: the
-    lowest third of a multi-shard amd64 run, at least one shard, runs on cloud x64."""
+    """The lowest third of a multi-shard amd64 PR run, at least one shard, runs on cloud x64."""
     return count > 1 and index < max(1, count // 3)
 
 
@@ -392,7 +391,8 @@ def execute_shard(manifest, *, root=None, runner=subprocess.run, fetch=None):
     patterns.write_text('\n'.join(targets) + '\n')
     config = 'remote' if architecture == 'amd64' else 'remote-arm64'
     count = manifest.get('shards', 1)
-    cloud = architecture == 'amd64' and cloud_shard(manifest['index'], count)
+    # Records run one shard at a time and feed gate_durations.json, so they stay on one pool.
+    cloud = manifest['mode'] == 'pr' and architecture == 'amd64' and cloud_shard(manifest['index'], count)
     # Concurrent shards share their pool's budget. A record shard keeps 16, so that it leaves room for gates.
     peers = min(manifest.get('concurrent_shards', 1), sum(cloud_shard(i, count) == cloud for i in range(count)))
     jobs = min(16, (CLOUD_TASK_BUDGET if cloud else AMD64_TASK_BUDGET) // peers) if architecture == 'amd64' else 16

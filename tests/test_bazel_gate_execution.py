@@ -798,7 +798,7 @@ def test_build_only_partitions_survive_the_cli_and_controller_handoff(
             amd64 = manifest['architecture'] == 'amd64'
             jobs = amd64_jobs[manifest['index']] if amd64 else 16
             assert [arg for arg in command if arg.startswith('--jobs=')] == [f'--jobs={jobs}']
-            cloud = amd64 and gate.cloud_shard(manifest['index'], len(amd64_jobs))
+            cloud = mode == 'pr' and amd64 and gate.cloud_shard(manifest['index'], len(amd64_jobs))
             assert (set(bbrun.pool_headers(cloud=True)) <= set(command)) is cloud
             calls.append((list(manifest['tests']), command[1]))
             report = Path(next(word.split('=', 1)[1] for word in command
