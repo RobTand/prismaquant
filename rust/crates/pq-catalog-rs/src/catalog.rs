@@ -141,7 +141,7 @@ pub fn file_sha256_checked(
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let mut file = opts.open(path).map_err(|e| CatalogError::Io {
         path: path.to_string(),
         message: e.to_string(),
@@ -174,6 +174,23 @@ pub fn file_sha256_checked(
         }
     }
     if total != expected_size {
+        return Err(CatalogError::IdentityMismatch(path.to_string()));
+    }
+    let post = file.metadata().map_err(|e| CatalogError::Io {
+        path: path.to_string(),
+        message: e.to_string(),
+    })?;
+    if !post.file_type().is_file() || post.len() != expected_size {
+        return Err(CatalogError::IdentityMismatch(path.to_string()));
+    }
+    #[cfg(unix)]
+    if post.dev() != expected_dev
+        || post.ino() != expected_ino
+        || post.mtime() != meta.mtime()
+        || post.mtime_nsec() != meta.mtime_nsec()
+        || post.ctime() != meta.ctime()
+        || post.ctime_nsec() != meta.ctime_nsec()
+    {
         return Err(CatalogError::IdentityMismatch(path.to_string()));
     }
     let digest = hasher.finalize();

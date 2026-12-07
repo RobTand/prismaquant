@@ -138,16 +138,24 @@ def _open_library(path: str, pin: str) -> ctypes.CDLL | CatalogRsError:
         if isinstance(exc, OSError):
             raise CatalogRsError(f"cannot load pq-catalog-rs {path!r}: {exc}") from exc
         raise
+    def _close_rejected() -> None:
+        try:
+            dlclose = ctypes.CDLL(None).dlclose
+            dlclose.argtypes, dlclose.restype = [ctypes.c_void_p], ctypes.c_int
+            dlclose(lib._handle)
+        finally:
+            os.close(fd)
+
     try:
         lib.pqcat_abi_version.restype = ctypes.c_uint32
         if lib.pqcat_abi_version() != ABI_VERSION:
-            os.close(fd)
+            _close_rejected()
             return CatalogRsError("pq-catalog-rs ABI version differs")
         for name, argtypes in _SIGNATURES.items():
             fn = getattr(lib, f"pqcat_{name}")
             fn.restype, fn.argtypes = ctypes.c_int32, argtypes
     except AttributeError as exc:
-        os.close(fd)
+        _close_rejected()
         return CatalogRsError(f"pq-catalog-rs lacks a symbol: {exc}")
     return lib
 
@@ -172,8 +180,8 @@ def catalog_rs_engine() -> ctypes.CDLL | None:
 
 
 def _exact_bytes(data: bytes | bytearray | memoryview) -> bytes:
-    """Coerce bytes subclasses / buffer views to exact ``bytes`` before FFI."""
-    return data if type(data) is bytes else bytes(data)
+    """Coerce bytes subclasses / buffer views to exact ``bytes`` without calling ``__bytes__``."""
+    return data if type(data) is bytes else bytes(memoryview(data))
 
 
 def rs_bytes_sha256hex(data: bytes | bytearray | memoryview) -> str | None:
@@ -306,14 +314,15 @@ def rs_hash_files_parallel(entries: Sequence[tuple[str, int, int, int]]) -> list
     lib = catalog_rs_engine()
     if lib is None:
         return None
-    if not entries:
+    items = list(entries)
+    if not items:
         return []
-    paths = [e[0] for e in entries]
-    devs = array("Q", (e[1] for e in entries))
-    inos = array("Q", (e[2] for e in entries))
-    sizes = array("Q", (e[3] for e in entries))
+    paths = [e[0] for e in items]
+    devs = array("Q", (e[1] for e in items))
+    inos = array("Q", (e[2] for e in items))
+    sizes = array("Q", (e[3] for e in items))
     joined = "\0".join(paths).encode("utf-8")
-    count = len(entries)
+    count = len(items)
     out_hex = ctypes.create_string_buffer(count * 64)
     err_buf = ctypes.create_string_buffer(512)
     err_len = ctypes.c_size_t(0)

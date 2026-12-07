@@ -147,7 +147,8 @@ def verify_revision_trees(output, *, spec=None):
         else:
             st = path.lstat()
             require(
-                S_ISREG(st.st_mode) and (st.st_dev, st.st_ino, st.st_size) == inode[:3],
+                S_ISREG(st.st_mode)
+                and (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) == inode,
                 f"file identity differs for {path}",
             )
         require(digests[inode] == expected_sha, f"file identity differs for {path}")
