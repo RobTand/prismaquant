@@ -16,7 +16,7 @@ lib=$OUT/libpq_io_rs.so
 sha=$(sha256sum "$lib" | cut -d' ' -f1)
 echo "$sha" > "$OUT/libpq_io_rs.so.sha256"
 echo "library sha256=$sha"
-py=$(tools/flux/test_venv.sh)
+py=$(tools/flux/test_venv.sh)/bin/python
 suites=(tests/test_io_rs.py tests/test_io_engine.py tests/test_io_engine_sealed_memory.py tests/test_io_site_freeze.py
         tests/test_no_new_seals.py tests/test_pact_checkpoint_catalog.py tests/test_pact_campaign.py
         tests/test_pact_campaign_mixed.py tests/test_staged_whole_entry_transaction.py tests/test_native_staged_readers.py
