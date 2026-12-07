@@ -17414,6 +17414,11 @@ pq_py_library(
     srcs = [
         "prismaquant/catalog_rs.py",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/allocator_core_rs",
+        ":prismaquant/digests",
+    ],
 )
 
 pq_py_library(

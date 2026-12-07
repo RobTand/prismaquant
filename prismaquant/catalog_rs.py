@@ -11,18 +11,23 @@ from array import array
 from collections.abc import Sequence
 import ctypes
 import fcntl
-import hashlib
 import os
-import re
 import stat
 import threading
+
+from .allocator_core_rs import (
+    AllocatorCoreError,
+    _alloc_core_memfd,
+    _check_path as _check_abs_path,
+    _open_nofollow,
+)
+from .digests import bytes_sha256hex, is_sha256hex
 
 LIB_ENV = "PQ_CATALOG_RS"
 SHA_ENV = "PQ_CATALOG_RS_SHA256"
 ABI_VERSION = 2
 
 _F_ADD_SEALS, _SEALS = 1033, 0x1 | 0x2 | 0x4 | 0x8
-_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 _P, _S, _U8, _U32 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint8, ctypes.c_uint32
 _SIGNATURES = {
@@ -71,32 +76,6 @@ class NonFiniteJsonError(ValueError):
         self.constant = constant
 
 
-def _check_path(path: str) -> None:
-    if (not os.path.isabs(path) or path != path.strip() or path.startswith("//")
-            or os.path.normpath(path) != path):
-        raise CatalogRsError(f"{LIB_ENV} must be a normalized absolute path, not {path!r}")
-
-
-def _open_nofollow(path: str) -> int:
-    *parents, name = path.split("/")[1:]
-    fd, leaf = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC), None
-    try:
-        for part in parents:
-            parent, fd = fd, os.open(
-                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd,
-            )
-            os.close(parent)
-        leaf = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
-    finally:
-        try:
-            os.close(fd)
-        except BaseException:
-            if leaf is not None:
-                os.close(leaf)
-            raise
-    return leaf
-
-
 def _verified_bytes(path: str, pin: str) -> bytes:
     try:
         fd = _open_nofollow(path)
@@ -109,25 +88,14 @@ def _verified_bytes(path: str, pin: str) -> bytes:
             data = source.read()
     finally:
         os.close(fd)
-    if hashlib.sha256(data).hexdigest() != pin:
+    if bytes_sha256hex(data) != pin:
         raise CatalogRsError(f"pq-catalog-rs SHA-256 mismatch for {path}")
     return data
 
 
-def _create_memfd() -> int:
-    if hasattr(os, "memfd_create"):
-        return os.memfd_create("pq-catalog-rs", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-    create = ctypes.CDLL(None, use_errno=True).memfd_create
-    create.argtypes, create.restype = [ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
-    fd = create(b"pq-catalog-rs", 0x1 | 0x2)
-    if fd < 0:
-        raise OSError(ctypes.get_errno(), "memfd_create failed")
-    return fd
-
-
 def _open_library(path: str, pin: str) -> ctypes.CDLL | CatalogRsError:
     data = _verified_bytes(path, pin)
-    fd = _create_memfd()
+    fd = _alloc_core_memfd()
     try:
         with os.fdopen(fd, "wb", closefd=False) as sink:
             sink.write(data)
@@ -167,9 +135,12 @@ def catalog_rs_engine() -> ctypes.CDLL | None:
         if pin is not None:
             raise CatalogRsError(f"{SHA_ENV} is set without {LIB_ENV}")
         return None
-    if not (isinstance(pin, str) and _SHA256_RE.fullmatch(pin) is not None):
+    if not is_sha256hex(pin):
         raise CatalogRsError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
-    _check_path(path)
+    try:
+        _check_abs_path(path)
+    except AllocatorCoreError as exc:
+        raise CatalogRsError(f"{LIB_ENV} must be a normalized absolute path, not {path!r}") from exc
     with _load_lock:
         if (path, pin) not in _loaded:
             _loaded[path, pin] = _open_library(path, pin)
