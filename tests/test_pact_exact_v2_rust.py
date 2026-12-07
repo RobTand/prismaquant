@@ -61,7 +61,7 @@ print({json.dumps(reply(problem))!r})
     program.unlink()
     with pytest.raises(FileNotFoundError):
         solve(problem)
-    assert solve_pact_v2(problem, goal="optimum", limits=Limits()).points == (point,)
+    assert solve_pact_v2(problem, goal="optimum", limits=Limits(), backend="python").points == (point,)
 
 
 @pytest.mark.parametrize("target,key,value", [
@@ -162,7 +162,7 @@ def test_replay_binds_the_binary_even_when_points_match(tmp_path, monkeypatch):
     doc = solve_and_publish_v2(**inputs, backend="rust")
     raw = DIRECT_ASCII_STRICT.encoded(doc)
     assert doc["solver_binary_sha256"] == pin
-    reference = solve_and_publish_v2(**inputs)
+    reference = solve_and_publish_v2(**inputs, backend="python")
     assert doc["points"] == reference["points"]
     assert (reference["solver_backend"], reference["solver_binary_sha256"],
             reference["independent_python_verified"], reference["replay_backend"]) == ("python", None, False, None)
@@ -218,3 +218,4 @@ def test_benchmark_requires_external_pin_for_native_receipt(tmp_path, monkeypatc
     monkeypatch.delenv("PACT_SOLVE_RS_SHA256")
     with pytest.raises(ValueError, match="PACT_SOLVE_RS_SHA256"):
         read_frontier(path, native=True)
+
