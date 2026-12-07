@@ -967,7 +967,7 @@ def test_shard_refusal_reports_bazel_abort_without_private_values(tmp_path, monk
 def test_aborted_run_refusal_always_names_error_class(tmp_path, monkeypatch, capsys):
     sentinel = 'private-value-must-never-be-logged'
     manifest = {'mode': 'pr', 'head': 'a' * 40, 'branch': 'probe',
-                'architecture': 'amd64', 'targets': [LABEL], 'tests': [LABEL],
+                'architecture': 'amd64', 'index': 0, 'targets': [LABEL], 'tests': [LABEL],
                 'require_execution': False}
     monkeypatch.setenv('BUILDBUDDY_ARTIFACTS_DIRECTORY', str(tmp_path / 'upload'))
     monkeypatch.setenv('PQ_BAZEL_SHARD', '{}')
