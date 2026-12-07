@@ -1,8 +1,9 @@
-"""pytest plugin: run the whole session on the Python IO reference.
+"""pytest plugin: run the whole session as a host without the pinned library does.
 
-``PYTHONPATH=rust/crates/pq-io-rs pytest -p io_rs_python_engine ...`` covers
-the path hosts without the pinned library take, on a host that has it.
+``PYTHONPATH=rust/crates/pq-io-rs pytest -p io_rs_python_engine ...`` hides
+``io_rs.PINS``'s file, so the Python reference runs; a configuration set in
+the environment is still loaded and checked.
 """
 from prismaquant import io_rs
 
-io_rs.library = lambda: None
+io_rs._pinned = lambda: None
