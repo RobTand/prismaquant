@@ -419,7 +419,8 @@ def route_capture_job(spec, base, output):
     require(len(stacks) == len(plan["stacks"]) > 0, "route capture needs one expert stack per routed layer")
     splits = {k: read_tensors(base, spec[k+"_ids"])["input_ids"].long().cuda() for k in ("fit", "gate")}
     path = output / "routing_traces.safetensors"
-    save_file(capture_routes(model, stacks, splits), path)
+    # The batch is a campaign property: Stage 1 checks these routes against forwards of the same batch.
+    save_file(capture_routes(model, stacks, splits, batch=spec.get("sequence_batch", 1)), path)
     write(output, "routes.json", codec.encoded(dict(inputs=spec, routing_traces={
         "path": path.name, "sha256": file_sha256hex(path), "byte_count": path.stat().st_size})))
 
