@@ -4035,13 +4035,14 @@ def stage1_bundle(tmp_path, monkeypatch, put):
             self.model = torch.nn.Module()
             self.model.emb = torch.nn.Embedding(8, 32, dtype=torch.bfloat16)
             self.model.layers = torch.nn.ModuleList([Layer(0, dense=linear(), experts=Experts()),
-                                                     Layer(1, experts=Experts(), fixed=linear())])
+                                                     Layer(1, experts=Experts())])
+            self.model.head = linear()
 
         def forward(self, input_ids, use_cache):
             x = self.model.emb(input_ids)
             for layer in self.model.layers:
                 x = layer(x, input_ids=input_ids)
-            logits = self.model.layers[1].fixed(x)
+            logits = self.model.head(x)
             return SimpleNamespace(logits=logits.repeat(1, 1, self.config.vocab_size // logits.shape[-1]))
 
     with torch.random.fork_rng(devices=[]):
@@ -4052,7 +4053,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
                               packed_expert_projection_names=lambda parent: ("gate", "up"))
     menus = [BF + "_R2560", FP8 + "_R2048@e4m3_per_row_unfloored_t2",
              FP4 + "_R1024@e2m1_group16_ue4m3_dynamic_t2", FP4 + "_R384@e2m1_group16_ue4m3_dynamic_t2"]
-    dense, fixed = "layers.0.dense", "layers.1.fixed"
+    dense, fixed = "layers.0.dense", "head"
     blocks = [dict(module=dense, layer_index=0, members=[dense], candidate_formats=[[f, f] for f in menus])]
     stacks, units, bounds = {}, {}, [(dense, 0, 1)]
     for i, name in enumerate(("layers.0.experts", "layers.1.experts")):
@@ -4106,9 +4107,11 @@ def stage1_bundle(tmp_path, monkeypatch, put):
     monkeypatch.setattr(memory, "_host_memory_info", lambda: (32 << 30, 32 << 30))
     def guard(budget):
         return memory.CaptureMemoryGuard("cpu", cgroup_root=tmp_path, membership=tmp_path / "membership", device_bytes=budget)
-    teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"])))
+    # The fixture teacher stays resident: install and release keep every layer.
+    teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"]), lambda _: None,
+                                 lambda _: None, lambda: dict(status="completed"), 0))
     snapshot = Mock(wraps=probe.pinned_snapshot)
-    monkeypatch.setattr(probe, "native_teacher", teacher)
+    monkeypatch.setattr(probe, "streamed_teacher", teacher)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
     monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
     return SimpleNamespace(spec=spec, parts=parts, guard=guard, teacher=teacher, snapshot=snapshot,
@@ -4176,6 +4179,45 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
     assert run.teacher.call_count == 2 and len(run.forwards) == layer_calls
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
+
+
+def test_stage1_reads_only_the_installed_layer(tmp_path, stage1_bundle):
+    from itertools import chain
+
+    run = stage1_bundle
+    spec, out = run.spec | {"shards": run.parts}, tmp_path / "out"
+
+    def documents():
+        out.mkdir()
+        run.stage(spec, tmp_path, out, device="cpu")
+        found = {p.relative_to(out): p.read_bytes() for p in out.rglob("*.json")}
+        out.rename(tmp_path / f"run-{len(list(tmp_path.glob('run-*')))}")
+        return found
+
+    expected = documents()
+    layers = run.model.model.layers
+    tensors = [[t for t in chain(layer.parameters(), layer.buffers()) if t.is_floating_point()] for layer in layers]
+    kept = [[t.clone() for t in group] for group in tensors]
+    resident, observed = set(), []
+
+    def install(i):
+        for t, source in zip(tensors[i], kept[i], strict=True):
+            t.copy_(source)
+        resident.add(i)
+
+    def release(i):
+        # A released layer holds NaN. Any read of it would change a document.
+        for t in tensors[i]:
+            t.fill_(float("nan"))
+        resident.discard(i)
+
+    for i, layer in enumerate(layers):
+        release(i)
+        layer.experts.register_forward_pre_hook(lambda *_, i=i: observed.append((i, sorted(resident))))
+    model, profile, files, *_ = run.teacher.return_value
+    run.teacher.return_value = (model, profile, files, install, release, lambda: dict(status="completed"), 0)
+    assert documents() == expected
+    assert observed and all(installed == [i] for i, installed in observed) and not resident
 
 
 @pytest.mark.parametrize("pressure", ["capacity", "retired", "after-plan", "disk"])
@@ -4288,6 +4330,13 @@ def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monke
     monkeypatch.setattr(run.model.config, "vocab_size", 32768)
     monkeypatch.setattr(pact_campaign_probe, "campaign_capture_guard", lambda device: run.guard(1280 << 10))
     monkeypatch.setattr(pact_campaign_wire, "scored_wires", lambda *args: pytest.fail("decoded before admission"))
+    with pytest.raises(RuntimeError, match="capture device memory refusal"):
+        run.stage(spec, tmp_path, out, device="cpu")
+    assert not list(out.iterdir())
+    # Before any layer is installed, the guard sees the teacher's layer window.
+    monkeypatch.setattr(run.model.config, "vocab_size", 4096)
+    model, profile, files, install, release, attest, _ = run.teacher.return_value
+    run.teacher.return_value = (model, profile, files, install, release, attest, 1280 << 10)
     with pytest.raises(RuntimeError, match="capture device memory refusal"):
         run.stage(spec, tmp_path, out, device="cpu")
     assert not list(out.iterdir())

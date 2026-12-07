@@ -265,12 +265,15 @@ def campaign_capture_guard(device):
 
 
 def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None,
-                   prefetch_headroom=None):
+                   prefetch_headroom=None, load=None):
+    """The pinned source teacher. ``load`` defaults to the resident source loader."""
     import os
     import torch
     from .model_profiles import detect_profile
     from .streaming_model import load_resident_source_model
     from .pact_campaign_io import campaign_json
+
+    load = load or partial(load_resident_source_model, prefetch_headroom=prefetch_headroom)
 
     source = Path(plan["model"])
     from .pact_campaign_io import loader_inventory, readonly_files
@@ -301,11 +304,10 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
         os.environ.pop("PRISMAQUANT_NGRAM_DIR", None)
         if shared:
             os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
-        model = load_resident_source_model(str(source), device=target, dtype=torch.bfloat16,
+        model = load(str(source), device=target, dtype=torch.bfloat16,
             offload_folder=str(output / "source"), resource_check=resource_check or campaign_capture_guard(target).check,
             source_authentication=source_authentication,
             replica_binding=shared["row_binding"] if shared and source_authentication is not None else None,
-            prefetch_headroom=prefetch_headroom,
             attn_implementation="eager").eval().requires_grad_(False)
     if shared:
         from .row_embedding import RowEmbedding
@@ -314,6 +316,21 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
                 and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
                 "native teacher did not load the pinned file-backed table")
     return model, profile, source_files
+
+
+def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check):
+    """Stage 1's teacher: the head resident and one decoder layer installed at a time (no R1 limit).
+
+    Returns ``(model, profile, source_files, install, release, attest, window)``; ``scope`` owns the stream.
+    """
+    from .streaming_model import streamed_source_model
+    hooks = []
+
+    def load(path, **kwargs):
+        model, *rest = scope.enter_context(streamed_source_model(path, **kwargs))
+        hooks.extend(rest)
+        return model
+    return (*native_teacher(plan, spec, base, output, device=device, resource_check=resource_check, load=load), *hooks)
 
 
 def capture_routes(model, stacks, splits):
@@ -444,6 +461,11 @@ def _trace_unrouted(stacks, traces):
 
 
 def stage1(spec, base, output, *, device="cuda"):
+    with ExitStack() as lifetime:
+        return _stage1(spec, base, output, device, lifetime)
+
+
+def _stage1(spec, base, output, device, lifetime):
     import os
     import tempfile
     from time import monotonic
@@ -457,7 +479,6 @@ def stage1(spec, base, output, *, device="cuda"):
     from .memory_management import release_streamed_anchor_allocator_cache, reserve_allocation
     from .pact_campaign_wire import campaign_rosters, scored_wires, stage1_wire_catalog
     from .pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
-    from .pact_campaign_plan import output_head_tensor
     from .tensor_digests import token_ids_int32_sha256
 
     plan = read_pin(base, spec["plan_inputs"])
@@ -494,29 +515,31 @@ def stage1(spec, base, output, *, device="cuda"):
 
     guard = campaign_capture_guard(device)
     progress("load teacher")
-    model, profile, source_files = native_teacher(plan, spec, base, output, device=device, resource_check=guard.check)
-    progress("teacher ready")
+    model, profile, source_files, install, release, attest, window = streamed_teacher(
+        plan, spec, base, output, lifetime, device=device, resource_check=guard.check)
+    progress("teacher head ready")
+    from .layer_streaming import _get_layer_list
+    config = getattr(model.config, "text_config", model.config)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
-    weights_by_shard, dense, stacks = [], {}, {}
+    # Each projection belongs to the decoder layer that owns its module; the rest are the head's.
+    owner = {id(m): i for i, layer in enumerate(_get_layer_list(model)[1]) for m in layer.modules()}
+    weights_by_shard, layer_of, dense, stacks = [], [], {}, {}
     for _, block, members, _ in rosters:
         weights, block_dense, packed = block_projections(plan, block, members, modules, profile)
         weights_by_shard.append(weights)
+        layer_of.append(min(owner.get(id(m), config.num_hidden_layers) for m in [*block_dense.values(), *(packed or ())[:1]]))
         name = block["module"]
         if name in fixed:
             continue
         dense.update(block_dense)
         if packed:
             module, groups = packed
-            _, merged, _ = stacks.setdefault(name, (module, defaultdict(dict), block["layer_index"]))
+            _, merged, _ = stacks.setdefault(name, (module, defaultdict(dict), layer_of[-1]))
             for parent, experts in groups.items():
                 merged[parent].update(experts)
 
     traces = _stage1_routes(plan, spec, base, output, fit, dict.fromkeys(layer for _, _, layer in stacks.values())) if stacks else {}
     unrouted = _trace_unrouted(stacks, traces)
-    config = getattr(model.config, "text_config", model.config)
-    head = output_head_tensor(plan)
-    layer_of = [config.num_hidden_layers if head and plan["source_keys"].get(b["module"]) == head
-                else b.get("layer_index", 0) for _, b, _, _ in rosters]
     taps_at = defaultdict(lambda: ({}, []))
     for (_, block, members, _), layer in zip(rosters, layer_of, strict=True):
         if block["module"] not in fixed:
@@ -545,27 +568,37 @@ def stage1(spec, base, output, *, device="cuda"):
     first = min((layer_of[i] for i, _ in spaces), default=config.num_hidden_layers)
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
     if spaces:
-        reserve_allocation(guard.check, "Stage 1 layer recompute", device_bytes=max(recompute.values()))
+        # No layer is installed yet: charge the teacher's layer window with the recompute.
+        reserve_allocation(guard.check, "Stage 1 layer recompute", device_bytes=max(recompute.values()) + window)
     for request in fixed_work.values():
         request.check(guard.check)
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
     identities = [{} for _ in rosters]
     def decode(i, fmt):
+        # The views of an installed layer: a streamed layer has new storage at each install.
+        _, block, members, _ = rosters[i]
         root, catalog = wires[i]
-        rendered, cells = scored_wires(weights_by_shard[i], [fmt], root, catalog, plan["source_keys"], identities[i])
+        weights = block_projections(plan, block, members, modules, profile)[0]
+        rendered, cells = scored_wires(weights, [fmt], root, catalog, plan["source_keys"], identities[i])
         for member, candidates in cells.items():
             cells_by_shard[i][member].update(candidates)
         return rendered
 
-    for i, fmt in fixed_work:
-        decode(i, fmt)
+    for layer in sorted({layer_of[i] for i, _ in fixed_work}):
+        if layer < config.num_hidden_layers:
+            install(layer)
+        for i, fmt in fixed_work:
+            if layer_of[i] == layer:
+                decode(i, fmt)
+        if layer < config.num_hidden_layers:
+            release(layer)
     if fixed_work and spaces:
         release_streamed_anchor_allocator_cache(fit.device)
     result, seen = {}, {}
     with ExitStack() as scope:
         if spaces:
-            peak = max(s.renders + max(s.decode, s.score) for s in spaces.values())
+            peak = max(s.renders + max(s.decode, s.score) for s in spaces.values()) + window
             def admits(**charge):
                 return lambda nbytes: reserve_allocation(guard.reservation_probe(), "Stage 1 scratch tier",
                                                          **{kind: nbytes + extra for kind, extra in charge.items()})
@@ -573,9 +606,11 @@ def stage1(spec, base, output, *, device="cuda"):
             declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
             tiers = scratch_tiers(capability(fit.device), declared or [dict(path=tempfile.gettempdir())],
                                   admits_device=admits(device_bytes=peak), admits_host=admits(cpu_bytes=0))
-            sweep = LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"], planes(tiers, scope))
+            sweep = LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"], planes(tiers, scope),
+                               install=install, release=release)
             progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
             sweep.forward()
+            progress(f"source initialization {attest()['status']}")
             for layer in sweep.reverse():
                 dense_at, stacks_at = taps_at.get(layer, ({}, []))
                 def taps(sequence, observe, dense_at=dense_at, stacks_at=stacks_at):

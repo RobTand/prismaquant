@@ -26490,7 +26490,15 @@ Each job groups producer shards by consecutive decoder layer ranges, including f
 The bundle mounts the work directory and each safe shared external wire directory read-only.
 Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
 It writes results under `work_dir/b2-bundles`.
-The worker loads the teacher once and runs Stage 1 layer-major (`prismaquant/layer_major.py`).
+The worker runs Stage 1 layer-major (`prismaquant/layer_major.py`) on a streamed teacher
+(`streaming_model.streamed_source_model`): the head stays resident, and the existing source cache installs one decoder
+layer at a time and prefetches the next one in the walk direction. The guard admits the head and two layers, never the
+whole body, so the teacher does not have to fit in memory. The source is read twice, once per sweep; where the walk
+turns, the first reverse layer is read without a prefetch. Capture-routes and capture-hessians keep the resident teacher.
+Before a layer is installed, the early recompute admission and the device scratch tier also charge the teacher's layer
+window: two layers and their largest decode transient.
+A projection belongs to the decoder layer that owns its module. The worker decodes a wire only while its layer is
+installed, because the decode reads the live source weight.
 The model's own forward supplies every decoder layer argument, so each layer call is the call of the full model.
 A layer that receives state other than its hidden input refuses.
 The forward sweep runs each layer once over every fit sequence and keeps only the layer inputs from the first scored layer on.
@@ -26498,6 +26506,7 @@ The reverse sweep starts at the output head: it draws the Fisher probe cotangent
 It then recomputes one layer at a time, last to first, from its kept input. One backward per probe and sequence gives
 the cotangents of that layer's taps and of its input. The worker scores the taps at once and writes no taps to scratch.
 The layer input cotangents replace the ones above them in a second plane, so each layer reads one plane and writes the other.
+After the forward sweep, the source initialization audit must be complete.
 Each recompute checks the native route IDs and weights against its fit row.
 `hardware_tiers.planes` puts the two cotangent planes first, then the layer inputs, on the fastest tier that admits them:
 device memory, then pinned host RAM below a discrete device only, then each directory that the host declares in

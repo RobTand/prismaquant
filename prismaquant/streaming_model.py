@@ -487,8 +487,11 @@ class _ResidentSourceDemand(NamedTuple):
                                cpu_bytes=cpu_transient,
                                device_bytes=remaining + device_transient)
 
-    def admit_payload(self, resource_check, device, num_layers, label):
-        """Admit the worst single-window peak before head or layer materialization."""
+    def admit_payload(self, resource_check, device, num_layers, label, resident=None):
+        """Admit the worst single-window peak before head or layer materialization.
+
+        ``resident`` is how many decoder layers are installed at once; None is all.
+        """
         if not num_layers:
             self.admit(resource_check, device, self.final_bytes["head"], label, windows=("head",))
             return
@@ -496,7 +499,7 @@ class _ResidentSourceDemand(NamedTuple):
         head_cpu, head_dev = self._window_transients(("head",))
         layer_cpu, layer_dev = self._window_transients(layers)
         head_total = self.final_bytes["head"]
-        all_total = sum(self.final_bytes.values())
+        all_total = head_total + sum(sorted((self.final_bytes[layer] for layer in layers), reverse=True)[:resident])
         if head_cpu > layer_cpu or head_total + head_dev > all_total + layer_dev:
             self.admit(resource_check, device, head_total, label, windows=("head",))
         self.admit(resource_check, device, all_total, label, windows=layers)
@@ -1686,7 +1689,7 @@ def _build_streaming_context(model_path: str, *,
                              planned_source_window_bytes: int | None = None,
                              source_scope: str | None = None,
                              resident_resource_check=None, replica_binding=None,
-                             observe_source_read=nullcontext,
+                             observe_source_read=nullcontext, resident_layers=None,
                              ) -> StreamingContext:
     """One-time setup: AutoConfig + empty skeleton, then manually
     materialize only the always-resident head pieces. Decoder layers
@@ -1863,7 +1866,7 @@ def _build_streaming_context(model_path: str, *,
             fp8_scale_inv_map=fp8_scale_inv_map or {},
             pack_experts=expert_packer, merge_concat=concat_merger)
         resident_demand.admit_payload(resident_resource_check, device, num_layers,
-                                      "resident_source:before_payload")
+                                      "resident_source:before_payload", resident=resident_layers)
     if source_snapshot_only and (fp8_scale_inv_map or fp4_source):
         raise RuntimeError('selected tensor snapshots require unscaled floating source weights')
     if fp8_scale_inv_map:
@@ -2080,7 +2083,7 @@ def _build_streaming_context(model_path: str, *,
 
 @contextmanager
 def _source_context(model_path, *, device, dtype, offload_folder, resource_check, attn_implementation,
-                    source_authentication, replica_binding, lookahead):
+                    source_authentication, replica_binding, lookahead, resident_layers=None):
     """Build the source context with its head resident and its initialization audit begun.
 
     The context shuts down on exit. On a failure its installed state is released.
@@ -2097,7 +2100,7 @@ def _source_context(model_path, *, device, dtype, offload_folder, resource_check
             cache_headroom_gb=0, layers_per_shard=1, max_cache_slots=1 + lookahead, prefetch_workers=lookahead,
             prefetch_min_available_gb=0, attn_implementation=attn_implementation,
             resident_resource_check=resource_check, source_authentication=source_authentication,
-            replica_binding=replica_binding)
+            replica_binding=replica_binding, resident_layers=resident_layers)
         demand = context._resident_source_demand
         model = context.model
         heads = _head_prefixes(model, _resolve_base_prefix(model, context.base_model))
@@ -2172,3 +2175,35 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
         resource_check("resident_source:complete")
         model.requires_grad_(requires_grad)
     return model
+
+
+@contextmanager
+def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch.dtype, offload_folder: str,
+                          resource_check, attn_implementation: str | None = None, source_authentication=None,
+                          replica_binding=None):
+    """The source model with its head resident and one decoder layer installed at a time.
+
+    Yields ``(model, install, release, attest, window)``. The guard admits the
+    head and two layers (the installed one and its prefetch), never the whole
+    body. ``window`` is the device bytes of that layer window and its largest
+    decode transient: a caller that admits work before a layer is installed adds it.
+    ``install(layer)`` admits and installs one layer through the source cache and
+    prefetches the next one in the walk direction; ``release(layer)`` unloads it.
+    ``attest()`` returns the initialization contract once a walk has installed
+    every layer.
+    """
+    with _source_context(model_path, device=device, dtype=dtype, offload_folder=offload_folder,
+                         resource_check=resource_check, attn_implementation=attn_implementation,
+                         source_authentication=source_authentication, replica_binding=replica_binding,
+                         lookahead=1, resident_layers=2) as (context, demand):
+        def install(layer):
+            demand.admit(resource_check, torch.device(device), demand.final_bytes[str(layer)],
+                         f"streamed_source:before_layer:{layer}", windows=(str(layer),))
+            context.schedule_prefetch(layer)
+            context.install(layer, require_prefetched=True, resident_tensor_dtypes=demand.tensor_dtypes)
+
+        layers = tuple(map(str, context.source_layers))
+        window = (sum(sorted((demand.final_bytes[layer] for layer in layers), reverse=True)[:2])
+                  + demand._window_transients(layers)[1])
+        context.model.requires_grad_(False)
+        yield context.model, install, context.unload, context.source_initialization_contract, window

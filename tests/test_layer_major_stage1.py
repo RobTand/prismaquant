@@ -50,22 +50,32 @@ def tiny(family):
     return model.eval().to(torch.bfloat16).requires_grad_(False), fit
 
 
-def priced(model, fit):
+EXPERT_ROLES = (("gate_up_proj", ("gate", "up")), ("down_proj", ("down",)))
+
+
+def weights_of(model):
+    """The live weight of every priced projection: a streamed layer has new storage at each install."""
+    weights = {n: m.weight for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and "index" not in n}
+    for at, layer in enumerate(_get_layer_list(model)[1]):
+        for parent, roles in EXPERT_ROLES:
+            for e, packed in enumerate(getattr(layer.mlp.experts, parent)):
+                weights.update(zip((f"layers.{at}.experts.{e}.{role}" for role in roles), packed.chunk(len(roles))))
+    return weights
+
+
+def priced(model, fit, routes=None, experts=True):
     """Every Linear that reaches the logits, every routed expert, and their routes."""
-    layers = _get_layer_list(model)[1]
     dense = {n: m for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and "index" not in n}
-    stacks, weights = {}, {n: m.weight for n, m in dense.items()}
-    for at, layer in enumerate(layers):
-        experts, groups = layer.mlp.experts, {}
-        for parent, roles in (("gate_up_proj", ("gate", "up")), ("down_proj", ("down",))):
-            for e in range(experts.num_experts):
-                names = tuple(f"layers.{at}.experts.{e}.{role}" for role in roles)
-                groups.setdefault(parent, {})[e] = names
-                weights.update(zip(names, getattr(experts, parent)[e].chunk(len(roles))))
-        stacks[at] = experts, groups, at
-    captured = capture_routes(model, {at: stack[0] for at, stack in stacks.items()}, {"fit": fit})
+    stacks = {at: (layer.mlp.experts, {parent: {e: tuple(f"layers.{at}.experts.{e}.{role}" for role in roles)
+                                                for e in range(layer.mlp.experts.num_experts)}
+                                       for parent, roles in EXPERT_ROLES}, at)
+              for at, layer in enumerate(_get_layer_list(model)[1]) if experts}
+    if routes is None:
+        routes = capture_routes(model, {at: stack[0] for at, stack in stacks.items()}, {"fit": fit})
+    captured = routes
     traces = {at: {k: captured[f"fit.layers.{at}.{k}"] for k in ("topk_ids", "topk_weights")} for at in stacks}
-    return dense, stacks, weights, traces
+    weights = weights_of(model)
+    return dense, stacks, {n: w for n, w in weights.items() if experts or n in dense}, traces, captured
 
 
 def layer_of(name, count):
@@ -81,14 +91,16 @@ def run_full(model, fit, dense, stacks, weights, traces):
     return {(s, names): (x, g) for s, window in enumerate(windows) for names, x, _, g in window}, b2
 
 
-def run_layer_major(model, fit, dense, stacks, weights, traces, place, waves=1, **residency):
+def run_layer_major(model, fit, dense, stacks, traces, place, waves=1, attest=None, **residency):
     sweep = LayerMajor(model, fit, 0, PROBES, SEED, place, **residency)
     sweep.forward()
+    assert attest is None or attest()["status"] == "completed"
     taps, b2, seen = {}, {}, {}
     for layer in sweep.reverse():
         dense_at = {n: m for n, m in dense.items() if layer_of(n, sweep.count) == layer}
         stacks_at = [stack for stack in stacks.values() if stack[2] == layer]
-        names = [n for n in weights if layer_of(n, sweep.count) == layer]
+        weights = {n: w for n, w in weights_of(model).items() if layer_of(n, sweep.count) == layer
+                   and (n in dense or stacks)}
 
         def tap(s, observe, dense_at=dense_at, stacks_at=stacks_at):
             return projection_taps(dense_at, [(m, g, partial(_stage1_route_at, traces[at], s)) for m, g, at in stacks_at],
@@ -98,8 +110,8 @@ def run_layer_major(model, fit, dense, stacks, weights, traces, place, waves=1, 
             for window in sweep.windows(layer, tap, expected=dense_at.keys(), propagate=wave == 0):
                 windows.append(window)
                 taps.update(((len(windows) - 1, n), (x, g)) for n, x, _, g in window)
-            scores, counts = measure_b2(None, fit, dense_at, None, None, {(n, FP8): weights[n] * 0.875 for n in names},
-                                        dict.fromkeys(names, (FP8,)), {}, PROBES, SEED,
+            scores, counts = measure_b2(None, fit, dense_at, None, None, {(n, FP8): w * 0.875 for n, w in weights.items()},
+                                        dict.fromkeys(weights, (FP8,)), {}, PROBES, SEED,
                                         _trace_unrouted({at: s for at, s in stacks.items() if at == layer}, traces),
                                         windows=windows)
             assert seen.setdefault(layer, counts) == counts
@@ -115,13 +127,13 @@ def resident_planes(scope):
 @pytest.mark.parametrize("tier", ["memory", "disk"])
 def test_layer_major_equals_full_model_stage1(family, tier, tmp_path):
     model, fit = tiny(family)
-    dense, stacks, weights, traces = priced(model, fit)
+    dense, stacks, weights, traces, _ = priced(model, fit)
     full_taps, full_b2 = run_full(model, fit, dense, stacks, weights, traces)
     with ExitStack() as scope:
         place = (resident_planes(scope) if tier == "memory" else
                  planes(scratch_tiers(Capability("cpu", True, 0), [dict(path=str(tmp_path))],
                                       admits_device=lambda n: False, admits_host=None), scope))
-        taps, b2 = run_layer_major(model, fit, dense, stacks, weights, traces, place, waves=2)
+        taps, b2 = run_layer_major(model, fit, dense, stacks, traces, place, waves=2)
     assert len(full_taps) > 3 * len(dense) and full_taps.keys() == taps.keys()
     for key, (x, g) in full_taps.items():
         assert torch.equal(x, taps[key][0]) and torch.equal(g, taps[key][1]), key
@@ -131,7 +143,7 @@ def test_layer_major_equals_full_model_stage1(family, tier, tmp_path):
 
 def test_layer_major_keeps_one_decoder_layer_resident():
     model, fit = tiny("qwen4_exp")
-    dense, stacks, weights, traces = priced(model, fit)
+    dense, stacks, weights, traces, _ = priced(model, fit)
     full_taps, full_b2 = run_full(model, fit, dense, stacks, weights, traces)
     layers = _get_layer_list(model)[1]
     tensors = [[t for t in chain(layer.parameters(), layer.buffers()) if t.is_floating_point()] for layer in layers]
@@ -154,7 +166,7 @@ def test_layer_major_keeps_one_decoder_layer_resident():
         # The MLP runs only when the decoder layer itself computes.
         layers[i].mlp.register_forward_pre_hook(lambda _m, _a, i=i: observed.append((i, sorted(resident))))
     with ExitStack() as scope:
-        taps, b2 = run_layer_major(model, fit, dense, stacks, weights, traces, resident_planes(scope),
+        taps, b2 = run_layer_major(model, fit, dense, stacks, traces, resident_planes(scope),
                                    install=install, release=release)
     assert observed and all(layers_resident == [i] for i, layers_resident in observed)
     assert sorted({i for i, _ in observed}) == list(range(len(layers))) and not resident
@@ -184,3 +196,89 @@ def test_layer_major_refuses_state_carried_across_layers():
 
     with pytest.raises(ValueError, match="state besides its hidden input"):
         layer_call(Model(), torch.tensor([1, 2]), 1)
+
+
+def test_streamed_teacher_equals_resident_teacher_with_one_layer_installed(tmp_path, monkeypatch):
+    import test_mtp_module_arch as arch
+    from prismaquant import streaming_model
+    from tests.native_source_contract_fixtures import producer_cpu_guard, producer_source
+
+    # Four layers, two of them GDN, so the walk turns after more than one layer.
+    kwargs = arch._minimal_text_config_kwargs()
+    monkeypatch.setattr(arch, "_minimal_text_config_kwargs", lambda: kwargs | dict(
+        num_hidden_layers=4, layer_types=["linear_attention", "full_attention"] * 2))
+    root, _ = producer_source(tmp_path)
+    guard = producer_cpu_guard(tmp_path, monkeypatch)
+    load = dict(device=torch.device("cpu"), dtype=torch.bfloat16, resource_check=guard.check,
+                attn_implementation="eager")
+    resident = streaming_model.load_resident_source_model(str(root), offload_folder=str(tmp_path / "resident"), **load)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5920)
+        fit = torch.randint(3, min(64, resident.config.vocab_size), (2, 7))
+    # The loader fixture's constant weights leave gates and experts without cotangent. Its output
+    # projections and head carry the residual stream's; the rest still run.
+    def outputs(dense):
+        return {n: m for n, m in dense.items() if n.endswith(("o_proj", "out_proj")) or n == "lm_head"}
+    dense, stacks, weights, traces, routes = priced(resident, fit, experts=False)
+    dense = outputs(dense)
+    weights = {n: weights[n] for n in dense}
+    full_taps, full_b2 = run_full(resident, fit, dense, stacks, weights, traces)
+    del resident, dense, stacks, weights
+    with ExitStack() as scope:
+        model, install, release, attest, _ = scope.enter_context(
+            streaming_model.streamed_source_model(str(root), offload_folder=str(tmp_path / "streamed"), **load))
+        layers = _get_layer_list(model)[1]
+        installed = []
+        for layer in layers:
+            layer.mlp.register_forward_pre_hook(lambda *_: installed.append(
+                sum(not any(p.is_meta for p in each.parameters()) for each in layers)))
+        dense, stacks, _, traces, _ = priced(model, fit, routes, experts=False)
+        dense = outputs(dense)
+        taps, b2 = run_layer_major(model, fit, dense, stacks, traces, resident_planes(scope), attest=attest,
+                                   install=install, release=release)
+    assert installed and set(installed) == {1}
+    assert full_taps.keys() == taps.keys()
+    assert all(torch.equal(x, taps[k][0]) and torch.equal(g, taps[k][1]) for k, (x, g) in full_taps.items())
+    assert b2 == full_b2
+
+
+@pytest.mark.parametrize("family", ["qwen3_moe", "qwen4_exp"])
+def test_streaming_call_layer_equals_the_model_forward(family, tmp_path):
+    """The streamed runner's own layer calls give the boundaries and logits of the model forward."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from prismaquant.cost_streaming import StreamedCausalLM
+    from prismaquant.model_profiles import detect_profile
+
+    model, fit = tiny(family)
+    base, layers = _get_layer_list(model)
+
+    class Block(SimpleNamespace):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    @contextmanager
+    def walk_layers(order, **_):
+        yield (Block(layer=layer) for layer in order)
+
+    context = SimpleNamespace(model=model, base_model=base, layers=layers, layers_prefix="model.layers.",
+                              num_layers=len(layers), device=torch.device("cpu"), dtype=torch.bfloat16,
+                              walk_layers=walk_layers)
+    runner = StreamedCausalLM(context, detect_profile(str(tmp_path), config=model.config.to_dict()))
+    boundaries = []
+    for layer in layers:
+        layer.register_forward_pre_hook(lambda _m, args, kwargs: boundaries.append(
+            (args[0] if args else kwargs["hidden_states"]).clone()), with_kwargs=True)
+    with torch.no_grad():
+        for ids in fit:
+            boundaries.clear()
+            logits = model(input_ids=ids.unsqueeze(0), use_cache=False).logits
+            expected = [*boundaries]
+            streamed = runner.capture_boundaries(ids.unsqueeze(0)).activations_cpu
+            assert len(streamed) == len(layers) + 1
+            for i, (want, got) in enumerate(zip(expected, streamed)):
+                assert torch.equal(want, got), f"{family} boundary {i}"
+            assert torch.equal(runner(ids.unsqueeze(0)).logits, logits), family
