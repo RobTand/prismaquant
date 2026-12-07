@@ -9,6 +9,7 @@ from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PROD
 from .campaign_container_spec import mount_paths_overlap, pact_container_environment, pact_tessera_mount
 from .campaign_container_spec import validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
+from .io_engine import DigestVerifyPool
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, serving_cell_code, shard_suffix, write
@@ -412,8 +413,6 @@ def jobs(spec, base, output, published):
 
 
 def join_stage1(spec, base, output):
-    from .digests import file_sha256hex
-
     topology = read_pin(base, spec["topology"])
     plan = read_pin(base, spec["plan_inputs"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
@@ -423,34 +422,36 @@ def join_stage1(spec, base, output):
              for b in blocks for unit in b["members"]}
     seen = set()
     draw = None
-    for ref in spec["shards"]:
-        shard = read_pin(base, ref)
-        root = pin(base, ref).path.resolve().parent
-        inputs = shard["inputs"]
-        require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
-        identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
-                                            "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
-        require(draw in (None, identity), "shards used different calibration or source")
-        draw = identity
-        table = read_pin(root, shard["cache"])["catalog"]
-        block, = [b for b in blocks if b["module"] == shard["block"]]
-        roster = set(block["members"][shard["start"]:shard["end"]])
-        require(roster and roster.isdisjoint(seen), "wrong B2 shard roster")
-        seen.update(roster)
-        for fmt, group in table.items():
-            require(group.keys() == roster and all(fmt in units[n] for n in group), "wrong wire shard roster")
-            for n, record in group.items():
-                for role in wire_roles(record):
-                    path = root / role["file"]
-                    require(file_sha256hex(path) == role["blob_sha256"] == role["source_wire_sha256"]
-                            and path.stat().st_size == role["blob_bytes"], "corrupt Stage 1 wire")
-                    role["rel_path"] = str(path)
-                catalog.setdefault(fmt, {})[n] = record
-        if shard["block"] not in plan["fixed_members"]:
-            cost = read_pin(root, shard["sensitivity"])
-            require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == cost["per_unit"].keys(),
-                    "wrong B2 sensitivity plan or roster")
-            sensitivity.append(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path)))
+    with DigestVerifyPool() as verifier:
+        for ref in spec["shards"]:
+            shard = read_pin(base, ref)
+            root = pin(base, ref).path.resolve().parent
+            inputs = shard["inputs"]
+            require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
+            identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
+                                                "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
+            require(draw in (None, identity), "shards used different calibration or source")
+            draw = identity
+            table = read_pin(root, shard["cache"])["catalog"]
+            block, = [b for b in blocks if b["module"] == shard["block"]]
+            roster = set(block["members"][shard["start"]:shard["end"]])
+            require(roster and roster.isdisjoint(seen), "wrong B2 shard roster")
+            seen.update(roster)
+            for fmt, group in table.items():
+                require(group.keys() == roster and all(fmt in units[n] for n in group), "wrong wire shard roster")
+                checks = []
+                for n, record in group.items():
+                    for role in wire_roles(record):
+                        path = root / role["file"]
+                        checks.append((path, role["blob_sha256"], role["source_wire_sha256"], role["blob_bytes"]))
+                        role["rel_path"] = str(path)
+                    catalog.setdefault(fmt, {})[n] = record
+                verifier.verify(checks, error_message="corrupt Stage 1 wire")
+            if shard["block"] not in plan["fixed_members"]:
+                cost = read_pin(root, shard["sensitivity"])
+                require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == cost["per_unit"].keys(),
+                        "wrong B2 sensitivity plan or roster")
+                sensitivity.append(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path)))
 
     require(seen == units.keys() and all(all(n in catalog[f] for f in fmts) for n, fmts in units.items()),
             "incomplete Stage 1 measurements")
