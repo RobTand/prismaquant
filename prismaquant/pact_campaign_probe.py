@@ -244,6 +244,13 @@ def stage1_spill_tiers(device):
     return tiers + [SpillTier(root) for root in declared or [tempfile.gettempdir()]]
 
 
+def _host_slab_bytes(size, pinned):
+    """Host bytes ``_aligned_buffer(size, 4096, pinned)`` holds: one grid block more, and the
+    pinned allocator rounds a request up to a power of two."""
+    request = size + 4096
+    return 1 << (request - 1).bit_length() if pinned else request
+
+
 def _window_layout(window):
     """Place each distinct tensor of one window at a 64-byte offset of one byte plane."""
     offsets, parts, end = {}, [], 0
@@ -294,14 +301,12 @@ class _B2Replay:
     def _slab(self, size):
         """A free ring slab, reallocated (and charged) for a window larger than any before it."""
         from .activation_cache_io import _aligned_buffer
-        from .joint_replay_spill import _host_buffer_bytes
         from .memory_management import reserve_allocation
         if size > self._slab_bytes:
             self._settle()
             while not self._free.empty():
                 self._free.get()
-            reserve_allocation(self.guard.check, "Stage 1 tap spill",
-                               cpu_bytes=self.SLABS * _host_buffer_bytes(size, 4096, False))
+            reserve_allocation(self.guard.check, "Stage 1 tap spill", cpu_bytes=self.SLABS * _host_slab_bytes(size, False))
             for _ in range(self.SLABS):
                 self._free.put((_aligned_buffer(size, 4096, False), None))
             self._slab_bytes = size
@@ -319,9 +324,8 @@ class _B2Replay:
             if tier.max_bytes is not None and tier.max_bytes < size:
                 continue
             if tier.root is None:
-                from .joint_replay_spill import _host_buffer_bytes
                 if not reserve_allocation(self.guard.reservation_probe(), "Stage 1 host spill",
-                                          cpu_bytes=_host_buffer_bytes(size, 4096, self.device.type == "cuda")):
+                                          cpu_bytes=_host_slab_bytes(size, self.device.type == "cuda")):
                     continue
             elif shutil.disk_usage(tier.root).free - tier.reserve < size:
                 continue

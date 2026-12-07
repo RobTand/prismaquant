@@ -18073,7 +18073,6 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/format_registry",
         ":prismaquant/io_engine",
-        ":prismaquant/joint_replay_spill",
         ":prismaquant/joint_served_activation",
         ":prismaquant/kl_fisher",
         ":prismaquant/memory_management",
