@@ -344,9 +344,12 @@ class _B2Replay:
         return self._place(2 * self.largest, create=False) is not None
 
     def _settle(self, *, wait=True):
-        for future in [f for f in self._pending if wait or f.done()]:
-            self._pending.remove(future)
-            future.result()
+        """Collect finished writes, or with ``wait`` every write, then raise the first failure."""
+        settled = [f for f in self._pending if wait or f.done()]
+        self._pending = [f for f in self._pending if f not in settled]
+        first = next((error for error in [f.exception() for f in settled] if error is not None), None)
+        if first is not None:
+            raise first
 
     def write(self, window):
         from .activation_cache_io import _aligned_buffer

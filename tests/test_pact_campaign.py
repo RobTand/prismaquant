@@ -4974,6 +4974,43 @@ def test_campaign_source_reload_binds_again_without_a_second_receipt(tmp_path, m
         campaign_source(plan, spec, tmp_path, out, receipt=False)
 
 
+def test_b2_replay_teardown_drains_every_write_before_closing(tmp_path, monkeypatch):
+    import threading
+    from prismaquant import perturbed_x_cache
+    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
+
+    gen = torch.Generator().manual_seed(5774)
+    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
+    window = [(("w",), torch.randn(1, 3, 8, generator=gen), (weight,), torch.randn(2, 3, 4, generator=gen))]
+    gates, wrote = [threading.Event(), threading.Event()], {}
+    def setitem(store, key, tensor):
+        i = [entry[2] for entry in replay.windows].index(store)
+        assert gates[i].wait(30)
+        if i == 0:
+            raise OSError("first write failed")
+        wrote[i] = store._file is not None  # The second write still owns an open file.
+    monkeypatch.setattr(perturbed_x_cache.ExactCotangentScratch, "__setitem__", setitem)
+    replay = _B2Replay({"w": weight}, SimpleNamespace(check=lambda *a, **kw: True), "cpu",
+                       [SpillTier(str(tmp_path), reserve=0)])
+    replay.write(window)
+    replay.write(window)
+    failures = []
+    def close():
+        try:
+            replay.close()
+        except OSError as error:
+            failures.append(error)
+    closing = threading.Thread(target=close)
+    closing.start()
+    gates[0].set()
+    closing.join(0.2)
+    assert closing.is_alive() and all(store._file is not None for _, _, store in replay.windows)
+    gates[1].set()
+    closing.join(30)
+    assert not closing.is_alive() and wrote == {1: True} and [str(e) for e in failures] == ["first write failed"]
+    assert not replay.windows
+
+
 def test_b2_replay_teardown_joins_the_read_ahead_before_closing(tmp_path, monkeypatch):
     import threading
     from prismaquant import perturbed_x_cache
