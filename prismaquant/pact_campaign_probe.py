@@ -120,7 +120,7 @@ def _projection_scores(name, weight, g, x, rows, renders, contracts, maxima, *, 
 
 def _b2_windows(model, fit_ids, dense, packed, probes, seed):
     import torch
-    from .kl_fisher import fisher_probe_scalar, fisher_probe_scalars
+    from .kl_fisher import fisher_probe_scalars
 
     captured = []
     def observe(names, x, weights, out):
@@ -135,8 +135,7 @@ def _b2_windows(model, fit_ids, dense, packed, probes, seed):
             return []
         sampling = dict(token_scope="all", distribution="rademacher", global_row_offset=sequence,
                         token_count_override=fit_ids.numel())
-        draws = ((fisher_probe_scalar(logits, seed=seed, **sampling),) if probes == 1 else
-                 fisher_probe_scalars(logits, seeds=range(seed, seed + probes), **sampling))
+        draws = fisher_probe_scalars(logits, seeds=range(seed, seed + probes), **sampling)
         outputs = [out for out, *_ in captured]
         gradients = [[] for _ in outputs]
         for idx, scalar in enumerate(draws):
