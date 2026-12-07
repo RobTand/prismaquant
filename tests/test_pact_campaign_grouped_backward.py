@@ -46,8 +46,8 @@ def tiny(arch, dtype=torch.float32, backend="eager"):
         return Model(config).eval().to(dtype).requires_grad_(False)
 
 
-def expert_groups(layer):
-    return {parent: {e: tuple(f"{layer}.{e}.{r}" for r in roles) for e in range(8)} for parent, roles in ROLES}
+def expert_groups(layer, roles=ROLES):
+    return {parent: {e: tuple(f"{layer}.{e}.{r}" for r in names) for e in range(8)} for parent, names in roles}
 
 
 def test_grouped_pullback_matches_eager_autograd_with_unrouted_experts():
@@ -96,7 +96,8 @@ def scores(model, fit, tapped, routes, **options):
     for layer in tapped:
         stack = model.model.layers[layer].mlp.experts
         trace = {k: routes[f"fit.layers.{layer}.{k}"] for k in ("topk_ids", "topk_weights")}
-        packed.append((stack, expert_groups(layer), partial(probe._stage1_route_at, trace)))
+        # Plan member order may list the down projection first.
+        packed.append((stack, expert_groups(layer, ROLES[::-1]), partial(probe._stage1_route_at, trace)))
         for parent, experts in expert_groups(layer).items():
             for e, names in experts.items():
                 for name, w in zip(names, getattr(stack, parent)[e].chunk(len(names), 0), strict=True):
@@ -142,9 +143,10 @@ def test_grouped_teacher_taps_hold_stock_grouped_routes_and_scores(arch):
     for dtype in (torch.float32, torch.bfloat16):
         model = tiny(arch, dtype, "grouped_mm")
         stack = model.model.layers[0].mlp.experts
-        hidden = torch.randn(17, 16, dtype=dtype)
-        ids = torch.stack([torch.randperm(8)[:4] for _ in range(17)])
-        weights = torch.rand(17, 4, dtype=dtype)
+        generator = torch.Generator().manual_seed(11)
+        hidden = torch.randn(17, 16, generator=generator).to(dtype)
+        ids = torch.stack([torch.randperm(8, generator=generator)[:4] for _ in range(17)])
+        weights = torch.rand(17, 4, generator=generator).to(dtype)
         assert torch.equal(probe._grouped_forward(stack, hidden, ids, weights, {}), stack(hidden, ids, weights))
         stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
         routes = probe.capture_routes(model, stacks, {"fit": fit})
@@ -156,3 +158,25 @@ def test_grouped_teacher_taps_hold_stock_grouped_routes_and_scores(arch):
                                                 {"fit": fit})
             native = scores(eager, fit, [0, 1], eager_routes, grouped_backward=False)
             assert grouped[1] == native[1] and grouped[0] == pytest.approx(native[0], rel=1e-5, abs=1e-12)
+
+
+def test_grouped_windows_round_trip_through_spill_tiers(tmp_path):
+    from types import SimpleNamespace
+
+    model = tiny("qwen4")
+    fit = torch.randint(0, 64, (2, 17), generator=torch.Generator().manual_seed(5))
+    stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
+    routes = probe.capture_routes(model, stacks, {"fit": fit})
+    trace = {k: routes[f"fit.layers.0.{k}"] for k in ("topk_ids", "topk_weights")}
+    args = (model, fit, {"lm_head": model.lm_head}, [(stacks[0], expert_groups(0), partial(probe._stage1_route_at, trace))], 3, 7)
+    expected = list(probe._b2_windows(*args))
+    weights = {name: w for window in expected for names, _, ws, _ in window for name, w in zip(names, ws)}
+    guard = SimpleNamespace(check=lambda *a, **kw: True)
+    with probe._B2Replay(weights, guard, "cpu", [probe.SpillTier(str(tmp_path), reserve=0)]) as replay:
+        for window in probe._b2_windows(*args, defer_logits=True):
+            replay.write(window)
+        replay.finish()
+        for got, want in zip(replay, expected, strict=True):
+            assert [n for n, *_ in got] == [n for n, *_ in want]
+            for (_, x, _, g), (_, wx, _, wg) in zip(got, want, strict=True):
+                assert torch.equal(x, wx) and torch.equal(g, wg)

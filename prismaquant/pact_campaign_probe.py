@@ -181,7 +181,7 @@ def _grouped_backward_tap(module, groups, record, routes=None):
     require(not any(p.requires_grad for p in (module.gate_up_proj, module.down_proj)), "trainable expert weights")
     native, linear, function = module.forward, F.linear, _grouped_backward()
     parents = tuple(p for p in ("gate_up_proj", "down_proj") if p in groups)
-    require(parents == tuple(groups), "unexpected packed expert parameter")
+    require(set(parents) == groups.keys(), "unexpected packed expert parameter")
 
     def forward(hidden_states, top_k_index, top_k_weights):
         if routes is not None:
