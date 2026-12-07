@@ -2738,6 +2738,7 @@ def test_b2_unit_scores_do_not_depend_on_wave_mates(monkeypatch, probes, tile):
                                 {"p": 1.5, "q": 2.5}, probes, 21)[0]
         return scores, signatures
 
+    wave(formats)  # Build one-time caches, such as a format's code table, before the traced waves.
     packed, packed_ops = wave(formats)
     alone = [wave([fmt]) for fmt in formats]
     assert packed == {k: v for scores, _ in alone for k, v in scores.items()}
