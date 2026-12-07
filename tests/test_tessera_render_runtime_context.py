@@ -109,6 +109,9 @@ def test_spec_synthesis_threads_explicit_context_through_the_menu(monkeypatch):
     assert render._producer_eligible(NAME, serving_context=expected)
     spec = render.synthesize_tessera_spec(NAME, serving_context=expected)
     assert spec.producer_eligible
+    assert not render.synthesize_tessera_spec(NAME, structure=expected.structure).producer_eligible
+    with pytest.raises(ValueError, match="conflicts with serving context"):
+        render.synthesize_tessera_spec(NAME, serving_context=expected, structure="routed_moe")
     assert seen == [expected, expected]
     assert not render._producer_eligible(NAME)
 

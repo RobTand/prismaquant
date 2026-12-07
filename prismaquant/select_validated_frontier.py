@@ -296,10 +296,11 @@ def _measured_bpp_accounting(row: Mapping, *, pact: bool) -> tuple[str, int | No
     raise ValueError(f"{row.get('label') or row.get('path')}: cannot establish measured bpp scope; remeasure")
 
 
-def _layer_config_from_assignment(assignment: Mapping[str, str]) -> dict:
+def _layer_config_from_assignment(assignment: Mapping[str, str], structures: Mapping[str, str] | None = None) -> dict:
     out = {}
     for name, fmt in sorted(assignment.items()):
-        out[str(name)] = fr.get_format(str(fmt).strip()).autoround_config()
+        structure = structures[name] if structures is not None else None
+        out[str(name)] = fr.get_format(str(fmt).strip(), structure=structure).autoround_config()
     return out
 
 
@@ -1357,7 +1358,7 @@ def _select_measured_frontier(
 
 
 def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapping] = (),
-         _recorded_wave2c: bool = False) -> int:
+         _recorded_wave2c: bool = False, _campaign_structures: Mapping[str, str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Select a measured-kneedle assignment from validate_assignments_kl output",
     )
@@ -1625,7 +1626,7 @@ def main(argv: Sequence[str] | None = None, *, _campaign_controls: Sequence[Mapp
                 f"with its assignment stamp: row={selected_upper!r}, "
                 f"stamp={stamped_upper}B"
             )
-    layer_config = dict(selected_payload) if served else _layer_config_from_assignment(assignment)
+    layer_config = dict(selected_payload) if served else _layer_config_from_assignment(assignment, _campaign_structures)
 
     layer_config_path = Path(args.output_layer_config)
     # This stage OVERWRITES the allocator's layer_config.json, so it must carry

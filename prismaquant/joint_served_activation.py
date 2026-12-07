@@ -50,7 +50,7 @@ def policy_formats(policy):
     return tuple(formats)
 
 
-def static_activation_contract_for(fmt):
+def static_activation_contract_for(fmt, *, structure: str | None = None):
     from .lane_declarations import format_family_for_name
     from .stock_formats import (
         FORMAT_ALIASES, REGISTRY, _refuse_unknown_format,
@@ -71,7 +71,7 @@ def static_activation_contract_for(fmt):
             )
         from .tessera_render import synthesize_tessera_spec
 
-        spec = synthesize_tessera_spec(canonical)
+        spec = synthesize_tessera_spec(canonical, structure=structure)
         if spec is not None:
             return spec.static_activation_contract
     _refuse_unknown_format(fmt, canonical)
@@ -416,7 +416,7 @@ def priced_static_scales(assignment: "Mapping[str, str]",
     return block
 
 
-def bind_joint_served_quantizer(formats_by_qname, *, context="joint Stage B activation pricing"):
+def bind_joint_served_quantizer(formats_by_qname, *, context="joint Stage B activation pricing", structure_by_qname=None):
     """Require the actual served static-A4 operator before activation pricing.
 
     A registered binding includes the inspected image and extension build.
@@ -430,8 +430,10 @@ def bind_joint_served_quantizer(formats_by_qname, *, context="joint Stage B acti
     from .nvfp4_activation_contract import _served_nvfp4_act_qdq_enabled, bind_served_quantizer_identity
 
     served_override = _served_nvfp4_act_qdq_enabled()
-    for fmt in sorted({fmt for formats in formats_by_qname.values() for fmt in formats}):
-        contract = static_activation_contract_for(fmt)
+    structures = structure_by_qname or {}
+    candidates = {(fmt, structures.get(name)) for name, formats in formats_by_qname.items() for fmt in formats}
+    for fmt, structure in sorted(candidates, key=lambda pair: (pair[0], pair[1] or "")):
+        contract = static_activation_contract_for(fmt, structure=structure)
         if contract is not None and (contract.measured_as_served or served_override):
             identity = bind_served_quantizer_identity(require=True, context=context)
             if contract.served_quantizer is not None and contract.served_quantizer != identity:

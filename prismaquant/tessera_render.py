@@ -402,7 +402,7 @@ def _identity_activation(x: torch.Tensor) -> torch.Tensor:
 
 def synthesize_tessera_spec(
         name: str, *, recipe=None, shape=None,
-        serving_context: ServingContext | None = None):
+        serving_context: ServingContext | None = None, structure: str | None = None):
     """Build a ``FormatSpec`` for a Tessera rung on demand, or return None.
 
     Returning None rather than raising for a non-Tessera name is what lets
@@ -411,10 +411,9 @@ def synthesize_tessera_spec(
     naming the registry, not a Tessera parse failure.
 
     ``recipe`` is the wire being described and remains authoritative when
-    explicit. Otherwise ``serving_context.structure`` selects the served wire
-    for rendering and pricing as well as scoping producer eligibility. An
-    absent context preserves the research recipe. Under v5 the attested menu
-    requires a context; research keeps its existing unattested policy.
+    explicit. A structure selects the served wire for rendering and pricing.
+    Producer admission for this wire requires a full serving context.
+    Omitting both selects the research recipe.
     A valid but unattested scoped rung returns a descriptive spec with the
     eligibility gate's False answer; planning a served encode still refuses.
 
@@ -436,7 +435,10 @@ def synthesize_tessera_spec(
         tessera_serving_route,
     )
 
-    structure = serving_context.structure if serving_context else None
+    if serving_context is not None:
+        if structure is not None and structure != serving_context.structure:
+            raise ValueError(f"structure {structure!r} conflicts with serving context {serving_context.structure!r}")
+        structure = serving_context.structure
     parsed = parse_tessera_format_name(name, recipe=recipe, structure=structure)
     if parsed is None:
         return None
@@ -481,35 +483,8 @@ def synthesize_tessera_spec(
         scale_fields = dict(
             group_size=0, scale_bits=16, scale_dtype_name="fp16_row_x_fp32_global")
 
-    # --- the fifth axis: what the decoded tile executes as -----------------
-    # Carried in the fields the registry already uses for exactly this --
-    # ``act_bits``/``act_dtype_name``/``act_group_size``/``min_capability_sm``,
-    # read through the single predicate ``FormatSpec.act_quant_changes_input``
-    # in ``stock_formats`` -- rather than in a new field, so the
-    # allocator's bit-exact cost short-circuit, the KL validator's activation
-    # assignment and the caches all see a Tessera rung's A side the way they
-    # see the NVFP4 and FP8_E4M3 stock rows.
-    #
-    # The activation side is the *serving* format's own, taken by reference
-    # from its registry row: an A-side priced with a second implementation of
-    # NVFP4's quantiser would be a rendering confound on the axis that
-    # measurement showed dominates at W4A4.  Two things come across:
-    #
-    #   * ``activation_quantize_dequantize`` -- the row's no-G callable, which
-    #     for NVFP4 is the dynamic FP32-scale RTN.  It stays what it is (the
-    #     screen baseline consumers without a calibrated maximum can run, and
-    #     the campaign's dynamic *control* in tests/test_tessera_campaign.py).
-    #   * ``static_activation_contract`` -- what the kernel actually executes
-    #     when it has the unit's calibrated maximum: static G, UE4M3 block
-    #     scales (``nvfp4_activation_contract.StaticActivationContract``).
-    #     Re-stamped ``measured_as_served=True`` because a Tessera rung HAS
-    #     no dynamic serving path: the plugin reads the artifact's
-    #     ``trellis_input_global_scale`` and calls ``scaled_fp4_quant``, so the
-    #     served oracle is the measurement -- in the assignment-KL hooks and
-    #     the production cache scorer as it already is in the campaign (#196)
-    #     -- and a unit with no maximum refuses rather than being priced under
-    #     a quantiser the runtime never runs (#205).  Stock ``NVFP4`` keeps its
-    #     own default-off screen policy on the same contract object.
+    # The wire selects the serving route. An explicit T2 operator overrides
+    # its activation arithmetic and has no static input scale.
     route = tessera_serving_route(family, wire, rung)
     if route.activation_source_format is None:
         # Weight-only: the identity, spelled the way every A16 row in the
@@ -519,13 +494,7 @@ def synthesize_tessera_spec(
     else:
         source = get_stock_format(route.activation_source_format)
         activation_qdq = source.activation_quantize_dequantize
-        # WHICH static contract the A side executes is not asked here: it is
-        # ``tessera_formats.route_static_activation_contract``'s one derivation
-        # off the row the route names (#221), shared with the campaign and the
-        # export lane so the three cannot answer it differently.  What stays
-        # here is the step
-        # that is genuinely this function's -- turning the ROW's contract into
-        # the SPEC's by re-stamping the measurement policy.
+        # Tessera prices a static input scale with the served quantizer.
         source_contract = route_static_activation_contract(route)
         static_activation_contract = (
             None if source_contract is None
@@ -598,29 +567,9 @@ def synthesize_tessera_spec(
         # carried on the spec so a resolved spec and a bare name answer alike.
         render_owner=_lane_family().id,
         requires_production_render=_lane_family().requires_production_render,
-        # Producer-eligibility is the AND of two independent gates, and
-        # conflating them is how a rung reaches the DP that cannot be written:
-        #   (a) the wire can carry it -- the grid's digest is a permanent
-        #       commitment in SERIALISABLE_GRIDS;
-        #   (b) a pinned runtime executes it -- read from the pinned serving
-        #       release's own contract (``tessera_lane_admission``), so a rung
-        #       is admitted by a cell the runtime published, never by an edit
-        #       here (principles 9 and 14).
-        # (a) is per-rung and settled here; (b) is one lookup so that a route
-        # attestation CANNOT silently admit an unwritable rung.  ``route``
-        # above is a layout fact, NOT an attestation: a rung whose tile would
-        # materialise into NVFP4 is still not producer-eligible until the
-        # pinned release's table carries a cell that names it.
-        # Asked through ``tessera_menu.route_admission``, the single seam that
-        # reads a serving contract on Tessera's behalf, so this spec and the
-        # allocator's menu cannot disagree about the same rung -- and so the
-        # research mode (``PRISMAQUANT_TESSERA_MENU``) reaches the one gate
-        # ``run-pipeline.sh`` and ``require_producer_formats`` consult, rather
-        # than being a second admission the eligibility check never sees. The
-        # wire half (a) is unconditional in both modes; only the attestation
-        # half (b) relaxes, and it relaxes into ``route_status: unattested``
-        # stamped on the candidate, which is what export fails closed on.
-        producer_eligible=_producer_eligible(name, **(
+        # A structure alone identifies the wire. Only a full serving context
+        # can attest it. Unscoped research retains its existing menu policy.
+        producer_eligible=(structure is None or serving_context is not None) and _producer_eligible(name, **(
             {"serving_context": serving_context} if serving_context is not None else {})),
         # The shape-aware price, for a wire whose per-unit planes make the
         # rate a function of the tensor.  Exactly one of this and
