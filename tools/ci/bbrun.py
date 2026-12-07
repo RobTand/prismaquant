@@ -221,8 +221,11 @@ def agent_command(command, repo, cloud=False, arch="amd64"):
                            '--remote_local_fallback', '--spawn_strategy', '--strategy',
                            '--test_strategy')) for arg in command):
         raise RemoteError('pool routing overrides are forbidden; request coordinator approval for --cloud')
-    # Bazel reads every word after '--' as a target pattern, so the flags go before it.
+    # Bazel reads every word after '--' as a target pattern, so the flags go before it. A bare
+    # option just before '--' can take '--' as its value; only '--name=value' is unambiguous there.
     end = command.index('--') if '--' in command else len(command)
+    if end < len(command) and command[end - 1].startswith('-') and '=' not in command[end - 1]:
+        raise RemoteError(f"write {command[end - 1]}=VALUE: a bare option before '--' makes the delimiter ambiguous")
     return command[:end] + [
         '--remote_executor=grpcs://remote.buildbuddy.io',
         '--remote_local_fallback=false',
@@ -1934,9 +1937,16 @@ def routing_selftest():
                 split = agent_command(command + patterns, args.repo, cloud=selected, arch=arch)
                 assert split == agent_command(command, args.repo, cloud=selected, arch=arch) + patterns, \
                     'routing flags must precede the end-of-options marker'
+                try:
+                    agent_command(command + ['--test_arg'] + patterns, args.repo, cloud=selected, arch=arch)
+                except RemoteError:
+                    pass
+                else:
+                    raise AssertionError("'--test_arg --' must not be read as the delimiter")
+                assert agent_command(command + ['--test_arg=-v'] + patterns, args.repo, cloud=selected, arch=arch)[-3:] == patterns
     print('routing selftest: PASS (repo split; explicit architectures; runner and actions; '
           'runner stays cloud; mandatory local actions allowed; no remote error fallback; '
-          'caller strategy/pool overrides refused; explicit cloud headers; flags before --)')
+          'caller strategy/pool overrides refused; explicit cloud headers; flags before an unambiguous --)')
 
 
 def full_history_selftest():
