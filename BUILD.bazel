@@ -5130,6 +5130,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/catalog_rs",
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/pact_campaign_report",
@@ -5230,6 +5231,7 @@ pq_py_library(
         ":prismaquant/model_profiles/registry",
         ":prismaquant/pact_campaign_roles",
         ":prismaquant/source_read_plan",
+        ":prismaquant/staged_manifest",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//tokenizers",
@@ -5397,6 +5399,17 @@ pq_py_library(
     name = "prismaquant/safetensors_header",
     srcs = [
         "prismaquant/safetensors_header.py",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/rust_env",
+    srcs = [
+        "prismaquant/rust_env.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
     ],
 )
 
@@ -6089,7 +6102,9 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_checkpoint_files",
         ":prismaquant/source_read_plan",
+        ":prismaquant/staged_manifest",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tessera_serving_runtime_pin",
@@ -17419,6 +17434,18 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/residency_map",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/catalog_rs",
+    srcs = [
+        "prismaquant/catalog_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/allocator_core_rs",
+        ":prismaquant/digests",
     ],
 )
 

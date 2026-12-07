@@ -75,7 +75,13 @@ def plan_jobs(plan, base, head):
             or not set(plan['hosted']) <= {'//' + path[:-3].replace('/', ':', 1) for path in files}):
         raise bbrun.RemoteError('Invalid hosted exception assignment')
     jobs = []
-    for index, targets in enumerate(shards, start=1):
+    # The gate's pool split. Pool headers are not in the action digest, so the split only places work;
+    # pairs of one cloud and one self-hosted shard use both pools at once.
+    cloud = [bazel_gate.cloud_shard(index, len(shards)) for index in range(len(shards))]
+    first = sum(cloud)  # cloud takes the lowest indexes
+    for index in sorted(range(len(shards)), key=lambda index: (
+            (index, False) if cloud[index] else (index - first, True))):
+        targets = shards[index]
         selected = sorted(set(tests).intersection(targets))
         mode = 'test' if selected else 'build'
         command = ['bazel', mode, '--config=remote', '--config=ci', '--jobs=16', '--keep_going',
@@ -84,12 +90,12 @@ def plan_jobs(plan, base, head):
             # The gate's test flags give the same action digest, so this fresh execution fills the cache the queue reads.
             # --nouse_action_cache, outside the digest, stops a recycled runner's local cache serving a test (#5856).
             command += ['--flaky_test_attempts=1', '--zip_undeclared_test_outputs', '--nouse_action_cache']
-        jobs.append((f'shard-{index}', mode, command + targets, 'bazel-result.json', selected))
+        jobs.append((f'shard-{index + 1}', mode, command + targets, 'bazel-result.json', selected, cloud[index]))
     # Keep the hosted assignment and omit the full plan's diagnostics from the remote command.
     assignment = {key: hosted[key] for key in ('schema', 'mode', 'base_sha', 'head_sha', 'selected', 'deselect')}
     assignment['population'] = {'version': hosted['population']['version']}
     jobs.append(('hosted', 'step', ['bash', 'tools/ci/prequeue_hosted.sh', head, json.dumps(assignment)],
-                 'hosted-result.json', sorted(files)))
+                 'hosted-result.json', sorted(files), False))
     print(f"{plan['selection']} ({', '.join(plan['reason'])}): {len(population)} targets, "
           f"{len(tests)} amd64 Bazel tests, {len(files)} hosted files", flush=True)
     return jobs
@@ -114,10 +120,11 @@ class Remote:
         self.head, self.branch, self.output = head, branch, output
         self.client = None
 
-    def start(self, mode, command):
+    def start(self, mode, command, cloud=False):
         if self.client is None:
             self.client = bbrun.connect()
         options = ['--full-history'] if mode == 'step' else ['--bazel-receipt', PROGRAM]
+        options += ['--cloud'] if cloud else []
         args = bbrun.parse_args([mode, '--repo', URL, '--commit', self.head, '--branch', self.branch,
                                  '--timeout', '55', '--detach', *options, '--', *command])
         return bbrun.submit_run(self.client, args)
@@ -148,8 +155,8 @@ def prequeue(base, head, output, remote, post):
                'state': 'failure', 'runs': {}}
     runs, live = receipt['runs'], []
 
-    def start(mode, command):
-        live.append(remote.start(mode, command))
+    def start(mode, command, cloud=False):
+        live.append(remote.start(mode, command, cloud))
         return live[-1]
 
     def cancel(*invocations):
@@ -179,13 +186,13 @@ def prequeue(base, head, output, remote, post):
         receipt.update(selection=plan['selection'], reason=plan['reason'],
                        population=plan['architectures']['amd64']['population'])
         for pair in itertools.batched(jobs, 2):
-            for name, mode, command, filename, selected in pair:
-                recorded = runs[name] = {'selected': selected, 'passed': False}
+            for name, mode, command, filename, selected, cloud in pair:
+                recorded = runs[name] = {'selected': selected, 'passed': False, 'cloud': cloud}
                 try:
-                    recorded['invocation'] = start(mode, command)
+                    recorded['invocation'] = start(mode, command, cloud)
                 except ERRORS as error:
                     recorded['error'] = str(error)
-            for name, mode, command, filename, selected in pair:
+            for name, mode, command, filename, selected, _ in pair:
                 recorded = runs[name]
                 if 'invocation' not in recorded:
                     continue

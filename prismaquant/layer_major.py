@@ -110,9 +110,10 @@ def tail_logits(model, ids, hidden):
 
 
 def probe_draws(logits, probes, seed, row, tokens):
-    from .kl_fisher import fisher_probe_scalars
-    return fisher_probe_scalars(logits, seeds=range(seed, seed + probes), token_scope="all",
-                                distribution="rademacher", global_row_offset=row, token_count_override=tokens)
+    """Each probe's logit cotangent in closed form, bit for bit the autograd gradient of its Fisher scalar."""
+    from .kl_fisher import fisher_probe_logit_gradients
+    return fisher_probe_logit_gradients(logits, seeds=range(seed, seed + probes), token_scope="all",
+                                        distribution="rademacher", global_row_offset=row, token_count_override=tokens)
 
 
 class _Overlap:
@@ -267,7 +268,7 @@ class LayerMajor:
             outputs = [o for o, *_ in captured]
             pulled, below = [], []
             for p in range(self.probes):
-                cotangent = torch.autograd.grad(next(draws), out, retain_graph=True)[0] if head else incoming[p]
+                cotangent = next(draws) if head else incoming[p]
                 *grads, g = torch.autograd.grad(out, [*outputs, h], cotangent, retain_graph=p + 1 < self.probes,
                                                 allow_unused=True)
                 del cotangent

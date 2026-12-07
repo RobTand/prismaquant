@@ -86,6 +86,28 @@ temporary copy of the raw dependency export with query edges for blame,
 preserving the gate's selection graph. The released v42 CLI does not
 implement `explain`; the adapter reports that error explicitly.
 
+## Rust crates
+
+`MODULE.bazel` adds `rules_rust` with the Rust 1.88 toolchain for amd64 and arm64
+executors. `tools/bazel/BUILD.bazel` calls the `pq_crate` macro of
+`tools/bazel/rust.bzl` once for each crate in `rust/crates/`. The macro declares
+the crate's cdylib, library or binary, a `rust_test` for its unit tests, and one
+`rust_test` for each file under its `tests/` directory. An integration test gets
+`CARGO_BIN_EXE_<crate>` as a runfiles path to the binary, as Cargo gives it.
+
+The crate sources are files of the root package, so each crate lists them. A
+missing file fails the compile. Each `Cargo.lock` has its own `crate_universe`
+hub (`@crates_<name>`). This keeps the exact pins and features of each crate:
+one Cargo workspace would unify the `serde_json` features `arbitrary_precision`
+and `float_roundtrip` and change how numbers are parsed. After a `Cargo.toml`,
+`Cargo.lock` or `MODULE.bazel` change, regenerate `MODULE.bazel.lock` with
+`bazel mod deps --lockfile_mode=update` in a Flux job, because CI uses
+`--lockfile_mode=error`.
+
+The gate population includes every `rust_test`, so the merge gate and the
+post-merge records build and test the crates on both pools. The Python bridges
+still find their engines through the variables in `prismaquant/rust_env.py`.
+
 ## Python bridge and baseline maintenance
 
 Until generated BUILD files are available, run:
@@ -128,6 +150,21 @@ to BuildBuddy's hosted arm64 executors, with no fallback. Remote Bazel runners
 keep their existing four-CPU cloud placement. Hosted pytest exception lanes stay
 on GitHub-hosted runners.
 
+An amd64 PR or queue gate with two or more shards also uses BuildBuddy's cloud
+x64 executors. Post-merge records stay on `selfhosted-amd64`, because they run one
+shard at a time and give the times in `tools/ci/gate_durations.json`.
+The lowest third of the shards, at least one, send the remote execution headers
+`use-self-hosted-executors=false` and `Pool=default` (`bbrun.pool_headers`).
+The other shards stay on `selfhosted-amd64`. The planner fills the cloud shards
+with the longest tests, up to their share of the estimated time, and balances the
+rest across the self-hosted shards. Bazel computes the action key on the client
+from the platform properties. The headers are request metadata that BuildBuddy
+applies after those properties, so they do not change the key. Thus both pools
+read and write the same action-cache entries: the prequeue and gate shard counts
+and pool splits can differ without a cache miss. Prequeue starts its shards in
+pairs of one cloud and one self-hosted shard and sends `--cloud` to `bbrun.py`
+for each cloud shard.
+
 PR fallback submits six amd64 shards. For an impacted PR, each shard budget is
 one sixth of the full eligible test count or estimated test time. The planner
 runs the selection itself if it fits both budgets. A selection with only build
@@ -136,9 +173,11 @@ Empty selections submit no execution work.
 For larger selections, the planner divides each selected total by its budget
 and rounds up. It takes the greater count, capped at six and at the number of
 selected tests. Each child runs one partition. Post-merge records and
-development runs submit one shard at a time. Each amd64 shard sets `--jobs` to
-36 divided by its batch size, rounded down, with a maximum of 16: 6 for a
-six-shard PR gate and 16 for a record shard. Each arm64
+development runs submit one shard at a time. Concurrent amd64 shards share the
+budget of their pool: 36 jobs on `selfhosted-amd64` and 16 on cloud x64. Each
+shard sets `--jobs` to its pool budget divided by the number of its pool's shards
+in the batch, rounded down, with a maximum of 16: 8 for each cloud shard and 9
+for each self-hosted shard of a six-shard PR gate, and 16 for a record shard. Each arm64
 shard uses `--jobs=16`. Each child runner has a 55-minute request cap and a
 58-minute controller deadline. GitHub allows 140 minutes for the job.
 Mergify applies its separate 90-minute check timeout.
@@ -156,7 +195,7 @@ bound gate overlap. There is no shared GitHub job concurrency group, because
 GitHub cancels an older pending job when a newer one queues, causing Mergify
 to see a failed check and dequeue it. For Bazel, lock or workflow changes, one
 batch-draft fallback controller with six shards can submit six Remote
-Bazel runs per repo. Extra runs queue on the self-hosted executors
+Bazel runs per repo. Extra runs queue on the executors of their pool
 rather than fail; this appears as longer shards, not errors. This exception does
 not permit concurrent agent or development runs.
 

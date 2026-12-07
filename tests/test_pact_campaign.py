@@ -27,7 +27,7 @@ from prismaquant.pact_campaign_offload import arm_view, bind_export, body_source
 from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan, shared_files
 from prismaquant.pact_campaign_prices import assemble_prices, cost_table
 from prismaquant.pact_campaign_probe import source_activation_scales
-from tests.full_model_b2 import measure_full_model
+from tests.full_model_b2 import full_model_windows, measure_full_model
 from prismaquant.pact_campaign_select import select, verify_workload_dispatch
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
@@ -2263,12 +2263,21 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
         assert argv[:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/f"{stage}.json")]
 
 
-@pytest.mark.parametrize("stage", ["solve", "replay", "stage1", "stage2"])
+@pytest.mark.parametrize("stage", ["replay", "stage1", "stage2"])
 def test_campaign_refuses_dl380_measurement_before_opening_inputs(tmp_path, monkeypatch, capsys, stage):
     monkeypatch.setattr("socket.gethostname", lambda: "dl380g10")
     with pytest.raises(SystemExit) as exc:
         campaign_main([stage, str(tmp_path/"unopened"), str(tmp_path/"out")])
     assert exc.value.code == 2 and "#5489" in capsys.readouterr().err
+    assert not (tmp_path/"out").exists()
+
+
+def test_campaign_solve_allowed_on_dl380(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("socket.gethostname", lambda: "dl380g10")
+    with pytest.raises(SystemExit) as exc:
+        campaign_main(["solve", str(tmp_path/"missing.json"), str(tmp_path/"out")])
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and "#5489" not in err and "missing.json" in err
     assert not (tmp_path/"out").exists()
 
 
@@ -2603,7 +2612,8 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     g = torch.randn(4, 11, generator=generator).bfloat16()
     def teacher(input_ids, **_):
         return SimpleNamespace(logits=proj(x[input_ids]))
-    monkeypatch.setattr("prismaquant.kl_fisher.fisher_probe_scalar", lambda out, **kw: (out * g).sum())
+    monkeypatch.setattr("prismaquant.kl_fisher.fisher_probe_logit_gradients",
+                        lambda logits, *, seeds, **kw: (g.reshape(logits.shape).clone() for _ in seeds))
     maxima = {"p": 1.5}
     qdq = perturbed_x_cache._activation_qdq
     reference = {}
@@ -2631,6 +2641,120 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     assert values == pytest.approx(reference, rel=1e-5) and counts == {"p": 1}
     assert [call.args[1].name for call in calls.call_args_list] == [formats[i] for i in (1, 3, 4)]
     assert Counter(matmuls) == {3: 12, 2: 4}  # One W and three distinct A products per tile.
+
+
+def test_b2_logit_cotangents_equal_autograd_of_each_probe_scalar():
+    from prismaquant.kl_fisher import fisher_probe_scalar
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5925)
+        head = torch.nn.Linear(3, 5, bias=False).requires_grad_(False)
+    ids = torch.tensor([[0, 1], [2, 0]])
+    def teacher(input_ids, **_):
+        return SimpleNamespace(logits=head(torch.nn.functional.one_hot(input_ids, 3).float()))
+
+    windows = list(full_model_windows(teacher, ids, {"head": head}, [], 4, 7000))
+    for row, [(names, x, _, g)] in enumerate(windows):
+        logits = head(x).requires_grad_()
+        expected = torch.stack([torch.autograd.grad(fisher_probe_scalar(
+            logits, seed=seed, token_scope="all", distribution="rademacher", global_row_offset=row,
+            token_count_override=ids.numel()), logits)[0] for seed in range(7000, 7004)])
+        # The head's pullback is the identity, so a shared seed buffer would repeat one probe.
+        assert names == ("head",) and torch.equal(g, expected.squeeze(1)) and not torch.equal(g[0], g[1])
+
+
+def test_b2_source_dtype_delta_rounds_like_the_fp32_round_trip():
+    finite = torch.arange(1 << 16, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    finite = finite[finite.isfinite()]  # Both signed zeros, subnormals and every exponent gap.
+    generator = torch.Generator().manual_seed(5925)
+    for _ in range(4):
+        source = finite[torch.randperm(finite.numel(), generator=generator)]
+        fused = torch.sub(finite, source, out=torch.empty(finite.shape))
+        reference = (finite.float() - source.float()).to(torch.bfloat16).float()
+        assert torch.equal(fused.view(torch.int32), reference.view(torch.int32))
+
+
+@pytest.mark.parametrize("probes", [1, 3])
+@pytest.mark.parametrize("tile", [None, 48, 16])
+def test_b2_unit_scores_do_not_depend_on_wave_mates(monkeypatch, probes, tile):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant import pact_campaign_probe as probe
+    from tests.priced_model_screen import bind_priced_model_screen
+
+    bind_priced_model_screen()
+    if tile is not None:
+        monkeypatch.setattr(probe, "STAGE1_TILE_ELEMENTS", tile)  # 16 also splits the probes.
+    formats = [BF + "_R1024", FP8 + "_R1024@e4m3_per_row_unfloored_t2", FP8 + "_R1088@e4m3_per_row_unfloored_t2",
+               FP4 + "_R896@e2m1_group16_ue4m3_dynamic_t2", STATIC_NVFP4]
+    generator = torch.Generator().manual_seed(5925)
+    x = torch.randn(12, 16, generator=generator).bfloat16()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5925)
+        dense = {n: torch.nn.Linear(16, 11, bias=False, dtype=torch.bfloat16).requires_grad_(False) for n in "pq"}
+    renders = {(n, f): torch.randn(11, 16, generator=generator).bfloat16() for n in dense for f in formats}
+    def teacher(input_ids, **_):
+        return SimpleNamespace(logits=sum(m(x[input_ids]) for m in dense.values()))
+
+    def wave(menu):
+        signatures = set()
+        class Trace(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                signatures.add((func, tuple((a.dtype, tuple(a.shape), a.stride()) for a in args
+                                            if isinstance(a, torch.Tensor))))
+                return func(*args, **(kwargs or {}))
+        with Trace():
+            scores = measure_full_model(teacher, torch.arange(12).reshape(2, 6), dense, None, None,
+                                {k: r for k, r in renders.items() if k[1] in menu}, menu,
+                                {"p": 1.5, "q": 2.5}, probes, 21)[0]
+        return scores, signatures
+
+    wave(formats)  # Build one-time caches, such as a format's code table, before the traced waves.
+    packed, packed_ops = wave(formats)
+    alone = [wave([fmt]) for fmt in formats]
+    assert packed == {k: v for scores, _ in alone for k, v in scores.items()}
+    assert len(packed) == 10 and min(packed.values()) > 0
+    for first, second in ((formats[:2], formats[2:]), (formats[::2], formats[1::2]), (formats[::-1], [])):
+        assert packed == wave(first)[0] | (wave(second)[0] if second else {})
+    # No operation in a packed wave has a shape that the formats alone lack.
+    assert packed_ops == set().union(*(ops for _, ops in alone))
+
+
+def test_b2_delta_tile_keeps_each_render_layout():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant.pact_campaign_probe import _projection_scores
+
+    generator = torch.Generator().manual_seed(5933)
+    weight = torch.randn(11, 16, generator=generator).bfloat16()
+    renders = {("p", f): torch.randn(16, 11, generator=generator).bfloat16().T for f in "wa"}  # Column-major.
+    rows = torch.randn(5, 16, generator=generator).bfloat16().float()
+    dx, g = torch.randn(5, 16, generator=generator), torch.randn(3, 5, 11, generator=generator)
+
+    def products(score):
+        layouts = []
+        class Layouts(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func is torch.ops.aten.mm.default:
+                    layouts.append(args[1].stride())
+                return func(*args, **(kwargs or {}))
+        with Layouts():
+            return score(), layouts
+
+    def reference():  # The FP32 round trip at ab7348b7d8 keeps the render's layout.
+        expected = {}
+        for fmt in "wa":
+            rendered = renders["p", fmt].float()
+            dw = (rendered - weight.float()).to(weight.dtype).float()
+            expected[fmt] = g.reshape(3, -1) @ (rows @ dw.T).reshape(-1)
+            if fmt == "a":
+                expected[fmt] = expected[fmt] + g.reshape(3, -1) @ (dx @ rendered.T).reshape(-1)
+        return expected
+
+    scores, layouts = products(lambda: _projection_scores("p", weight, g, rows, rows, renders,
+                                                          {None: (None, ["w"]), "k": (None, ["a"])}, {},
+                                                          deltas={"k": dx}))
+    expected, reference_layouts = products(reference)
+    assert layouts == reference_layouts == [(11, 1)] * 3
+    assert all(torch.equal(scores[fmt], expected[fmt]) for fmt in "wa")
 
 
 def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):
@@ -2825,7 +2949,6 @@ def test_physical_checkpoint_scales_match_dense_and_routed_groups(tmp_path):
 
 def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, monkeypatch):
     from prismaquant import pact_campaign_io as io
-    from prismaquant.pact_campaign import solve_campaign
     from prismaquant.pact_campaign_control import fill_control, served_weight_digest
     host_file = tmp_path/"host"
     monkeypatch.setattr(io, "SPARK_HOST_FILE", host_file)
@@ -2837,8 +2960,7 @@ def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, m
         if host == "sparklina":
             io.require_spark_host()
             continue
-        for function, args in ((solve_campaign, ({},tmp_path,tmp_path)),
-                               (select, ({"fill_control":{}},tmp_path,tmp_path)),
+        for function, args in ((select, ({"fill_control":{}},tmp_path,tmp_path)),
                                (fill_control, ({},tmp_path,tmp_path,"selected",{})), (served_weight_digest, (tmp_path,))):
             with pytest.raises(ValueError, match="#5489"):
                 function(*args)

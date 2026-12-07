@@ -26510,7 +26510,8 @@ The model's own forward supplies every decoder layer argument, so each layer cal
 A layer that receives state other than its hidden input refuses: two recorder passes, which differ only in what each
 layer returns, must give every other layer argument bitwise equal, so no argument comes from an earlier layer.
 The forward sweep runs each layer once over every fit sequence and keeps only the layer inputs from the first scored layer on.
-The reverse sweep starts at the output head: it draws the Fisher probe cotangents of the logits from the original row seeds.
+The reverse sweep starts at the output head. It builds each probe's logit cotangent in closed form from the original
+row seeds, bit for bit the autograd gradient of `fisher_probe_scalar`, and starts the backward at the logits.
 It then recomputes one layer at a time, last to first, from its kept input. One backward per probe and sequence gives
 the cotangents of that layer's taps and of its input. The worker scores the taps at once and writes no taps to scratch.
 The layer input cotangents replace the ones above them in a second plane, so each layer reads one plane and writes the other.
@@ -26541,7 +26542,9 @@ If a wave exceeds the current budget, it replans the remaining shard-format pair
 The scoring budget of a layer includes its saved activations, tapped outputs and their cotangents, the probe cotangents
 of its input and output rows with one read ahead and one write behind, and Fisher buffers at the head.
 Stage 1 scores large projections in output-row tiles. It sums the weight and activation terms separately in FP32 and adds them before squaring.
-Probes share each rendered weight delta. Projections with the same input, quantizer and effective static maximum share an activation delta.
+Probes share each rendered weight delta. One subtraction in the source dtype writes it to an FP32 tile.
+A projection's score for one format does not depend on the other formats in its wave.
+Projections with the same input, quantizer and effective static maximum share an activation delta.
 BF16 activations skip that product. [Qwen4 Stage 1 timing, parity, and energy measurements](measurements/2026-12-07-qwen4-stage1-b2-gb10.md)
 It reconstructs large WINDOW roles in row slices with the pinned Tessera decoder.
 A routed projection receives zero B2 and zero gradient sequences only when its expert is absent from the pinned fit trace.

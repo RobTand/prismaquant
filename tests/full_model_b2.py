@@ -24,10 +24,10 @@ def full_model_windows(model, fit_ids, dense, packed, probes, seed):
                 raise ValueError("incomplete or repeated dense taps")
             outputs = [out for out, *_ in captured]
             gradients = [[] for _ in outputs]
-            for i, scalar in enumerate(probe_draws(logits, probes, seed, sequence, fit_ids.numel()) if captured else ()):
-                if not scalar.requires_grad:
+            for i, cotangent in enumerate(probe_draws(logits, probes, seed, sequence, fit_ids.numel()) if captured else ()):
+                if not logits.requires_grad:
                     raise ValueError(f"priced owners have no gradient: {names[:3]}")
-                grads = torch.autograd.grad(scalar, outputs, retain_graph=i + 1 < probes, allow_unused=True)
+                grads = torch.autograd.grad(logits, outputs, cotangent, retain_graph=i + 1 < probes, allow_unused=True)
                 if any(g is None for g in grads):
                     raise ValueError(f"priced projection has no gradient: {names[:3]}")
                 for group, g in zip(gradients, grads, strict=True):

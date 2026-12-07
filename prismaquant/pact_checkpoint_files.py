@@ -1,7 +1,9 @@
 """Check frozen PACT checkpoint tensors and native loader assets."""
 
 from collections import defaultdict
+from contextlib import ExitStack
 from ctypes import c_float
+import os
 from math import isfinite
 from os import fstat
 from stat import S_ISREG
@@ -35,6 +37,32 @@ def checked_tensor_header(path):
     except SafetensorError as exc:
         raise ValueError(f"invalid safetensors at {path}: {exc}") from exc
     return header, start, size
+
+
+def pinned_shard_identities(path, digest, layout, copy=None):
+    """Hash one shard in a single read; return its tensor identities when the bytes equal the pin and layout."""
+    from .digests import IncrementalSha256, SafetensorsSpanDigests
+    from .staged_manifest import open_regular
+
+    with ExitStack() as stack:
+        source = stack.enter_context(os.fdopen(open_regular(str(path)), "rb"))
+        target = copy and stack.enter_context(copy.open("xb"))
+        whole, spans, head = IncrementalSha256(), SafetensorsSpanDigests(fstat(source.fileno()).st_size), bytearray()
+        while chunk := source.read(1 << 24):
+            whole.update(chunk)
+            spans.update(chunk)
+            if target:
+                target.write(chunk)
+            if len(head) < 8 or len(head) < 8 + int.from_bytes(head[:8], "little") <= 100_000_008:
+                head += chunk
+    record = spans.record()
+    require(whole.hexdigest() == digest and record, f"file identity differs for {path.name}")
+    header = loader_json(bytes(head[8:8 + int.from_bytes(head[:8], "little")]))
+    header.pop("__metadata__", None)
+    require(header == layout, f"MTP source tensor layout differs at {path.name}")
+    if copy:
+        copy.chmod(0o444)
+    return {name: [row["dtype"], row["shape"], record["tensor_sha256"][name]] for name, row in header.items()}
 
 
 def tensor_parts(checkpoint, mapping, keys, headers):
