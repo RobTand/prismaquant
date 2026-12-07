@@ -99,25 +99,23 @@ def authenticated_fixed_source(plan, expected_files):
     return identities, config
 
 
-def mtp_source_stamp(base, override):
-    """Validate the spec's MTP source and return its directory and catalog stamp."""
+def mtp_source_stamp(override):
+    """Validate the spec's MTP source and return its catalog stamp."""
     require(isinstance(override, dict), "invalid MTP source")
     revision, files, directory = (override.get(key) for key in ("revision", "files", "directory"))
     require(isinstance(revision, str) and revision and not revision.isspace() and isinstance(files, dict) and files
-            and all(isinstance(name, str) and isinstance(digest, str) for name, digest in files.items())
+            and all(isinstance(name, str) and Path(name).name == name and isinstance(digest, str)
+                    for name, digest in files.items())
             and isinstance(directory, str) and directory and ".." not in Path(directory).parts, "invalid MTP source")
-    root = base / directory
-    require(not any(path.is_symlink() for path in (root, *root.parents)[:len(Path(directory).parts)]),
-            "MTP source directory must not pass through a symlink")
-    return root, dict(revision=revision, files=dict(sorted(files.items())))
+    return dict(revision=revision, files=dict(sorted(files.items())))
 
 
 def read_mtp_source(plan, base, override, copy=None):
     """Read each pinned MTP source shard once; return its stamp, tensor map and tensor identities."""
     from .pact_checkpoint_files import checked_tensor_header, pinned_shard_identities
 
-    root, stamp = mtp_source_stamp(base, override)
-    model, mapping, identities = Path(plan["model"]), {}, {}
+    stamp = mtp_source_stamp(override)
+    model, root, mapping, identities = Path(plan["model"]), base / override["directory"], {}, {}
     for name, digest in stamp["files"].items():
         layout = {key: row for key, row in checked_tensor_header(str(model / name))[0].items() if key != "__metadata__"}
         require(mapping.keys().isdisjoint(layout), f"duplicate tensor in MTP source shard {name}")
@@ -129,15 +127,17 @@ def read_mtp_source(plan, base, override, copy=None):
 def mtp_source_identities(plan, base, override, source_files, identities):
     """Take MTP identities from a second source whose other bytes equal the plan source."""
     from .pact_campaign_roles import optional_component
-    from .pact_checkpoint_files import open_regular
+    from .staged_manifest import open_regular
 
-    root, stamp = mtp_source_stamp(base, override)
+    stamp = mtp_source_stamp(override)
     require(stamp["files"].keys() <= source_files.keys(), "MTP source files must be plan source shards")
     digests = {}
     for name in ("config.json", INDEX):
-        if name == "config.json" or os.path.lexists(root / name):
-            with open_regular(root / name) as handle:
+        try:
+            with os.fdopen(open_regular(str(base / override["directory"] / name)), "rb") as handle:
                 digests[name] = bytes_sha256hex(handle.read())
+        except FileNotFoundError:
+            require(name == INDEX, "MTP source has no config.json")
     require(digests["config.json"] == plan["config_sha256"] and digests.get(INDEX) == plan["index_sha256"],
             "MTP source config or index differs from the plan source")
     _, mapping, new = read_mtp_source(plan, base, override)

@@ -706,9 +706,13 @@ def _mtp_source(root, spec, damage=None):
     if damage != "stale-census":
         receipt = _json(root / spec["optional_resident_bytes"]["mtp"]["path"])
         census = _json(root / receipt["enabled_census"]["path"])
-        census["mtp_source_sha256"] = receipt["mtp_source_sha256"] = codec.sha256(stamp)
-        receipt["enabled_census"] = _replace(root, "mtp-census-updated.json", census)
+        receipt["mtp_source_sha256"] = codec.sha256(stamp)
+        if damage != "stale-enabled-census":
+            census["mtp_source_sha256"] = receipt["mtp_source_sha256"]
+            receipt["enabled_census"] = _replace(root, "mtp-census-updated.json", census)
         spec["optional_resident_bytes"]["mtp"] = _replace(root, "mtp-residency-updated.json", receipt)
+    if damage == "stamped-without-source":
+        del spec["mtp_source"]
     return stamp
 
 
@@ -737,8 +741,10 @@ def test_package_takes_mtp_from_pinned_source(tmp_path, monkeypatch):
     ("dtype", "MTP source tensor layout differs"), ("shape", "MTP source tensor layout differs"),
     ("pin", "file identity differs for original.safetensors"), ("file", "must be plan source shards"),
     ("revision", "invalid MTP source"), ("space-revision", "invalid MTP source"), ("files-list", "invalid MTP source"),
-    ("dotdot", "invalid MTP source"), ("symlink-dir", "must not pass through a symlink"),
+    ("dotdot", "invalid MTP source"), ("symlink-dir", "Too many levels of symbolic links"),
     ("symlink-shard", "Too many levels of symbolic links"), ("stale-census", "mtp resident receipt scope differs"),
+    ("stamped-without-source", "mtp resident receipt scope differs"),
+    ("stale-enabled-census", "optional census scope or body assignment differs"),
 ])
 def test_package_refuses_unsafe_mtp_source(tmp_path, monkeypatch, capsys, damage, error):
     spec = _make_campaign(tmp_path, monkeypatch, passthrough=True)
@@ -782,7 +788,7 @@ def test_indexed_mtp_source_needs_every_mtp_shard(tmp_path, damage):
                    for key in ("mtp.a.weight", "mtp.b.weight", "mtp.c.weight"))
         return
     error = {"index": "config or index differs", "quantized-body": "changes non-MTP tensors ['body.b.weight']",
-             "fifo": "expected a regular file"}.get(damage, "hold every passthrough MTP tensor")
+             "fifo": "staged input must be a regular file"}.get(damage, "hold every passthrough MTP tensor")
     with pytest.raises(ValueError, match=re.escape(error)):
         mtp_source_identities(*args)
 

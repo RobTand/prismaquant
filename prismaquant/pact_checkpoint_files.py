@@ -40,20 +40,13 @@ def checked_tensor_header(path):
     return header, start, size
 
 
-def open_regular(path):
-    """Open one regular file without following a final symlink or blocking on a FIFO."""
-    handle = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
-    if not S_ISREG(fstat(handle.fileno()).st_mode):
-        handle.close()
-        raise ValueError(f"expected a regular file at {path}")
-    return handle
-
-
 def pinned_shard_identities(path, digest, layout, copy=None):
     """Hash one shard in a single read; return its tensor identities when the bytes equal the pin and layout."""
+    from .staged_manifest import open_regular
+
     whole = hashlib.sha256()
     with ExitStack() as stack:
-        source = stack.enter_context(open_regular(path))
+        source = stack.enter_context(os.fdopen(open_regular(str(path)), "rb"))
         target = copy and stack.enter_context(copy.open("xb"))
 
         def take(count, sink):

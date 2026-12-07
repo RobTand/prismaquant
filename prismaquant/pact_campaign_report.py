@@ -764,8 +764,8 @@ def _optional_residency(spec, base, priced, variants):
 
     refs = spec["optional_resident_bytes"]
     # An MTP head from a second source binds its enabled census to that source; the body baseline keeps Stage 0-3.
-    head_source = {} if (override := spec.get("mtp_source")) is None else dict(
-        mtp_source_sha256=codec.sha256(mtp_source_stamp(base, override)[1]))
+    head_source = dict(mtp_source_sha256=None if (override := spec.get("mtp_source")) is None else
+                       codec.sha256(mtp_source_stamp(override)))
     require(refs.keys() == set(OPTIONAL_HEADS), "supply vision and MTP residency receipts or null")
     inputs = priced["inputs"]
     catalog = read_pin(Path(priced["input_directory"]), inputs["catalog"])
