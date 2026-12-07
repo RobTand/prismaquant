@@ -230,3 +230,10 @@ def test_bazel_runtime_loads_runfiles_engines_through_rust_env(tmp_path):
     with pytest.raises(RustEnvError, match='sha256 mismatch'):
         engines('b' * 64)
     assert runtime.rust_engines({'RUNFILES_DIR': str(tmp_path / 'absent')}, tmp_path) == {}
+
+
+@pytest.mark.skipif(not Path('tools/bazel/rust_bins.json').is_file(), reason='only Bazel runfiles hold the built engines')
+def test_bazel_tests_receive_every_known_engine():
+    import os
+
+    assert {path_env for path_env, _, _ in KNOWN_CRATES.values()} <= os.environ.keys()
