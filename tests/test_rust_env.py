@@ -31,6 +31,7 @@ EXPECTED_CRATE_CONTRACT: dict[str, tuple[str, str | None, tuple[str, str] | None
         "PQ_ANCHORED_COST_RS_SHA256",
         ("PQ_ANCHORED_COST_ENGINE", "rust"),
     ),
+    "pq-catalog-rs": ("PQ_CATALOG_RS", "PQ_CATALOG_RS_SHA256", None),
     "pq-frontier-trace-rs": ("PQ_FRONTIER_TRACE_RS", "PQ_FRONTIER_TRACE_RS_SHA256", None),
     "pq-graph-rs": ("PQ_GRAPH_RS_BIN", None, None),
     "pq-joint-quanta-rs": (
@@ -90,7 +91,7 @@ def _write_full_manifest(tmp_path: Path, *, arch: str | None = None) -> tuple[Pa
     return manifest, paths, shas
 
 
-def test_all_12_crates_and_25_env_keys(tmp_path: Path) -> None:
+def test_all_13_crates_and_27_env_keys(tmp_path: Path) -> None:
     manifest, paths, shas = _write_full_manifest(tmp_path)
     env = load_rust_env(manifest)
     expected_keys = {
@@ -101,7 +102,7 @@ def test_all_12_crates_and_25_env_keys(tmp_path: Path) -> None:
     }
     assert KNOWN_CRATES == EXPECTED_CRATE_CONTRACT
     assert ALLOWED_ENV_KEYS == expected_keys
-    assert len(expected_keys) == 25
+    assert len(expected_keys) == 27
     assert set(env) == expected_keys
     for name, (path_env, sha_env, mode_pair) in EXPECTED_CRATE_CONTRACT.items():
         assert env[path_env] == str(paths[name])
@@ -232,7 +233,7 @@ def test_bazel_runtime_loads_runfiles_engines_through_rust_env(tmp_path):
     assert runtime.rust_engines({'RUNFILES_DIR': str(tmp_path / 'absent')}, tmp_path) == {}
 
 
-@pytest.mark.skipif(not Path('tools/bazel/rust_bins.json').is_file(), reason='only Bazel runfiles hold the built engines')
+@pytest.mark.skipif(not Path.cwd().parent.name.endswith('.runfiles'), reason='runs in Bazel runfiles only')
 def test_bazel_tests_receive_every_known_engine():
     import os
 

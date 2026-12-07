@@ -42,6 +42,7 @@ KNOWN_CRATES: dict[str, tuple[str, str | None, tuple[str, str] | None]] = {
         "PQ_ANCHORED_COST_RS_SHA256",
         ("PQ_ANCHORED_COST_ENGINE", "rust"),
     ),
+    "pq-catalog-rs": ("PQ_CATALOG_RS", "PQ_CATALOG_RS_SHA256", None),
     "pq-frontier-trace-rs": ("PQ_FRONTIER_TRACE_RS", "PQ_FRONTIER_TRACE_RS_SHA256", None),
     "pq-graph-rs": ("PQ_GRAPH_RS_BIN", None, None),
     "pq-joint-quanta-rs": (
