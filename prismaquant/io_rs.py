@@ -63,8 +63,10 @@ _SIGNATURES = {
 #: ``os.uname().machine`` -> (library path, SHA-256 of its bytes), built and published by
 #: ``rust/crates/pq-io-rs/flux-check.sh``.
 PINS = {
-    "x86_64": ("/mnt/shared/rust-bins/x86_64/pq-io-rs-74bb2042d860/libpq_io_rs.so",
-               "74bb2042d860bf02f082385613ec854b742405e004618a0851adc7309dbd2319"),
+    "x86_64": ("/mnt/shared/rust-bins/x86_64/pq-io-rs-5490b42a9ae0/libpq_io_rs.so",
+               "5490b42a9ae06c271b5e8f99ce834922d79b67865d25e966ad80faa0c0b55d1b"),
+    "aarch64": ("/mnt/shared/rust-bins/aarch64/pq-io-rs-613dce78508b/libpq_io_rs.so",
+                "613dce78508b4fd9590161d46e74fdc50742e4fb9231b9dd27632574a783e40f"),
 }
 _cache: dict = {}
 _lock = threading.Lock()
