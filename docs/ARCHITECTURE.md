@@ -26558,7 +26558,7 @@ tiers also charge the teacher's layer window: two layers and their largest decod
 The device tier also charges the head recompute, which the reverse sweep runs whether the head is priced or not.
 A job with fixed wires only walks every layer, so the initialization audit always covers the whole source. At the end,
 the audit must be complete and no source file may have changed since the teacher opened.
-A priced routed stack whose experts backend does not compute through `F.linear` (grouped or batched) refuses before
+A priced routed stack whose experts backend no tap observes (stock grouped or batched) refuses before
 any sweep.
 A projection belongs to the decoder layer that owns its module. The worker decodes a wire only while its layer is
 installed, because the decode reads the live source weight.
