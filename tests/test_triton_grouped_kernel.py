@@ -8,6 +8,7 @@ import torch
 
 pytest.importorskip("triton", reason="prismaquant.kernels.triton_grouped defines its kernels with Triton at import")
 
+from prismaquant import grouped_experts  # noqa: E402
 from prismaquant.kernels import triton_grouped as tg  # noqa: E402
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="the grouped kernel runs on CUDA")
@@ -59,7 +60,7 @@ def test_grouped_expert_block_matches_the_eager_loop_forward_and_backward(dtype)
     cotangent = torch.randn(33, 64, generator=g, device="cuda").to(dtype)
     eager = module(hidden, ids, weights)
     want = torch.autograd.grad(eager, [hidden, weights], cotangent)
-    grouped = tg.experts(module, hidden, ids, weights)
+    grouped = grouped_experts.experts(module, hidden, ids, weights)
     got = torch.autograd.grad(grouped, [hidden, weights], cotangent)
     for x, y in ((grouped, eager), *zip(got, want)):
         assert ((x.double() - y.double()).norm() / y.double().norm()) < TOLERANCE[dtype]
@@ -74,8 +75,8 @@ def test_sentinel_experts_add_nothing():
     kept = ids.clone()
     kept[ids == 8] = 0
     masked = weights * (ids < 8)
-    out = tg.experts(module, hidden, ids, weights)
-    torch.testing.assert_close(out, tg.experts(module, hidden, kept, masked.detach()), rtol=1e-6, atol=1e-6)
+    out = grouped_experts.experts(module, hidden, ids, weights)
+    torch.testing.assert_close(out, grouped_experts.experts(module, hidden, kept, masked.detach()), rtol=1e-6, atol=1e-6)
     d_hidden, d_weights = torch.autograd.grad(out.sum(), [hidden, weights])
     assert torch.isfinite(d_hidden).all() and not d_weights[ids == 8].any()
 
@@ -86,14 +87,14 @@ def test_graph_capture_needs_no_host_synchronization():
     ids = torch.randint(0, 8, (64, 4), device="cuda")
     hidden = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16)
     weights = torch.rand(64, 4, device="cuda", dtype=torch.bfloat16)
-    expected = tg.experts(module, hidden, ids, weights)
+    expected = grouped_experts.experts(module, hidden, ids, weights)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream):
-        tg.experts(module, hidden, ids, weights)
+        grouped_experts.experts(module, hidden, ids, weights)
         with torch.cuda.graph(graph, stream=stream):
-            captured = tg.experts(module, hidden, ids, weights)
+            captured = grouped_experts.experts(module, hidden, ids, weights)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, expected)

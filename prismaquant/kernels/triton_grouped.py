@@ -1,4 +1,4 @@
-"""Grouped expert GEMM and the SiLU-gated expert block, with no host synchronization.
+"""A grouped expert GEMM with no host synchronization.
 
 ``grouped_mm(a, b, offs)`` multiplies the rows of group ``g`` (``offs[g-1] <= r < offs[g]``)
 of ``a`` (S, K) by ``b[g]`` (K, N). Tile tables are built on the device, so a CUDA graph
@@ -6,14 +6,9 @@ can capture every call. ``torch.nn.functional.grouped_mm`` does not qualify on s
 (GB10): with torch 2.14+cu130 it copies ``offs`` to the host and reads 512 scalars per
 call, and graph capture fails (GB10 job f6ydLTbYxi3).
 
-``experts(module, hidden, ids, weights)`` is the Transformers SiLU-gated expert block
-(``gate_up_proj`` (E, 2I, H), ``down_proj`` (E, H, I)) as one autograd Function. Its
-forward and its backward are grouped GEMMs over rows in (expert, slot, token) order, the
-eager loop's order. Expert ids at or past ``num_experts`` (expert-parallel sentinels)
-contribute nothing, as in the stock grouped forward.
+``prismaquant.grouped_experts`` builds the expert block's forward and backward from it.
 """
 import os
-from functools import cache
 
 import torch
 import triton
@@ -76,62 +71,3 @@ def grouped_mm(a, b, *, offs):
         a, b, c, group, row, end, b.shape[2], a.stride(0), a.stride(1), b.stride(0), b.stride(1), b.stride(2),
         c.stride(0), c.stride(1), K=a.shape[1], BM=BM, BN=BN, BK=BK)
     return c
-
-
-def expert_rows(ids, experts):
-    """(token, pair, ends, inverse) for (token, slot) pairs ordered by expert, then slot, then token."""
-    tokens, slots = ids.shape
-    flat = ids.T.reshape(-1)
-    order = torch.sort(flat, stable=True).indices
-    ends = torch.searchsorted(flat[order], torch.arange(experts, device=flat.device, dtype=flat.dtype), right=True)
-    pairs = order % tokens * slots + order // tokens
-    inverse = torch.empty_like(pairs).index_copy_(0, pairs, torch.arange(len(pairs), device=pairs.device))
-    return order % tokens, pairs, ends.int(), inverse
-
-
-@cache
-def _function():
-    from torch.nn import functional as F
-
-    class Experts(torch.autograd.Function):
-        @staticmethod
-        def forward(up_w, down_w, hidden, ids, weights):
-            tokens, pairs, ends, inverse = expert_rows(ids, up_w.shape[0])
-            gate, up = grouped_mm(hidden[tokens], up_w.transpose(-2, -1), offs=ends).chunk(2, -1)
-            out = grouped_mm(F.silu(gate) * up, down_w.transpose(-2, -1), offs=ends)
-            weighted = out * weights.reshape(-1)[pairs].unsqueeze(-1).to(out.dtype)
-            return weighted[inverse].view(*ids.shape, -1).float().sum(-2).to(hidden.dtype)
-
-        @staticmethod
-        def setup_context(ctx, inputs, output):
-            up_w, down_w, hidden, ids, weights = inputs
-            ctx.save_for_backward(up_w, down_w, hidden, ids, weights)
-
-        @staticmethod
-        def backward(ctx, grad):
-            up_w, down_w, hidden, ids, weights = ctx.saved_tensors
-            tokens, pairs, ends, inverse = expert_rows(ids, up_w.shape[0])
-            gate, up = grouped_mm(hidden[tokens], up_w.transpose(-2, -1), offs=ends).chunk(2, -1)
-            act = F.silu(gate)
-            rows = grad[tokens].to(up_w.dtype)
-            down = rows * weights.reshape(-1)[pairs].unsqueeze(-1).to(rows.dtype)
-            mid = grouped_mm(down, down_w, offs=ends)
-            gate_up = torch.cat([torch.ops.aten.silu_backward(mid * up, gate), mid * act], -1)
-            d_hidden = d_weights = None
-            if ctx.needs_input_grad[2]:
-                d_hidden = grouped_mm(gate_up, up_w, offs=ends)[inverse].view(*ids.shape, -1).float().sum(-2)
-                d_hidden = d_hidden.to(hidden.dtype)
-            if ctx.needs_input_grad[4]:
-                out = grouped_mm(act * up, down_w.transpose(-2, -1), offs=ends)
-                d_weights = (out.float() * rows.float()).sum(-1)[inverse].view(ids.shape).to(weights.dtype)
-            return None, None, d_hidden, None, d_weights
-
-    return Experts
-
-
-def experts(module, hidden, ids, weights):
-    """The block's routed output; ``module`` holds frozen ``gate_up_proj`` and ``down_proj``."""
-    if module.gate_up_proj.requires_grad or module.down_proj.requires_grad:
-        raise ValueError("grouped experts take frozen weights")
-    return _function().apply(module.gate_up_proj, module.down_proj, hidden.to(module.gate_up_proj.dtype),
-                             ids, weights)

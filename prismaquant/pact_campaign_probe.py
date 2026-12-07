@@ -68,6 +68,37 @@ def _packed_forward_tap(module, groups, observe, routes):
     return patch.object(module, "forward", forward)
 
 
+def _grouped_expert_tap(module, groups, observe, routes):
+    """Tap a ``prismaquant.grouped_experts`` stack: one zero tap per projection over its sorted rows.
+
+    ``observe(names, x, weights, tap, rows=(start, end), tokens=...)`` receives each routed tapped expert,
+    with the batch-flat token of each of its rows.
+    """
+    from . import grouped_experts
+
+    native = module.forward
+    parents = ("gate_up_proj", "down_proj")
+    require(groups.keys() <= set(parents), "unexpected packed expert parameter")
+
+    def forward(hidden_states, top_k_index, top_k_weights):
+        require_fit_routes(top_k_index, top_k_weights, routes)
+        if not groups:
+            return native(hidden_states, top_k_index, top_k_weights)
+        record = {}
+        out = grouped_experts.experts(module, hidden_states, top_k_index, top_k_weights, record)
+        starts = [0, *record["ends"].tolist()]
+        require(starts[-1] == top_k_index.numel(), "a tapped stack received sentinel expert ids")
+        for parent, tap in zip(parents, record["taps"]):
+            for expert, names in sorted(groups.get(parent, {}).items()):
+                start, end = starts[expert], starts[expert + 1]
+                if end > start:
+                    observe(names, record[parent][start:end], getattr(module, parent)[expert].chunk(len(names), 0),
+                            tap, rows=(start, end), tokens=record["rows"][start:end])
+        return out
+
+    return patch.object(module, "forward", forward)
+
+
 @contextmanager
 def projection_taps(dense, packed, observe, *, capture_packed=None):
     """Observe Linear outputs and check routing on each native packed stack."""
@@ -79,7 +110,9 @@ def projection_taps(dense, packed, observe, *, capture_packed=None):
             taps.enter_context(module.register_forward_hook(partial(hook, name)))
         for module, groups, routes in packed:
             override = None if capture_packed is None else capture_packed.get(module)
-            taps.enter_context(_packed_forward_tap(module, groups, observe, routes) if override is None
+            from .grouped_experts import active
+            tap = _grouped_expert_tap if active(module) else _packed_forward_tap
+            taps.enter_context(tap(module, groups, observe, routes) if override is None
                                else patch.object(module, "forward", partial(override, routes)))
         yield
 
@@ -276,6 +309,12 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
             source_authentication=source_authentication,
             replica_binding=shared["row_binding"] if shared and source_authentication is not None else None,
             attn_implementation="eager").eval().requires_grad_(False)
+    # The expert backend is a campaign property: routes, Hessians and Stage 1 run the same forward.
+    backend = spec.get("experts_implementation", "eager")
+    from . import grouped_experts
+    require(backend in ("eager", grouped_experts.IMPLEMENTATION), f"unknown experts implementation: {backend}")
+    if backend == grouped_experts.IMPLEMENTATION:
+        grouped_experts.use(model)
     if shared:
         from .row_embedding import RowEmbedding
         table, = [m for name,m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
@@ -300,8 +339,11 @@ def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check)
     return (*native_teacher(plan, spec, base, output, device=device, resource_check=resource_check, load=load), *hooks)
 
 
-def capture_routes(model, stacks, splits):
-    """Capture the indices and weights received by the native eager experts."""
+def capture_routes(model, stacks, splits, *, batch=1):
+    """Capture the indices and weights received by the native experts, ``batch`` sequences per forward.
+
+    The batch is a campaign property, as the expert backend is: a router GEMM over more rows may round differently.
+    """
     import torch
     packed = {}
     with ExitStack() as handles, torch.no_grad():
@@ -314,14 +356,15 @@ def capture_routes(model, stacks, splits):
             handles.enter_context(module.register_forward_pre_hook(partial(tap, layer)))
         for split, windows in splits.items():
             draws = defaultdict(list)
-            for tokens in windows:
+            for first in range(0, len(windows), batch):
+                tokens = windows[first:first + batch]
                 received.clear()
-                model(input_ids=tokens.unsqueeze(0), use_cache=False)
+                model(input_ids=tokens, use_cache=False)
                 require(received.keys() == stacks.keys(), "native forward missed a routed stack")
                 for layer, (ids, weights) in received.items():
                     require(ids.ndim == 2 and ids.shape[0] == tokens.numel(), "invalid native route shape")
                     for key, value in (("topk_ids", ids), ("topk_weights", weights)):
-                        draws[f"{split}.layers.{layer}.{key}"].append(value)
+                        draws[f"{split}.layers.{layer}.{key}"].extend(value.view(len(tokens), -1, value.shape[-1]))
             packed.update({key: torch.stack(rows) for key, rows in draws.items()})
     return packed
 
@@ -382,8 +425,10 @@ def _stage1_routes(plan, spec, base, output, fit, layers):
     return traces
 
 
-def _stage1_route_at(trace, sequence):
-    return trace["topk_ids"][sequence], trace["topk_weights"][sequence] if "topk_weights" in trace else None
+def _stage1_route_at(trace, sequences):
+    """The routes of one sequence, or of several sequences in one forward, as (tokens, top-k) rows."""
+    ids = trace["topk_ids"][sequences].reshape(-1, trace["topk_ids"].shape[-1])
+    return ids, trace["topk_weights"][sequences].reshape(ids.shape) if "topk_weights" in trace else None
 
 
 def _stage1_saved_activations(config, first_layer, tokens):
@@ -606,13 +651,14 @@ def _stage1(spec, base, output, device, lifetime):
                                   admits_device=admits(device_bytes=peak), admits_host=admits(cpu_bytes=host))
             # Entered after its planes, so its exit joins all plane I/O before they close.
             sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
-                                                   planes(tiers, scope), install=install, release=release))
+                                                   planes(tiers, scope), install=install, release=release,
+                                                   batch=spec.get("sequence_batch", 1)))
             progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
             sweep.forward()
             for layer in sweep.reverse():
                 dense_at, stacks_at = taps_at.get(layer, ({}, []))
-                def taps(sequence, observe, dense_at=dense_at, stacks_at=stacks_at):
-                    return projection_taps(dense_at, [(module, groups, partial(_stage1_route_at, traces[at], sequence))
+                def taps(sequences, observe, dense_at=dense_at, stacks_at=stacks_at):
+                    return projection_taps(dense_at, [(module, groups, partial(_stage1_route_at, traces[at], sequences))
                                                       for module, groups, at in stacks_at], observe)
                 # The next layer's prefetch is not in the guard's reading until it lands: charge it to every wave.
                 pending = inflight()
