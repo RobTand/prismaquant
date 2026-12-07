@@ -741,7 +741,7 @@ def test_package_takes_mtp_from_pinned_source(tmp_path, monkeypatch):
     ("dtype", "MTP source tensor layout differs"), ("shape", "MTP source tensor layout differs"),
     ("pin", "file identity differs for original.safetensors"), ("file", "must be plan source shards"),
     ("revision", "invalid MTP source"), ("space-revision", "invalid MTP source"), ("files-list", "invalid MTP source"),
-    ("dotdot", "invalid MTP source"), ("symlink-dir", "Too many levels of symbolic links"),
+    ("dotdot", "invalid MTP source"), ("symlink-dir", "Not a directory: 'linked'"),
     ("symlink-shard", "Too many levels of symbolic links"), ("stale-census", "mtp resident receipt scope differs"),
     ("stamped-without-source", "mtp resident receipt scope differs"),
     ("stale-enabled-census", "optional census scope or body assignment differs"),
