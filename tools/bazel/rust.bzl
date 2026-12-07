@@ -66,7 +66,8 @@ def _rust_bins_impl(ctx):
         mnemonic = "RustBinsManifest",
     )
     artifacts = [outputs[0] for outputs in files.values()]
-    return [DefaultInfo(files = depset([manifest]), runfiles = ctx.runfiles(files = [manifest] + artifacts))]
+    runfiles = ctx.runfiles(files = [manifest] + artifacts).merge(ctx.attr.loader[DefaultInfo].default_runfiles)
+    return [DefaultInfo(files = depset([manifest]), runfiles = runfiles)]
 
 rust_bins = rule(
     implementation = _rust_bins_impl,
@@ -74,5 +75,6 @@ rust_bins = rule(
     attrs = {
         "crates": attr.label_keyed_string_dict(doc = "Each artifact target and its Cargo package name."),
         "arch": attr.string(doc = "platform.machine() of the target platform."),
+        "loader": attr.label(doc = "The Python library that verifies and loads the engines."),
     },
 )
