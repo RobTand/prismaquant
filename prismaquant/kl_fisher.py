@@ -96,12 +96,17 @@ def _fisher_distribution(logits, token_scope, temperature):
     return scaled, probs, root
 
 
-def fisher_probe_scalars(logits, *, seeds, token_scope="last", temperature=1.0, **sampling):
-    """Reuse the teacher distribution for each independently seeded scalar."""
-    teacher = _fisher_distribution(logits, token_scope, temperature)
+def fisher_probe_logit_gradients(logits, *, seeds, token_scope="last", temperature=1.0, **sampling):
+    """Yield ``autograd.grad(fisher_probe_scalar(logits, seed=s, ...), logits)`` per seed as a new tensor, bit for bit:
+    the probe ``r`` divided by ``T`` in the logits dtype at the selected positions, as the backward computes it."""
+    teacher = _fisher_distribution(logits.detach(), token_scope, temperature)  # No graph: the probe is constant.
     for seed in seeds:
-        yield fisher_probe_scalar(logits, seed=seed, token_scope=token_scope, temperature=temperature,
-                                  _teacher=teacher, **sampling)
+        probe = fisher_probe_scalar(logits, seed=seed, token_scope=token_scope, _teacher=teacher, _probe=True, **sampling)
+        gradient = (probe / float(temperature)).to(logits.dtype)
+        if token_scope != "all":
+            select_token_scope(full := torch.zeros_like(logits), token_scope).copy_(gradient)
+            gradient = full
+        yield gradient
 
 
 def fisher_probe_scalar(
@@ -114,6 +119,7 @@ def fisher_probe_scalar(
     token_count_override: int | None = None,
     global_row_offset: int | None = None,
     _teacher=None,
+    _probe: bool = False,
 ) -> torch.Tensor:
     """Return a scalar whose logit gradient is one KL/Fisher probe.
 
@@ -159,17 +165,10 @@ def fisher_probe_scalar(
             else:
                 target.bernoulli_(0.5, generator=generator).mul_(2.0).sub_(1.0)
 
+        noise = torch.empty_like(probs, dtype=torch.float32)
         if global_row_offset is None:
-            # Keep the original Gaussian operator as well as its seed/layout.
-            generator.manual_seed(int(seed))
-            if distribution == "gaussian":
-                noise = torch.randn(probs.shape, generator=generator,
-                                    device=probs.device, dtype=torch.float32)
-            else:
-                noise = torch.empty_like(probs, dtype=torch.float32)
-                fill_noise(noise, int(seed))
+            fill_noise(noise, int(seed))  # at::randn is empty().normal_(), so the legacy draws hold.
         else:
-            noise = torch.empty_like(probs, dtype=torch.float32)
             for local_row in range(scaled.shape[0]):
                 domain = (f"{ROW_PROBE_LAYOUT}:{int(seed)}:{token_scope}:"
                           f"{global_row_offset + local_row}:"
@@ -178,4 +177,4 @@ def fisher_probe_scalar(
                 fill_noise(noise[local_row], row_seed)
         noise.mul_(root)
         probe = noise.sub_(probs * noise.sum(dim=-1, keepdim=True)).div_(math.sqrt(float(token_count)))
-    return torch.sum(scaled * probe)
+    return probe if _probe else torch.sum(scaled * probe)

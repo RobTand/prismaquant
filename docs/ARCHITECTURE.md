@@ -26489,6 +26489,7 @@ The bundle mounts the work directory and each safe shared external wire director
 Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
 It writes results under `work_dir/b2-bundles`.
 The worker loads the teacher once. It computes the native taps once per fit sequence and shares the Fisher distribution across probes.
+It builds each probe's logit cotangent in closed form, bit for bit the autograd gradient of `fisher_probe_scalar`, and starts the backward at the logits.
 For Qwen4 MoE decoder layers on CUDA with at least eight probes, the worker reserves space for a backward graph.
 When it fits, the first probe warms the native backward kernels. The remaining probes replay them on the same sequence and stream.
 Each forward pass checks the native route IDs and weights against its fit row.
@@ -26509,7 +26510,9 @@ The wire decode reads and hashes the pinned wires on the I/O engine ahead of the
 If a wave exceeds the current budget, it replans the remaining shard-format pairs.
 The scoring budget includes Fisher buffers, input rows, tapped outputs, cotangents and saved activations from the first tap to the head.
 Stage 1 scores large projections in output-row tiles. It sums the weight and activation terms separately in FP32 and adds them before squaring.
-Probes share each rendered weight delta. Projections with the same input, quantizer and effective static maximum share an activation delta.
+Probes share each rendered weight delta. One subtraction in the source dtype writes it to an FP32 tile.
+A projection's score for one format does not depend on the other formats in its wave.
+Projections with the same input, quantizer and effective static maximum share an activation delta.
 BF16 activations skip that product. [Qwen4 Stage 1 timing, parity, and energy measurements](measurements/2026-12-07-qwen4-stage1-b2-gb10.md)
 It reconstructs large WINDOW roles in row slices with the pinned Tessera decoder.
 A routed projection receives zero B2 and zero gradient sequences only when its expert is absent from the pinned fit trace.

@@ -2612,7 +2612,8 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     g = torch.randn(4, 11, generator=generator).bfloat16()
     def teacher(input_ids, **_):
         return SimpleNamespace(logits=proj(x[input_ids]))
-    monkeypatch.setattr("prismaquant.kl_fisher.fisher_probe_scalar", lambda out, **kw: (out * g).sum())
+    monkeypatch.setattr("prismaquant.kl_fisher.fisher_probe_logit_gradients",
+                        lambda logits, *, seeds, **kw: (g.reshape(logits.shape).clone() for _ in seeds))
     maxima = {"p": 1.5}
     qdq = perturbed_x_cache._activation_qdq
     reference = {}
@@ -2675,9 +2676,124 @@ def test_b2_replay_owns_its_logit_seed(monkeypatch):
     monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
     logits = torch.tensor([2., 3.], requires_grad=True)
     expected = torch.tensor([[1., -1.], [3., 2.], [-2., 4.]])
-    draws = ((logits * row).sum() for row in expected)
-    observed = [g for g, in _b2_pullbacks(logits, [logits], draws, 3, object(), ["head"])]
+    seeds = (row.clone() for row in expected)
+    observed = [g for g, in _b2_pullbacks(logits, [logits], seeds, 3, object(), ["head"])]
     assert torch.equal(torch.stack(observed), expected)
+
+
+def test_b2_logit_cotangents_equal_autograd_of_each_probe_scalar():
+    from prismaquant.kl_fisher import fisher_probe_scalar
+    from prismaquant.pact_campaign_probe import _b2_windows
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5925)
+        head = torch.nn.Linear(3, 5, bias=False).requires_grad_(False)
+    ids = torch.tensor([[0, 1], [2, 0]])
+    def teacher(input_ids, **_):
+        return SimpleNamespace(logits=head(torch.nn.functional.one_hot(input_ids, 3).float()))
+
+    windows = list(_b2_windows(teacher, ids, {"head": head}, [], 4, 7000))
+    for row, [(names, x, _, g)] in enumerate(windows):
+        logits = head(x).requires_grad_()
+        expected = torch.stack([torch.autograd.grad(fisher_probe_scalar(
+            logits, seed=seed, token_scope="all", distribution="rademacher", global_row_offset=row,
+            token_count_override=ids.numel()), logits)[0] for seed in range(7000, 7004)])
+        # The head's pullback is the identity, so a shared seed buffer would repeat one probe.
+        assert names == ("head",) and torch.equal(g, expected.squeeze(1)) and not torch.equal(g[0], g[1])
+
+
+def test_b2_source_dtype_delta_rounds_like_the_fp32_round_trip():
+    finite = torch.arange(1 << 16, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    finite = finite[finite.isfinite()]  # Both signed zeros, subnormals and every exponent gap.
+    generator = torch.Generator().manual_seed(5925)
+    for _ in range(4):
+        source = finite[torch.randperm(finite.numel(), generator=generator)]
+        fused = torch.sub(finite, source, out=torch.empty(finite.shape))
+        reference = (finite.float() - source.float()).to(torch.bfloat16).float()
+        assert torch.equal(fused.view(torch.int32), reference.view(torch.int32))
+
+
+@pytest.mark.parametrize("probes", [1, 3])
+@pytest.mark.parametrize("tile", [None, 48, 16])
+def test_b2_unit_scores_do_not_depend_on_wave_mates(monkeypatch, probes, tile):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant import pact_campaign_probe as probe
+    from tests.priced_model_screen import bind_priced_model_screen
+
+    bind_priced_model_screen()
+    if tile is not None:
+        monkeypatch.setattr(probe, "STAGE1_TILE_ELEMENTS", tile)  # 16 also splits the probes.
+    formats = [BF + "_R1024", FP8 + "_R1024@e4m3_per_row_unfloored_t2", FP8 + "_R1088@e4m3_per_row_unfloored_t2",
+               FP4 + "_R896@e2m1_group16_ue4m3_dynamic_t2", STATIC_NVFP4]
+    generator = torch.Generator().manual_seed(5925)
+    x = torch.randn(12, 16, generator=generator).bfloat16()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5925)
+        dense = {n: torch.nn.Linear(16, 11, bias=False, dtype=torch.bfloat16).requires_grad_(False) for n in "pq"}
+    renders = {(n, f): torch.randn(11, 16, generator=generator).bfloat16() for n in dense for f in formats}
+    def teacher(input_ids, **_):
+        return SimpleNamespace(logits=sum(m(x[input_ids]) for m in dense.values()))
+
+    def wave(menu):
+        signatures = set()
+        class Trace(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                signatures.add((func, tuple((a.dtype, tuple(a.shape), a.stride()) for a in args
+                                            if isinstance(a, torch.Tensor))))
+                return func(*args, **(kwargs or {}))
+        with Trace():
+            scores = measure_b2(teacher, torch.arange(12).reshape(2, 6), dense, None, None,
+                                {k: r for k, r in renders.items() if k[1] in menu}, menu,
+                                {"p": 1.5, "q": 2.5}, probes, 21)[0]
+        return scores, signatures
+
+    wave(formats)  # Build one-time caches, such as a format's code table, before the traced waves.
+    packed, packed_ops = wave(formats)
+    alone = [wave([fmt]) for fmt in formats]
+    assert packed == {k: v for scores, _ in alone for k, v in scores.items()}
+    assert len(packed) == 10 and min(packed.values()) > 0
+    for first, second in ((formats[:2], formats[2:]), (formats[::2], formats[1::2]), (formats[::-1], [])):
+        assert packed == wave(first)[0] | (wave(second)[0] if second else {})
+    # No operation in a packed wave has a shape that the formats alone lack.
+    assert packed_ops == set().union(*(ops for _, ops in alone))
+
+
+def test_b2_delta_tile_keeps_each_render_layout():
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from prismaquant.pact_campaign_probe import _projection_scores
+
+    generator = torch.Generator().manual_seed(5933)
+    weight = torch.randn(11, 16, generator=generator).bfloat16()
+    renders = {("p", f): torch.randn(16, 11, generator=generator).bfloat16().T for f in "wa"}  # Column-major.
+    rows = torch.randn(5, 16, generator=generator).bfloat16().float()
+    dx, g = torch.randn(5, 16, generator=generator), torch.randn(3, 5, 11, generator=generator)
+
+    def products(score):
+        layouts = []
+        class Layouts(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func is torch.ops.aten.mm.default:
+                    layouts.append(args[1].stride())
+                return func(*args, **(kwargs or {}))
+        with Layouts():
+            return score(), layouts
+
+    def reference():  # The FP32 round trip at ab7348b7d8 keeps the render's layout.
+        expected = {}
+        for fmt in "wa":
+            rendered = renders["p", fmt].float()
+            dw = (rendered - weight.float()).to(weight.dtype).float()
+            expected[fmt] = g.reshape(3, -1) @ (rows @ dw.T).reshape(-1)
+            if fmt == "a":
+                expected[fmt] = expected[fmt] + g.reshape(3, -1) @ (dx @ rendered.T).reshape(-1)
+        return expected
+
+    scores, layouts = products(lambda: _projection_scores("p", weight, g, rows, rows, renders,
+                                                          {None: (None, ["w"]), "k": (None, ["a"])}, {},
+                                                          deltas={"k": dx}))
+    expected, reference_layouts = products(reference)
+    assert layouts == reference_layouts == [(11, 1)] * 3
+    assert all(torch.equal(scores[fmt], expected[fmt]) for fmt in "wa")
 
 
 def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):
