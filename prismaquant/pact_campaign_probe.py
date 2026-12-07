@@ -556,7 +556,8 @@ def campaign_capture_guard(device):
 
 
 def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None,
-                   prefetch_headroom=None):
+                   prefetch_headroom=None, source_files=None):
+    """Load the resident teacher. A reload passes the ``source_files`` its job already identified."""
     require_spark_host()
     import os
     import torch
@@ -573,8 +574,9 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
               else campaign_json(config_path.read_bytes()))
     profile = detect_profile(str(source), config=config)
     from .pact_campaign_wire import campaign_source
-    source_files = (read_pin(base, spec["source_files"]) if source_authentication is not None
-                    else campaign_source(plan, spec, base, output)["files"])
+    if source_files is None:
+        source_files = (read_pin(base, spec["source_files"]) if source_authentication is not None
+                        else campaign_source(plan, spec, base, output)["files"])
     if shared := plan["shared_files"]:
         require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
                 "offloaded teacher requires a native-only profile with file-backed row loading")
@@ -779,9 +781,10 @@ def stage1(spec, base, output, *, device="cuda"):
 
     guard = campaign_capture_guard(device)
 
-    def load_teacher():
+    def load_teacher(source_files=None):
         progress("load teacher")
-        model, profile, source_files = native_teacher(plan, spec, base, output, device=device, resource_check=guard.check)
+        model, profile, source_files = native_teacher(plan, spec, base, output, device=device, resource_check=guard.check,
+                                                      source_files=source_files)
         progress("teacher ready")
         modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
         weights_by_shard, dense, stacks = [], {}, {}
@@ -868,7 +871,7 @@ def stage1(spec, base, output, *, device="cuda"):
                     weights_by_shard = dense = stacks = packed = replay.weights = None
                     identities[:] = [{} for _ in rosters]
                     release_streamed_anchor_allocator_cache(fit.device)
-                    model, _, weights_by_shard, dense, stacks = load_teacher()
+                    model, _, weights_by_shard, dense, stacks = load_teacher(source_files)
                     packed = [(module, groups, partial(_stage1_route_at, traces[layer]))
                               for module, groups, layer in stacks.values()]
                     replay.weights = {k: w for weights in weights_by_shard for k, w in weights.items()}

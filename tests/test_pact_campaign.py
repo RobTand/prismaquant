@@ -4931,6 +4931,9 @@ def test_stage1_sequence_chunks_keep_every_document_bit_exact(tmp_path, monkeypa
     # One row per chunk: each row is captured once, the teacher reloads for the second chunk,
     # and the FP64 sums carry across chunks in row order.
     assert rooms == [1] and run.teacher.call_count == 3 and run.forwards == [(0, 1, 0), (2, 4, 6)]
+    # The reload reuses the source identity of the job's first load, whose receipt is written once.
+    first, reload = (call.kwargs["source_files"] for call in run.teacher.call_args_list[1:])
+    assert first is None and reload == read_pin(tmp_path, run.spec["source_files"])
     assert not [p for p in tmp_path.iterdir() if p.name.startswith("pq-cotangent-")]
 
 
