@@ -1,6 +1,9 @@
 """Write measurement job inputs without opening a CUDA device or starting vLLM."""
 from collections import Counter, defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
+from contextlib import ExitStack
 from itertools import groupby
+import os
 from os.path import commonpath
 from pathlib import Path
 import re
@@ -411,9 +414,62 @@ def jobs(spec, base, output, published):
     write(output, "jobs.json", codec.encoded(rows))
 
 
-def join_stage1(spec, base, output):
+def _stage1_wire_hash_workers() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:
+        return max(1, os.cpu_count() or 1)
+
+
+def _verify_stage1_wire_file(path: Path, expected_sha256: str, expected_bytes: int) -> bool:
     from .digests import file_sha256hex
 
+    return path.stat().st_size == expected_bytes and file_sha256hex(path) == expected_sha256
+
+
+def _verify_stage1_wires(
+    checks: list[tuple[Path, str, str, int]],
+    pool: ThreadPoolExecutor | None,
+    workers: int,
+) -> None:
+    if not checks:
+        return
+    if pool is None or len(checks) == 1:
+        for path, blob_sha256, source_wire_sha256, blob_bytes in checks:
+            require(
+                blob_sha256 == source_wire_sha256
+                and _verify_stage1_wire_file(path, blob_sha256, blob_bytes),
+                "corrupt Stage 1 wire",
+            )
+        return
+    window = max(4, workers * 4)
+    submitted: dict[int, Future[bool]] = {}
+    next_idx = 0
+
+    def _submit_up_to(limit: int) -> None:
+        nonlocal next_idx
+        while next_idx < limit:
+            path, blob_sha256, source_wire_sha256, blob_bytes = checks[next_idx]
+            if blob_sha256 == source_wire_sha256:
+                submitted[next_idx] = pool.submit(
+                    _verify_stage1_wire_file, path, blob_sha256, blob_bytes
+                )
+            next_idx += 1
+
+    try:
+        for i, (_, blob_sha256, source_wire_sha256, _) in enumerate(checks):
+            require(blob_sha256 == source_wire_sha256, "corrupt Stage 1 wire")
+            _submit_up_to(min(len(checks), i + window))
+            require(submitted.pop(i).result(), "corrupt Stage 1 wire")
+    except BaseException:
+        for fut in submitted.values():
+            fut.cancel()
+        if submitted:
+            wait_futures(submitted.values())
+        raise
+
+
+def join_stage1(spec, base, output):
     topology = read_pin(base, spec["topology"])
     plan = read_pin(base, spec["plan_inputs"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
@@ -423,34 +479,40 @@ def join_stage1(spec, base, output):
              for b in blocks for unit in b["members"]}
     seen = set()
     draw = None
-    for ref in spec["shards"]:
-        shard = read_pin(base, ref)
-        root = pin(base, ref).path.resolve().parent
-        inputs = shard["inputs"]
-        require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
-        identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
-                                            "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
-        require(draw in (None, identity), "shards used different calibration or source")
-        draw = identity
-        table = read_pin(root, shard["cache"])["catalog"]
-        block, = [b for b in blocks if b["module"] == shard["block"]]
-        roster = set(block["members"][shard["start"]:shard["end"]])
-        require(roster and roster.isdisjoint(seen), "wrong B2 shard roster")
-        seen.update(roster)
-        for fmt, group in table.items():
-            require(group.keys() == roster and all(fmt in units[n] for n in group), "wrong wire shard roster")
-            for n, record in group.items():
-                for role in wire_roles(record):
-                    path = root / role["file"]
-                    require(file_sha256hex(path) == role["blob_sha256"] == role["source_wire_sha256"]
-                            and path.stat().st_size == role["blob_bytes"], "corrupt Stage 1 wire")
-                    role["rel_path"] = str(path)
-                catalog.setdefault(fmt, {})[n] = record
-        if shard["block"] not in plan["fixed_members"]:
-            cost = read_pin(root, shard["sensitivity"])
-            require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == cost["per_unit"].keys(),
-                    "wrong B2 sensitivity plan or roster")
-            sensitivity.append(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path)))
+    workers = _stage1_wire_hash_workers()
+    with ExitStack() as stack:
+        pool: ThreadPoolExecutor | None = None
+        for ref in spec["shards"]:
+            shard = read_pin(base, ref)
+            root = pin(base, ref).path.resolve().parent
+            inputs = shard["inputs"]
+            require(inputs["topology"]["sha256"] == spec["topology"]["sha256"], "different Stage 1 topology")
+            identity = [inputs.get(k) for k in ("plan_inputs", "calibration", "fit_ids", "route_capture", "routing_traces",
+                                                "hessian_reference", "input_scales", "source_files", "k_probes", "seed_base", "image", "environment")]
+            require(draw in (None, identity), "shards used different calibration or source")
+            draw = identity
+            table = read_pin(root, shard["cache"])["catalog"]
+            block, = [b for b in blocks if b["module"] == shard["block"]]
+            roster = set(block["members"][shard["start"]:shard["end"]])
+            require(roster and roster.isdisjoint(seen), "wrong B2 shard roster")
+            seen.update(roster)
+            checks = []
+            for fmt, group in table.items():
+                require(group.keys() == roster and all(fmt in units[n] for n in group), "wrong wire shard roster")
+                for n, record in group.items():
+                    for role in wire_roles(record):
+                        path = root / role["file"]
+                        checks.append((path, role["blob_sha256"], role["source_wire_sha256"], role["blob_bytes"]))
+                        role["rel_path"] = str(path)
+                    catalog.setdefault(fmt, {})[n] = record
+            if len(checks) > 1 and workers > 1 and pool is None:
+                pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+            _verify_stage1_wires(checks, pool, workers)
+            if shard["block"] not in plan["fixed_members"]:
+                cost = read_pin(root, shard["sensitivity"])
+                require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == cost["per_unit"].keys(),
+                        "wrong B2 sensitivity plan or roster")
+                sensitivity.append(dict(shard["sensitivity"], path=str(pin(root, shard["sensitivity"]).path)))
 
     require(seen == units.keys() and all(all(n in catalog[f] for f in fmts) for n, fmts in units.items()),
             "incomplete Stage 1 measurements")
