@@ -13,6 +13,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import signal
 import threading
 
 import pytest
@@ -354,5 +355,71 @@ def test_a_forked_child_cannot_use_an_inherited_ring(tmp_path):
                     os._exit(0 if io_rs.library() is not None else 2)
             _, status = os.waitpid(pid, 0)
             assert os.waitstatus_to_exitcode(status) == 0
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(not LIB, reason="only a native ring queues ops on caller buffers")
+def test_a_refused_wait_keeps_the_buffer_export_until_close(tmp_path):
+    fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
+    try:
+        ring = io_rs.SpillRing(fd, workers=1, depth=1)
+        ticket = ring.write(bytearray(4096), 0)
+        ring._closing = True  # close() has started: the wait is refused before it runs
+        with pytest.raises(io_rs.IoRsError, match="closed"):
+            ring.wait(ticket)
+        assert ticket in ring._owners
+        ring._closing = False
+        ring.close()
+        assert not ring._owners
+    finally:
+        os.close(fd)
+
+
+def test_a_forked_child_is_refused_before_it_takes_the_gate(engine, tmp_path):
+    fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
+    try:
+        with io_rs.SpillRing(fd) as ring:
+            with ring._gate:  # the child inherits the gate locked
+                pid = os.fork()
+                if pid == 0:
+                    signal.alarm(10)  # a deadlock ends the child with SIGALRM, not a pass
+                    codes = []
+                    for call in (lambda: ring.counters, lambda: ring.write(bytes(8), 0),
+                                 lambda: ring.wait(0), ring.close):
+                        try:
+                            call()
+                            codes.append(1)
+                        except io_rs.IoRsError:
+                            codes.append(0)
+                    os._exit(max(codes))
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(not LIB, reason="only a native ring has a handle to free")
+def test_an_interrupted_close_can_be_retried_and_frees_the_ring(tmp_path, monkeypatch):
+    fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
+    try:
+        ring = io_rs.SpillRing(fd, workers=1, depth=1)
+        ring.wait(ring.write(bytearray(4096), 0))
+        ring._inflight = 1  # a native call on another thread
+
+        def interrupted(*_):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(ring._gate, "wait", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            ring.close()
+        assert ring._closing and ring._handle is not None
+        with pytest.raises(io_rs.IoRsError, match="closed"):
+            ring.counters
+        ring._inflight = 0
+        monkeypatch.undo()
+        ring.close()
+        assert ring._handle is None
+        ring.close()  # closed once; a second close does nothing
     finally:
         os.close(fd)

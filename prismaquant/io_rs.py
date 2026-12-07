@@ -312,6 +312,7 @@ class SpillRing:
         self._lib, self._fd, self._owners, self._results = library(), fd, {}, {}
         self._tickets, self._counts = count(), dict.fromkeys(self._KEYS, 0)
         self._pid, self._gate, self._inflight, self._handle = os.getpid(), threading.Condition(), 0, None
+        self._closing = False
         if self._lib is not None:
             handle = ctypes.c_void_p()
             _check(self._lib.pqio_ring_new(fd, workers or min(4, len(os.sched_getaffinity(0))), depth,
@@ -325,14 +326,15 @@ class SpillRing:
         self.close()
 
     def _same_process(self) -> None:
+        """Refuse a forked child before it touches the gate: it may inherit the gate locked."""
         if os.getpid() != self._pid:
             raise IoRsError("a SpillRing is not usable in a forked child")
 
     def _native(self, name: str, *args) -> int:
         """Call ``pqio_ring_<name>`` on the live handle; :meth:`close` waits for the call to return."""
+        self._same_process()
         with self._gate:
-            self._same_process()
-            if self._handle is None:
+            if self._closing or self._handle is None:
                 raise IoRsError("spill ring is closed")
             self._inflight += 1
             handle = self._handle
@@ -344,6 +346,7 @@ class SpillRing:
                 self._gate.notify_all()
 
     def _submit(self, kind: int, buffer, offset: int, address: int | None, nbytes: int | None) -> int:
+        self._same_process()
         owner = buffer
         if address is None:
             owner, address, nbytes = _io_rs_view(buffer, bool(kind))
@@ -388,6 +391,7 @@ class SpillRing:
 
     def wait(self, ticket: int) -> None:
         """Block until ``ticket`` completes; raise its failure."""
+        self._same_process()
         if self._lib is None:
             if ticket not in self._results:
                 raise IoRsError(f"spill ticket {ticket} is unknown or already waited for")
@@ -395,14 +399,14 @@ class SpillRing:
             if error is not None:
                 raise error
             return
-        try:
-            code = self._native("wait", ticket)
-        finally:
-            self._owners.pop(ticket, None)
+        code = self._native("wait", ticket)
+        # Only a wait that ran releases the export; a refused one leaves it to close().
+        self._owners.pop(ticket, None)
         self._raise_op(code, "ring_wait")
 
     @property
     def counters(self) -> dict[str, int]:
+        self._same_process()
         if self._lib is None:
             return dict(self._counts)
         out = (ctypes.c_uint64 * 5)()
@@ -410,7 +414,13 @@ class SpillRing:
         return dict(zip(self._KEYS, out))
 
     def close(self) -> None:
-        """Drain every op, stop the workers and release every buffer; raise the first failure."""
+        """Drain every op, stop the workers and release every buffer; raise the first failure.
+
+        New calls are refused from the first line, but the handle stays live
+        until no native call is in flight and ``ring_close`` runs, so a close
+        interrupted while it waits can be called again and still frees the ring.
+        """
+        self._same_process()
         if self._lib is None:
             errors = [e for e in self._results.values() if e is not None]
             self._results.clear()
@@ -418,14 +428,12 @@ class SpillRing:
                 raise errors[0]
             return
         with self._gate:
-            self._same_process()
-            handle, self._handle = self._handle, None
-            if handle is None:
+            if self._handle is None:
                 return
+            self._closing = True
             while self._inflight:
                 self._gate.wait()
-        try:
-            code = self._lib.pqio_ring_close(handle)
-        finally:
-            self._owners.clear()
+            # One statement: the handle is forgotten as the call returns, never freed twice.
+            code, self._handle = self._lib.pqio_ring_close(self._handle), None
+        self._owners.clear()  # the workers are joined: no op still reads or writes a buffer
         self._raise_op(code, "ring_close")
