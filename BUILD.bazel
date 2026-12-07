@@ -9464,6 +9464,7 @@ pq_py_library(
         ":prismaquant/campaign_container_spec",
         ":prismaquant/digests",
         ":prismaquant/flux_jobs",
+        ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_platform_tiers",

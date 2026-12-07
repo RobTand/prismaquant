@@ -8364,6 +8364,7 @@ pq_py_library(
         "//:prismaquant/fla_config_pin",
         "//:prismaquant/footprint",
         "//:prismaquant/format_registry",
+        "//:prismaquant/io_engine",
         "//:prismaquant/joint_served_activation",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/lane_eligibility",

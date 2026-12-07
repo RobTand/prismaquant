@@ -1,9 +1,6 @@
 """Write measurement job inputs without opening a CUDA device or starting vLLM."""
 from collections import Counter, defaultdict
-from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
-from contextlib import ExitStack
 from itertools import groupby
-import os
 from os.path import commonpath
 from pathlib import Path
 import re
@@ -12,6 +9,7 @@ from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PROD
 from .campaign_container_spec import mount_paths_overlap, pact_container_environment, pact_tessera_mount
 from .campaign_container_spec import validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
+from .io_engine import DigestVerifyPool
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, serving_cell_code, shard_suffix, write
@@ -414,61 +412,6 @@ def jobs(spec, base, output, published):
     write(output, "jobs.json", codec.encoded(rows))
 
 
-def _stage1_wire_hash_workers() -> int:
-    try:
-        return max(1, len(os.sched_getaffinity(0)))
-    except AttributeError:
-        return max(1, os.cpu_count() or 1)
-
-
-def _verify_stage1_wire_file(
-    path: Path, blob_sha256: str, source_wire_sha256: str, expected_bytes: int
-) -> bool:
-    from .digests import file_sha256hex
-
-    digest = file_sha256hex(path)
-    return digest == blob_sha256 == source_wire_sha256 and path.stat().st_size == expected_bytes
-
-
-def _verify_stage1_wires(
-    checks: list[tuple[Path, str, str, int]],
-    pool: ThreadPoolExecutor | None,
-    workers: int,
-) -> None:
-    if not checks:
-        return
-    if pool is None or len(checks) == 1:
-        for path, blob_sha256, source_wire_sha256, blob_bytes in checks:
-            require(
-                _verify_stage1_wire_file(path, blob_sha256, source_wire_sha256, blob_bytes),
-                "corrupt Stage 1 wire",
-            )
-        return
-    window = max(4, workers * 4)
-    submitted: dict[int, Future[bool]] = {}
-    next_idx = 0
-
-    def _submit_up_to(limit: int) -> None:
-        nonlocal next_idx
-        while next_idx < limit:
-            path, blob_sha256, source_wire_sha256, blob_bytes = checks[next_idx]
-            submitted[next_idx] = pool.submit(
-                _verify_stage1_wire_file, path, blob_sha256, source_wire_sha256, blob_bytes
-            )
-            next_idx += 1
-
-    try:
-        for i in range(len(checks)):
-            _submit_up_to(min(len(checks), i + window))
-            require(submitted.pop(i).result(), "corrupt Stage 1 wire")
-    except BaseException:
-        for fut in submitted.values():
-            fut.cancel()
-        if submitted:
-            wait_futures(submitted.values())
-        raise
-
-
 def join_stage1(spec, base, output):
     topology = read_pin(base, spec["topology"])
     plan = read_pin(base, spec["plan_inputs"])
@@ -479,9 +422,7 @@ def join_stage1(spec, base, output):
              for b in blocks for unit in b["members"]}
     seen = set()
     draw = None
-    workers = _stage1_wire_hash_workers()
-    with ExitStack() as stack:
-        pool: ThreadPoolExecutor | None = None
+    with DigestVerifyPool() as verifier:
         for ref in spec["shards"]:
             shard = read_pin(base, ref)
             root = pin(base, ref).path.resolve().parent
@@ -505,9 +446,7 @@ def join_stage1(spec, base, output):
                         checks.append((path, role["blob_sha256"], role["source_wire_sha256"], role["blob_bytes"]))
                         role["rel_path"] = str(path)
                     catalog.setdefault(fmt, {})[n] = record
-                if len(checks) > 1 and workers > 1 and pool is None:
-                    pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
-                _verify_stage1_wires(checks, pool, workers)
+                verifier.verify(checks, error_message="corrupt Stage 1 wire")
             if shard["block"] not in plan["fixed_members"]:
                 cost = read_pin(root, shard["sensitivity"])
                 require(cost["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"] and roster == cost["per_unit"].keys(),

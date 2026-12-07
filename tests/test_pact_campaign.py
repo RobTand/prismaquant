@@ -5354,7 +5354,7 @@ def test_scored_wires_reads_ahead_and_refuses_tampered_or_foreign_wires(tmp_path
 def test_join_stage1_hashes_wires_in_parallel_with_deterministic_errors(tmp_path, monkeypatch, stage1_bundle):
     import os
     import threading
-    from prismaquant import digests, pact_campaign_jobs as jobs
+    from prismaquant import digests, io_engine, pact_campaign_jobs as jobs
 
     run = stage1_bundle
     out = tmp_path / "bundle"
@@ -5365,7 +5365,7 @@ def test_join_stage1_hashes_wires_in_parallel_with_deterministic_errors(tmp_path
 
     # 1. Bound pool size by CPU affinity and prove genuine concurrent wire hashing via a 2-thread Barrier.
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1})
-    assert jobs._stage1_wire_hash_workers() == 2
+    assert io_engine._digest_verify_workers() == 2
 
     real_hash = digests.file_sha256hex
     main_tid = threading.get_ident()
@@ -5431,38 +5431,34 @@ def test_join_stage1_hashes_wires_in_parallel_with_deterministic_errors(tmp_path
                 active -= 1
 
     monkeypatch.setattr(digests, "file_sha256hex", ordered_hash)
-    # Index 1 has wrong SHA-256 (returns False after w2 starts), index 2 is missing (raises immediately):
-    # deterministic order MUST raise ValueError("corrupt Stage 1 wire") for index 1, not FileNotFoundError for index 2.
     checks_corrupt_first = [
         (w0, h0, h0, len(b"ok-zero")),
         (w1, "0" * 64, "0" * 64, len(b"tampered")),
         (missing, h2, h2, len(b"valid-two")),
         (w2, h2, h2, len(b"valid-two")),
     ]
-    with jobs.ThreadPoolExecutor(max_workers=4) as pool:
+    with io_engine.DigestVerifyPool(workers=4) as verifier:
         with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
-            jobs._verify_stage1_wires(checks_corrupt_first, pool, 4)
+            verifier.verify(checks_corrupt_first, error_message="corrupt Stage 1 wire")
         assert active == 0
 
-    # Swapping order (missing at index 1, wrong size at index 2) MUST raise FileNotFoundError for index 1.
     monkeypatch.setattr(digests, "file_sha256hex", real_hash)
     checks_missing_first = [
         (w0, h0, h0, len(b"ok-zero")),
         (missing, h2, h2, len(b"valid-two")),
         (w1, real_hash(w1), real_hash(w1), len(b"tampered") + 1),
     ]
-    with jobs.ThreadPoolExecutor(max_workers=4) as pool:
+    with io_engine.DigestVerifyPool(workers=4) as verifier:
         with pytest.raises(FileNotFoundError):
-            jobs._verify_stage1_wires(checks_missing_first, pool, 4)
+            verifier.verify(checks_missing_first, error_message="corrupt Stage 1 wire")
 
-    # Size mismatch is rejected even when digest matches metadata.
     checks_bad_size = [
         (w0, h0, h0, len(b"ok-zero")),
         (w1, real_hash(w1), real_hash(w1), len(b"tampered") + 1),
     ]
-    with jobs.ThreadPoolExecutor(max_workers=2) as pool:
+    with io_engine.DigestVerifyPool(workers=2) as verifier:
         with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
-            jobs._verify_stage1_wires(checks_bad_size, pool, 2)
+            verifier.verify(checks_bad_size, error_message="corrupt Stage 1 wire")
 
     # 3. Post-hash st_size check catches a wire that grows while being hashed.
     growing = tmp_path / "growing.tessera"
@@ -5478,22 +5474,20 @@ def test_join_stage1_hashes_wires_in_parallel_with_deterministic_errors(tmp_path
         return digest
 
     monkeypatch.setattr(digests, "file_sha256hex", grow_during_hash)
-    with jobs.ThreadPoolExecutor(max_workers=2) as pool:
+    with io_engine.DigestVerifyPool(workers=2) as verifier:
         with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
-            jobs._verify_stage1_wires(
+            verifier.verify(
                 [(w0, h0, h0, len(b"ok-zero")), (growing, growing_sha, growing_sha, growing_len)],
-                pool,
-                2,
+                error_message="corrupt Stage 1 wire",
             )
     monkeypatch.setattr(digests, "file_sha256hex", real_hash)
 
     # 4. Exact original precedence: missing file raises FileNotFoundError even when metadata digests disagree.
-    with jobs.ThreadPoolExecutor(max_workers=2) as pool:
+    with io_engine.DigestVerifyPool(workers=2) as verifier:
         with pytest.raises(FileNotFoundError):
-            jobs._verify_stage1_wires(
+            verifier.verify(
                 [(w0, h0, h0, len(b"ok-zero")), (missing, "a" * 64, "b" * 64, 1)],
-                pool,
-                2,
+                error_message="corrupt Stage 1 wire",
             )
 
     # 5. Exact format-order precedence: corrupt wire in format 0 fails before invalid roster in format 1.
