@@ -62,14 +62,11 @@ def gb_bytes(value):
 
 
 def encode_choices(indices, width):
-    import os
+    from .catalog_rs import rs_encode_choices
 
-    if os.environ.get("PQ_CATALOG_RS") is not None:
-        from .catalog_rs import rs_encode_choices
-
-        encoded = rs_encode_choices(indices, width)
-        if encoded is not None:
-            return encoded
+    encoded = rs_encode_choices(indices, width)
+    if encoded is not None:
+        return encoded
     size = (len(indices) * width + 7) // 8
     packed = sum(index << (i * width) for i, index in enumerate(indices))
     return b2a_base64(packed.to_bytes(size, "little"), newline=False).decode("ascii")
@@ -131,9 +128,7 @@ def verify_revision_trees(output, *, spec=None):
             if inode not in unique_inodes:
                 unique_inodes[inode] = str(path)
             verified_paths.append((path, inode, record["sha256"]))
-    import os
-
-    if os.environ.get("PQ_CATALOG_RS") is not None and unique_inodes:
+    if unique_inodes:
         from .catalog_rs import rs_hash_files_parallel
 
         inode_keys = list(unique_inodes)
@@ -373,13 +368,9 @@ class CheckpointCatalog:
         row = bisect_right(self.resident[edition], cap - extra) - 1
         require(row >= 0, f"{edition} requires at least {self.resident[edition][0] + extra} resident bytes")
         resident, loss, indices = self.table["frontiers"][edition][row]
-        import os
+        from .catalog_rs import rs_decode_choices
 
-        decoded_choices = None
-        if os.environ.get("PQ_CATALOG_RS") is not None:
-            from .catalog_rs import rs_decode_choices
-
-            decoded_choices = rs_decode_choices(indices, len(self.menus), self.choice_width)
+        decoded_choices = rs_decode_choices(indices, len(self.menus), self.choice_width)
         if decoded_choices is None:
             packed = int.from_bytes(a2b_base64(indices, strict_mode=True), "little")
             mask = (1 << self.choice_width) - 1
