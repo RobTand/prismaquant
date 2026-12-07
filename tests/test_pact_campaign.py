@@ -4904,16 +4904,21 @@ def test_b2_replay_write_copies_noncontiguous_taps_without_extra_allocation(tmp_
         assert rweights == (weight,)
 
 
-def test_stage1_sequence_chunks_keep_every_document_bit_exact(tmp_path, monkeypatch, stage1_bundle):
+@pytest.mark.parametrize("split", [False, True])
+def test_stage1_sequence_chunks_keep_every_document_bit_exact(tmp_path, monkeypatch, stage1_bundle, split):
     from prismaquant import pact_campaign_probe as probe
-
     from prismaquant import pact_campaign_workspace as workspace
 
     run = stage1_bundle
     spec = run.spec | {"shards": run.parts}
-    plan = workspace.stage1_waves
-    # The teacher does not fit beside the renders: capture, release it, then score from the spill.
-    monkeypatch.setattr(workspace, "stage1_waves", lambda *a, single=False: [] if single else plan(*a))
+    plan, waves = workspace.stage1_waves, []
+    def planned(*a, single=False):
+        # The teacher does not fit beside the renders: capture, release it, then score from the spill.
+        # ``split`` scores one shard-format pair per wave, so each chunk replays its spill many times.
+        found = [] if single else [[key] for wave in plan(*a) for key in wave] if split else plan(*a)
+        waves.append(len(found))
+        return found
+    monkeypatch.setattr(workspace, "stage1_waves", planned)
 
     def documents(name):
         out = tmp_path / name
@@ -4924,6 +4929,7 @@ def test_stage1_sequence_chunks_keep_every_document_bit_exact(tmp_path, monkeypa
     run.forwards.clear()  # The fixture's route capture ran each row once.
     whole = documents("whole")
     assert run.teacher.call_count == 1 and run.forwards == [(0, 1, 0), (2, 4, 6)]
+    assert max(waves) > 1 or not split
     run.forwards.clear()
     rooms = []
     monkeypatch.setattr(probe._B2Replay, "room", lambda self: rooms.append(len(self.windows)) or False)
