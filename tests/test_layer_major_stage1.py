@@ -150,7 +150,7 @@ def test_layer_major_keeps_one_decoder_layer_resident():
     kept = [[t.clone() for t in group] for group in tensors]
     resident, observed = set(), []
 
-    def install(i):
+    def install(i, ahead=None):
         for t, source in zip(tensors[i], kept[i], strict=True):
             t.copy_(source)
         resident.add(i)
@@ -272,15 +272,11 @@ def test_reverse_sweep_reads_ahead_and_writes_behind():
 
 
 def test_streamed_teacher_equals_resident_teacher_with_one_layer_installed(tmp_path, monkeypatch):
-    import test_mtp_module_arch as arch
     from prismaquant import streaming_model
     from tests.native_source_contract_fixtures import producer_cpu_guard, producer_source
 
     # Four layers, two of them GDN, so the walk turns after more than one layer.
-    kwargs = arch._minimal_text_config_kwargs()
-    monkeypatch.setattr(arch, "_minimal_text_config_kwargs", lambda: kwargs | dict(
-        num_hidden_layers=4, layer_types=["linear_attention", "full_attention"] * 2))
-    root, _ = producer_source(tmp_path)
+    root, _ = producer_source(tmp_path, num_hidden_layers=4, layer_types=["linear_attention", "full_attention"] * 2)
     guard = producer_cpu_guard(tmp_path, monkeypatch)
     load = dict(device=torch.device("cpu"), dtype=torch.bfloat16, resource_check=guard.check,
                 attn_implementation="eager")
@@ -355,3 +351,82 @@ def test_streaming_call_layer_equals_the_model_forward(family, tmp_path):
             for i, (want, got) in enumerate(zip(expected, streamed)):
                 assert torch.equal(want, got), f"{family} boundary {i}"
             assert torch.equal(runner(ids.unsqueeze(0)).logits, logits), family
+
+
+def test_layer_major_refuses_a_layer_input_from_an_earlier_layer():
+    """A tensor skip passes the type check; only the boundary measurement catches it."""
+    from types import SimpleNamespace
+    from prismaquant.layer_major import verify_boundary
+
+    class Layer(torch.nn.Module):
+        def forward(self, hidden, skip):
+            return hidden + skip
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([Layer(), Layer(), Layer()])
+
+        def forward(self, input_ids, use_cache):
+            hidden, first = input_ids.float(), None
+            for layer in self.model.layers:
+                out = layer(hidden, skip=hidden if first is None else first)
+                first, hidden = out if first is None else first, out
+            return SimpleNamespace(logits=hidden)
+
+    with pytest.raises(ValueError, match="value that an earlier layer computes"):
+        verify_boundary(Model(), torch.tensor([1, 2]))
+
+
+def test_sweep_errors_stay_primary_and_plane_io_ends_before_the_planes_close():
+    from collections import Counter
+    from threading import Event
+
+    model, fit = tiny("qwen3_moe")
+    layers = _get_layer_list(model)[1]
+    go, order, calls = Event(), [], Counter()
+
+    class Boundary(dict):
+        def __setitem__(self, key, value):
+            if key == (3, 0):  # layer 0 output of sequence 0: still running when the sweep fails
+                go.wait(60)
+                order.append("write ended")
+                raise OSError("write refused")
+            super().__setitem__(key, value)
+
+    def fail(*_):
+        calls[0] += 1
+        if calls[0] == 2:
+            go.set()
+            raise RuntimeError("primary")
+
+    layers[0].mlp.register_forward_pre_hook(fail)
+    with pytest.raises(RuntimeError, match="primary"):
+        with ExitStack() as scope:
+            scope.callback(order.append, "planes closed")
+            with LayerMajor(model, fit, 0, PROBES, SEED,
+                            lambda name, *_: Boundary() if name == "boundary" else {}) as sweep:
+                sweep.forward()
+    assert order == ["write ended", "planes closed"]
+
+    class Refusing(dict):
+        def __setitem__(self, key, value):
+            raise OSError("write refused")
+
+    calls[0] = 3  # the hook no longer fails
+    with pytest.raises(OSError, match="write refused"):
+        with LayerMajor(model, fit, 0, PROBES, SEED, lambda name, *_: Refusing()) as sweep:
+            sweep.forward()
+
+
+def test_priced_expert_stacks_must_compute_through_f_linear():
+    from prismaquant.pact_campaign_probe import _require_tappable_experts
+
+    experts = tiny("qwen3_moe")[0].model.layers[0].mlp.experts
+    experts.config._experts_implementation = "grouped_mm"
+    with pytest.raises(ValueError, match="grouped_mm backend, which the F.linear tap cannot observe"):
+        _require_tappable_experts({"stack": (experts, {}, 0)})
+    experts.config._experts_implementation = "eager"
+    _require_tappable_experts({"stack": (experts, {}, 0)})
+    _require_tappable_experts({"stack": (tiny("qwen4_exp")[0].model.layers[0].mlp.experts, {}, 0)})

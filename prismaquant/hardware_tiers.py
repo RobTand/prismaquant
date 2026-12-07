@@ -21,14 +21,14 @@ class Capability(NamedTuple):
 
 
 def capability(device):
+    """The device reports unified memory (``is_integrated``); no environment setting overrides it."""
     import torch
     from .io_spans import host_memory
-    from .memory_management import _use_host_available_for_uma
 
     device = torch.device(device)
     if device.type == "cuda":
-        total = torch.cuda.get_device_properties(device).total_memory
-        return Capability("cuda", _use_host_available_for_uma(device), int(total))
+        props = torch.cuda.get_device_properties(device)
+        return Capability("cuda", bool(getattr(props, "is_integrated", False)), int(props.total_memory))
     return Capability(device.type, True, host_memory()[1])
 
 
@@ -84,22 +84,31 @@ class _Disk:
 
 
 def planes(tiers, scope):
-    """Put each requested plane on the fastest tier that admits it, in request order."""
+    """Put each requested plane on the fastest tier that admits it and opens, in request order.
+
+    A directory that its file system or the store refuses falls through to the next tier.
+    """
     placed = [0] * len(tiers)
 
     def place(name, shape, dtype, keys):
         slot = math.prod(shape) * dtype.itemsize
         total = slot * len(keys)
         for i, tier in enumerate(tiers):
-            if tier.admits(placed[i] + total):
+            if not tier.admits(placed[i] + total):
+                continue
+            if tier.name in ("device", "pinned"):
                 placed[i] += total
-                if tier.name in ("device", "pinned"):
-                    return _Resident(tier.name == "pinned")
-                from .perturbed_x_cache import ExactCotangentScratch
+                return _Resident(tier.name == "pinned")
+            from .perturbed_x_cache import ExactCotangentScratch
+            try:
                 store = ExactCotangentScratch([dict(name=f"cotangent-{a}-{b}", dtype=str(dtype), shape=list(shape),
                                                     tensor_bytes=slot) for a, b in keys],
                                               directory=tier.name, max_bytes=total, rdma=tier.rdma)
-                scope.callback(store.close)
-                return _Disk(store)
+            except (OSError, ValueError) as error:
+                print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
+                continue
+            placed[i] += total
+            scope.callback(store.close)
+            return _Disk(store)
         raise RuntimeError(f"no scratch tier admits the {name} plane ({total} bytes)")
     return place

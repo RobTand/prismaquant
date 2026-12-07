@@ -17,6 +17,9 @@ def test_capability_reads_unified_memory_from_the_device(monkeypatch, integrated
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda _: SimpleNamespace(total_memory=8 << 30, is_integrated=integrated))
     assert capability("cuda") == Capability("cuda", integrated, 8 << 30)
+    # The free-memory override does not change what the device is.
+    monkeypatch.setenv("PRISMAQUANT_UMA_MEMORY_INFO", "cuda" if integrated else "host")
+    assert capability("cuda") == Capability("cuda", integrated, 8 << 30)
     assert capability("cpu")[:2] == ("cpu", True)
 
 
@@ -90,8 +93,10 @@ def test_declared_rdma_ram_disk_is_capped_buffered_without_o_direct_and_fails_ov
     monkeypatch.setattr(perturbed_x_cache, "_mountinfo", lambda: mounts + (
         f"9999 1 0:99 / {ram} rw,relatime - nfs4 host:/ram/spill rw,vers=4.2,proto=rdma,nconnect=16\n"))
     records = [dict(name="cotangent-0-0", dtype="float32", shape=[2048], tensor_bytes=8192)]
-    with pytest.raises(ValueError, match="local disk or a declared RDMA tier"):
+    with pytest.raises(ValueError, match="local disk, or for a tier declared rdma an NFS mount over RDMA"):
         perturbed_x_cache.ExactCotangentScratch(records, directory=str(ram), max_bytes=8192)
+    with pytest.raises(ValueError, match="local disk, or for a tier declared rdma an NFS mount over RDMA"):
+        perturbed_x_cache.ExactCotangentScratch(records, directory=str(nvme), max_bytes=8192, rdma=True)
     # The RAM disk refuses O_DIRECT. The store keeps the synced, page-dropping buffered path.
     real_fcntl, refused = fcntl.fcntl, []
     def no_direct(fd, command, *args):
@@ -116,3 +121,33 @@ def test_declared_rdma_ram_disk_is_capped_buffered_without_o_direct_and_fails_ov
             value = torch.arange(size, dtype=torch.float32) - 7.5
             plane[0, 0] = value
             assert torch.equal(plane[0, 0], value)
+
+
+def test_a_refused_tier_falls_through_and_einval_on_data_calls_leaves_o_direct(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    tmpfs, nvme = tmp_path / "tmpfs", tmp_path / "nvme"
+    tmpfs.mkdir(), nvme.mkdir()
+    mounts = perturbed_x_cache._mountinfo()
+    monkeypatch.setattr(perturbed_x_cache, "_mountinfo", lambda: mounts + f"9998 1 0:98 / {tmpfs} rw - tmpfs tmpfs rw\n")
+    monkeypatch.setattr(perturbed_x_cache, "_direct_io_alignment", lambda fd: (512, 512))
+    real_write, refused = os.pwritev, []
+
+    def write_once_einval(fd, buffers, offset):
+        if not refused:
+            refused.append(fd)
+            raise OSError(errno.EINVAL, "aligned write refused")
+        return real_write(fd, buffers, offset)
+
+    monkeypatch.setattr(os, "pwritev", write_once_einval)
+    homes = record_scratch_homes(monkeypatch)
+    tiers = scratch_tiers(Capability("cuda", True, 0),
+                          [dict(path=str(tmpfs), bytes_per_second=9 * GB), dict(path=str(nvme), bytes_per_second=1 * GB)],
+                          admits_device=lambda n: False, admits_host=None)
+    with ExitStack() as scope:
+        plane = planes(tiers, scope)("cotangent", (1024,), torch.float32, [(0, 0)])
+        assert homes == [str(tmpfs), str(nvme)] and plane.store._direct is not None
+        value = torch.arange(1024, dtype=torch.float32) / 3
+        plane[0, 0] = value
+        assert refused and plane.store._direct is None and torch.equal(plane[0, 0], value)

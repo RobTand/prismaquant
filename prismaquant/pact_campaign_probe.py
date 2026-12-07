@@ -385,6 +385,19 @@ def source_activation_scales(plan, block, scales, device, *, campaign):
     return {member: receipt[group] for group, members in groups.items() for member in members}
 
 
+def _require_tappable_experts(stacks):
+    """Refuse before any sweep when a priced expert stack does not compute through ``F.linear``.
+
+    A dispatching experts class (``use_experts_implementation``) runs its own
+    forward only for the eager backend; a grouped or batched backend never calls
+    ``F.linear``, so its taps would refuse only after a whole sweep.
+    """
+    for module, _, layer in stacks.values():
+        backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
+        require(not hasattr(type(module).forward, "__wrapped__") or backend in (None, "eager"),
+                f"layer {layer} experts run the {backend} backend, which the F.linear tap cannot observe")
+
+
 def _stage1_routes(plan, spec, base, output, fit, layers):
     from safetensors import safe_open
 
@@ -519,6 +532,7 @@ def _stage1(spec, base, output, device, lifetime):
     model, profile, source_files, install, release, attest, window = streamed_teacher(
         plan, spec, base, output, lifetime, device=device, resource_check=guard.check)
     progress("teacher head ready")
+    window_device, window_host = window
     from .layer_streaming import _get_layer_list
     config = getattr(model.config, "text_config", model.config)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
@@ -539,6 +553,7 @@ def _stage1(spec, base, output, device, lifetime):
             for parent, experts in groups.items():
                 merged[parent].update(experts)
 
+    _require_tappable_experts(stacks)
     traces = _stage1_routes(plan, spec, base, output, fit, dict.fromkeys(layer for _, _, layer in stacks.values())) if stacks else {}
     unrouted = _trace_unrouted(stacks, traces)
     taps_at = defaultdict(lambda: ({}, []))
@@ -570,9 +585,11 @@ def _stage1(spec, base, output, device, lifetime):
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
     if spaces:
         # No layer is installed yet: charge the teacher's layer window with the recompute.
-        reserve_allocation(guard.check, "Stage 1 layer recompute", device_bytes=max(recompute.values()) + window)
+        reserve_allocation(guard.check, "Stage 1 layer recompute", cpu_bytes=window_host,
+                           device_bytes=max(recompute.values()) + window_device)
     for request in fixed_work.values():
-        request.check(guard.check)
+        # A fixed wire decodes while its layer window is installed.
+        request._replace(host=request.host + window_host, decode=request.decode + window_device).check(guard.check)
 
     cells_by_shard = [defaultdict(dict) for _ in rosters]
     identities = [{} for _ in rosters]
@@ -586,32 +603,41 @@ def _stage1(spec, base, output, device, lifetime):
             cells_by_shard[i][member].update(candidates)
         return rendered
 
-    for layer in sorted({layer_of[i] for i, _ in fixed_work}):
-        if layer < config.num_hidden_layers:
-            install(layer)
-        for i, fmt in fixed_work:
-            if layer_of[i] == layer:
-                decode(i, fmt)
-        if layer < config.num_hidden_layers:
-            release(layer)
+    # A fixed-only job walks every layer, so the initialization audit covers the whole source.
+    count = config.num_hidden_layers
+    walk = sorted({layer_of[i] for i, _ in fixed_work} | (set() if spaces else set(range(count))))
+    for position, layer in enumerate(walk):
+        if layer < count:
+            install(layer, next((after for after in walk[position + 1:] if after < count), None))
+        try:
+            for i, fmt in fixed_work:
+                if layer_of[i] == layer:
+                    decode(i, fmt)
+        finally:
+            if layer < count:
+                release(layer)
+    if not spaces:
+        progress(f"source initialization {attest()['status']}")
     if fixed_work and spaces:
         release_streamed_anchor_allocator_cache(fit.device)
     result, seen = {}, {}
     with ExitStack() as scope:
         if spaces:
-            peak = max(s.renders + max(s.decode, s.score) for s in spaces.values()) + window
+            # The reverse sweep always recomputes the head, priced or not.
+            peak = max(*(s.renders + max(s.decode, s.score) for s in spaces.values()), *recompute.values()) + window_device
+            host = max(s.host for s in spaces.values()) + window_host
             def admits(**charge):
                 return lambda nbytes: reserve_allocation(guard.reservation_probe(), "Stage 1 scratch tier",
                                                          **{kind: nbytes + extra for kind, extra in charge.items()})
             # Placement never changes the bytes Stage 1 writes. The tiers are a host fact, not campaign input.
             declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
             tiers = scratch_tiers(capability(fit.device), declared or [dict(path=tempfile.gettempdir())],
-                                  admits_device=admits(device_bytes=peak), admits_host=admits(cpu_bytes=0))
-            sweep = LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"], planes(tiers, scope),
-                               install=install, release=release)
+                                  admits_device=admits(device_bytes=peak), admits_host=admits(cpu_bytes=host))
+            # Entered after its planes, so its exit joins all plane I/O before they close.
+            sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
+                                                   planes(tiers, scope), install=install, release=release))
             progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
             sweep.forward()
-            progress(f"source initialization {attest()['status']}")
             for layer in sweep.reverse():
                 dense_at, stacks_at = taps_at.get(layer, ({}, []))
                 def taps(sequence, observe, dense_at=dense_at, stacks_at=stacks_at):
@@ -648,7 +674,7 @@ def _stage1(spec, base, output, device, lifetime):
                     del renders
                     release_streamed_anchor_allocator_cache(fit.device)
                 seen.update(counts_at or {})
-            progress("reverse sweep complete")
+            progress(f"reverse sweep complete, source initialization {attest()['status']}")
     bundled = "shards" in spec
     refs = []
     trace_ref = spec.get("routing_traces")

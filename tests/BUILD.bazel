@@ -33990,7 +33990,6 @@ pq_py_library(
         "//:prismaquant/streaming_model",
         ":native_source_contract_fixtures",
         ":priced_model_screen",
-        ":test_mtp_module_arch_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
         "@pq_pip//transformers",

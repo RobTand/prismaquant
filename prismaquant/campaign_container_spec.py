@@ -53,7 +53,12 @@ def pact_tessera_mount(stage, producer_commit, contract_sha256):
     return dict(source=str(source), target=str(target), readonly=True)
 
 
-def pact_container_environment(stage, image):
+#: Stage 1 plane tiers the jobs request declares (``hardware_tiers.scratch_tiers``).
+SCRATCH_TIERS_ENV = "PRISMAQUANT_SCRATCH_TIERS"
+
+
+def pact_container_environment(stage, image, scratch_tiers=None):
+    """``scratch_tiers`` is the planner's encoded tier list, passed through unchanged."""
     path = "/workspace"
     if stage in PACT_PRODUCER_STAGES:
         path += f":{TESSERA_PRODUCER_TARGET}"
@@ -62,6 +67,8 @@ def pact_container_environment(stage, image):
         env["FLA_CACHE_MODE"] = "strict"
     if stage in PACT_SERVING_STAGES:
         env["TESSERA_SERVE_MODE"] = "resident"
+    if scratch_tiers is not None:
+        env[SCRATCH_TIERS_ENV] = scratch_tiers
     return env
 
 
@@ -88,8 +95,16 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
     image = spec["container"]["image"]
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
         raise RuntimeError("PACT container image must have a digest")
-    if spec.get("env") != pact_container_environment(stage, image):
+    tiers = (spec.get("env") or {}).get(SCRATCH_TIERS_ENV)
+    if spec.get("env") != pact_container_environment(stage, image, tiers):
         raise RuntimeError("PACT container environment or PYTHONPATH differs from the stage")
+    for tier in json.loads(tiers or "[]"):
+        path = PurePosixPath(tier["path"])
+        if (stage != "stage1" or PurePosixPath("/mnt/shared") in (path, *path.parents)
+                or type(tier.get("max_bytes")) is not int or tier["max_bytes"] <= 0
+                or not any(mount == dict(source=str(path), target=str(path), readonly=False) for mount in mounts)):
+            raise RuntimeError("a Stage 1 scratch tier needs a writable identity mount outside /mnt/shared "
+                               "and a positive max_bytes")
     expected = None
     if stage != "capture-routes":
         pin_path = checkout / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"

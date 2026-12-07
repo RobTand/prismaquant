@@ -26357,7 +26357,8 @@ PACT capture stages (`capture-routes`, `capture-hessians`, `stage1`) export
 so GB10 FLA Triton kernels run bitwise-identically across fresh container processes
 without applying Triton 3.8 pins onto Triton 3.6 runtimes. On CUDA devices,
 `campaign_capture_guard` splits the CPU cgroup cap from the device envelope.
-`hardware_tiers.capability` reads unified memory from the device, never from a host name.
+`hardware_tiers.capability` reads unified memory from the device (`is_integrated`), never from a host name or an
+environment setting.
 A unified device keeps `max(host_floor + margin, total_memory // 8)` back; a discrete
 device keeps `total_memory // 8` back, because its host floor is in host RAM. The guard enforces that
 CUDA allocator fraction via `enforce_device_envelope` while preserving any
@@ -26492,32 +26493,42 @@ Planning refuses protected or writable wire paths and launcher arguments that ex
 It writes results under `work_dir/b2-bundles`.
 The worker runs Stage 1 layer-major (`prismaquant/layer_major.py`) on a streamed teacher
 (`streaming_model.streamed_source_model`): the head stays resident, and the existing source cache installs one decoder
-layer at a time and prefetches the next one in the walk direction. The guard admits the head and two layers, never the
-whole body, so the teacher does not have to fit in memory. The source is read twice, once per sweep; where the walk
-turns, the first reverse layer is read without a prefetch. Capture-routes and capture-hessians keep the resident teacher.
-Before a layer is installed, the early recompute admission and the device scratch tier also charge the teacher's layer
-window: two layers and their largest decode transient.
+layer at a time. The sweep names the one layer it installs next; the guard admits it before its prefetch starts, and
+no other read is speculative. The guard admits the head and two layers, never the whole body, so the teacher does not
+have to fit in memory. The source is read twice, once per sweep; the last forward layer prefetches itself again for the
+reverse sweep. Capture-routes and capture-hessians keep the resident teacher.
+Before a layer is installed, the early recompute admission, each fixed-wire decode and the device and pinned scratch
+tiers also charge the teacher's layer window: two layers and their largest decode transients, on the device and the host.
+The device tier also charges the head recompute, which the reverse sweep runs whether the head is priced or not.
+A job with fixed wires only walks every layer, so the initialization audit always covers the whole source. At the end,
+the audit must be complete and no source file may have changed since the teacher opened.
+A priced routed stack whose experts backend does not compute through `F.linear` (grouped or batched) refuses before
+any sweep.
 A projection belongs to the decoder layer that owns its module. The worker decodes a wire only while its layer is
 installed, because the decode reads the live source weight.
 The model's own forward supplies every decoder layer argument, so each layer call is the call of the full model.
-A layer that receives state other than its hidden input refuses.
+A layer that receives state other than its hidden input refuses: two recorder passes, which differ only in what each
+layer returns, must give every other layer argument bitwise equal, so no argument comes from an earlier layer.
 The forward sweep runs each layer once over every fit sequence and keeps only the layer inputs from the first scored layer on.
 The reverse sweep starts at the output head: it draws the Fisher probe cotangents of the logits from the original row seeds.
 It then recomputes one layer at a time, last to first, from its kept input. One backward per probe and sequence gives
 the cotangents of that layer's taps and of its input. The worker scores the taps at once and writes no taps to scratch.
 The layer input cotangents replace the ones above them in a second plane, so each layer reads one plane and writes the other.
 Plane writes and the next sequence's reads run on the IO engine pool while the layer computes: each plane has one
-write in flight, and a read of a slot first waits for that slot's write.
-After the forward sweep, the source initialization audit must be complete.
+write in flight, and a read of a slot first waits for that slot's write. The head draws one logit cotangent at a time.
+The sweep's exit joins every read and write before the planes close, and an error of the sweep stays the primary one.
 Each recompute checks the native route IDs and weights against its fit row.
 `hardware_tiers.planes` puts the two cotangent planes first, then the layer inputs, on the fastest tier that admits them:
 device memory, then pinned host RAM below a discrete device only, then each directory that the host declares in
 `PRISMAQUANT_SCRATCH_TIERS` (a JSON list) in decreasing `bytes_per_second` (default: the job temporary directory).
-Placement never changes the bytes that Stage 1 writes, so the tiers are a host fact and stay out of the campaign spec.
-A directory keeps 10 % of its file system free and holds at most its declared `max_bytes`; an `rdma` tier must declare it. Disk tiers use `ExactCotangentScratch`, which refuses network and RAM file
-systems, except a tier declared `rdma: true` that resolves to an NFS mount with `proto=rdma`, such as a RAM disk
-exported by another host. Never declare a ZFS export as a spill tier. When a file system refuses `O_DIRECT`,
-the store keeps its synced, page-dropping buffered path.
+The Stage 1 `jobs` request may declare `scratch_tiers`; the planner seals them into the launch environment with a
+writable identity mount each, never into the payload, so placement changes no shard digest. The launch refuses a
+tier under `/mnt/shared` or without a positive `max_bytes`.
+A directory keeps 10 % of its file system free and holds at most its declared `max_bytes`; an `rdma` tier must declare
+it. Disk tiers use `ExactCotangentScratch`, which accepts a local disk, and for a tier declared `rdma: true` only an NFS
+mount with `proto=rdma`, such as a RAM disk exported by another host. Never declare a ZFS export as a scratch tier.
+A tier that its file system or store refuses falls through to the next one. When a file system refuses `O_DIRECT`,
+at open or on an aligned read or write, the store keeps its synced, page-dropping buffered path.
 Before decoding, it checks the largest layer recompute against the guard.
 For each layer it plans the waves of that layer's shard-format pairs against the CPU cap, device envelope and physical host floor.
 It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.

@@ -2503,7 +2503,7 @@ def test_native_loader_scopes_unplanned_replica_on_failure(tmp_path, monkeypatch
                         lambda dev, *a, **kw: real_guard(dev, *a, cgroup_root=cgroup, membership=membership, **kw))
     monkeypatch.setenv("PRISMAQUANT_NGRAM_DIR", "/unplanned-replica")
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
-    monkeypatch.setattr(producer, "campaign_source", lambda *args, receipt: {"files":{}})
+    monkeypatch.setattr(producer, "campaign_source", lambda *args, **_: {"files":{}})
     class LoadStopped(Exception):
         pass
     def observe(*args, **kwargs):
@@ -3981,6 +3981,9 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
                 work_dir=str(work), experts_per_shard=1)
     if width != "omitted":
         spec["layers_per_shard"] = width
+    tiers = [dict(path=str(tmp_path / "nvme"), bytes_per_second=1.5e9, max_bytes=1 << 30)] if width == 2 else None
+    if tiers:
+        spec["scratch_tiers"] = tiers
     if width not in ("omitted", 2):
         with pytest.raises(ValueError, match="invalid layers_per_shard"):
             jobs(spec, tmp_path, out, out)
@@ -3995,6 +3998,17 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
         assert launch["env"]["FLA_CACHE_MODE"] == "strict"
         producer, = (mount for mount in launch["container"]["mounts"] if mount["target"] == "/tessera-producer")
         assert producer["readonly"] and Path(producer["source"]).is_relative_to(tmp_path / "pins")
+        if tiers:
+            # The tiers seal into the launch only: a writable identity mount each and the declared env.
+            assert campaign_json(launch["env"]["PRISMAQUANT_SCRATCH_TIERS"].encode()) == tiers
+            assert dict(source=tiers[0]["path"], target=tiers[0]["path"], readonly=False) in launch["container"]["mounts"]
+            import json
+            from prismaquant.campaign_container_spec import validate_pact_mounts
+            for bad in ([dict(tiers[0], max_bytes=0)], [dict(tiers[0], path="/mnt/shared/spill")]):
+                forged = launch | dict(env=launch["env"] | dict(PRISMAQUANT_SCRATCH_TIERS=json.dumps(
+                    bad, sort_keys=True, separators=(",", ":"))))
+                with pytest.raises(RuntimeError, match="scratch tier needs a writable identity mount"):
+                    validate_pact_mounts(forged, "stage1", forged["container"]["mounts"], campaign_checkout[0])
     if width == "omitted":
         assert [row["name"] for row in rows] == [f"b2-{b}-{s}-{e}" for b, s, e in bounds]
         assert [{k: payload[k] for k in part} for payload, part in zip(payloads, parts, strict=True)] == parts
@@ -4132,8 +4146,8 @@ def stage1_bundle(tmp_path, monkeypatch, put):
     def guard(budget):
         return memory.CaptureMemoryGuard("cpu", cgroup_root=tmp_path, membership=tmp_path / "membership", device_bytes=budget)
     # The fixture teacher stays resident: install and release keep every layer.
-    teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"]), lambda _: None,
-                                 lambda _: None, lambda: dict(status="completed"), 0))
+    teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"]), lambda *_: None,
+                                 lambda _: None, lambda: dict(status="completed"), (0, 0)))
     snapshot = Mock(wraps=probe.pinned_snapshot)
     monkeypatch.setattr(probe, "streamed_teacher", teacher)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
@@ -4224,7 +4238,7 @@ def test_stage1_reads_only_the_installed_layer(tmp_path, stage1_bundle):
     kept = [[t.clone() for t in group] for group in tensors]
     resident, observed = set(), []
 
-    def install(i):
+    def install(i, ahead=None):
         for t, source in zip(tensors[i], kept[i], strict=True):
             t.copy_(source)
         resident.add(i)
@@ -4239,7 +4253,7 @@ def test_stage1_reads_only_the_installed_layer(tmp_path, stage1_bundle):
         release(i)
         layer.experts.register_forward_pre_hook(lambda *_, i=i: observed.append((i, sorted(resident))))
     model, profile, files, *_ = run.teacher.return_value
-    run.teacher.return_value = (model, profile, files, install, release, lambda: dict(status="completed"), 0)
+    run.teacher.return_value = (model, profile, files, install, release, lambda: dict(status="completed"), (0, 0))
     assert documents() == expected
     assert observed and all(installed == [i] for i, installed in observed) and not resident
 
@@ -4329,7 +4343,7 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
     assert decoded == expected_decodes and set(decoded.values()) == {1}
     assert guard.failure is None
     # Per layer, last first: the planned waves, the renders each scored wave released, and the recomputes.
-    plans, released, passes = {"capacity": ([[3, 3], [4, 3, 3]], [6, 6, 6, 5, 5], [2, 3]),
+    plans, released, passes = {"capacity": ([[3, 3], [5, 5]], [6, 6, 8, 8], [2, 2]),
                                "retired": ([[6], [5, 5]], [12, 8, 8], [1, 2]),
                                "after-plan": ([[6], [10], [4, 3, 3]], [12, 6, 5, 5], [1, 3]),
                                "disk": ([[6], [10]], [12, 16], [1, 1])}[pressure]
@@ -4360,7 +4374,7 @@ def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monke
     # Before any layer is installed, the guard sees the teacher's layer window.
     monkeypatch.setattr(run.model.config, "vocab_size", 4096)
     model, profile, files, install, release, attest, _ = run.teacher.return_value
-    run.teacher.return_value = (model, profile, files, install, release, attest, 1280 << 10)
+    run.teacher.return_value = (model, profile, files, install, release, attest, (1280 << 10, 0))
     with pytest.raises(RuntimeError, match="capture device memory refusal"):
         run.stage(spec, tmp_path, out, device="cpu")
     assert not list(out.iterdir())

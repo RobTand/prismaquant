@@ -2184,26 +2184,45 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
     """The source model with its head resident and one decoder layer installed at a time.
 
     Yields ``(model, install, release, attest, window)``. The guard admits the
-    head and two layers (the installed one and its prefetch), never the whole
-    body. ``window`` is the device bytes of that layer window and its largest
-    decode transient: a caller that admits work before a layer is installed adds it.
-    ``install(layer)`` admits and installs one layer through the source cache and
-    prefetches the next one in the walk direction; ``release(layer)`` unloads it.
-    ``attest()`` returns the initialization contract once a walk has installed
-    every layer.
+    head and two layers, never the whole body. ``install(layer, ahead)`` admits
+    and installs ``layer`` through the source cache, then admits and prefetches
+    ``ahead`` (or nothing): the caller names the next layer, so no other read is
+    speculative. ``release(layer)`` unloads it. ``window`` is the ``(device, host)``
+    bytes of two layers and their largest decode transients: a caller that admits
+    work before a layer is installed adds them. ``attest()`` refuses when a source
+    file changed since the model opened, and returns the initialization contract
+    once a walk has installed every layer.
     """
+    from .file_identity import file_stat_signature
+
     with _source_context(model_path, device=device, dtype=dtype, offload_folder=offload_folder,
                          resource_check=resource_check, attn_implementation=attn_implementation,
                          source_authentication=source_authentication, replica_binding=replica_binding,
                          lookahead=1, resident_layers=2) as (context, demand):
-        def install(layer):
-            demand.admit(resource_check, torch.device(device), demand.final_bytes[str(layer)],
-                         f"streamed_source:before_layer:{layer}", windows=(str(layer),))
+        def admit(layer, label):
+            demand.admit(resource_check, torch.device(device), demand.final_bytes[str(layer)], label,
+                         windows=(str(layer),))
+
+        def install(layer, ahead=None):
+            admit(layer, f"streamed_source:before_layer:{layer}")
             context.schedule_prefetch(layer)
-            context.install(layer, require_prefetched=True, resident_tensor_dtypes=demand.tensor_dtypes)
+            context.install(layer, require_prefetched=True, prefetch_following=False,
+                            resident_tensor_dtypes=demand.tensor_dtypes)
+            if ahead is not None:
+                admit(ahead, f"streamed_source:ahead_of_layer:{layer}")
+                context.schedule_prefetch(ahead)
+
+        files = sorted({*context.weight_shard.values(), *context.row_files})
+        signatures = {path: file_stat_signature(os.stat(path)) for path in files}
+
+        def attest():
+            changed = [path for path, signature in signatures.items() if file_stat_signature(os.stat(path)) != signature]
+            if changed:
+                raise RuntimeError(f"teacher source files changed between sweeps: {changed[:3]}")
+            return context.source_initialization_contract()
 
         layers = tuple(map(str, context.source_layers))
-        window = (sum(sorted((demand.final_bytes[layer] for layer in layers), reverse=True)[:2])
-                  + demand._window_transients(layers)[1])
+        cpu, device_bytes = demand._window_transients(layers)
+        window = sum(sorted((demand.final_bytes[layer] for layer in layers), reverse=True)[:2]) + device_bytes, cpu
         context.model.requires_grad_(False)
-        yield context.model, install, context.unload, context.source_initialization_contract, window
+        yield context.model, install, context.unload, attest, window

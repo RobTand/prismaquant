@@ -11,8 +11,6 @@ from contextlib import ExitStack
 from functools import partial
 from unittest.mock import patch
 
-from .pact_campaign_io import require
-
 
 class _Stop(Exception):
     pass
@@ -27,6 +25,13 @@ def _stateless(values):
     import torch
     return all(_stateless(v) if isinstance(v, (tuple, list)) else
                v is None or isinstance(v, (bool, int, float, str, torch.Tensor)) for v in values)
+
+
+def _arguments(args, kwargs):
+    """A layer's arguments besides its hidden input: plain values and tensors only, never shared state."""
+    if not _stateless((*args, *kwargs.values())):
+        raise ValueError("a decoder layer receives state besides its hidden input")
+    return args, kwargs
 
 
 def _hidden(args, kwargs):
@@ -51,8 +56,7 @@ def layer_call(model, ids, layer):
             found.append(hidden)
         if i < layer:
             return hidden
-        require(_stateless((*args, *kwargs.values())), "a decoder layer receives state besides its hidden input")
-        found.append((args, kwargs))
+        found.append(_arguments(args, kwargs))
         raise _Stop
 
     try:
@@ -60,6 +64,43 @@ def layer_call(model, ids, layer):
     except _Stop:
         return found
     raise RuntimeError(f"the model forward never called decoder layer {layer}")
+
+
+def verify_boundary(model, ids):
+    """Refuse a model whose decoder layers receive anything that an earlier layer computes.
+
+    Two recorder passes differ only in what each layer returns. Every argument
+    besides the hidden input must be bitwise the same in both, so it comes from
+    the model's prelude and not from a layer output (no skip or side state).
+    """
+    import torch
+    last = len(_layers(model)) - 1
+
+    def record(shift):
+        calls = []
+
+        def replace(i, *args, **kwargs):
+            hidden, args, kwargs = _hidden(args, kwargs)
+            calls.append(_arguments(args, kwargs))
+            if i == last:
+                raise _Stop
+            return hidden + shift
+        try:
+            _run(model, ids, replace)
+        except _Stop:
+            return calls
+        raise RuntimeError("the model forward never called its last decoder layer")
+
+    def same(a, b):
+        if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+            return isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and a.dtype == b.dtype and torch.equal(a, b)
+        if isinstance(a, (tuple, list)) or isinstance(b, (tuple, list)):
+            return type(a) is type(b) and len(a) == len(b) and all(map(same, a, b))
+        return a == b
+
+    for (args, kwargs), (moved, moved_kw) in zip(record(0), record(1), strict=True):
+        if not (kwargs.keys() == moved_kw.keys() and same(args, moved) and all(same(kwargs[k], moved_kw[k]) for k in kwargs)):
+            raise ValueError("a decoder layer receives a value that an earlier layer computes")
 
 
 def tail_logits(model, ids, hidden):
@@ -84,6 +125,9 @@ class _Overlap:
     def __init__(self, device):
         self.device, self.writes, self.reads = device, {}, {}
 
+    def _pending(self):
+        return [*(write for _, write in self.writes.values()), *self.reads.values()]
+
     def put(self, plane, key, tensor):
         from .io_engine import ENGINE
         self.reads.pop((id(plane), key), None)
@@ -106,25 +150,36 @@ class _Overlap:
         self._settle(plane, key)
         return plane[key].to(self.device)
 
-    def drain(self):
-        for _, write in self.writes.values():
-            write.result()
+    def close(self):
+        """Join every read and write, so none outlives the planes; the caller's error stays primary."""
+        from concurrent.futures import wait
+        writes = [write for _, write in self.writes.values()]
+        wait(self._pending())
         self.writes.clear()
         self.reads.clear()
+        return writes
+
+    def drain(self):
+        """Join every read and write, then raise the first write error."""
+        for write in self.close():
+            write.result()
 
 
 class LayerMajor:
     """Layer inputs and probe cotangents for one exact reverse sweep.
 
     ``place(name, shape, dtype, keys)`` returns a plane with those slots.
-    ``install`` and ``release`` bracket the residency of each decoder layer.
+    ``install(layer, ahead)`` and ``release(layer)`` bracket the residency of each
+    decoder layer; ``ahead`` is the layer the walk installs next, or None.
+    Use it as a context manager: its exit joins all plane I/O before the planes close.
     """
 
     def __init__(self, model, fit, first, probes, seed, place, *, install=None, release=None):
         self.model, self.fit, self.first, self.probes, self.seed = model, fit, first, probes, seed
         self.layers = _layers(model)
         self.count = len(self.layers)
-        self.install, self.release = install or (lambda _: None), release or (lambda _: None)
+        self.install, self.release = install or (lambda layer, ahead: None), release or (lambda _: None)
+        verify_boundary(model, fit[0])
         h0, _ = layer_call(model, fit[0], 0)
         rows = range(len(fit))
         self.io = _Overlap(fit.device)
@@ -134,6 +189,12 @@ class LayerMajor:
         slots = sorted({self._slot(layer) for layer in range(1, self.count + 1)})
         self.hidden = place("boundary", tuple(h0.shape), h0.dtype, [(i, s) for i in slots for s in rows])
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.io.close()
+
     def _slot(self, layer):
         # Inputs below the first scored layer roll through two slots.
         return layer - self.first + 2 if layer >= self.first else layer % 2
@@ -141,8 +202,10 @@ class LayerMajor:
     def forward(self):
         """Run each layer once over every sequence. Keep inputs from the first scored layer on."""
         import torch
+        # The last forward layer prefetches itself again for the reverse sweep.
+        turn = self.count - 1 if self.first < self.count else None
         for layer in range(self.count):
-            self.install(layer)
+            self.install(layer, layer + 1 if layer + 1 < self.count else turn)
             try:
                 with torch.no_grad():
                     for s, ids in enumerate(self.fit):
@@ -151,8 +214,8 @@ class LayerMajor:
                         if layer and s + 1 < len(self.fit):
                             self.io.ahead(self.hidden, (self._slot(layer), s + 1))
                         out = self.layers[layer](h, *args, **kwargs)
-                        require(isinstance(out, torch.Tensor) and out.shape == h.shape and out.dtype == h.dtype,
-                                "a decoder layer output differs from its input boundary")
+                        if not (isinstance(out, torch.Tensor) and out.shape == h.shape and out.dtype == h.dtype):
+                            raise ValueError("a decoder layer output differs from its input boundary")
                         self.io.put(self.hidden, (self._slot(layer + 1), s), out)
             finally:
                 self.release(layer)
@@ -163,7 +226,7 @@ class LayerMajor:
         yield self.count
         self.io.drain()
         for layer in range(self.count - 1, self.first - 1, -1):
-            self.install(layer)
+            self.install(layer, layer - 1 if layer > self.first else None)
             try:
                 yield layer
                 self.io.drain()
@@ -196,16 +259,19 @@ class LayerMajor:
             with taps(s, observe):
                 out = tail_logits(self.model, ids, h) if head else self.layers[layer](h, *call[0], **call[1])
             names = [name for _, group, _, _ in captured for name in group]
-            require(len(names) == len(set(names)) and expected <= set(names), "incomplete or repeated taps")
-            if head:
-                incoming = [torch.autograd.grad(d, out, retain_graph=True)[0]
-                            for d in probe_draws(out, self.probes, self.seed, s, self.fit.numel())]
+            if not (len(names) == len(set(names)) and expected <= set(names)):
+                raise ValueError("incomplete or repeated taps")
+            # The head draws one logit cotangent at a time, never all probes at once.
+            draws = probe_draws(out, self.probes, self.seed, s, self.fit.numel()) if head else None
             outputs = [o for o, *_ in captured]
             pulled, below = [], []
             for p in range(self.probes):
-                *grads, g = torch.autograd.grad(out, [*outputs, h], incoming[p], retain_graph=p + 1 < self.probes,
+                cotangent = torch.autograd.grad(next(draws), out, retain_graph=True)[0] if head else incoming[p]
+                *grads, g = torch.autograd.grad(out, [*outputs, h], cotangent, retain_graph=p + 1 < self.probes,
                                                 allow_unused=True)
-                require(g is not None and all(t is not None for t in grads), f"priced projection has no gradient: {names[:3]}")
+                del cotangent
+                if g is None or any(t is None for t in grads):
+                    raise ValueError(f"priced projection has no gradient: {names[:3]}")
                 pulled.append(grads)
                 below.append(g)
             if propagate:
@@ -215,5 +281,6 @@ class LayerMajor:
                        torch.stack([probe[k] for probe in pulled]).reshape(self.probes, -1, o.shape[-1]))
                       for k, (o, group_names, x, weights) in enumerate(captured)]
             # Release this sequence's graph and cotangents before the next forward.
-            del captured, outputs, pulled, below, grads, g, incoming, out, inputs, h0
+            del captured, outputs, pulled, below, grads, g, out, inputs, h0, h, call, draws
+            incoming = None
             yield window
