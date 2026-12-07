@@ -2078,16 +2078,12 @@ def _build_streaming_context(model_path: str, *,
         raise
 
 
-def load_resident_source_model(model_path: str, *, device: torch.device,
-                               dtype: torch.dtype, offload_folder: str,
-                               resource_check, attn_implementation: str | None = None,
-                               requires_grad: bool = False, source_authentication=None, replica_binding=None,
-                               prefetch_headroom=None):
-    """Load one admitted resident text model through the source decoder.
+@contextmanager
+def _source_context(model_path, *, device, dtype, offload_folder, resource_check, attn_implementation,
+                    source_authentication, replica_binding, lookahead):
+    """Build the source context with its head resident and its initialization audit begun.
 
-    ``resource_check`` is the existing memory guard's required callback.
-    Source decoding keeps its declared-grid BF16 arithmetic, then installed
-    tensors take the requested dtype and the model's strict dtype plan.
+    The context shuts down on exit. On a failure its installed state is released.
     """
     if resource_check is None:
         raise ValueError("resident source loading requires a memory guard")
@@ -2095,7 +2091,6 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
     context = None
     heads = []
     failure = None
-    lookahead = 1 + (prefetch_headroom is not None)
     try:
         context = _build_streaming_context(
             model_path, device=device, dtype=dtype, offload_folder=offload_folder,
@@ -2112,8 +2107,48 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
                     and value.is_floating_point()):
                 value.data = value.to(dtype=demand.tensor_dtypes[name])
         value = None
-        remaining = sum(demand.final_bytes.values()) - demand.final_bytes["head"]
         context.begin_source_initialization_audit()
+        yield context, demand
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        if context is not None:
+            try:
+                context.shutdown()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+                    raise
+                failure.add_note(f"resident source shutdown failed: {error!r}")
+            finally:
+                if failure is not None:
+                    try:
+                        context.layer_cache.clear()
+                        _unload(context.model, [*heads, context.layers_prefix])
+                    except Exception as error:
+                        failure.add_note(f"resident source release failed: {error!r}")
+
+
+def load_resident_source_model(model_path: str, *, device: torch.device,
+                               dtype: torch.dtype, offload_folder: str,
+                               resource_check, attn_implementation: str | None = None,
+                               requires_grad: bool = False, source_authentication=None, replica_binding=None,
+                               prefetch_headroom=None):
+    """Load one admitted resident text model through the source decoder.
+
+    ``resource_check`` is the existing memory guard's required callback.
+    Source decoding keeps its declared-grid BF16 arithmetic, then installed
+    tensors take the requested dtype and the model's strict dtype plan.
+    """
+    lookahead = 1 + (prefetch_headroom is not None)
+    with _source_context(model_path, device=device, dtype=dtype, offload_folder=offload_folder,
+                         resource_check=resource_check, attn_implementation=attn_implementation,
+                         source_authentication=source_authentication, replica_binding=replica_binding,
+                         lookahead=lookahead) as (context, demand):
+        device = torch.device(device)
+        model = context.model
+        remaining = sum(demand.final_bytes.values()) - demand.final_bytes["head"]
         prefetched = None
         for position, layer in enumerate(context.source_layers):
             if layer != prefetched:
@@ -2136,23 +2171,4 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
         model._prismaquant_resident_source_initialization = context.source_initialization_contract()
         resource_check("resident_source:complete")
         model.requires_grad_(requires_grad)
-    except BaseException as error:
-        failure = error
-        raise
-    finally:
-        if context is not None:
-            try:
-                context.shutdown()
-            except BaseException as error:
-                if failure is None:
-                    failure = error
-                    raise
-                failure.add_note(f"resident source shutdown failed: {error!r}")
-            finally:
-                if failure is not None:
-                    try:
-                        context.layer_cache.clear()
-                        _unload(context.model, [*heads, context.layers_prefix])
-                    except Exception as error:
-                        failure.add_note(f"resident source release failed: {error!r}")
     return model
