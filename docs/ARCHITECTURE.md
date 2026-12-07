@@ -26504,7 +26504,7 @@ If a wave exceeds the current budget, it replans the remaining shard-format pair
 The scoring budget includes Fisher buffers, input rows, tapped outputs, cotangents and saved activations from the first tap to the head.
 Stage 1 scores large projections in output-row tiles. It sums the weight and activation terms separately in FP32 and adds them before squaring.
 Probes share each rendered weight delta. Projections with the same input, quantizer and effective static maximum share an activation delta.
-BF16 activations skip that product.
+BF16 activations skip that product. [Qwen4 Stage 1 timing, parity, and energy measurements](measurements/2026-12-07-qwen4-stage1-b2-gb10.md)
 It reconstructs large WINDOW roles in row slices with the pinned Tessera decoder.
 A routed projection receives zero B2 and zero gradient sequences only when its expert is absent from the pinned fit trace.
 Each live routed stack must match that trace. A tap for an absent expert or a missing nonzero cotangent for any other owner refuses pricing.
