@@ -1411,6 +1411,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/grouped_experts",
+    srcs = [
+        "prismaquant/grouped_experts.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/kernels/__init__",
+        ":prismaquant/kernels/triton_grouped",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
     name = "rust/crates/pq-alloc-candidates-rs/bench",
     srcs = [
         "rust/crates/pq-alloc-candidates-rs/bench.py",
@@ -18184,6 +18198,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/format_registry",
+        ":prismaquant/grouped_experts",
         ":prismaquant/hardware_tiers",
         ":prismaquant/joint_served_activation",
         ":prismaquant/layer_major",
