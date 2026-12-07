@@ -73,7 +73,7 @@ class RustEnvError(ValueError):
     """Raised when a Rust binary manifest or its referenced artifacts fail validation."""
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+def _manifest_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     out: dict[str, object] = {}
     for key, value in pairs:
         if key in out:
@@ -137,7 +137,7 @@ def load_rust_env(
     """
     path = Path(manifest_path)
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+        doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
     except RustEnvError:
         raise
     except (OSError, json.JSONDecodeError) as exc:
