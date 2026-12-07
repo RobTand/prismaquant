@@ -26541,6 +26541,18 @@ layer charges 20.4 GB above the host floor, and with the 68.7 GB cotangent plane
 that need.) The guard admits the head and two layers, never the whole body, so the teacher does not
 have to fit in memory. The source is read twice, once per sweep; the last forward layer prefetches itself again for the
 reverse sweep. Capture-routes and capture-hessians keep the resident teacher.
+A campaign spec may set `experts_implementation: "prismaquant_grouped"` and `sequence_batch: B`. Both are campaign
+properties: the grouped and eager expert forwards round differently, and a router GEMM over B sequences may round
+differently from one over one, so the routing traces, the Hessians and Stage 1 must share both (the route check
+compares the teacher with traces of its own backend and batch). `native_teacher` installs
+`prismaquant.grouped_experts` on every expert stack: the SiLU-gated block's forward and backward as grouped GEMMs in
+the eager loop's (expert, slot, token) row order, on CUDA through `prismaquant.kernels.triton_grouped` (tile tables on
+the device, no host synchronization; `torch.nn.functional.grouped_mm` copies its offsets to the host on sm121).
+A tapped grouped stack records one zero tap per projection over its sorted rows. `LayerMajor(batch=B)` runs B
+sequences through each layer call and splits each window back per sequence: a dense tap on its batch dimension or on
+its flattened token rows, a grouped expert tap by the sequence of each row's token. A batched sweep refuses eager
+expert taps, whose rows carry no sequence. `capture_routes(batch=B)` records routes from the same batched forward.
+Specs without these fields run the eager backend one sequence per call, as before.
 Before a layer is installed, the early recompute admission, each fixed-wire decode and the device and pinned scratch
 tiers also charge the teacher's layer window: two layers and their largest decode transients, on the device and the host.
 The device tier also charges the head recompute, which the reverse sweep runs whether the head is priced or not.
