@@ -109,7 +109,8 @@ def campaign_case_inputs(spec, case, *, receipt, schedule, scope):
     if policy is not None:
         policy = BalancedSelectionPolicy(**{k: str(v) if isinstance(v, float) else v for k, v in policy.items()})
     return dict(receipt=receipt, expected_scope=scope, schedule=schedule, mode=scope["execution_mode"],
-                goal=spec["goal"], limits=Limits(**spec["limits"]), backend=spec.get("backend", "python"),
+                goal=spec["goal"], limits=Limits(**spec["limits"]),
+                **({"backend": spec["backend"]} if "backend" in spec else {}),
                 workload=WorkloadSpec(**case["workload"]), caps=WorkloadCaps(**case["caps"]),
                 objective=case["objective"], max_loss_rel=case.get("max_loss_rel"), format_check=format_lane,
                 **({"balanced_selection": policy} if policy is not None else {}))

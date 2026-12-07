@@ -5423,6 +5423,10 @@ pq_py_library(
     srcs = [
         "prismaquant/rust_env.py",
     ],
+    data = [
+        "prismaquant/rust_bins_manifests.json",
+        "prismaquant/rust_env.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
@@ -17462,6 +17466,10 @@ pq_py_library(
     srcs = [
         "prismaquant/catalog_rs.py",
     ],
+    data = [
+        "prismaquant/catalog_rs.py",
+        "prismaquant/rust_bins_manifests.json",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/allocator_core_rs",
@@ -19217,6 +19225,10 @@ pq_py_library(
     name = "prismaquant/io_buffers",
     srcs = [
         "prismaquant/io_buffers.py",
+    ],
+    data = [
+        "prismaquant/io_buffers.py",
+        "prismaquant/rust_bins_manifests.json",
     ],
     deps = [
         ":prismaquant/__init__",

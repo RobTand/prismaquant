@@ -1,1 +1,2 @@
 include prismaquant/lane_specs/glm_fused_ownership/*.json
+include prismaquant/rust_bins_manifests.json

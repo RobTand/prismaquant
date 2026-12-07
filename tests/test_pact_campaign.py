@@ -5526,3 +5526,53 @@ def test_join_stage1_hashes_wires_in_parallel_with_deterministic_errors(tmp_path
     ]
     with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
         jobs.join_stage1(run.spec | {"shards": prec_refs}, tmp_path, tmp_path / "joined-prec")
+def test_campaign_case_inputs_omits_backend_so_replay_honors_frontier_backend(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
+    from prismaquant.pact_campaign_io import campaign_case_inputs
+    from prismaquant.pact_v2_binder import replay_pareto_v2, solve_and_publish_v2
+    from tests.pact_v2_fixtures import historical_frontier_inputs
+
+    inputs = historical_frontier_inputs(tmp_path)
+    doc = solve_and_publish_v2(**inputs, backend="python")
+    raw = DIRECT_ASCII_STRICT.encoded(doc)
+    digest = bytes_sha256hex(raw)
+    # Simulate a Rust-default host replaying a Python-solved frontier whose spec omitted "backend".
+    monkeypatch.setenv("PACT_SOLVE_RS", "/nonexistent/pact-solve-rs")
+    monkeypatch.setenv("PACT_SOLVE_RS_SHA256", "a" * 64)
+    case_inputs = campaign_case_inputs(
+        {"goal": "optimum", "limits": {}},
+        {
+            "workload": asdict(inputs["workload"]),
+            "caps": asdict(inputs["caps"]),
+            "objective": inputs["objective"],
+        },
+        receipt=inputs["receipt"],
+        schedule=inputs["schedule"],
+        scope={"execution_mode": "eager"},
+    )
+    assert "backend" not in case_inputs
+    # replay_pareto_v2 honors doc["solver_backend"] == "python" without touching the Rust binary.
+    checks = replay_pareto_v2(doc, raw, digest, point_id=None, **inputs)
+    assert checks
+
+    # Also verify _replay_campaign_frontier honors a Rust frontier's recorded backend even on a Python-default host.
+    from prismaquant.pact_campaign_report import _replay_campaign_frontier
+    monkeypatch.delenv("PACT_SOLVE_RS", raising=False)
+    monkeypatch.delenv("PACT_SOLVE_RS_SHA256", raising=False)
+    rust_doc = dict(doc, solver_backend="rust", solver_binary_sha256="b" * 64)
+    rust_raw = DIRECT_ASCII_STRICT.encoded(rust_doc)
+    rust_ref = write(tmp_path, "rust_frontier.json", rust_raw)
+    monkeypatch.setattr("prismaquant.io_buffers.rust_manifest_crate_pin", lambda _crate: None)
+    with pytest.raises(ValueError, match="trusted binary"):
+        _replay_campaign_frontier(
+            tmp_path,
+            {"frontier": rust_ref, "points": {p["point_id"]: {} for p in rust_doc["points"]}},
+            {"goal": "optimum", "limits": {}, "cases": {"c": {
+                "workload": asdict(inputs["workload"]),
+                "caps": asdict(inputs["caps"]),
+                "objective": inputs["objective"],
+            }}},
+            "c",
+            {"receipt": inputs["receipt"], "schedule": inputs["schedule"], "scope": inputs["expected_scope"]},
+        )

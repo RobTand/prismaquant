@@ -597,9 +597,12 @@ def _published_point(point, binding, fixed_launches):
 
 def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile, workload: WorkloadSpec | PinnedFile,
                     caps: WorkloadCaps, objective: str, goal="optimum", mode=None, limits=Limits(),
-                    backend="python", max_loss_rel: Number | None = None, format_check=None,
+                    backend=None, max_loss_rel: Number | None = None, format_check=None,
                     balanced_selection: BalancedSelectionPolicy | None = None) -> tuple[dict, _Binding | None, SolveResult]:
     """Read the pinned physical menu and commingling evidence. Minimize loss within latency and byte caps."""
+    if backend is None:
+        from .pact_exact_v2 import default_pact_backend
+        backend = default_pact_backend()
     if objective not in ("decode_ms", "prefill_ms", "workload_ms") or goal not in ("optimum", "frontier"):
         raise ValueError(f"unsupported PACT objective or goal: {objective}/{goal}")
     if backend not in ("python", "rust"):
@@ -684,8 +687,11 @@ def _solve_document(*, receipt: PinnedFile, expected_scope, schedule: PinnedFile
     return document, binding, result
 
 
-def solve_and_publish_v2(*, backend="python", **inputs) -> dict:
+def solve_and_publish_v2(*, backend=None, **inputs) -> dict:
     """Publish a completed native search only after replay and an independent Python proof."""
+    if backend is None:
+        from .pact_exact_v2 import default_pact_backend
+        backend = default_pact_backend()
     document = _solve_document(backend=backend, **inputs)[0]
     native_proof = backend == "rust" and document["complete"]
     document.update(replay_backend=backend if native_proof else None, independent_python_verified=native_proof)
