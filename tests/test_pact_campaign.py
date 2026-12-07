@@ -4159,8 +4159,8 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
 
 
-@pytest.mark.parametrize("retained", [False, True])
-def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bundle, retained):
+@pytest.mark.parametrize("pressure", ["capacity", "retired", "after-plan"])
+def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bundle, pressure):
     from prismaquant import memory_management as memory, pact_campaign_probe as probe
     from prismaquant import pact_campaign_wire as wire, pact_campaign_workspace as workspace
     from prismaquant.pact_campaign_jobs import join_stage1
@@ -4216,20 +4216,23 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
     releases.clear()
     run.forwards.clear()
     budget = max(s.renders + max(s.decode, s.score) for s in spaces)
-    if retained:
+    if pressure != "capacity":
         mib = 1 << 20
-        budget = 9 * mib
+        budget = (17 if pressure == "after-plan" else 9) * mib
         monkeypatch.setattr(workspace, "stage1_space", lambda *args, graph_bytes, **kw:
                             workspace.Stage1Space(mib, score=mib if graph_bytes else 0))
         # The first release retires the fixed wire. The second leaves 2 MiB of CUDA state.
-        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 2 * mib if len(releases) >= 2 else 0)
+        def reserved(_):
+            retired = 2 * mib if len(releases) >= 2 else 0
+            return retired + (8 * mib if pressure == "after-plan" and len(waves) >= 2 else 0)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", reserved)
     guard = run.guard(budget)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda _: guard)
     assert documents() == expected
     assert decoded == expected_decodes and set(decoded.values()) == {1}
     assert guard.failure is None
-    if retained:
-        assert waves[1:] == [[], [6, 5, 5]]
+    if pressure != "capacity":
+        assert waves[1:] == [[16] if pressure == "after-plan" else [], [6, 5, 5]]
         assert len(releases) == 4
     else:
         assert waves[1] == [] and len(waves[2]) >= 2
