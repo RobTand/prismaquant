@@ -238,3 +238,121 @@ def test_bazel_tests_receive_every_known_engine():
     import os
 
     assert {path_env for path_env, _, _ in KNOWN_CRATES.values()} <= os.environ.keys()
+
+
+def test_activate_default_rust_env_loads_and_respects_overrides(tmp_path):
+    from prismaquant.rust_env import (
+        MANIFEST_SCHEMA,
+        MANIFESTS_INDEX_SCHEMA,
+        KNOWN_CRATES,
+        activate_default_rust_env,
+    )
+
+    assert "pq-catalog-rs" in KNOWN_CRATES
+    art_dir = tmp_path / "bins"
+    art_dir.mkdir()
+    art = art_dir / "libpq_catalog_rs.so"
+    art.write_bytes(b"fake-catalog-elf")
+    sha = hashlib.sha256(art.read_bytes()).hexdigest()
+    index_path = tmp_path / "rust_bins_manifests.json"
+    index_path.write_text(json.dumps({
+        "schema": MANIFESTS_INDEX_SCHEMA,
+        "commit": "0" * 40,
+        "architectures": {
+            "x86_64": {
+                "schema": MANIFEST_SCHEMA,
+                "arch": "x86_64",
+                "commit": "0" * 40,
+                "crates": {
+                    "pq-catalog-rs": {
+                        "artifact": "libpq_catalog_rs.so",
+                        "kind": "cdylib",
+                        "path": str(art),
+                        "path_env": "PQ_CATALOG_RS",
+                        "sha256": sha,
+                        "sha256_env": "PQ_CATALOG_RS_SHA256",
+                    }
+                },
+            }
+        },
+    }))
+    env = {"PQ_CATALOG_RS": "/custom/override.so"}
+    loaded = activate_default_rust_env(index_path, expected_arch="x86_64", environ=env)
+    assert loaded == {}
+    assert env == {"PQ_CATALOG_RS": "/custom/override.so"}
+    fresh_env: dict[str, str] = {}
+    loaded_fresh = activate_default_rust_env(index_path, expected_arch="x86_64", environ=fresh_env)
+    assert loaded_fresh == {"PQ_CATALOG_RS": str(art), "PQ_CATALOG_RS_SHA256": sha}
+    assert fresh_env == {"PQ_CATALOG_RS": str(art), "PQ_CATALOG_RS_SHA256": sha}
+
+
+def test_activate_default_rust_env_absent_root_returns_empty(tmp_path):
+    from prismaquant.rust_env import (
+        MANIFEST_SCHEMA,
+        MANIFESTS_INDEX_SCHEMA,
+        activate_default_rust_env,
+    )
+
+    index_path = tmp_path / "rust_bins_manifests.json"
+    index_path.write_text(json.dumps({
+        "schema": MANIFESTS_INDEX_SCHEMA,
+        "commit": "0" * 40,
+        "architectures": {
+            "x86_64": {
+                "schema": MANIFEST_SCHEMA,
+                "arch": "x86_64",
+                "commit": "0" * 40,
+                "crates": {
+                    "pq-catalog-rs": {
+                        "artifact": "libpq_catalog_rs.so",
+                        "kind": "cdylib",
+                        "path": str(tmp_path / "nonexistent" / "libpq_catalog_rs.so"),
+                        "path_env": "PQ_CATALOG_RS",
+                        "sha256": "a" * 64,
+                        "sha256_env": "PQ_CATALOG_RS_SHA256",
+                    }
+                },
+            }
+        },
+    }))
+    env = {}
+    assert activate_default_rust_env(index_path, expected_arch="x86_64", environ=env) == {}
+    assert env == {}
+
+
+def test_activate_default_rust_env_tampered_artifact_fails_closed(tmp_path):
+    from prismaquant.rust_env import (
+        MANIFEST_SCHEMA,
+        MANIFESTS_INDEX_SCHEMA,
+        RustEnvError,
+        activate_default_rust_env,
+    )
+
+    art_dir = tmp_path / "bins"
+    art_dir.mkdir()
+    art = art_dir / "libpq_catalog_rs.so"
+    art.write_bytes(b"tampered")
+    index_path = tmp_path / "rust_bins_manifests.json"
+    index_path.write_text(json.dumps({
+        "schema": MANIFESTS_INDEX_SCHEMA,
+        "commit": "0" * 40,
+        "architectures": {
+            "x86_64": {
+                "schema": MANIFEST_SCHEMA,
+                "arch": "x86_64",
+                "commit": "0" * 40,
+                "crates": {
+                    "pq-catalog-rs": {
+                        "artifact": "libpq_catalog_rs.so",
+                        "kind": "cdylib",
+                        "path": str(art),
+                        "path_env": "PQ_CATALOG_RS",
+                        "sha256": "b" * 64,
+                        "sha256_env": "PQ_CATALOG_RS_SHA256",
+                    }
+                },
+            }
+        },
+    }))
+    with pytest.raises(RustEnvError, match="sha256 mismatch"):
+        activate_default_rust_env(index_path, expected_arch="x86_64", environ={})

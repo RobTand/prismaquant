@@ -26,6 +26,9 @@ import sys
 from .digests import file_digest_sha256hex, is_sha256hex
 
 MANIFEST_SCHEMA = "prismaquant.rust_bins_manifest.v1"
+MANIFESTS_INDEX_SCHEMA = "prismaquant.rust_bins_manifests.v1"
+DEFAULT_MANIFESTS_PATH = Path(__file__).resolve().with_name("rust_bins_manifests.json")
+_DEFAULT_AUTOLOAD_DONE = False
 
 # Exact hardcoded contract for every known Rust crate:
 # crate_name -> (path_env, sha256_env_or_None, (mode_env, mode_value)_or_None)
@@ -139,51 +142,34 @@ def _verify_artifact_fd(art_path: str, expected_sha256: str, *, crate: str, veri
             os.close(fd)
 
 
-def load_rust_env(
-    manifest_path: str | Path,
+def _load_rust_env_doc(
+    doc: object,
     *,
+    source: str,
     verify_files: bool = True,
     verify_sha256: bool = True,
     crates: Iterable[str] | None = None,
     expected_arch: str | None = None,
 ) -> dict[str, str]:
-    """Read ``manifest_path`` and return the pinned environment variable mapping.
-
-    Raises :class:`RustEnvError` on schema mismatch, architecture mismatch,
-    unknown or duplicate crate entries, mismatched env-var contracts,
-    missing/symlink/non-regular artifact files, or SHA-256 mismatch.
-
-    Unpinned consumers (``sha256_env is None``) always have their SHA-256
-    verified on the open ``O_NOFOLLOW`` file descriptor whenever
-    ``verify_files=True``.
-    """
-    path = Path(manifest_path)
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
-    except RustEnvError:
-        raise
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RustEnvError(f"cannot read rust manifest {path}: {exc}") from exc
-
     if not isinstance(doc, dict) or doc.get("schema") != MANIFEST_SCHEMA:
         raise RustEnvError(
-            f"unexpected rust manifest schema in {path}: {doc.get('schema') if isinstance(doc, dict) else type(doc).__name__!r}"
+            f"unexpected rust manifest schema in {source}: {doc.get('schema') if isinstance(doc, dict) else type(doc).__name__!r}"
         )
 
     target_arch = platform.machine() if expected_arch is None else expected_arch
     manifest_arch = doc.get("arch")
     if not isinstance(manifest_arch, str) or not manifest_arch or manifest_arch != target_arch:
         raise RustEnvError(
-            f"rust manifest {path} arch {manifest_arch!r} does not match expected arch {target_arch!r}"
+            f"rust manifest {source} arch {manifest_arch!r} does not match expected arch {target_arch!r}"
         )
 
     crates_doc = doc.get("crates")
     if not isinstance(crates_doc, dict) or not crates_doc:
-        raise RustEnvError(f"rust manifest {path} has no crates table")
+        raise RustEnvError(f"rust manifest {source} has no crates table")
 
     unknown_in_manifest = sorted(set(crates_doc) - set(KNOWN_CRATES))
     if unknown_in_manifest:
-        raise RustEnvError(f"unknown crate(s) in manifest {path}: {', '.join(unknown_in_manifest)}")
+        raise RustEnvError(f"unknown crate(s) in manifest {source}: {', '.join(unknown_in_manifest)}")
 
     if crates is None:
         selected = sorted(crates_doc)
@@ -191,7 +177,7 @@ def load_rust_env(
         selected = list(dict.fromkeys(crates))
         unknown = [name for name in selected if name not in KNOWN_CRATES or name not in crates_doc]
         if unknown:
-            raise RustEnvError(f"unknown crate(s) requested from {path}: {', '.join(unknown)}")
+            raise RustEnvError(f"unknown crate(s) requested from {source}: {', '.join(unknown)}")
 
     env: dict[str, str] = {}
 
@@ -248,6 +234,126 @@ def load_rust_env(
             _set_env(exp_mode_pair[0], exp_mode_pair[1], name)
 
     return dict(sorted(env.items()))
+
+
+def load_rust_env(
+    manifest_path: str | Path,
+    *,
+    verify_files: bool = True,
+    verify_sha256: bool = True,
+    crates: Iterable[str] | None = None,
+    expected_arch: str | None = None,
+) -> dict[str, str]:
+    """Read ``manifest_path`` and return the pinned environment variable mapping.
+
+    Raises :class:`RustEnvError` on schema mismatch, architecture mismatch,
+    unknown or duplicate crate entries, mismatched env-var contracts,
+    missing/symlink/non-regular artifact files, or SHA-256 mismatch.
+
+    Unpinned consumers (``sha256_env is None``) always have their SHA-256
+    verified on the open ``O_NOFOLLOW`` file descriptor whenever
+    ``verify_files=True``.
+    """
+    path = Path(manifest_path)
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
+    except RustEnvError:
+        raise
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RustEnvError(f"cannot read rust manifest {path}: {exc}") from exc
+
+    return _load_rust_env_doc(
+        doc,
+        source=str(path),
+        verify_files=verify_files,
+        verify_sha256=verify_sha256,
+        crates=crates,
+        expected_arch=expected_arch,
+    )
+
+
+def activate_default_rust_env(
+    manifests_path: str | Path | None = None,
+    *,
+    expected_arch: str | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Auto-load verified Rust engine env vars from the checked-in per-arch manifest.
+
+    If the host does not have the published artifact root on disk (e.g. remote
+    BuildBuddy Cloud CI before rules_rust lands), returns ``{}`` cleanly. If the
+    artifact root IS present, every crate is verified fail-closed (O_NOFOLLOW +
+    SHA-256) and exported via ``setdefault`` so explicit operator overrides win.
+    """
+    global _DEFAULT_AUTOLOAD_DONE
+    use_default = manifests_path is None and expected_arch is None and environ is None
+    if use_default and _DEFAULT_AUTOLOAD_DONE:
+        return {}
+    path = DEFAULT_MANIFESTS_PATH if manifests_path is None else Path(manifests_path)
+    if not path.is_file():
+        if use_default:
+            _DEFAULT_AUTOLOAD_DONE = True
+        return {}
+    try:
+        index = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
+    except RustEnvError:
+        raise
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RustEnvError(f"cannot read rust manifests index {path}: {exc}") from exc
+    if not isinstance(index, dict) or index.get("schema") != MANIFESTS_INDEX_SCHEMA:
+        raise RustEnvError(f"unexpected rust manifests index schema in {path}")
+    arches = index.get("architectures")
+    if not isinstance(arches, dict):
+        raise RustEnvError(f"rust manifests index {path} missing architectures map")
+    target_arch = platform.machine() if expected_arch is None else expected_arch
+    doc = arches.get(target_arch)
+    if not isinstance(doc, dict):
+        if use_default:
+            _DEFAULT_AUTOLOAD_DONE = True
+        return {}
+    crates_doc = doc.get("crates")
+    if not isinstance(crates_doc, dict) or not crates_doc:
+        raise RustEnvError(f"rust manifest for {target_arch!r} in {path} has no crates table")
+    first_entry = next(iter(crates_doc.values()))
+    if not isinstance(first_entry, dict) or not isinstance(first_entry.get("path"), str):
+        raise RustEnvError(f"invalid crate entry for {target_arch!r} in {path}")
+    artifact_root = Path(first_entry["path"]).parent
+    if not artifact_root.is_dir():
+        if use_default:
+            _DEFAULT_AUTOLOAD_DONE = True
+        return {}
+    target_env = os.environ if environ is None else environ
+    crates_to_load = [
+        name
+        for name in sorted(crates_doc)
+        if name in KNOWN_CRATES
+        and not any(
+            k in target_env
+            for k in (
+                KNOWN_CRATES[name][0],
+                KNOWN_CRATES[name][1],
+                KNOWN_CRATES[name][2][0] if KNOWN_CRATES[name][2] is not None else None,
+            )
+            if k is not None
+        )
+    ]
+    if not crates_to_load:
+        if use_default:
+            _DEFAULT_AUTOLOAD_DONE = True
+        return {}
+    env = _load_rust_env_doc(
+        doc,
+        source=f"{path}[{target_arch}]",
+        verify_files=True,
+        verify_sha256=True,
+        crates=crates_to_load,
+        expected_arch=target_arch,
+    )
+    for key, value in env.items():
+        target_env[key] = value
+    if use_default:
+        _DEFAULT_AUTOLOAD_DONE = True
+    return env
 
 
 def format_shell_exports(env: Mapping[str, str]) -> str:
