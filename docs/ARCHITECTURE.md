@@ -26494,7 +26494,7 @@ It first decodes formats that leave the least room for earlier renders. It verif
 If the full menu fits, the worker scores it in one wave.
 Otherwise it finds the fewest waves that fit and assigns renders to the least-loaded wave when that packing fits.
 Between waves, it returns retired CUDA allocations to the host. Before each decode wave, it reads the guard again.
-For multiple waves, it writes exact tap inputs and cotangents to job-local scratch on the first pass.
+For multiple waves, it writes exact tap inputs and cotangents to job-local scratch before decoding scored renders.
 It releases the teacher and replans remaining renders against the guard. Later waves read the same tap values.
 If a wave exceeds the current budget, it replans the remaining shard-format pairs.
 The scoring budget includes Fisher buffers, input rows, tapped outputs, cotangents and saved activations from the first tap to the head.

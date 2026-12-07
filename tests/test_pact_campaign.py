@@ -2609,6 +2609,47 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     assert Counter(matmuls) == {3: 12, 2: 4}  # One W and three distinct A products per tile.
 
 
+def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):
+    from prismaquant import perturbed_x_cache
+    from prismaquant.kl_fisher import fisher_probe_scalar
+    from tests.priced_model_screen import bind_priced_model_screen
+
+    bind_priced_model_screen()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(5919)
+        dense = {n: torch.nn.Linear(16, 16, bias=False).requires_grad_(False) for n in ("a", "b", "c")}
+    ids = torch.tensor([[1, 2, 3]])
+    x = torch.nn.functional.one_hot(ids, 16).float() + torch.arange(16) / 11
+    dynamic = FP8 + "_R1024@e4m3_per_row_unfloored_t2"
+    formats, maxima = (dynamic, STATIC_NVFP4), {"a": 2., "b": 2., "c": 5.}
+    renders = {(n, f): mod.weight * 0.875 for n, mod in dense.items() for f in formats}
+    def teacher(**_):
+        return SimpleNamespace(logits=sum(mod(x) for mod in dense.values()))
+
+    from prismaquant.format_registry import get_format
+    qdq = perturbed_x_cache._activation_qdq
+    logits = teacher().logits.requires_grad_()
+    expected = {}
+    for n, mod in dense.items():
+        for fmt in formats:
+            spec = get_format(fmt)
+            dx = qdq(x, spec, maxima if spec.static_activation_contract else {}, n, fp32=True) - x
+            perturbation = x @ (renders[n, fmt] - mod.weight).T + dx @ renders[n, fmt].T
+            values = []
+            for seed in range(9, 12):
+                scalar = fisher_probe_scalar(logits, seed=seed, token_scope="all", distribution="rademacher",
+                                             global_row_offset=0, token_count_override=ids.numel())
+                grad, = torch.autograd.grad(scalar, logits)
+                values.append((grad * perturbation).sum().item())
+            expected[n, fmt] = sum(z * z for z in values) / 6
+    calls = Mock(wraps=qdq)
+    monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", calls)
+    scores, seen = measure_b2(teacher, ids, dense, None, None, renders, formats, maxima, 3, 9)
+    assert scores == pytest.approx(expected, rel=2e-5, abs=1e-12)
+    assert seen == dict.fromkeys(dense, 1)
+    assert [c.args[1].name for c in calls.call_args_list] == [dynamic, STATIC_NVFP4, STATIC_NVFP4]
+
+
 def test_b2_tiles_reduce_weight_and_activation_separately_in_fp32(monkeypatch):
     from prismaquant import pact_campaign_probe as probe, perturbed_x_cache
 
@@ -4136,7 +4177,7 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         return result
 
     def release(device):
-        assert device.type == "cpu" and renders and all(r() is None for r in renders)
+        assert device.type == "cpu" and all(r() is None for r in renders)
         releases.append(len(renders))
         renders.clear()
 
@@ -4175,11 +4216,12 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
     assert decoded == expected_decodes and set(decoded.values()) == {1}
     assert guard.failure is None
     if retained:
-        assert waves[1:] == [[8, 8], [4, 4]]
-        assert len(releases) == 3
+        assert waves[1:] == [[8, 8], [6, 5, 5]]
+        assert len(releases) == 4
     else:
-        assert len(releases) == len(waves[1]) >= 2
-        assert [n for plan in waves[2:] for n in plan] == (waves[1][1:] if len(waves[1]) > 2 else [])
+        assert waves[1] == waves[2] and len(waves[2]) >= 2
+        assert len(releases) == 1 + len(waves[2])
+    assert releases[0] > 0 and releases[1] == 0 and all(count > 0 for count in releases[2:])
     assert run.forwards == [(0, 1, 0), (2, 4, 6)]
 
 

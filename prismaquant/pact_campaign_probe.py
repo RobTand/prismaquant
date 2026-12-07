@@ -164,52 +164,48 @@ class _B2Replay:
         self.scope, self.weights, self.guard, self.device = scope, weights, guard, device
         self.windows = []
 
-    def record(self, windows):
+    def write(self, window):
         import tempfile
         import torch
         from .memory_management import reserve_allocation
         from .perturbed_x_cache import ExactCotangentScratch
 
-        for window in windows:
-            tensors = dict.fromkeys(t for _, x, _, g in window for t in (x, g))
-            layouts, by_dtype = {}, defaultdict(list)
-            for t in tensors:
-                parts = by_dtype[t.dtype]
-                layouts[t] = t.dtype, len(parts)
-                parts.append(t)
-            taps = [(names, layouts[x], layouts[g]) for names, x, _, g in window]
-            planes = {}
-            for dtype, parts in by_dtype.items():
-                size = sum(t.nbytes for t in parts)
-                reserve_allocation(self.guard.check, "Stage 1 tap spill", cpu_bytes=2 * size, device_bytes=size)
-                shape = (size // parts[0].element_size(),)
-                scratch = ExactCotangentScratch([dict(name="cotangent-0-0", dtype=str(dtype), shape=shape,
-                                                      tensor_bytes=size)], directory=tempfile.gettempdir(), max_bytes=size)
-                self.scope.callback(scratch.close)
-                scratch[0, 0] = torch.cat([t.reshape(-1) for t in parts]).cpu()
-                planes[dtype] = scratch, [t.shape for t in parts]
-            self.windows.append((taps, planes))
-            # The generator must not keep the previous window alive during the next forward.
-            del by_dtype, layouts, tensors
-            if window:
-                del parts, t
-            yield window
-            del window
+        layouts, by_dtype = {}, defaultdict(list)
+        for t in dict.fromkeys(t for _, x, _, g in window for t in (x, g)):
+            parts = by_dtype[t.dtype]
+            layouts[t] = t.dtype, len(parts)
+            parts.append(t)
+        taps = [(names, layouts[x], layouts[g]) for names, x, _, g in window]
+        planes = {}
+        for dtype, parts in by_dtype.items():
+            size = sum(t.nbytes for t in parts)
+            reserve_allocation(self.guard.check, "Stage 1 tap spill", cpu_bytes=size, device_bytes=size)
+            shape = (size // parts[0].element_size(),)
+            store = ExactCotangentScratch([dict(name="cotangent-0-0", dtype=str(dtype), shape=shape,
+                                                tensor_bytes=size)], directory=tempfile.gettempdir(), max_bytes=size)
+            self.scope.callback(store.close)
+            host = store.aligned_buffer((0, 0))
+            host.copy_(torch.cat([t.reshape(-1) for t in parts]))
+            store[0, 0] = host
+            del host
+            planes[dtype] = store, [t.shape for t in parts]
+        self.windows.append((taps, planes))
+
+    def _read(self, taps, planes):
+        from .memory_management import reserve_allocation
+        size = sum(store.tensor_bytes for store, _ in planes.values())
+        reserve_allocation(self.guard.check, "Stage 1 tap replay", cpu_bytes=size, device_bytes=size)
+        tensors = {}
+        for dtype, (store, shapes) in planes.items():
+            host = store.aligned_buffer((0, 0))
+            flat = store.read_into((0, 0), host, bounce=False).to(self.device)
+            del host
+            for i, (part, shape) in enumerate(zip(flat.split([s.numel() for s in shapes]), shapes, strict=True)):
+                tensors[dtype, i] = part.view(shape)
+        return [(names, tensors[x], tuple(self.weights[n] for n in names), tensors[g]) for names, x, g in taps]
 
     def __iter__(self):
-        from .memory_management import reserve_allocation
-        for taps, planes in self.windows:
-            size = sum(store.tensor_bytes for store, _ in planes.values())
-            reserve_allocation(self.guard.check, "Stage 1 tap replay", cpu_bytes=2 * size, device_bytes=size)
-            tensors = {}
-            for dtype, (store, shapes) in planes.items():
-                flat = store[0, 0].to(self.device)
-                for i, (part, shape) in enumerate(zip(flat.split([s.numel() for s in shapes]), shapes, strict=True)):
-                    tensors[dtype, i] = part.view(shape)
-            yield [(names, tensors[x], tuple(self.weights[n] for n in names), tensors[g]) for names, x, g in taps]
-            del tensors
-            if planes:
-                del flat, part
+        return (self._read(taps, planes) for taps, planes in self.windows)
 
 
 def measure_b2(model, fit_ids, dense, packed, routes, renders, formats, maxima, probes, seed, unrouted=frozenset(),
@@ -590,6 +586,16 @@ def stage1(spec, base, output, *, device="cuda"):
     result, seen = {}, None
     replay = None
     with ExitStack() as scope:
+        if len(waves) > 1:
+            from .memory_management import reserve_allocation
+            reserve_allocation(guard.check, "Stage 1 teacher capture", device_bytes=graph)
+            replay = _B2Replay(scope, {k: w for weights in weights_by_shard for k, w in weights.items()}, guard, fit.device)
+            for window in _b2_windows(model, fit, dense, packed, spec["k_probes"], spec["seed_base"]):
+                replay.write(window)
+                del window
+            model = modules = None
+            release_streamed_anchor_allocator_cache(fit.device)
+            waves = stage1_waves(spaces, guard)
         while waves:
             if not reserve_stage1_wave(guard.reservation_probe(), waves[0], spaces):
                 remaining = {key: spaces[key] for wave in waves for key in wave}
@@ -603,23 +609,14 @@ def stage1(spec, base, output, *, device="cuda"):
                 formats_by_shard[i].append(fmt)
             menus = {member: formats_by_shard[i] for i, (_, block, members, _) in enumerate(rosters)
                      if block["module"] not in fixed for member in members}
-            windows = replay
-            if replay is None and waves:
-                replay = _B2Replay(scope, {k: w for weights in weights_by_shard for k, w in weights.items()}, guard, fit.device)
-                windows = replay.record(_b2_windows(model, fit, dense, packed, spec["k_probes"], spec["seed_base"]))
             scores, counts = measure_b2(model, fit, dense, packed, None, renders, menus, maxima,
-                                        spec["k_probes"], spec["seed_base"], unrouted, structures=member_structures, windows=windows)
+                                        spec["k_probes"], spec["seed_base"], unrouted, structures=member_structures, windows=replay)
             require(seen is None or seen == counts, "gradient counts differ across Stage 1 waves")
             seen = counts
             result.update(scores)
             del renders
             if waves:
-                del windows
-                retire_teacher = model is not None
-                model = modules = None
                 release_streamed_anchor_allocator_cache(fit.device)
-                if retire_teacher and len(waves) > 1:
-                    waves = stage1_waves({key: spaces[key] for wave in waves for key in wave}, guard)
     bundled = "shards" in spec
     refs = []
     trace_ref = spec.get("routing_traces")
