@@ -1,12 +1,14 @@
 """Package replayed PACT campaigns into a catalog and native Hugging Face revisions."""
 
 from collections import defaultdict
+from contextlib import ExitStack
 from fractions import Fraction
 from math import lcm
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
+from . import io_rs
+from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, read_pin, role_digest, wire_roles, write
 from .pact_campaign_report import _campaign_prices, _catalog_source, _edition_prices as _edition_prices, _optional_residency, _resident_backings
 from .pact_campaign_roles import block_format_key, optional_component, validate_serving_targets
@@ -59,7 +61,11 @@ def _project_frontier(frontier, members, blocks, allowed, loss_scale, fixed_wire
 
 
 def _stable_shard(destination, parts):
-    """Write a canonical safetensors header and stream the original tensor bytes."""
+    """Write a canonical safetensors header and stream the original tensor bytes.
+
+    Returns ``(payload bytes, file record)``: the file's SHA-256 and size come
+    from the bytes as they are written, so the shard is never read back.
+    """
     header = {"__metadata__": {"format": "pt"}}
     offset = 0
     for name, (record, (_, begin, end)) in sorted(parts.items()):
@@ -68,10 +74,22 @@ def _stable_shard(destination, parts):
         offset += end - begin
     raw = codec.encoded(header)
     raw += b" " * (-len(raw) % 8)
+    head = len(raw).to_bytes(8, "little") + raw
+    spans = [parts[name][1] for name in sorted(parts)]
     with destination.open("xb") as output:
-        output.write(len(raw).to_bytes(8, "little"))
-        output.write(raw)
-        for _, (path, begin, end) in (parts[name] for name in sorted(parts)):
+        if io_rs.library() is not None:
+            with ExitStack() as stack:
+                # One descriptor per source file, however many of its spans the shard takes.
+                fds = {path: stack.enter_context(open(path, "rb")).fileno()
+                       for path in dict.fromkeys(path for path, _, _ in spans)}
+                written = io_rs.write_concat(output.fileno(), head, [(fds[p], b, e) for p, b, e in spans])
+            require(written is not None, f"short tensor read from one of {sorted(fds)}")
+            sha256, size = written
+            return offset, dict(sha256=sha256, bytes=size)
+        digest = IncrementalSha256()
+        output.write(head)
+        digest.update(head)
+        for path, begin, end in spans:
             with open(path, "rb") as source:
                 source.seek(begin)
                 remaining = end - begin
@@ -79,16 +97,16 @@ def _stable_shard(destination, parts):
                     chunk = source.read(min(remaining, 4 * 1024 * 1024))
                     require(chunk, f"short tensor read from {path}")
                     output.write(chunk)
+                    digest.update(chunk)
                     remaining -= len(chunk)
-    return offset
+    return offset, dict(sha256=digest.hexdigest(), bytes=len(head) + offset)
 
 
 def _put_shard(root, recipe, name, parts, *, modules=None, groups=None, frozen=None, role_units=None):
     path = root / name
     if frozen is None:
-        payload = _stable_shard(path, parts)
+        payload, frozen = _stable_shard(path, parts)
         path.chmod(0o444)
-        frozen = dict(sha256=file_sha256hex(path), bytes=path.stat().st_size)
     else:
         payload = sum(end - begin for _, (_, begin, end) in parts.values())
     modules = modules or {}

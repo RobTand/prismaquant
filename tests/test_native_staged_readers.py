@@ -237,6 +237,9 @@ def test_staged_io_stream_closes_after_worker_completion(tmp_path, monkeypatch):
     raw = b'publication-boundary-oracle'
     source, _, binding, _ = fixture(tmp_path, raw)
     bind(monkeypatch, binding)
+    # The hook below is the Python read; pq-io-rs reads in Rust and never calls it.
+    from prismaquant import io_rs
+    monkeypatch.setattr(io_rs, 'library', lambda: None)
     entered, release, finished, closing = (threading.Event() for _ in range(4))
     real_read, real_exit = os.preadv, LeaseWindow.__exit__
     fd_seen = []
