@@ -2262,12 +2262,21 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
         assert argv[:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/f"{stage}.json")]
 
 
-@pytest.mark.parametrize("stage", ["solve", "replay", "stage1", "stage2"])
+@pytest.mark.parametrize("stage", ["replay", "stage1", "stage2"])
 def test_campaign_refuses_dl380_measurement_before_opening_inputs(tmp_path, monkeypatch, capsys, stage):
     monkeypatch.setattr("socket.gethostname", lambda: "dl380g10")
     with pytest.raises(SystemExit) as exc:
         campaign_main([stage, str(tmp_path/"unopened"), str(tmp_path/"out")])
     assert exc.value.code == 2 and "#5489" in capsys.readouterr().err
+    assert not (tmp_path/"out").exists()
+
+
+def test_campaign_solve_allowed_on_dl380(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("socket.gethostname", lambda: "dl380g10")
+    with pytest.raises(SystemExit) as exc:
+        campaign_main(["solve", str(tmp_path/"missing.json"), str(tmp_path/"out")])
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and "#5489" not in err and "missing.json" in err
     assert not (tmp_path/"out").exists()
 
 
@@ -2864,7 +2873,6 @@ def test_physical_checkpoint_scales_match_dense_and_routed_groups(tmp_path):
 
 def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, monkeypatch):
     from prismaquant import pact_campaign_io as io
-    from prismaquant.pact_campaign import solve_campaign
     from prismaquant.pact_campaign_control import fill_control, served_weight_digest
     host_file = tmp_path/"host"
     monkeypatch.setattr(io, "SPARK_HOST_FILE", host_file)
@@ -2876,8 +2884,7 @@ def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, m
         if host == "sparklina":
             io.require_spark_host()
             continue
-        for function, args in ((solve_campaign, ({},tmp_path,tmp_path)),
-                               (select, ({"fill_control":{}},tmp_path,tmp_path)),
+        for function, args in ((select, ({"fill_control":{}},tmp_path,tmp_path)),
                                (fill_control, ({},tmp_path,tmp_path,"selected",{})), (served_weight_digest, (tmp_path,))):
             with pytest.raises(ValueError, match="#5489"):
                 function(*args)
