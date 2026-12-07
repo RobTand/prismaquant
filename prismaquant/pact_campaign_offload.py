@@ -8,6 +8,7 @@ from .digests import DIRECT_ASCII_STRICT as codec, file_range_sha256hex, file_sh
 from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write, require_spark_host
 from .pact_campaign_roles import validate_serving_targets
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
+from .streamed_model_identity import sha256_files
 
 from .pact_campaign_io import INDEX, loader_inventory, readonly_files
 
@@ -30,9 +31,10 @@ def verify_shared_source(model, src, shared):
 
 
 def bind_shared_view(shared, checkpoint, active):
-    for filename, ref in shared["files"].items():
-        readonly_files([checkpoint/filename])
-        require(file_sha256hex(checkpoint / filename) == ref["sha256"], f"changed served BF16 rows in {filename}")
+    paths = [checkpoint/filename for filename in shared["files"]]
+    readonly_files(paths)
+    for (filename, ref), digest in zip(shared["files"].items(), sha256_files(paths)):
+        require(digest == ref["sha256"], f"changed served BF16 rows in {filename}")
     for key, filename in shared["weight_map"].items():
         require(active[key] == filename and (checkpoint / filename).samefile(shared["files"][filename]["source"]),
                 f"checkpoint did not mount the shared rows for {key}")
@@ -89,7 +91,7 @@ def authenticated_fixed_source(plan, expected_files):
 
     model = Path(plan["model"])
     snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
-    source = source_identity(model, workers=1, snapshot=snapshot)
+    source = source_identity(model, snapshot=snapshot)
     bind_source(plan, source, expected_files)
     identities = passthrough_identity(model, source["tensors"], plan["fixed_source_bytes"])
     config = source_model_config(plan)
@@ -122,7 +124,7 @@ def bind_export(checkpoint, plan, binding, *, composed=True, modules=None, campa
             and mapping == binding["tensors"] | shared.get("weight_map", {})
             and (file_sha256hex(index) if index.exists() else None) == expected_index
             and file_sha256hex(checkpoint/"config.json") == binding["config_sha256"]
-            and all(file_sha256hex(checkpoint/name) == sha for name,sha in binding["files"].items()),
+            and sha256_files([checkpoint/name for name in binding["files"]]) == list(binding["files"].values()),
             "served body or configuration differs from export")
     if shared:
         bind_shared_view(shared, checkpoint, mapping)
@@ -145,7 +147,7 @@ def body_source(spec, base, output):
     from tessera.checkpoint_identity import SourceSnapshot, source_identity
     from tessera.source_digest_cache import SourceDigestCache
     snapshot = SourceSnapshot(model, SourceDigestCache.fingerprint)
-    original = source_identity(model, workers=1, snapshot=snapshot)
+    original = source_identity(model, snapshot=snapshot)
     bind_source(plan, original, read_pin(base, spec["source_files"]))
     src = original["tensors"]
     require(skip and skip <= src.keys(), "offloaded tensors differ from source")
@@ -209,11 +211,12 @@ def arm_view(spec, base, output):
     mounts = {p.name: str(p) for p in body.iterdir() if p.name not in (INDEX,"mounts.json","shared_proof.json") and p.is_file()}
     require(all(Path(n).name == n and n in mounts for n in mapping.values()), "incomplete body export")
     require(set(mounts).isdisjoint(shared["files"]), "shared shard collides with a body file")
-    for name, ref in shared["files"].items():
-        path = Path(ref["source"])
-        require(stat.S_ISREG(path.lstat().st_mode) and file_sha256hex(path) == ref["sha256"],
-                f"shared shard digest differs at {path}")
-        mounts[name] = str(path)
+    paths = [Path(ref["source"]) for ref in shared["files"].values()]
+    for path in paths:
+        require(stat.S_ISREG(path.lstat().st_mode), f"shared shard digest differs at {path}")
+    for path, ref, digest in zip(paths, shared["files"].values(), sha256_files(paths)):
+        require(digest == ref["sha256"], f"shared shard digest differs at {path}")
+    mounts.update(zip(shared["files"], map(str, paths)))
     write(output, INDEX, codec.encoded(composed_index(body, mapping, shared)))
     mounts[INDEX] = INDEX
     write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
@@ -264,7 +267,7 @@ def export_arm(spec, base, output):
     source_cache = SourceDigestCache(cache_path,source=source)
     snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
     loader_inventory(source, snapshot=snapshot, readonly=True)
-    source_id = source_identity(source,workers=1,digest_cache=source_cache,snapshot=snapshot)
+    source_id = source_identity(source,digest_cache=source_cache,snapshot=snapshot)
     if plan["shared_files"]:
         proof = read_pin(base, spec["shared_proof"])
         require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
@@ -297,7 +300,7 @@ def export_arm(spec, base, output):
         destination = directory / "part" if head_image else checkpoint
         cmd = [sys.executable,"-m","tessera.export_serving",str(source),str(destination),"--plan-json",str(plan_path),
                "--device","cpu","--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian.path),
-               "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path),"--cached-intake-threads","1"]
+               "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path)]
         if head_image:
             cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image,
                         "--fit-tp-size", str(plan["tensor_parallel"])))
@@ -317,7 +320,7 @@ def export_arm(spec, base, output):
     manifest = campaign_json((checkpoint / "tessera_serving_manifest.json").read_bytes())
     validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
     snapshot.require_unchanged()
-    exported = source_identity(checkpoint, workers=1)
+    exported = source_identity(checkpoint)
     index_sha = (codec.sha256(composed_index(checkpoint, exported["tensors"], plan["shared_files"]))
                  if plan["shared_files"] else exported["auxiliary_sha256"].get(INDEX))
     require(passthrough_identity(checkpoint, exported["tensors"], passthrough) == passthrough,
