@@ -264,6 +264,7 @@ levers or cost modes are requested.
 | `PRISMAQUANT_DISABLE_RTN_COMPILE` | `""` | `format_registry._make_rtn` | Pin the RTN quantize/dequantize hot path to eager instead of `torch.compile`. |
 | `PRISMAQUANT_IQ_COMPILE_SWEEP` | `1` | `gguf_iq_formats.py:181` | `torch.compile` the GGUF IQ-quant sweep kernels. |
 | `PRISMAQUANT_TMPDIR` | unset | `sensitivity_probe.py:88` (then `TMPDIR`, `sensitivity_probe.py:89`) | Scratch directory for probe temporaries. **Never point either at `/tmp`** — see the operational landmines. |
+| `PRISMAQUANT_SPILL_ROOTS` | unset (job `TMPDIR`) | `pact_campaign_probe.stage1_spill_tiers` | Ordered, `os.pathsep`-separated Stage 1 tap spill roots, fastest first. Declared roots may be tmpfs or NFS-RDMA; each keeps 64 GiB free. |
 | `PRISMAQUANT_VALIDATION_PROD_CACHE` / `_DIR` / `_LRU_GB` | unset / unset / `16` | `validation_harness.py:303` / `:308` / `:311` | Production cache wiring for the validation harness. |
 | `PRISMAQUANT_VALIDATION_SKIP_END_KL` | `0` | `validation_harness.py:248` | Skip end-KL in the harness (smoke only). |
 | `PRISMAQUANT_VALIDATION_WIKITEXT_STRIDE` | unset | `validation_harness.py:392` | WikiText stride for the harness PPL screen. |

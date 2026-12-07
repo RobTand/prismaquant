@@ -26497,9 +26497,15 @@ It first decodes formats that leave the least room for earlier renders. It verif
 If the full menu fits, the worker scores it in one wave.
 Otherwise it finds the fewest waves that fit and assigns renders to the least-loaded wave when that packing fits.
 Between waves, it returns retired CUDA allocations to the host. Before each decode wave, it reads the guard again.
-For multiple waves, it writes exact tap inputs and cotangents to job-local scratch before decoding scored renders.
+For multiple waves, it writes exact tap inputs and cotangents to spill tiers before decoding scored renders.
+Non-blocking copies move each sequence's taps into one of two pinned slabs, and an I/O-engine task writes the slab, so the GPU does not wait for the disk.
+The tiers are in priority order: pinned host memory beside a discrete GPU only, then each `PRISMAQUANT_SPILL_ROOTS` root or the job scratch.
+A local root keeps 64 GiB of its file system free.
+When the next sequence does not fit any tier, the chunk ends. Stage 1 scores every wave over the chunk, frees its files, reloads the teacher and captures the next rows (#5922).
+B2 adds rows in order, so the FP64 sums carry across chunks and the documents equal those of one pass.
 When the only tap is the logits tensor, it stores that tensor and regenerates its Fisher cotangents from the original row seeds.
-It releases the teacher and replans remaining renders against the guard. Later waves read the same tap values.
+It releases the teacher and replans remaining renders against the guard. Later waves read the same tap values, and the replay reads the next sequence ahead.
+The wire decode reads and hashes the pinned wires on the I/O engine ahead of the serial GPU decode, in catalog order.
 If a wave exceeds the current budget, it replans the remaining shard-format pairs.
 The scoring budget includes Fisher buffers, input rows, tapped outputs, cotangents and saved activations from the first tap to the head.
 Stage 1 scores large projections in output-row tiles. It sums the weight and activation terms separately in FP32 and adds them before squaring.
