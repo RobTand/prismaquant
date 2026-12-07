@@ -198,12 +198,11 @@ impl<'a> Parser<'a> {
                         }
                         self.pos += 1;
                     }
-                    let chunk = std::str::from_utf8(
-                        self.bytes
-                            .get(char_start..self.pos)
-                            .ok_or_else(|| JsonError::Syntax("invalid string chunk".to_string()))?,
-                    )
-                    .map_err(|_| JsonError::InvalidUtf8)?;
+                    let chunk =
+                        std::str::from_utf8(self.bytes.get(char_start..self.pos).ok_or_else(
+                            || JsonError::Syntax("invalid string chunk".to_string()),
+                        )?)
+                        .map_err(|_| JsonError::InvalidUtf8)?;
                     out.push_str(chunk);
                 }
             }
@@ -416,10 +415,7 @@ impl<'a> Parser<'a> {
                 let _ = self.parse_number()?;
                 Ok(())
             }
-            _ => Err(JsonError::Syntax(format!(
-                "unexpected byte 0x{:02x}",
-                b
-            ))),
+            _ => Err(JsonError::Syntax(format!("unexpected byte 0x{:02x}", b))),
         }
     }
 
@@ -551,10 +547,7 @@ impl<'a> Parser<'a> {
                 }
             }
             b'0'..=b'9' => self.parse_number(),
-            _ => Err(JsonError::Syntax(format!(
-                "unexpected byte 0x{:02x}",
-                b
-            ))),
+            _ => Err(JsonError::Syntax(format!("unexpected byte 0x{:02x}", b))),
         }
     }
 }
@@ -570,7 +563,9 @@ pub fn strict_json_validate_and_hash(
     parser.validate_value()?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
-        return Err(JsonError::Syntax("trailing data after JSON value".to_string()));
+        return Err(JsonError::Syntax(
+            "trailing data after JSON value".to_string(),
+        ));
     }
     let digest = Sha256::digest(raw);
     let mut out = [0u8; 32];
@@ -716,7 +711,9 @@ pub fn canonical_encode_and_hash(
     let value = parser.parse_value()?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
-        return Err(JsonError::Syntax("trailing data after JSON value".to_string()));
+        return Err(JsonError::Syntax(
+            "trailing data after JSON value".to_string(),
+        ));
     }
     let mut out = Vec::with_capacity(raw.len());
     encode_value(&value, ensure_ascii, &mut out);
@@ -756,7 +753,8 @@ mod tests {
 
     #[test]
     fn canonical_encode_sorts_keys_and_formats_floats_and_unicode() {
-        let raw = "{\"z\": -0.0, \"a\": 123456789012345678901234567890, \"u\": \"😀\\u0001\"}".as_bytes();
+        let raw =
+            "{\"z\": -0.0, \"a\": 123456789012345678901234567890, \"u\": \"😀\\u0001\"}".as_bytes();
         let (ascii_bytes, _) = canonical_encode_and_hash(raw, true, false).unwrap_or_default();
         assert_eq!(
             String::from_utf8_lossy(&ascii_bytes),

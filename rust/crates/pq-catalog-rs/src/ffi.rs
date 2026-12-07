@@ -4,7 +4,9 @@
 //! integer status codes (0 = OK, non-zero = specific error).
 #![allow(unsafe_code)]
 
-use crate::catalog::{CatalogError, bytes_sha256, decode_choices, encode_choices, hash_files_parallel};
+use crate::catalog::{
+    CatalogError, bytes_sha256, decode_choices, encode_choices, hash_files_parallel,
+};
 use crate::json_engine::{JsonError, canonical_encode_and_hash, strict_json_validate_and_hash};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
@@ -77,7 +79,12 @@ fn map_json_err(err: JsonError, err_buf: *mut u8, err_cap: usize, err_len: *mut 
     }
 }
 
-fn map_catalog_err(err: CatalogError, err_buf: *mut u8, err_cap: usize, err_len: *mut usize) -> i32 {
+fn map_catalog_err(
+    err: CatalogError,
+    err_buf: *mut u8,
+    err_cap: usize,
+    err_len: *mut usize,
+) -> i32 {
     match err {
         CatalogError::InvalidWidth => ERR_INVALID_WIDTH,
         CatalogError::IndexOutOfRange => ERR_INDEX_OUT_OF_RANGE,
@@ -204,7 +211,8 @@ pub unsafe extern "C" fn pqcat_canonical_encode_and_hash(
                     }
                     if !canonical.is_empty() {
                         // SAFETY: caller guarantees `out_cap >= canonical.len()`.
-                        let dst_b = unsafe { slice::from_raw_parts_mut(out_bytes, canonical.len()) };
+                        let dst_b =
+                            unsafe { slice::from_raw_parts_mut(out_bytes, canonical.len()) };
                         dst_b.copy_from_slice(&canonical);
                     }
                 }
