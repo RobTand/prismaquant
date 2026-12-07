@@ -3031,6 +3031,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "rust/crates/pq-io-rs/bench",
+    srcs = [
+        "rust/crates/pq-io-rs/bench.py",
+    ],
+    data = [
+        ":files/rust/crates/pq-io-rs/src",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/io_engine",
+        ":prismaquant/io_rs",
+        ":prismaquant/pact_campaign_package",
+    ],
+)
+
+pq_py_library(
     name = "tools/tessera_fleet/model_worker",
     srcs = [
         "tools/tessera_fleet/model_worker.py",
@@ -7784,6 +7801,11 @@ pq_py_library(
     ],
 )
 
+filegroup(
+    name = "files/rust/crates/pq-io-rs/src",
+    srcs = glob(["rust/crates/pq-io-rs/src/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
 pq_py_library(
     name = "experiments/tessera_full_domain_acquisition",
     srcs = [
@@ -9478,6 +9500,7 @@ pq_py_library(
         ":prismaquant/campaign_container_spec",
         ":prismaquant/digests",
         ":prismaquant/flux_jobs",
+        ":prismaquant/io_engine",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_platform_tiers",
@@ -16754,6 +16777,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/io_rs",
+    srcs = [
+        "prismaquant/io_rs.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "prismaquant/tessera_campaign_selection",
     srcs = [
         "prismaquant/tessera_campaign_selection.py",
@@ -18182,6 +18216,17 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "rust/crates/pq-io-rs/io_rs_python_engine",
+    srcs = [
+        "rust/crates/pq-io-rs/io_rs_python_engine.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/io_rs",
+    ],
+)
+
+pq_py_library(
     name = "experiments/original_cuda_inner",
     srcs = [
         "experiments/original_cuda_inner.py",
@@ -19183,6 +19228,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/io_rs",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_offload",
         ":prismaquant/pact_campaign_plan",
@@ -19202,6 +19248,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/io_rs",
     ],
 )
 

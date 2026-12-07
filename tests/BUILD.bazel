@@ -8382,6 +8382,7 @@ pq_py_library(
         "//:prismaquant/footprint",
         "//:prismaquant/format_registry",
         "//:prismaquant/hardware_tiers",
+        "//:prismaquant/io_engine",
         "//:prismaquant/joint_served_activation",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/lane_eligibility",
@@ -12475,6 +12476,22 @@ pq_py_library(
     ],
 )
 
+pq_py_test(
+    name = "test_io_rs",
+    path = "tests/test_io_rs.py",
+    library = ":test_io_rs_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
 pq_py_library(
     name = "test_safetensors_reader_owner_lib",
     srcs = [
@@ -16105,6 +16122,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/io_engine",
+        "//:prismaquant/io_rs",
         "//:prismaquant/residency_map",
         "//:prismaquant/residency_shard_reader",
         "//:prismaquant/stage_b_prep_io",
@@ -21230,6 +21248,21 @@ pq_py_library(
         ":test_streamed_cost_checkpoints_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
+    name = "test_io_rs_lib",
+    srcs = [
+        "test_io_rs.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/io_buffers",
+        "//:prismaquant/io_engine",
+        "//:prismaquant/io_rs",
+        "//:prismaquant/pact_campaign_package",
+        "@pq_pip//pytest",
     ],
 )
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Submit a build, check or benchmark to the x86_64 Flux worker.
+# Submit a build, check or benchmark to a Flux worker: x86_64, or ARCH=aarch64 (CPU only, no GPU in the shape).
 set -euo pipefail
 if [[ -n ${FLUX_JOB_ID:-} ]]; then
     repo=$1 rev=$2
@@ -59,6 +59,14 @@ repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 rev=$(git -C "$repo" rev-parse --verify "${RELEASE_REV:-HEAD}^{commit}")
 out=/mnt/shared/flux-jobs/$label
 mkdir "$out"
+if [[ ${ARCH:-x86_64} != x86_64 ]]; then
+    # Another host cannot read this checkout: hand it the commit as a bundle in the shared receipts.
+    ref=refs/heads/flux-bundle/$label  # a clone of a bundle fetches branch heads
+    git -C "$repo" update-ref "$ref" "$rev"
+    git -C "$repo" bundle create -q "$out/src.bundle" "$ref"
+    git -C "$repo" update-ref -d "$ref"
+    repo=$out/src.bundle
+fi
 cp /mnt/shared/flux-migration/INSTANCE "$out/instance.txt"
 cp "$0" "$out/payload.sh"
 echo "$rev" > "$out/src.commit"
@@ -67,7 +75,7 @@ export PATH="$prefix/install/bin:$prefix/deps/bin:/usr/bin:/bin" LD_LIBRARY_PATH
 export FLUX_URI FLUX_F58_FORCE_ASCII=1
 FLUX_URI=$(/mnt/shared/flux-migration/flux-uri.sh)
 cores=${CORES:-2}
-flux submit -n1 --resources-shape="slot/[core=$cores;memory=${MEM:-3}]" --requires=x86_64 \
+flux submit -n1 --resources-shape="slot/[core=$cores;memory=${MEM:-3}]" --requires="${ARCH:-x86_64}" \
     -t "${WALL:-20m}" --job-name="$label" --cwd="$out" --input=/dev/null '--env=-*' \
     --env=HOME=/home/rob --env=PATH=/usr/bin:/bin --env=OUT="$out" --env=FLUX_F58_FORCE_ASCII=1 \
     --output="$out/stdout" --error="$out/stderr" \

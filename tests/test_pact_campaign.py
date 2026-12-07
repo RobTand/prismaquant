@@ -5169,3 +5169,180 @@ def test_scored_wires_reads_ahead_and_refuses_tampered_or_foreign_wires(tmp_path
     (tmp_path / "f2-b-1").write_bytes(b"\0" * catalog["f2"]["b"][1]["blob_bytes"])
     with pytest.raises(RuntimeError, match="checksum changed"):
         wire.scored_wires(weights, ["f2"], tmp_path, deepcopy(catalog), keys, {})
+
+
+def test_join_stage1_hashes_wires_in_parallel_with_deterministic_errors(tmp_path, monkeypatch, stage1_bundle):
+    import os
+    import threading
+    from prismaquant import digests, io_engine, pact_campaign_jobs as jobs
+
+    run = stage1_bundle
+    out = tmp_path / "bundle"
+    out.mkdir()
+    run.stage(run.spec | {"shards": run.parts}, tmp_path, out, device="cpu")
+    refs = read_pin(out, read_pin(out, file_pin(out / "bundle.pin.json")))["shards"]
+    shard_refs = [r | {"path": str(out / r["path"])} for r in refs]
+
+    # 1. Bound pool size by CPU affinity and prove genuine concurrent wire hashing via a 2-thread Barrier.
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1})
+    assert io_engine._digest_verify_workers() == 2
+
+    real_hash = digests.file_sha256hex
+    main_tid = threading.get_ident()
+    barrier = threading.Barrier(2, timeout=5.0)
+    gate_lock = threading.Lock()
+    entered = 0
+    worker_threads: set[int] = set()
+
+    def barrier_hash(path):
+        nonlocal entered
+        tid = threading.get_ident()
+        slot = None
+        if tid != main_tid:
+            with gate_lock:
+                worker_threads.add(tid)
+                slot = entered
+                entered += 1
+        if slot is not None and slot < 2:
+            barrier.wait()
+        return real_hash(path)
+
+    monkeypatch.setattr(digests, "file_sha256hex", barrier_hash)
+    joined_par = tmp_path / "joined-parallel"
+    jobs.join_stage1(run.spec | {"shards": shard_refs}, tmp_path, joined_par)
+    assert len(worker_threads) == 2
+
+    # Serial (affinity=1) produces byte-identical catalog.json and sensitivity.json.
+    monkeypatch.setattr(digests, "file_sha256hex", real_hash)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0})
+    joined_ser = tmp_path / "joined-serial"
+    jobs.join_stage1(run.spec | {"shards": shard_refs}, tmp_path, joined_ser)
+    assert (joined_par / "catalog.json").read_bytes() == (joined_ser / "catalog.json").read_bytes()
+    assert (joined_par / "sensitivity.json").read_bytes() == (joined_ser / "sensitivity.json").read_bytes()
+
+    # 2. Deterministic error precedence + clean worker drain when multiple wires fail out of order.
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3})
+    w0 = tmp_path / "w0.tessera"
+    w1 = tmp_path / "w1.tessera"
+    w2 = tmp_path / "w2.tessera"
+    w0.write_bytes(b"ok-zero")
+    w1.write_bytes(b"tampered")
+    w2.write_bytes(b"valid-two")
+    missing = tmp_path / "missing.tessera"
+    h0 = real_hash(w0)
+    h2 = real_hash(w2)
+
+    active = 0
+    active_lock = threading.Lock()
+    w2_started = threading.Event()
+
+    def ordered_hash(path):
+        nonlocal active
+        with active_lock:
+            active += 1
+        try:
+            if path == w1:
+                w2_started.wait(timeout=5.0)
+            elif path == w2:
+                w2_started.set()
+            return real_hash(path)
+        finally:
+            with active_lock:
+                active -= 1
+
+    monkeypatch.setattr(digests, "file_sha256hex", ordered_hash)
+    checks_corrupt_first = [
+        (w0, h0, h0, len(b"ok-zero")),
+        (w1, "0" * 64, "0" * 64, len(b"tampered")),
+        (missing, h2, h2, len(b"valid-two")),
+        (w2, h2, h2, len(b"valid-two")),
+    ]
+    with io_engine.DigestVerifyPool(workers=4) as verifier:
+        with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
+            verifier.verify(checks_corrupt_first, error_message="corrupt Stage 1 wire")
+        assert active == 0
+
+    monkeypatch.setattr(digests, "file_sha256hex", real_hash)
+    checks_missing_first = [
+        (w0, h0, h0, len(b"ok-zero")),
+        (missing, h2, h2, len(b"valid-two")),
+        (w1, real_hash(w1), real_hash(w1), len(b"tampered") + 1),
+    ]
+    with io_engine.DigestVerifyPool(workers=4) as verifier:
+        with pytest.raises(FileNotFoundError):
+            verifier.verify(checks_missing_first, error_message="corrupt Stage 1 wire")
+
+    checks_bad_size = [
+        (w0, h0, h0, len(b"ok-zero")),
+        (w1, real_hash(w1), real_hash(w1), len(b"tampered") + 1),
+    ]
+    with io_engine.DigestVerifyPool(workers=2) as verifier:
+        with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
+            verifier.verify(checks_bad_size, error_message="corrupt Stage 1 wire")
+
+    # 3. Post-hash st_size check catches a wire that grows while being hashed.
+    growing = tmp_path / "growing.tessera"
+    growing.write_bytes(b"initial")
+    growing_sha = real_hash(growing)
+    growing_len = len(b"initial")
+
+    def grow_during_hash(path):
+        digest = real_hash(path)
+        if path == growing:
+            with path.open("ab") as fh:
+                fh.write(b"X")
+        return digest
+
+    monkeypatch.setattr(digests, "file_sha256hex", grow_during_hash)
+    with io_engine.DigestVerifyPool(workers=2) as verifier:
+        with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
+            verifier.verify(
+                [(w0, h0, h0, len(b"ok-zero")), (growing, growing_sha, growing_sha, growing_len)],
+                error_message="corrupt Stage 1 wire",
+            )
+    monkeypatch.setattr(digests, "file_sha256hex", real_hash)
+
+    # 4. Exact original precedence: missing file raises FileNotFoundError even when metadata digests disagree.
+    with io_engine.DigestVerifyPool(workers=2) as verifier:
+        with pytest.raises(FileNotFoundError):
+            verifier.verify(
+                [(w0, h0, h0, len(b"ok-zero")), (missing, "a" * 64, "b" * 64, 1)],
+                error_message="corrupt Stage 1 wire",
+            )
+
+    # 5. Exact format-order precedence: corrupt wire in format 0 fails before invalid roster in format 1.
+    multi_ref = next(
+        ref for ref in shard_refs
+        if len(read_pin(Path(ref["path"]).parent, read_pin(tmp_path, ref)["cache"])["catalog"]) >= 2
+    )
+    shard_dir = Path(multi_ref["path"]).parent
+    shard_doc = read_pin(tmp_path, multi_ref)
+    cache_doc = read_pin(shard_dir, shard_doc["cache"])
+    fmts = list(cache_doc["catalog"])
+    first_rec = next(iter(cache_doc["catalog"][fmts[0]].values()))
+    first_role = jobs.wire_roles(first_rec)[0]
+    first_role["blob_sha256"] = "0" * 64
+    first_role["source_wire_sha256"] = "0" * 64
+    cache_doc["catalog"][fmts[1]] = {}
+    new_cache = shard_dir / "cache-prec.json"
+    new_cache_bytes = digests.DIRECT_ASCII_STRICT.encoded(cache_doc)
+    new_cache.write_bytes(new_cache_bytes)
+    new_shard = shard_dir / "shard-prec.json"
+    shard_doc["cache"] = {
+        "path": new_cache.name,
+        "sha256": digests.bytes_sha256hex(new_cache_bytes),
+        "byte_count": len(new_cache_bytes),
+    }
+    new_shard_bytes = digests.DIRECT_ASCII_STRICT.encoded(shard_doc)
+    new_shard.write_bytes(new_shard_bytes)
+    prec_refs = [
+        {
+            "path": str(new_shard),
+            "sha256": digests.bytes_sha256hex(new_shard_bytes),
+            "byte_count": len(new_shard_bytes),
+        }
+        if r is multi_ref else r
+        for r in shard_refs
+    ]
+    with pytest.raises(ValueError, match="corrupt Stage 1 wire"):
+        jobs.join_stage1(run.spec | {"shards": prec_refs}, tmp_path, tmp_path / "joined-prec")
