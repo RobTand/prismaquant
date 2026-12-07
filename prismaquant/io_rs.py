@@ -75,7 +75,7 @@ def _memfd() -> int:
     return fd
 
 
-def _load(path: str, pin: str) -> ctypes.CDLL:
+def _io_rs_load(path: str, pin: str) -> ctypes.CDLL:
     """Open ``path`` refusing every symlink, hold its bytes to ``pin``, and load them sealed."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
     at = os.open("/", flags | os.O_DIRECTORY)
@@ -128,7 +128,7 @@ def library() -> ctypes.CDLL | None:
     with _lock:
         if (path, pin) not in _cache:
             try:
-                _cache[path, pin] = _load(path, pin)
+                _cache[path, pin] = _io_rs_load(path, pin)
             except IoRsError as exc:
                 _cache[path, pin] = exc
         lib = _cache[path, pin]
