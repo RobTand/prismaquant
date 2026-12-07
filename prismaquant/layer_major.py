@@ -181,7 +181,7 @@ class LayerMajor:
 
     def __init__(self, model, fit, first, probes, seed, place, *, install=None, release=None, batch=1):
         self.model, self.fit, self.first, self.probes, self.seed = model, fit, first, probes, seed
-        self.groups = [list(range(s, min(s + batch, len(fit)))) for s in range(0, len(fit), batch)]
+        self.groups = [range(s, min(s + batch, len(fit))) for s in range(0, len(fit), batch)]
         self.layers = _layers(model)
         self.count = len(self.layers)
         self.install, self.release = install or (lambda layer, ahead: None), release or (lambda _: None)
@@ -215,7 +215,7 @@ class LayerMajor:
             try:
                 with torch.no_grad():
                     for i, group in enumerate(self.groups):
-                        h0, (args, kwargs) = layer_call(self.model, self.fit[group], layer)
+                        h0, (args, kwargs) = layer_call(self.model, self.fit[group.start:group.stop], layer)
                         h = h0 if layer == 0 else self._gather(self.hidden, self._slot(layer), group)
                         if layer and i + 1 < len(self.groups):
                             for s in self.groups[i + 1]:
@@ -256,7 +256,7 @@ class LayerMajor:
         head = layer == self.count
         tokens = self.fit.shape[1]
         for i, group in enumerate(self.groups):
-            ids = self.fit[group]
+            ids = self.fit[group.start:group.stop]
             h0, call = (None, None) if head else layer_call(self.model, ids, layer)
             h = (h0 if layer == 0 else self._gather(self.hidden, self._slot(layer), group)).detach().requires_grad_(True)
             if not head:

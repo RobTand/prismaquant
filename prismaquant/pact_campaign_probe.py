@@ -426,7 +426,8 @@ def _stage1_routes(plan, spec, base, output, fit, layers):
 
 
 def _stage1_route_at(trace, sequences):
-    """The routes of one sequence, or of several sequences in one forward, as (tokens, top-k) rows."""
+    """The routes of one sequence, or of a range of sequences in one forward, as (tokens, top-k) rows."""
+    sequences = slice(sequences.start, sequences.stop) if isinstance(sequences, range) else sequences
     ids = trace["topk_ids"][sequences].reshape(-1, trace["topk_ids"].shape[-1])
     return ids, trace["topk_weights"][sequences].reshape(ids.shape) if "topk_weights" in trace else None
 
@@ -582,9 +583,11 @@ def _stage1(spec, base, output, device, lifetime):
                  if b["module"] not in fixed for w in weights.values()), default=0)
     # One sequence's boundary row of the BF16 teacher.
     boundary = fit.shape[1] * config.hidden_size * max(getattr(config, "hc_count", 0) or 1, 1) * torch.bfloat16.itemsize
+    # A layer call over a batch holds every term once per sequence: attention is quadratic only within a sequence.
+    batch = min(spec.get("sequence_batch", 1), len(fit))
     def layer_bytes(layer):
-        return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
-                                   spec["k_probes"], boundary)
+        return batch * _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
+                                           spec["k_probes"], boundary)
     sigma = 16 * len(set(BF16_GRID.values)) + 8
     spaces, fixed_work, wires = {}, {}, []
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
@@ -652,7 +655,7 @@ def _stage1(spec, base, output, device, lifetime):
             # Entered after its planes, so its exit joins all plane I/O before they close.
             sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
                                                    planes(tiers, scope), install=install, release=release,
-                                                   batch=spec.get("sequence_batch", 1)))
+                                                   batch=batch))
             progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
             sweep.forward()
             for layer in sweep.reverse():

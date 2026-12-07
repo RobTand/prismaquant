@@ -20,7 +20,7 @@ from tessera.errors import GrammarError
 from tessera.hessian_capture import LOAD_SCHEMA, MAX_METADATA_BYTES
 from tessera.tensor_digest import tensor_identity
 
-from . import tessera_calibration_cache as cache
+from . import grouped_experts, tessera_calibration_cache as cache
 from .activation_cache_io import SerializedEntryDigest, bounded_cpu_float32_isfinite, release_activation_cache_file_pages, write_activation_cache_entry
 from .digests import DIRECT_ASCII_STRICT as codec, indent2_json_file_bytes
 from .dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
@@ -302,7 +302,9 @@ def _native_packed_fit_rows(module, forward, backend, expected_impl, groups, gra
     return out
 
 
-def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
+def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, batches=None):
+    """``batches`` holds the fit sequence range of each forward (one sequence each by default)."""
+    batches = batches or [range(s, s + 1) for s in range(fit.shape[0])]
     dense, packed = {}, {}
     for layer in chunk:
         for projections, stack in layer:
@@ -333,19 +335,22 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
     reserve_allocation(guard.check, "before fit Hessian pass", cpu_bytes=prefix_bytes + row_cpu_bytes,
                        device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
 
-    def observe(names, x, _weights, _out):
+    def observe(names, x, _weights, _out, **_rows):
         grams[names].accumulate(x, max_rows)
 
     def routes(module):
         require(module not in seen, "native forward repeated a routed stack")
         seen.add(module)
         ids, weights = traces[module]
-        return ids[sequence], weights[sequence]
+        rows = slice(batches[sequence].start, batches[sequence].stop)
+        return ids[rows].reshape(-1, ids.shape[-1]), weights[rows].reshape(-1, weights.shape[-1])
 
     stacks = [(module, packed.get(module), partial(routes, module)) for module in traces]
     direct = {}
     for module, groups in packed.items():
         backend, impl = _resolved_expert_backend(module)
+        if grouped_experts.active(module):
+            continue  # projection_taps observes it through its own tap
         if backend in {"grouped_mm", "batched_mm"}:
             direct[module] = partial(_native_packed_fit_rows, module, module.forward, backend,
                                      impl, groups, grams, max_rows)
@@ -359,7 +364,7 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None):
               and type(module).__name__ in QWEN4_EXPERT_CLASSES):
             direct[module] = _PackedFitRows(module, groups, traces[module][0], grams, max_rows)
     if forwards is None:
-        forwards = (partial(model, input_ids=ids.unsqueeze(0), use_cache=False) for ids in fit)
+        forwards = (partial(model, input_ids=fit[b.start:b.stop], use_cache=False) for b in batches)
 
     def observe_head(_head, args, kwargs):
         head_gram.accumulate(args[0] if args else next(iter(kwargs.values())), max_rows)
@@ -517,15 +522,17 @@ def _replay_layers(model):
     return config, head, layers
 
 
-def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width):
+def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width, batch=1):
+    """Fit Gram rows, ``batch`` sequences per forward: the batch is a campaign property, as in Stage 1."""
+    batches = [range(s, min(s + batch, fit.shape[0])) for s in range(0, fit.shape[0], batch)]
     replay = _replay_layers(model)
     if replay is None:
-        yield _fit_chunk(model, fit, roster.values(), traces, max_rows, guard)
+        yield _fit_chunk(model, fit, roster.values(), traces, max_rows, guard, batches=batches)
         return
 
     config, head, layers = replay
     ownership = {child: i for i, layer in enumerate(layers) for child in layer.modules()}
-    groups = defaultdict(list)
+    owned = defaultdict(list)
     for blocks in roster.values():
         for dense, packed in blocks:
             owners = {ownership.get(module) for module in dense.values()}
@@ -535,7 +542,7 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width):
             index, = owners
             require(index is not None or set(dense.values()) == {head},
                     "fit capture projection outside the decoder and head")
-            groups[index].append((dense, packed))
+            owned[index].append((dense, packed))
     routes = defaultdict(dict)
     for module, trace in traces.items():
         routes[ownership[module]][module] = trace
@@ -565,12 +572,12 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width):
     with torch.no_grad(), ExitStack() as stack:
         for index, layer in enumerate(layers):
             stack.enter_context(patch.object(layer, "forward", partial(record, index)))
-        for ids in fit:
+        for b in batches:
             try:
-                model(input_ids=ids.unsqueeze(0), use_cache=False)
+                model(input_ids=fit[b.start:b.stop], use_cache=False)
             except RecordedLayers:
                 pass
-    require(len(hidden) == count and all(len(args) == count for args in arguments),
+    require(len(hidden) == len(batches) and all(len(args) == len(batches) for args in arguments),
             "native forward did not visit every decoder layer once")
 
     def advance(layer, sequence, args, kwargs):
@@ -579,11 +586,11 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width):
 
     for i, layer in enumerate(layers):
         forwards = (partial(advance, layer, sequence, *call) for sequence, call in enumerate(arguments[i]))
-        yield _fit_chunk(model, fit, [groups[i]], routes[i], max_rows, guard, forwards=forwards)
+        yield _fit_chunk(model, fit, [owned[i]], routes[i], max_rows, guard, forwards=forwards, batches=batches)
         arguments[i].clear()
 
-    if groups[None]:
-        (name,), = (tuple(dense) for dense, _ in groups[None])
+    if owned[None]:
+        (name,), = (tuple(dense) for dense, _ in owned[None])
         cols = head.weight.shape[1]
         reserve_allocation(guard.check, "before fit head Hessian", cpu_bytes=4 * cols * max_rows + row_cpu,
                            device_bytes=4 * cols * (2 * cols + 3 * length) + mask_rope + row_device)
@@ -595,9 +602,9 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width):
                 stack.enter_context(patch.object(layer, "forward", lambda hidden_states, *a, **kw: hidden_states))
             stack.enter_context(patch.object(layers[-1], "forward", lambda *a, **kw: hidden[sequence]))
             stack.enter_context(patch.object(head, "forward", partial(gram.capture_head, max_rows)))
-            for sequence, ids in enumerate(fit):
-                model(input_ids=ids.unsqueeze(0), use_cache=False)
-                require(gram.visits == sequence + 1, f"native forward must visit {name} once per fit sequence")
+            for sequence, b in enumerate(batches):
+                model(input_ids=fit[b.start:b.stop], use_cache=False)
+                require(gram.visits == sequence + 1, f"native forward must visit {name} once per fit forward")
         require(gram.visits == count and gram.count == fit.numel(), f"no fit rows for {name}")
         yield {(name,): gram}
 
@@ -752,7 +759,8 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         required = sum(sizes) + max(sizes) + (64 << 20)
         require(disk_usage(output).free >= required, f"insufficient disk space for fit Hessians: need {required} bytes")
         traces = _fit_route_tensors(plan, spec, base, output, fit, modules)
-        passes = _fit_layers(model, profile, fit, layers, traces, max_rows, guard, width)
+        passes = _fit_layers(model, profile, fit, layers, traces, max_rows, guard, width,
+                             batch=spec.get("sequence_batch", 1))
         entries, counts, maxima, identities, max_file = _write_fit_layers(
             output, passes, keys, guard, lease, cuda=fit.is_cuda)
         lease.require_unchanged()

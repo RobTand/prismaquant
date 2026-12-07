@@ -1059,3 +1059,47 @@ def test_stock_replay_accepts_installed_kernels_decorator_and_rejects_untrusted(
         return torch.nn.Module.__call__(self, *args, **kwargs)
     monkeypatch.setattr(GradientCheckpointingLayer, "__call__", custom_gcl_call)
     assert stage._replay_layers(model) is None
+
+
+def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forward():
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+    from prismaquant import grouped_experts
+    from prismaquant.model_runtime import genuine_weight_initialization
+    from prismaquant.pact_campaign_probe import capture_routes
+
+    cfg = Qwen4ExpTextConfig(
+        vocab_size=64, hidden_size=16, num_hidden_layers=2, hc_count=4, hc_lowrank=4,
+        moe_intermediate_size=32, shared_expert_intermediate_size=20, num_attention_heads=2,
+        num_key_value_heads=1, head_dim=8, linear_conv_kernel_dim=4, linear_key_head_dim=8,
+        linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2, num_experts=8,
+        num_experts_per_tok=4, layer_types=["linear_attention", "full_attention"],
+        indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4,
+        indexer_compress_ratio=2, ple_layer_ids=[1], ngram_size=2, heads_per_ngram=2,
+        ngram_vocab_size_base=29, make_ngram_vocab_size_divisible_by=2, eos_token_id=2,
+        rope_parameters=dict(rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2]),
+        attn_implementation="eager", experts_implementation="eager")
+    with torch.random.fork_rng(), genuine_weight_initialization():
+        torch.manual_seed(123)
+        model = grouped_experts.use(Qwen4ExpForCausalLM(cfg).eval().requires_grad_(False))
+        fit = torch.randint(0, 64, (5, 11))
+    stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
+    guard = SimpleNamespace(check=lambda *_, **__: None)
+
+    def grams(batch):
+        routes = capture_routes(model, stacks, {"fit": fit}, batch=batch)
+        traces = {s: tuple(routes[f"fit.layers.{i}.{k}"] for k in ("topk_ids", "topk_weights")) for i, s in stacks.items()}
+        roster = {i: [({f"shared{i}": layer.mlp.shared_expert.gate_proj},
+                       (layer.mlp.experts, {"down_proj": {e: (f"{i}.{e}",) for e in range(8)}}))]
+                  for i, layer in enumerate(model.model.layers)}
+        roster["head"] = [({"lm_head": model.lm_head}, None)]
+        return {k: v for chunk in stage._fit_layers(model, None, fit, roster, traces, 2, guard, 2, batch=batch)
+                for k, v in chunk.items()}
+
+    one = grams(1)
+    for batch in (2, 5):
+        got = grams(batch)
+        assert got.keys() == one.keys()
+        for key, gram in one.items():
+            assert got[key].count == gram.count
+            torch.testing.assert_close(got[key].host_tensors()[0], gram.host_tensors()[0], rtol=1e-5, atol=1e-6)
