@@ -63,6 +63,8 @@ def test_qwen4_plan_serves_all_candidates_only_on_its_pinned_image():
     capture = plan["environment"]["capture"]["image"]
     assert capture.endswith("@sha256:9ac6aa7cf7b7e49de82b1f36ab5e432cdc084b6f2625fc01c449bbeaab29eab7")
     assert plan["tensor_parallel"] == 1
+    # #5774 captured its routes and Hessians with the eager experts, one sequence per forward.
+    assert plan["experts"] == {"implementation": "eager", "sequence_batch": 1}
     assert {structure: len(set(formats)) for structure, formats in plan["candidate_formats"].items()} == {
         "dense": 4, "routed_moe": 3, "lm_head": 4,
     }

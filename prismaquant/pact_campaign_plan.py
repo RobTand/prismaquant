@@ -190,11 +190,30 @@ def _head_formats(formats, entries, shape, degree, owner, context):
     return allowed
 
 
+#: New campaigns run grouped expert blocks, eight sequences per layer call (GB10 f6zXcxRvgRm: 4.06x the eager
+#: loop on a Qwen4 MoE block, closer to FP32). A plan pinned before this field existed ran eager, one at a time.
+NEW_CAMPAIGN_EXPERTS = dict(implementation="prismaquant_grouped", sequence_batch=8)
+PINNED_PLAN_EXPERTS = dict(implementation="eager", sequence_batch=1)
+
+
+def campaign_experts(plan):
+    """The campaign's (expert backend, sequences per forward). Routes, Hessians and Stage 1 all use them,
+    because each backend and each batch rounds differently."""
+    experts = plan.get("experts", PINNED_PLAN_EXPERTS)
+    require(experts.keys() == PINNED_PLAN_EXPERTS.keys()
+            and experts["implementation"] in ("eager", "prismaquant_grouped")
+            and type(experts["sequence_batch"]) is int and experts["sequence_batch"] >= 1
+            and (experts["implementation"] == "prismaquant_grouped" or experts["sequence_batch"] == 1),
+            f"invalid campaign experts {experts}: a batch above one needs grouped expert taps")
+    return experts["implementation"], experts["sequence_batch"]
+
+
 def build_campaign_plan(spec, base, output):
     from .model_profiles import detect_profile
 
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
+    campaign_experts({"experts": spec.get("experts", NEW_CAMPAIGN_EXPERTS)})
     model = base / spec["model"]
     config_bytes = (model / "config.json").read_bytes()
     config = campaign_json(config_bytes)
@@ -458,6 +477,7 @@ def build_campaign_plan(spec, base, output):
         runtime_modules=runtime_modules,
         lane=lane.id, architectures=config["architectures"], model_type=config.get("model_type"), engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
         **{k: spec[k] for k in ("platform_tier", "mixed_specs") if k in spec},
+        experts=spec.get("experts", NEW_CAMPAIGN_EXPERTS),
         **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,

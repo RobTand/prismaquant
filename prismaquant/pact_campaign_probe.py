@@ -310,10 +310,9 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
             replica_binding=shared["row_binding"] if shared and source_authentication is not None else None,
             attn_implementation="eager").eval().requires_grad_(False)
     # The expert backend is a campaign property: routes, Hessians and Stage 1 run the same forward.
-    backend = spec.get("experts_implementation", "eager")
     from . import grouped_experts
-    require(backend in ("eager", grouped_experts.IMPLEMENTATION), f"unknown experts implementation: {backend}")
-    if backend == grouped_experts.IMPLEMENTATION:
+    from .pact_campaign_plan import campaign_experts
+    if campaign_experts(plan)[0] == grouped_experts.IMPLEMENTATION:
         grouped_experts.use(model)
     if shared:
         from .row_embedding import RowEmbedding
@@ -500,6 +499,7 @@ def _stage1(spec, base, output, device, lifetime):
     from .hardware_tiers import capability, planes, scratch_tiers
     from .pact_campaign_io import campaign_json
     from .layer_major import LayerMajor
+    from .pact_campaign_plan import campaign_experts
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from importlib.util import find_spec
     from tessera.alphabet import BF16_GRID
@@ -584,7 +584,7 @@ def _stage1(spec, base, output, device, lifetime):
     # One sequence's boundary row of the BF16 teacher.
     boundary = fit.shape[1] * config.hidden_size * max(getattr(config, "hc_count", 0) or 1, 1) * torch.bfloat16.itemsize
     # A layer call over a batch holds every term once per sequence: attention is quadratic only within a sequence.
-    batch = min(spec.get("sequence_batch", 1), len(fit))
+    batch = min(campaign_experts(plan)[1], len(fit))
     def layer_bytes(layer):
         return batch * _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
                                            spec["k_probes"], boundary)

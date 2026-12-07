@@ -30,7 +30,7 @@ from .io_engine import ENGINE
 from .layer_streaming import _get_layer_list
 from .memory_management import reserve_allocation
 from .pact_campaign_io import INDEX, campaign_fit_draw, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
-from .pact_campaign_plan import producer_blocks
+from .pact_campaign_plan import campaign_experts, producer_blocks
 from .pact_campaign_probe import block_projections, campaign_capture_guard, native_teacher, projection_taps, require_fit_routes
 from .source_read_plan import read_artifact_header
 from .streaming_initialization import _prefix_layer_index
@@ -760,7 +760,7 @@ def capture_hessians(spec, base, output, *, final_output, device="cuda"):
         require(disk_usage(output).free >= required, f"insufficient disk space for fit Hessians: need {required} bytes")
         traces = _fit_route_tensors(plan, spec, base, output, fit, modules)
         passes = _fit_layers(model, profile, fit, layers, traces, max_rows, guard, width,
-                             batch=spec.get("sequence_batch", 1))
+                             batch=campaign_experts(plan)[1])
         entries, counts, maxima, identities, max_file = _write_fit_layers(
             output, passes, keys, guard, lease, cuda=fit.is_cuda)
         lease.require_unchanged()

@@ -532,3 +532,14 @@ def test_grouped_backend_routes_are_a_campaign_property():
     routes = capture_routes(model, stacks, {"fit": fit})
     assert routes.keys() == eager.keys()
     assert all(routes[k].shape == eager[k].shape for k in routes)
+
+
+def test_campaign_experts_default_new_plans_to_grouped_batches_and_pinned_plans_to_eager():
+    from prismaquant.pact_campaign_plan import NEW_CAMPAIGN_EXPERTS, campaign_experts
+
+    assert campaign_experts({"experts": NEW_CAMPAIGN_EXPERTS}) == ("prismaquant_grouped", 8)
+    assert campaign_experts({}) == ("eager", 1)
+    for bad in ({"implementation": "eager", "sequence_batch": 2}, {"implementation": "grouped_mm", "sequence_batch": 1},
+                {"implementation": "prismaquant_grouped", "sequence_batch": 0}, {"implementation": "eager"}):
+        with pytest.raises(ValueError, match="invalid campaign experts"):
+            campaign_experts({"experts": bad})
