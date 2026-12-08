@@ -3,7 +3,7 @@
 from functools import lru_cache
 import re
 
-from .activation_operators import candidate_format, grid_family, resolve_activation_contract
+from .activation_operators import candidate_format, e2m1_multiclass_supported, grid_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
@@ -214,8 +214,7 @@ def validate_role_formats(role_formats, *, matrix=None):
     if matrix is not None:
         if any(gate != up for gate, up, _ in matrix):
             raise ValueError("gate and up need the same q256")
-        # Tessera e2m1_expert_rate_reason requires one schedule across experts.
-        if next(iter(lanes))[0] == "TESSERA_E2M1_K2" and len(set(matrix)) != 1:
+        if next(iter(lanes))[0] == "TESSERA_E2M1_K2" and len(set(matrix)) != 1 and not e2m1_multiclass_supported():
             raise ValueError("NVFP4 experts disagree on their rate schedule")
 
 

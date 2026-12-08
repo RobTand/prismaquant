@@ -23,7 +23,7 @@ from typing import Any, Literal, TypeVar
 from .contract_checks import Contract, unique_json_object
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .staged_manifest import open_regular
-from .activation_operators import FP8_T2, candidate_format, resolve_activation_contract
+from .activation_operators import FP8_T2, candidate_format, e2m1_multiclass_supported, resolve_activation_contract
 from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
 
 __all__ = [
@@ -780,6 +780,13 @@ def _window_uniform(lane):
     return None
 
 
+def is_rdna_routed_lane(lane) -> bool:
+    """True when a launch pair targets the RDNA register-direct routed lane."""
+    return (isinstance(lane, (tuple, list)) and len(lane) == 2
+            and isinstance(lane[0], str) and isinstance(lane[1], str)
+            and (lane[0].startswith("tessera::rdna_regdirect_") or lane[1].startswith("native_rdna_regdirect_")))
+
+
 def _routed_library(lane, contract, *, uniform):
     from tessera.metadata import FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2
     from tessera.regdirect_launch import REGDIRECT_T2_PAIR
@@ -848,7 +855,25 @@ class RoutedClassAdditiveModel:
         for row in _row_array(capture["observations"], "routed controls"):
             key = row["group"], _positive_coordinate(row["coordinate"], "control coordinate")
             check.require(key not in observed, "duplicate routed control")
-            observed[key] = _duration(_tick_integer(row["ticks"]), scope.phases[self.phase])
+            raw_ticks = _duration(_tick_integer(row["ticks"]), scope.phases[self.phase])
+            if row["group"] == "class_count" and "q" in row:
+                q_flat = _rungs(row["q"])
+                check.require(len(q_flat) == 2 * len(self.routing_histogram), "wrong routed class control expert count")
+                pairs = tuple(zip(q_flat[::2], q_flat[1::2], strict=True))
+                check.require(len(set(pairs)) == key[1], "routed class control expert tuple has wrong class count")
+                total = 0
+                for pair, count in zip(pairs, self.routing_histogram, strict=True):
+                    check.require(pair[0] in self.w13_deltas and pair[1] in self.w2_deltas, "uncovered routed class control profile")
+                    total += count * (self.w13_deltas[pair[0]].delta_ticks + self.w2_deltas[pair[1]].delta_ticks)
+                proj_delta = round(Fraction(total, sum(self.routing_histogram)))
+                if "projection_delta_ticks" in row:
+                    check.require(_tick_integer(row["projection_delta_ticks"]) == proj_delta,
+                                  "routed class control projection delta differs from model deltas")
+                observed[key] = _duration(raw_ticks - proj_delta, scope.phases[self.phase])
+            else:
+                check.require("projection_delta_ticks" not in row and "q" not in row,
+                              "unexpected projection adjustment on non-class routed control")
+                observed[key] = raw_ticks
         check.require(observed == expected, "routed control timings differ from measurements")
 
     def admits_classes(self, count: int) -> bool:
@@ -893,8 +918,10 @@ class RoutedClassAdditiveModel:
         uniform = _window_uniform(d["lane"])
         check.require(_routed_library(d["lane"], op.activation_contract, uniform=uniform is not False) == base_lib,
                       "routed library differs from uniform reference")
-        if op.family == "TESSERA_E2M1_K2":
-            check.require(bounds == (1, 1), "E2M1 requires a single expert class")
+        if op.family == "TESSERA_E2M1_K2" and bounds != (1, 1):
+            if is_rdna_routed_lane(d["lane"]):
+                raise check.exception("RDNA E2M1 requires a single expert class")
+            check.require(e2m1_multiclass_supported(), "E2M1 requires a single expert class on this Tessera runtime")
         domains = []
         for group in ("w13", "w2"):
             key = f"covered_{group}_rungs"
