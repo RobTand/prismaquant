@@ -310,8 +310,10 @@ def export_arm(spec, base, output):
     """Adopt the exact scored wires in a normal Tessera checkpoint export.
 
     In a container the body is a read-only mount. On a host it is the
-    ``body_view`` directory, and the source snapshot fences it from hashing to
-    the end of the export.
+    ``body_view`` directory: its files must be the pinned mounts' inodes, and
+    the source snapshot fences them from hashing to the end of the export.
+    Tessera runs from the tree this process imported, which the launcher
+    checked, and writes no bytecode into it.
     """
     import errno
     from shutil import copyfile
@@ -321,7 +323,8 @@ def export_arm(spec, base, output):
     from tessera.cached_unit import CACHE_SCHEMA
     from tessera.checkpoint_identity import SourceSnapshot, source_identity
     from tessera.source_digest_cache import SourceDigestCache
-    from .pact_campaign_io import in_container, wire_roles
+    import tessera
+    from .pact_campaign_io import container_stage, require_body_view, wire_roles
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import measured_environment
     from .pact_campaign_io import qualified_image
@@ -329,7 +332,7 @@ def export_arm(spec, base, output):
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
     plan = read_pin(base,spec["plan_inputs"])
-    container = in_container()
+    container = container_stage()
     measured_environment(plan, spec, "serving", launcher=container)
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
@@ -356,6 +359,8 @@ def export_arm(spec, base, output):
     snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
     loader_inventory(source, snapshot=snapshot, readonly=container)
     source_id = source_identity(source,digest_cache=source_cache,snapshot=snapshot)
+    if plan["shared_files"] and not container:
+        require_body_view(spec, base)
     if plan["shared_files"]:
         passthrough = bind_body(spec, base, plan, source_id)["passthrough"]
     else:
@@ -379,7 +384,7 @@ def export_arm(spec, base, output):
                 units[identity["unit"]] = dict(file=target,blob_sha256=row["blob_sha256"],blob_bytes=row["blob_bytes"],identity=identity)
         manifest = write(directory,"manifest.json",codec.encoded(dict(schema=CACHE_SCHEMA,source=source_id,units=units)))
         destination = directory / "part" if head_image else checkpoint
-        cmd = [sys.executable,"-m","tessera.export_serving",str(source),str(destination),"--plan-json",str(plan_path),
+        cmd = [sys.executable,"-B","-m","tessera.export_serving",str(source),str(destination),"--plan-json",str(plan_path),
                "--device","cpu","--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian.path),
                "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path)]
         if head_image:
@@ -389,7 +394,9 @@ def export_arm(spec, base, output):
             scales = pin(base,ref)
             require(file_sha256hex(scales.path) == scales.sha256,"export input scales differ")
             cmd.extend(("--input-scales",str(scales.path)))
-        subprocess.run(cmd, check=True, env=os.environ | {"TESSERA_GIT": runtime_pin.producer_commit})
+        imports = os.pathsep.join(str(Path(m.__file__).resolve().parents[1]) for m in (sys.modules[__package__], tessera))
+        subprocess.run(cmd, check=True, env=os.environ | {"TESSERA_GIT": runtime_pin.producer_commit,
+                                                          "PYTHONPATH": imports, "PYTHONDONTWRITEBYTECODE": "1"})
         if head_image:
             from tessera.serving_parts import merge_serving_parts
 

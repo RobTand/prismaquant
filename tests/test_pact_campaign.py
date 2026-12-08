@@ -1,6 +1,7 @@
 import os
 import struct
 import subprocess
+import sys
 from collections import Counter
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
@@ -527,7 +528,8 @@ def cached_head_input(root, monkeypatch, *, arch, image, model_type, formats, le
                 source_files=put("source_files.json", {shard["path"]: shard["sha256"]}),
                 hessian_reference=file_pin(fit, base=root), source_digest_cache=str(root / "digests"),
                 input_scales=scales if STATIC_NVFP4 in formats else None)
-    monkeypatch.setattr("prismaquant.pact_campaign_io.in_container", lambda: False)
+    monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+    monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
     monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", lambda paths: all(p.is_file() for p in paths))
     wires = root / "wires"
     pact_campaign_wire._encode_wire_shard(plan, spec, root, wires, "cpu", block, [unit], formats,
@@ -591,8 +593,45 @@ def test_cached_legacy_glm_head_binds_the_image(tmp_path, monkeypatch, put):
     assert binding["manifest_sha256"] == file_sha256hex(checkpoint / "tessera_serving_manifest.json")
 
 
-def test_export_arm_checks_its_producer_tree_on_a_host_and_its_mounts_in_a_container(tmp_path, monkeypatch, put, capsys):
-    import tessera
+def test_host_stage_checks_the_provisioned_producer_tree_before_tessera_loads(tmp_path, campaign_checkout, monkeypatch,
+                                                                            capsys, put):
+    import runpy
+    from prismaquant import campaign_container_spec
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    tool = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/pact_host_stage.py"))
+    monkeypatch.setitem(tool["_spec"]["pact_tessera_mount"].__globals__, "TESSERA_PINS_ROOT",
+                        campaign_container_spec.TESSERA_PINS_ROOT)
+    tree = campaign_container_spec.TESSERA_PINS_ROOT / load_tessera_serving_runtime_pin().producer_commit / "src"
+    command = tool["host_stage_command"]
+    argv, env = command("export-arm", ["arm.json", "out"], environ={"PATH": "/bin", "PYTHONPATH": "/other"},
+                        executable="/venv/bin/python")
+    assert argv == ["/venv/bin/python", "-B", "-m", "prismaquant.pact_campaign", "export-arm", "arm.json", "out"]
+    assert env == {"PATH": "/bin", "PYTHONPATH": f"{tool['CHECKOUT']}{os.pathsep}{tree}",
+                   "PYTHONDONTWRITEBYTECODE": "1", "PYTHONSAFEPATH": "1"}
+    for stage, environ, refusal in (("stage2", {}, "usage"), ("export-arm", {"PACT_IMAGE_DIGEST": "sha256:" + "0"*64},
+                                                                "container stage")):
+        with pytest.raises(SystemExit, match=refusal):
+            command(stage, ["arm.json", "out"], environ=environ, executable="/venv/bin/python")
+    # Tessera from anywhere else (here, the test interpreter's install) is refused by the stage itself.
+    monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+    monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
+    put("arm.json", {})
+    with pytest.raises(SystemExit) as refused:
+        campaign_main(["export-arm", str(tmp_path / "arm.json"), str(tmp_path / "out")])
+    assert refused.value.code == 2 and "outside its provisioned producer tree" in capsys.readouterr().err
+    stale = tree / "tessera/__pycache__/export.cpython-312.pyc"
+    stale.parent.mkdir()
+    stale.write_bytes(b"bytecode")
+    with pytest.raises(ValueError, match="differs from its provisioned manifest"):
+        command("export-arm", ["arm.json", "out"], environ={}, executable="/venv/bin/python")
+    with pytest.raises(SystemExit) as refused:
+        campaign_main(["export-arm", str(tmp_path / "arm.json"), str(tmp_path / "out")])
+    assert refused.value.code == 2 and "differs from its provisioned manifest" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("marker", [False, True])
+def test_container_export_arm_keeps_its_read_only_mount_check(tmp_path, monkeypatch, put, marker):
     from prismaquant.pact_campaign_io import readonly_files
     from prismaquant.pact_campaign_offload import export_arm
 
@@ -600,28 +639,16 @@ def test_export_arm_checks_its_producer_tree_on_a_host_and_its_mounts_in_a_conta
     spec = cached_head_input(tmp_path, monkeypatch, arch="Glm5NextForConditionalGeneration", model_type="glm5_next",
                              image=GLM_IMAGE, formats=(fmt,), legacy=True)
     spec["assignment"] = put("assignment.json", {"lm_head": fmt})
-    put("arm.json", spec)
-    holder = Path(tessera.__file__).resolve().parents[1]
-    mounts = []
-
-    def mount(stage, commit, contract, source=tmp_path):
-        mounts.append(stage)
-        return dict(source=str(source), target="/tessera-producer", readonly=True)
-
-    monkeypatch.setattr("prismaquant.campaign_container_spec.pact_tessera_mount", mount)
-    with pytest.raises(SystemExit) as refused:
-        campaign_main(["export-arm", str(tmp_path / "arm.json"), str(tmp_path / "refused")])
-    assert refused.value.code == 2 and "outside its provisioned producer tree" in capsys.readouterr().err
-    monkeypatch.setattr("prismaquant.campaign_container_spec.pact_tessera_mount",
-                        lambda *args: mount(*args, source=holder))
-    campaign_main(["export-arm", str(tmp_path / "arm.json"), str(tmp_path / "host")])
-    assert mounts == ["export-arm", "export-arm"] and (tmp_path / "host" / "export_binding.json").is_file()
-    monkeypatch.setattr("prismaquant.pact_campaign_io.in_container", lambda: True)
-    monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", readonly_files)
     export_plan(spec, tmp_path, tmp_path)
+    # A marker alone or a launcher digest alone selects the container checks.
+    if marker:
+        monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", (tmp_path / "assignment.json",))
+    else:
+        monkeypatch.setenv("PACT_IMAGE_DIGEST", GLM_IMAGE.rpartition("@")[2])
+    monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", readonly_files)
     with pytest.raises(ValueError, match="read-only mount"):
         export_arm(spec, tmp_path, tmp_path)
-    assert mounts == ["export-arm", "export-arm"] and not (tmp_path / "export_binding.json").exists()
+    assert not (tmp_path / "export_binding.json").exists()
 
 
 def test_host_export_binds_the_serving_image_without_its_launcher(tmp_path, monkeypatch):
@@ -4634,25 +4661,34 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     jobs(request, inputs, dest, dest)
     row, = campaign_json((dest / "jobs.json").read_bytes())
     assert (row["placement"], row["flux_submit_args"], row["gpus"]) == ("x86_64", ["--requires=x86_64"], 0)
-    assert row["argv"] == ["python3", "-m", "prismaquant.pact_campaign", "export-arm",
+    assert row["argv"] == ["python3", "-B", "-m", "tools.pact_host_stage", "export-arm",
                            str(dest / "export-arm-sample.json"), str(tmp_path / "jobs" / "export-arm-sample")]
     assert campaign_json((dest / "export-arm-sample.json").read_bytes())["body_source"] == str(body)
-    for alias in ("copy", "extra"):
-        view = tmp_path / f"view-{alias}"
+    with pytest.raises(ValueError, match="empty measurement job set"):
+        jobs(request | dict(arms={}), inputs, tmp_path / "jobs-empty", tmp_path / "jobs-empty")
+    assert not (tmp_path / "jobs-empty" / "jobs.json").exists()
+    views = {}
+    for alias in ("copy", "extra", "symlink"):
+        view = views[alias] = tmp_path / f"view-{alias}"
         view.mkdir()
         for name in table:
             os.link(body / name, view / name)
-        if alias == "copy":
-            (view / "config.json").unlink()
-            copyfile(body / "config.json", view / "config.json")
-        else:
+        if alias == "extra":
             (view / "extra.json").write_text("{}")
+        else:
+            (view / "config.json").unlink()
+            if alias == "copy":
+                copyfile(body / "config.json", view / "config.json")
+            else:
+                (view / "config.json").symlink_to(body / "config.json")
         with pytest.raises(ValueError, match="not the body-view"):
             jobs(request | dict(measurement=request["measurement"] | {"body_source": str(view)}), inputs,
                  tmp_path / f"jobs-{alias}", tmp_path / f"jobs-{alias}")
-    source.rename(tmp_path / "unmounted")
     out = tmp_path / "export"
     export_plan(spec, inputs, out)
+    for alias, view in views.items():
+        with pytest.raises(ValueError, match="not the body-view"):
+            export_arm(spec | {"body_source": str(view)}, inputs, out)
     mounted = body / "config.json"
     raw = mounted.read_bytes()
     mounted.write_bytes(raw + b" ")
@@ -4681,7 +4717,14 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
             export_arm(spec, inputs, out)
         assert not (out / "export_binding.json").exists()
     else:
+        import tessera
+        exporter, run = [], subprocess.run
+        monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: exporter.append((cmd, kw["env"])) or run(cmd, **kw))
         export_arm(spec, inputs, out)
+        (cmd, env), = exporter
+        assert cmd[:4] == [sys.executable, "-B", "-m", "tessera.export_serving"] and env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert env["PYTHONPATH"].split(os.pathsep) == [str(Path(m.__file__).resolve().parents[1])
+                                                       for m in (sys.modules["prismaquant"], tessera)]
         binding = campaign_json((out / "export_binding.json").read_bytes())
         assert binding["manifest_sha256"] == file_sha256hex(out / "checkpoint" / "tessera_serving_manifest.json")
         assert binding["config_sha256"] == file_sha256hex(out / "checkpoint" / "config.json")

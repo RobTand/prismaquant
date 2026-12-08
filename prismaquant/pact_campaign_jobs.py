@@ -12,7 +12,7 @@ from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import DigestVerifyPool
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
-from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, serving_cell_code, shard_suffix, write
+from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, write
 
 
 def execution_order(spec, base, roster):
@@ -216,17 +216,6 @@ def _wire_mount_roots(wires, blocked):
     return {Path(commonpath(paths)) for paths in branches.values()}
 
 
-def _require_body_view(fields, base):
-    """A host export reads the ``body-view`` directory that holds exactly the pinned mounts."""
-    mounts = pin(base, fields["checkpoint_mounts"])
-    table = read_pin(base, fields["checkpoint_mounts"])
-    view = Path(fields["body_source"])
-    require(view.is_absolute() and view.is_dir() and {p.name for p in view.iterdir()} == table.keys()
-            and all((view / name).samefile((mounts.path.parent / entry["source"]).resolve(strict=True))
-                    for name, entry in table.items()),
-            "body_source is not the body-view of checkpoint_mounts")
-
-
 def jobs(spec, base, output, published):
     stage = spec["stage"]
     capture_only = stage in ("capture-routes", "capture-hessians")
@@ -290,15 +279,17 @@ def jobs(spec, base, output, published):
         common["environment"] = pins
     rows = []
     if stage == "export-arm":
-        # A host process, not a container: the producer tree was checked above and is checked again at run time.
+        # A host process: tools.pact_host_stage checks the producer tree before anything imports Tessera.
         for name, arm in spec["arms"].items():
             require(not arm.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
             fields = common | dict(arm=name, **arm)
             if plan["shared_files"]:
-                _require_body_view(fields, base)
+                require_body_view(fields, base)
             label = f"{stage}-{campaign_label(name)}"
-            rows.append(job_row(label, write(output, f"{label}.json", codec.encoded(job_pins(fields, base))),
-                                placement=X86_PLACEMENT, gpus=0))
+            row = job_row(label, write(output, f"{label}.json", codec.encoded(job_pins(fields, base))),
+                          placement=X86_PLACEMENT, gpus=0)
+            rows.append(row | dict(argv=["python3", "-B", "-m", "tools.pact_host_stage", *row["argv"][3:]]))
+        require(rows, "empty measurement job set")
         write(output, "jobs.json", codec.encoded(rows))
         return
     def add(name, inputs, ranks):

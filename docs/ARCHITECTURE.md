@@ -25974,7 +25974,10 @@ Tier comparisons use the formats present in the replayed menus and the verified 
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
 The generated solver and measurement jobs set Flux placement to `aarch64` (sparky or sparklina).
-`export-arm` jobs set placement to `x86_64`. They run as host processes with no GPU and no container.
+`export-arm` jobs set placement to `x86_64`. They run as host processes with no GPU and no container,
+through `python3 -B -m tools.pact_host_stage`. That standard-library step checks the pinned Tessera producer
+tree before any process imports Tessera, then runs the stage with only the checkout and that tree on
+`PYTHONPATH` and no bytecode writes.
 PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
 The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.
 Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
@@ -26409,10 +26412,12 @@ them against `shared_proof.json`. Run it once, before any host `export-arm`: eac
 link changes the ctime of a source shard, and the source snapshot and digest cache
 key on ctime. Pass that directory as the arm's `body_source`. The `jobs` stage
 refuses a `body_source` whose entries are not exactly those files. In a container,
-`export-arm` requires read-only mounts and the launcher image digest. On a host, the
-source snapshot fences the body from hashing to the end of the export, the job binds
-the image digest to the plan's serving pin, and the export checks the imported
-Tessera tree against its provisioned manifest. Tessera then stamps the checkout's
+`export-arm` requires read-only mounts and the launcher image digest. A marker file or
+`PACT_IMAGE_DIGEST` selects these container checks. On a host, the source snapshot
+fences the body from hashing to the end of the export, the body view must hold the
+pinned mounts' inodes (regular files, no symlinks), the job binds the image digest to
+the plan's serving pin, and the stage rechecks that Tessera loaded from the checked
+tree. `tessera.export_serving` runs with `-B` on that same import path. Tessera then stamps the checkout's
 digest as `export_identity.code_sha256`, not the package digest that a container
 mount gives. Tessera's digest cache records a shard only after its ctime is older
 than the cache's quiescence window (300 s). Start one arm when that window has

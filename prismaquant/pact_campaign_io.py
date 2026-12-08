@@ -5,6 +5,7 @@ from pathlib import Path
 import os
 import re
 import socket
+import stat
 
 from .commingling_receipt import exact_receipt_json
 from .contract_checks import strict_json_loads
@@ -26,8 +27,30 @@ X86_PLACEMENT = dict(placement="x86_64", flux_submit_args=["--requires=x86_64"],
 SPARK_HOST_FILE = Path("/run/prismaquant/flux-hostname")
 
 
+CONTAINER_MARKERS = (Path("/run/.containerenv"), Path("/.dockerenv"))
+
+
 def in_container():
-    return any(p.exists() for p in (Path("/run/.containerenv"), Path("/.dockerenv")))
+    return any(p.exists() for p in CONTAINER_MARKERS)
+
+
+def container_stage():
+    """A marker or a launcher image digest makes a container stage; either alone then fails a container check."""
+    return in_container() or "PACT_IMAGE_DIGEST" in os.environ
+
+
+def require_body_view(fields, base):
+    """A host body view holds exactly the pinned mounts: regular files, no symlinks, the same inodes."""
+    mounts = pin(base, fields["checkpoint_mounts"])
+    table = read_pin(base, fields["checkpoint_mounts"])
+    view = Path(fields["body_source"])
+    require(view.is_absolute() and view.resolve() == view and stat.S_ISDIR(view.lstat().st_mode)
+            and {p.name for p in view.iterdir()} == table.keys(), "body_source is not the body-view of checkpoint_mounts")
+    for name, entry in table.items():
+        held, source = (view / name).lstat(), (mounts.path.parent / entry["source"]).resolve(strict=True).stat()
+        require(Path(name).name == name and stat.S_ISREG(held.st_mode)
+                and (held.st_dev, held.st_ino) == (source.st_dev, source.st_ino),
+                f"body_source is not the body-view of checkpoint_mounts at {name}")
 
 
 def require_spark_host():
