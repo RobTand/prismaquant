@@ -98,6 +98,9 @@ pq_crate("pq-graph-rs", "2024", "bin", ["main.rs", "checkout.rs", "graph.rs", "p
          dev_deps = ["@crates_graph//:tempfile"],
          compile_data = ["python_builtins.txt", "python_stdlib.txt"])
 
+pq_crate("pq-io-rs", "2024", "cdylib", ["lib.rs", "ffi.rs", "fused.rs", "header.rs", "ring.rs"],
+         deps = ["@crates_io//:rayon", "@crates_io//:rustix", "@crates_io//:serde_json"])
+
 pq_crate("pq-joint-quanta-rs", "2024", "cdylib", ["lib.rs", "draw.rs", "pysum.rs"], deps = ["@crates_joint_quanta//:sha2"])
 
 pq_crate("pq-measured-prices-rs", "2021", "bin", ["main.rs", "bootstrap.rs", "mt.rs"],
@@ -133,6 +136,7 @@ rust_bins(
         ":pq_catalog_rs": "pq-catalog-rs",
         ":pq_frontier_trace_rs": "pq-frontier-trace-rs",
         ":pq_graph_rs": "pq-graph-rs",
+        ":pq_io_rs": "pq-io-rs",
         ":pq_joint_quanta_rs": "pq-joint-quanta-rs",
         ":pq_measured_prices_rs": "pq-measured-prices-rs",
         ":pq_rate_surface_rs_bin": "pq-rate-surface-rs",
