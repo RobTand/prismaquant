@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
 import runpy
+import stat
 
 
 PACT_PRODUCER_STAGES = frozenset(("capture-hessians", "stage1", "wire-shard", "export-arm"))
@@ -32,6 +34,7 @@ PACT_KERNEL_CACHE_ENV = (
 )
 TESSERA_LOAD_BUILT_TARGET = Path("/run/prismaquant/tessera-built")
 TESSERA_LOAD_BUILT_ENV = "TESSERA_LOAD_BUILT"
+TESSERA_BUILT_SHA256_ENV = "PRISMAQUANT_TESSERA_BUILT_SHA256"
 NATIVE_LIBRARY_RECORD_ENV = "NATIVE_LIBRARY_RECORD_DIR"
 NATIVE_LIBRARY_RECORD_SUBDIR = "native-records"
 PACT_PROTECTED_TARGETS = (
@@ -43,6 +46,8 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _HEX40_RE = re.compile(r"[0-9a-f]{40}")
 _IMAGE_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _BARE_EXT_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PLATFORM_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+REQUIRED_BANK_PACKAGES = frozenset(("python", "torch", "cuda"))
 
 
 def pact_tessera_mount(stage, producer_commit, contract_sha256):
@@ -72,6 +77,25 @@ def pinned_tessera_mount(checkout, stage):
     return pact_tessera_mount(stage, pin.get("producer_commit", pin.get("commit")), pin["contract_sha256"])
 
 
+def _read_regular_file_nofollow(path: Path, *, label: str) -> bytes:
+    """Single-open regular-file read refusing symlinks at the syscall boundary."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{label} must be an existing regular non-symlink file") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular non-symlink file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _pinned_built_extension_names(checkout: Path) -> frozenset[str]:
     pin = json.loads((Path(checkout) / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json").read_bytes())
     names = frozenset(
@@ -86,9 +110,52 @@ def _pinned_built_extension_names(checkout: Path) -> frozenset[str]:
     return names
 
 
-def pact_built_extensions_mount(stage, bank_dir, build_json_sha256, *,
-                                image_digest=None, contract_sha256=None, allowed_names=None):
-    """Validate and return the read-only mount for a pre-built TESSERA_LOAD_BUILT bank (#5973)."""
+def _contract_built_expectations(contract_path: Path, image: str, pin: dict) -> dict:
+    """Derive expected commit, source digest, platform token, and torch pin for an image from the pinned contract."""
+    contract = json.loads(Path(contract_path).read_bytes())
+    image_digest = image.rpartition("@")[2]
+    matched = []
+    for cell in contract.get("lane_eligibility", {}).get("cells", ()):
+        if cell.get("qualification") != "device_qualified" or cell.get("requires_plugin") != "tessera":
+            continue
+        rt = cell.get("runtime") or {}
+        cell_img = rt.get("image")
+        if cell_img == image or (
+            not rt.get("exact_image_only")
+            and isinstance(cell_img, str)
+            and cell_img.endswith("@" + image_digest)
+        ):
+            matched.append(cell)
+    if not matched:
+        raise ValueError(f"serving image {image!r} matches no device_qualified cell in the pinned contract")
+    platforms = {cell.get("platform") for cell in matched}
+    commits = {cell.get("runtime", {}).get("tessera_commit") or pin["commit"] for cell in matched}
+    sources = {cell.get("runtime", {}).get("serving_source_sha256") for cell in matched}
+    torches = {cell.get("runtime", {}).get("torch") for cell in matched if cell.get("runtime", {}).get("torch")}
+    if len(platforms) != 1 or not isinstance(next(iter(platforms)), str):
+        raise ValueError(f"serving image {image!r} cells disagree on platform_token: {sorted(map(str, platforms))}")
+    if len(commits) != 1:
+        raise ValueError(f"serving image {image!r} cells disagree on tessera_commit")
+    if len(sources) != 1:
+        raise ValueError(f"serving image {image!r} cells disagree on serving_source_sha256")
+    source_sha = next(iter(sources))
+    return dict(
+        image_digest=image_digest,
+        contract_sha256=pin["contract_sha256"],
+        tessera_commit=next(iter(commits)),
+        serving_source_sha256=source_sha,
+        platform_token=next(iter(platforms)),
+        packages={"torch": next(iter(torches))} if len(torches) == 1 else {},
+    )
+
+
+def verify_built_extensions_bank(
+    stage, bank_dir, build_json_sha256, *,
+    image_digest=None, contract_sha256=None, tessera_commit=None,
+    serving_source_sha256=None, platform_token=None, packages=None,
+    required_names=None,
+):
+    """Single-read validate a TESSERA_LOAD_BUILT bank and return (root, manifest_raw, doc, so_bytes_by_name)."""
     if stage not in PACT_SERVING_STAGES:
         raise ValueError("TESSERA_LOAD_BUILT is only supported for serving stages (stage2, stage4)")
     if (not isinstance(bank_dir, str) or not bank_dir.startswith("/")
@@ -100,37 +167,48 @@ def pact_built_extensions_mount(stage, bank_dir, build_json_sha256, *,
     root = Path(bank_dir)
     if root.is_symlink() or not root.is_dir() or root.resolve(strict=True) != root:
         raise ValueError("the Tessera built extension bank must be an existing non-symlink directory")
-    manifest_path = root / "build.json"
-    if manifest_path.is_symlink() or not manifest_path.is_file():
-        raise ValueError("the Tessera built extension bank must contain a regular non-symlink build.json")
     digests = runpy.run_path(str(Path(__file__).with_name("digests.py")))
-    raw = manifest_path.read_bytes()
+    raw = _read_regular_file_nofollow(root / "build.json", label="the Tessera built extension bank build.json")
     if digests["bytes_sha256hex"](raw) != build_json_sha256:
         raise ValueError("the Tessera built extension bank build.json digest differs from its pin")
     doc = json.loads(raw)
-    if not isinstance(doc, dict):
-        raise ValueError("the Tessera built extension bank build.json must be a JSON object")
-    if image_digest is not None or "image_digest" in doc:
-        if not isinstance(doc.get("image_digest"), str) or _IMAGE_DIGEST_RE.fullmatch(doc["image_digest"]) is None:
-            raise ValueError("build.json image_digest must be a sha256:<hex64> digest")
-        if image_digest is not None and doc["image_digest"] != image_digest:
-            raise ValueError("the Tessera built extension bank image_digest differs from the serving image")
-    if contract_sha256 is not None or "contract_sha256" in doc:
-        if not isinstance(doc.get("contract_sha256"), str) or _HEX64_RE.fullmatch(doc["contract_sha256"]) is None:
-            raise ValueError("build.json contract_sha256 must be a lowercase SHA-256 digest")
-        if contract_sha256 is not None and doc["contract_sha256"] != contract_sha256:
-            raise ValueError("the Tessera built extension bank contract_sha256 differs from the pinned contract")
-    if "tessera_commit" in doc and (
-            not isinstance(doc["tessera_commit"], str) or _HEX40_RE.fullmatch(doc["tessera_commit"]) is None):
+    if not isinstance(doc, dict) or doc.get("schema") != "prismaquant.tessera_extension_bank.v1":
+        raise ValueError("the Tessera built extension bank build.json requires schema prismaquant.tessera_extension_bank.v1")
+    if not isinstance(doc.get("image_digest"), str) or _IMAGE_DIGEST_RE.fullmatch(doc["image_digest"]) is None:
+        raise ValueError("build.json image_digest must be a sha256:<hex64> digest")
+    if image_digest is not None and doc["image_digest"] != image_digest:
+        raise ValueError("the Tessera built extension bank image_digest differs from the serving image")
+    if not isinstance(doc.get("contract_sha256"), str) or _HEX64_RE.fullmatch(doc["contract_sha256"]) is None:
+        raise ValueError("build.json contract_sha256 must be a lowercase SHA-256 digest")
+    if contract_sha256 is not None and doc["contract_sha256"] != contract_sha256:
+        raise ValueError("the Tessera built extension bank contract_sha256 differs from the pinned contract")
+    if not isinstance(doc.get("tessera_commit"), str) or _HEX40_RE.fullmatch(doc["tessera_commit"]) is None:
         raise ValueError("build.json tessera_commit must be a 40-char Git SHA")
-    if "serving_source_sha256" in doc and (
-            not isinstance(doc["serving_source_sha256"], str) or _HEX64_RE.fullmatch(doc["serving_source_sha256"]) is None):
+    if tessera_commit is not None and doc["tessera_commit"] != tessera_commit:
+        raise ValueError("the Tessera built extension bank tessera_commit differs from the serving runtime")
+    if not isinstance(doc.get("serving_source_sha256"), str) or _HEX64_RE.fullmatch(doc["serving_source_sha256"]) is None:
         raise ValueError("build.json serving_source_sha256 must be a lowercase SHA-256 digest")
+    if serving_source_sha256 is not None and doc["serving_source_sha256"] != serving_source_sha256:
+        raise ValueError("the Tessera built extension bank serving_source_sha256 differs from the serving runtime")
+    token = doc.get("platform_token")
+    if not isinstance(token, str) or _PLATFORM_TOKEN_RE.fullmatch(token) is None:
+        raise ValueError("build.json platform_token must be a valid target architecture token")
+    if platform_token is not None and token != platform_token:
+        raise ValueError("the Tessera built extension bank platform_token differs from the target platform")
+    bank_pkgs = doc.get("packages")
+    if (not isinstance(bank_pkgs, dict) or set(bank_pkgs) != REQUIRED_BANK_PACKAGES
+            or any(not isinstance(v, str) or not v for v in bank_pkgs.values())):
+        raise ValueError("build.json packages must declare non-empty python, torch, and cuda versions")
+    if packages:
+        for pkg_name, want in packages.items():
+            if pkg_name in bank_pkgs and bank_pkgs[pkg_name] != want:
+                raise ValueError(f"the Tessera built extension bank package {pkg_name!r} differs from the serving runtime")
     libraries = doc.get("libraries")
     if not isinstance(libraries, list) or not libraries:
         raise ValueError("build.json must declare a non-empty libraries list")
     seen = set()
-    allowed = frozenset(allowed_names) if allowed_names is not None else None
+    so_bytes = {}
+    required = frozenset(required_names) if required_names is not None else None
     for row in libraries:
         if not isinstance(row, dict):
             raise ValueError("build.json libraries entries must be JSON objects")
@@ -138,15 +216,16 @@ def pact_built_extensions_mount(stage, bank_dir, build_json_sha256, *,
         if (not isinstance(name, str) or not _BARE_EXT_NAME_RE.fullmatch(name)
                 or Path(name).name != name or name in seen):
             raise ValueError(f"build.json has duplicate or non-bare extension name: {name!r}")
-        if allowed is not None and name not in allowed:
+        if required is not None and name not in required:
             raise ValueError(f"build.json extension name {name!r} is not an exact pinned bare native extension")
         seen.add(name)
-        key = row.get("key")
-        if not isinstance(key, str) or not key:
-            raise ValueError(f"{name}: build.json requires a non-empty key")
+        if row.get("key") != f"{name}:{token}":
+            raise ValueError(f"{name}: build.json key must equal {name}:{token}")
         cflags = row.get("cflags")
-        if not isinstance(cflags, list) or not cflags or any(not isinstance(flag, str) or not flag for flag in cflags):
-            raise ValueError(f"{name}: build.json has incomplete cflags")
+        if (not isinstance(cflags, list) or not cflags
+                or any(not isinstance(flag, str) or not flag for flag in cflags)
+                or not any(token in flag for flag in cflags)):
+            raise ValueError(f"{name}: build.json cflags must target platform_token {token!r}")
         so_sha = row.get("library_so_sha256")
         canonical = row.get("library_canonical_code_sha256")
         cubins = row.get("cubin_canonical_sha256s")
@@ -156,12 +235,60 @@ def pact_built_extensions_mount(stage, bank_dir, build_json_sha256, *,
                 or any(not isinstance(c, str) or _HEX64_RE.fullmatch(c) is None for c in cubins)):
             raise ValueError(f"{name}: build.json has incomplete code identity digests")
         mod_dir = root / name
-        so_path = mod_dir / f"{name}.so"
-        if mod_dir.is_symlink() or not mod_dir.is_dir() or so_path.is_symlink() or not so_path.is_file():
+        if mod_dir.is_symlink() or not mod_dir.is_dir():
             raise ValueError(f"{name}: retained library {name}/{name}.so must be a regular non-symlink file")
-        if digests["file_sha256hex"](so_path) != so_sha:
+        data = _read_regular_file_nofollow(mod_dir / f"{name}.so", label=f"{name}: retained library {name}/{name}.so")
+        if digests["bytes_sha256hex"](data) != so_sha:
             raise ValueError(f"{name}: retained library sha256 does not match build.json")
+        so_bytes[name] = data
+    if required is not None:
+        missing = sorted(required - seen)
+        if missing:
+            raise ValueError(f"build.json is missing required pinned native extensions: {missing}")
+    return root, raw, doc, so_bytes
+
+
+def pact_built_extensions_mount(
+    stage, bank_dir, build_json_sha256, *,
+    image_digest=None, contract_sha256=None, tessera_commit=None,
+    serving_source_sha256=None, platform_token=None, packages=None,
+    required_names=None,
+):
+    """Validate and return the read-only mount for a pre-built TESSERA_LOAD_BUILT bank (#5973)."""
+    root, _raw, _doc, _so_bytes = verify_built_extensions_bank(
+        stage, bank_dir, build_json_sha256,
+        image_digest=image_digest, contract_sha256=contract_sha256,
+        tessera_commit=tessera_commit, serving_source_sha256=serving_source_sha256,
+        platform_token=platform_token, packages=packages, required_names=required_names,
+    )
     return dict(source=str(root), target=str(TESSERA_LOAD_BUILT_TARGET), readonly=True)
+
+
+def stage_verified_built_extensions(
+    stage, bank_dir, build_json_sha256, dest_dir: Path, *,
+    image_digest=None, contract_sha256=None, tessera_commit=None,
+    serving_source_sha256=None, platform_token=None, packages=None,
+    required_names=None,
+) -> Path:
+    """Single-read validate and copy a TESSERA_LOAD_BUILT bank into a private read-only snapshot."""
+    _root, raw, _doc, so_bytes = verify_built_extensions_bank(
+        stage, bank_dir, build_json_sha256,
+        image_digest=image_digest, contract_sha256=contract_sha256,
+        tessera_commit=tessera_commit, serving_source_sha256=serving_source_sha256,
+        platform_token=platform_token, packages=packages, required_names=required_names,
+    )
+    dest = Path(dest_dir)
+    (dest / "build.json").write_bytes(raw)
+    os.chmod(dest / "build.json", 0o444)
+    for name, data in sorted(so_bytes.items()):
+        mod_dir = dest / name
+        mod_dir.mkdir(mode=0o700)
+        so_dst = mod_dir / f"{name}.so"
+        so_dst.write_bytes(data)
+        os.chmod(so_dst, 0o444)
+        os.chmod(mod_dir, 0o555)
+    os.chmod(dest, 0o555)
+    return dest
 
 
 def pact_container_environment(stage, image, scratch_tiers=None, *, built_extensions=False):
@@ -206,6 +333,11 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
     image = spec["container"]["image"]
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
         raise RuntimeError("PACT container image must have a digest")
+    expected = None
+    if stage != "capture-routes":
+        expected = pinned_tessera_mount(checkout, stage)
+        if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
+            raise RuntimeError("missing read-only pinned Tessera mount")
     built = spec.get("tessera_built")
     expected_built = None
     built_source = None
@@ -215,11 +347,11 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
         if stage not in PACT_SERVING_STAGES:
             raise RuntimeError("tessera_built is only supported for serving stages (stage2, stage4)")
         pin = json.loads((Path(checkout) / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json").read_bytes())
+        expectations = _contract_built_expectations(Path(expected["source"]), image, pin)
         expected_built = pact_built_extensions_mount(
             stage, built["path"], built["build_json_sha256"],
-            image_digest=image.rpartition("@")[2],
-            contract_sha256=pin["contract_sha256"],
-            allowed_names=_pinned_built_extension_names(checkout),
+            required_names=_pinned_built_extension_names(checkout),
+            **expectations,
         )
         built_source = Path(expected_built["source"]).resolve()
     tiers = (spec.get("env") or {}).get(SCRATCH_TIERS_ENV)
@@ -238,11 +370,6 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
                 or not any(mount == dict(source=str(path), target=str(path), readonly=False) for mount in mounts)):
             raise RuntimeError("a Stage 1 scratch tier needs a writable identity mount outside /mnt/shared, the pins, "
                                "the checkout and every read-only mount, and a positive max_bytes")
-    expected = None
-    if stage != "capture-routes":
-        expected = pinned_tessera_mount(checkout, stage)
-        if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
-            raise RuntimeError("missing read-only pinned Tessera mount")
     if expected_built is not None:
         if expected_built not in spec["container"].get("mounts", []) or mounts.count(expected_built) != 1:
             raise RuntimeError("missing read-only pinned Tessera built extension bank mount")
@@ -446,6 +573,8 @@ def validate_container(spec: dict, *, bounded: bool = False) -> None:
             raise RuntimeError(f"the {name} setting is supplied by the launcher, not by a spec")
     if NATIVE_LIBRARY_RECORD_ENV in env:
         raise RuntimeError(f"the {NATIVE_LIBRARY_RECORD_ENV} setting is supplied by the launcher, not by a spec")
+    if TESSERA_BUILT_SHA256_ENV in env:
+        raise RuntimeError(f"the {TESSERA_BUILT_SHA256_ENV} setting is supplied by the launcher, not by a spec")
     if "tessera_built" in spec:
         if spec.get("pact_stage") not in PACT_SERVING_STAGES:
             raise RuntimeError("tessera_built is only supported for PACT serving stages (stage2, stage4)")

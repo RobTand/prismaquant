@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -88,14 +89,17 @@ def _canonical_code_digests(so_path: Path) -> tuple[str, list[str]]:
             masked_sass = _TMPXFT_TEXT.sub("tmpxft_MASKED", sass.stdout).encode("utf-8")
             cubin_hashes.append(bytes_sha256hex(masked_sass))
     objcopy = shutil.which("objcopy")
-    if objcopy:
-        with tempfile.TemporaryDirectory(prefix="tessera-bank-text-") as tmpdir:
-            text_out = Path(tmpdir) / "host.text"
-            done = subprocess.run([objcopy, "--dump-section", f".text={text_out}", str(so_path)],
-                                  capture_output=True)
-            host_code = text_out.read_bytes() if done.returncode == 0 and text_out.is_file() else b""
-    else:
-        host_code = b""
+    if not objcopy:
+        raise RuntimeError("objcopy is required to compute canonical host .text digests")
+    with tempfile.TemporaryDirectory(prefix="tessera-bank-text-") as tmpdir:
+        text_out = Path(tmpdir) / "host.text"
+        done = subprocess.run([objcopy, "--dump-section", f".text={text_out}", str(so_path)],
+                              capture_output=True, text=True)
+        if done.returncode != 0 or not text_out.is_file():
+            raise RuntimeError(f"{so_path.name}: objcopy failed to dump .text (rc={done.returncode}): {done.stderr}")
+        host_code = text_out.read_bytes()
+        if not host_code:
+            raise RuntimeError(f"{so_path.name}: objcopy produced empty .text section")
     canonical_payload = {
         "cubin_canonical_sha256s": cubin_hashes,
         "host_text_sha256": bytes_sha256hex(_TMPXFT_BYTES.sub(b"tmpxft_MASKED", host_code)),
@@ -169,20 +173,54 @@ def _verify_bank_subprocess(out_dir: Path, modules: list[str]) -> list[dict]:
         return records
 
 
+DEFAULT_CONTRACT_PATH = Path("/run/prismaquant/tessera_runtime_contract.json")
+
+
 def build_bank(out_dir: Path, modules: list[str], *, image_digest: str | None = None,
-               tessera_commit: str | None = None) -> dict:
+               tessera_commit: str | None = None, contract_path: Path | None = None) -> dict:
     if not modules or any(name not in DEFAULT_MODULES for name in modules):
         raise ValueError(f"modules must be a non-empty subset of {list(DEFAULT_MODULES)}")
     if not isinstance(image_digest, str) or _IMAGE_DIGEST_RE.fullmatch(image_digest) is None:
         raise ValueError("build_bank requires --image-digest (or PACT_IMAGE_DIGEST) as sha256:<hex64>")
-    if tessera_commit is not None and _HEX40_RE.fullmatch(tessera_commit) is None:
-        raise ValueError("tessera_commit must be a lowercase 40-char Git SHA")
+    if contract_path is None:
+        if DEFAULT_CONTRACT_PATH.is_file():
+            contract_path = DEFAULT_CONTRACT_PATH
+        else:
+            raise ValueError(
+                f"build_bank requires --contract naming the pinned campaign runtime_contract.json "
+                f"(or mounted {DEFAULT_CONTRACT_PATH})"
+            )
+    contract_path = Path(contract_path).resolve(strict=True)
+    if not contract_path.is_file():
+        raise ValueError(f"campaign runtime contract must be a regular file: {contract_path}")
+    contract_doc = json.loads(contract_path.read_bytes())
+    contract_bare = {
+        row["module_name_prefix"]
+        for row in contract_doc.get("native_extensions", ())
+        if isinstance(row, dict)
+        and isinstance(row.get("module_name_prefix"), str)
+        and not row["module_name_prefix"].endswith("_")
+    }
+    if set(modules) != contract_bare:
+        raise ValueError(
+            f"requested modules {sorted(set(modules))} differ from pinned contract bare native_extensions {sorted(contract_bare)}"
+        )
+    if tessera_commit is None and Path("/opt/tessera/commit").is_file():
+        tessera_commit = Path("/opt/tessera/commit").read_text().strip()
+    if not isinstance(tessera_commit, str) or _HEX40_RE.fullmatch(tessera_commit) is None:
+        raise ValueError("build_bank requires a 40-char tessera_commit (via --tessera-commit or /opt/tessera/commit)")
     for env_key, default in _DEFAULT_EXTENSION_ENV:
         if os.environ.get(env_key, default) != default:
             raise RuntimeError(f"{env_key} must stay at its canonical serving default {default!r}")
     import torch
     from torch.utils import cpp_extension
     from tessera.serving import backend as serving_backend
+    from tessera.serving.source_identity import serving_source_sha256
+
+    cuda_ver = torch.version.cuda
+    if not isinstance(cuda_ver, str) or not cuda_ver:
+        raise RuntimeError("build_bank requires a CUDA build of PyTorch with torch.version.cuda set")
+    source_sha = serving_source_sha256()
 
     out_dir = out_dir.resolve()
     if out_dir.exists() and any(out_dir.iterdir()):
@@ -233,19 +271,20 @@ def build_bank(out_dir: Path, modules: list[str], *, image_digest: str | None = 
     finally:
         cpp_extension.load = orig_load
 
-    import tessera.serving
-    contract_path = Path(tessera.serving.__file__).resolve().parent / "runtime_contract.json"
     doc: dict = {
         "schema": "prismaquant.tessera_extension_bank.v1",
         "image_digest": image_digest,
         "platform_token": token,
         "contract_sha256": file_sha256hex(contract_path),
+        "tessera_commit": tessera_commit,
+        "serving_source_sha256": source_sha,
+        "packages": {
+            "python": platform.python_version(),
+            "torch": torch.__version__,
+            "cuda": cuda_ver,
+        },
         "libraries": rows,
     }
-    if tessera_commit:
-        doc["tessera_commit"] = tessera_commit
-    elif Path("/opt/tessera/commit").is_file():
-        doc["tessera_commit"] = Path("/opt/tessera/commit").read_text().strip()
 
     raw = DIRECT_ASCII_INDENT2_STRICT.encoded(doc) + b"\n"
     manifest_path = out_dir / "build.json"
@@ -272,10 +311,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build and verify a read-only TESSERA_LOAD_BUILT bank.")
     ap.add_argument("--out", required=True, type=Path, help="Empty/new directory to populate with build.json and .so files")
     ap.add_argument("--modules", nargs="+", default=list(DEFAULT_MODULES), help="Exact bare Tessera module names to build")
-    ap.add_argument("--image-digest", default=os.environ.get("PACT_IMAGE_DIGEST"), help="Optional sha256:<hex64> serving image digest")
-    ap.add_argument("--tessera-commit", default=None, help="Optional 40-char Tessera commit SHA")
+    ap.add_argument("--image-digest", default=os.environ.get("PACT_IMAGE_DIGEST"), help="Required sha256:<hex64> serving image digest")
+    ap.add_argument("--tessera-commit", default=None, help="40-char Tessera commit SHA (defaults to /opt/tessera/commit)")
+    ap.add_argument("--contract", type=Path, default=None, help="Pinned campaign runtime_contract.json path (defaults to /run/prismaquant/tessera_runtime_contract.json)")
     args = ap.parse_args(argv)
-    summary = build_bank(args.out, list(args.modules), image_digest=args.image_digest, tessera_commit=args.tessera_commit)
+    summary = build_bank(args.out, list(args.modules), image_digest=args.image_digest,
+                         tessera_commit=args.tessera_commit, contract_path=args.contract)
     print(DIRECT_ASCII_INDENT2_STRICT.text(summary))
     return 0
 

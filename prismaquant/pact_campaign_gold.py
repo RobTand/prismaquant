@@ -423,7 +423,8 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     binaries = protocol["native_extensions"]
     require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,
             "serving toolchain differs from Stage 2")
-    verify_served_native_extensions(call("extensions"), binaries, runtime, scope, contract=contract)
+    verify_served_native_extensions(call("extensions"), binaries, runtime, scope, contract=contract,
+                                    expected_bank_sha256=protocol.get("built_extensions_sha256"))
     rows = call("inventory",labels=labels)
     resident = [row["resident_cuda_bytes"] for row in rows]
     containers = {n:v["container_bytes"] for n,v in modules.items()}

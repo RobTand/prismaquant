@@ -317,12 +317,16 @@ def normalize_stage2_native_extensions(observed, runtime):
     one bit-identical immutable runtime record filename -> sorted unique list[str] across all
     ranks, failing closed whenever runtime identity is not fully pinned.
     """
+    bank_sha = runtime.get("built_extensions_sha256")
+    if bank_sha is not None:
+        require(isinstance(bank_sha, str) and bool(_HEX64.fullmatch(bank_sha)), "invalid built_extensions_sha256")
     multi = any(len(digests) > 1 for by_file in observed.values() for digests in by_file.values())
     if not multi:
         return {
             rank: {filename: next(iter(digests)) for filename, digests in sorted(by_file.items())}
             for rank, by_file in sorted(observed.items())
         }
+    require(bank_sha is None, "built extension bank must produce one exact digest per extension")
     require(immutable_serving_runtime(runtime), "different mapped kernel build")
     return {
         rank: {filename: sorted(digests) for filename, digests in sorted(by_file.items())}
@@ -330,7 +334,7 @@ def normalize_stage2_native_extensions(observed, runtime):
     }
 
 
-def verify_served_native_extensions(loaded_by_rank, binaries, runtime, scope, *, contract):
+def verify_served_native_extensions(loaded_by_rank, binaries, runtime, scope, *, contract, expected_bank_sha256=None):
     """Verify Stage 4 loaded native extensions against Stage 2's recorded protocol (#5973)."""
     require(
         isinstance(binaries, dict) and set(binaries) == {str(r) for r in range(len(loaded_by_rank))},
@@ -341,6 +345,13 @@ def verify_served_native_extensions(loaded_by_rank, binaries, runtime, scope, *,
         "served kernel differs from Stage 2",
     )
     values = [val for by_file in binaries.values() for val in by_file.values()]
+    if expected_bank_sha256 is not None:
+        require(isinstance(expected_bank_sha256, str) and bool(_HEX64.fullmatch(expected_bank_sha256)),
+                "invalid Stage 2 built_extensions_sha256")
+        require(runtime.get("built_extensions_sha256") == expected_bank_sha256,
+                "served built extension bank differs from Stage 2")
+        require(all(isinstance(val, str) for val in values),
+                "built extension bank requires single-digest extension bindings")
     if all(isinstance(val, str) for val in values):
         for rank, loaded in enumerate(loaded_by_rank):
             expected = validate_native_extensions(binaries[str(rank)], "Stage 2 native extensions")
@@ -384,7 +395,10 @@ def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True)
         expected = plan["environment"][key]
         require(expected.get("image") in (None, pins[key]["image"])
                 and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or "")
-                and expected.get("packages", {}) == pins[key].get("packages", {}), f"unbound {key} environment")
+                and expected.get("packages", {}) == pins[key].get("packages", {})
+                and (expected.get("built_extensions") is None
+                     or expected["built_extensions"] == pins[key].get("built_extensions")),
+                f"unbound {key} environment")
     active = pins[lane]
     require(spec["image"] == active["image"]
             and (not launcher or spec["image"].endswith("@" + os.environ.get("PACT_IMAGE_DIGEST", ""))),

@@ -4664,6 +4664,7 @@ pq_py_library(
         "prismaquant/__init__.py",
         "prismaquant/campaign_container_spec.py",
         "prismaquant/container_runtime_identity.py",
+        "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
         "tools/__init__.py",
         "tools/tessera_campaign_container.py",
     ],

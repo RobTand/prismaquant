@@ -259,7 +259,13 @@ def jobs(spec, base, output, published):
         for lane in (("capture",) if capture_only else ("capture", "serving")):
             expected = environment[lane]
             require(expected.get("image") in (None, pins[lane]["image"])
-                    and expected.get("packages", {}) == pins[lane].get("packages", {}), "different campaign environment")
+                    and expected.get("packages", {}) == pins[lane].get("packages", {})
+                    and (expected.get("built_extensions") is None
+                         or expected["built_extensions"] == pins[lane].get("built_extensions")),
+                    "different campaign environment")
+            if lane == "capture":
+                require(pins[lane].get("built_extensions") is None,
+                        "built_extensions is only supported for serving stages (stage2, stage4)")
             require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[lane]["image"] or ""),
                     f"missing {lane} image digest")
         if not (capture_only or serving):
@@ -286,24 +292,38 @@ def jobs(spec, base, output, published):
         tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
     if serving:
         contract = pinned_campaign_contract(Path(tessera_mount["source"]).read_bytes())
-        serving_cell_code(qualified_image(plan, image, contract=contract))
+        cells = qualified_image(plan, image, contract=contract)
+        cell_commit, cell_source = serving_cell_code(cells)
         if built_extensions is not None:
-            allowed_names = frozenset(
+            required_names = frozenset(
                 row["module_name_prefix"]
                 for row in contract["native_extensions"]
                 if not row["module_name_prefix"].endswith("_")
             )
+            platforms = {cell.get("platform") for cell in cells}
+            require(len(platforms) == 1 and isinstance(next(iter(platforms)), str),
+                    "qualified cells disagree on target platform_token")
+            cell_torches = {cell.get("runtime", {}).get("torch") for cell in cells if cell.get("runtime", {}).get("torch")}
+            expected_pkgs = dict(pins["serving"].get("packages", {})) if environment is not None else {}
+            if len(cell_torches) == 1:
+                expected_pkgs.setdefault("torch", next(iter(cell_torches)))
             built_mount = pact_built_extensions_mount(
                 stage, built_extensions["path"], built_extensions["build_json_sha256"],
                 image_digest=image.rpartition("@")[2],
                 contract_sha256=tessera_pin.contract_sha256,
-                allowed_names=allowed_names,
+                tessera_commit=cell_commit or tessera_pin.commit,
+                serving_source_sha256=cell_source,
+                platform_token=next(iter(platforms)),
+                packages=expected_pkgs,
+                required_names=required_names,
             )
     common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve())) for k in ("plan_inputs", "topology")}
     require(not common.keys() & spec["measurement"].keys(), "measurement overrides topology pins")
     common.update(spec["measurement"], image=image)
     if environment is not None:
         common["environment"] = pins
+    if built_extensions is not None:
+        common["built_extensions"] = built_extensions
     rows = []
     if stage == "export-arm":
         # A host process: tools.pact_host_stage checks the producer tree before anything imports Tessera.
