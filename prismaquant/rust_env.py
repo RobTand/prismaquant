@@ -217,7 +217,8 @@ def _load_rust_env_doc(
             exp_mode_env, exp_mode_vals = exp_mode_pair
             if mode_env != exp_mode_env or mode_value not in exp_mode_vals:
                 raise RustEnvError(
-                    f"crate {name!r} requires {exp_mode_env} in {exp_mode_vals!r}, got {mode_env!r}={mode_value!r}"
+                    f"crate {name!r} requires {exp_mode_env}={' or '.join(map(repr, exp_mode_vals))}, "
+                    f"got {mode_env!r}={mode_value!r}"
                 )
 
         if exp_sha_env is None and not verify_files:
