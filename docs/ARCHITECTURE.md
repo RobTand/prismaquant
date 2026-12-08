@@ -26518,6 +26518,7 @@ topology, source files, capture image and both token populations before consumin
 the trace. Campaigns without a declared capture environment supply `capture_image`.
 Stage 0 `capture-hessians` runs one resident teacher in the capture image.
 The source recorder hashes the checkpoint shards through the descriptors used by the resident loader; `AutoConfig` bootstrap and `RowEmbedding` lookups rely on `ST_RDONLY` container mounts and stat fences while #2010 remains open (`tessera_campaign.py` keeps its automatic-capture refusal intact).
+Without an external owner, `native_teacher` (covering `capture-routes`, resident reloads via `reload=True` without duplicate `source_digest_receipt.json`, and Stage 1 `streamed_teacher` across sweeps) likewise binds `config.json` and shard reads to a certified descriptor-bound `CaptureSourceAuthentication.recording` owner against the authenticated source inventory and passes `replica_binding` when `shared_files` is present (#5926).
 The resident loader can prefetch two layers when the capture guard admits both source windows.
 `RowEmbedding` reads independent shards on the shared I/O pool and restores the original row order.
 The stage checks the pinned row replica through the final layer. It checks every routed stack against the fit indices and weights.

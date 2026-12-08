@@ -18217,6 +18217,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/format_registry",
         ":prismaquant/grouped_experts",
@@ -18238,6 +18239,7 @@ pq_py_library(
         ":prismaquant/sensitivity_probe",
         ":prismaquant/streaming_model",
         ":prismaquant/tensor_digests",
+        ":prismaquant/tessera_calibration_cache",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",

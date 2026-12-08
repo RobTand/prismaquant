@@ -14048,6 +14048,30 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_native_teacher_auth_5926_lib",
+    srcs = [
+        "test_native_teacher_auth_5926.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:prismaquant/model_runtime",
+        "//:prismaquant/ngram_source",
+        "//:prismaquant/pact_campaign_io",
+        "//:prismaquant/pact_campaign_probe",
+        "//:prismaquant/pact_campaign_wire",
+        "//:prismaquant/row_embedding",
+        "//:prismaquant/streaming_model",
+        "//:prismaquant/tessera_calibration_cache",
+        ":native_source_contract_fixtures",
+        "@pq_pip//pytest",
+        "@pq_pip//safetensors",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
     name = "test_routed_executed_scale_grouping_lib",
     srcs = [
         "test_routed_executed_scale_grouping.py",
@@ -43012,6 +43036,23 @@ pq_py_library(
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
+)
+
+pq_py_test(
+    name = "test_native_teacher_auth_5926",
+    path = "tests/test_native_teacher_auth_5926.py",
+    library = ":test_native_teacher_auth_5926_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_test(

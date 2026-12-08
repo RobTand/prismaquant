@@ -2234,6 +2234,12 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
             changed = [path for path, signature in signatures.items() if file_stat_signature(os.stat(path)) != signature]
             if changed:
                 raise RuntimeError(f"teacher source files changed between sweeps: {changed[:3]}")
+            if source_authentication is not None:
+                with context._inflight_lock:
+                    pending = list(context._inflight.values())
+                for future in pending:
+                    future.result()
+                source_authentication.require_unchanged()
             return context.source_initialization_contract()
 
         layers = tuple(map(str, context.source_layers))
