@@ -2832,6 +2832,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/autoscale",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/digests",
         ":prismaquant/file_identity",
         ":prismaquant/io_engine",
@@ -14225,6 +14226,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/file_identity",
+        ":prismaquant/safetensors_header",
         ":prismaquant/source_read_plan",
     ],
 )
@@ -18217,6 +18219,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/format_registry",

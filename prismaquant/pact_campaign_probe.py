@@ -272,6 +272,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
     """
     import os
     import torch
+    from .checkpoint_read_scope import require_single_checkpoint_config
     from .dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
     from .model_profiles import detect_profile
     from .pact_campaign_io import INDEX, loader_inventory, readonly_files
@@ -289,19 +290,33 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
         if owner is None:
             identity = campaign_source(plan, spec, base, output, receipt=not reload)
             source_files = identity["files"]
-            producer = dict(identity)
-            if not producer.get("config_sha256") and plan.get("config_sha256"):
-                producer["config_sha256"] = plan["config_sha256"]
-            if plan.get("index_sha256") is not None and INDEX not in producer.get("auxiliary_sha256", {}):
-                producer["auxiliary_sha256"] = {**producer.get("auxiliary_sha256", {}), INDEX: plan["index_sha256"]}
+            config_sha256 = identity.get("config_sha256") or plan.get("config_sha256")
+            index_sha256 = (plan["index_sha256"] if "index_sha256" in plan
+                            else identity.get("auxiliary_sha256", {}).get(INDEX))
+            pinned = bool(source_files or config_sha256 is not None or "index_sha256" in plan)
+            if pinned:
+                require(bool(source_files) and bool(config_sha256),
+                        "pinned campaign teacher requires verified source_files and config_sha256")
+                producer = dict(
+                    files=dict(source_files),
+                    config_sha256=config_sha256,
+                    auxiliary_sha256={INDEX: index_sha256} if index_sha256 is not None else {},
+                )
+            else:
+                producer = dict(identity)
             lifetime = local if scope is None else scope
             lifetime.enter_context(patch.dict(os.environ, {DEV_MODE_ENV: CERTIFIED_VALUE}))
             owner = lifetime.enter_context(CaptureSourceAuthentication.recording(
-                source, producer, resource_check=resource_check, release_read_pages=True))
+                source, producer, resource_check=resource_check, release_read_pages=True,
+                closed_roster=pinned))
         else:
             source_files = read_pin(base, spec["source_files"])
+            if "index_sha256" in plan and plan["index_sha256"] is None:
+                require(not os.path.lexists(source / INDEX) and not owner.authorizes(source / INDEX),
+                        "unexpected checkpoint index outside pinned campaign inventory")
 
         config = owner.read_json(source / "config.json")
+        require_single_checkpoint_config(config)
         profile = detect_profile(str(source), config=config)
         if shared := plan["shared_files"]:
             require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
@@ -311,7 +326,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
             from .ngram_source import open_replica
             replica = Path(directory)
             readonly_files([replica / "ngram.index.json", replica / "row-binding.json"])
-            mapping, binding = open_replica(source, replica)
+            mapping, binding = open_replica(source, replica, source_authentication=owner)
             require(binding == shared["row_binding"] and mapping == shared["weight_map"],
                     "native replica differs from authenticated index or binding")
             bind_shared_view(shared, replica, mapping)

@@ -170,10 +170,27 @@ def test_streamed_teacher_binds_source_authentication_across_sweeps(tmp_path, mo
     assert "PRISMAQUANT_DEV_MODE" not in os.environ
 
 
-def test_native_teacher_binds_replica_binding_with_recording_owner(tmp_path, monkeypatch):
+def _single_shard_campaign(tmp_path, monkeypatch):
+    """Build a real unindexed single-shard checkpoint (index_sha256=None)."""
+    root, expected = producer_source(tmp_path, native=False)
+    (root / INDEX).unlink()
+    assert not (root / INDEX).exists()
+    files = {"model.safetensors": file_sha256hex(root / "model.safetensors")}
+    base = tmp_path / "base"
+    plan = dict(model=str(root), config_sha256=file_sha256hex(root / "config.json"),
+                index_sha256=None, shared_files={})
+    spec = dict(source_files=write(base, "source_files.json", codec.encoded(files)),
+                source_digest_cache=str(tmp_path / "digest-cache"))
+    guard = producer_cpu_guard(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
+    monkeypatch.delenv("PRISMAQUANT_DEV_MODE", raising=False)
+    return SimpleNamespace(root=root, base=base, plan=plan, spec=spec, expected=expected, guard=guard)
+
+
+def _qwen4_campaign(tmp_path, monkeypatch, *, with_replica: bool):
+    """Build a real Qwen4 checkpoint with PLE table, optionally backed by an offloaded replica."""
     from prismaquant.model_runtime import genuine_weight_initialization, initialize_model_runtime
     from prismaquant.ngram_source import verify_replica
-    from prismaquant.row_embedding import RowEmbedding
 
     initialize_model_runtime()
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
@@ -195,9 +212,8 @@ def test_native_teacher_binds_replica_binding_with_recording_owner(tmp_path, mon
         cfg.architectures = ["Qwen4ExpForCausalLM"]
         ref = Qwen4ExpForCausalLM(cfg).eval().to(torch.bfloat16)
 
-    source, replica = tmp_path / "qwen4", tmp_path / "replica"
+    source = tmp_path / "qwen4"
     source.mkdir()
-    replica.mkdir()
     state = ref.state_dict()
     ple_key, = [k for k in state if k.endswith(".ple.ple_embedding.ngram_embedding.weight")]
     body_shard, ple_shard = "body.safetensors", "ple.safetensors"
@@ -205,16 +221,22 @@ def test_native_teacher_binds_replica_binding_with_recording_owner(tmp_path, mon
     save_file({ple_key: state[ple_key]}, source / ple_shard)
     (source / "config.json").write_text(json.dumps(cfg.to_dict()))
     (source / INDEX).write_text(json.dumps({"weight_map": {**dict.fromkeys(state, body_shard), ple_key: ple_shard}}))
-    save_file({ple_key: state[ple_key]}, replica / "rows.safetensors")
-    (replica / "ngram.index.json").write_text(json.dumps({"weight_map": {ple_key: "rows.safetensors"}}))
-    binding = verify_replica(source, replica)
-    (replica / "row-binding.json").write_text(json.dumps(binding))
+
+    replica = binding = None
+    shared = {}
+    if with_replica:
+        replica = tmp_path / "replica"
+        replica.mkdir()
+        save_file({ple_key: state[ple_key]}, replica / "rows.safetensors")
+        (replica / "ngram.index.json").write_text(json.dumps({"weight_map": {ple_key: "rows.safetensors"}}))
+        binding = verify_replica(source, replica)
+        (replica / "row-binding.json").write_text(json.dumps(binding))
+        shared = dict(files={"rows.safetensors": dict(source=str(replica / "rows.safetensors"),
+                                                      sha256=file_sha256hex(replica / "rows.safetensors"))},
+                      weight_map={ple_key: "rows.safetensors"}, row_binding=binding)
 
     base = tmp_path / "base"
     files = {name: file_sha256hex(source / name) for name in (body_shard, ple_shard)}
-    shared = dict(files={"rows.safetensors": dict(source=str(replica / "rows.safetensors"),
-                                                  sha256=file_sha256hex(replica / "rows.safetensors"))},
-                  weight_map={ple_key: "rows.safetensors"}, row_binding=binding)
     plan = dict(model=str(source), config_sha256=file_sha256hex(source / "config.json"),
                 index_sha256=file_sha256hex(source / INDEX), shared_files=shared)
     spec = dict(source_files=write(base, "source_files.json", codec.encoded(files)),
@@ -222,7 +244,20 @@ def test_native_teacher_binds_replica_binding_with_recording_owner(tmp_path, mon
     guard = producer_cpu_guard(tmp_path, monkeypatch)
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
     monkeypatch.delenv("PRISMAQUANT_DEV_MODE", raising=False)
+    return SimpleNamespace(source=source, replica=replica, base=base, plan=plan, spec=spec, guard=guard,
+                           ref=ref, ple_key=ple_key, ple_weight=state[ple_key], binding=binding,
+                           ple_shard=source / ple_shard)
 
+
+def _bump_mtime(path: Path) -> None:
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+
+def test_native_teacher_binds_replica_binding_with_recording_owner(tmp_path, monkeypatch):
+    from prismaquant.row_embedding import RowEmbedding
+
+    env = _qwen4_campaign(tmp_path, monkeypatch, with_replica=True)
     observed, real_load = [], streaming_model.load_resident_source_model
 
     def spy_load(*args, **kwargs):
@@ -230,8 +265,224 @@ def test_native_teacher_binds_replica_binding_with_recording_owner(tmp_path, mon
         return real_load(*args, **kwargs)
 
     monkeypatch.setattr(streaming_model, "load_resident_source_model", spy_load)
-    model, _, _ = native_teacher(plan, spec, base, tmp_path / "out", device="cpu", resource_check=guard.check)
+    model, _, _ = native_teacher(env.plan, env.spec, env.base, tmp_path / "out", device="cpu", resource_check=env.guard.check)
     owner, seen_binding = observed[0]
-    assert isinstance(owner, CaptureSourceAuthentication) and owner.is_recording and owner._closed
-    assert seen_binding == binding
+    assert isinstance(owner, CaptureSourceAuthentication) and owner.is_recording and owner.is_closed_roster and owner._closed
+    assert seen_binding == env.binding
     assert isinstance(model.model.layers[0].ple.ple_embedding.ngram_embedding, RowEmbedding)
+
+
+@pytest.mark.parametrize("stage", ["clean", "after-digest", "before-weight-map"])
+def test_unindexed_campaign_refuses_newly_visible_index_and_extra_shard(tmp_path, monkeypatch, stage):
+    env = _single_shard_campaign(tmp_path, monkeypatch)
+
+    def inject_index_and_evil_shard():
+        raw = load_file(str(env.root / "model.safetensors"))
+        evil_name = "evil.safetensors"
+        save_file({"model.norm.weight": raw["model.norm.weight"] + 5.0}, env.root / evil_name)
+        weight_map = {**dict.fromkeys(raw, "model.safetensors"), "model.norm.weight": evil_name}
+        (env.root / INDEX).write_text(json.dumps({"weight_map": weight_map}))
+
+    if stage == "after-digest":
+        real_source = wire.campaign_source
+
+        def after_digest(*args, **kwargs):
+            identity = real_source(*args, **kwargs)
+            inject_index_and_evil_shard()
+            return identity
+
+        monkeypatch.setattr(wire, "campaign_source", after_digest)
+    elif stage == "before-weight-map":
+        real_load = streaming_model.load_resident_source_model
+
+        def before_load(*args, **kwargs):
+            inject_index_and_evil_shard()
+            return real_load(*args, **kwargs)
+
+        monkeypatch.setattr(streaming_model, "load_resident_source_model", before_load)
+
+    if stage == "clean":
+        model, _, _ = native_teacher(env.plan, env.spec, env.base, tmp_path / "out", device="cpu",
+                                     resource_check=env.guard.check)
+        assert torch.equal(model.model.norm.weight, env.expected["model.norm.weight"])
+    else:
+        with pytest.raises(RuntimeError, match="unexpected checkpoint index|absent from the sealed roster"):
+            native_teacher(env.plan, env.spec, env.base, tmp_path / "out", device="cpu",
+                           resource_check=env.guard.check)
+
+
+def test_model_construction_refuses_versioned_config_and_post_auth_config_substitution(tmp_path, monkeypatch):
+    from prismaquant import sensitivity_probe
+
+    # 1. Versioned configuration via configuration_files is refused both in native_teacher and direct loader.
+    ver_dir = tmp_path / "ver"
+    ver_dir.mkdir()
+    env = _two_shard_campaign(ver_dir, monkeypatch)
+    cfg = json.loads((env.root / "config.json").read_text())
+    version_name = "config.5.0.0.json"
+    (env.root / version_name).write_text(json.dumps({**cfg, "rms_norm_eps": 0.5}))
+    (env.root / "config.json").write_text(json.dumps({**cfg, "configuration_files": [version_name]}))
+    env.plan["config_sha256"] = file_sha256hex(env.root / "config.json")
+    with pytest.raises(RuntimeError, match="configuration_files"):
+        native_teacher(env.plan, env.spec, env.base, tmp_path / "out-ver", device="cpu",
+                       resource_check=env.guard.check)
+
+    files = json.loads((env.base / env.spec["source_files"]["path"]).read_bytes())
+    producer = dict(files=files, config_sha256=env.plan["config_sha256"],
+                    auxiliary_sha256={INDEX: env.plan["index_sha256"]})
+    with CaptureSourceAuthentication.recording(
+            env.root, producer, resource_check=env.guard.check, closed_roster=True) as owner:
+        with pytest.raises(RuntimeError, match="configuration_files"):
+            streaming_model.load_resident_source_model(
+                str(env.root), device=torch.device("cpu"), dtype=torch.bfloat16,
+                offload_folder=str(tmp_path / "offload-ver"), resource_check=env.guard.check,
+                source_authentication=owner, attn_implementation="eager")
+
+    # 2. Clean authenticated load builds skeleton from authenticated config without disk staging rereads.
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    clean = _two_shard_campaign(clean_dir, monkeypatch)
+    with monkeypatch.context() as mp:
+        mp.setattr(sensitivity_probe, "stage_text_only",
+                   lambda *_a, **_k: pytest.fail("authenticated loader must not stage/reread config off disk"))
+        mp.setattr(sensitivity_probe, "stage_multimodal",
+                   lambda *_a, **_k: pytest.fail("authenticated loader must not stage/reread config off disk"))
+        model, _, _ = native_teacher(clean.plan, clean.spec, clean.base, tmp_path / "out-clean", device="cpu",
+                                     resource_check=clean.guard.check)
+    assert torch.equal(model.model.norm.weight, clean.expected["model.norm.weight"])
+    del model
+
+    # 3. Post-auth on-disk config substitution between native_teacher config read and model load is refused.
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    sub = _two_shard_campaign(sub_dir, monkeypatch)
+    real_load = streaming_model.load_resident_source_model
+
+    def substitute_before_load(*args, **kwargs):
+        live = json.loads((sub.root / "config.json").read_text())
+        live["rms_norm_eps"] = 0.25
+        (sub.root / "config.json").write_text(json.dumps(live))
+        _bump_mtime(sub.root / "config.json")
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(streaming_model, "load_resident_source_model", substitute_before_load)
+    with pytest.raises(RuntimeError, match="changed during consumption|differs from census producer"):
+        native_teacher(sub.plan, sub.spec, sub.base, tmp_path / "out-sub", device="cpu",
+                       resource_check=sub.guard.check)
+
+
+@pytest.mark.parametrize("window", ["before-bind", "before-row-init", "between-sweeps"])
+def test_qwen4_replica_mutation_refused_on_bound_descriptor_and_attest(tmp_path, monkeypatch, window):
+    from prismaquant.row_embedding import RowEmbedding
+
+    env = _qwen4_campaign(tmp_path, monkeypatch, with_replica=True)
+    rows_path = env.replica / "rows.safetensors"
+
+    if window == "before-bind":
+        real_load = streaming_model.load_resident_source_model
+
+        def mutate_after_shared_view(*args, **kwargs):
+            _mutate_tensor_in_place(rows_path, env.ple_key)
+            return real_load(*args, **kwargs)
+
+        monkeypatch.setattr(streaming_model, "load_resident_source_model", mutate_after_shared_view)
+        with pytest.raises(ValueError, match="binding differs|replica.*changed"):
+            native_teacher(env.plan, env.spec, env.base, tmp_path / "out", device="cpu",
+                           resource_check=env.guard.check)
+        return
+
+    if window == "before-row-init":
+        real_init = RowEmbedding.__init__
+
+        def mutate_before_init(self, *args, **kwargs):
+            _mutate_tensor_in_place(rows_path, env.ple_key)
+            _bump_mtime(rows_path)
+            return real_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(RowEmbedding, "__init__", mutate_before_init)
+        with pytest.raises(RuntimeError, match="embedding shard changed"):
+            native_teacher(env.plan, env.spec, env.base, tmp_path / "out", device="cpu",
+                           resource_check=env.guard.check)
+        return
+
+    # between-sweeps: mutate replica after clean streamed load and confirm both forward and attest refuse.
+    with ExitStack() as scope:
+        model, _, _, install, release, attest, _, _ = streamed_teacher(
+            env.plan, env.spec, env.base, tmp_path / "out", scope, device="cpu",
+            resource_check=env.guard.check, resource_probe=env.guard.reservation_probe)
+        table = model.model.layers[0].ple.ple_embedding.ngram_embedding
+        assert isinstance(table, RowEmbedding)
+        ids = torch.tensor([[0, 3, 1]])
+        assert torch.equal(table(ids), env.ple_weight[ids])
+        for layer in range(len(model.model.layers)):
+            install(layer)
+            release(layer)
+        _mutate_tensor_in_place(rows_path, env.ple_key)
+        _bump_mtime(rows_path)
+        with pytest.raises(RuntimeError, match="embedding shard changed"):
+            table(ids)
+        with pytest.raises(RuntimeError, match="changed between sweeps|embedding shard changed"):
+            attest()
+
+
+@pytest.mark.parametrize("mode", ["resident-clean", "streamed-clean", "resident-mutated", "streamed-mutated"])
+def test_qwen4_checkpoint_backed_ple_with_empty_shared_files(tmp_path, monkeypatch, mode):
+    from prismaquant.row_embedding import RowEmbedding
+
+    env = _qwen4_campaign(tmp_path, monkeypatch, with_replica=False)
+    assert env.plan["shared_files"] == {}
+    tokens = torch.tensor([[1, 4, 2, 7]], dtype=torch.long)
+    ids = torch.tensor([[0, 5, 2]])
+
+    if mode.endswith("mutated"):
+        real_source = wire.campaign_source
+
+        def mutate_ple_after_digest(*args, **kwargs):
+            identity = real_source(*args, **kwargs)
+            _mutate_tensor_in_place(env.ple_shard, env.ple_key)
+            return identity
+
+        monkeypatch.setattr(wire, "campaign_source", mutate_ple_after_digest)
+
+    if mode == "resident-clean":
+        model, _, _ = native_teacher(env.plan, env.spec, env.base, tmp_path / "out", device="cpu",
+                                     resource_check=env.guard.check)
+        table = model.model.layers[0].ple.ple_embedding.ngram_embedding
+        assert isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
+        assert not hasattr(model, "_prismaquant_ngram_source")
+        assert torch.equal(table(ids), env.ple_weight[ids])
+        with torch.no_grad():
+            actual = model(input_ids=tokens, use_cache=False).logits
+            expected = env.ref(input_ids=tokens, use_cache=False).logits
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        _mutate_tensor_in_place(env.ple_shard, env.ple_key)
+        _bump_mtime(env.ple_shard)
+        with pytest.raises(RuntimeError, match="embedding shard changed"):
+            table(ids)
+        table.close()
+    elif mode == "streamed-clean":
+        with ExitStack() as scope:
+            model, _, _, install, release, attest, _, _ = streamed_teacher(
+                env.plan, env.spec, env.base, tmp_path / "out", scope, device="cpu",
+                resource_check=env.guard.check, resource_probe=env.guard.reservation_probe)
+            table = model.model.layers[0].ple.ple_embedding.ngram_embedding
+            assert isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
+            assert torch.equal(table(ids), env.ple_weight[ids])
+            for layer in range(len(model.model.layers)):
+                install(layer)
+                release(layer)
+            for layer in range(len(model.model.layers) - 1, -1, -1):
+                install(layer)
+                release(layer)
+            assert attest()["status"] == "completed"
+        assert "PRISMAQUANT_DEV_MODE" not in os.environ
+    elif mode == "resident-mutated":
+        with pytest.raises(RuntimeError, match="differs from census producer|changed during consumption"):
+            native_teacher(env.plan, env.spec, env.base, tmp_path / "out", device="cpu",
+                           resource_check=env.guard.check)
+    else:
+        with pytest.raises(RuntimeError, match="differs from census producer|changed during consumption"):
+            with ExitStack() as scope:
+                streamed_teacher(
+                    env.plan, env.spec, env.base, tmp_path / "out", scope, device="cpu",
+                    resource_check=env.guard.check, resource_probe=env.guard.reservation_probe)

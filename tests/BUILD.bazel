@@ -14061,6 +14061,7 @@ pq_py_library(
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/pact_campaign_wire",
         "//:prismaquant/row_embedding",
+        "//:prismaquant/sensitivity_probe",
         "//:prismaquant/streaming_model",
         "//:prismaquant/tessera_calibration_cache",
         ":native_source_contract_fixtures",
