@@ -357,8 +357,16 @@ def assemble_stage2(spec, base, output):
     trace = dict(edges=edges) if edges else dict(edges=edges, order=solver_order)
     evidence["trace"] = write(output,"trace.json",codec.encoded(trace))
     binaries = normalize_stage2_native_extensions(observed_binaries, runtime)
-    evidence["protocol"] = write(output,"protocol.json",codec.encoded(dict(census_isolated_stream_prime_cycles=prime,
-                        trial_isolated_stream_prime_cycles=prime,gate_phases=coordinates.get("gate", coordinates["fit"]),arms=spec["arms"],native_extensions=binaries)))
+    protocol_doc = dict(
+        census_isolated_stream_prime_cycles=prime,
+        trial_isolated_stream_prime_cycles=prime,
+        gate_phases=coordinates.get("gate", coordinates["fit"]),
+        arms=spec["arms"],
+        native_extensions=binaries,
+    )
+    if "built_extensions_sha256" in runtime:
+        protocol_doc["built_extensions_sha256"] = runtime["built_extensions_sha256"]
+    evidence["protocol"] = write(output, "protocol.json", codec.encoded(protocol_doc))
     operators,backings = {},[]
     for rank in ranks:
         ops,rows=combined_backings(censuses[rank],phases,rank)
