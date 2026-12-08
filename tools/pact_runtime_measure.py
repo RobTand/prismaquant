@@ -1,5 +1,6 @@
 """Execute a single-host vLLM measurement using the campaign's deployment and calibration."""
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from random import Random
@@ -150,7 +151,27 @@ def serving_identity(plan, image):
     return identity, contract, raw
 
 
+@contextmanager
+def _vllm_apply_model_serialization():
+    """Allow vLLM V1 IPC to serialize local apply_model probe callables inside the container."""
+    key = "VLLM_ALLOW_INSECURE_SERIALIZATION"
+    previous = os.environ.get(key)
+    os.environ[key] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
 def measure_arm(stage, spec, base, output):
+    with _vllm_apply_model_serialization():
+        return _measure_arm(stage, spec, base, output)
+
+
+def _measure_arm(stage, spec, base, output):
     require_spark_host()
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "serving")

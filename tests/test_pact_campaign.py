@@ -750,8 +750,10 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     class Engine:
         def __init__(self, **options):
             assert options["model"] == str(checkpoint)
+            assert os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION") == "1"
 
         def apply_model(self, worker):
+            assert os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION") == "1"
             request = worker.keywords["request"]
             if request["action"] == "logits":
                 import numpy as np
@@ -803,9 +805,22 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
                     placement={"layout": "uniform"}, reps=8, isolated_stream_prime_cycles=2000, seed=0,
                     phases={"prefill": {"windows": [0], "context_length": 2}})
         name = "census-rank-0.json"
+    monkeypatch.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION", raising=False)
     measure.measure_arm(stage, spec, tmp_path, out)
+    assert "VLLM_ALLOW_INSECURE_SERIALIZATION" not in os.environ
     runtime = campaign_json((out/name).read_bytes())["runtime"]
     assert {key: runtime[key] for key in identity} == identity
+
+
+def test_vllm_apply_model_serialization_restores_previous_env_on_error(monkeypatch):
+    from tools import pact_runtime_measure as measure
+
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "0")
+    with pytest.raises(RuntimeError, match="boom"):
+        with measure._vllm_apply_model_serialization():
+            assert os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION") == "1"
+            raise RuntimeError("boom")
+    assert os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION") == "0"
 
 
 def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
