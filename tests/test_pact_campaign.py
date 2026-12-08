@@ -6238,12 +6238,16 @@ def test_compiled_full_replay_scope_gold_and_runtime_options(tmp_path, monkeypat
     opts = measure.serving_options(cg_plan, base_spec)
     assert opts["enforce_eager"] is False and opts["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
     assert measure.serving_execution_scope(cg_plan, base_spec)[:3] == ("compiled", "full_replay", False)
-    for bad_opts, err in (({"compilation_config": {"mode": "NONE", "cudagraph_mode": "PIECEWISE"}}, "requires a FULL cudagraph_mode"),
-                          ({"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"}}, "explicit compilation_config mode"),
+    for bad_opts, err in (({"compilation_config": {"mode": "NONE", "cudagraph_mode": "PIECEWISE"}}, "cudagraph_mode='FULL_DECODE_ONLY'"),
+                          ({"compilation_config": {"mode": "NONE", "cudagraph_mode": "FULL"}}, "cudagraph_mode='FULL_DECODE_ONLY'"),
+                          ({"compilation_config": {"mode": "VLLM_COMPILE", "cudagraph_mode": "FULL_DECODE_ONLY"}}, "mode='NONE'"),
+                          ({"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"}}, "mode='NONE'"),
                           ({"compilation_config": {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}, "enforce_eager": 0}, "enforce_eager=False")):
         with pytest.raises(ValueError, match=err): measure.serving_execution_scope(cg_plan | {"engine_options": bad_opts}, base_spec)
-    with pytest.raises(ValueError, match="requires cudagraph_mode='NONE'"):
+    with pytest.raises(ValueError, match="requires graph_mode='full_replay'"):
         measure.serving_execution_scope(cg_plan | {"graph_mode": "none"}, base_spec)
+    assert measure.is_compiled_decode_phase("full_replay", batch_size=4, context_length=1)
+    assert not measure.is_compiled_decode_phase("full_replay", batch_size=1, context_length=4)
     rt = dict(contract_sha256=compiled.contract_sha256, tp=1, image_digest=compiled.runtime_image_digest,
               tessera_commit=compiled.tessera_commit, execution_mode="compiled", graph_mode="full_replay", decode_once=compiled.tessera_e4m3_decode_once)
     assert matches_serving_scope(rt, compiled) and not matches_serving_scope(rt | {"graph_mode": "none"}, compiled)
@@ -6282,8 +6286,8 @@ def test_compiled_full_replay_scope_gold_and_runtime_options(tmp_path, monkeypat
 
 def test_compiled_full_replay_live_probe_and_stage2_trials(tmp_path, monkeypatch):
     from prismaquant.commingling_receipt import ComminglingReceipt
-    from prismaquant.pact_campaign_receipt import slowest_rank_trials
-    from prismaquant.pact_v2_binder import PhysicalSchedule, PinnedFile, balanced_workload_spec, bind_commingling_plan
+    from prismaquant.pact_campaign_receipt import compiled_decode_phase_names, slowest_rank_trials
+    from prismaquant.pact_v2_binder import PhysicalSchedule, PinnedFile, WorkloadSpec, bind_commingling_plan
     from prismaquant.pact_v2_schedule_builder import (
         BlockTopology, EdgeTopology, ModelTopology, assemble_commingling_receipt, build_physical_schedule,
     )
@@ -6345,11 +6349,15 @@ def test_compiled_full_replay_live_probe_and_stage2_trials(tmp_path, monkeypatch
             slowest_rank_trials([[draw_ok | {"A": bad_a}]], compiled_decode_phases=frozenset({"decode"}))
 
     ev = {"p": write(tmp_path, "cg_proto.json", b"{}")}
+    phases_cg = {"decode": {"M": 1, "batch_size": 1, "context_length": 1},
+                 "decode_b4": {"M": 4, "batch_size": 4, "context_length": 1},
+                 "prefill": {"M": 8, "batch_size": 1, "context_length": 8}}
+    assert compiled_decode_phase_names("full_replay", phases_cg) == frozenset({"decode", "decode_b4"})
+    assert compiled_decode_phase_names("none", phases_cg) == frozenset()
     sc = receipt_fixture(tmp_path)["scope"] | {
         "execution_mode": "compiled", "graph_mode": "full_replay", "tessera_e4m3_decode_once": "0",
-        "phases": {"prefill": {"M": 4, "batch_size": 1, "context_length": 4}, "decode": {"M": 1, "batch_size": 1, "context_length": 1}},
-        "fixed_launches": {"prefill": [], "decode": []},
-        "operators": {f"{BF}_R1024/{m}": op_row(BF, m, [m], [1024]) | {"launches": {"prefill": ["s", "d"], "decode": ["s", "d"]}} for m in ("a", "b")},
+        "phases": phases_cg, "fixed_launches": {p: [] for p in phases_cg},
+        "operators": {f"{BF}_R1024/{m}": op_row(BF, m, [m], [1024]) | {"launches": {p: ["s", "d"] for p in phases_cg}} for m in ("a", "b")},
     }
     obs = {"mean_ms": 0.1, "ci95_ms": [0.09, 0.11], "matched_aa_q95_ms": 0.005, "evidence": "p", "aa_evidence": "p"}
     backings = [{"rank": 0, "backing": f"b-{m}", "byte_count": 64, "owners": [{"operator": f"{BF}_R1024/{m}", "module": m, "tensor": "w"}]} for m in ("a", "b")]
@@ -6364,7 +6372,7 @@ def test_compiled_full_replay_live_probe_and_stage2_trials(tmp_path, monkeypatch
             scope=sc, ticks_per_ms=1000, evidence=ev, inventory_basis="resident_tensors",
             resident_inventory=[b | {"evidence": "resident_tensors"} for b in backings],
             boundary_rows=[{"phase": p, "edge": "a->b", "left": ["s", "d"], "right": ["s", "d"], "observation": obs} for p in b_phases],
-            checkpoint_rows=[{"phase": p, "active_set": [BF], "observation": obs} for p in ("prefill", "decode")],
+            checkpoint_rows=[{"phase": p, "active_set": [BF], "observation": obs} for p in phases_cg],
         ).receipt, directory=tmp_path, expected_scope=sc)
     parsed_r = mk_rec(("prefill",))
     topo = ModelTopology((BlockTopology(0, "a", "a", ("a",), "input", "a", candidate_formats=((f"{BF}_R1024", f"{BF}_R1024"),)),
@@ -6372,12 +6380,14 @@ def test_compiled_full_replay_live_probe_and_stage2_trials(tmp_path, monkeypatch
                          (EdgeTopology("a->b", 0, 1),), fixed_resident=(0,))
     sched = build_physical_schedule(
         topo, parsed_r, {"a": {f"{BF}_R1024": 1.0}, "b": {f"{BF}_R1024": 1.0}}, {("a", f"{BF}_R1024"): 64, ("b", f"{BF}_R1024"): 64},
-        {(p, f"{BF}_R1024/{m}"): 1.0 for p in ("prefill", "decode") for m in ("a", "b")}, byte_scope="wire",
+        {(p, f"{BF}_R1024/{m}"): 1.0 for p in phases_cg for m in ("a", "b")}, byte_scope="wire",
     )
     s_pin = write(tmp_path, "cg_sched.json", sched.raw_bytes)
     sched_obj = PhysicalSchedule.read(PinnedFile(tmp_path / s_pin["path"], s_pin["sha256"]))
-    bound = bind_commingling_plan(parsed_r, sched_obj, balanced_workload_spec(1, 4))
-    assert (bound.edges[0].phase, bound.edges[0].equivalent_zero, bound.edges[0].ticks) == (0, True, {})
-    assert (bound.edges[1].phase, bound.edges[1].equivalent_zero) == (1, False) and next(iter(bound.checkpoint_ticks.values()))[0] > 0
-    with pytest.raises(ValueError, match="must not carry eager boundary rows"):
-        bind_commingling_plan(mk_rec(("prefill", "decode")), sched_obj, balanced_workload_spec(1, 4))
+    wl = WorkloadSpec("request", 3, ((1, 1), (4, 1), (8, 1)))
+    bound = bind_commingling_plan(parsed_r, sched_obj, wl)
+    assert [(e.phase, e.equivalent_zero, bool(e.ticks)) for e in bound.edges] == [(0, True, False), (1, True, False), (2, False, True)]
+    assert all(t > 0 for t in next(iter(bound.checkpoint_ticks.values())))
+    for stray in ("decode", "decode_b4"):
+        with pytest.raises(ValueError, match="must not carry eager boundary rows"):
+            bind_commingling_plan(mk_rec(("prefill", stray)), sched_obj, wl)

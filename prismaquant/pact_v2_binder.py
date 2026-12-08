@@ -525,7 +525,7 @@ def _bind_problem(receipt, schedule, workload, caps, *, require_positive_times=F
         )
 
     compiled_decode = frozenset(
-        p for p in labels if receipt.scope.graph_mode == "full_replay" and receipt.scope.phases[p].M == 1
+        p for p in labels if receipt.scope.graph_mode == "full_replay" and receipt.scope.phases[p].single_token_decode
     )
     for p in compiled_decode:
         coverage.require(not any(r.phase == p for r in receipt.boundary_rows),

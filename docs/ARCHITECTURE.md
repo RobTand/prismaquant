@@ -26053,16 +26053,19 @@ Compiled CUDA-graph campaigns (`#5774`) set `execution_mode="compiled"` and
 and `ServingTarget` (omitting `graph_mode` when `"none"` so eager scope digests
 remain byte-identical). `tools/pact_runtime_measure.py` resolves `enforce_eager`
 and `compilation_config` from the execution scope, seals `VLLM_USE_BREAKABLE_CUDAGRAPH`
-in compiled runtime flags, refuses `TESSERA_E4M3_DECODE_ONCE=1`, and requires a
-FULL `cudagraph_mode` for `full_replay`. Under `FULL_DECODE_ONLY`, prefill
-(`M > 1`) stays on the eager `LiveProbe` decomposition while `M=1` decode keeps
-device-only `isolated` timings and measures `whole` via `LiveProbe` `graph_whole`
-(`max_tokens=2` with paired CUDA events around `torch.cuda.CUDAGraph.replay`,
-bypassing Python hooks during replay and failing closed unless `graph_replays == 1`).
-Stage 2 `join-stage2` records the compiled `M=1` `whole_graph - sum(isolated)`
-residual in `checkpoint_rows` without emitting eager host-gap `boundary_rows`
-for graphed decode, and `pact_v2_binder.py` binds compiled `M=1` physical trace
-edges as `equivalent_zero=True` (refusing stray eager boundary rows) while
+in compiled runtime flags, refuses `TESSERA_E4M3_DECODE_ONCE=1`, and requires
+`graph_mode="full_replay"`, `compilation_config["mode"] == "NONE"`, and
+`cudagraph_mode="FULL_DECODE_ONLY"`. Under `FULL_DECODE_ONLY`, prefill
+(`context_length > 1`) stays on the eager `LiveProbe` decomposition while
+single-token decode (`context_length == 1` / `M == batch_size`, including
+batched decode `batch_size > 1`) keeps device-only `isolated` timings and
+measures `whole` via `LiveProbe` `graph_whole` (`max_tokens=2` with paired CUDA
+events around `torch.cuda.CUDAGraph.replay`, bypassing Python hooks during
+replay and failing closed unless `graph_replays == 1`). Stage 2 `join-stage2`
+records the compiled single-token decode `whole_graph - sum(isolated)` residual
+in `checkpoint_rows` without emitting eager host-gap `boundary_rows` for graphed
+decode, and `pact_v2_binder.py` binds compiled `single_token_decode` physical
+trace edges as `equivalent_zero=True` (refusing stray eager boundary rows) while
 pricing the whole-graph checkpoint residual in both Python and Rust exact
 solvers. Stage 4 `served_arm` admits compiled KL-head `compute_logits`
 launches against `(execution_mode, graph_mode)` cells and verifies a live

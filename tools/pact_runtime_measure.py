@@ -100,6 +100,11 @@ def replay_price_census(request):
                     launch_agreement, operative_scales, replay_recipe=request.get("replay_recipe"))
 
 
+def is_compiled_decode_phase(graph_mode, *, batch_size, context_length):
+    """True when a phase is single-token decode (M == batch_size) under full_replay CUDA graphs."""
+    return graph_mode == "full_replay" and context_length == 1 and batch_size >= 1
+
+
 def serving_execution_scope(plan, spec):
     """Resolve fail-closed (execution_mode, graph_mode, forward_compiled, enforce_eager, compilation_config)."""
     pinned_mode = plan.get("execution_mode")
@@ -130,21 +135,18 @@ def serving_execution_scope(plan, spec):
                 "eager execution_mode refuses compilation_config or enforce_eager=False")
         return "eager", "none", False, True, None
 
+    require(graph_mode == "full_replay",
+            f"compiled execution_mode requires graph_mode='full_replay', got {graph_mode!r}")
     require(isinstance(compilation_config, dict) and bool(compilation_config)
             and (explicit_eager is None or explicit_eager is False),
             "compiled execution_mode requires an explicit compilation_config dict and enforce_eager=False")
     comp_mode = compilation_config.get("mode")
-    require((isinstance(comp_mode, str) and bool(comp_mode.strip())) or (type(comp_mode) is int and comp_mode >= 0),
-            f"compiled execution_mode requires an explicit compilation_config mode, got {comp_mode!r}")
+    require(comp_mode == "NONE",
+            f"compiled full_replay requires compilation_config mode='NONE', got {comp_mode!r}")
     cg_mode = compilation_config.get("cudagraph_mode")
-    if graph_mode == "full_replay":
-        require(cg_mode in ("FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"),
-                f"graph_mode='full_replay' requires a FULL cudagraph_mode, got {cg_mode!r}")
-    else:
-        require(cg_mode == "NONE",
-                f"graph_mode='none' under compiled execution_mode requires cudagraph_mode='NONE', got {cg_mode!r}")
-    forward_compiled = comp_mode not in ("NONE", 0)
-    return "compiled", graph_mode, forward_compiled, False, compilation_config
+    require(cg_mode == "FULL_DECODE_ONLY",
+            f"compiled full_replay requires cudagraph_mode='FULL_DECODE_ONLY', got {cg_mode!r}")
+    return "compiled", graph_mode, False, False, compilation_config
 
 
 def serving_options(plan, spec):
@@ -482,7 +484,10 @@ def _measure_arm(stage, spec, base, output):
                     "execution order differs from bootstrap or across TP ranks")
             rng = Random(f"{spec['seed']}/{spec['arm']}/{phase}")
             draws = [defaultdict(list) for _ in ranks]
-            compiled_decode = graph_mode == "full_replay" and len(windows) * length == 1
+            compiled_decode = is_compiled_decode_phase(graph_mode, batch_size=len(windows), context_length=length)
+            if compiled_decode and "max_num_seqs" in options:
+                require(len(windows) <= options["max_num_seqs"],
+                        "compiled decode batch_size exceeds max_num_seqs")
             for rep in range(spec["reps"]):
                 samples = [{side: ({} if compiled_decode else {"left": {}}) for side in ("A", "B")} for _ in ranks]
                 if compiled_decode:

@@ -112,6 +112,13 @@ def paired_observation(pairs):
     return dict(mean_ms=center,ci95_ms=[center-half,center+half],matched_aa_q95_ms=sorted(map(abs,aa))[ceil(.95*n)-1])
 
 
+def compiled_decode_phase_names(graph_mode, phase_shapes):
+    """Return single-token decode phase names (M == batch_size) under full_replay CUDA graphs."""
+    if graph_mode != "full_replay":
+        return frozenset()
+    return frozenset(p for p, s in phase_shapes.items() if s["M"] == s["batch_size"])
+
+
 def slowest_rank_trials(rank_trials, *, compiled_decode_phases=frozenset()):
     """Take the slowest measured rank for each synchronous event span."""
     combined = []
@@ -329,7 +336,7 @@ def assemble_stage2(spec, base, output):
             require(arm_launches in (None, launches), "different native launches across ranks")
             arm_launches = launches
         graph_mode = runtime.get("graph_mode", "none")
-        compiled_decode_phases = frozenset(p for p, s in phase_shapes.items() if graph_mode == "full_replay" and s["M"] == 1)
+        compiled_decode_phases = compiled_decode_phase_names(graph_mode, phase_shapes)
         combined = slowest_rank_trials(rank_trials, compiled_decode_phases=compiled_decode_phases)
         variable = {k: op for k, op in by_name.items() if k in blocks}
         families = tuple(sorted({op["family"] for op in by_name.values()}))
