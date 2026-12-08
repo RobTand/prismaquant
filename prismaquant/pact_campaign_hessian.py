@@ -450,9 +450,11 @@ def _stock_replay_forwards(model):
         cls = type(module)
         if cls.__module__.startswith("transformers.models.qwen4_") and cls.__name__ in QWEN4_EXPERT_CLASSES:
             eff_backend, eff_impl = _resolved_expert_backend(module)
-            grouped = grouped_experts.active(module) and eff_impl is grouped_experts._experts_forward
-            if not grouped and (eff_backend not in {"eager", "grouped_mm", "batched_mm"} or (
-                    eff_impl is not None and not stock_code(eff_impl))):
+            if grouped_experts.active(module):  # tapped replay calls grouped_experts.experts itself
+                if eff_impl is not grouped_experts._experts_forward:
+                    return False
+            elif eff_backend not in {"eager", "grouped_mm", "batched_mm"} or (
+                    eff_impl is not None and not stock_code(eff_impl)):
                 return False
         call = native_call
         if isinstance(module, GradientCheckpointingLayer):

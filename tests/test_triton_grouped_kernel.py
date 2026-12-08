@@ -58,6 +58,19 @@ def test_grouped_mm_addresses_an_expert_past_two_to_the_31_elements():
     torch.testing.assert_close(got.float(), a.float() @ w.float(), rtol=1e-2, atol=1e-2)
 
 
+@CUDA
+def test_grouped_mm_addresses_a_k_row_past_two_to_the_31_elements():
+    # A permuted stack: K rows 2**21 elements apart, so row 1024 starts past 2**31.
+    k, n, stride = 1040, 16, 2**21
+    storage = torch.zeros((k - 1) * stride + n, device="cuda", dtype=torch.bfloat16)
+    b = storage.as_strided((1, k, n), (k * stride, stride, 1))
+    w = torch.randn(k, n, device="cuda").bfloat16()
+    b[0] = w
+    a = torch.randn(3, k, device="cuda").bfloat16()
+    got = tg.grouped_mm(a, b, offs=torch.tensor([3], dtype=torch.int32, device="cuda"))
+    torch.testing.assert_close(got.float(), a.float() @ w.float(), rtol=1e-2, atol=1e-2)
+
+
 def tiny_experts(dtype):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextExperts
     from types import SimpleNamespace

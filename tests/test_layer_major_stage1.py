@@ -581,3 +581,7 @@ def test_fit_hessians_bind_the_expert_backend_and_batch(monkeypatch):
     for plan, provenance, calibration in ((legacy, new, old), (batched, old, new), (batched, dict(new, sequence_batch=1), new)):
         with pytest.raises(ValueError, match="calibration differ"):
             io.require_fit_calibration(plan, provenance, calibration)
+    pinned.update(experts_implementation="prismaquant_grouped", sequence_batch=8)
+    with pytest.raises(ValueError, match="conflicts with campaign bindings"):
+        io.campaign_fit_draw(legacy, spec, None)  # an eager B1 run never publishes a B8 calibration
+    assert io.campaign_fit_draw(batched, spec, None)[1] == new

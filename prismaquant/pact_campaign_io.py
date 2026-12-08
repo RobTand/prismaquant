@@ -228,7 +228,7 @@ def campaign_fit_draw(plan, spec, base):
     if plan["stacks"]:
         bindings.update(route_capture_sha256=spec["route_capture"]["sha256"],
                         routing_traces_sha256=spec["routing_traces"]["sha256"])
-    require(all(k not in calibration or calibration[k] == v for k, v in bindings.items()),
+    require(all(k not in calibration or calibration[k] == v for k, v in (experts | bindings).items()),
             "Hessian calibration conflicts with campaign bindings")
     return fit, calibration | bindings
 

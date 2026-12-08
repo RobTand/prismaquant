@@ -1087,6 +1087,12 @@ def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forwar
         fit = torch.randint(0, 64, (5, 11))
     stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
     assert stage._replay_layers(model) is not None, "the registered grouped block replays layer by layer"
+    from transformers.integrations import moe
+    moe.ALL_EXPERTS_FUNCTIONS[grouped_experts.IMPLEMENTATION] = moe.grouped_mm_experts_forward
+    try:  # a grouped stack replays only through the registered block, never a stock callable under its name
+        assert stage._replay_layers(model) is None
+    finally:
+        moe.ALL_EXPERTS_FUNCTIONS[grouped_experts.IMPLEMENTATION] = grouped_experts._experts_forward
     charged = {}
 
     def grams(batch):

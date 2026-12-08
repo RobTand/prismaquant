@@ -38,8 +38,8 @@ def _grouped_kernel(a, b, c, tile_group, tile_row, tile_end, gather, scale, N,
     row0 = tl.load(tile_row + t).to(tl.int64)
     row_end = tl.load(tile_end + t)
     rows = row0 + tl.arange(0, BM)
-    cols = tl.program_id(1) * BN + tl.arange(0, BN)
-    ks = tl.arange(0, BK)
+    cols = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
+    ks = tl.arange(0, BK).to(tl.int64)
     row_ok = rows < row_end
     col_ok = cols < N
     acc = tl.zeros((BM, BN), dtype=tl.float32)
