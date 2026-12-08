@@ -9061,6 +9061,10 @@ pq_py_library(
     srcs = [
         "prismaquant/pact_campaign.py",
     ],
+    data = [
+        "prismaquant/__init__.py",
+        "prismaquant/pact_campaign.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/campaign_container_spec",
@@ -9484,6 +9488,7 @@ pq_py_library(
     ],
     data = [
         "prismaquant/pact_campaign_jobs.py",
+        "tools/pact_host_stage.py",
     ],
     deps = [
         ":prismaquant/__init__",
@@ -16885,6 +16890,20 @@ pq_py_library(
         ":prismaquant/streaming_skeleton",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "tools/pact_host_stage",
+    srcs = [
+        "tools/pact_host_stage.py",
+    ],
+    data = [
+        "prismaquant/campaign_container_spec.py",
+        "tools/pact_host_stage.py",
+    ],
+    deps = [
+        ":prismaquant/campaign_container_spec",
     ],
 )
 

@@ -223,11 +223,23 @@ def _stage_scratch(root: Path, *, vllm_rpc: bool = False, resolve_fla_config: bo
                     raise
 
 
+def _require_pinned_producer(stage):
+    """Recheck the producer tree that tools.pact_host_stage checked, and that Tessera came from it."""
+    from importlib.util import find_spec
+    from .campaign_container_spec import pinned_tessera_mount
+
+    tree = Path(pinned_tessera_mount(Path(__file__).resolve().parents[1], stage)["source"])
+    found = find_spec("tessera")
+    require(found is not None and found.origin is not None
+            and Path(found.origin).resolve() == tree / "tessera" / "__init__.py",
+            f"{stage} imported Tessera from outside its provisioned producer tree")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("wire-shard", "capture-routes", "capture-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
-                                          "export-plan", "export-arm", "body-source", "arm-view", "price", "report",
+                                          "export-plan", "export-arm", "body-source", "body-view", "arm-view", "price", "report",
                                           "solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
@@ -289,13 +301,19 @@ def main(argv=None):
             elif args.stage == "price":
                 price(spec, base, staged)
             elif args.stage == "export-arm":
+                from .pact_campaign_io import container_stage
                 from .pact_campaign_offload import export_arm
+                if not container_stage():
+                    _require_pinned_producer(args.stage)
                 _stage_attr("export_plan")(spec, base, staged)
                 export_arm(spec, base, staged)
             elif args.stage == "export-plan":
                 _stage_attr("export_plan")(spec, base, staged)
             elif args.stage == "body-source":
                 _stage_attr("body_source")(spec, base, staged)
+            elif args.stage == "body-view":
+                from .pact_campaign_offload import body_view
+                body_view(spec, base, staged)
             elif args.stage == "arm-view":
                 _stage_attr("arm_view")(spec, base, staged)
             elif args.stage == "plan":
