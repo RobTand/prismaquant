@@ -25974,13 +25974,17 @@ Tier comparisons use the formats present in the replayed menus and the verified 
 `python -m prismaquant.pact_campaign replay configs/pact/lfm-wave2c-replay.json OUT`
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
 The generated solver and measurement jobs set Flux placement to `aarch64` (sparky or sparklina).
+`export-arm` jobs set placement to `x86_64`. They run as host processes with no GPU and no container,
+through `python3 -I -B <checkout>/tools/pact_host_stage.py`. That isolated standard-library step checks the
+pinned Tessera producer tree before any process imports Tessera, then runs the stage with only the checkout and that tree on
+`PYTHONPATH` and no bytecode writes.
 PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
 The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.
 Generate container rows from a clean, detached checkout with `python3 -B -m prismaquant.pact_campaign jobs`.
 Each row declares the PACT stage and mounts the checkout read-only at `/workspace`.
 The launcher checks the stage command and its two path operands. It checks the checkout against the commit that Flux admitted.
 All capture stages use the capture image with strict FLA caching. `capture-routes` uses `PYTHONPATH=/workspace`.
-`capture-hessians`, `stage1`, `wire-shard`, and `export-arm` mount the pinned Tessera producer source read-only at `/tessera-producer`.
+`capture-hessians`, `stage1`, and `wire-shard` mount the pinned Tessera producer source read-only at `/tessera-producer`.
 The launcher checks the full tree against the provisioned manifest and verifies the contract digest. The provisioner uses the same full tree check, including bytecode files.
 It sets `PYTHONPATH=/workspace:/tessera-producer` for these jobs.
 Stage 2 and Stage 4 mount the pinned contract file read-only at `/run/prismaquant/tessera_runtime_contract.json`.
@@ -26405,7 +26409,23 @@ The physical schedule counts Tessera frames, including fixed owners. Fixed
 frames follow the same profile fusion order and rank-local legality checks.
 The deployment report adds the shared BF16 table's payload bytes separately.
 Disk offload contributes only live row buffers to GPU residency. The table stays
-outside quantizable bpp. `body-source` prepares the mixed shard once. `arm-view`
+outside quantizable bpp. `body-source` prepares the mixed shard once. `body-view`
+hard-links the files that its `mounts.json` names into one host directory and proves
+them against `shared_proof.json`. Run it once, before any host `export-arm`: each
+link changes the ctime of a source shard, and the source snapshot and digest cache
+key on ctime. Pass that directory as the arm's `body_source`. The `jobs` stage
+refuses a `body_source` whose entries are not exactly those files. In a container,
+`export-arm` requires read-only mounts and the launcher image digest. A marker file or
+`PACT_IMAGE_DIGEST` selects these container checks. On a host, the source snapshot
+fences the body from hashing to the end of the export, the body view must hold the
+pinned mounts' inodes (regular files, no symlinks), the job binds the image digest to
+the plan's serving pin, and the stage rechecks that Tessera loaded from the checked
+tree. `tessera.export_serving` runs with `-B` on that same import path. Tessera then stamps the checkout's
+digest as `export_identity.code_sha256`, not the package digest that a container
+mount gives. Tessera's digest cache records a shard only after its ctime is older
+than the cache's quiescence window (300 s). Start one arm when that window has
+passed after `body-view`; it records the digests. Arms that start after it has
+hashed the body reuse them; arms that start together each hash it. `arm-view`
 composes the body export index with the shared BF16 shard index. Its OCI file
 mounts present flat, read-only regular files to the native loader. Pin the view's
 `mounts.json` as `checkpoint_mounts` in the export or serve job. Each OCI

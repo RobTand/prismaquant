@@ -46,3 +46,35 @@ def pq_crate(crate, edition, kind, srcs, deps = [], dev_deps = [], integration =
                 # Cargo sets this for an integration test; the test starts the binary.
                 rustc_env = {"CARGO_BIN_EXE_" + crate: "$(rootpath :%s)" % binary},
             )
+
+def _rust_bins_impl(ctx):
+    files = {crate: target[DefaultInfo].files.to_list() for target, crate in ctx.attr.crates.items()}
+    for crate, outputs in files.items():
+        if len(outputs) != 1:
+            fail("%s must build exactly one artifact, not %s" % (crate, outputs))
+    manifest = ctx.actions.declare_file(ctx.label.name + ".json")
+    # Runfiles paths and the SHA-256 of each artifact; prismaquant/rust_env.py adds the env contract.
+    lines = ['printf \'{"schema":"prismaquant.rust_bins_runfiles.v1","arch":"%s","crates":{\'' % ctx.attr.arch]
+    for index, (crate, outputs) in enumerate(sorted(files.items())):
+        lines.append('printf \'%s"%s":{"path":"%s/%s","sha256":"%%s"}\' "$(sha256sum %s | cut -d" " -f1)"' % (
+            "," if index else "", crate, ctx.workspace_name, outputs[0].short_path, outputs[0].path))
+    lines.append("printf '}}\\n'")
+    ctx.actions.run_shell(
+        inputs = [outputs[0] for outputs in files.values()],
+        outputs = [manifest],
+        command = "set -eu; { %s; } > %s" % ("; ".join(lines), manifest.path),
+        mnemonic = "RustBinsManifest",
+    )
+    artifacts = [outputs[0] for outputs in files.values()]
+    runfiles = ctx.runfiles(files = [manifest] + artifacts).merge(ctx.attr.loader[DefaultInfo].default_runfiles)
+    return [DefaultInfo(files = depset([manifest]), runfiles = runfiles)]
+
+rust_bins = rule(
+    implementation = _rust_bins_impl,
+    doc = "The rust/crates artifacts and a manifest of their runfiles paths and SHA-256 digests.",
+    attrs = {
+        "crates": attr.label_keyed_string_dict(doc = "Each artifact target and its Cargo package name."),
+        "arch": attr.string(doc = "platform.machine() of the target platform."),
+        "loader": attr.label(doc = "The Python library that verifies and loads the engines."),
+    },
+)

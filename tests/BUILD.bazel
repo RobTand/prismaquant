@@ -8369,6 +8369,10 @@ pq_py_library(
     data = [
         "//:configs/pact/qwen4-35b-a3b.json",
         "//:files/prismaquant/tessera_runtime",
+        "//:prismaquant/campaign_container_spec.py",
+        "//:prismaquant/digests.py",
+        "//:prismaquant/tessera_producer_tree.py",
+        "//:tools/pact_host_stage.py",
         "test_pact_campaign.py",
     ],
     deps = [
@@ -8429,6 +8433,7 @@ pq_py_library(
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:prismaquant/tessera_serving_scope",
         "//:tools/__init__",
+        "//:tools/pact_host_stage",
         "//:tools/pact_runtime_live",
         "//:tools/pact_runtime_measure",
         "//:tools/pact_runtime_rank_frames",
@@ -19680,6 +19685,7 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
+        "//:prismaquant/io_buffers",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/pact_campaign",
@@ -35942,6 +35948,10 @@ pq_py_library(
     srcs = [
         "test_rust_env.py",
     ],
+    data = [
+        "//tools/bazel:runtime.py",
+        "test_rust_env.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/rust_env",
@@ -40353,6 +40363,7 @@ pq_py_test(
     path = "tests/test_rust_env.py",
     library = ":test_rust_env_lib",
     deps = [
+        "//:prismaquant/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -42257,6 +42268,7 @@ pq_py_test(
         "//:tools/measure_wire_rehash_readers",
         "//:tools/nvfp4_served_qdq_bench",
         "//:tools/operating_point",
+        "//:tools/pact_host_stage",
         "//:tools/pact_runtime_live",
         "//:tools/pact_runtime_measure",
         "//:tools/pact_runtime_prices",
@@ -46176,6 +46188,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 4,
     timeout = "moderate",
 )
 

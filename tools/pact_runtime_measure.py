@@ -1,5 +1,6 @@
 """Execute a single-host vLLM measurement using the campaign's deployment and calibration."""
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from random import Random
@@ -150,7 +151,27 @@ def serving_identity(plan, image):
     return identity, contract, raw
 
 
+@contextmanager
+def _vllm_apply_model_serialization():
+    """Allow vLLM V1 IPC to serialize local apply_model probe callables inside the container."""
+    key = "VLLM_ALLOW_INSECURE_SERIALIZATION"
+    previous = os.environ.get(key)
+    os.environ[key] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
 def measure_arm(stage, spec, base, output):
+    with _vllm_apply_model_serialization():
+        return _measure_arm(stage, spec, base, output)
+
+
+def _measure_arm(stage, spec, base, output):
     require_spark_host()
     plan = read_pin(base, spec["plan_inputs"])
     measured_environment(plan, spec, "serving")
@@ -213,8 +234,10 @@ def measure_arm(stage, spec, base, output):
         quantization = config.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),
                 "export changed the source configuration")
-        modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"])
-        validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
+        modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"], contract=contract)
+        validate_serving_targets(
+            quantization, manifest["modules"], architectures=config.get("architectures"), contract=contract,
+        )
         if stage == "stage2":
             from prismaquant.pact_campaign_jobs import stage2_placement
 

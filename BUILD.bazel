@@ -5424,6 +5424,10 @@ pq_py_library(
     srcs = [
         "prismaquant/rust_env.py",
     ],
+    data = [
+        "prismaquant/rust_bins_manifests.json",
+        "prismaquant/rust_env.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
@@ -9071,6 +9075,10 @@ pq_py_library(
     srcs = [
         "prismaquant/pact_campaign.py",
     ],
+    data = [
+        "prismaquant/__init__.py",
+        "prismaquant/pact_campaign.py",
+    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/campaign_container_spec",
@@ -9494,6 +9502,7 @@ pq_py_library(
     ],
     data = [
         "prismaquant/pact_campaign_jobs.py",
+        "tools/pact_host_stage.py",
     ],
     deps = [
         ":prismaquant/__init__",
@@ -16899,6 +16908,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "tools/pact_host_stage",
+    srcs = [
+        "tools/pact_host_stage.py",
+    ],
+    data = [
+        "prismaquant/campaign_container_spec.py",
+        "tools/pact_host_stage.py",
+    ],
+    deps = [
+        ":prismaquant/campaign_container_spec",
+    ],
+)
+
+pq_py_library(
     name = "archive/entmoot_2026-05-03/source/prismaquant/entmoot_collector",
     srcs = [
         "archive/entmoot_2026-05-03/source/prismaquant/entmoot_collector.py",
@@ -17475,6 +17498,10 @@ pq_py_library(
     name = "prismaquant/catalog_rs",
     srcs = [
         "prismaquant/catalog_rs.py",
+    ],
+    data = [
+        "prismaquant/catalog_rs.py",
+        "prismaquant/rust_bins_manifests.json",
     ],
     deps = [
         ":prismaquant/__init__",
@@ -19244,6 +19271,10 @@ pq_py_library(
     name = "prismaquant/io_buffers",
     srcs = [
         "prismaquant/io_buffers.py",
+    ],
+    data = [
+        "prismaquant/io_buffers.py",
+        "prismaquant/rust_bins_manifests.json",
     ],
     deps = [
         ":prismaquant/__init__",

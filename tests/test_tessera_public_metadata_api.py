@@ -213,7 +213,7 @@ def test_package_keeps_the_serving_runtime_outside_the_dependency_boundary():
     loader_imports = {
         "prismaquant.pact_checkpoint_files.verified_module_tensors":
             ("tessera.serving.scheme", ("validate_tessera_scheme",)),
-        "prismaquant.pact_campaign_roles.validate_serving_targets":
+        "prismaquant.pact_campaign_roles._serving_contract_mapper":
             ("tessera.serving.contract", ("construction_entry", "vllm_module_name")),
     }
     violations = []

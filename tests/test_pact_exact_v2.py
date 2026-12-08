@@ -42,8 +42,8 @@ def plan(*blocks, edges=None, weights=(Fraction(1),), fixed=(), prices=None, che
                                resident, placement or PlacementRule((0,) * len(resident)), weights, "fixture")
 
 
-def solve(bound, caps=WIDE, goal="optimum", limits=LIMITS, baseline=None):
-    return solve_pact_v2(PactV2Problem(bound, caps, 1, 1), goal=goal, limits=limits, baseline=baseline)
+def solve(bound, caps=WIDE, goal="optimum", limits=LIMITS, baseline=None, backend=None):
+    return solve_pact_v2(PactV2Problem(bound, caps, 1, 1), goal=goal, limits=limits, baseline=baseline, backend=backend)
 
 
 def literal(bound, chosen):
@@ -223,8 +223,8 @@ def test_only_optimum_indexes_shared_families_once_at_last_use(monkeypatch):
     monkeypatch.setattr(_Bounds.first_use_suffix, "func", record_index)
     for goal in ("frontier", "optimum"):
         if goal == "frontier":
-            assert solve(bound, goal=goal, limits=Limits(max_transitions=1)).status == "search_limit"
-        winner, = solve(bound, goal=goal).points
+            assert solve(bound, goal=goal, limits=Limits(max_transitions=1), backend="python").status == "search_limit"
+        winner, = solve(bound, goal=goal, backend="python").points
         assert (winner.assignment, winner.totals.vector) == (expected, (0, 100, 0, 200, 200))
         if goal == "frontier":
             assert built == []

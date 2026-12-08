@@ -1,0 +1,236 @@
+{
+  "architectures": {
+    "aarch64": {
+      "arch": "aarch64",
+      "commit": "31e4e516b4f7225d9a4c24041514ff3fb8d7f8b3",
+      "crates": {
+        "pact-solve-rs": {
+          "artifact": "pact-solve-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/pact-solve-rs",
+          "path_env": "PACT_SOLVE_RS",
+          "sha256": "3144c05f0c7c046898412b5679cceeb78bb41def4ff95926c20f1162b655b7a0",
+          "sha256_env": "PACT_SOLVE_RS_SHA256"
+        },
+        "pq-alloc-candidates-rs": {
+          "artifact": "pq-alloc-candidates-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/pq-alloc-candidates-rs",
+          "path_env": "PQ_ALLOC_CANDIDATES_RS",
+          "sha256": "e0dbd34d9ddc0649a036245eb7777d24cb35ea5b6bf69a79d28e54f3ad506ca5",
+          "sha256_env": "PQ_ALLOC_CANDIDATES_RS_SHA256"
+        },
+        "pq-allocator-core-rs": {
+          "artifact": "libpq_allocator_core_rs.so",
+          "kind": "cdylib",
+          "mode_env": "PQ_ALLOCATOR_CORE_ENGINE",
+          "mode_value": "rust",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/libpq_allocator_core_rs.so",
+          "path_env": "PQ_ALLOCATOR_CORE_RS_LIB",
+          "sha256": "0867793156468110f807f04f3873c7eb3ec3c00417b27dbafbd0287270174763",
+          "sha256_env": "PQ_ALLOCATOR_CORE_RS_SHA256"
+        },
+        "pq-anchored-cost-rs": {
+          "artifact": "libpq_anchored_cost_rs.so",
+          "kind": "cdylib",
+          "mode_env": "PQ_ANCHORED_COST_ENGINE",
+          "mode_value": "rust",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/libpq_anchored_cost_rs.so",
+          "path_env": "PQ_ANCHORED_COST_RS_LIB",
+          "sha256": "6062ce51325eddeda1d1c3b34e8533b87152b301c337800369b949c79c69f902",
+          "sha256_env": "PQ_ANCHORED_COST_RS_SHA256"
+        },
+        "pq-catalog-rs": {
+          "artifact": "libpq_catalog_rs.so",
+          "kind": "cdylib",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/libpq_catalog_rs.so",
+          "path_env": "PQ_CATALOG_RS",
+          "sha256": "6b26d2ea53dd1ac2bfaaa03654447daef6cbd495571fd889374639dcca42e2ba",
+          "sha256_env": "PQ_CATALOG_RS_SHA256"
+        },
+        "pq-frontier-trace-rs": {
+          "artifact": "pq-frontier-trace-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/pq-frontier-trace-rs",
+          "path_env": "PQ_FRONTIER_TRACE_RS",
+          "sha256": "7f64e13af4c0b36d2df48b2f49bd8f7e2a7122180d1260c12a1f6df5b0c7af2c",
+          "sha256_env": "PQ_FRONTIER_TRACE_RS_SHA256"
+        },
+        "pq-graph-rs": {
+          "artifact": "pq-graph-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/pq-graph-rs",
+          "path_env": "PQ_GRAPH_RS_BIN",
+          "sha256": "b88ea0554314860416eea539faf7791affe3b15cf87b078bb3625b2e0764cdad"
+        },
+        "pq-joint-quanta-rs": {
+          "artifact": "libpq_joint_quanta_rs.so",
+          "kind": "cdylib",
+          "mode_env": "PQ_JOINT_QUANTA_RS_MODE",
+          "mode_value": "rust",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/libpq_joint_quanta_rs.so",
+          "path_env": "PQ_JOINT_QUANTA_RS",
+          "sha256": "24692b1756969ac0e1931ddebd54969031a0147145c68c08736b4f28adffb626",
+          "sha256_env": "PQ_JOINT_QUANTA_RS_SHA256"
+        },
+        "pq-measured-prices-rs": {
+          "artifact": "pq-measured-prices-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/pq-measured-prices-rs",
+          "path_env": "PRISMAQUANT_MEASURED_PRICES_RS",
+          "sha256": "39dff2a2c39bbc07d4b35392df3f3fe1c9a500f720f615db6733e8140e00a77c",
+          "sha256_env": "PRISMAQUANT_MEASURED_PRICES_RS_SHA256"
+        },
+        "pq-rate-surface-rs": {
+          "artifact": "pq-rate-surface-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/pq-rate-surface-rs",
+          "path_env": "PQ_RATE_SURFACE_RS",
+          "sha256": "e7d5d53e378aeb32a2e48a7372670f6dc15ad269eb921c5ce886831ce30aeee0",
+          "sha256_env": "PQ_RATE_SURFACE_RS_SHA256"
+        },
+        "pq-resource-report-rs": {
+          "artifact": "pq-resource-report-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/pq-resource-report-rs",
+          "path_env": "PQ_RESOURCE_REPORT_RS",
+          "sha256": "a18a81e0c35d0f440ca73e685fc736246107fc2886217718e6c916028696c991",
+          "sha256_env": "PQ_RESOURCE_REPORT_RS_SHA256"
+        },
+        "pq-shipcard-rs": {
+          "artifact": "pq-shipcard-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/pq-shipcard-rs",
+          "path_env": "PQ_SHIPCARD_RS",
+          "sha256": "5ce2b1a814c5e7716495308c1d54e7ade9c374a54c2f66fed812f4ae690a1c21",
+          "sha256_env": "PQ_SHIPCARD_RS_SHA256"
+        },
+        "pq-tessera-allocator-rs": {
+          "artifact": "pq-tessera-allocator-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/aarch64/31e4e516b/pq-tessera-allocator-rs",
+          "path_env": "PQ_TESSERA_ALLOCATOR_RS",
+          "sha256": "590086d4b5697982f5327202156b9137b60d3a1b70c88c30456e205fe5d9c775"
+        }
+      },
+      "schema": "prismaquant.rust_bins_manifest.v1"
+    },
+    "x86_64": {
+      "arch": "x86_64",
+      "commit": "31e4e516b4f7225d9a4c24041514ff3fb8d7f8b3",
+      "crates": {
+        "pact-solve-rs": {
+          "artifact": "pact-solve-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/pact-solve-rs",
+          "path_env": "PACT_SOLVE_RS",
+          "sha256": "67653a5bc3662a8d35a4d830334b3cacfdaab05252d7b8e6ba8e0231e4d8b0af",
+          "sha256_env": "PACT_SOLVE_RS_SHA256"
+        },
+        "pq-alloc-candidates-rs": {
+          "artifact": "pq-alloc-candidates-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/pq-alloc-candidates-rs",
+          "path_env": "PQ_ALLOC_CANDIDATES_RS",
+          "sha256": "3777e420da26967549fa042f57d5ef209f50206c6e8ecd3fb8cf29ee075cc38f",
+          "sha256_env": "PQ_ALLOC_CANDIDATES_RS_SHA256"
+        },
+        "pq-allocator-core-rs": {
+          "artifact": "libpq_allocator_core_rs.so",
+          "kind": "cdylib",
+          "mode_env": "PQ_ALLOCATOR_CORE_ENGINE",
+          "mode_value": "rust",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/libpq_allocator_core_rs.so",
+          "path_env": "PQ_ALLOCATOR_CORE_RS_LIB",
+          "sha256": "03538e9434bde42be781bbe47837bec8a25f4556c0309d8e5c1379631d10c3da",
+          "sha256_env": "PQ_ALLOCATOR_CORE_RS_SHA256"
+        },
+        "pq-anchored-cost-rs": {
+          "artifact": "libpq_anchored_cost_rs.so",
+          "kind": "cdylib",
+          "mode_env": "PQ_ANCHORED_COST_ENGINE",
+          "mode_value": "rust",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/libpq_anchored_cost_rs.so",
+          "path_env": "PQ_ANCHORED_COST_RS_LIB",
+          "sha256": "f51829fc298e69cc0d8d81ea6eccec0ed125e343c5872ef35fde623bcb24ba22",
+          "sha256_env": "PQ_ANCHORED_COST_RS_SHA256"
+        },
+        "pq-catalog-rs": {
+          "artifact": "libpq_catalog_rs.so",
+          "kind": "cdylib",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/libpq_catalog_rs.so",
+          "path_env": "PQ_CATALOG_RS",
+          "sha256": "4e91161701be12e9a925b4715b12a069efcf69c16c299a9f9683e3d3d8bc04a1",
+          "sha256_env": "PQ_CATALOG_RS_SHA256"
+        },
+        "pq-frontier-trace-rs": {
+          "artifact": "pq-frontier-trace-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/pq-frontier-trace-rs",
+          "path_env": "PQ_FRONTIER_TRACE_RS",
+          "sha256": "392751f66997a2c633ed6a163eb2a3a247b5ea8f218f4e2917cb787983d2e178",
+          "sha256_env": "PQ_FRONTIER_TRACE_RS_SHA256"
+        },
+        "pq-graph-rs": {
+          "artifact": "pq-graph-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/pq-graph-rs",
+          "path_env": "PQ_GRAPH_RS_BIN",
+          "sha256": "ce632c62e9e117b030a52a567db4aaea25b72ab83c3d36854225273b8c219234"
+        },
+        "pq-joint-quanta-rs": {
+          "artifact": "libpq_joint_quanta_rs.so",
+          "kind": "cdylib",
+          "mode_env": "PQ_JOINT_QUANTA_RS_MODE",
+          "mode_value": "rust",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/libpq_joint_quanta_rs.so",
+          "path_env": "PQ_JOINT_QUANTA_RS",
+          "sha256": "50e61b139962be80a8193fd052a789e4e403a9535642e1380e7ff0469c6a6ac5",
+          "sha256_env": "PQ_JOINT_QUANTA_RS_SHA256"
+        },
+        "pq-measured-prices-rs": {
+          "artifact": "pq-measured-prices-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/pq-measured-prices-rs",
+          "path_env": "PRISMAQUANT_MEASURED_PRICES_RS",
+          "sha256": "3c9734da39ee7b43c920d32297f49e3d1db28098196806b99ed8b352d9ed0f69",
+          "sha256_env": "PRISMAQUANT_MEASURED_PRICES_RS_SHA256"
+        },
+        "pq-rate-surface-rs": {
+          "artifact": "pq-rate-surface-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/pq-rate-surface-rs",
+          "path_env": "PQ_RATE_SURFACE_RS",
+          "sha256": "6415e87d3b797d441aabffa799aeaf5f51eb225d3a3f6b518e12a9a39ddb975f",
+          "sha256_env": "PQ_RATE_SURFACE_RS_SHA256"
+        },
+        "pq-resource-report-rs": {
+          "artifact": "pq-resource-report-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/pq-resource-report-rs",
+          "path_env": "PQ_RESOURCE_REPORT_RS",
+          "sha256": "86ce00240d437ce45a6daccd3f78dff7a5bde1f422493501e7e5b892d8e63977",
+          "sha256_env": "PQ_RESOURCE_REPORT_RS_SHA256"
+        },
+        "pq-shipcard-rs": {
+          "artifact": "pq-shipcard-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/pq-shipcard-rs",
+          "path_env": "PQ_SHIPCARD_RS",
+          "sha256": "faa286a69043e2a1222f5ad545ea690bb870ce1b4e85153c885d7c5b3cb106f3",
+          "sha256_env": "PQ_SHIPCARD_RS_SHA256"
+        },
+        "pq-tessera-allocator-rs": {
+          "artifact": "pq-tessera-allocator-rs",
+          "kind": "bin",
+          "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/pq-tessera-allocator-rs",
+          "path_env": "PQ_TESSERA_ALLOCATOR_RS",
+          "sha256": "13477c1ef88632728deab949df268502b9092901be842d496b987b5e30faa323"
+        }
+      },
+      "schema": "prismaquant.rust_bins_manifest.v1"
+    }
+  },
+  "commit": "31e4e516b4f7225d9a4c24041514ff3fb8d7f8b3",
+  "schema": "prismaquant.rust_bins_manifests.v1"
+}
