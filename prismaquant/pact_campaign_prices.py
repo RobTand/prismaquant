@@ -181,6 +181,18 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
                 and set(modules) == set(order) | pinned.keys(), f"manifest or census differs for {arm}")
+        if not historical:
+            trials_key = f"trials/{arm}" + (f"/rank-{rank}" if degree > 1 else "")
+            require(trials_key in ev, f"missing Stage 2 trials evidence for {arm}")
+            protocol_trials = protocol.get("arms", {}).get(arm, {}).get("trials")
+            require(isinstance(protocol_trials, list) and rank < len(protocol_trials)
+                    and protocol_trials[rank].get("sha256") == ev[trials_key].sha256,
+                    f"Stage 2 trials evidence differs from sealed protocol for {arm}")
+            trials_doc = evidence(trials_key)
+            require(trials_doc.get("census_sha256") == ev[census_key].sha256
+                    and trials_doc.get("rows")
+                    and all(row.get("order") == order for row in trials_doc["rows"]),
+                    f"measured trace order differs from Stage 2 trials for {arm}")
         if degree > 1:
             producer = evidence(f"export/{arm}")
             frames = producer["rank_frames"][rank]
@@ -321,6 +333,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     if planned:
         ordered = tuple(planned_blocks[module] for module in order)
         require(all(tuple(b.members) == members[b.module] for b in ordered), "producer role order differs from plan")
+        require(all(b.group_name and "->" not in b.group_name for b in ordered),
+                "invalid topology group_name containing edge delimiter")
         expected_edges = tuple(
             EdgeTopology(f"{left.group_name}->{right.group_name}", i, i + 1)
             for i, (left, right) in enumerate(zip(ordered, ordered[1:]))

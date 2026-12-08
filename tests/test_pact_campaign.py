@@ -5769,10 +5769,10 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put):
         decode_once="0", contract_sha256=snapshot.sha256, image_digest=QWEN4_IMAGE.split("@")[1],
     )
 
-    def build_inputs(tag, *, bad_group=False, hetero_rows=False):
+    def build_inputs(tag, *, bad_group=None, hetero_rows=False):
         blocks = [
             dict(layer_index=layer, input_alias=f"in{mi}", module=mod, members=[mod],
-                 operator_suffix=mod, group_name=("" if bad_group and mod == order[0] else grp),
+                 operator_suffix=mod, group_name=(bad_group if bad_group is not None and mod == order[0] else grp),
                  candidate_formats=[[f, f] for f in fmts])
             for mi, (mod, layer, grp) in enumerate(modules)
         ]
@@ -5834,14 +5834,31 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put):
             ))
             # L0 qkv->out = 0.40ms, L1 qkv->out = 0.80ms => pooled qkv->out = 0.60ms (x2 = 1.20ms).
             # L0.out->L1.qkv = 0.30ms (x1). Whole residual above sum(iso)+1.50ms = 0.25ms.
+            # Symmetric zero-mean rep jitter + non-zero A/A half-diff genuinely exercise CI & A/A bands.
             iso = {m: 2.0 + idx for m in order}
             left_t = {order[0]: 2.0, order[1]: 2.0, order[2]: 2.0}
             right_t = {order[1]: 2.0, order[2]: 2.0, order[3]: 2.0}
-            joined_t = {order[1]: 4.40, order[2]: 4.30, order[3]: 4.80}
-            draw = dict(isolated=iso, left=left_t, right=right_t, joined=joined_t, whole=sum(iso.values()) + 1.75)
+            rep_jitter = (-0.014, -0.010, -0.006, -0.002, 0.002, 0.006, 0.010, 0.014)
+            aa_half = 0.0005
+            trial_rows = []
+            for r, dj in enumerate(rep_jitter):
+                sign = 1.0 if r % 2 == 0 else -1.0
+                draw_a = dict(
+                    isolated=iso, left=left_t, right=right_t,
+                    joined={order[1]: 4.40 + dj - sign * aa_half, order[2]: 4.30 + dj - sign * aa_half,
+                            order[3]: 4.80 + dj - sign * aa_half},
+                    whole=sum(iso.values()) + 1.75 + 3.5 * dj - sign * aa_half,
+                )
+                draw_b = dict(
+                    isolated=iso, left=left_t, right=right_t,
+                    joined={order[1]: 4.40 + dj + sign * aa_half, order[2]: 4.30 + dj + sign * aa_half,
+                            order[3]: 4.80 + dj + sign * aa_half},
+                    whole=sum(iso.values()) + 1.75 + 3.5 * dj + sign * aa_half,
+                )
+                trial_rows.append(dict(phase="prefill", rep=r, order=order, A=draw_a, B=draw_b))
             trials = put(f"trials-{tag}-{arm}", dict(
                 census_sha256=census["sha256"], prime_cycles=2000, measurement=protocol_meta,
-                rows=[dict(phase="prefill", rep=r, order=order, A=draw, B=draw) for r in range(8)],
+                rows=trial_rows,
             ))
             arms[arm] = dict(census=[census], trials=[trials], manifest=manifest)
         return topo, plan, dict(
@@ -5863,6 +5880,10 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put):
     by_edge = {r["edge"]: r["price"]["admitted_ticks"] for r in receipt["boundary_rows"]}
     assert by_edge == {"qkv->out": 600_000, "out->qkv": 300_000}
     assert [r["price"]["admitted_ticks"] for r in receipt["checkpoint_rows"]] == [250_000]
+    for row in (*receipt["boundary_rows"], *receipt["checkpoint_rows"]):
+        price = row["price"]
+        lo, hi = price["interval_ticks"]
+        assert lo < price["estimate_ticks"] < hi and price["aa_band_ticks"] > 0
 
     catalog = put("catalog.json", {"catalog": {
         fmt: {m: dict(blob_sha256="a" * 64, source_wire_sha256="b" * 64) for m in order} for fmt in fmts
@@ -5894,20 +5915,38 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put):
     lo_point, = [p for p in solved["points"] if set(p["assignment"].values()) == {fmt_lo}]
     assert lo_point["workload_ticks"] == 9_750_000
 
-    # 2. Fail-closed refusals: missing group_name, heterogeneous geometry, stale layer-unique trace edge IDs.
-    with pytest.raises(ValueError, match="missing topology group_name"):
-        assemble_stage2(build_inputs("nogrp", bad_group=True)[2], tmp_path, tmp_path / "stage2-nogrp")
+    # 2. Fail-closed refusals: missing or delimiter-bearing group_name, heterogeneous geometry,
+    #    stale layer-unique trace edge IDs, and same-group swapped physical module order.
+    with pytest.raises(ValueError, match="invalid or missing topology group_name"):
+        assemble_stage2(build_inputs("nogrp", bad_group="")[2], tmp_path, tmp_path / "stage2-nogrp")
+    with pytest.raises(ValueError, match="invalid or missing topology group_name"):
+        assemble_stage2(build_inputs("delim", bad_group="qkv->bad")[2], tmp_path, tmp_path / "stage2-delim")
     with pytest.raises(ValueError, match="heterogeneous operator geometry"):
         assemble_stage2(build_inputs("hetero", hetero_rows=True)[2], tmp_path, tmp_path / "stage2-hetero")
-    stale_out = tmp_path / "stage2-stale"
-    shutil.copytree(out, stale_out)
-    stale_trace = codec.encoded({"edges": [[f"{a}->{b}", a, b] for a, b in zip(order, order[1:])]})
-    (stale_out / "trace.json").write_bytes(stale_trace)
-    stale_receipt = campaign_json((stale_out / "commingling_penalties.json").read_bytes())
-    stale_receipt["evidence"]["trace"]["sha256"] = file_sha256hex(stale_out / "trace.json")
-    stale_receipt["evidence"]["trace"]["byte_count"] = len(stale_trace)
-    (stale_out / "commingling_penalties.json").write_bytes(codec.encoded(stale_receipt))
+
+    def re_pin_trace(label, trace_edges):
+        copy_dir = tmp_path / f"stage2-{label}"
+        shutil.copytree(out, copy_dir)
+        raw_trace = codec.encoded({"edges": trace_edges})
+        (copy_dir / "trace.json").write_bytes(raw_trace)
+        repinned = campaign_json((copy_dir / "commingling_penalties.json").read_bytes())
+        repinned["evidence"]["trace"]["sha256"] = file_sha256hex(copy_dir / "trace.json")
+        repinned["evidence"]["trace"]["byte_count"] = len(raw_trace)
+        (copy_dir / "commingling_penalties.json").write_bytes(codec.encoded(repinned))
+        return copy_dir
+
+    stale_out = re_pin_trace("stale", [[f"{a}->{b}", a, b] for a, b in zip(order, order[1:])])
     with pytest.raises(ValueError, match="measured trace edge classes differ from planned topology"):
         assemble_prices(price_spec | {"receipt": file_pin(stale_out / "commingling_penalties.json")},
                         tmp_path, tmp_path / "prices-stale",
+                        lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)
+    swapped = [order[0], order[3], order[2], order[1]]  # swap L0.out <-> L1.out preserving edge classes
+    swapped_out = re_pin_trace("swapped", [
+        ["qkv->out", swapped[0], swapped[1]],
+        ["out->qkv", swapped[1], swapped[2]],
+        ["qkv->out", swapped[2], swapped[3]],
+    ])
+    with pytest.raises(ValueError, match="measured trace order differs from Stage 2 trials"):
+        assemble_prices(price_spec | {"receipt": file_pin(swapped_out / "commingling_penalties.json")},
+                        tmp_path, tmp_path / "prices-swapped",
                         lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)

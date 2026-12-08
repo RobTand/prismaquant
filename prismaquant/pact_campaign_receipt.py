@@ -17,12 +17,15 @@ from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
 
 
+def _require_group_name(block, module):
+    group = block.get("group_name")
+    require(isinstance(group, str) and group and "->" not in group,
+            f"invalid or missing topology group_name for {module}")
+    return group
+
+
 def structural_edge_id(blocks, left, right):
-    left_group = blocks[left].get("group_name")
-    right_group = blocks[right].get("group_name")
-    require(isinstance(left_group, str) and left_group and isinstance(right_group, str) and right_group,
-            f"missing topology group_name for edge {left}->{right}")
-    return f"{left_group}->{right_group}"
+    return f"{_require_group_name(blocks[left], left)}->{_require_group_name(blocks[right], right)}"
 
 
 def pool_boundary_observations(cases):
@@ -303,8 +306,7 @@ def assemble_stage2(spec, base, output):
             by_name = {op["modules"][0]:op for op in census["operators"].values()}
             for name, op in by_name.items():
                 if name in blocks:
-                    group = blocks[name].get("group_name")
-                    require(isinstance(group, str) and group, f"missing topology group_name for {name}")
+                    group = _require_group_name(blocks[name], name)
                     geom = (op["structure"], tuple(op["role_rows"]), op["columns"])
                     require(group_geometry.setdefault((r, group), geom) == geom,
                             f"topology group_name {group!r} pools heterogeneous operator geometry at {name}")
