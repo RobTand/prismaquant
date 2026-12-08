@@ -35,6 +35,10 @@ container_memory_budget_gb = _spec_contract["container_memory_budget_gb"]
 validate_container = _spec_contract["validate_container"]
 PACT_KERNEL_CACHE_TARGET = _spec_contract["PACT_KERNEL_CACHE_TARGET"]
 PACT_KERNEL_CACHE_ENV = _spec_contract["PACT_KERNEL_CACHE_ENV"]
+TESSERA_LOAD_BUILT_TARGET = _spec_contract["TESSERA_LOAD_BUILT_TARGET"]
+TESSERA_LOAD_BUILT_ENV = _spec_contract["TESSERA_LOAD_BUILT_ENV"]
+NATIVE_LIBRARY_RECORD_ENV = _spec_contract["NATIVE_LIBRARY_RECORD_ENV"]
+NATIVE_LIBRARY_RECORD_SUBDIR = _spec_contract["NATIVE_LIBRARY_RECORD_SUBDIR"]
 
 from tools.tessera_campaign_namespace import (
     establish_namespace_temporaries, namespace_adapter_request,
@@ -692,6 +696,8 @@ def _prepare_pact_kernel_cache(spec: dict, command: list[str]) -> Path | None:
         os.chmod(root, 0o700)
         for _key, subdir in PACT_KERNEL_CACHE_ENV:
             (root / subdir).mkdir(parents=True, exist_ok=True)
+        if spec.get("tessera_built") is not None:
+            (root / NATIVE_LIBRARY_RECORD_SUBDIR).mkdir(parents=True, exist_ok=True)
     except BaseException:
         shutil.rmtree(root, ignore_errors=True)
         raise
@@ -755,11 +761,22 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     pact_cache_env = {}
     if stage:
         _spec_contract["validate_pact_mounts"](spec, stage, mounts, Path(cwd))
+        if spec.get("tessera_built") is not None:
+            if pact_kernel_cache_dir is None:
+                raise RuntimeError(
+                    f"{TESSERA_LOAD_BUILT_ENV} requires a writable PACT kernel cache for {NATIVE_LIBRARY_RECORD_ENV}"
+                )
+            if _spec_contract["mount_paths_overlap"](
+                Path(pact_kernel_cache_dir).resolve(), Path(spec["tessera_built"]["path"]).resolve()
+            ):
+                raise RuntimeError(f"{NATIVE_LIBRARY_RECORD_ENV} must lie outside the built extension bank")
         if pact_kernel_cache_dir is not None:
             mounts = [*mounts, dict(source=str(pact_kernel_cache_dir),
                                     target=str(PACT_KERNEL_CACHE_TARGET), readonly=False)]
             pact_cache_env = {key: str(PACT_KERNEL_CACHE_TARGET / subdir)
                               for key, subdir in PACT_KERNEL_CACHE_ENV}
+            if spec.get("tessera_built") is not None:
+                pact_cache_env[NATIVE_LIBRARY_RECORD_ENV] = str(PACT_KERNEL_CACHE_TARGET / NATIVE_LIBRARY_RECORD_SUBDIR)
             if stage == "stage1":
                 pact_cache_env.update(TMPDIR=str(PACT_KERNEL_CACHE_TARGET), PYTHONDONTWRITEBYTECODE="1")
                 command = [command[0], "-B", *command[1:]]

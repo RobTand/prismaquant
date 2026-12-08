@@ -737,3 +737,65 @@ def test_cotangent_scratch_preserves_sealed_local_path_identity(mode):
         with pytest.raises(RuntimeError, match="cotangent scratch"):
             runner.podman_command(declared, ["python3"], cwd="/worker/snapshot",
                 admission=ADMISSION, cidfile=CIDFILE, image_id="sha256:resolved", environ=env)
+
+
+def test_tessera_load_built_launcher_boundaries_and_builder_masking(tmp_path, monkeypatch):
+    from prismaquant import campaign_container_spec as contract
+    from tools import build_tessera_extension_bank as bank_builder
+
+    runner = importlib.import_module("tools.tessera_campaign_container")
+    assert runner.TESSERA_LOAD_BUILT_ENV == contract.TESSERA_LOAD_BUILT_ENV == "TESSERA_LOAD_BUILT"
+    assert runner.NATIVE_LIBRARY_RECORD_ENV == contract.NATIVE_LIBRARY_RECORD_ENV == "NATIVE_LIBRARY_RECORD_DIR"
+    assert runner.TESSERA_LOAD_BUILT_TARGET == contract.TESSERA_LOAD_BUILT_TARGET
+
+    forged = spec()
+    forged["env"][runner.NATIVE_LIBRARY_RECORD_ENV] = "/tmp/records"
+    with pytest.raises(RuntimeError, match="supplied by the launcher"):
+        runner.validate_container(forged)
+
+    bad_env = spec()
+    bad_env["env"][runner.TESSERA_LOAD_BUILT_ENV] = str(runner.TESSERA_LOAD_BUILT_TARGET)
+    with pytest.raises(RuntimeError, match="pinned tessera_built bank"):
+        runner.validate_container(bad_env)
+
+    bad_stage = spec() | {"pact_stage": "stage1", "tessera_built": {"path": "/bank", "build_json_sha256": "a" * 64}}
+    with pytest.raises(RuntimeError, match="serving stages"):
+        runner.validate_container(bad_stage)
+
+    missing_env = spec() | {"pact_stage": "stage2", "tessera_built": {"path": "/bank", "build_json_sha256": "a" * 64}}
+    with pytest.raises(RuntimeError, match=runner.TESSERA_LOAD_BUILT_ENV):
+        runner.validate_container(missing_env)
+
+    # _prepare_pact_kernel_cache creates native-records only when tessera_built is set.
+    monkeypatch.setattr(runner, "_select_pact_local_cache_parent", lambda: str(tmp_path))
+    cmd = ["python3", "-m", contract.PACT_MODULE, "stage2", "/in.json", "/out.json"]
+    plain = runner._prepare_pact_kernel_cache({"pact_stage": "stage2"}, cmd)
+    assert plain is not None and not (plain / runner.NATIVE_LIBRARY_RECORD_SUBDIR).exists()
+    with_bank = runner._prepare_pact_kernel_cache(
+        {"pact_stage": "stage2", "tessera_built": {"path": "/bank", "build_json_sha256": "a" * 64}}, cmd
+    )
+    assert with_bank is not None and (with_bank / runner.NATIVE_LIBRARY_RECORD_SUBDIR).is_dir()
+
+    # Builder tmpxft_<PID> masking yields identical canonical digests for two PID-distinct builds.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    cuobjdump = fake_bin / "cuobjdump"
+    cuobjdump.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--extract-elf\" ]; then\n"
+        "  cp \"$3\" ./kern.1.sm_121.cubin\n"
+        "elif [ \"$1\" = \"--dump-sass\" ]; then\n"
+        "  cat \"$2\"\n"
+        "fi\n"
+    )
+    cuobjdump.chmod(0o755)
+    monkeypatch.setattr(bank_builder, "_find_cuobjdump", lambda: str(cuobjdump))
+    monkeypatch.setattr(bank_builder.shutil, "which", lambda _name: None)
+    so1, so2 = tmp_path / "a.so", tmp_path / "b.so"
+    so1.write_text("Function : _Z3foov_tmpxft_00001234_00000000_7\n")
+    so2.write_text("Function : _Z3foov_tmpxft_00009999_00000000_7\n")
+    assert bank_builder._canonical_code_digests(so1) == bank_builder._canonical_code_digests(so2)
+    with pytest.raises(ValueError, match="image-digest"):
+        bank_builder.build_bank(tmp_path / "out", ["tessera_routed_fused_value"], image_digest=None)
+    with pytest.raises(ValueError, match="non-empty subset"):
+        bank_builder.build_bank(tmp_path / "out", ["rogue_ext"], image_digest="sha256:" + "a" * 64)

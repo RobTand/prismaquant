@@ -5961,3 +5961,160 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put):
         assemble_prices(price_spec | {"receipt": file_pin(proto_out / "commingling_penalties.json")},
                         tmp_path, tmp_path / "prices-proto",
                         lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)
+
+
+def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaign_checkout, put):
+    from tessera.load_built import RECORD_ENV as TESSERA_RECORD_ENV
+    from tessera.serving.ext import LOAD_BUILT_ENV as TESSERA_LOAD_BUILT
+    from prismaquant.campaign_container_spec import (
+        NATIVE_LIBRARY_RECORD_ENV,
+        TESSERA_LOAD_BUILT_ENV,
+        TESSERA_LOAD_BUILT_TARGET,
+        pact_built_extensions_mount,
+        validate_pact_mounts,
+    )
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+    from tests.container_admission import ADMISSION
+    from tools.tessera_campaign_container import podman_command
+
+    assert TESSERA_LOAD_BUILT_ENV == TESSERA_LOAD_BUILT
+    assert NATIVE_LIBRARY_RECORD_ENV == TESSERA_RECORD_ENV
+
+    pin = load_tessera_serving_runtime_pin()
+    image_digest = QWEN4_IMAGE.rpartition("@")[2]
+    ext_name = "tessera_routed_fused_value"
+
+    def make_bank(name_dir: str, *, mod_name: str = ext_name, doc_override: dict | None = None,
+                  symlink_so: bool = False, symlink_manifest: bool = False):
+        bank = tmp_path / name_dir
+        mod_dir = bank / mod_name
+        mod_dir.mkdir(parents=True)
+        so_path = mod_dir / f"{mod_name}.so"
+        if symlink_so:
+            real_so = tmp_path / f"{name_dir}_real.so"
+            real_so.write_bytes(b"\x7fELF-fake-so")
+            so_path.symlink_to(real_so)
+        else:
+            so_path.write_bytes(b"\x7fELF-fake-so")
+        so_sha = file_sha256hex(so_path)
+        doc = {
+            "schema": "prismaquant.tessera_extension_bank.v1",
+            "image_digest": image_digest,
+            "contract_sha256": pin.contract_sha256,
+            "libraries": [{
+                "key": f"{mod_name}:sm_121",
+                "name": mod_name,
+                "cflags": ["-O3", "-gencode", "arch=compute_121,code=sm_121"],
+                "library_so_sha256": so_sha,
+                "library_canonical_code_sha256": "1" * 64,
+                "cubin_canonical_sha256s": ["2" * 64],
+            }],
+        }
+        if doc_override:
+            for k, v in doc_override.items():
+                if v is None:
+                    doc.pop(k, None)
+                else:
+                    doc[k] = v
+        raw = codec.encoded(doc)
+        manifest = bank / "build.json"
+        if symlink_manifest:
+            real_manifest = tmp_path / f"{name_dir}_build.json"
+            real_manifest.write_bytes(raw)
+            manifest.symlink_to(real_manifest)
+        else:
+            manifest.write_bytes(raw)
+        return bank, file_sha256hex(manifest), so_path
+
+    bank, bank_sha, so_path = make_bank("valid-bank")
+    built_pin = {"path": str(bank), "build_json_sha256": bank_sha}
+    model = tmp_path / "model"
+    config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
+    fmt = BF + "_R1024"
+    topo = put("topo", {"blocks": [{"module": "q", "members": ["q"], "candidate_formats": [[fmt, fmt]]}]})
+    plan = put("plan", dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1,
+                            stacks={}, fixed_members={}, shared_files={}, architectures=[QWEN4_ARCH],
+                            config_sha256=config["sha256"]))
+    cwd, commit = campaign_checkout
+    cache_dir = tmp_path / "pact-cache"
+    cache_dir.mkdir()
+
+    # Positive path on stage2 (via spec) and stage4 (via environment.serving).
+    for stage in ("stage2", "stage4"):
+        out = tmp_path / f"jobs-{stage}"
+        arm = {"checkpoint": str(model)}
+        if stage == "stage2":
+            arm.update(placement={"layout": "uniform"}, assignment=put(f"asgn-{stage}", {"q": fmt}))
+        job_spec = dict(stage=stage, image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement={},
+                        work_dir=str(tmp_path / f"work-{stage}"), experts_per_shard=1, arms={"arm": arm})
+        if stage == "stage2":
+            job_spec["built_extensions"] = built_pin
+        else:
+            env_plan = put(f"plan-{stage}", dict(
+                model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1,
+                stacks={}, fixed_members={}, shared_files={}, architectures=[QWEN4_ARCH],
+                config_sha256=config["sha256"],
+                environment={"capture": {"image": QWEN4_IMAGE, "packages": {}},
+                             "serving": {"image": QWEN4_IMAGE, "packages": {}, "built_extensions": built_pin}},
+            ))
+            job_spec["plan_inputs"] = env_plan
+        jobs(job_spec, tmp_path, out, out)
+        row, = campaign_json((out / "jobs.json").read_bytes())
+        launch = campaign_json(row["argv"][4].encode())
+        assert launch["tessera_built"] == built_pin
+        argv = podman_command(
+            launch, row["argv"][6:], cwd=str(cwd), image_id="sha256:" + "a" * 64,
+            admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
+            cidfile=tmp_path / f"cid-{stage}", pact_kernel_cache_dir=cache_dir,
+        )
+        assert f"type=bind,src={bank},dst={TESSERA_LOAD_BUILT_TARGET},readonly" in argv
+        assert f"{TESSERA_LOAD_BUILT_ENV}={TESSERA_LOAD_BUILT_TARGET}" in argv
+        assert f"{NATIVE_LIBRARY_RECORD_ENV}=/run/prismaquant/kernel-cache/native-records" in argv
+
+    # Missing or overlapping pact_kernel_cache_dir refuses in podman_command.
+    with pytest.raises(RuntimeError, match=NATIVE_LIBRARY_RECORD_ENV):
+        podman_command(launch, row["argv"][6:], cwd=str(cwd), image_id="sha256:" + "a" * 64,
+                       admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
+                       cidfile=tmp_path / "cid-nocache")
+    with pytest.raises(RuntimeError, match="outside the built extension bank"):
+        podman_command(launch, row["argv"][6:], cwd=str(cwd), image_id="sha256:" + "a" * 64,
+                       admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
+                       cidfile=tmp_path / "cid-overlap", pact_kernel_cache_dir=bank)
+
+    # Writable mount overlapping bank source or mount overlapping /run/prismaquant/tessera-built refuses.
+    bad_rw = launch | {"container": launch["container"] | {
+        "mounts": [*launch["container"]["mounts"], {"source": str(bank), "target": "/mnt/rw-bank", "readonly": False}]
+    }}
+    with pytest.raises(RuntimeError, match="overlaps"):
+        validate_pact_mounts(bad_rw, "stage4", bad_rw["container"]["mounts"], cwd)
+    bad_dst = launch | {"container": launch["container"] | {
+        "mounts": [*launch["container"]["mounts"], {"source": str(tmp_path), "target": f"{TESSERA_LOAD_BUILT_TARGET}/sub", "readonly": True}]
+    }}
+    with pytest.raises(RuntimeError, match="overlaps"):
+        validate_pact_mounts(bad_dst, "stage4", bad_dst["container"]["mounts"], cwd)
+
+    # Non-serving stage with built_extensions refuses.
+    with pytest.raises(ValueError, match="serving stages"):
+        jobs(dict(stage="wire-shard", image=QWEN4_IMAGE, plan_inputs=plan, topology=topo, measurement={},
+                  work_dir=str(tmp_path / "work-ws"), experts_per_shard=1, built_extensions=built_pin),
+             tmp_path, tmp_path / "jobs-ws", tmp_path / "jobs-ws")
+
+    # Fail-closed build.json and file integrity refusals.
+    kw = dict(image_digest=image_digest, contract_sha256=pin.contract_sha256, allowed_names={ext_name})
+    with pytest.raises(ValueError, match="digest differs"):
+        pact_built_extensions_mount("stage2", str(bank), "0" * 64, **kw)
+    for tag, kwargs, err in (
+        ("no-img", dict(doc_override={"image_digest": None}), "image_digest"),
+        ("wrong-img", dict(doc_override={"image_digest": "sha256:" + "f" * 64}), "image_digest differs"),
+        ("no-contract", dict(doc_override={"contract_sha256": None}), "contract_sha256"),
+        ("wrong-contract", dict(doc_override={"contract_sha256": "f" * 64}), "contract_sha256 differs"),
+        ("bad-mod", dict(mod_name="tessera_routed_fused_value_abc123"), "exact pinned bare"),
+        ("sym-so", dict(symlink_so=True), "regular non-symlink"),
+        ("sym-manifest", dict(symlink_manifest=True), "regular non-symlink"),
+    ):
+        b_dir, b_sha, _ = make_bank(f"bad-{tag}", **kwargs)
+        with pytest.raises(ValueError, match=err):
+            pact_built_extensions_mount("stage2", str(b_dir), b_sha, **kw)
+    so_path.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="sha256 does not match"):
+        pact_built_extensions_mount("stage2", str(bank), bank_sha, **kw)

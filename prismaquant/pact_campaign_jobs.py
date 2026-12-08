@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_PROTECTED_TARGETS, PACT_SERVING_STAGES
-from .campaign_container_spec import mount_paths_overlap, pact_container_environment, pact_tessera_mount
+from .campaign_container_spec import mount_paths_overlap, pact_built_extensions_mount, pact_container_environment, pact_tessera_mount
 from .campaign_container_spec import validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import DigestVerifyPool
@@ -270,6 +270,16 @@ def jobs(spec, base, output, published):
         image = spec["image"]
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
     tessera_mount = None
+    built_mount = None
+    built_extensions = spec.get("built_extensions")
+    env_built = pins["serving"].get("built_extensions") if environment is not None and serving else None
+    if built_extensions is not None and env_built is not None:
+        require(built_extensions == env_built, "job built_extensions differs from campaign environment")
+    built_extensions = built_extensions if built_extensions is not None else env_built
+    if built_extensions is not None:
+        require(serving, "built_extensions is only supported for serving stages (stage2, stage4)")
+        require(isinstance(built_extensions, dict) and set(built_extensions) == {"path", "build_json_sha256"},
+                "built_extensions must declare path and build_json_sha256 only")
     if stage != "capture-routes":
         tessera_pin = load_tessera_serving_runtime_pin()
         require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
@@ -277,6 +287,18 @@ def jobs(spec, base, output, published):
     if serving:
         contract = pinned_campaign_contract(Path(tessera_mount["source"]).read_bytes())
         serving_cell_code(qualified_image(plan, image, contract=contract))
+        if built_extensions is not None:
+            allowed_names = frozenset(
+                row["module_name_prefix"]
+                for row in contract["native_extensions"]
+                if not row["module_name_prefix"].endswith("_")
+            )
+            built_mount = pact_built_extensions_mount(
+                stage, built_extensions["path"], built_extensions["build_json_sha256"],
+                image_digest=image.rpartition("@")[2],
+                contract_sha256=tessera_pin.contract_sha256,
+                allowed_names=allowed_names,
+            )
     common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve())) for k in ("plan_inputs", "topology")}
     require(not common.keys() & spec["measurement"].keys(), "measurement overrides topology pins")
     common.update(spec["measurement"], image=image)
@@ -369,10 +391,23 @@ def jobs(spec, base, output, published):
         if tessera_mount:
             require(tessera_mount["target"] not in mounts, "campaign data overlaps the Tessera mount")
             mounts[tessera_mount["target"]] = tessera_mount
-        launch = dict(pact_stage=stage, container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
-                      env=pact_container_environment(stage, image, tiers and codec.text(tiers)))
+        if built_mount:
+            require(built_mount["target"] not in mounts, "campaign data overlaps the Tessera built extension bank")
+            mounts[built_mount["target"]] = built_mount
+        launch = dict(
+            pact_stage=stage,
+            container=dict(image=image, mounts=list(mounts.values())),
+            checkout_mount=checkout,
+            env=pact_container_environment(stage, image, tiers and codec.text(tiers),
+                                           built_extensions=built_mount is not None),
+        )
+        if built_mount:
+            launch["tessera_built"] = dict(
+                path=built_mount["source"],
+                build_json_sha256=built_extensions["build_json_sha256"],
+            )
         launch_arg = codec.text(launch)
-        if shards is not None or tiers:
+        if shards is not None or tiers or built_mount is not None:
             validate_container(launch)
             validate_pact_mounts(launch, stage, launch["container"]["mounts"], Path(checkout["source"]))
             # Linux allows 32 pages per argument, including the terminator. Use 4 KiB pages.
