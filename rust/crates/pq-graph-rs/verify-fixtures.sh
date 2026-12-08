@@ -197,16 +197,20 @@ rust, receipt, root = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
 receipt.mkdir(parents=True)
 live = Path("prismaquant/serving_profiles.py").read_text()
 table, field = "_LEGACY_RUNTIME_VALIDATORS = {\n", '"codec_formats_from"'
-assert live.count(table) == 1 and live.count(field) == 1
+load_validator = "    validator = _load_runtime_validator(path)\n"
+assert live.count(table) == 1 and live.count(field) == 1 and live.count(load_validator) == 1
 live_spec = json.dumps({"display": "pkg.display", "export_lane": {"codec_formats_from": ["pkg.codec:F"]},
                         "shape_rules": [{"formats_from": ["pkg.shape:F"]}]})
 proved = {"prismaquant/runtime_shape_validators.py", "pkg/codec.py", "pkg/shape.py"}
+unproved = {"pkg/codec.py", "pkg/shape.py", "pkg/display.py"}
 live_cases = {
     "live": (live, proved),
     "comment": (live + "# A comment changes no proof.\n", proved),
     "new legacy module": (live.replace(table, table + '    "new": "pkg.legacy:check",\n'), proved | {"pkg/legacy.py"}),
     # An unproved source imports every dotted spec value and no table module.
-    "renamed field": (live.replace(field, '"codec_formats_source"'), {"pkg/codec.py", "pkg/shape.py", "pkg/display.py"}),
+    "renamed field": (live.replace(field, '"codec_formats_source"'), unproved),
+    "rebound validator path": (live.replace(load_validator, '    path: str = "pkg.other:f"\n' + load_validator), unproved),
+    "rebound legacy table": (live + "\nfrom .other import TABLE as _LEGACY_RUNTIME_VALIDATORS\n", unproved),
     # Python imports a proved table module without the test-side filter; compare the bytes only.
     "test-side legacy module": (live.replace(table, table + '    "test": "tests.helper:check",\n'), None),
 }
