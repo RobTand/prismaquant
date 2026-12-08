@@ -397,10 +397,14 @@ def _outcome(call):
 PIN = os.environ.get("PQ_RATE_SURFACE_RS_SHA256")
 
 
+_RS_READ = rates._rs_read
+
+
 def _engine_env(monkeypatch, path):
-    """Point PQ_RATE_SURFACE_RS (and its pin, if the run has one) at ``path``; None removes both."""
+    """Point PQ_RATE_SURFACE_RS (and its pin, if the run has one) at ``path``; None selects the Python reference."""
     for name, value in (("PQ_RATE_SURFACE_RS", path), ("PQ_RATE_SURFACE_RS_SHA256", path and PIN)):
         monkeypatch.setenv(name, value) if value is not None else monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(rates, "_rs_read", _RS_READ if path is not None else lambda: None)
 
 
 def _both(monkeypatch, call):
@@ -531,7 +535,7 @@ def test_a_broken_engine_setting_fails_before_any_input_is_judged(monkeypatch, t
 def test_a_pin_without_an_engine_path_fails_instead_of_being_ignored(monkeypatch, pin):
     monkeypatch.delenv("PQ_RATE_SURFACE_RS", raising=False)
     monkeypatch.setenv("PQ_RATE_SURFACE_RS_SHA256", pin)
-    with pytest.raises(RuntimeError, match="PQ_RATE_SURFACE_RS_SHA256"):
+    with pytest.raises((RuntimeError, ValueError), match="PQ_RATE_SURFACE_RS_SHA256"):
         rates._greedy_allocate(*_GREEDY)
 
 

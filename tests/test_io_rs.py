@@ -1,8 +1,7 @@
 """pq-io-rs bridge: fail-closed configuration and byte-exact engine parity.
 
-The configuration tests always run. Each parity test runs the Python
-reference with ``io_rs.library`` patched to ``None`` and, where a library
-loads (the pinned build or the one ``PQ_IO_RS`` names), the Rust engine
+Each parity test runs the Python reference with ``io_rs.library`` patched
+to ``None``, and the Rust engine that ``rust_engines.locate_engine`` finds,
 on the same inputs, and compares bytes, digests, records and exceptions. The
 ``calls`` counters prove which engine answered.
 """
@@ -18,13 +17,12 @@ import threading
 
 import pytest
 
-from prismaquant import io_rs
+from prismaquant import io_rs, rust_engines
 from prismaquant.io_buffers import SealedBuffer, copy_extent
 from prismaquant.io_engine import read_file
 from prismaquant.pact_campaign_package import _stable_shard
 
-LIB = io_rs.library() is not None  # the pinned build, or the one PQ_IO_RS names
-ENGINES = ["python", "rust"] if LIB else ["python"]
+ENGINES = ["python", "rust"]
 GOOD_PIN = "0" * 64
 
 
@@ -56,7 +54,7 @@ def test_bad_configuration_raises_and_never_falls_back(monkeypatch, env, match):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    with pytest.raises(io_rs.IoRsError, match=match):
+    with pytest.raises((io_rs.IoRsError, rust_engines.RustEnvError), match=match):
         copy_extent(0, 1, 0, 0)
 
 
@@ -139,7 +137,6 @@ def test_stable_shard_parity_and_strict_header(engine, tmp_path, monkeypatch):
         _stable_shard(tmp_path / "short.safetensors", parts)
 
 
-@pytest.mark.skipif(not LIB, reason="the strict header check has no Python reference")
 @pytest.mark.parametrize("body, payload, match", [
     (b"[]", 0, "not an object"), (b'{"a":', 0, "not JSON"),
     (b'{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,1]}}', 1, "byte size"),
@@ -157,7 +154,6 @@ def test_strict_header_refusals(tmp_path, body, payload, match):
         io_rs.check_safetensors_header(handle.fileno())
 
 
-@pytest.mark.skipif(not LIB, reason="parallel hashing has no Python reference")
 def test_hash_files_matches_hashlib_and_reports_each_failure(tmp_path):
     paths = []
     for i in range(12):
@@ -252,34 +248,6 @@ def test_spill_ring_concurrent_submitters(engine, tmp_path):
     assert not errors and all(data[i * 8192] == i // 8 for i in range(48))
 
 
-def test_default_pin_falls_back_only_on_a_clean_absence(monkeypatch, tmp_path):
-    machine = os.uname().machine
-    monkeypatch.delenv(io_rs.LIB_ENV, raising=False)
-    monkeypatch.delenv(io_rs.SHA_ENV, raising=False)
-
-    def pinned(path):
-        monkeypatch.setattr(io_rs, "PINS", {machine: (str(path), GOOD_PIN)})
-        monkeypatch.setattr(io_rs, "_cache", {})
-        return io_rs.library()
-
-    assert pinned(tmp_path / "absent" / "lib.so") is None
-    (tmp_path / "real").mkdir()
-    (tmp_path / "real" / "lib.so").write_bytes(b"x")
-    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
-    locked = tmp_path / "locked"
-    locked.mkdir(mode=0o000)
-    try:
-        for path, match in [(tmp_path / "link" / "lib.so", "cannot open"),  # a symlinked parent
-                            (locked / "lib.so", "cannot open"),  # EACCES, not absence
-                            (tmp_path / "real" / "lib.so", "mismatch")]:  # present, wrong bytes
-            if path.parent == locked and os.geteuid() == 0:
-                continue
-            with pytest.raises(io_rs.IoRsError, match=match):
-                pinned(path)
-    finally:
-        locked.chmod(0o700)
-
-
 def test_failed_refill_leaves_no_digest(engine, tmp_path):
     (tmp_path / "full").write_bytes(_data(8192))
     (tmp_path / "short").write_bytes(_data(8191, 3))
@@ -309,7 +277,6 @@ def test_stable_shard_opens_each_source_once(engine, tmp_path, monkeypatch):
     assert opened.count(str(source)) == (1 if engine == "rust" else 20)
 
 
-@pytest.mark.skipif(not LIB, reason="the gate guards the native ring handle")
 def test_close_waits_for_native_calls_and_refuses_later_ones(tmp_path):
     fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
     ring = io_rs.SpillRing(fd, workers=2, depth=2)
@@ -341,7 +308,6 @@ def test_close_waits_for_native_calls_and_refuses_later_ones(tmp_path):
         ring.counters
 
 
-@pytest.mark.skipif(not LIB, reason="only a native ring has workers that do not cross a fork")
 def test_a_forked_child_cannot_use_an_inherited_ring(tmp_path):
     fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
     try:
@@ -359,7 +325,6 @@ def test_a_forked_child_cannot_use_an_inherited_ring(tmp_path):
         os.close(fd)
 
 
-@pytest.mark.skipif(not LIB, reason="only a native ring queues ops on caller buffers")
 def test_a_refused_wait_keeps_the_buffer_export_until_close(tmp_path):
     fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
     try:
@@ -399,7 +364,6 @@ def test_a_forked_child_is_refused_before_it_takes_the_gate(engine, tmp_path):
         os.close(fd)
 
 
-@pytest.mark.skipif(not LIB, reason="only a native ring has a handle to free")
 def test_an_interrupted_close_can_be_retried_and_frees_the_ring(tmp_path, monkeypatch):
     fd = os.open(tmp_path, os.O_RDWR | os.O_TMPFILE, 0o600)
     try:

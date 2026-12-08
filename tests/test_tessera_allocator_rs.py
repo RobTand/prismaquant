@@ -21,7 +21,10 @@ REFUSAL = json.dumps({"schema": "prismaquant.tessera_allocator_rs.error.v1", "ki
 
 @pytest.fixture(autouse=True)
 def engine_off(monkeypatch):
+    """The Python reference, unless a test names an engine in PQ_TESSERA_ALLOCATOR_RS."""
     monkeypatch.delenv(ta.TESSERA_ALLOCATOR_RS_ENV, raising=False)
+    named = ta._engine
+    monkeypatch.setattr(ta, "_engine", lambda: named() if ta.TESSERA_ALLOCATOR_RS_ENV in os.environ else None)
 
 
 @pytest.fixture(scope="module")

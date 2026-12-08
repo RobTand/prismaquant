@@ -197,11 +197,9 @@ def test_rust_fold_matches_python_on_random_menus(monkeypatch):
         menus = overflow[case - cases] if case >= cases else [_menu(rng) for _ in range(rng.randrange(1, 5))]
         pareto = rng.random() < 0.5
         monkeypatch.setattr(ac, "_GROUP_FOLD_MAX_PAIRS", rng.choice((50, 400, 8_000_000)))
-        monkeypatch.delenv(ENV)
-        monkeypatch.delenv(PIN)
-        expected = _outcome(menus, pareto)
-        monkeypatch.setenv(ENV, NATIVE[0])
-        monkeypatch.setenv(PIN, NATIVE[1])
+        with monkeypatch.context() as reference:
+            reference.setattr(ac.alloc_candidates_rs, "program", lambda: None)
+            expected = _outcome(menus, pareto)
         assert _outcome(menus, pareto) == expected, (case, menus, pareto)
         refused += expected.startswith("AssertionError")
     print(f"parity: {cases} random + {len(overflow)} overflow cases, {refused} guard refusals, all identical")

@@ -3,6 +3,7 @@
 The real kernel's bit-for-bit agreement with Python is shown by
 rust/crates/pq-measured-prices-rs/differential.py in the Flux job that builds it.
 """
+import contextlib
 import json
 import os
 import stat
@@ -37,9 +38,8 @@ def record(tmp_path, reply):
             f"print(json.dumps({reply!r}))")
 
 
-def test_unconfigured_runs_the_python_reference(monkeypatch):
-    monkeypatch.delenv(bridge.BINARY_ENV, raising=False)
-    monkeypatch.delenv(bridge.PIN_ENV, raising=False)
+def test_the_python_reference_spawns_no_kernel(monkeypatch):
+    monkeypatch.setattr(bridge, "kernel", contextlib.nullcontext)
     monkeypatch.setattr(bridge.subprocess, "run", lambda *a, **k: pytest.fail("spawned a kernel"))
     result = bootstrap_sum(ROWS, draws=200, seed=237)
     assert [result["p2.5"], result["p50"], result["p97.5"]] == [1.6, 3.3, 4.0]
@@ -62,9 +62,9 @@ def test_configured_kernel_needs_its_pin_and_never_falls_back_silently(tmp_path,
 
 
 def test_bootstrap_wire_and_decline(tmp_path, monkeypatch):
-    monkeypatch.delenv(bridge.BINARY_ENV, raising=False)
-    monkeypatch.delenv(bridge.PIN_ENV, raising=False)
-    expected = bootstrap_sum(ROWS, draws=200, seed=3)
+    with monkeypatch.context() as reference:
+        reference.setattr(bridge, "kernel", contextlib.nullcontext)
+        expected = bootstrap_sum(ROWS, draws=200, seed=3)
     seen = kernel(tmp_path, monkeypatch, record(tmp_path, REPLIES["values"]))
     result = bootstrap_sum(ROWS, draws=200, seed=-(2**40 + 5), offset_ms=2)
     assert (result["p2.5"], result["p50"], result["p97.5"]) == (1.5, 2.5, 3.5)

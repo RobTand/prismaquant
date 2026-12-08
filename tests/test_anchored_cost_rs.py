@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from prismaquant import anchored_cost_rs as rs
+from prismaquant import anchored_cost_rs as rs, rust_engines
 from prismaquant.anchored_shape import LogShapeObservation, fit_centered_log_shape
 from prismaquant.digests import bytes_sha256hex
 
@@ -25,14 +25,17 @@ def _bits(*values) -> tuple[bytes, ...]:
 
 
 def test_engine_selection_never_falls_back_silently(monkeypatch):
+    monkeypatch.setattr(rust_engines, "_manifest_docs", lambda: ())
+    monkeypatch.setattr(rust_engines, "_engines", {})
     monkeypatch.delenv(rs.LIB_ENV, raising=False)
     monkeypatch.delenv(rs.SHA_ENV, raising=False)
-    for mode in ("python", "auto"):
-        monkeypatch.setenv(rs.ENGINE_ENV, mode)
-        assert rs.engine() is None
+    monkeypatch.setenv(rs.ENGINE_ENV, "python")
+    assert rs.engine() is None
+    for mode in (None, "auto", "rust"):
+        monkeypatch.setenv(rs.ENGINE_ENV, mode) if mode else monkeypatch.delenv(rs.ENGINE_ENV)
+        with pytest.raises(rust_engines.RustEnvError, match=f"no pq-anchored-cost-rs engine: set {rs.LIB_ENV}"):
+            rs.engine()
     monkeypatch.setenv(rs.ENGINE_ENV, "rust")
-    with pytest.raises(RuntimeError, match=rs.LIB_ENV):
-        rs.engine()
     monkeypatch.setenv(rs.LIB_ENV, "/nonexistent/libpq.so")
     with pytest.raises(RuntimeError, match=rs.SHA_ENV):
         rs.engine()

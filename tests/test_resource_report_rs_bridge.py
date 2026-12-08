@@ -9,7 +9,7 @@ import types
 import pytest
 
 from prismaquant import full_engine_resource_report as consumer
-from prismaquant import resource_report_rs as bridge
+from prismaquant import resource_report_rs as bridge, rust_engines
 from tests.full_engine_report_fixtures import supplied, written
 
 TERMS = dict.fromkeys(consumer.TERMS)
@@ -50,10 +50,13 @@ def test_a_bad_engine_configuration_raises_before_the_input_is_considered(tmp_pa
         consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path, expected_run_identity={"k": (1,)})
 
 
-def test_unset_means_python_and_a_pinned_stub_runs_the_verified_bytes(tmp_path, monkeypatch):
+def test_no_engine_refuses_and_a_pinned_stub_runs_the_verified_bytes(tmp_path, monkeypatch):
     for name in (bridge.ENV, bridge.PIN_ENV):
         monkeypatch.delenv(name, raising=False)
-    assert bridge.decide("consume", b"{}") is None
+    monkeypatch.setattr(rust_engines, "_manifest_docs", lambda: ())
+    monkeypatch.setattr(rust_engines, "_engines", {})
+    with pytest.raises(rust_engines.RustEnvError, match="no pq-resource-report-rs engine"):
+        bridge.decide("consume", b"{}")
     path = stub(tmp_path, monkeypatch, {"outcome": "refusal", "message": "STUB"})
     with pytest.raises(consumer.RuntimePriceError, match="STUB"):
         consumer.read_full_engine_resource_report(reference(tmp_path), root=tmp_path)
@@ -87,8 +90,7 @@ def test_a_crashing_engine_raises_and_a_valid_defer_falls_back_to_python(tmp_pat
         bridge.decide("read", b"{}")
     stub(tmp_path, monkeypatch, DEFER)
     python = consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path)
-    for name in (bridge.ENV, bridge.PIN_ENV):
-        monkeypatch.delenv(name)
+    monkeypatch.setattr(bridge, "_rr_engine", lambda: None)  # the Python reference
     assert python == consumer.consume_full_engine_resource_report(reference(tmp_path), root=tmp_path)
 
 
@@ -119,9 +121,9 @@ def test_an_expected_identity_that_json_cannot_carry_exactly_stays_with_python(t
 def test_a_pin_without_a_path_raises_even_for_an_identity_python_keeps(tmp_path, monkeypatch):
     monkeypatch.delenv(bridge.ENV, raising=False)
     monkeypatch.setenv(bridge.PIN_ENV, "0" * 64)
-    with pytest.raises(RuntimeError, match=bridge.PIN_ENV):
+    with pytest.raises(rust_engines.RustEnvError, match=bridge.PIN_ENV):
         bridge.decide("read", b"{}", {"k": (1,)})
-    with pytest.raises(RuntimeError, match=bridge.PIN_ENV):
+    with pytest.raises(rust_engines.RustEnvError, match=bridge.PIN_ENV):
         consumer.read_full_engine_resource_report(reference(tmp_path), root=tmp_path)
 
 

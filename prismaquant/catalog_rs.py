@@ -22,6 +22,7 @@ from .allocator_core_rs import (
     _open_nofollow,
 )
 from .digests import bytes_sha256hex, is_sha256hex
+from .rust_engines import locate_engine
 
 LIB_ENV = "PQ_CATALOG_RS"
 SHA_ENV = "PQ_CATALOG_RS_SHA256"
@@ -128,23 +129,9 @@ def _catalog_open_library(path: str, pin: str) -> ctypes.CDLL | CatalogRsError:
     return lib
 
 
-def catalog_rs_engine() -> ctypes.CDLL | None:
-    """Return the verified pq-catalog-rs CDLL, or None when unavailable."""
-    path, pin = os.environ.get(LIB_ENV), os.environ.get(SHA_ENV)
-    if path is None and pin is None:
-        import json, platform
-        from pathlib import Path
-        manifests = Path(__file__).resolve().with_name("rust_bins_manifests.json")
-        try:
-            entry = json.loads(manifests.read_text(encoding="utf-8"))["architectures"][platform.machine()]["crates"]["pq-catalog-rs"]
-            if isinstance(entry["path"], str) and isinstance(entry["sha256"], str) and Path(entry["path"]).parent.is_dir():
-                path, pin = entry["path"], entry["sha256"]
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        if path is None:
-            return None
-    elif path is None:
-        raise CatalogRsError(f"{SHA_ENV} is set without {LIB_ENV}")
+def catalog_rs_engine() -> ctypes.CDLL:
+    """Return the verified pq-catalog-rs CDLL."""
+    path, pin = locate_engine("pq-catalog-rs")
     if not is_sha256hex(pin):
         raise CatalogRsError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
     try:

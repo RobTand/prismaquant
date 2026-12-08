@@ -458,23 +458,3 @@ def open_nofollow_directory(filename, *, create=False, identity=None, check=None
     except BaseException:
         os.close(directory)
         raise
-
-
-def rust_manifest_crate_pin(crate: str) -> tuple[str, str] | None:
-    """Return (path, sha256) for crate from checked-in rust_bins_manifests.json if present on host."""
-    import json
-    from pathlib import Path
-    import platform
-
-    manifests = Path(__file__).resolve().with_name("rust_bins_manifests.json")
-    if not manifests.is_file():
-        return None
-    try:
-        doc = json.loads(manifests.read_text(encoding="utf-8"))
-        entry = doc["architectures"][platform.machine()]["crates"][crate]
-        art_path, sha = entry["path"], entry["sha256"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    if not isinstance(art_path, str) or not isinstance(sha, str) or not Path(art_path).parent.is_dir():
-        return None
-    return art_path, sha

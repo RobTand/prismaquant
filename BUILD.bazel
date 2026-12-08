@@ -1078,6 +1078,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -1154,6 +1155,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -1593,6 +1595,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -3316,6 +3319,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -4385,6 +4389,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -5424,13 +5429,9 @@ pq_py_library(
     srcs = [
         "prismaquant/rust_env.py",
     ],
-    data = [
-        "prismaquant/rust_bins_manifests.json",
-        "prismaquant/rust_env.py",
-    ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -5453,6 +5454,21 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/rust_engines",
+    srcs = [
+        "prismaquant/rust_engines.py",
+    ],
+    data = [
+        "prismaquant/rust_bins_manifests.json",
+        "prismaquant/rust_engines.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
     ],
 )
 
@@ -6411,6 +6427,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -7277,6 +7294,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
         ":prismaquant/rung_allowability",
+        ":prismaquant/rust_engines",
         ":prismaquant/serving_profiles",
         ":prismaquant/tessera_footprint",
         ":prismaquant/tessera_formats",
@@ -8390,6 +8408,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -8931,6 +8950,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "tools/build_rust_engines",
+    srcs = [
+        "tools/build_rust_engines.py",
+    ],
+    data = [
+        "tools/build_rust_engines.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/rust_engines",
+    ],
+)
+
+pq_py_library(
     name = "experiments/glm_native_wire_screen_plan",
     srcs = [
         "experiments/glm_native_wire_screen_plan.py",
@@ -8963,6 +8997,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -11592,6 +11627,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/joint_aura_rows",
         ":prismaquant/rung_allowability",
+        ":prismaquant/rust_engines",
         ":prismaquant/tessera_allocator",
         ":prismaquant/tessera_formats",
         "@pq_pip//tessera_quant",
@@ -16793,6 +16829,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -17113,6 +17150,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -17499,14 +17537,11 @@ pq_py_library(
     srcs = [
         "prismaquant/catalog_rs.py",
     ],
-    data = [
-        "prismaquant/catalog_rs.py",
-        "prismaquant/rust_bins_manifests.json",
-    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/allocator_core_rs",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -19271,10 +19306,6 @@ pq_py_library(
     name = "prismaquant/io_buffers",
     srcs = [
         "prismaquant/io_buffers.py",
-    ],
-    data = [
-        "prismaquant/io_buffers.py",
-        "prismaquant/rust_bins_manifests.json",
     ],
     deps = [
         ":prismaquant/__init__",

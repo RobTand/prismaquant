@@ -1084,6 +1084,7 @@ pq_py_test(
         "//:prismaquant/serve_checkpoint",
         "//:prismaquant/tessera_legal_domain",
         "//:prismaquant/tessera_serving_runtime_pin",
+        "//:tools/build_rust_engines",
         "//:tools/ci/bazel_gate",
         "//:tools/ci/bazel_generated",
         "//:tools/ci/bazel_selection",
@@ -1974,6 +1975,7 @@ pq_py_library(
         "//:prismaquant/native_operator_panel",
         "//:prismaquant/native_receipt_table",
         "//:prismaquant/record_fields",
+        "//:prismaquant/resource_report_rs",
         "//:prismaquant/tessera_runtime_contract",
         ":lane_table_fixtures",
         ":test_full_engine_resource_report_lib",
@@ -3738,6 +3740,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/tessera_runtime_contract",
+        "//:tools/build_rust_engines",
         "//:tools/ci/bazel_gate",
         "//:tools/ci/bazel_generated",
         "//:tools/ci/gate_run",
@@ -10904,6 +10907,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/full_engine_resource_report",
         "//:prismaquant/resource_report_rs",
+        "//:prismaquant/rust_engines",
         ":full_engine_report_fixtures",
         "@pq_pip//pytest",
     ],
@@ -17879,6 +17883,31 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_rust_engines_required_lib",
+    srcs = [
+        "test_rust_engines_required.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/alloc_candidates_rs",
+        "//:prismaquant/allocator_core_rs",
+        "//:prismaquant/anchored_cost_rs",
+        "//:prismaquant/catalog_rs",
+        "//:prismaquant/frontier_trace_rs",
+        "//:prismaquant/io_rs",
+        "//:prismaquant/joint_quanta_rs",
+        "//:prismaquant/measured_prices_rs",
+        "//:prismaquant/pact_solve_rs",
+        "//:prismaquant/resource_report_rs",
+        "//:prismaquant/rust_engines",
+        "//:prismaquant/shipcard_rs",
+        "//:prismaquant/tessera_allocator",
+        "//:prismaquant/tessera_rate_surface",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_shipcard_git_provenance_lib",
     srcs = [
         "test_shipcard_git_provenance.py",
@@ -19685,13 +19714,13 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
-        "//:prismaquant/io_buffers",
         "//:prismaquant/kl_fisher",
         "//:prismaquant/lane_eligibility",
         "//:prismaquant/pact_campaign",
         "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_jobs",
         "//:prismaquant/pact_campaign_offload",
+        "//:prismaquant/rust_engines",
         "//:prismaquant/serving_profile_data",
         "//:prismaquant/shipcard",
         "//:prismaquant/tessera_contract_resource",
@@ -19803,6 +19832,7 @@ pq_py_library(
         "//:prismaquant/anchored_cost_rs",
         "//:prismaquant/anchored_shape",
         "//:prismaquant/digests",
+        "//:prismaquant/rust_engines",
         "@pq_pip//pytest",
     ],
 )
@@ -19861,6 +19891,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/frontier_trace_rs",
+        "//:prismaquant/rust_engines",
         "//:prismaquant/tessera_route_trace_gate",
         "@pq_pip//pytest",
     ],
@@ -21268,6 +21299,7 @@ pq_py_library(
         "//:prismaquant/io_engine",
         "//:prismaquant/io_rs",
         "//:prismaquant/pact_campaign_package",
+        "//:prismaquant/rust_engines",
         "@pq_pip//pytest",
     ],
 )
@@ -25393,6 +25425,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/io_buffers",
+        "//:prismaquant/rust_engines",
         "//:prismaquant/shipcard",
         "//:prismaquant/shipcard_rs",
         "@pq_pip//pytest",
@@ -26594,6 +26627,21 @@ pq_py_test(
     ],
     data = [
         "//:files/prismaquant/lane_specs",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_rust_engines_required",
+    path = "tests/test_rust_engines_required.py",
+    library = ":test_rust_engines_required_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
     ],
     timeout = "moderate",
 )
@@ -29137,6 +29185,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/joint_quanta_rs",
+        "//:prismaquant/rust_engines",
         "//:prismaquant/tessera_campaign_table",
         "@pq_pip//pytest",
     ],
@@ -35954,6 +36003,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/rust_engines",
         "//:prismaquant/rust_env",
         "@pq_pip//pytest",
     ],
@@ -38053,6 +38103,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/allocator_core_rs",
         "//:prismaquant/allocator_solver",
+        "//:prismaquant/rust_engines",
         "@pq_pip//numpy",
         "@pq_pip//pytest",
     ],
@@ -42177,6 +42228,7 @@ pq_py_test(
         "//:tools/build_commingling_receipt",
         "//:tools/build_diverse_calibration",
         "//:tools/build_glm_derivative_image",
+        "//:tools/build_rust_engines",
         "//:tools/build_sensitivity_ablation_assignments",
         "//:tools/build_stagea_forward_recovery_package",
         "//:tools/build_stagea_seed_package",
@@ -45232,6 +45284,7 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:prismaquant/tessera_runtime_contract",
+        "//:tools/build_rust_engines",
         "//:tools/ci/bazel_gate",
         "//:tools/ci/gate_run",
         "//:tools/ci/gate_select",
@@ -47281,9 +47334,11 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
+        "//:prismaquant/rust_env",
         "//:prismaquant/tessera_legal_domain",
         "//:prismaquant/tessera_runtime_contract",
         "//:prismaquant/tessera_serving_runtime_pin",
+        "//:tools/build_rust_engines",
         "//:tools/ci/gate_run",
         "//:tools/ci/gate_select",
         "//:tools/ci/remote_gate",

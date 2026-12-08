@@ -3,7 +3,8 @@
 ``bench.py make DIR SHARDS MIB`` writes DIR plus DIR.ledger.json.
 ``bench.py run API DIR`` runs one public API (``accepted``, ``manifest`` or
 ``verify``) and prints its result, so arms can be compared byte for byte.
-``PYTHONPATH`` picks the checkout under test; ``PQ_SHIPCARD_RS`` the engine.
+``PYTHONPATH`` picks the checkout under test; ``PQ_SHIPCARD_RS`` the engine, and
+without it the Python reference runs.
 """
 from __future__ import annotations
 
@@ -41,6 +42,8 @@ def make(root: Path, shards: int, mib: int) -> None:
 
 def run(api: str, root: Path) -> object:
     from prismaquant import shipcard
+    if "PQ_SHIPCARD_RS" not in os.environ:  # the Python reference arm
+        shipcard.shipcard_rs.shipcard_engine = lambda: None
 
     if api == "accepted":
         return shipcard.accepted_model_shas(root)

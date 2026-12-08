@@ -63,6 +63,12 @@
           "path_env": "PQ_GRAPH_RS_BIN",
           "sha256": "b88ea0554314860416eea539faf7791affe3b15cf87b078bb3625b2e0764cdad"
         },
+        "pq-io-rs": {
+          "path": "/mnt/shared/rust-bins/aarch64/pq-io-rs-613dce78508b/libpq_io_rs.so",
+          "path_env": "PQ_IO_RS",
+          "sha256": "613dce78508b4fd9590161d46e74fdc50742e4fb9231b9dd27632574a783e40f",
+          "sha256_env": "PQ_IO_RS_SHA256"
+        },
         "pq-joint-quanta-rs": {
           "artifact": "libpq_joint_quanta_rs.so",
           "kind": "cdylib",
@@ -177,6 +183,12 @@
           "path": "/mnt/shared/rust-bins/x86_64/31e4e516b/pq-graph-rs",
           "path_env": "PQ_GRAPH_RS_BIN",
           "sha256": "ce632c62e9e117b030a52a567db4aaea25b72ab83c3d36854225273b8c219234"
+        },
+        "pq-io-rs": {
+          "path": "/mnt/shared/rust-bins/x86_64/pq-io-rs-5490b42a9ae0/libpq_io_rs.so",
+          "path_env": "PQ_IO_RS",
+          "sha256": "5490b42a9ae06c271b5e8f99ce834922d79b67865d25e966ad80faa0c0b55d1b",
+          "sha256_env": "PQ_IO_RS_SHA256"
         },
         "pq-joint-quanta-rs": {
           "artifact": "libpq_joint_quanta_rs.so",

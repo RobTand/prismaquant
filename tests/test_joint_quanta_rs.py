@@ -23,7 +23,7 @@ from unittest import mock
 
 import pytest
 
-from prismaquant import joint_quanta_rs as bridge
+from prismaquant import joint_quanta_rs as bridge, rust_engines
 from prismaquant import tessera_campaign_table as tct
 
 ENGINE = "PQ_JOINT_QUANTA_RS"
@@ -54,6 +54,8 @@ def _reference(call):
 def clean(monkeypatch):
     for name in (ENGINE, PIN, MODE):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(rust_engines, "_manifest_docs", lambda: ())
+    monkeypatch.setattr(rust_engines, "_engines", {})
     return monkeypatch
 
 
@@ -64,7 +66,8 @@ def real(clean):
     return clean
 
 
-def test_unset_runs_the_reference(clean):
+def test_python_mode_runs_the_reference(clean):
+    clean.setenv(MODE, "python")
     _require(bridge.joint_quanta_engine() is None)
     _require(tct.draw_stack_sample(dict.fromkeys("abcd", 1.0), 2, seed=1, stack="s")["method"])
 
@@ -107,11 +110,12 @@ def _config(tmp_path, make):
 def test_a_misconfigured_engine_raises_before_any_input(clean, tmp_path, make):
     for name, value in _config(tmp_path, make).items():
         clean.setenv(name, value)
-    with pytest.raises(RuntimeError, match=ENGINE):
+    refused = (RuntimeError, rust_engines.RustEnvError)
+    with pytest.raises(refused, match=ENGINE):
         tct.draw_stack_sample({"a": 1.0, "b": math.nan}, 1, seed=1, stack="s")  # the reference: "must be finite"
-    with pytest.raises(RuntimeError, match=ENGINE):
+    with pytest.raises(refused, match=ENGINE):
         tct.draw_stack_sample({}, 1, seed=1, stack="s")  # the reference would raise "no unit"
-    with pytest.raises(RuntimeError, match=ENGINE):
+    with pytest.raises(refused, match=ENGINE):
         tct.draw_stack_sample({"a": 1.0}, 1, seed=1, stack="s")  # a census: no engine call is made
 
 

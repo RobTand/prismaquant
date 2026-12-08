@@ -40,6 +40,7 @@ from collections import Counter
 from contextlib import ExitStack
 
 from .digests import chunks_sha256hex, is_sha256hex
+from .rust_engines import locate_engine
 
 BINARY_ENV = "PQ_FRONTIER_TRACE_RS"
 PIN_ENV = "PQ_FRONTIER_TRACE_RS_SHA256"
@@ -90,10 +91,8 @@ def _write_all(fd: int, data) -> None:
         view = view[os.write(fd, view):]
 
 
-def _pinned_engine_config() -> tuple[str, str] | None:
-    path, pin = os.environ.get(BINARY_ENV), os.environ.get(PIN_ENV)
-    if path is None and pin is None:
-        return None
+def _pinned_engine_config() -> tuple[str, str]:
+    path, pin = locate_engine("pq-frontier-trace-rs")
     if not path or path != path.strip() or not path.startswith("/") or path.startswith("//"):
         raise FrontierTraceRsError(f"{BINARY_ENV} must be an absolute path with no surrounding space and no // prefix")
     if any(part in ("", ".", "..") for part in path[1:].split("/")):

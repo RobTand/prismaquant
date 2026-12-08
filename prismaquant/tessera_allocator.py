@@ -45,6 +45,7 @@ from .tessera_formats import (
     get_tessera_family,
 )
 from .digests import DIRECT_ASCII_STRICT
+from .rust_engines import locate_engine
 
 
 TESSERA_ALLOCATOR_CANDIDATE_SCHEMA = (
@@ -179,17 +180,15 @@ def _declined(stderr: bytes) -> bool:
 
 
 def _engine() -> str | None:
-    """The engine path, validated; ``None`` only when ``PQ_TESSERA_ALLOCATOR_RS`` is absent.
+    """The path of the engine that :func:`prismaquant.rust_engines.locate_engine` finds, validated.
 
-    A variable that is present, even empty, must name an absolute, normalized path with no
+    The path must name an absolute, normalized path with no
     symlink in any component, to a regular file the kernel would let the caller execute
     (``faccessat2`` with effective ids, so execute-only binaries and ACLs count). Every call
     checks it, before any wire eligibility test, so a broken configuration cannot be bypassed.
     """
 
-    path = os.environ.get(TESSERA_ALLOCATOR_RS_ENV)
-    if path is None:
-        return None
+    path = locate_engine("pq-tessera-allocator-rs")[0]
     parts = path.split("/")[1:] if path.startswith("/") else []
     if not parts or any(part in ("", ".", "..") for part in parts):
         raise TesseraEngineError(f"{TESSERA_ALLOCATOR_RS_ENV} must be an absolute normalized path: {path!r}")

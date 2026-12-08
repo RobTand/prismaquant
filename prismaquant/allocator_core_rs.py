@@ -1,7 +1,8 @@
 """ctypes bridge to the ``pq-allocator-core-rs`` cdylib (stdlib and ``digests`` only; #5660).
 
-``PQ_ALLOCATOR_CORE_ENGINE``: ``python`` never loads the library, ``rust`` requires
-it, ``auto`` (default) uses it when ``PQ_ALLOCATOR_CORE_RS_LIB`` is set. The library
+``PQ_ALLOCATOR_CORE_ENGINE``: ``python`` never loads the library, ``rust`` (default,
+and its old spelling ``auto``) loads the engine that :func:`prismaquant.rust_engines.locate_engine` finds and refuses when there
+is none. The library
 is a trusted binary: ``PQ_ALLOCATOR_CORE_RS_SHA256`` pins its bytes, and the bytes
 that were hashed are the bytes that run (copied once into a sealed memfd, then
 loaded from that descriptor). The configuration is checked on every call, in every
@@ -22,6 +23,7 @@ import stat
 import threading
 
 from .digests import bytes_sha256hex, is_sha256hex
+from .rust_engines import locate_engine
 
 ENGINE_ENV, LIB_ENV, SHA_ENV = "PQ_ALLOCATOR_CORE_ENGINE", "PQ_ALLOCATOR_CORE_RS_LIB", "PQ_ALLOCATOR_CORE_RS_SHA256"
 ABI_VERSION = 2
@@ -127,20 +129,17 @@ def _alloc_core_open_library(path: str, pin: str) -> ctypes.CDLL | AllocatorCore
 
 def allocator_core_engine() -> ctypes.CDLL | None:
     """The verified library, or None when the Python reference is selected."""
-    mode = os.environ.get(ENGINE_ENV, "auto")
+    mode = os.environ.get(ENGINE_ENV, "rust")
     if mode not in {"auto", "python", "rust"}:
         raise AllocatorCoreError(f"{ENGINE_ENV} must be auto, python or rust, not {mode!r}")
-    path, pin = os.environ.get(LIB_ENV), os.environ.get(SHA_ENV)
-    if path is None and pin is not None:
-        raise AllocatorCoreError(f"{SHA_ENV} is set without {LIB_ENV}")
-    if path is not None:
-        if not is_sha256hex(pin):
-            raise AllocatorCoreError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
-        _check_path(path)
-    if mode == "python" or (mode == "auto" and path is None):
+    if mode == "python" and LIB_ENV not in os.environ and SHA_ENV not in os.environ:
         return None
-    if path is None:
-        raise AllocatorCoreError(f"{ENGINE_ENV}=rust requires {LIB_ENV}")
+    path, pin = locate_engine("pq-allocator-core-rs")
+    if not is_sha256hex(pin):
+        raise AllocatorCoreError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")
+    _check_path(path)
+    if mode == "python":
+        return None
     with _load_lock:
         if (path, pin) not in _loaded:
             _loaded[path, pin] = _alloc_core_open_library(path, pin)

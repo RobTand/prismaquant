@@ -1161,12 +1161,6 @@ def _skyline(rows, budget, depth, axes=None):
             yield row
 
 
-def default_pact_backend() -> Literal["python", "rust"]:
-    """Return 'rust' when verified pact-solve-rs is available via env or manifest, else 'python'."""
-    from . import pact_solve_rs
-    return "rust" if pact_solve_rs.has_verified_binary() else "python"
-
-
 def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"], limits: Limits,
                   baseline: Assignment | None = None, backend: Literal["python", "rust"] | None = None) -> SolveResult:
     """Solve within the original caps. A baseline is a complete incumbent candidate.
@@ -1174,7 +1168,7 @@ def solve_pact_v2(problem: PactV2Problem, *, goal: Literal["optimum", "frontier"
     To bind a baseline latency cap, use price_assignment(plan, baseline).workload_ticks.
     """
     if backend is None:
-        backend = default_pact_backend()
+        backend = "rust"
     plan, caps = problem.plan, problem.caps
     if (goal not in ("optimum", "frontier") or type(limits.use_lagrangian) is not bool
             or any(type(n) is not int or n < 1 for n in (limits.max_states, limits.max_transitions, limits.max_dominance_checks))):

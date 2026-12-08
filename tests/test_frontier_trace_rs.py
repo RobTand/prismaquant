@@ -14,6 +14,7 @@ import threading
 import pytest
 
 from prismaquant import frontier_trace_rs as rs
+from prismaquant.rust_engines import RustEnvError
 from prismaquant import tessera_route_trace_gate as gate
 
 REAL = {k: os.environ[k] for k in (rs.BINARY_ENV, rs.PIN_ENV) if k in os.environ}
@@ -50,10 +51,6 @@ def trace(reply):
     return json.dumps(reply).encode()
 
 
-def test_unset_config_answers_nothing():
-    assert rs.route_trace(b"{}") is None
-
-
 @pytest.mark.parametrize("env", [
     {rs.BINARY_ENV: "/bin/sh"}, {rs.PIN_ENV: "0" * 64}, {rs.BINARY_ENV: "", rs.PIN_ENV: "0" * 64},
     {rs.BINARY_ENV: " ", rs.PIN_ENV: "0" * 64}, {rs.BINARY_ENV: " /bin/sh", rs.PIN_ENV: "0" * 64},
@@ -69,7 +66,7 @@ def test_bad_config_raises_before_the_input_is_judged(monkeypatch, env, payload)
     monkeypatch.delenv(rs.ALWAYS_ENV)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    with pytest.raises(rs.FrontierTraceRsError):
+    with pytest.raises((rs.FrontierTraceRsError, RustEnvError)):
         rs.route_trace(payload)
 
 

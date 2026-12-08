@@ -97,6 +97,16 @@ jobs:
         uv pip install --system -c .github/ci-constraints.txt -e '.[test]'
         python --version
         uv --version
+    - name: Build the Rust engines
+      run: |
+        unset BUILDBUDDY_API_KEY
+        set -Eeuo pipefail
+        trap 'echo "NO_VERDICT: Rust engine build failed"; exit 75' ERR
+        cargo --version
+        python tools/build_rust_engines.py
+        python -m prismaquant.rust_env rust/target/engines.json \
+          | python -c 'import json, sys; print("".join(f"{k}={v}\n" for k, v in json.load(sys.stdin).items()), end="")' \
+          >> "$GITHUB_ENV"
     - name: Run assigned hosted tests
       id: tests
       run: |

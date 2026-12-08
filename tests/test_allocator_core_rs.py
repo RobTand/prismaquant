@@ -22,7 +22,7 @@ import warnings
 import numpy as np
 import pytest
 
-from prismaquant import allocator_core_rs as rs
+from prismaquant import allocator_core_rs as rs, rust_engines
 from prismaquant.allocator_solver import Candidate, _dp_options, solve_allocation
 
 CONFIGURED = bool(os.environ.get(rs.LIB_ENV))
@@ -33,18 +33,22 @@ GOOD_PIN = "0" * 64
 def clean_env(monkeypatch):
     for name in (rs.ENGINE_ENV, rs.LIB_ENV, rs.SHA_ENV):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(rust_engines, "_manifest_docs", lambda: ())
+    monkeypatch.setattr(rust_engines, "_engines", {})
     return monkeypatch
 
 
 def _refusal(match):
-    with pytest.raises(rs.AllocatorCoreError, match=match):
+    with pytest.raises((rs.AllocatorCoreError, rust_engines.RustEnvError), match=match):
         # Empty inputs return before any eligibility check: the config is read first.
         solve_allocation({}, {}, 4.0)
 
 
 @pytest.mark.parametrize("env, match", [
     ({rs.ENGINE_ENV: "fast"}, "auto, python or rust"),
-    ({rs.ENGINE_ENV: "rust"}, "requires PQ_ALLOCATOR_CORE_RS_LIB"),
+    ({}, "no pq-allocator-core-rs engine: set PQ_ALLOCATOR_CORE_RS_LIB"),
+    ({rs.ENGINE_ENV: "auto"}, "no pq-allocator-core-rs engine"),
+    ({rs.ENGINE_ENV: "rust"}, "no pq-allocator-core-rs engine"),
     ({rs.SHA_ENV: GOOD_PIN}, "set without"),
     ({rs.LIB_ENV: "/x.so"}, "SHA-256"),
     ({rs.LIB_ENV: "/x.so", rs.SHA_ENV: ""}, "SHA-256"),
@@ -119,6 +123,7 @@ def test_internal_errors_and_invalid_replies_raise(monkeypatch, code, value):
 
 
 def test_answers_and_declines_are_taken_as_given(clean_env):
+    clean_env.setenv(rs.ENGINE_ENV, "python")  # the reference answers until a stub stands in for the kernel
     want = solve_allocation(*_toy(), 6.0)
     clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(2))
     before = dict(rs.declines)
@@ -131,6 +136,7 @@ def test_answers_and_declines_are_taken_as_given(clean_env):
 
 
 def test_float_subclasses_decline_and_numpy_traps_reach_the_kernel(clean_env):
+    clean_env.setenv(rs.ENGINE_ENV, "python")  # the reference answers until a stub stands in for the kernel
     class Loss(float):  # its own arithmetic: the gain it yields is a Loss, not a float
         def __rsub__(self, other):
             return Loss(float(other) - float(self))
@@ -238,6 +244,7 @@ def test_a_numpy_scalar_operand_warns_once(clean_env):
 
 
 def test_a_rate_type_that_compares_equal_to_float_declines(clean_env):
+    clean_env.setenv(rs.ENGINE_ENV, "python")  # the reference answers until a stub stands in for the kernel
     class Lying(type):
         __hash__ = type.__hash__
 

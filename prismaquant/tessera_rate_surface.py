@@ -157,22 +157,20 @@ def _rs_may_execute(info: os.stat_result) -> bool:
 
 
 def _rs_read() -> bytes | None:
-    """The verified bytes of the engine, or None when ``PQ_RATE_SURFACE_RS`` is absent.
+    """The verified bytes of the engine that :func:`prismaquant.rust_engines.locate_engine` finds.
 
     The variable must name a normalized absolute path whose components are no links, ending in a regular file this
     process may execute. ``PQ_RATE_SURFACE_RS_SHA256``, when present, must be 64 lowercase hex digits and match
     the bytes, and it is an error without the path. Any defect raises RuntimeError before the caller judges its input.
     """
-    path, pin = os.environ.get("PQ_RATE_SURFACE_RS"), os.environ.get("PQ_RATE_SURFACE_RS_SHA256")
+    from .rust_engines import locate_engine
+
+    path, pin = locate_engine("pq-rate-surface-rs")
     if pin is not None:
         from .digests import is_sha256hex
 
         if not is_sha256hex(pin):
             raise RuntimeError("PQ_RATE_SURFACE_RS_SHA256 must be 64 lowercase hex digits")
-    if path is None:
-        if pin is not None:
-            raise RuntimeError("PQ_RATE_SURFACE_RS_SHA256 is set without PQ_RATE_SURFACE_RS")
-        return None
     if not os.path.isabs(path):
         raise RuntimeError("PQ_RATE_SURFACE_RS must be an absolute path")
     fd = _rs_open(path)
