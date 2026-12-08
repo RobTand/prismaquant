@@ -899,10 +899,12 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
         flags = {k: os.environ.get(k, "unset") for k in ("TESSERA_DENSE_FUSED", "TESSERA_FUSED_E4M3_MMA",
                                                         "VLLM_ENABLE_V1_MULTIPROCESSING", "VLLM_PLUGINS")}
         flags["engine_options"] = codec.text({k: v for k, v in measure.serving_options(plan, spec).items() if k != "model"})
+        protocol = put("protocol", {})
         scope.update(identity, runtime_image_digest=digest, profile_sha256=plan_pin["sha256"],
-                     checkpoint_sha256=shard["sha256"], runtime_flags=flags,
+                     checkpoint_sha256=shard["sha256"], runtime_flags=flags, protocol_sha256=protocol["sha256"],
                      tessera_e4m3_decode_once=os.environ.get("TESSERA_E4M3_DECODE_ONCE", "unset"))
-        spec.update(scope=put("scope", scope), receipt=put("stage2", {"scope": scope, "evidence": {"gate_ids": ids}}))
+        spec.update(scope=put("scope", scope),
+                    receipt=put("stage2", {"scope": scope, "evidence": {"gate_ids": ids, "protocol": protocol}}))
         name = "arm.json"
     else:
         monkeypatch.setattr("prismaquant.pact_campaign_offload.bind_export", lambda *a, **kw: [])
@@ -1817,16 +1819,21 @@ def capture_gold_teacher(tmp_path, put):
     receipt = receipt_fixture(tmp_path)
     receipt["scope"]["operators"] = {BF + "_R1024/q": op_row(BF, "q", ["q"], [1024])}
     def capture(*, model="Qwen/Qwen4-35B-A3B", dtype="bfloat16", shape=(2, 3), stored_dtype="float64",
-                gate_rows=((0, 1, 0), (1, 0, 2)), gate_dtype=torch.int64):
+                gate_rows=((0, 1, 0), (1, 0, 2)), gate_dtype=torch.int64, built_sha=None, protocol_built_sha=None):
         gate = write(tmp_path, "gate.safetensors", save({"input_ids": torch.tensor(gate_rows, dtype=gate_dtype)}))
         spec = dict(kind="teacher", arm="teacher", gate_ids=gate,
                     source_files=put("source.json", {"model.safetensors": receipt["scope"]["checkpoint_sha256"]}))
         flags = {"engine_options": codec.text({"dtype": dtype})}
+        proto_doc = {"built_extensions_sha256": protocol_built_sha} if protocol_built_sha is not None else {}
+        protocol = put("protocol.json", proto_doc)
+        receipt["evidence"]["protocol"] = protocol
+        receipt["scope"]["protocol_sha256"] = protocol["sha256"]
         receipt["scope"]["runtime_flags"] = flags
         scope = ComminglingScope.parse(receipt["scope"])
         runtime = dict(contract_sha256=scope.contract_sha256, tp=scope.tensor_parallel,
                        image_digest=scope.runtime_image_digest, tessera_commit=scope.tessera_commit,
-                       execution_mode=scope.execution_mode, decode_once=scope.tessera_e4m3_decode_once, flags=flags)
+                       execution_mode=scope.execution_mode, decode_once=scope.tessera_e4m3_decode_once, flags=flags,
+                       **({"built_extensions_sha256": built_sha} if built_sha is not None else {}))
         output = tmp_path / "gold"
         output.mkdir()
 
@@ -1873,6 +1880,7 @@ def test_gold_teacher_manifest_has_served_kl_metadata(capture_gold_teacher):
     ({"shape": (1, 3)}, "teacher window shape"),
     ({"shape": (2, 4)}, "teacher window shape"),
     ({"stored_dtype": "float32"}, "teacher window dtype"),
+    ({"protocol_built_sha": "a" * 64, "built_sha": "b" * 64}, "built extension bank differs"),
 ])
 def test_gold_teacher_refuses_invalid_metadata(tmp_path, capture_gold_teacher, options, error):
     with pytest.raises(ValueError, match=error):
@@ -5989,8 +5997,8 @@ def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaig
     image_digest = QWEN4_IMAGE.rpartition("@")[2]
     pkgs = {"python": "3.12.16", "torch": "2.14.0+cu130", "cuda": "13.0"}
 
-    def make_bank(name_dir, *, mods=all_bare, doc_override=None, cflag_arch="sm_121",
-                  symlink_so=False, symlink_manifest=False):
+    def make_bank(name_dir, *, mods=all_bare, doc_override=None, cflag_arch="sm_121", key_arch=None,
+                  cflags_override=None, symlink_so=False, symlink_manifest=False):
         bank = tmp_path / name_dir
         rows, first_so = [], None
         for idx, mod in enumerate(mods):
@@ -6007,8 +6015,8 @@ def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaig
             if first_so is None:
                 first_so = so_path
             rows.append({
-                "key": f"{mod}:{cflag_arch}", "name": mod,
-                "cflags": ["-O3", "-gencode", f"arch=compute_121,code={cflag_arch}"],
+                "key": f"{mod}:{key_arch or cflag_arch}", "name": mod,
+                "cflags": list(cflags_override) if cflags_override is not None else ["-O3", "-gencode", f"arch=compute_121,code={cflag_arch}"],
                 "library_so_sha256": file_sha256hex(so_path),
                 "library_canonical_code_sha256": "1" * 64, "cubin_canonical_sha256s": ["2" * 64],
             })
@@ -6073,6 +6081,12 @@ def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaig
         assert f"{TESSERA_LOAD_BUILT_ENV}={TESSERA_LOAD_BUILT_TARGET}" in argv
         assert f"{TESSERA_BUILT_SHA256_ENV}={bank_sha}" in argv
         assert f"{NATIVE_LIBRARY_RECORD_ENV}=/run/prismaquant/kernel-cache/native-records" in argv
+        bad_staged = launch | {"container": launch["container"] | {"mounts": [
+            *launch["container"]["mounts"], {"source": str(staged.parent), "target": "/mnt/rw-staged", "readonly": False}]}}
+        with pytest.raises(RuntimeError, match="overlaps"):
+            runner.podman_command(bad_staged, row["argv"][6:], cwd=str(cwd), image_id="sha256:" + "a" * 64,
+                                  admission=ADMISSION | {"source": {"checkout": str(cwd), "commit": commit}},
+                                  cidfile=tmp_path / f"cid-bad-{stage}", pact_kernel_cache_dir=cache_dir, pact_built_bank_dir=staged)
         cleanup_rec = {"removed": True, "cleanup_errors": []}
         runner._cleanup_pact_built_bank(staged, cleanup_rec)
         assert not staged.exists() and not cleanup_rec["cleanup_errors"]
@@ -6110,7 +6124,8 @@ def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaig
         ("wrong-commit", dict(doc_override={"tessera_commit": "0" * 40}), "tessera_commit differs"),
         ("wrong-source", dict(doc_override={"serving_source_sha256": "0" * 64}), "serving_source_sha256 differs"),
         ("wrong-arch", dict(doc_override={"platform_token": "sm_86"}, cflag_arch="sm_86"), "platform_token differs"),
-        ("bad-cflags", dict(cflag_arch="sm_86"), "key must equal"),
+        ("bad-key", dict(key_arch="sm_86", cflag_arch="sm_121"), "key must equal"),
+        ("bad-cflags", dict(key_arch="sm_121", cflags_override=["-O3", "-Dsm_121=1", "-gencode", "arch=compute_86,code=sm_86"]), "cflags must target"),
         ("wrong-torch", dict(doc_override={"packages": pkgs | {"torch": "2.9.0"}}), "package 'torch' differs"),
         ("partial-roster", dict(mods=all_bare[:-1]), "missing required pinned"),
         ("bad-mod", dict(mods=(*all_bare[:-1], "tessera_routed_fused_value_abc123")), "exact pinned bare"),
@@ -6120,6 +6135,11 @@ def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaig
         b_dir, b_sha, _ = make_bank(f"bad-{tag}", **bkw)
         with pytest.raises(ValueError, match=err):
             pact_built_extensions_mount("stage2", str(b_dir), b_sha, **kw)
+    fifo_bank = tmp_path / "fifo-bank"
+    fifo_bank.mkdir()
+    os.mkfifo(fifo_bank / "build.json")
+    with pytest.raises(ValueError, match="regular non-symlink"):
+        pact_built_extensions_mount("stage2", str(fifo_bank), bank_sha, **kw)
     so_path.write_bytes(b"tampered")
     with pytest.raises(ValueError, match="sha256 does not match"):
         pact_built_extensions_mount("stage2", str(bank), bank_sha, **kw)

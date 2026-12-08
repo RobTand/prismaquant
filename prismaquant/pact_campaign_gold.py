@@ -313,6 +313,12 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     gate = spec["gate_ids"]["sha256"]
     receipt_pin = spec["receipt"]
     stage2 = read_pin(base, receipt_pin)
+    receipt_dir = pin(base, receipt_pin).path.parent
+    protocol_ref = stage2["evidence"]["protocol"]
+    require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
+    protocol = read_pin(receipt_dir, protocol_ref)
+    require(runtime.get("built_extensions_sha256") == protocol.get("built_extensions_sha256"),
+            "served built extension bank differs from Stage 2")
     if teacher:
         model = plan.get("model")
         require(isinstance(model, str) and model, "invalid teacher model")
@@ -337,10 +343,6 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     windows, losses, kl = [], [], []
     native = fallback = 0
     if not teacher:
-        receipt_dir = pin(base, receipt_pin).path.parent
-        protocol_ref = stage2["evidence"]["protocol"]
-        require(protocol_ref["sha256"] == scope.protocol_sha256, "different Stage 2 protocol")
-        protocol = read_pin(receipt_dir, protocol_ref)
         phases = tuple(scope.phases)
         if spec["kind"] == "pact":
             frontier = read_pin(base,spec["frontier"])

@@ -816,7 +816,7 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
     mounts = [*spec["container"].get("mounts", []), *staged_mounts]
     pact_cache_env = {}
     if stage:
-        _spec_contract["validate_pact_mounts"](spec, stage, mounts, Path(cwd))
+        staged_bank = None
         if spec.get("tessera_built") is not None:
             if pact_kernel_cache_dir is None:
                 raise RuntimeError(
@@ -825,6 +825,8 @@ def podman_command(spec: dict, command: list[str], *, cwd: str, image_id: str,
             if pact_built_bank_dir is None:
                 raise RuntimeError(f"{TESSERA_LOAD_BUILT_ENV} requires a private staged read-only bank snapshot")
             staged_bank = Path(pact_built_bank_dir).resolve(strict=True)
+        _spec_contract["validate_pact_mounts"](spec, stage, mounts, Path(cwd), staged_built_dir=staged_bank)
+        if staged_bank is not None:
             cache_resolved = Path(pact_kernel_cache_dir).resolve()
             if (_spec_contract["mount_paths_overlap"](cache_resolved, Path(spec["tessera_built"]["path"]).resolve())
                     or _spec_contract["mount_paths_overlap"](cache_resolved, staged_bank)):

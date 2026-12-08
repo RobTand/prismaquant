@@ -78,8 +78,8 @@ def pinned_tessera_mount(checkout, stage):
 
 
 def _read_regular_file_nofollow(path: Path, *, label: str) -> bytes:
-    """Single-open regular-file read refusing symlinks at the syscall boundary."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    """Single-open regular-file read refusing symlinks and FIFOs at the syscall boundary."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -94,6 +94,13 @@ def _read_regular_file_nofollow(path: Path, *, label: str) -> bytes:
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _retained_flags_match(token: str, flags: list[str]) -> bool:
+    """Match Tessera's retained_flags_match rule: exact HIP --offload-arch or CUDA code=<token>a?."""
+    if token.startswith("gfx"):
+        return f"--offload-arch={token}" in flags
+    return re.search(rf"(?:^|[\s,])code={re.escape(token)}a?(?:$|[\s,])", " ".join(flags)) is not None
 
 
 def _pinned_built_extension_names(checkout: Path) -> frozenset[str]:
@@ -224,7 +231,7 @@ def verify_built_extensions_bank(
         cflags = row.get("cflags")
         if (not isinstance(cflags, list) or not cflags
                 or any(not isinstance(flag, str) or not flag for flag in cflags)
-                or not any(token in flag for flag in cflags)):
+                or not _retained_flags_match(token, cflags)):
             raise ValueError(f"{name}: build.json cflags must target platform_token {token!r}")
         so_sha = row.get("library_so_sha256")
         canonical = row.get("library_canonical_code_sha256")
@@ -329,7 +336,7 @@ def mount_paths_overlap(left, right):
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def validate_pact_mounts(spec, stage, mounts, checkout):
+def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None):
     image = spec["container"]["image"]
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
         raise RuntimeError("PACT container image must have a digest")
@@ -340,7 +347,7 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
             raise RuntimeError("missing read-only pinned Tessera mount")
     built = spec.get("tessera_built")
     expected_built = None
-    built_source = None
+    bank_roots = []
     if built is not None:
         if not isinstance(built, dict) or set(built) != {"path", "build_json_sha256"}:
             raise RuntimeError("tessera_built must declare path and build_json_sha256 only")
@@ -353,7 +360,9 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
             required_names=_pinned_built_extension_names(checkout),
             **expectations,
         )
-        built_source = Path(expected_built["source"]).resolve()
+        bank_roots.append(Path(expected_built["source"]).resolve())
+        if staged_built_dir is not None:
+            bank_roots.append(Path(staged_built_dir).resolve(strict=True))
     tiers = (spec.get("env") or {}).get(SCRATCH_TIERS_ENV)
     if spec.get("env") != pact_container_environment(stage, image, tiers, built_extensions=expected_built is not None):
         raise RuntimeError("PACT container environment or PYTHONPATH differs from the stage")
@@ -380,7 +389,7 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
         source = Path(mount["source"]).resolve()
         if (any(mount_paths_overlap(target, path) for path in PACT_PROTECTED_TARGETS)
                 or not mount.get("readonly") and mount_paths_overlap(source, TESSERA_PINS_ROOT)
-                or built_source is not None and not mount.get("readonly") and mount_paths_overlap(source, built_source)):
+                or not mount.get("readonly") and any(mount_paths_overlap(source, root) for root in bank_roots)):
             raise RuntimeError("PACT mount overlaps the Tessera source, contract, built bank, or image runtime")
 
 
