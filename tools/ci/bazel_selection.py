@@ -477,6 +477,7 @@ def plan_revisions(root, directory, *, base, head, mode, java=None, jar=None,
             decision = everything(['source or graph evidence unavailable'], population['tests'])
     pin_change = mode == 'pr' and bool((changed | deleted) & {
         'prismaquant/tessera_runtime/tessera_serving_runtime_pin.json',
+        'prismaquant/tessera_serving_pin_core.py',
         'prismaquant/tessera_serving_runtime_pin.py',
         'prismaquant/tessera_legal_domain.py',
         'prismaquant/tessera_runtime_contract.py',

@@ -30859,7 +30859,7 @@ The whole configuration SHA and candidate input provenance use the existing `sea
 Default dev mode stamps drift and retains stored data. Schema, paired population,
 owned-byte, numerical and gate checks remain unconditional.
 
-The task suite supports two explicit `lm-eval` 0.4.12 backends and fails closed on unknown backends:
+The task suite supports two explicit `lm-eval` 0.4.12 backends (`task-suite` extra declares `lm-eval[hf,api]==0.4.12`; `test` extra pins `lm-eval[api]==0.4.12`) and fails closed on unknown backends:
 
 - `hf` (`HFLM`): requires a current checkpoint that its Hugging Face model classes can load.
   The shared HF capability guard (`require_hf_reader`) refuses unsupported declared `quant_method` formats (including `tessera`) before preflight, measurement and replay.
@@ -30912,7 +30912,7 @@ Tessera's single-rank Qwen3 smoke records a receipt and its fingerprint.
 Use the intended launch's own witness for task acceptance.
 [Tessera smoke record](https://github.com/RobTand/tessera/blob/e89757b9e39866dd253ca76215c112226724921f/docs/measurements/tessera-endpoint-witness-live-2026-10-09.md).
 
-The task-suite test modules run offline in the ordinary CPU gate without external network calls, downloads, GPUs, Docker, vLLM or an external `lm_eval` install.
+The task-suite test modules run offline in the ordinary CPU gate using the pinned `lm-eval[api]` package and a local loopback server without external network calls, downloads, GPUs, Docker or vLLM.
 
 HF task inputs declare tokenizer, tasks, device, dtype, sample count, few-shot count and all four seeds; `local-completions` inputs declare `pretrained`, `base_url`, `served_alias`, `tokenizer`, explicit `capabilities`, `witness` bindings, tasks and sampling.
 The receipt keeps task configurations, versions, model identity, samples, raw results and numerical metrics; serving-backed receipts also retain the bound witness artifact in `artifacts` alongside the owned `.lm_eval.json` and record offline witness metadata in `identity.serving_witness`.

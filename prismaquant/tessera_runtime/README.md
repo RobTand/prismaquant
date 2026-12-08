@@ -801,7 +801,7 @@ EDIT_JSON
 python3 - "$SHA" "$DIGEST" "$VER" <<'EDIT_CONSTS'
 import re, sys, pathlib
 sha, digest, ver = sys.argv[1:4]
-p = pathlib.Path("prismaquant/tessera_serving_runtime_pin.py")
+p = pathlib.Path("prismaquant/tessera_serving_pin_core.py")
 s = p.read_text()
 s = re.sub(r'TESSERA_SERVING_RUNTIME_PINNED_COMMIT = \(\n    "[^"]*"\n\)',
            'TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (\n    "%s"\n)' % sha, s, count=1)

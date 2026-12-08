@@ -5,15 +5,12 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-import sys
 import threading
-import types
 
-import requests
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
-from transformers import AutoTokenizer, PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizerFast
 
 from prismaquant.quality_replay import (
     OFFLINE_WITNESS_LIMITATION,
@@ -155,12 +152,12 @@ def make_serving_artifact_and_witness(
     if not (tok_dir / "tokenizer.json").is_file():
         tok_dir.mkdir(parents=True, exist_ok=True)
         tok = Tokenizer(WordLevel(
-            {"<unk>": 0, "<pad>": 1, "a": 2, "b": 3, "c": 4, "d": 5, "q": 6, "x": 7},
+            {"<unk>": 0, "<pad>": 1, "a": 2, "b": 3, "c": 4, "q": 5, "x": 6, "<eos>": 7},
             unk_token="<unk>",
         ))
         tok.pre_tokenizer = Whitespace()
         PreTrainedTokenizerFast(
-            tokenizer_object=tok, unk_token="<unk>", pad_token="<pad>",
+            tokenizer_object=tok, unk_token="<unk>", pad_token="<pad>", eos_token="<eos>",
         ).save_pretrained(tok_dir)
 
     shard_files = sorted(served.glob("*.safetensors"))
@@ -522,9 +519,16 @@ class LoopbackCompletionsServer:
         self.stop()
 
 
-def install_lm_eval_protocol_stub(monkeypatch, *, task_specs: dict[str, dict[str, object]]):
-    """Install a local protocol-faithful lm_eval test stub using sys.modules."""
-    recorded = {"local_completions_kwargs": [], "hflm_kwargs": []}
+def install_lm_eval_task_shim(monkeypatch, *, task_specs: dict[str, dict[str, object]]):
+    """Shim only offline task resolution/evaluation while using real LocalCompletionsAPI."""
+    import builtins
+    import lm_eval
+    from lm_eval.api.instance import Instance
+    import lm_eval.models.openai_completions as openai_mod
+    import lm_eval.tasks as tasks_mod
+
+    real_local_completions = openai_mod.LocalCompletionsAPI
+    recorded = {"local_completions_kwargs": [], "local_completions_models": [], "hf_imports": []}
 
     class _TaskObj:
         def __init__(self, name: str, spec: dict[str, object]):
@@ -539,6 +543,7 @@ def install_lm_eval_protocol_stub(monkeypatch, *, task_specs: dict[str, dict[str
         pass
 
     def _get_task_dict(tasks, task_manager=None):
+        del task_manager
         result = {}
         for item in tasks:
             name = item if isinstance(item, str) else item["task"]
@@ -552,110 +557,19 @@ def install_lm_eval_protocol_stub(monkeypatch, *, task_specs: dict[str, dict[str
                 result[name] = _TaskObj(name, spec)
         return result
 
-    class _LocalCompletionsAPI:
-        def __init__(
-            self,
-            *,
-            model=None,
-            pretrained=None,
-            base_url=None,
-            tokenizer=None,
-            tokenizer_backend="huggingface",
-            batch_size=1,
-            max_length=2048,
-            trust_remote_code=False,
-            seed=1234,
-            tokenized_requests=True,
-            timeout=30,
-            **kwargs,
-        ):
-            recorded["local_completions_kwargs"].append({
-                "model": model,
-                "pretrained": pretrained,
-                "base_url": base_url,
-                "tokenizer": tokenizer,
-                "tokenizer_backend": tokenizer_backend,
-                "batch_size": batch_size,
-                "max_length": max_length,
-                "trust_remote_code": trust_remote_code,
-                "seed": seed,
-                "tokenized_requests": tokenized_requests,
-                "timeout": timeout,
-                **kwargs,
-            })
-            self.model = model or pretrained
-            self.base_url = base_url
-            self.tokenizer_backend = tokenizer_backend
-            self.tokenized_requests = tokenized_requests
-            self._seed = seed
-            self.timeout = timeout
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                tokenizer, trust_remote_code=trust_remote_code,
-            )
+    class _RecordingLocalCompletionsAPI(real_local_completions):
+        def __init__(self, *args, **kwargs):
+            recorded["local_completions_kwargs"].append(dict(kwargs))
+            super().__init__(*args, **kwargs)
+            recorded["local_completions_models"].append(self)
 
-        @staticmethod
-        def parse_logprobs(outputs, tokens=None, ctxlens=None, **kwargs):
-            res = []
-            batch = outputs if isinstance(outputs, list) else [outputs]
-            for out in batch:
-                choices = sorted(out["choices"], key=lambda row: row["index"])
-                for choice, ctxlen in zip(choices, ctxlens):
-                    assert ctxlen > 0
-                    tokens_logprobs = choice["logprobs"]["token_logprobs"][ctxlen:-1]
-                    top_logprobs = choice["logprobs"]["top_logprobs"][ctxlen:-1]
-                    is_greedy = all(tok == max(top.values()) for tok, top in zip(tokens_logprobs, top_logprobs))
-                    res.append((sum(tokens_logprobs), is_greedy))
-            return res
+    original_import = builtins.__import__
 
-        @staticmethod
-        def parse_generations(outputs, **kwargs):
-            batch = outputs if isinstance(outputs, list) else [outputs]
-            res = []
-            for out in batch:
-                ordered = sorted(out["choices"], key=lambda row: row["index"])
-                res.extend(choice["text"] for choice in ordered)
-            return res
-
-        def _post(self, payload: dict) -> dict:
-            response = requests.post(self.base_url, json=payload, timeout=self.timeout)
-            response.raise_for_status()
-            return response.json()
-
-        def score_loglikelihood(self, context: str, continuation: str) -> tuple[float, bool]:
-            ctx_ids = self.tokenizer(context, add_special_tokens=False).input_ids
-            cont_ids = self.tokenizer(continuation, add_special_tokens=False).input_ids
-            full_ids = ctx_ids + cont_ids
-            prompt = full_ids if self.tokenized_requests else f"{context} {continuation}".strip()
-            out = self._post({
-                "model": self.model,
-                "prompt": prompt,
-                "temperature": 0,
-                "max_tokens": 1,
-                "logprobs": 1,
-                "seed": self._seed,
-                "echo": True,
-            })
-            return self.parse_logprobs(out, tokens=[full_ids], ctxlens=[len(ctx_ids)])[0]
-
-        def run_generate(self, prompt: str, max_tokens: int = 8) -> str:
-            out = self._post({
-                "model": self.model,
-                "prompt": prompt,
-                "max_tokens": max_tokens,
-                "temperature": 0,
-                "stop": ["\n"],
-                "seed": self._seed,
-            })
-            return self.parse_generations(out)[0]
-
-    class _HFLM:
-        def __init__(self, **kwargs):
-            recorded["hflm_kwargs"].append(dict(kwargs))
-            self.kwargs = kwargs
-            self.model = types.SimpleNamespace(config=types.SimpleNamespace(_commit_hash=None))
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                kwargs["tokenizer"], trust_remote_code=kwargs["trust_remote_code"],
-            )
+    def _forbid_hf_backend(name, *args, **kwargs):
+        if name == "lm_eval.models.huggingface" or name.startswith("lm_eval.models.huggingface."):
+            recorded["hf_imports"].append(name)
+            raise AssertionError("local-completions backend must never import lm_eval.models.huggingface")
+        return original_import(name, *args, **kwargs)
 
     def _simple_evaluate(
         *,
@@ -671,6 +585,7 @@ def install_lm_eval_protocol_stub(monkeypatch, *, task_specs: dict[str, dict[str
         bootstrap_iters=0,
     ):
         del log_samples, bootstrap_iters
+        assert isinstance(model, real_local_completions)
         results = {}
         n_samples = {}
         n_shot = {}
@@ -681,21 +596,32 @@ def install_lm_eval_protocol_stub(monkeypatch, *, task_specs: dict[str, dict[str
             spec = task_specs[name]
             output_type = spec["output_type"]
             if output_type in ("multiple_choice", "loglikelihood"):
-                ll_a, _ = model.score_loglikelihood("q", "a")
-                ll_b, _ = model.score_loglikelihood("q", "b")
+                (ll_a, _), (ll_b, _) = model.loglikelihood(
+                    [
+                        Instance("loglikelihood", {}, ("q", " a"), 0),
+                        Instance("loglikelihood", {}, ("q", " b"), 1),
+                    ],
+                    disable_tqdm=True,
+                )
                 results[name] = {"acc,none": 1.0 if ll_a > ll_b else 0.0}
             elif output_type == "loglikelihood_rolling":
-                ll, _ = model.score_loglikelihood("q", "a c")
+                (ll,) = model.loglikelihood_rolling(
+                    [Instance("loglikelihood_rolling", {}, ("q a c",), 0)],
+                    disable_tqdm=True,
+                )
                 results[name] = {"word_perplexity,none": float(abs(ll))}
             elif output_type == "generate_until":
-                generated = model.run_generate("q")
+                (generated,) = model.generate_until(
+                    [Instance("generate_until", {}, ("q", {"until": ["\n"], "max_gen_toks": 8}), 0)],
+                    disable_tqdm=True,
+                )
                 results[name] = {"exact_match,none": 1.0 if generated.strip() == "a" else 0.0}
             else:
-                raise ValueError(f"unsupported stub output_type {output_type!r}")
+                raise ValueError(f"unsupported shim output_type {output_type!r}")
             eff = limit if limit is not None else 1
             n_samples[name] = {"original": eff, "effective": eff}
             n_shot[name] = num_fewshot
-            versions[name] = "stub-1"
+            versions[name] = "shim-1"
             configs[name] = {"task": name, "output_type": output_type, "num_fewshot": num_fewshot}
         return {
             "results": results,
@@ -712,26 +638,9 @@ def install_lm_eval_protocol_stub(monkeypatch, *, task_specs: dict[str, dict[str
             "configs": configs,
         }
 
-    lm_eval_mod = types.ModuleType("lm_eval")
-    lm_eval_mod.simple_evaluate = _simple_evaluate
-    tasks_mod = types.ModuleType("lm_eval.tasks")
-    tasks_mod.TaskManager = _TaskManager
-    tasks_mod.get_task_dict = _get_task_dict
-    models_mod = types.ModuleType("lm_eval.models")
-    openai_mod = types.ModuleType("lm_eval.models.openai_completions")
-    openai_mod.LocalCompletionsAPI = _LocalCompletionsAPI
-    hf_mod = types.ModuleType("lm_eval.models.huggingface")
-    hf_mod.HFLM = _HFLM
-    utils_mod = types.ModuleType("lm_eval.utils")
-    utils_mod.handle_non_serializable = str
-
-    for mod_name, mod in (
-        ("lm_eval", lm_eval_mod),
-        ("lm_eval.tasks", tasks_mod),
-        ("lm_eval.models", models_mod),
-        ("lm_eval.models.openai_completions", openai_mod),
-        ("lm_eval.models.huggingface", hf_mod),
-        ("lm_eval.utils", utils_mod),
-    ):
-        monkeypatch.setitem(sys.modules, mod_name, mod)
+    monkeypatch.setattr(builtins, "__import__", _forbid_hf_backend)
+    monkeypatch.setattr(lm_eval, "simple_evaluate", _simple_evaluate)
+    monkeypatch.setattr(tasks_mod, "TaskManager", _TaskManager)
+    monkeypatch.setattr(tasks_mod, "get_task_dict", _get_task_dict)
+    monkeypatch.setattr(openai_mod, "LocalCompletionsAPI", _RecordingLocalCompletionsAPI)
     return recorded

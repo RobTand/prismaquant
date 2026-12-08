@@ -77,6 +77,15 @@ TEST_INPUTS = {
         data = ["//:files/prismaquant/serving_runtime_patches"],
         reason = "it reads each patch set's MANIFEST.json through SERVING_RUNTIME_PATCH_SETS_DIR, a path imported from the module.",
     ),
+    "//tests:test_task_suite": struct(
+        deps = [
+            "@pq_pip//aiohttp",
+            "@pq_pip//requests",
+            "@pq_pip//tenacity",
+            "@pq_pip//tiktoken",
+        ],
+        reason = "lm-eval LocalCompletionsAPI checks and imports the api extra packages (aiohttp, requests, tenacity, tiktoken), which uv export flattens out of lm-eval's Bazel wheel metadata.",
+    ),
     "//tests:test_tool_imports_1304": struct(
         modules = ["scripts/", "tools/"],
         reason = "it parses every file under tools and scripts and imports each prismaquant and tools module they name.",
