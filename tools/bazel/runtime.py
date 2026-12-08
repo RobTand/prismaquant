@@ -75,7 +75,7 @@ def rust_engines(environ, private):
             path_env, sha_env, mode = rust_env.KNOWN_CRATES[name]
             crates[name] = {'path': os.path.realpath(Path(runfiles, entry['path'])), 'sha256': entry['sha256'],
                             'path_env': path_env, 'sha256_env': sha_env,
-                            **({'mode_env': mode[0], 'mode_value': mode[1]} if mode else {})}
+                            **({'mode_env': mode[0], 'mode_value': mode[1][0]} if mode else {})}
     manifest = private / 'rust_bins_manifest.json'
     manifest.write_text(json.dumps({'schema': rust_env.MANIFEST_SCHEMA, 'arch': built['arch'], 'crates': crates}))
     return rust_env.load_rust_env(manifest)

@@ -24,12 +24,12 @@ EXPECTED_CRATE_CONTRACT: dict[str, tuple[str, str | None, tuple[str, str] | None
     "pq-allocator-core-rs": (
         "PQ_ALLOCATOR_CORE_RS_LIB",
         "PQ_ALLOCATOR_CORE_RS_SHA256",
-        ("PQ_ALLOCATOR_CORE_ENGINE", "rust"),
+        ("PQ_ALLOCATOR_CORE_ENGINE", ("rust",)),
     ),
     "pq-anchored-cost-rs": (
         "PQ_ANCHORED_COST_RS_LIB",
         "PQ_ANCHORED_COST_RS_SHA256",
-        ("PQ_ANCHORED_COST_ENGINE", "rust"),
+        ("PQ_ANCHORED_COST_ENGINE", ("rust",)),
     ),
     "pq-catalog-rs": ("PQ_CATALOG_RS", "PQ_CATALOG_RS_SHA256", None),
     "pq-frontier-trace-rs": ("PQ_FRONTIER_TRACE_RS", "PQ_FRONTIER_TRACE_RS_SHA256", None),
@@ -37,7 +37,7 @@ EXPECTED_CRATE_CONTRACT: dict[str, tuple[str, str | None, tuple[str, str] | None
     "pq-joint-quanta-rs": (
         "PQ_JOINT_QUANTA_RS",
         "PQ_JOINT_QUANTA_RS_SHA256",
-        ("PQ_JOINT_QUANTA_RS_MODE", "auto"),
+        ("PQ_JOINT_QUANTA_RS_MODE", ("auto", "rust")),
     ),
     "pq-measured-prices-rs": (
         "PRISMAQUANT_MEASURED_PRICES_RS",
@@ -72,7 +72,7 @@ def _write_full_manifest(tmp_path: Path, *, arch: str | None = None) -> tuple[Pa
         }
         if mode_pair is not None:
             entry["mode_env"] = mode_pair[0]
-            entry["mode_value"] = mode_pair[1]
+            entry["mode_value"] = mode_pair[1][0]
         crates_doc[name] = entry
 
     manifest = tmp_path / "manifest.json"
@@ -109,7 +109,7 @@ def test_all_13_crates_and_27_env_keys(tmp_path: Path) -> None:
         if sha_env is not None:
             assert env[sha_env] == shas[name]
         if mode_pair is not None:
-            assert env[mode_pair[0]] == mode_pair[1]
+            assert env[mode_pair[0]] == mode_pair[1][0]
 
 
 def test_shell_exports_quoting_and_injection_rejection() -> None:
@@ -356,3 +356,16 @@ def test_activate_default_rust_env_tampered_artifact_fails_closed(tmp_path):
     }))
     with pytest.raises(RustEnvError, match="sha256 mismatch"):
         activate_default_rust_env(index_path, expected_arch="x86_64", environ={})
+
+
+@pytest.mark.parametrize('mode', ['auto', 'rust', 'python'])
+def test_joint_quanta_manifest_accepts_auto_and_the_published_rust_mode(tmp_path, mode):
+    manifest, _, _ = _write_full_manifest(tmp_path)
+    doc = json.loads(manifest.read_text())
+    doc['crates']['pq-joint-quanta-rs']['mode_value'] = mode
+    manifest.write_text(json.dumps(doc))
+    if mode == 'python':
+        with pytest.raises(RustEnvError, match='PQ_JOINT_QUANTA_RS_MODE'):
+            load_rust_env(manifest)
+    else:
+        assert load_rust_env(manifest)['PQ_JOINT_QUANTA_RS_MODE'] == mode
