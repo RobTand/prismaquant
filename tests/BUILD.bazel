@@ -33777,6 +33777,9 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/incremental_probe",
+        "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/registry",
+        "@pq_pip//pytest",
     ],
 )
 
