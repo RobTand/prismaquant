@@ -81,6 +81,11 @@ crate.from_cargo(
     manifests = ["//:rust/crates/pq-graph-rs/Cargo.toml"],
 )
 crate.from_cargo(
+    name = "crates_io",
+    cargo_lockfile = "//:rust/crates/pq-io-rs/Cargo.lock",
+    manifests = ["//:rust/crates/pq-io-rs/Cargo.toml"],
+)
+crate.from_cargo(
     name = "crates_joint_quanta",
     cargo_lockfile = "//:rust/crates/pq-joint-quanta-rs/Cargo.lock",
     manifests = ["//:rust/crates/pq-joint-quanta-rs/Cargo.toml"],
@@ -105,4 +110,4 @@ crate.from_cargo(
     cargo_lockfile = "//:rust/crates/pq-tessera-allocator-rs/Cargo.lock",
     manifests = ["//:rust/crates/pq-tessera-allocator-rs/Cargo.toml"],
 )
-use_repo(crate, "crates_pact_solve", "crates_alloc_candidates", "crates_catalog", "crates_graph", "crates_joint_quanta", "crates_measured_prices", "crates_rate_surface", "crates_shipcard", "crates_tessera_allocator")
+use_repo(crate, "crates_pact_solve", "crates_alloc_candidates", "crates_catalog", "crates_graph", "crates_io", "crates_joint_quanta", "crates_measured_prices", "crates_rate_surface", "crates_shipcard", "crates_tessera_allocator")
