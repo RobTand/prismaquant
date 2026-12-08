@@ -9,7 +9,10 @@ from statistics import mean, stdev
 from .commingling_receipt import ComminglingScope, load_commingling_penalties
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_campaign_io import campaign_label, campaign_json, fit_placements, placement_layout, pin, read_pin, require, write
-from .pact_campaign_io import require_campaign_runtime, require_plan_serving_image
+from .pact_campaign_io import (
+    normalize_stage2_native_extensions, require_campaign_runtime, require_contract_native_extensions,
+    require_plan_serving_image, validate_native_extensions,
+)
 from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
 
@@ -213,7 +216,7 @@ def assemble_stage2(spec, base, output):
     require(window_ids["fit"].isdisjoint(window_ids["gate"]), "fit and gate token windows overlap")
     coordinates, synchronous = {}, {}
     ranks = range(plan["tensor_parallel"])
-    binaries = {str(r): {} for r in ranks}
+    observed_binaries = {str(r): {} for r in ranks}
     censuses = defaultdict(list)
     boundaries, checkpoints = defaultdict(list), defaultdict(lambda:defaultdict(list))
     runtime, phases, prime, order, phase_shapes = None,None,None,None,None
@@ -259,8 +262,8 @@ def assemble_stage2(spec, base, output):
             require((arm,r,records["manifest"]["sha256"]) == (census["arm"],census["rank"],census["checkpoint_manifest_sha256"])
                     and runtime in (None,census["runtime"]) and prime in (None,census["isolated_stream_prime_cycles"]), "different arm runtime")
             runtime,prime = census["runtime"],census["isolated_stream_prime_cycles"]
-            for filename, digest in census["native_extensions"].items():
-                require(binaries[str(r)].setdefault(filename, digest) == digest, "different mapped kernel build")
+            for filename, digest in validate_native_extensions(census.get("native_extensions")).items():
+                observed_binaries[str(r)].setdefault(filename, set()).add(digest)
             require(runtime["tp"] == len(ranks), "measured world size differs from topology")
             require(prime > 0 and trials["prime_cycles"] == prime and trials["measurement"] == inputs, "different trial calibration or stream prime")
             shapes = {k:dict(M=len(c["windows"])*c["context_length"],batch_size=len(c["windows"]),context_length=c["context_length"])
@@ -321,6 +324,7 @@ def assemble_stage2(spec, base, output):
     edges = [[f"{l}->{r}",l,r] for l,r in zip(solver_order,solver_order[1:])]
     trace = dict(edges=edges) if edges else dict(edges=edges, order=solver_order)
     evidence["trace"] = write(output,"trace.json",codec.encoded(trace))
+    binaries = normalize_stage2_native_extensions(observed_binaries, runtime)
     evidence["protocol"] = write(output,"protocol.json",codec.encoded(dict(census_isolated_stream_prime_cycles=prime,
                         trial_isolated_stream_prime_cycles=prime,gate_phases=coordinates.get("gate", coordinates["fit"]),arms=spec["arms"],native_extensions=binaries)))
     operators,backings = {},[]
@@ -361,6 +365,7 @@ def assemble_stage2(spec, base, output):
         parsed.tessera_commit, parsed.contract_sha256, parsed.serving_source_sha256,
         parsed.runtime_image_digest, image=parsed.runtime_image)
     require_plan_serving_image(plan, image, contract=contract)
+    require_contract_native_extensions(binaries, contract)
     evidence["resident_tensors"]=write(output,"backings.json",codec.encoded(dict(scope_sha256=parsed.digest(),
                                      modules={k:v["modules"] for k,v in operators.items()},backings=backings)))
     def pooled(cases):

@@ -26514,8 +26514,7 @@ It syncs the staged filesystem before publication and the destination parent aft
 Keep the capture directory at its published path. The reference binds its manifest and census by absolute path and digest.
 Stage 1 checks native routing against the fit trace. Stage 2 replays the appropriate split and derives the
 fit histogram from the pinned route IDs. It checks expected scope fields
-against the census. Each worker hashes its mapped Tessera extensions. Stage 4
-checks their digests against the Stage 2 binaries for its rank. Qwen4 binds the text-only Triton MoE and lazy safetensors
+against the census. Each worker hashes its mapped Tessera extensions. When every Stage 2 arm reports one digest per extension filename (e.g. from a shared pre-built bank), `join-stage2` records that single digest string and Stage 4 enforces exact byte equality per rank; when ephemeral per-job `nvcc` JIT builds under one bit-identical pinned immutable serving runtime (`image_digest`, `tessera_commit`, `contract_sha256`, `serving_source_sha256`, `packages`, `flags`) produce multiple raw ELF digests, `join-stage2` records the sorted observed digest set per contract-declared extension filename and Stage 4 verifies immutable runtime equality, `kernel_build_sha256`, and that every served extension filename belongs to Stage 2's observed set for its rank (#5973). Qwen4 binds the text-only Triton MoE and lazy safetensors
 options used in the BF16 smoke to the plan and serving receipts. Its research
 menu requests the routed FP8 T2 R1024 and FP4 T2 R896 rungs in the #2405 qualification plan.
 The slowest rank sets the cost of each synchronous span. Each Stage 1 worker

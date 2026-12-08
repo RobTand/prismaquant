@@ -259,6 +259,119 @@ def require(condition, message):
         raise ValueError(message)
 
 
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+_IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def immutable_serving_runtime(runtime):
+    """True iff every immutable serving identity field is cryptographically pinned."""
+    if not isinstance(runtime, dict):
+        return False
+    packages = runtime.get("packages")
+    flags = runtime.get("flags")
+    return (
+        isinstance(runtime.get("image_digest"), str) and bool(_IMAGE_DIGEST.fullmatch(runtime["image_digest"]))
+        and isinstance(runtime.get("tessera_commit"), str) and bool(_HEX40.fullmatch(runtime["tessera_commit"]))
+        and isinstance(runtime.get("contract_sha256"), str) and bool(_HEX64.fullmatch(runtime["contract_sha256"]))
+        and isinstance(runtime.get("serving_source_sha256"), str)
+        and bool(_HEX64.fullmatch(runtime["serving_source_sha256"]))
+        and isinstance(packages, dict) and bool(packages)
+        and all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in packages.items())
+        and isinstance(flags, dict)
+    )
+
+
+def validate_native_extensions(extensions, where="mapped native extensions"):
+    """Validate one rank's filename -> sha256 map of loaded native extensions."""
+    require(isinstance(extensions, dict) and bool(extensions), f"empty or invalid {where}")
+    validated = {}
+    for filename, digest in extensions.items():
+        require(
+            isinstance(filename, str) and bool(filename) and Path(filename).name == filename
+            and isinstance(digest, str) and bool(_HEX64.fullmatch(digest)),
+            f"invalid {where}",
+        )
+        validated[filename] = digest
+    return validated
+
+
+def require_contract_native_extensions(binaries, contract):
+    """Require every extension filename in multi-digest mode to match the pinned contract."""
+    from fnmatch import fnmatchcase
+
+    if not any(isinstance(val, list) for by_file in binaries.values() for val in by_file.values()):
+        return
+    patterns = [row["filename_glob"] for row in contract["native_extensions"]]
+    for by_file in binaries.values():
+        for filename in by_file:
+            require(any(fnmatchcase(filename, pattern) for pattern in patterns),
+                    f"unlisted mapped native extension: {filename}")
+
+
+def normalize_stage2_native_extensions(observed, runtime):
+    """Normalize per-rank filename -> observed digest sets for Stage 2 protocol.json (#5973).
+
+    Single-build campaigns (e.g. a shared pre-built LOAD_BUILT_ENV bank) keep filename -> str
+    so Stage 4 enforces exact ELF byte equality. Ephemeral per-job nvcc JIT campaigns under
+    one bit-identical immutable runtime record filename -> sorted unique list[str] across all
+    ranks, failing closed whenever runtime identity is not fully pinned.
+    """
+    multi = any(len(digests) > 1 for by_file in observed.values() for digests in by_file.values())
+    if not multi:
+        return {
+            rank: {filename: next(iter(digests)) for filename, digests in sorted(by_file.items())}
+            for rank, by_file in sorted(observed.items())
+        }
+    require(immutable_serving_runtime(runtime), "different mapped kernel build")
+    return {
+        rank: {filename: sorted(digests) for filename, digests in sorted(by_file.items())}
+        for rank, by_file in sorted(observed.items())
+    }
+
+
+def verify_served_native_extensions(loaded_by_rank, binaries, runtime, scope, *, contract):
+    """Verify Stage 4 loaded native extensions against Stage 2's recorded protocol (#5973)."""
+    require(
+        isinstance(binaries, dict) and set(binaries) == {str(r) for r in range(len(loaded_by_rank))},
+        "served kernel differs from Stage 2",
+    )
+    require(
+        all(isinstance(by_file, dict) and bool(by_file) for by_file in binaries.values()),
+        "served kernel differs from Stage 2",
+    )
+    values = [val for by_file in binaries.values() for val in by_file.values()]
+    if all(isinstance(val, str) for val in values):
+        for rank, loaded in enumerate(loaded_by_rank):
+            expected = validate_native_extensions(binaries[str(rank)], "Stage 2 native extensions")
+            observed = validate_native_extensions(loaded, "served native extensions")
+            require(observed.items() <= expected.items(), "served kernel differs from Stage 2")
+        return
+    require(
+        all(isinstance(val, list) for val in values)
+        and immutable_serving_runtime(runtime)
+        and scope.serving_source_sha256 == runtime["serving_source_sha256"],
+        "served kernel differs from Stage 2",
+    )
+    has_multi = False
+    for rank, loaded in enumerate(loaded_by_rank):
+        by_file = binaries[str(rank)]
+        for filename, digests in by_file.items():
+            require(
+                isinstance(filename, str) and bool(filename) and Path(filename).name == filename
+                and isinstance(digests, list) and bool(digests)
+                and all(isinstance(d, str) and bool(_HEX64.fullmatch(d)) for d in digests)
+                and digests == sorted(set(digests)),
+                "served kernel differs from Stage 2",
+            )
+            if len(digests) > 1:
+                has_multi = True
+        observed = validate_native_extensions(loaded, "served native extensions")
+        require(observed.keys() <= by_file.keys(), "served kernel differs from Stage 2")
+    require(has_multi, "served kernel differs from Stage 2")
+    require_contract_native_extensions(binaries, contract)
+
+
 def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True):
     """Bind the job's image pins to the plan; a launcher image must also be the running one."""
     import os
