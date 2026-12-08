@@ -529,7 +529,6 @@ def cached_head_input(root, monkeypatch, *, arch, image, model_type, formats, le
                 input_scales=scales if STATIC_NVFP4 in formats else None)
     monkeypatch.setattr("prismaquant.pact_campaign_io.in_container", lambda: False)
     monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", lambda paths: all(p.is_file() for p in paths))
-    monkeypatch.setattr("prismaquant.tessera_producer_tree.source_manifest_holds", lambda *_, **__: True)
     wires = root / "wires"
     pact_campaign_wire._encode_wire_shard(plan, spec, root, wires, "cpu", block, [unit], formats,
                                          ActivationSource.from_capture(fit))
@@ -592,8 +591,7 @@ def test_cached_legacy_glm_head_binds_the_image(tmp_path, monkeypatch, put):
     assert binding["manifest_sha256"] == file_sha256hex(checkpoint / "tessera_serving_manifest.json")
 
 
-@pytest.mark.parametrize("container", [False, True])
-def test_export_arm_checks_its_producer_tree_on_a_host_and_its_mounts_in_a_container(tmp_path, monkeypatch, put, container):
+def test_export_arm_checks_its_producer_tree_on_a_host_and_its_mounts_in_a_container(tmp_path, monkeypatch, put, capsys):
     import tessera
     from prismaquant.pact_campaign_io import readonly_files
     from prismaquant.pact_campaign_offload import export_arm
@@ -602,16 +600,28 @@ def test_export_arm_checks_its_producer_tree_on_a_host_and_its_mounts_in_a_conta
     spec = cached_head_input(tmp_path, monkeypatch, arch="Glm5NextForConditionalGeneration", model_type="glm5_next",
                              image=GLM_IMAGE, formats=(fmt,), legacy=True)
     spec["assignment"] = put("assignment.json", {"lm_head": fmt})
-    export_plan(spec, tmp_path, tmp_path)
-    trees = []
-    monkeypatch.setattr("prismaquant.tessera_producer_tree.source_manifest_holds",
-                        lambda root, commit, *, strict: trees.append((root, strict)) or False)
-    monkeypatch.setattr("prismaquant.pact_campaign_io.in_container", lambda: container)
+    put("arm.json", spec)
+    holder = Path(tessera.__file__).resolve().parents[1]
+    mounts = []
+
+    def mount(stage, commit, contract, source=tmp_path):
+        mounts.append(stage)
+        return dict(source=str(source), target="/tessera-producer", readonly=True)
+
+    monkeypatch.setattr("prismaquant.campaign_container_spec.pact_tessera_mount", mount)
+    with pytest.raises(SystemExit) as refused:
+        campaign_main(["export-arm", str(tmp_path / "arm.json"), str(tmp_path / "refused")])
+    assert refused.value.code == 2 and "outside its provisioned producer tree" in capsys.readouterr().err
+    monkeypatch.setattr("prismaquant.campaign_container_spec.pact_tessera_mount",
+                        lambda *args: mount(*args, source=holder))
+    campaign_main(["export-arm", str(tmp_path / "arm.json"), str(tmp_path / "host")])
+    assert mounts == ["export-arm", "export-arm"] and (tmp_path / "host" / "export_binding.json").is_file()
+    monkeypatch.setattr("prismaquant.pact_campaign_io.in_container", lambda: True)
     monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", readonly_files)
-    with pytest.raises(ValueError, match="read-only mount" if container else "differs from its provisioned manifest"):
+    export_plan(spec, tmp_path, tmp_path)
+    with pytest.raises(ValueError, match="read-only mount"):
         export_arm(spec, tmp_path, tmp_path)
-    assert trees == ([] if container else [(Path(tessera.__file__).resolve().parents[2], True)])
-    assert not (tmp_path / "export_binding.json").exists()
+    assert mounts == ["export-arm", "export-arm"] and not (tmp_path / "export_binding.json").exists()
 
 
 def test_host_export_binds_the_serving_image_without_its_launcher(tmp_path, monkeypatch):

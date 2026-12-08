@@ -333,12 +333,6 @@ def export_arm(spec, base, output):
     measured_environment(plan, spec, "serving", launcher=container)
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
-    if not container:
-        # The container launcher checks the mounted producer tree; a host process checks the tree it imported.
-        import tessera
-        from .tessera_producer_tree import source_manifest_holds
-        require(source_manifest_holds(Path(tessera.__file__).resolve().parents[2], runtime_pin.producer_commit, strict=True),
-                "the imported Tessera producer tree differs from its provisioned manifest")
     head = output_head_tensor(plan)
     if head or plan.get("environment"):
         qualified_image(plan, spec["image"])

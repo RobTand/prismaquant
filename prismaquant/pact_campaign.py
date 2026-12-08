@@ -223,6 +223,18 @@ def _stage_scratch(root: Path, *, vllm_rpc: bool = False, resolve_fla_config: bo
                     raise
 
 
+def _require_pinned_producer(stage):
+    """A host stage has no container launcher to check its Tessera tree, so it checks the tree it imported."""
+    import tessera
+    from .campaign_container_spec import pact_tessera_mount
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+
+    pin = load_tessera_serving_runtime_pin()
+    mount = pact_tessera_mount(stage, pin.producer_commit, pin.contract_sha256)
+    require(Path(tessera.__file__).resolve().parents[1] == Path(mount["source"]),
+            f"{stage} imported Tessera from outside its provisioned producer tree")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("wire-shard", "capture-routes", "capture-hessians", "placements", "jobs",
@@ -289,7 +301,10 @@ def main(argv=None):
             elif args.stage == "price":
                 price(spec, base, staged)
             elif args.stage == "export-arm":
+                from .pact_campaign_io import in_container
                 from .pact_campaign_offload import export_arm
+                if not in_container():
+                    _require_pinned_producer(args.stage)
                 _stage_attr("export_plan")(spec, base, staged)
                 export_arm(spec, base, staged)
             elif args.stage == "export-plan":
