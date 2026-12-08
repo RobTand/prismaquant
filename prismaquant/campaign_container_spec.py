@@ -53,13 +53,18 @@ def pact_tessera_mount(stage, producer_commit, contract_sha256):
     return dict(source=str(source), target=str(target), readonly=True)
 
 
+#: Stage 1 plane tiers the jobs request declares (``hardware_tiers.scratch_tiers``).
+SCRATCH_TIERS_ENV = "PRISMAQUANT_SCRATCH_TIERS"
+
+
 def pinned_tessera_mount(checkout, stage):
     """The checked Tessera mount for ``stage``, from the checkout's tracked pin."""
     pin = json.loads((Path(checkout) / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json").read_bytes())
     return pact_tessera_mount(stage, pin.get("producer_commit", pin.get("commit")), pin["contract_sha256"])
 
 
-def pact_container_environment(stage, image):
+def pact_container_environment(stage, image, scratch_tiers=None):
+    """``scratch_tiers`` is the planner's encoded tier list, passed through unchanged."""
     path = "/workspace"
     if stage in PACT_PRODUCER_STAGES:
         path += f":{TESSERA_PRODUCER_TARGET}"
@@ -68,6 +73,8 @@ def pact_container_environment(stage, image):
         env["FLA_CACHE_MODE"] = "strict"
     if stage in PACT_SERVING_STAGES:
         env["TESSERA_SERVE_MODE"] = "resident"
+    if scratch_tiers is not None:
+        env[SCRATCH_TIERS_ENV] = scratch_tiers
     return env
 
 
@@ -94,8 +101,22 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
     image = spec["container"]["image"]
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
         raise RuntimeError("PACT container image must have a digest")
-    if spec.get("env") != pact_container_environment(stage, image):
+    tiers = (spec.get("env") or {}).get(SCRATCH_TIERS_ENV)
+    if spec.get("env") != pact_container_environment(stage, image, tiers):
         raise RuntimeError("PACT container environment or PYTHONPATH differs from the stage")
+    for tier in json.loads(tiers or "[]"):
+        path = Path(tier["path"])
+        # The resolved directory decides: a symlink must not lead into the pool, the pins or the checkout.
+        resolved = path.resolve()
+        protected = (Path("/mnt/shared"), Path(TESSERA_PINS_ROOT).resolve(), Path(checkout).resolve())
+        inputs = [Path(m[side]) if side == "target" else Path(m[side]).resolve()
+                  for m in mounts if m.get("readonly") for side in ("source", "target")]
+        if (stage != "stage1" or type(tier.get("max_bytes")) is not int or tier["max_bytes"] <= 0
+                or any(mount_paths_overlap(place, root) for place in (path, resolved) for root in protected)
+                or any(mount_paths_overlap(place, other) for place in (path, resolved) for other in inputs)
+                or not any(mount == dict(source=str(path), target=str(path), readonly=False) for mount in mounts)):
+            raise RuntimeError("a Stage 1 scratch tier needs a writable identity mount outside /mnt/shared, the pins, "
+                               "the checkout and every read-only mount, and a positive max_bytes")
     expected = None
     if stage != "capture-routes":
         expected = pinned_tessera_mount(checkout, stage)

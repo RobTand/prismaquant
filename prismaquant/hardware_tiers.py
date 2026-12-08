@@ -1,0 +1,140 @@
+"""Device capability and bandwidth-ordered scratch tiers.
+
+The facts come from the device, never from a host name. On unified memory the
+device and the host share one physical pool: a host copy frees nothing, so host
+RAM is never a spill tier there. Below a discrete device, pinned host RAM is the
+first tier. Storage tiers follow in their declared bandwidth order. The scratch
+store refuses network and RAM file systems, except a tier declared ``rdma``: an
+NFS mount over RDMA, such as a RAM disk on another host. Never declare a ZFS
+export as a spill tier.
+"""
+import math
+import shutil
+from collections.abc import Callable
+from typing import NamedTuple
+
+
+class Capability(NamedTuple):
+    kind: str  # "cuda", "mps" or "cpu"
+    unified: bool  # one physical pool serves the device and the host
+    device_bytes: int
+
+
+def capability(device):
+    """The device reports unified memory (``is_integrated``); no environment setting overrides it."""
+    import torch
+    from .io_spans import host_memory
+
+    device = torch.device(device)
+    if device.type == "cuda":
+        props = torch.cuda.get_device_properties(device)
+        return Capability("cuda", bool(getattr(props, "is_integrated", False)), int(props.total_memory))
+    return Capability(device.type, True, host_memory()[1])
+
+
+class Tier(NamedTuple):
+    name: str  # "device", "pinned" or a scratch directory
+    bytes_per_second: float
+    admits: Callable[[int], bool]  # whether the tier can hold this many bytes of planes
+    rdma: bool = False
+
+
+def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10):
+    """Memory first, then each declared directory, fastest first.
+
+    ``fits(cpu_bytes=, device_bytes=)`` reads the memory guard. A memory tier
+    charges its planes beside the ``(device, host)`` bytes that the phase still
+    needs, on both sides: the guard's host floor counts both, and on unified
+    memory one pool serves them. A directory keeps ``headroom`` of its file
+    system free and holds at most its declared ``max_bytes``. An ``rdma`` tier
+    declares ``max_bytes``: the hosts that share it must not each claim all of
+    its free bytes.
+    """
+    for d in declared:
+        if set(d) - {"path", "bytes_per_second", "max_bytes", "rdma"} or (d.get("rdma") and "max_bytes" not in d):
+            raise ValueError(f"invalid scratch tier {d}: an rdma tier declares max_bytes")
+    def admits_disk(path, cap=math.inf):
+        def admits(nbytes):
+            usage = shutil.disk_usage(path)
+            return nbytes <= min(cap, usage.free - headroom * usage.total)
+        return admits
+
+    device, host = beside
+    memory = [Tier("device", math.inf, lambda nbytes: fits(cpu_bytes=host, device_bytes=device + nbytes))]
+    if not cap.unified:
+        memory.append(Tier("pinned", math.inf, lambda nbytes: fits(cpu_bytes=host + nbytes, device_bytes=device)))
+    disks = sorted(declared, key=lambda tier: -tier.get("bytes_per_second", 0))
+    return memory + [Tier(d["path"], d.get("bytes_per_second", 0), admits_disk(d["path"], d.get("max_bytes", math.inf)),
+                          d.get("rdma", False)) for d in disks]
+
+
+class _Pinned(dict):
+    def __setitem__(self, key, tensor):
+        super().__setitem__(key, tensor.detach().cpu().pin_memory())
+
+
+class _Slab:
+    """A device plane as one allocation made at placement.
+
+    Its slots never share allocator segments with transients, and the guard's reading holds all its bytes from the start.
+    """
+    def __init__(self, shape, dtype, keys, device):
+        import torch
+        self.slots, self.written = dict(zip(keys, torch.empty((len(keys), *shape), dtype=dtype, device=device))), set()
+
+    def __setitem__(self, key, tensor):
+        self.slots[key].copy_(tensor)
+        self.written.add(key)
+
+    def __getitem__(self, key):
+        if key not in self.written:
+            raise KeyError(key)
+        return self.slots[key]
+
+
+class _Disk:
+    def __init__(self, store):
+        self.store = store
+
+    def __setitem__(self, key, tensor):
+        self.store[key] = tensor.detach().cpu()
+
+    def __getitem__(self, key):
+        return self.store[key]
+
+
+def planes(tiers, scope, device):
+    """Put each requested plane on the fastest tier that admits it and opens, in request order.
+
+    A directory that its file system or the store refuses falls through to the next tier.
+    """
+    placed = [0] * len(tiers)
+
+    def place(name, shape, dtype, keys):
+        slot = math.prod(shape) * dtype.itemsize
+        total = slot * len(keys)
+        for i, tier in enumerate(tiers):
+            try:
+                if not tier.admits(placed[i] + total):
+                    continue
+            except OSError as error:  # an unreadable directory, such as a missing mount
+                print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
+                continue
+            if tier.name in ("device", "pinned"):
+                plane = _Slab(shape, dtype, keys, device) if tier.name == "device" else _Pinned()
+            else:
+                from .perturbed_x_cache import ExactCotangentScratch
+                try:
+                    store = ExactCotangentScratch([dict(name=f"cotangent-{a}-{b}", dtype=str(dtype), shape=list(shape),
+                                                        tensor_bytes=slot) for a, b in keys],
+                                                  directory=tier.name, max_bytes=total, rdma=tier.rdma)
+                except (OSError, ValueError) as error:
+                    print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
+                    continue
+                scope.callback(store.close)
+                plane = _Disk(store)
+            placed[i] += total
+            print(f"[scratch] {name} plane: {total} bytes on tier {tier.name}", flush=True)
+            return plane
+        raise RuntimeError(f"no scratch tier admits the {name} plane ({total} bytes)")
+    return place

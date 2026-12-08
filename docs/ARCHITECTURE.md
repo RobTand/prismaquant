@@ -26379,9 +26379,12 @@ PACT capture stages (`capture-routes`, `capture-hessians`, `stage1`) export
 `FLA_CACHE_MODE=strict` and resolve `FLA_CONFIG_DIR` per installed Triton minor
 (`prismaquant/fla_configs/gb10` for Triton 3.6, `gb10-triton-3.8` for Triton 3.8)
 so GB10 FLA Triton kernels run bitwise-identically across fresh container processes
-without applying Triton 3.8 pins onto Triton 3.6 runtimes. On CUDA Spark hosts,
-`campaign_capture_guard` splits the CPU cgroup cap from the device envelope
-(`total_memory - max(host_floor + margin, total_memory // 8)`), enforces that
+without applying Triton 3.8 pins onto Triton 3.6 runtimes. On CUDA devices,
+`campaign_capture_guard` splits the CPU cgroup cap from the device envelope.
+`hardware_tiers.capability` reads unified memory from the device (`is_integrated`), never from a host name or an
+environment setting.
+A unified device keeps `max(host_floor + margin, total_memory // 8)` back; a discrete
+device keeps `total_memory // 8` back, because its host floor is in host RAM. The guard enforces that
 CUDA allocator fraction via `enforce_device_envelope` while preserving any
 tighter existing allocator limit, keeps the unified physical `MemAvailable`
 floor enforced over CPU + device reservations, accounts for `RowEmbedding` host
@@ -26528,27 +26531,69 @@ Each job groups producer shards by consecutive decoder layer ranges, including f
 The bundle mounts the work directory and each safe shared external wire directory read-only.
 Planning refuses protected or writable wire paths and launcher arguments that exceed the Linux size limit.
 It writes results under `work_dir/b2-bundles`.
-The worker loads the teacher once. It computes the native taps once per fit sequence and shares the Fisher distribution across probes.
-It builds each probe's logit cotangent in closed form, bit for bit the autograd gradient of `fisher_probe_scalar`, and starts the backward at the logits.
-For Qwen4 MoE decoder layers on CUDA with at least eight probes, the worker reserves space for a backward graph.
-When it fits, the first probe warms the native backward kernels. The remaining probes replay them on the same sequence and stream.
-Each forward pass checks the native route IDs and weights against its fit row.
-Before decoding, it checks all waves against the CPU cap, device envelope and physical host floor.
+The worker runs Stage 1 layer-major (`prismaquant/layer_major.py`) on a streamed teacher
+(`streaming_model.streamed_source_model`): the head stays resident, and the existing source cache installs one decoder
+layer at a time. The sweep names the one layer it installs next; the guard admits it before its prefetch starts, and
+no other read is speculative. A prefetch only overlaps a read, so it never ends the run: when a guard reading that
+commits nothing (`reservation_probe`) has no room for it beside the installed layer, the log says so and that layer
+loads at its own install, after the current one is released. (GB10 2026-12-08: the prefetch admission of one Qwen4
+layer charges 20.4 GB above the host floor, and with the 68.7 GB cotangent plane on the device it ran 0-2 GB above
+that need.) The guard admits the head and two layers, never the whole body, so the teacher does not
+have to fit in memory. The source is read twice, once per sweep; the last forward layer prefetches itself again for the
+reverse sweep. Capture-routes and capture-hessians keep the resident teacher.
+Before a layer is installed, the early recompute admission, each fixed-wire decode and the device and pinned scratch
+tiers also charge the teacher's layer window: two layers and their largest decode transients, on the device and the host.
+The device tier also charges the head recompute, which the reverse sweep runs whether the head is priced or not.
+A job with fixed wires only walks every layer, so the initialization audit always covers the whole source. At the end,
+the audit must be complete and no source file may have changed since the teacher opened.
+A priced routed stack whose experts backend does not compute through `F.linear` (grouped or batched) refuses before
+any sweep.
+A projection belongs to the decoder layer that owns its module. The worker decodes a wire only while its layer is
+installed, because the decode reads the live source weight.
+The model's own forward supplies every decoder layer argument, so each layer call is the call of the full model.
+A layer that receives state other than its hidden input refuses: two recorder passes, which differ only in what each
+layer returns, must give every other layer argument bitwise equal, so no argument comes from an earlier layer.
+The forward sweep runs each layer once over every fit sequence and keeps only the layer inputs from the first scored layer on.
+The reverse sweep starts at the output head. It builds each probe's logit cotangent in closed form from the original
+row seeds, bit for bit the autograd gradient of `fisher_probe_scalar`, and starts the backward at the logits.
+It then recomputes one layer at a time, last to first, from its kept input. One backward per probe and sequence gives
+the cotangents of that layer's taps and of its input. The worker scores the taps at once and writes no taps to scratch.
+The layer input cotangents replace the ones above them in a second plane, so each layer reads one plane and writes the other.
+Plane writes and the next sequence's reads run on the IO engine pool while the layer computes: each plane has one
+write in flight, and a read of a slot first waits for that slot's write. The head draws one logit cotangent at a time.
+The sweep's exit joins every read and write before the planes close, and an error of the sweep stays the primary one.
+Reverse wave planning also charges a successor layer whose prefetch has not landed yet.
+Each recompute checks the native route IDs and weights against its fit row.
+`hardware_tiers.planes` puts the two cotangent planes first, then the layer inputs, on the fastest tier that admits them:
+device memory, then pinned host RAM below a discrete device only, then each directory that the host declares in
+`PRISMAQUANT_SCRATCH_TIERS` (a JSON list) in decreasing `bytes_per_second` (default: the job temporary directory).
+A device-tier plane is one allocation made at placement, so its slots never share allocator segments with the recompute
+transients and the guard's reading holds all of its bytes from the start. A slot that was not written refuses a read.
+A memory tier admits a plane only beside the reverse sweep's whole device and host demand (`scratch_tiers(beside=)`):
+the guard's host floor counts both sides, and on unified memory one pool serves them. Placement logs the guard reading
+and that demand, and each placement logs its tier and bytes. Each layer unload, and the head's reverse step, logs the
+step's peak CUDA allocated and reserved bytes, then returns the allocator's spare blocks: on unified memory the guard
+counts them. GB10, 2026-12-08: with a 68.7 GB cotangent plane filled slot by slot on the device, reserved bytes reached
+105.7 GB of the 110.1 GB envelope. Later, the head's reverse step still held its spare blocks (76.7 GB reserved, its
+peak) when the reverse sweep prefetched layer 38, and the host floor was 4.4 MB short.
+The Stage 1 `jobs` request may declare `scratch_tiers`; the planner seals them into the launch environment with a
+writable identity mount each, never into the payload, so placement changes no shard digest. The launch refuses a
+tier without a positive `max_bytes`, or whose path or resolved path overlaps `/mnt/shared`, the Tessera pins, the
+checkout or a read-only mount.
+A directory keeps 10 % of its file system free and holds at most its declared `max_bytes`; an `rdma` tier must declare
+it. Disk tiers use `ExactCotangentScratch`, which accepts a local disk, and for a tier declared `rdma: true` only an NFS
+mount with `proto=rdma`, such as a RAM disk exported by another host. Never declare a ZFS export as a scratch tier.
+A tier that its file system or store refuses falls through to the next one. When a file system refuses `O_DIRECT`,
+at open or on an aligned read or write, the store keeps its synced, page-dropping buffered path.
+Before decoding, it checks the largest layer recompute against the guard.
+For each layer it plans the waves of that layer's shard-format pairs against the CPU cap, device envelope and physical host floor.
 It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.
-If the full menu fits, the worker scores it in one wave.
-Otherwise it finds the fewest waves that fit and assigns renders to the least-loaded wave when that packing fits.
-Between waves, it returns retired CUDA allocations to the host. Before each decode wave, it reads the guard again.
-For multiple waves, it writes exact tap inputs and cotangents to spill tiers before decoding scored renders.
-Non-blocking copies move each sequence's taps into one of two pinned slabs, and an I/O-engine task writes the slab, so the GPU does not wait for the disk.
-The tiers are in priority order: pinned host memory beside a discrete GPU only, then each `PRISMAQUANT_SPILL_ROOTS` root or the job scratch.
-A local root keeps 64 GiB of its file system free.
-When the next sequence does not fit any tier, the chunk ends. Stage 1 scores every wave over the chunk, frees its files, reloads the teacher and captures the next rows (#5922).
-B2 adds rows in order, so the FP64 sums carry across chunks and the documents equal those of one pass.
-When the only tap is the logits tensor, it stores that tensor and regenerates its Fisher cotangents from the original row seeds.
-It releases the teacher and replans remaining renders against the guard. Later waves read the same tap values, and the replay reads the next sequence ahead.
+Each later wave of a layer recomputes the layer from its kept input and writes no cotangents.
 The wire decode reads and hashes the pinned wires on the I/O engine ahead of the serial GPU decode, in catalog order.
-If a wave exceeds the current budget, it replans the remaining shard-format pairs.
-The scoring budget includes Fisher buffers, input rows, tapped outputs, cotangents and saved activations from the first tap to the head.
+After each wave, it returns retired CUDA allocations to the host. Before each decode wave, it reads the guard again.
+If a wave exceeds the current budget, it replans the remaining shard-format pairs of that layer.
+The scoring budget of a layer includes its saved activations, tapped outputs and their cotangents, the probe cotangents
+of its input and output rows with one read ahead and one write behind, and Fisher buffers at the head.
 Stage 1 scores large projections in output-row tiles. It sums the weight and activation terms separately in FP32 and adds them before squaring.
 Probes share each rendered weight delta. One subtraction in the source dtype writes it to an FP32 tile.
 A projection's score for one format does not depend on the other formats in its wave.
