@@ -14,7 +14,7 @@ import json
 import math
 import os
 from contextlib import contextmanager
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 import re
 import stat
@@ -2084,30 +2084,44 @@ def _require_checkpoint_experts(census, identity, names):
     projections = {leaf: split_parents.get(leaf, (parent, len(leaves)))
                    for parent in packed_spec['param_names']
                    for leaves in (splits.get(parent, (parent,)),) for leaf in leaves}
-    headers = {}
 
-    def tensor_shape(key):
-        shard = 'model.safetensors' if weight_map is None else weight_map.get(key)
-        if not isinstance(shard, str):
-            return None
-        expected = source_files.get(shard)
+    def shard_shapes(shard):
+        expected = source_files.get(shard) if isinstance(shard, str) else None
         if not is_sha256hex(expected) or not shard.endswith('.safetensors') or Path(shard).name != shard:
             raise RuntimeError(f'{shard}: unrouted expert shard has no authenticated digest')
-        if shard not in headers:
-            path = root / shard
-            prefix_bytes = []
-            with (open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as handle,
-                  DescriptorShardReader(handle.fileno(), 'pt',
-                      consume_header=lambda prefix, body: prefix_bytes.extend((prefix, body))) as reader):
-                handle.seek(reader.header_digest[1])
-                blocks = iter(partial(handle.read, SOURCE_HASH_BLOCK_BYTES), b'')
-                if chunks_sha256hex(chain(prefix_bytes, blocks)) != expected:
-                    raise RuntimeError(f'{shard}: unrouted expert shard digest differs from capture')
-                headers[shard] = {name: reader.tensor_span(name)[3] for name in reader.keys()}
-        shape = headers[shard].get(key)
-        if shape is None and weight_map is not None:
-            raise RuntimeError(f'{key}: unrouted expert tensor missing from indexed shard {shard}')
-        return shape
+        prefix_bytes = []
+        with (open(os.open(root / shard, os.O_RDONLY | os.O_NONBLOCK), 'rb') as handle,
+              DescriptorShardReader(handle.fileno(), 'pt',
+                  consume_header=lambda prefix, body: prefix_bytes.extend((prefix, body))) as reader):
+            handle.seek(reader.header_digest[1])
+            blocks = iter(partial(handle.read, SOURCE_HASH_BLOCK_BYTES), b'')
+            if chunks_sha256hex(chain(prefix_bytes, blocks)) != expected:
+                raise RuntimeError(f'{shard}: unrouted expert shard digest differs from capture')
+            return {name: reader.tensor_span(name)[3] for name in reader.keys()}
+
+    if weight_map is None:
+        shapes = shard_shapes('model.safetensors')
+    else:
+        # Every authenticated shard must hold exactly the tensors the index maps to it, so no
+        # tensor the loader reads is invisible to the lookups below.
+        listed = defaultdict(set)
+        for key, shard in weight_map.items():
+            listed[shard].add(key)
+        shapes = {}
+        for shard in sorted({*listed, *(n for n in source_files if n.endswith('.safetensors'))}, key=str):
+            shapes.update(header := shard_shapes(shard))
+            if set(header) != listed[shard]:
+                raise RuntimeError(f'{shard}: unrouted expert shard tensors differ from the checkpoint index')
+    tensor_shape = shapes.get
+
+    @cache
+    def explicit_present(layer, parent, source_namespace):
+        """Whether any expert of ``layer`` stores ``parent`` explicitly in this namespace."""
+        leaves = [leaf for leaf, (p, _) in projections.items() if p == parent]
+        moe = f'{prefix}.{layer}.{owner}'
+        return any((apply_name_rewrites(f'{moe}.experts.{e}.{leaf}.weight', rewrites) if source_namespace
+                    else f'{source_prefix}{layer}.{owner}.experts.{e}.{leaf}.weight') in shapes
+                   for e in range(experts) for leaf in leaves)
 
     for name in sorted(requested):
         match = expert_name.fullmatch(name)
@@ -2144,21 +2158,13 @@ def _require_checkpoint_experts(census, identity, names):
         layout = (experts, shape[0] * branches, shape[1])
         explicit_shape = tensor_shape(weight)
         packed_shapes = [s for ext in ('', '.weight') if (s := tensor_shape(packed + ext)) is not None]
-        sibling_explicit = [k for k, (p, _) in namespace_projections.items() if p == parent]
         other_packed = (f'{hf_moe}.experts.{parent}' if has_src
                         else apply_name_rewrites(f'{moe}.experts.{parent}', rewrites))
-        other_keys = ()
-        if other_packed != packed:
-            other_explicit = (
-                [f'{hf_moe}.experts.{expert}.{leaf}.weight' for leaf, (p, _) in projections.items() if p == parent]
-                if has_src else
-                [apply_name_rewrites(f'{moe}.experts.{expert}.{leaf}.weight', rewrites)
-                 for leaf, (p, _) in projections.items() if p == parent])
-            other_keys = (*other_explicit, other_packed, other_packed + '.weight')
         if (tuple(identity['units'][name]) != shape or tuple(census['unit_shapes'][name]) != shape
-                or any(tensor_shape(key) is not None for key in other_keys)
+                or (other_packed != packed and (explicit_present(layer, parent, not has_src)
+                    or other_packed in shapes or other_packed + '.weight' in shapes))
                 or len(packed_shapes) > 1
-                or (packed_shapes and any(tensor_shape(k) is not None for k in sibling_explicit))
+                or (packed_shapes and explicit_present(layer, parent, has_src))
                 or (explicit_shape is None and not packed_shapes)
                 or (explicit_shape is not None and explicit_shape != shape)
                 or (packed_shapes and packed_shapes[0] != layout)):
