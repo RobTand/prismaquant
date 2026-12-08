@@ -5950,3 +5950,14 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put):
         assemble_prices(price_spec | {"receipt": file_pin(swapped_out / "commingling_penalties.json")},
                         tmp_path, tmp_path / "prices-swapped",
                         lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)
+    proto_out = tmp_path / "stage2-forged-proto"
+    shutil.copytree(swapped_out, proto_out)
+    forged_proto = codec.encoded(campaign_json((proto_out / "protocol.json").read_bytes()) | {"forged": True})
+    (proto_out / "protocol.json").write_bytes(forged_proto)
+    forged_rec = campaign_json((proto_out / "commingling_penalties.json").read_bytes())
+    forged_rec["evidence"]["protocol"].update(sha256=file_sha256hex(proto_out / "protocol.json"), byte_count=len(forged_proto))
+    (proto_out / "commingling_penalties.json").write_bytes(codec.encoded(forged_rec))
+    with pytest.raises(ValueError, match="Stage 2 protocol evidence differs from sealed scope"):
+        assemble_prices(price_spec | {"receipt": file_pin(proto_out / "commingling_penalties.json")},
+                        tmp_path, tmp_path / "prices-proto",
+                        lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)

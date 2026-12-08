@@ -144,6 +144,9 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     catalog_doc = read_pin(base, spec["catalog"])
     catalog = catalog_doc["catalog"]
     protocol = evidence("protocol")
+    if not historical:
+        require(ev["protocol"].sha256 == receipt.scope.protocol_sha256,
+                "Stage 2 protocol evidence differs from sealed scope")
     cycles = protocol["trial_isolated_stream_prime_cycles"]
     require(cycles == protocol["census_isolated_stream_prime_cycles"] and int(cycles) > 0, "invalid stream priming")
     trace = evidence(spec["trial_evidence"])
