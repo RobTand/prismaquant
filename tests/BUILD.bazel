@@ -35878,6 +35878,10 @@ pq_py_library(
     srcs = [
         "test_rust_env.py",
     ],
+    data = [
+        "//tools/bazel:runtime.py",
+        "test_rust_env.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/rust_env",
@@ -40269,6 +40273,7 @@ pq_py_test(
     path = "tests/test_rust_env.py",
     library = ":test_rust_env_lib",
     deps = [
+        "//:prismaquant/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -46091,6 +46096,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 4,
     timeout = "moderate",
 )
 

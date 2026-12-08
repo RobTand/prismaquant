@@ -24,12 +24,12 @@ EXPECTED_CRATE_CONTRACT: dict[str, tuple[str, str | None, tuple[str, str] | None
     "pq-allocator-core-rs": (
         "PQ_ALLOCATOR_CORE_RS_LIB",
         "PQ_ALLOCATOR_CORE_RS_SHA256",
-        ("PQ_ALLOCATOR_CORE_ENGINE", "rust"),
+        ("PQ_ALLOCATOR_CORE_ENGINE", ("rust",)),
     ),
     "pq-anchored-cost-rs": (
         "PQ_ANCHORED_COST_RS_LIB",
         "PQ_ANCHORED_COST_RS_SHA256",
-        ("PQ_ANCHORED_COST_ENGINE", "rust"),
+        ("PQ_ANCHORED_COST_ENGINE", ("rust",)),
     ),
     "pq-catalog-rs": ("PQ_CATALOG_RS", "PQ_CATALOG_RS_SHA256", None),
     "pq-frontier-trace-rs": ("PQ_FRONTIER_TRACE_RS", "PQ_FRONTIER_TRACE_RS_SHA256", None),
@@ -37,7 +37,7 @@ EXPECTED_CRATE_CONTRACT: dict[str, tuple[str, str | None, tuple[str, str] | None
     "pq-joint-quanta-rs": (
         "PQ_JOINT_QUANTA_RS",
         "PQ_JOINT_QUANTA_RS_SHA256",
-        ("PQ_JOINT_QUANTA_RS_MODE", "rust"),
+        ("PQ_JOINT_QUANTA_RS_MODE", ("auto", "rust")),
     ),
     "pq-measured-prices-rs": (
         "PRISMAQUANT_MEASURED_PRICES_RS",
@@ -72,7 +72,7 @@ def _write_full_manifest(tmp_path: Path, *, arch: str | None = None) -> tuple[Pa
         }
         if mode_pair is not None:
             entry["mode_env"] = mode_pair[0]
-            entry["mode_value"] = mode_pair[1]
+            entry["mode_value"] = mode_pair[1][0]
         crates_doc[name] = entry
 
     manifest = tmp_path / "manifest.json"
@@ -91,7 +91,7 @@ def _write_full_manifest(tmp_path: Path, *, arch: str | None = None) -> tuple[Pa
     return manifest, paths, shas
 
 
-def test_all_12_crates_and_25_env_keys(tmp_path: Path) -> None:
+def test_all_13_crates_and_27_env_keys(tmp_path: Path) -> None:
     manifest, paths, shas = _write_full_manifest(tmp_path)
     env = load_rust_env(manifest)
     expected_keys = {
@@ -109,7 +109,7 @@ def test_all_12_crates_and_25_env_keys(tmp_path: Path) -> None:
         if sha_env is not None:
             assert env[sha_env] == shas[name]
         if mode_pair is not None:
-            assert env[mode_pair[0]] == mode_pair[1]
+            assert env[mode_pair[0]] == mode_pair[1][0]
 
 
 def test_shell_exports_quoting_and_injection_rejection() -> None:
@@ -202,6 +202,42 @@ def test_arch_mismatch_symlink_and_unpinned_tamper_rejection(tmp_path: Path) -> 
     paths["pq-tessera-allocator-rs"].write_bytes(b"tampered-unpinned")
     with pytest.raises(RustEnvError, match="sha256 mismatch"):
         load_rust_env(manifest, expected_arch="sparc64", verify_sha256=False, crates=["pq-tessera-allocator-rs"])
+
+
+def test_bazel_runtime_loads_runfiles_engines_through_rust_env(tmp_path):
+    import importlib.util
+    import platform
+
+    spec = importlib.util.spec_from_file_location('bazel_runtime', Path(__file__).parents[1] / 'tools/bazel/runtime.py')
+    runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runtime)
+    output = tmp_path / 'output' / 'pact-solve-rs'
+    output.parent.mkdir()
+    output.write_bytes(b'engine')
+    runfiles = tmp_path / 'runfiles'
+    link = runfiles / '_main/tools/bazel/pact-solve-rs'
+    link.parent.mkdir(parents=True)
+    link.symlink_to(output)  # a local runfiles tree links into the output base
+
+    def engines(digest):
+        (runfiles / runtime.RUST_BINS).write_text(json.dumps({
+            'schema': 'prismaquant.rust_bins_runfiles.v1', 'arch': platform.machine(), 'crates': {
+                'pact-solve-rs': {'path': '_main/tools/bazel/pact-solve-rs', 'sha256': digest},
+                'unknown-rs': {'path': '_main/tools/bazel/unknown-rs', 'sha256': digest}}}))
+        return runtime.rust_engines({'RUNFILES_DIR': str(runfiles)}, tmp_path)
+
+    digest = hashlib.sha256(b'engine').hexdigest()
+    assert engines(digest) == {'PACT_SOLVE_RS': str(output.resolve()), 'PACT_SOLVE_RS_SHA256': digest}
+    with pytest.raises(RustEnvError, match='sha256 mismatch'):
+        engines('b' * 64)
+    assert runtime.rust_engines({'RUNFILES_DIR': str(tmp_path / 'absent')}, tmp_path) == {}
+
+
+@pytest.mark.skipif(not Path.cwd().parent.name.endswith('.runfiles'), reason='runs in Bazel runfiles only')
+def test_bazel_tests_receive_every_known_engine():
+    import os
+
+    assert {path_env for path_env, _, _ in KNOWN_CRATES.values()} <= os.environ.keys()
 
 
 def test_activate_default_rust_env_loads_and_respects_overrides(tmp_path):
@@ -320,3 +356,16 @@ def test_activate_default_rust_env_tampered_artifact_fails_closed(tmp_path):
     }))
     with pytest.raises(RustEnvError, match="sha256 mismatch"):
         activate_default_rust_env(index_path, expected_arch="x86_64", environ={})
+
+
+@pytest.mark.parametrize('mode', ['auto', 'rust', 'python'])
+def test_joint_quanta_manifest_accepts_auto_and_the_published_rust_mode(tmp_path, mode):
+    manifest, _, _ = _write_full_manifest(tmp_path)
+    doc = json.loads(manifest.read_text())
+    doc['crates']['pq-joint-quanta-rs']['mode_value'] = mode
+    manifest.write_text(json.dumps(doc))
+    if mode == 'python':
+        with pytest.raises(RustEnvError, match='PQ_JOINT_QUANTA_RS_MODE'):
+            load_rust_env(manifest)
+    else:
+        assert load_rust_env(manifest)['PQ_JOINT_QUANTA_RS_MODE'] == mode
