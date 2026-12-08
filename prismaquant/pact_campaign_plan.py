@@ -238,7 +238,7 @@ def _embedding_resident_bytes(grid_name, q256, rows, cols, degree):
         if recipe.scale_plane == ScalePlaneKind.LUT:
             groups = cols // 16
             first, last = start * groups, stop * groups
-            scales = (last + 1) // 2 - first // 2 + 4 * 16
+            scales = (last + 1) // 2 - first // 2 + 4 * 16 + 8 * groups
         else:
             scales = 4 * (stop - start)
         out.append(body + table + scales + 9 * cols)

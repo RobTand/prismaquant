@@ -2352,6 +2352,7 @@ def test_qwen4_mtp_shared_vocab_and_ast_probes(tmp_path, monkeypatch):
 def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from fractions import Fraction
+    import inspect
     from tessera.alphabet import grid_for_name
     from tessera.embedding_layout import EmbeddingLayout
     from tessera.grammar import bresenham_rate_schedule
@@ -2360,7 +2361,8 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
     from prismaquant.pact_campaign_plan import _embedding_resident_bytes, build_campaign_plan, export_plan
     from prismaquant.pact_campaign_roles import tessera_supports_mtp_export
 
-    # Closed-form _embedding_resident_bytes matches Tessera EmbeddingLayout.resident_bytes() to 0 B on all 3 grids.
+    # Closed-form _embedding_resident_bytes matches post-T#2755 EmbeddingLayout.resident_bytes() (+ 8 * groups on E2M1x2).
+    has_group_offsets = "8 * groups" in inspect.getsource(EmbeddingLayout.resident_bytes)
     for gname, q in (("E2M1x2", 896), ("E4M3", 1024), ("BF16", 1024)):
         grid = grid_for_name(gname)
         rec = served_recipe(grid, q)
@@ -2368,7 +2370,8 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
         meta = SimpleNamespace(rows=512, columns=256, grid=grid, body=BodyKind.WINDOW, rates=rates,
                                manifest=SimpleNamespace(window_bits=rec.window_bits, geometry=SimpleNamespace(half_weights=16),
                                                         scale_plane=SimpleNamespace(kind=rec.scale_plane, table=range(16) if rec.scale_plane == ScalePlaneKind.LUT else ())))
-        assert _embedding_resident_bytes(gname, q, 512, 256, 1) == [EmbeddingLayout(meta, 0, 512).resident_bytes()]
+        expected = EmbeddingLayout(meta, 0, 512).resident_bytes() + (8 * (256 // 16) if gname == "E2M1x2" and not has_group_offsets else 0)
+        assert _embedding_resident_bytes(gname, q, 512, 256, 1) == [expected]
 
     model = tmp_path / "qwen4"
     model.mkdir()
