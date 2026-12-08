@@ -50,8 +50,12 @@ def qkvz_roles():
     qkv, z = QKVZ_UNITS
     return [dict(tensor=k + ".weight", role=name, rows=rows, row_offset=offset, source_rows=total,
                  cols=2048, padding_rows=0, q256=1024, cached_blob_sha256=seal*64)
-            for k, name, rows, offset, total, seal in ((qkv, "q", 2048, 0, 8192, "a"), (qkv, "k", 2048, 2048, 8192, "b"),
-                                                 (qkv, "v", 4096, 4096, 8192, "c"), (z, "z", 4096, 0, 4096, "d"))]
+            for k, name, rows, offset, total, seal in (
+                (qkv, "in_proj_qkv.0", 2048, 0, 8192, "a"),
+                (qkv, "in_proj_qkv.1", 2048, 2048, 8192, "b"),
+                (qkv, "in_proj_qkv.2", 4096, 4096, 8192, "c"),
+                (z, "in_proj_z", 4096, 0, 4096, "d"),
+            )]
 
 
 def test_qwen4_plan_serves_all_candidates_only_on_its_pinned_image():

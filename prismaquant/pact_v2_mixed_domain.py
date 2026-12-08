@@ -215,7 +215,7 @@ class UniformCensuses:
             role_leaves = tuple(r.rsplit(".", 1)[-1] for r in op.role_order)
             member_leaves = tuple(m.rsplit(".", 1)[-1] for m in self.use.members)
             coverage.require(
-                groups == (("q", "k", "v"), ("z",))
+                groups == (("in_proj_qkv.0", "in_proj_qkv.1", "in_proj_qkv.2"), ("in_proj_z",))
                 and role_leaves == ("in_proj_qkv", "in_proj_z")
                 and member_leaves == ("in_proj_qkv", "in_proj_z"),
                 "qkvz wire role ownership differs",
