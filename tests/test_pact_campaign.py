@@ -5562,3 +5562,175 @@ def test_campaign_case_inputs_omits_backend_so_replay_honors_frontier_backend(tm
             "c",
             {"receipt": inputs["receipt"], "schedule": inputs["schedule"], "scope": inputs["expected_scope"]},
         )
+
+
+def test_stage2_join_native_extensions_immutable_runtime_and_refusals(tmp_path, put):
+    from safetensors.torch import save
+    from prismaquant.pact_campaign_receipt import assemble_stage2
+    from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+
+    snapshot = installed_runtime_snapshot()
+    rungs = (512, 1024)
+    fmts = [f"{BF}_R{r}" for r in rungs]
+    topo = put("topology.json", dict(
+        blocks=[dict(layer_index=0, input_alias="input", module="qkv", members=["qkv"],
+                     operator_suffix="qkv", group_name="qkv", candidate_formats=[[f, f] for f in fmts])],
+        edges=[], fixed_wire_manifest={}, fixed_wire=0,
+    ))
+    plan_doc = dict(
+        tensor_parallel=1, topology_sha256=topo["sha256"], stacks={},
+        source_keys={"qkv": "qkv.weight"}, output_head_tensor=None, expert_units={},
+        fixed_members={}, producer_modules={"qkv": "qkv"}, runtime_modules={"qkv": "qkv"},
+        rank_shapes={"qkv": [1024, 1024]}, architectures=[QWEN4_ARCH],
+        environment={"serving": {"image": QWEN4_IMAGE}},
+    )
+    plan = put("plan.json", plan_doc)
+    fit = write(tmp_path, "fit", save({"input_ids": torch.tensor([[17], [18]])}))
+    gate = write(tmp_path, "gate", save({"input_ids": torch.tensor([[23], [24]])}))
+    source_files = put("files", {"model.safetensors": "1" * 64})
+    launch = ["tessera::fused_window_dense", "native_fused_window_dense_bf16"]
+    protocol_meta = dict(
+        source_files_sha256=source_files["sha256"], split="fit", ids_sha256=fit["sha256"],
+        routing_sha256=None, plan_inputs_sha256=plan["sha256"],
+        phases={"decode": dict(windows=[0], context_length=1)}, reps=8,
+    )
+
+    spec_seq = 0
+
+    def make_spec(ext_a, ext_b, *, packages=None, omit_source=False):
+        nonlocal spec_seq
+        spec_seq += 1
+        rt = dict(
+            **QWEN4_CODE,
+            packages={"torch": "2.14.0+cu130"} if packages is None else packages,
+            tp=1, flags={"engine_options": '{"dtype":"bfloat16"}'}, execution_mode="eager",
+            decode_once="0", contract_sha256=snapshot.sha256, image_digest=QWEN4_IMAGE.split("@")[1],
+        )
+        if omit_source:
+            rt.pop("serving_source_sha256", None)
+        arms = {}
+        for idx, (arm, rung, fmt, ext) in enumerate((("lo", 512, fmts[0], ext_a), ("hi", 1024, fmts[1], ext_b))):
+            tag = f"{spec_seq}-{arm}"
+            manifest = put(f"manifest-{tag}", dict(
+                modules={"qkv": dict(
+                    family="TESSERA_BF16", activation_contract="bf16_unquantized",
+                    container_bytes=81 + idx,
+                    roles=[dict(tensor="qkv.weight", rows=1024, cols=1024, q256=rung, cached_blob_sha256="a" * 64)],
+                )}
+            ))
+            op_key = f"{fmt}/qkv"
+            op = dict(
+                rank=0, modules=["qkv"], family=BF, structure="dense", activation_contract="bf16_unquantized",
+                quantizer="bf16_unquantized", role_order=["qkv"], role_rows=[1024], columns=1024,
+                reference_rungs=[rung], alias="input", launches={"decode": launch},
+            )
+            backings = [
+                dict(rank=0, backing="s0", byte_count=64, owners=[dict(operator="stock", module="norm", tensor="weight")]),
+                dict(rank=0, backing="s1", byte_count=81 + idx, owners=[dict(operator=op_key, module="qkv", tensor="wire")]),
+            ]
+            census = put(f"census-{tag}", dict(
+                arm=arm, rank=0, operators={op_key: op}, measurement=protocol_meta, fixed_modules=["norm"],
+                native_extensions=ext, checkpoint_manifest_sha256=manifest["sha256"],
+                placement=dict(layout="uniform"), isolated_stream_prime_cycles=2000,
+                backings=backings, resident_cuda_bytes=145 + idx,
+                launch_records={"decode": {"qkv": dict(
+                    symbol=launch[0], decoder=launch[1], policy="TESSERA_BF16:resident",
+                    platform="sm_121", shape="M1:N1024:K1024", contract="bf16_unquantized",
+                    state="served", reason=None,
+                )}},
+                wire_container_bytes={"qkv": 81 + idx}, runtime=rt,
+            ))
+            draw = dict(isolated={"qkv": 1.0 + idx}, left={}, right={}, joined={}, whole=1.0 + idx)
+            trials = put(f"trials-{tag}", dict(
+                census_sha256=census["sha256"], prime_cycles=2000, measurement=protocol_meta,
+                rows=[dict(phase="decode", rep=i, order=["qkv"], A=draw, B=draw) for i in range(8)],
+            ))
+            arms[arm] = dict(census=[census], trials=[trials], manifest=manifest)
+        return dict(
+            plan_inputs=plan, topology=topo, source_files=source_files, fit_ids=fit, gate_ids=gate,
+            image=QWEN4_IMAGE, scope=dict(checkpoint_kind="checkpoint"), arms=arms,
+        )
+
+    ext_name = "tessera_routed_fused_value.so"
+    d1, d2 = "1" * 64, "2" * 64
+
+    # 1. Single deterministic build keeps exact str schema (backward-compatible kernel_build_sha256).
+    out_single = tmp_path / "single"
+    assemble_stage2(make_spec({ext_name: d1}, {ext_name: d1}), tmp_path, out_single)
+    proto_single = campaign_json((out_single / "protocol.json").read_bytes())
+    assert proto_single["native_extensions"] == {"0": {ext_name: d1}}
+
+    # 2. Ephemeral JIT builds under bit-identical immutable runtime record sorted observed digest set.
+    out_multi = tmp_path / "multi"
+    assemble_stage2(make_spec({ext_name: d2}, {ext_name: d1}), tmp_path, out_multi)
+    proto_multi = campaign_json((out_multi / "protocol.json").read_bytes())
+    scope_multi = campaign_json((out_multi / "scope.json").read_bytes())
+    assert proto_multi["native_extensions"] == {"0": {ext_name: [d1, d2]}}
+    assert scope_multi["kernel_build_sha256"] == codec.sha256(dict(
+        packages={"torch": "2.14.0+cu130"}, native_extensions={"0": {ext_name: [d1, d2]}},
+    ))
+
+    # 3. Fail closed when packages are empty (not fully immutable).
+    with pytest.raises(ValueError, match="different mapped kernel build"):
+        assemble_stage2(make_spec({ext_name: d1}, {ext_name: d2}, packages={}), tmp_path, tmp_path / "no-pkgs")
+
+    # 4. Fail closed when serving_source_sha256 is absent.
+    with pytest.raises(ValueError, match="different mapped kernel build"):
+        assemble_stage2(make_spec({ext_name: d1}, {ext_name: d2}, omit_source=True), tmp_path, tmp_path / "no-src")
+
+    # 5. Fail closed when an unlisted extension filename has multiple digests.
+    with pytest.raises(ValueError, match="unlisted mapped native extension"):
+        assemble_stage2(make_spec({"rogue.so": d1}, {"rogue.so": d2}), tmp_path, tmp_path / "rogue")
+
+    # 6. Fail closed on empty or malformed native_extensions.
+    with pytest.raises(ValueError, match="empty or invalid mapped native extensions"):
+        assemble_stage2(make_spec({}, {ext_name: d1}), tmp_path, tmp_path / "empty-ext")
+    with pytest.raises(ValueError, match="invalid mapped native extensions"):
+        assemble_stage2(make_spec({ext_name: "not-a-sha"}, {ext_name: d1}), tmp_path, tmp_path / "bad-sha")
+
+
+def test_verify_served_native_extensions_stage4_strict_and_observed_set():
+    from prismaquant.pact_campaign_io import verify_served_native_extensions
+    from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+
+    snapshot = installed_runtime_snapshot()
+    contract = campaign_json(snapshot.raw)
+    ext_bf16 = "tessera_routed_fused_value.so"
+    ext_fp4 = "tessera_routed_fused_e2m1.so"
+    d1, d2, d_bank = "1" * 64, "2" * 64, "9" * 64
+    runtime = dict(
+        **QWEN4_CODE,
+        packages={"torch": "2.14.0+cu130", "vllm": "0.1.dev1"},
+        tp=1, flags={"engine_options": "{}"}, execution_mode="eager",
+        decode_once="0", contract_sha256=snapshot.sha256, image_digest=QWEN4_IMAGE.split("@")[1],
+    )
+    scope = SimpleNamespace(serving_source_sha256=QWEN4_CODE["serving_source_sha256"])
+
+    # Strict single-digest mode (pre-built bank or single-build Stage 2): exact digest required.
+    verify_served_native_extensions([{ext_bf16: d1}], {"0": {ext_bf16: d1}}, runtime, scope, contract=contract)
+    with pytest.raises(ValueError, match="served kernel differs from Stage 2"):
+        verify_served_native_extensions([{ext_bf16: d_bank}], {"0": {ext_bf16: d1}}, runtime, scope, contract=contract)
+    with pytest.raises(ValueError, match="served kernel differs from Stage 2"):
+        verify_served_native_extensions([{ext_fp4: d1}], {"0": {ext_bf16: d1}}, runtime, scope, contract=contract)
+
+    # Observed-digest-set mode (ephemeral JIT under identical immutable runtime):
+    # Stage 4 serving on the same immutable runtime (e.g. via pre-built bank d_bank) passes
+    # iff every loaded filename was observed on that rank in Stage 2 and declared by the contract.
+    multi_bins = {"0": {ext_bf16: [d1, d2]}}
+    verify_served_native_extensions([{ext_bf16: d_bank}], multi_bins, runtime, scope, contract=contract)
+    with pytest.raises(ValueError, match="served kernel differs from Stage 2"):
+        verify_served_native_extensions([{ext_fp4: d_bank}], multi_bins, runtime, scope, contract=contract)
+    with pytest.raises(ValueError, match="empty or invalid served native extensions"):
+        verify_served_native_extensions([{}], multi_bins, runtime, scope, contract=contract)
+    with pytest.raises(ValueError, match="served kernel differs from Stage 2"):
+        verify_served_native_extensions([{ext_bf16: d_bank}], {"0": {ext_bf16: [d1]}}, runtime, scope, contract=contract)
+    with pytest.raises(ValueError, match="served kernel differs from Stage 2"):
+        verify_served_native_extensions([{ext_bf16: d_bank}], {"0": {ext_bf16: [d2, d1]}}, runtime, scope, contract=contract)
+    with pytest.raises(ValueError, match="served kernel differs from Stage 2"):
+        verify_served_native_extensions(
+            [{ext_bf16: d_bank}], multi_bins, runtime | {"packages": {}}, scope, contract=contract,
+        )
+    with pytest.raises(ValueError, match="unlisted mapped native extension"):
+        verify_served_native_extensions(
+            [{"rogue.so": d_bank}], {"0": {"rogue.so": [d1, d2]}}, runtime, scope, contract=contract,
+        )
