@@ -1994,7 +1994,9 @@ def test_served_route_refusal_template_cache_invalidates_on_contract_change(monk
     monkeypatch.setattr(tfm, "_packaged_contract", lambda: altered)
     refusal = tfm._served_route_refusal(spec, 1024, "dense", recipe)
     assert refusal is not None and "is not the wire the pinned contract attests" in refusal
+    monkeypatch.undo()
     tfm.clear_recipe_cache()
+    assert tfm._served_route_refusal(spec, 1024, "dense", recipe) is None
 
 
 from priced_model_screen import priced_model_screen  # noqa: F401  (module-scoped model screen)

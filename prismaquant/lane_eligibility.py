@@ -601,12 +601,19 @@ class ServingContext:
                 "serving_context.runtime_image must be an exact repository@sha256:<64 lowercase hex> reference")
 
     def as_dict(self) -> dict[str, str]:
-        values = asdict(self)
-        for name in ("kernel_build", "activation_contract"):
-            if values[name] is None:
-                values.pop(name)
-        if self.graph_mode == "none":
-            values.pop("graph_mode")
+        values = {
+            "platform": self.platform,
+            "structure": self.structure,
+            "residency": self.residency,
+            "runtime_image": self.runtime_image,
+            "execution_mode": self.execution_mode,
+        }
+        if self.kernel_build is not None:
+            values["kernel_build"] = self.kernel_build
+        if self.activation_contract is not None:
+            values["activation_contract"] = self.activation_contract
+        if self.graph_mode != "none":
+            values["graph_mode"] = self.graph_mode
         return values
 
     def key(self) -> tuple[tuple[str, str], ...]:
