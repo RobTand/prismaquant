@@ -1,6 +1,7 @@
 """Remote cutover children never receive credentials; uploads require a full scan."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ import os
 import platform
 import subprocess
 import tarfile
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -673,3 +675,88 @@ def test_runtime_proxy_connect_refreshes_budget_before_tls_handshake(
     assert state.handshakes == 1
     captured = capsys.readouterr()
     assert not captured.out and not captured.err
+
+
+def _other_filesystem_dir(tmp_path, monkeypatch):
+    """A writable directory on a different st_dev than tmp_path, else an explicit skip."""
+    candidates = ['/dev/shm', '/tmp', tempfile.gettempdir()]
+    for candidate in candidates:
+        if os.path.isdir(candidate) and os.access(candidate, os.W_OK) \
+                and os.stat(candidate).st_dev != os.stat(tmp_path).st_dev:
+            other = Path(tempfile.mkdtemp(prefix='pq-other-fs-', dir=candidate))
+            monkeypatch.setenv('TMPDIR', str(other))
+            monkeypatch.setattr(tempfile, 'tempdir', None)
+            return other
+    pytest.skip(f'SECOND FILESYSTEM UNAVAILABLE: no writable dir distinct from {tmp_path} among {candidates}')
+
+
+def test_publish_json_survives_tmpdir_on_another_filesystem(tmp_path, monkeypatch, controlled_scan_runtime):
+    monkeypatch.setenv('PQ_TEST_SCAN_KEY', 'cross-fs-sentinel')
+    other = _other_filesystem_dir(tmp_path, monkeypatch)
+    upload = tmp_path / 'upload'
+    upload.mkdir()
+    assert os.stat(other).st_dev != os.stat(upload).st_dev
+    print(f'distinct st_dev executed: TMPDIR={other} dev={os.stat(other).st_dev} upload dev={os.stat(upload).st_dev}')
+    try:
+        artifacts.publish_json(upload, {'result.json': b'{"verdict":"pass"}'}, ['PQ_TEST_SCAN_KEY'])
+        assert [p.name for p in upload.iterdir()] == ['result.json']
+        assert [p.name for p in tmp_path.iterdir() if p.name.startswith('.pq-private-upload-')] == []
+    finally:
+        for child in other.iterdir():
+            child.rmdir() if child.is_dir() else child.unlink()
+        other.rmdir()
+
+
+@pytest.fixture
+def staging_probe(tmp_path, monkeypatch):
+    seen = []
+    upload = tmp_path / 'uploads' / 'upload'
+    upload.mkdir(parents=True)
+    monkeypatch.setenv('TMPDIR', str(tmp_path / 'elsewhere'))
+    monkeypatch.setattr(tempfile, 'tempdir', None)
+
+    def scan(directory, required):
+        seen.append(Path(directory))
+        return 1 if Path(directory) == upload else 0
+    return upload, seen, scan
+
+
+def test_staging_is_beside_upload_on_its_device_never_inside_or_under_tmpdir(staging_probe, monkeypatch):
+    upload, seen, scan = staging_probe
+    monkeypatch.setattr(artifacts, 'scan_upload', lambda d, r: (seen.append(Path(d)), 0)[1])
+    artifacts.publish_json(upload, {'a.json': b'{}'}, [])
+    staged = seen[0]
+    assert staged.parent == upload.parent and staged != upload and upload not in staged.parents
+    assert 'elsewhere' not in staged.parts and staged.name.startswith('.pq-private-upload-')
+    assert not staged.exists() and [p.name for p in upload.iterdir()] == ['a.json']
+
+
+def test_exdev_and_scan_refusal_leave_upload_empty_and_clean_up_stage(staging_probe, monkeypatch):
+    upload, seen, scan = staging_probe
+    monkeypatch.setattr(artifacts, 'scan_upload', scan)
+    def exdev(self, target):
+        raise OSError(errno.EXDEV, 'Invalid cross-device link')
+    monkeypatch.setattr(Path, 'replace', exdev)
+    with pytest.raises(OSError):
+        artifacts.publish_json(upload, {'a.json': b'{}'}, [])
+    assert list(upload.iterdir()) == [] and not seen[0].exists()
+    monkeypatch.undo()
+    monkeypatch.setattr(artifacts, 'scan_upload', lambda d, r: 75)
+    with pytest.raises(RuntimeError, match='scan refused'):
+        artifacts.publish_json(upload, {'a.json': b'{}'}, [])
+    assert list(upload.iterdir()) == [] and [p.name for p in upload.parent.iterdir()] == ['upload']
+
+
+def test_staging_on_a_different_device_than_upload_is_refused(staging_probe, monkeypatch):
+    upload, seen, scan = staging_probe
+    original = Path.stat
+    def stat(self, *a, **k):
+        r = original(self, *a, **k)
+        if self.name.startswith('.pq-private-upload-'):
+            return os.stat_result((r.st_mode, r.st_ino, r.st_dev + 1, *tuple(r)[3:]))
+        return r
+    monkeypatch.setattr(Path, 'stat', stat)
+    monkeypatch.setattr(artifacts, 'scan_upload', lambda d, r: 0)
+    with pytest.raises(RuntimeError, match='upload filesystem'):
+        artifacts.publish_json(upload, {'a.json': b'{}'}, [])
+    assert list(upload.iterdir()) == []

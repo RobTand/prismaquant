@@ -419,8 +419,10 @@ def publish_json(upload, documents, required):
     upload = Path(upload)
     if upload.is_symlink() or list(upload.iterdir()):
         raise RuntimeError('upload directory is not empty')
-    with tempfile.TemporaryDirectory(prefix='pq-private-upload-') as directory:
+    with tempfile.TemporaryDirectory(prefix='.pq-private-upload-', dir=upload.parent) as directory:
         staged = Path(directory)
+        if staged.stat().st_dev != upload.stat().st_dev:
+            raise RuntimeError('staging directory is not on the upload filesystem')
         for name, content in documents.items():
             (staged / name).write_bytes(content)
         if scan_upload(staged, required):
