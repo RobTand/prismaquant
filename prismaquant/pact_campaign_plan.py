@@ -17,7 +17,7 @@ from .output_head import independent_output_head, output_head_aliases
 from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
 
-from .pact_campaign_io import campaign_json, placement_feasible, read_pin, require, role_digest, write
+from .pact_campaign_io import NEW_CAMPAIGN_EXPERTS, campaign_experts, campaign_json, placement_feasible, read_pin, require, role_digest, write
 from .pact_campaign_roles import (
     censused_head_owner, format_lane, module_role_formats, optional_component, require_distinct_block_owners,
     resolve_platform_tier, tier_admits,
@@ -188,24 +188,6 @@ def _head_formats(formats, entries, shape, degree, owner, context):
             allowed.append(fmt)
     require(allowed, f"no producer-supported head candidate for {owner}: {'; '.join(refusals)}")
     return allowed
-
-
-#: New campaigns run grouped expert blocks, eight sequences per layer call (GB10 f6zXcxRvgRm: 4.06x the eager
-#: loop on a Qwen4 MoE block, closer to FP32). A plan pinned before this field existed ran eager, one at a time.
-NEW_CAMPAIGN_EXPERTS = dict(implementation="prismaquant_grouped", sequence_batch=8)
-PINNED_PLAN_EXPERTS = dict(implementation="eager", sequence_batch=1)
-
-
-def campaign_experts(plan):
-    """The campaign's (expert backend, sequences per forward). Routes, Hessians and Stage 1 all use them,
-    because each backend and each batch rounds differently."""
-    experts = plan.get("experts", PINNED_PLAN_EXPERTS)
-    require(experts.keys() == PINNED_PLAN_EXPERTS.keys()
-            and experts["implementation"] in ("eager", "prismaquant_grouped")
-            and type(experts["sequence_batch"]) is int and experts["sequence_batch"] >= 1
-            and (experts["implementation"] == "prismaquant_grouped" or experts["sequence_batch"] == 1),
-            f"invalid campaign experts {experts}: a batch above one needs grouped expert taps")
-    return experts["implementation"], experts["sequence_batch"]
 
 
 def build_campaign_plan(spec, base, output):

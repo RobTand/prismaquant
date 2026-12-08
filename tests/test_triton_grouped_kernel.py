@@ -35,6 +35,29 @@ def test_grouped_mm_matches_per_group_matmuls_with_any_weight_stride(dtype, ends
     assert ((got[:ends[-1]].double() - want).norm() / want.norm().clamp_min(1e-30)) < TOLERANCE[dtype]
 
 
+@CUDA
+def test_grouped_mm_reads_strided_rows_and_scale():
+    g = torch.Generator(device="cuda").manual_seed(2)
+    a, w = torch.randn(4, 32, generator=g, device="cuda"), torch.randn(1, 32, 16, generator=g, device="cuda")
+    rows = torch.tensor([1, 1, 0, 1], device="cuda")[::2]
+    scale = torch.tensor([2.0, 0.0, 3.0, 0.0], device="cuda")[::2]
+    got = tg.grouped_mm(a, w, offs=torch.tensor([2], dtype=torch.int32, device="cuda"), rows=rows, scale=scale)
+    torch.testing.assert_close(got, (a[[1, 0]] * torch.tensor([[2.0], [3.0]], device="cuda")) @ w[0])
+
+
+@CUDA
+def test_grouped_mm_addresses_an_expert_past_two_to_the_31_elements():
+    # An int32 stride whose product with the expert index passes 2**31: expert 2 of a 2**30-element stride.
+    k, n, stride = 16, 32, 2**30
+    storage = torch.zeros(2 * stride + k * n, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(k, n, device="cuda").bfloat16()
+    storage[2 * stride:] = w.flatten()
+    a = torch.randn(3, k, device="cuda").bfloat16()
+    got = tg.grouped_mm(a, storage.as_strided((3, k, n), (stride, n, 1)),
+                        offs=torch.tensor([0, 0, 3], dtype=torch.int32, device="cuda"))
+    torch.testing.assert_close(got.float(), a.float() @ w.float(), rtol=1e-2, atol=1e-2)
+
+
 def tiny_experts(dtype):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextExperts
     from types import SimpleNamespace

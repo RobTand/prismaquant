@@ -405,7 +405,7 @@ def _measure_arm(stage, spec, base, output):
 def route_capture_job(spec, base, output):
     require_spark_host()
     from safetensors.torch import save_file
-    from prismaquant.pact_campaign_plan import campaign_experts
+    from prismaquant.pact_campaign_io import campaign_experts
     from prismaquant.pact_campaign_probe import capture_routes, native_teacher, read_tensors
     from prismaquant.digests import file_sha256hex
 

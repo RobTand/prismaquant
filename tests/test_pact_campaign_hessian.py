@@ -1086,9 +1086,13 @@ def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forwar
         model = grouped_experts.use(Qwen4ExpForCausalLM(cfg).eval().requires_grad_(False))
         fit = torch.randint(0, 64, (5, 11))
     stacks = {i: layer.mlp.experts for i, layer in enumerate(model.model.layers)}
-    guard = SimpleNamespace(check=lambda *_, **__: None)
+    assert stage._replay_layers(model) is not None, "the registered grouped block replays layer by layer"
+    charged = {}
 
     def grams(batch):
+        def check(label, reserve_bytes=0, **_):
+            charged[batch, label] = max(charged.get((batch, label), 0), reserve_bytes)
+        guard = SimpleNamespace(check=check)
         routes = capture_routes(model, stacks, {"fit": fit}, batch=batch)
         traces = {s: tuple(routes[f"fit.layers.{i}.{k}"] for k in ("topk_ids", "topk_weights")) for i, s in stacks.items()}
         roster = {i: [({f"shared{i}": layer.mlp.shared_expert.gate_proj},
@@ -1099,9 +1103,12 @@ def test_batched_fit_hessians_with_grouped_experts_match_one_sequence_per_forwar
                 for k, v in chunk.items()}
 
     one = grams(1)
-    for batch in (2, 5):
+    for batch in (2, 5):  # 5 sequences at batch 2 visit the head 3 times
         got = grams(batch)
         assert got.keys() == one.keys()
         for key, gram in one.items():
             assert got[key].count == gram.count
             torch.testing.assert_close(got[key].host_tensors()[0], gram.host_tensors()[0], rtol=1e-5, atol=1e-6)
+    # A forward's token workspaces grow with its batch.
+    for label in ("before fit Hessian pass", "before fit head Hessian"):
+        assert charged[1, label] < charged[2, label] < charged[5, label], label

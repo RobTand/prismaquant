@@ -29,8 +29,8 @@ from .exact_activation_contract import activation_cache_filename
 from .io_engine import ENGINE
 from .layer_streaming import _get_layer_list
 from .memory_management import reserve_allocation
-from .pact_campaign_io import INDEX, campaign_fit_draw, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
-from .pact_campaign_plan import campaign_experts, producer_blocks
+from .pact_campaign_io import INDEX, campaign_experts, campaign_fit_draw, require_hessian_source, require_spark_host, captured_trace, measured_environment, pin, pinned_snapshot, read_pin, require, write
+from .pact_campaign_plan import producer_blocks
 from .pact_campaign_probe import block_projections, campaign_capture_guard, native_teacher, projection_taps, require_fit_routes
 from .source_read_plan import read_artifact_header
 from .streaming_initialization import _prefix_layer_index
@@ -327,11 +327,12 @@ def _fit_chunk(model, fit, chunk, traces, max_rows, guard, *, forwards=None, bat
     head_gram = grams.get(head_names) if forwards is None else None
     vocab = max(int(getattr(text_config, "vocab_size", 0) or 0), getattr(head, "out_features", 0))
 
-    forward_workspace = 4 * fit.shape[1] * (max(vocab, widest) if forwards is None else widest)
+    tokens = max(map(len, batches)) * fit.shape[1]  # one forward's rows; the Grams are charged once
+    forward_workspace = 4 * tokens * (max(vocab, widest) if forwards is None else widest)
     hessian_bytes = sum(4 * cols * cols for cols in widths.values())
     prefix_bytes = sum(4 * cols * max_rows for cols in widths.values())
-    workspace_bytes = 4 * widest * (2 * widest + fit.shape[1]) + forward_workspace
-    row_cpu_bytes, row_device_bytes = _row_lookup_workspace_bytes(model, text_config, fit.shape[1])
+    workspace_bytes = 4 * widest * (2 * widest + tokens) + forward_workspace
+    row_cpu_bytes, row_device_bytes = _row_lookup_workspace_bytes(model, text_config, tokens)
     reserve_allocation(guard.check, "before fit Hessian pass", cpu_bytes=prefix_bytes + row_cpu_bytes,
                        device_bytes=hessian_bytes + workspace_bytes + row_device_bytes)
 
@@ -449,8 +450,9 @@ def _stock_replay_forwards(model):
         cls = type(module)
         if cls.__module__.startswith("transformers.models.qwen4_") and cls.__name__ in QWEN4_EXPERT_CLASSES:
             eff_backend, eff_impl = _resolved_expert_backend(module)
-            if eff_backend not in {"eager", "grouped_mm", "batched_mm"} or (
-                    eff_impl is not None and not stock_code(eff_impl)):
+            grouped = grouped_experts.active(module) and eff_impl is grouped_experts._experts_forward
+            if not grouped and (eff_backend not in {"eager", "grouped_mm", "batched_mm"} or (
+                    eff_impl is not None and not stock_code(eff_impl))):
                 return False
         call = native_call
         if isinstance(module, GradientCheckpointingLayer):
@@ -553,7 +555,8 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width, b
     expanded = config.hidden_size * (getattr(config, "hc_count", 1) or 1)
     head_dim = getattr(config, "head_dim", None) or config.hidden_size
     mask_rope = 4 * length * (2 * length + 8 * head_dim)
-    row_cpu, row_device = _row_lookup_workspace_bytes(model, config, length)
+    batch = max(map(len, batches))
+    row_cpu, row_device = _row_lookup_workspace_bytes(model, config, batch * length)
     reserve_allocation(guard.check, "before fit decoder replay", cpu_bytes=row_cpu,
                        device_bytes=count * (4 * length * expanded + mask_rope) + row_device)
 
@@ -593,7 +596,7 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width, b
         (name,), = (tuple(dense) for dense, _ in owned[None])
         cols = head.weight.shape[1]
         reserve_allocation(guard.check, "before fit head Hessian", cpu_bytes=4 * cols * max_rows + row_cpu,
-                           device_bytes=4 * cols * (2 * cols + 3 * length) + mask_rope + row_device)
+                           device_bytes=4 * cols * (2 * cols + 3 * batch * length) + batch * mask_rope + row_device)
         gram = _FitGram(cols)
 
         # Run the native tail with the finished residual. The decoder stubs do no layer work.
@@ -605,7 +608,7 @@ def _fit_layers(model, _profile, fit, roster, traces, max_rows, guard, _width, b
             for sequence, b in enumerate(batches):
                 model(input_ids=fit[b.start:b.stop], use_cache=False)
                 require(gram.visits == sequence + 1, f"native forward must visit {name} once per fit forward")
-        require(gram.visits == count and gram.count == fit.numel(), f"no fit rows for {name}")
+        require(gram.visits == len(batches) and gram.count == fit.numel(), f"no fit rows for {name}")
         yield {(name,): gram}
 
 

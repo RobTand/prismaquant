@@ -311,7 +311,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
             attn_implementation="eager").eval().requires_grad_(False)
     # The expert backend is a campaign property: routes, Hessians and Stage 1 run the same forward.
     from . import grouped_experts
-    from .pact_campaign_plan import campaign_experts
+    from .pact_campaign_io import campaign_experts
     if campaign_experts(plan)[0] == grouped_experts.IMPLEMENTATION:
         grouped_experts.use(model)
     if shared:
@@ -499,7 +499,7 @@ def _stage1(spec, base, output, device, lifetime):
     from .hardware_tiers import capability, planes, scratch_tiers
     from .pact_campaign_io import campaign_json
     from .layer_major import LayerMajor
-    from .pact_campaign_plan import campaign_experts
+    from .pact_campaign_io import campaign_experts
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from importlib.util import find_spec
     from tessera.alphabet import BF16_GRID

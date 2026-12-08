@@ -551,7 +551,7 @@ def test_grouped_backend_routes_are_a_campaign_property():
 
 
 def test_campaign_experts_default_new_plans_to_grouped_batches_and_pinned_plans_to_eager():
-    from prismaquant.pact_campaign_plan import NEW_CAMPAIGN_EXPERTS, campaign_experts
+    from prismaquant.pact_campaign_io import NEW_CAMPAIGN_EXPERTS, campaign_experts
 
     assert campaign_experts({"experts": NEW_CAMPAIGN_EXPERTS}) == ("prismaquant_grouped", 8)
     assert campaign_experts({}) == ("eager", 1)
@@ -559,3 +559,25 @@ def test_campaign_experts_default_new_plans_to_grouped_batches_and_pinned_plans_
                 {"implementation": "prismaquant_grouped", "sequence_batch": 0}, {"implementation": "eager"}):
         with pytest.raises(ValueError, match="invalid campaign experts"):
             campaign_experts({"experts": bad})
+
+
+def test_fit_hessians_bind_the_expert_backend_and_batch(monkeypatch):
+    from prismaquant import pact_campaign_io as io
+    from prismaquant.pact_campaign_io import NEW_CAMPAIGN_EXPERTS
+    from prismaquant.tensor_digests import token_ids_int32_sha256
+
+    fit = torch.tensor([[1, 2, 3]])
+    pinned = dict(text_sha256="a" * 64, fit_tokens=3, fit_ids_sha256=token_ids_int32_sha256(fit))
+    monkeypatch.setattr(io, "read_pin", lambda _base, _ref: dict(pinned))
+    monkeypatch.setattr(io, "read_tensors", lambda _base, _ref: {"input_ids": fit})
+    spec = {key: {"sha256": key} for key in ("calibration", "fit_ids", "source_files")}
+    batched = dict(config_sha256="c", index_sha256=None, stacks={}, experts=NEW_CAMPAIGN_EXPERTS)
+    legacy = {k: v for k, v in batched.items() if k != "experts"}
+    old, new = (io.campaign_fit_draw(plan, spec, None)[1] for plan in (legacy, batched))
+    assert old.keys() == new.keys() - {"experts_implementation", "sequence_batch"}, "a pinned identity stays unchanged"
+    assert (new["experts_implementation"], new["sequence_batch"]) == ("prismaquant_grouped", 8)
+    io.require_fit_calibration(legacy, old, old)  # a capture without the binding is eager, one sequence per forward
+    io.require_fit_calibration(batched, new, new)
+    for plan, provenance, calibration in ((legacy, new, old), (batched, old, new), (batched, dict(new, sequence_batch=1), new)):
+        with pytest.raises(ValueError, match="calibration differ"):
+            io.require_fit_calibration(plan, provenance, calibration)

@@ -33,8 +33,9 @@ def _grouped_kernel(a, b, c, tile_group, tile_row, tile_end, gather, scale, N,
                     K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PRECISION: tl.constexpr,
                     GATHER: tl.constexpr, SCALE: tl.constexpr):
     t = tl.program_id(0)
-    g = tl.load(tile_group + t)
-    row0 = tl.load(tile_row + t)
+    # Offsets are int64: an expert's weight offset passes 2**31 elements at 128 experts of 4096 x 4096.
+    g = tl.load(tile_group + t).to(tl.int64)
+    row0 = tl.load(tile_row + t).to(tl.int64)
     row_end = tl.load(tile_end + t)
     rows = row0 + tl.arange(0, BM)
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -43,7 +44,7 @@ def _grouped_kernel(a, b, c, tile_group, tile_row, tile_end, gather, scale, N,
     col_ok = cols < N
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     # Output row r reads input row gather[r]: the row gather happens in the load, not in a copy.
-    source = tl.load(gather + rows, mask=row_ok, other=0) if GATHER else rows
+    source = tl.load(gather + rows, mask=row_ok, other=0).to(tl.int64) if GATHER else rows
     if SCALE:
         factor = tl.load(scale + rows, mask=row_ok, other=0.0)
     # A padding tile has row0 == row_end, so every load is masked out.
@@ -90,6 +91,8 @@ def grouped_mm(a, b, *, offs, rows=None, scale=None, config=None):
         raise ValueError("grouped_mm takes int32 offs and same-dtype CUDA operands (CPU only under TRITON_INTERPRET)")
     out_rows = a.shape[0] if rows is None else rows.numel()
     c = torch.zeros(out_rows, b.shape[2], device=a.device, dtype=a.dtype)
+    # The kernel reads rows and scale at unit stride.
+    rows, scale = (None if v is None else v.contiguous() for v in (rows, scale))
     # FP32 tiles take twice the bytes: the swept BF16 schedule needs 112 KiB of shared memory there, over
     # GB10's 99 KiB (f6zxn7xGShd), so FP32 halves the K step.
     config = config or (Config(bk=32) if a.dtype == torch.float32 else Config())

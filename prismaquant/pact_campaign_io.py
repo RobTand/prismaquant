@@ -178,6 +178,33 @@ def captured_trace(plan, spec, base):
     return trace
 
 
+#: New campaigns run grouped expert blocks, eight sequences per layer call (GB10 f6zXcxRvgRm: 4.06x the eager
+#: loop on a Qwen4 MoE block, closer to FP32). A plan pinned before this field existed ran eager, one at a time.
+NEW_CAMPAIGN_EXPERTS = dict(implementation="prismaquant_grouped", sequence_batch=8)
+PINNED_PLAN_EXPERTS = dict(implementation="eager", sequence_batch=1)
+
+
+def campaign_experts(plan):
+    """The campaign's (expert backend, sequences per forward). Routes, Hessians and Stage 1 all use them,
+    because each backend and each batch rounds differently."""
+    experts = plan.get("experts", PINNED_PLAN_EXPERTS)
+    require(experts.keys() == PINNED_PLAN_EXPERTS.keys()
+            and experts["implementation"] in ("eager", "prismaquant_grouped")
+            and type(experts["sequence_batch"]) is int and experts["sequence_batch"] >= 1
+            and (experts["implementation"] == "prismaquant_grouped" or experts["sequence_batch"] == 1),
+            f"invalid campaign experts {experts}: a batch above one needs grouped expert taps")
+    return experts["implementation"], experts["sequence_batch"]
+
+
+#: A fit Hessian captured before its expert backend was bound ran eager, one sequence per forward.
+LEGACY_HESSIAN_EXPERTS = dict(experts_implementation="eager", sequence_batch=1)
+
+
+def hessian_experts(plan):
+    """The expert backend and sequence batch a plan's fit Hessians are captured with: both change the rounding."""
+    return dict(zip(LEGACY_HESSIAN_EXPERTS, campaign_experts(plan)))
+
+
 def campaign_fit_draw(plan, spec, base):
     """Bind both the token population and its window boundaries to the producing checkpoint."""
     import torch
@@ -196,12 +223,21 @@ def campaign_fit_draw(plan, spec, base):
     bindings = dict(seqlen=fit.shape[1], fit_shape=list(fit.shape), fit_ids_file_sha256=spec["fit_ids"]["sha256"],
                     source_files_sha256=spec["source_files"]["sha256"], config_sha256=plan["config_sha256"],
                     index_sha256=plan["index_sha256"])
+    if (experts := hessian_experts(plan)) != LEGACY_HESSIAN_EXPERTS:  # a pinned eager B1 identity stays unchanged
+        bindings.update(experts)
     if plan["stacks"]:
         bindings.update(route_capture_sha256=spec["route_capture"]["sha256"],
                         routing_traces_sha256=spec["routing_traces"]["sha256"])
     require(all(k not in calibration or calibration[k] == v for k, v in bindings.items()),
             "Hessian calibration conflicts with campaign bindings")
     return fit, calibration | bindings
+
+
+def require_fit_calibration(plan, provenance, calibration):
+    """A fit Hessian serves a plan only if it was captured on its calibration, expert backend and batch."""
+    provenance = LEGACY_HESSIAN_EXPERTS | provenance
+    require(all(k in provenance and provenance[k] == v for k, v in (calibration | hessian_experts(plan)).items()),
+            "wire capture and native calibration differ")
 
 
 def require_hessian_source(plan, expected, actual):
