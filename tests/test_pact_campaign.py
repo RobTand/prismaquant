@@ -3177,10 +3177,11 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         launches=dict.fromkeys(scope["phases"], pair))}
     if static:
         scope["operators"][operator]["quantizer"] = activation
-    stale_key = FP8 + "_R1024/q"
+    stale_mod = "e" if scenario == "routed_moe" else "q"
+    stale_key = f"{FP8}_R1024/{stale_mod}"
     if stale:
         stale_pair = REFUSED_DENSE_FP8 if scenario == "dense" else REFUSED_ROUTED_FP8
-        scope["operators"][stale_key] = op_row(FP8, "q", ["q"], [1024]) | {
+        scope["operators"][stale_key] = op_row(FP8, stale_mod, [stale_mod], [1024]) | {
             "structure": scenario, "launches": dict.fromkeys(scope["phases"], stale_pair)}
         if scenario == "routed_moe":
             scope.update(structure=scenario, routing_trace_sha256="b"*64, routing_histogram={"0": 1})
@@ -3297,7 +3298,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                        assignment, runtime, None, None, [{"q": operator}], manifest, ComminglingScope.parse(scope),
                        {}, contract_raw=snapshot.raw)
         bound = put("stale-control", control | {"workload_dispatch_sha256": codec.sha256(dispatch)})
-        with pytest.raises(ValueError, match="conflicting structures" if scenario == "routed_moe" else refusal):
+        with pytest.raises(ValueError, match=refusal):
             selection.select(spec | {"arms": [bound]}, tmp_path, output)
         assert not (gold_output / "arm.json").exists() and not (output / "selected_layer_config.json").exists()
         return
