@@ -524,10 +524,10 @@ class ExactCotangentScratch:
     def _direct_io(self, call, view, offset, size, what, fd, direct):
         done = 0
         while done < size:
-            moved = call(fd, [view[done:]], offset + done)
+            with view[done:] as rest:  # released on a raise too: a traceback must not pin the bounce buffer
+                moved = call(fd, [rest], offset + done)
             if moved <= 0 or moved % direct[1]:
-                # A resumed direct call would start off the grid.
-                raise RuntimeError(f"cotangent scratch short direct {what}")
+                raise RuntimeError(f"cotangent scratch short direct {what}")  # a resumed call starts off the grid
             done += moved
 
     def __len__(self):

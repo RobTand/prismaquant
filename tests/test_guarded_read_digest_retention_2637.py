@@ -68,11 +68,12 @@ MANIFEST_SOURCE_BLOBS = {
 # In #2010 digests.py adds SOURCE_SLICE_BLOCK_BYTES and slice-hashing helpers; all six guarded callers are unchanged.
 # In #5827 recipe ownership changes. The guarded digest functions match the base.
 # R9 checks render shapes before replay. The guarded digest functions are unchanged.
-# In #5946 the cotangent scratch accepts an RDMA tier and leaves O_DIRECT on EINVAL. The guarded functions match the base.
+# In #5946 the cotangent scratch accepts an RDMA tier, leaves O_DIRECT on EINVAL and releases each direct-I/O view
+# on a raise. The guarded functions match the base.
 CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('6a3372f27ad5113d0aa03891bea609ccdf964a72',
                                         '3eedab034bd837bc1c8ef66393f3a741c0ffc1cb7be73f6b83027adfdc4ed536'),
- 'prismaquant/perturbed_x_cache.py': ('b3f880470e33ce9c9126dd30e14797dcbffa8ad9',
-                                      '4dbba0840e00c01cd7247a22b5165b561fd553c40aef358531e72499dd7f31e0'),
+ 'prismaquant/perturbed_x_cache.py': ('2d3a88a1d5d91c7a527fb22d4ca8089f16766c1f',
+                                      '867ee0a1d8a51d307b882dc8cb98cf41e9d42ab798267118d234040ff0349208'),
  'prismaquant/digests.py': ('46c531112a31b13d14ada9932c3bb4eb7039a872',
                             'c0972548cf4196313282af8e2f28ce8c09840f4a380da48a4d8a34a33d9ae233'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',

@@ -39,12 +39,16 @@ class Tier(NamedTuple):
     rdma: bool = False
 
 
-def scratch_tiers(cap, declared, *, admits_device, admits_host, headroom=0.10):
+def scratch_tiers(cap, declared, *, fits, beside=(0, 0), headroom=0.10):
     """Memory first, then each declared directory, fastest first.
 
-    A directory keeps ``headroom`` of its file system free and holds at most
-    its declared ``max_bytes``. An ``rdma`` tier declares ``max_bytes``: the hosts
-    that share it must not each claim all of its free bytes.
+    ``fits(cpu_bytes=, device_bytes=)`` reads the memory guard. A memory tier
+    charges its planes beside the ``(device, host)`` bytes that the phase still
+    needs, on both sides: the guard's host floor counts both, and on unified
+    memory one pool serves them. A directory keeps ``headroom`` of its file
+    system free and holds at most its declared ``max_bytes``. An ``rdma`` tier
+    declares ``max_bytes``: the hosts that share it must not each claim all of
+    its free bytes.
     """
     for d in declared:
         if set(d) - {"path", "bytes_per_second", "max_bytes", "rdma"} or (d.get("rdma") and "max_bytes" not in d):
@@ -55,9 +59,10 @@ def scratch_tiers(cap, declared, *, admits_device, admits_host, headroom=0.10):
             return nbytes <= min(cap, usage.free - headroom * usage.total)
         return admits
 
-    memory = [Tier("device", math.inf, admits_device)]
+    device, host = beside
+    memory = [Tier("device", math.inf, lambda nbytes: fits(cpu_bytes=host, device_bytes=device + nbytes))]
     if not cap.unified:
-        memory.append(Tier("pinned", math.inf, admits_host))
+        memory.append(Tier("pinned", math.inf, lambda nbytes: fits(cpu_bytes=host + nbytes, device_bytes=device)))
     disks = sorted(declared, key=lambda tier: -tier.get("bytes_per_second", 0))
     return memory + [Tier(d["path"], d.get("bytes_per_second", 0), admits_disk(d["path"], d.get("max_bytes", math.inf)),
                           d.get("rdma", False)) for d in disks]

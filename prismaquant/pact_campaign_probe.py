@@ -505,14 +505,17 @@ def _stage1(spec, base, output, device, lifetime):
         progress(f"install layer {layer}")
         load(layer, ahead)
 
-    def release(layer, unload=release):
-        unload(layer)
+    def settle(what):
         if torch.device(device).type == "cuda":
-            # On unified memory the guard counts the allocator's spare blocks: log the layer's peak, then return them.
-            progress(f"release layer {layer}: cuda peak allocated {torch.cuda.max_memory_allocated(device)} "
+            # On unified memory the guard counts the allocator's spare blocks: log the step's peak, then return them.
+            progress(f"{what}: cuda peak allocated {torch.cuda.max_memory_allocated(device)} "
                      f"reserved {torch.cuda.max_memory_reserved(device)}")
             release_streamed_anchor_allocator_cache(device)
             torch.cuda.reset_peak_memory_stats(device)
+
+    def release(layer, unload=release):
+        unload(layer)
+        settle(f"release layer {layer}")
     from .layer_streaming import _get_layer_list
     config = getattr(model.config, "text_config", model.config)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
@@ -606,13 +609,16 @@ def _stage1(spec, base, output, device, lifetime):
             # The reverse sweep always recomputes the head, priced or not.
             peak = max(*(s.renders + max(s.decode, s.score) for s in spaces.values()), *recompute.values()) + window_device
             host = max(s.host for s in spaces.values()) + window_host
-            def admits(**charge):
-                return lambda nbytes: reserve_allocation(guard.reservation_probe(), "Stage 1 scratch tier",
-                                                         **{kind: nbytes + extra for kind, extra in charge.items()})
+            reading = guard.check("Stage 1 scratch placement")
+            progress(f"scratch placement beside device {peak} host {host} bytes: available "
+                     f"{reading.get('host_mem_available_bytes')} reserved {reading.get('cuda_reserved_bytes')} "
+                     f"host floor {reading.get('host_floor_bytes')}")
             # Placement never changes the bytes Stage 1 writes. The tiers are a host fact, not campaign input.
             declared = campaign_json(os.environ.get("PRISMAQUANT_SCRATCH_TIERS", "[]").encode())
             tiers = scratch_tiers(capability(fit.device), declared or [dict(path=tempfile.gettempdir())],
-                                  admits_device=admits(device_bytes=peak), admits_host=admits(cpu_bytes=host))
+                                  fits=lambda **charge: reserve_allocation(guard.reservation_probe(),
+                                                                           "Stage 1 scratch tier", **charge),
+                                  beside=(peak, host))
             # Entered after its planes, so its exit joins all plane I/O before they close.
             sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
                                                    planes(tiers, scope, fit.device), install=install,
@@ -657,6 +663,8 @@ def _stage1(spec, base, output, device, lifetime):
                     del renders
                     release_streamed_anchor_allocator_cache(fit.device)
                 seen.update(counts_at or {})
+                if layer == sweep.count:
+                    settle("head reverse")  # the head stays resident, so no release() returns its spare blocks
             progress(f"reverse sweep complete, source initialization {attest()['status']}")
     bundled = "shards" in spec
     refs = []
