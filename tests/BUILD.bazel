@@ -1616,6 +1616,7 @@ pq_py_test(
         "//:prismaquant/kernels/kda_chunk_qualification.json",
         "//:prismaquant/kernels/nvfp4_fused.py",
         "//:prismaquant/kernels/nvfp4_served_dequant.py",
+        "//:prismaquant/kernels/triton_grouped.py",
     ],
     timeout = "moderate",
 )
@@ -8422,6 +8423,7 @@ pq_py_library(
         "//:prismaquant/select_validated_frontier",
         "//:prismaquant/sensitivity_probe",
         "//:prismaquant/serving_profile_data",
+        "//:prismaquant/serving_scope_metadata",
         "//:prismaquant/streaming_model",
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_calibration_cache",
@@ -9278,6 +9280,16 @@ pq_py_library(
         ":lane_table_fixtures",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_triton_grouped_kernel",
+    path = "tests/test_triton_grouped_kernel.py",
+    library = ":test_triton_grouped_kernel_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -15266,6 +15278,7 @@ pq_py_test(
         "//:prismaquant/kernels/kda_chunk_qualification.json",
         "//:prismaquant/kernels/nvfp4_fused.py",
         "//:prismaquant/kernels/nvfp4_served_dequant.py",
+        "//:prismaquant/kernels/triton_grouped.py",
     ],
     timeout = "moderate",
 )
@@ -27616,6 +27629,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/digests",
+        "//:prismaquant/grouped_experts",
         "//:prismaquant/memory_management",
         "//:prismaquant/model_runtime",
         "//:prismaquant/pact_campaign",
@@ -33411,6 +33425,7 @@ pq_py_library(
         "//:prismaquant/tessera_campaign_rows",
         "//:prismaquant/tessera_materialization",
         "//:tools/__init__",
+        "//:tools/build_tessera_extension_bank",
         "//:tools/tessera_campaign_container",
         ":container_admission",
         ":container_inspection_fixture",
@@ -34141,14 +34156,17 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/cost_streaming",
+        "//:prismaquant/grouped_experts",
         "//:prismaquant/hardware_tiers",
         "//:prismaquant/layer_major",
         "//:prismaquant/layer_streaming",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/registry",
         "//:prismaquant/model_runtime",
+        "//:prismaquant/pact_campaign_io",
         "//:prismaquant/pact_campaign_probe",
         "//:prismaquant/streaming_model",
+        "//:prismaquant/tensor_digests",
         ":full_model_b2",
         ":native_source_contract_fixtures",
         ":priced_model_screen",
@@ -38343,6 +38361,22 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_triton_grouped_kernel_lib",
+    srcs = [
+        "test_triton_grouped_kernel.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/grouped_experts",
+        "//:prismaquant/kernels/__init__",
+        "//:prismaquant/kernels/triton_grouped",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
     name = "test_identity_refusal_entry_points_1392_lib",
     srcs = [
         "test_identity_refusal_entry_points_1392.py",
@@ -40483,6 +40517,7 @@ pq_py_test(
         "//:prismaquant/kernels/joint_projection_reduce_qualification.json",
         "//:prismaquant/kernels/kda_chunk.py",
         "//:prismaquant/kernels/kda_chunk_qualification.json",
+        "//:prismaquant/kernels/triton_grouped.py",
     ],
     timeout = "moderate",
 )
@@ -42262,6 +42297,7 @@ pq_py_test(
         "//:tools/build_stagea_split_package",
         "//:tools/build_streamed_full_kl_teacher",
         "//:tools/build_t4_overlay_catalog",
+        "//:tools/build_tessera_extension_bank",
         "//:tools/capture_glm_routed_layers",
         "//:tools/capture_glm_routing_replay",
         "//:tools/chain_roll_bench",

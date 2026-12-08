@@ -17,7 +17,7 @@ from .output_head import independent_output_head, output_head_aliases
 from .pact_v2_schedule_builder import BlockTopology, build_sequential_topology
 from .tessera_export_surface import tessera_surface
 
-from .pact_campaign_io import campaign_json, placement_feasible, read_pin, require, role_digest, write
+from .pact_campaign_io import NEW_CAMPAIGN_EXPERTS, campaign_experts, campaign_json, placement_feasible, read_pin, require, role_digest, write
 from .pact_campaign_roles import (
     censused_head_owner, format_lane, module_role_formats, optional_component, require_distinct_block_owners,
     resolve_platform_tier, tier_admits,
@@ -195,6 +195,7 @@ def build_campaign_plan(spec, base, output):
 
     degree = spec["tensor_parallel"]
     require(type(degree) is int and degree > 0, "tensor_parallel must be a positive integer")
+    campaign_experts({"experts": spec.get("experts", NEW_CAMPAIGN_EXPERTS)})
     model = base / spec["model"]
     config_bytes = (model / "config.json").read_bytes()
     config = campaign_json(config_bytes)
@@ -457,7 +458,8 @@ def build_campaign_plan(spec, base, output):
         producer_modules=producer_modules, output_head_tensor=head_tensor,
         runtime_modules=runtime_modules,
         lane=lane.id, architectures=config["architectures"], model_type=config.get("model_type"), engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
-        **{k: spec[k] for k in ("platform_tier", "mixed_specs") if k in spec},
+        **{k: spec[k] for k in ("platform_tier", "mixed_specs", "execution_mode", "graph_mode") if k in spec},
+        experts=spec.get("experts", NEW_CAMPAIGN_EXPERTS),
         **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,
         source_keys=source_keys, expert_units=expert_units, stacks=layouts, quantizable_params=quantizable_params,

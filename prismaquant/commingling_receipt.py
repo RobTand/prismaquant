@@ -132,6 +132,8 @@ def _scope_mapping(value):
         omitted = ("activation_contract",)
     elif isinstance(value, ComminglingScope):
         omitted = tuple(k for k in ("serving_source_sha256", "runtime_image") if getattr(value, k) is None)
+        if value.graph_mode == "none":
+            omitted = (*omitted, "graph_mode")
     if is_dataclass(value):
         value = vars(value)
     if isinstance(value, Mapping):
@@ -156,7 +158,9 @@ def _normalize_raw_scope(value):
                                     and contract == resolve_activation_contract(family)):
                 op = {k: v for k, v in op.items() if k != "activation_contract"}
         normalized[label] = op
-    return {**{k: v for k, v in value.items() if k not in ("serving_source_sha256", "runtime_image") or v is not None},
+    return {**{k: v for k, v in value.items()
+               if (k not in ("serving_source_sha256", "runtime_image") or v is not None)
+               and not (k == "graph_mode" and v in (None, "none"))},
             "operators": normalized}
 
 
@@ -342,6 +346,7 @@ class ComminglingScope:
     required_fused_strata: tuple[str, ...]
     serving_source_sha256: str | None = None
     runtime_image: str | None = None
+    graph_mode: str = "none"
 
     def digest(self) -> str:
         """Hash the serving scope with the receipt's canonical JSON encoding."""
@@ -349,7 +354,8 @@ class ComminglingScope:
 
     @classmethod
     def parse(cls, raw):
-        d = _record_fields(cls, {"serving_source_sha256": None, "runtime_image": None, **check.mapping(raw, where=cls.__name__)})
+        d = _record_fields(cls, {"serving_source_sha256": None, "runtime_image": None, "graph_mode": "none",
+                                 **check.mapping(raw, where=cls.__name__)})
         check.require(d["checkpoint_kind"] in ("checkpoint", "operator_fixture"), "unknown checkpoint_kind")
         for key in ("checkpoint_sha256", "profile_sha256", "contract_sha256", "kernel_build_sha256", "protocol_sha256"):
             check.sha256(d[key], where=key)
@@ -364,12 +370,16 @@ class ComminglingScope:
         check.require(d["tessera_e4m3_decode_once"] in ("unset", "0", "1"), "invalid tessera_e4m3_decode_once")
         check.require(type(d["forward_compiled"]) is bool, "invalid forward_compiled")
         check.require(not (d["tessera_e4m3_decode_once"] == "1"
-                           and d["tessera_serve_mode"] == "resident" and d["forward_compiled"]),
-                      "tessera_e4m3_decode_once conflicts with forward_compiled")
+                           and d["tessera_serve_mode"] == "resident"
+                           and (d["forward_compiled"] or d["execution_mode"] == "compiled")),
+                      "tessera_e4m3_decode_once conflicts with forward_compiled or compiled execution_mode")
         d["runtime_flags"] = _receipt_map(d["runtime_flags"], "runtime_flags", lambda v: check.string(v, where="flag"))
         check.require(not {"TESSERA_SERVE_MODE", "TESSERA_E4M3_DECODE_ONCE"}.intersection(d["runtime_flags"]),
                       "runtime_flags repeats an explicit scope flag")
-        check.require(d["execution_mode"] in ("eager", "cuda_graph"), "invalid execution_mode")
+        check.require(d["execution_mode"] in ("eager", "compiled", "cuda_graph"), "invalid execution_mode")
+        check.require(d["graph_mode"] in ("none", "full_replay"), "invalid graph_mode")
+        check.require(d["execution_mode"] != "eager" or d["graph_mode"] == "none",
+                      "eager execution_mode requires graph_mode='none'")
         check.require(d["structure"] in ("dense", "routed_moe"), "invalid structure")
         for key in ("timing_rule", "workload_denominator"):
             check.string(d[key], where=key)
