@@ -200,7 +200,7 @@ def _qwen4_campaign(tmp_path, monkeypatch, *, with_replica: bool):
         torch.manual_seed(5926)
         cfg = Qwen4ExpTextConfig(
             vocab_size=32, hidden_size=16, num_hidden_layers=2, hc_count=2, hc_lowrank=4,
-            moe_intermediate_size=12, shared_expert_intermediate_size=16, num_attention_heads=2,
+            moe_intermediate_size=16, shared_expert_intermediate_size=16, num_attention_heads=2,
             num_key_value_heads=1, head_dim=8, linear_conv_kernel_dim=4, linear_key_head_dim=8,
             linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=2,
             num_experts=2, num_experts_per_tok=1, layer_types=["linear_attention", "full_attention"],
@@ -451,6 +451,7 @@ def test_qwen4_checkpoint_backed_ple_with_empty_shared_files(tmp_path, monkeypat
         assert isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
         assert not hasattr(model, "_prismaquant_ngram_source")
         assert torch.equal(table(ids), env.ple_weight[ids])
+        model.config._experts_implementation = "eager"
         with torch.no_grad():
             actual = model(input_ids=tokens, use_cache=False).logits
             expected = env.ref(input_ids=tokens, use_cache=False).logits
