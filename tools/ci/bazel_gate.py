@@ -46,8 +46,8 @@ CLOUD_HEADERS = ['--remote_exec_header=x-buildbuddy-platform.use-self-hosted-exe
 
 
 def cloud_shard(index, count):
-    """The lowest third of a multi-shard amd64 PR run, at least one shard, runs on cloud x64."""
-    return count > 1 and index < max(1, count // 3)
+    """The lowest third of an amd64 PR run's shards, at least one, runs on cloud x64."""
+    return 0 <= index < max(1, count // 3)
 
 
 class GateError(RuntimeError):
@@ -171,7 +171,7 @@ def partition_population(population, *, shard_count=8, tests=None, durations=Non
             target = sum(estimated.values()) / count
             for label in sorted(tests, key=lambda label: (-estimated[label], label)):
                 index = min(range(front), key=lambda index: (loads[index], len(shards[index]), index), default=None)
-                if index is None or shards[index] and loads[index] + estimated[label] > target:
+                if index is None or front < count and shards[index] and loads[index] + estimated[label] > target:
                     index = min(range(front, count), key=lambda index: (loads[index], len(shards[index]), index))
                 shards[index].append(label)
                 loads[index] += estimated[label]
