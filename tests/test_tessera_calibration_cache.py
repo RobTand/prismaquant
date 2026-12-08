@@ -322,7 +322,7 @@ def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path,
     for policy in (None, _verified_policy()):
         load = lambda: cc.prefetch_capture(manifest, expected_identity=capture_id, census=census,
             census_path=path, names=[name], device='cpu', expected_sha256=cc.sha256(manifest),
-            verified_load_policy=policy)
+            verified_load_policy=policy, release_file_pages=True)
         if valid:
             (acts, hessians, counts, maxima), _ = load()
             assert counts == {name: 0} and maxima == {name: 0.0}
