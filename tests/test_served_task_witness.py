@@ -187,3 +187,65 @@ def test_public_verifier_refuses_bad_evidence(tmp_path, evidence, change, reason
 
     with pytest.raises(ValueError, match=reason):
         verify_served_task_witness(publication, expected=expected, served_dir=served, tokenizer_dir=tokenizer)
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("launch_argv_only", "receipt fields differ"),
+    ("input_manifest_only", "receipt fields differ"),
+    ("endpoint_mismatch", "expected endpoint differs"),
+])
+def test_public_verifier_refuses_launch_argv_manifest_and_endpoint_mismatch(tmp_path, evidence, change, reason):
+    from prismaquant.served_task_witness import verify_served_task_witness
+
+    served, tokenizer, expected, witness = evidence
+    if change == "launch_argv_only":
+        witness = {"launch_argv": ["vllm", "serve", str(served)], "served_alias": expected["served_alias"]}
+    elif change == "input_manifest_only":
+        witness = {"input_manifest": {"artifacts": expected["artifacts"]}}
+    elif change == "endpoint_mismatch":
+        expected["endpoint"] = "http://127.0.0.1:9999"
+    publication = _publication(tmp_path / "witness.json", witness)
+    with pytest.raises(ValueError, match=reason):
+        verify_served_task_witness(publication, expected=expected, served_dir=served, tokenizer_dir=tokenizer)
+
+
+def test_inspect_and_expected_loader_report_offline_scope_and_enforce_bytes(tmp_path, evidence):
+    from prismaquant.served_task_witness import inspect_served_task_witness, load_served_task_witness_expected
+
+    served, tokenizer, expected, witness = evidence
+    publication = _publication(tmp_path / "witness.json", witness)
+    expected_path = tmp_path / "expected.json"
+    expected_raw = _encode(expected)
+    expected_path.write_bytes(expected_raw)
+    expected_binding = {"path": str(expected_path), "sha256": _sha(expected_raw)}
+
+    loaded = load_served_task_witness_expected(expected_binding)
+    summary = inspect_served_task_witness(
+        publication, expected=loaded, served_dir=served, tokenizer_dir=tokenizer, prove_files=True,
+    )
+    assert summary["proof_scope"] == "recorded_runtime_byte_binding"
+    assert summary["verification_mode"] == "offline"
+    assert summary["current_endpoint_verified"] is False
+    assert summary["endpoint"] == expected["endpoint"]
+    assert summary["served_alias"] == expected["served_alias"]
+    assert summary["attempt_id"] == expected["attempt_id"]
+    assert summary["ranks"] == expected["ranks"]
+    assert summary["artifact_files"] == expected["artifacts"]
+    assert summary["tokenizer_files"] == expected["tokenizer"]["files"]
+
+    # Tampering expected bytes must refuse via the bound digest.
+    expected_path.write_bytes(_encode({**expected, "served_alias": "other"}))
+    with pytest.raises(ValueError, match="expected facts owned bytes identity mismatch"):
+        load_served_task_witness_expected(expected_binding)
+
+    # prove_files=False still verifies witness join and expectations without disk file rehash.
+    (served / "model.safetensors").unlink()
+    offline_summary = inspect_served_task_witness(
+        publication, expected=loaded, served_dir=None, tokenizer_dir=None, prove_files=False,
+    )
+    assert offline_summary == summary
+    with pytest.raises(ValueError, match="expected attempt differs"):
+        inspect_served_task_witness(
+            publication, expected={**loaded, "attempt_id": "listener/boot/99/100"},
+            served_dir=None, tokenizer_dir=None, prove_files=False,
+        )
