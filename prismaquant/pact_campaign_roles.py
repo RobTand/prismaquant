@@ -13,7 +13,13 @@ PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 OPTIONAL_HEADS = ("vision", "mtp")
 
 
-def validate_serving_targets(quantization, modules, *, architectures):
+def _serving_contract_mapper():
+    from tessera.serving.contract import construction_entry, vllm_module_name
+
+    return construction_entry, vllm_module_name
+
+
+def validate_serving_targets(quantization, modules, *, architectures, contract=None):
     """Check the checkpoint names that the Tessera loader reads."""
     groups = quantization.get("config_groups") if isinstance(quantization, dict) else None
     if not isinstance(groups, dict) or len(groups) != len(modules):
@@ -33,9 +39,9 @@ def validate_serving_targets(quantization, modules, *, architectures):
         raise ValueError(f"targets {sorted(overlap)} are both declared and ignored")
     if not architectures:
         return
-    from tessera.serving.contract import construction_entry, vllm_module_name
+    construction_entry, vllm_module_name = _serving_contract_mapper()
 
-    entry = construction_entry(architectures)
+    entry = construction_entry(architectures, contract)
     if entry is None:
         return
 
@@ -49,15 +55,55 @@ def validate_serving_targets(quantization, modules, *, architectures):
         raise ValueError(f"runtime targets {sorted(overlap)} are both declared and ignored")
 
 
-@lru_cache(maxsize=128)
-def censused_head_owner(architectures, tensor):
-    from tessera.export_serving import construction_entry, mapped_head_owner, offered_head_owners
+def _mapped_head_owner(entry, tensor, *, vllm_module_name):
+    offered = {
+        row["prefix_pattern"]
+        for row in (entry or {}).get("offered_non_linear", ())
+        if row["class"] == "ParallelLMHead"
+    }
+    required = tensor.rsplit(".", 2)[-2:] == ["lm_head", "weight"]
+    if offered and tensor.endswith(".weight"):
+        try:
+            owner, _, field = vllm_module_name(entry, tensor).rpartition(".")
+        except ValueError:
+            if required:
+                raise
+        else:
+            if field == "weight" and owner in offered:
+                return owner
+    if required:
+        architecture = (entry or {}).get("architecture")
+        raise ValueError(f"{tensor}: no offered ParallelLMHead matches this key for architecture {architecture!r}")
+    return None
 
-    entry = construction_entry(architectures)
-    owner = mapped_head_owner(entry, tensor, offered_head_owners(entry), required=True)
+
+def _resolve_head_owner(architectures, tensor, contract=None):
+    import tessera.export_serving as export_serving
+
+    mapped = getattr(export_serving, "mapped_head_owner", None)
+    offered = getattr(export_serving, "offered_head_owners", None)
+    if mapped is not None and offered is not None:
+        entry = export_serving.construction_entry(architectures, contract)
+        owner = mapped(entry, tensor, offered(entry), required=True)
+    else:
+        construction_entry, vllm_module_name = _serving_contract_mapper()
+        entry = construction_entry(architectures, contract)
+        owner = _mapped_head_owner(entry, tensor, vllm_module_name=vllm_module_name)
     if owner is None:
         raise ValueError(f"construction census lacks an output head for {tensor}")
     return owner
+
+
+@lru_cache(maxsize=128)
+def _cached_head_owner(architectures, tensor):
+    return _resolve_head_owner(architectures, tensor)
+
+
+def censused_head_owner(architectures, tensor, *, contract=None):
+    architectures = (architectures,) if isinstance(architectures, str) else tuple(architectures or ())
+    if contract is not None:
+        return _resolve_head_owner(architectures, tensor, contract)
+    return _cached_head_owner(architectures, tensor)
 
 
 def optional_component(tensor):
