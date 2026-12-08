@@ -58,18 +58,21 @@ def test_planes_fill_the_fastest_admitting_tier_and_keep_disk_headroom(tmp_path,
                           admits_device=lambda n: n <= 4096, admits_host=lambda n: n <= 8192)
     one, two = [(0, 0)], [(0, 0), (0, 1)]
     with ExitStack() as scope:
-        place = planes(tiers, scope)
+        place = planes(tiers, scope, "cpu")
         a = place("a", (1024,), torch.float32, one)  # 4,096 B: device
         b = place("b", (1024,), torch.float32, two)  # 8,192 B: pinned below a discrete device, else the fast disk
         c = place("c", (1024,), torch.float32, two)
         d = place("d", (1024,), torch.float32, one)
         with pytest.raises(RuntimeError, match="no scratch tier admits the e plane"):
             place("e", (10**9,), torch.float32, one)
-        assert isinstance(a, dict) and not a.pinned
+        # The device plane is one allocation from placement on, and an unwritten slot refuses a read.
+        assert isinstance(a, hardware_tiers._Slab) and a.slots[0, 0].numel() == 1024
+        with pytest.raises(KeyError):
+            a[0, 0]
         if unified:
             assert homes == [str(fast), str(slow), str(slow)]
         else:
-            assert b.pinned and homes == [str(fast), str(slow)]
+            assert isinstance(b, hardware_tiers._Pinned) and homes == [str(fast), str(slow)]
         for plane in (a, c, d):
             value = torch.arange(1024, dtype=torch.float32)
             plane[0, 0] = value
@@ -113,7 +116,7 @@ def test_declared_rdma_ram_disk_is_capped_buffered_without_o_direct_and_fails_ov
                           admits_device=lambda n: False, admits_host=None)
     assert [tier.name for tier in tiers] == ["device", str(ram), str(nvme)]
     with ExitStack() as scope:
-        place = planes(tiers, scope)
+        place = planes(tiers, scope, "cpu")
         boundary = place("boundary", (2048,), torch.float32, [(0, 0)])  # 8,192 B: the RAM disk is full
         cotangent = place("cotangent", (1024,), torch.float32, [(0, 0)])  # over its cap: local NVMe
         assert homes == [str(ram), str(nvme)] and refused and boundary.store._direct is None
@@ -146,7 +149,7 @@ def test_a_refused_tier_falls_through_and_einval_on_data_calls_leaves_o_direct(t
                           [dict(path=str(tmpfs), bytes_per_second=9 * GB), dict(path=str(nvme), bytes_per_second=1 * GB)],
                           admits_device=lambda n: False, admits_host=None)
     with ExitStack() as scope:
-        plane = planes(tiers, scope)("cotangent", (1024,), torch.float32, [(0, 0)])
+        plane = planes(tiers, scope, "cpu")("cotangent", (1024,), torch.float32, [(0, 0)])
         assert homes == [str(tmpfs), str(nvme)] and plane.store._direct is not None
         value = torch.arange(1024, dtype=torch.float32) / 3
         plane[0, 0] = value
@@ -165,7 +168,7 @@ def test_an_unreadable_tier_falls_through_and_a_sibling_fallback_keeps_each_call
                           admits_device=lambda n: False, admits_host=None)
     monkeypatch.setattr(perturbed_x_cache, "_direct_io_alignment", lambda fd: (512, 512))
     with ExitStack() as scope:
-        plane = planes(tiers, scope)("cotangent", (1024,), torch.float32, [(0, 0)])
+        plane = planes(tiers, scope, "cpu")("cotangent", (1024,), torch.float32, [(0, 0)])
         store = plane.store
         assert store._direct is not None
         # A sibling worker leaves O_DIRECT while this call is between its mode check and its buffer.

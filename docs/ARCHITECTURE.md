@@ -26543,6 +26543,11 @@ Each recompute checks the native route IDs and weights against its fit row.
 `hardware_tiers.planes` puts the two cotangent planes first, then the layer inputs, on the fastest tier that admits them:
 device memory, then pinned host RAM below a discrete device only, then each directory that the host declares in
 `PRISMAQUANT_SCRATCH_TIERS` (a JSON list) in decreasing `bytes_per_second` (default: the job temporary directory).
+A device-tier plane is one allocation made at placement, so its slots never share allocator segments with the recompute
+transients and the guard's reading holds all of its bytes from the start. A slot that was not written refuses a read.
+Each placement logs its tier and bytes. Each layer unload logs that layer's peak CUDA allocated and reserved bytes, then
+returns the allocator's spare blocks: on unified memory the guard counts them (GB10, 2026-12-08: with a 68.7 GB
+cotangent plane filled slot by slot on the device, reserved bytes reached 105.7 GB of the 110.1 GB envelope).
 The Stage 1 `jobs` request may declare `scratch_tiers`; the planner seals them into the launch environment with a
 writable identity mount each, never into the payload, so placement changes no shard digest. The launch refuses a
 tier without a positive `max_bytes`, or whose path or resolved path overlaps `/mnt/shared`, the Tessera pins, the

@@ -120,7 +120,8 @@ def run_layer_major(model, fit, dense, stacks, traces, place, waves=1, attest=No
 
 
 def resident_planes(scope):
-    return planes(scratch_tiers(Capability("cpu", True, 0), [], admits_device=lambda n: True, admits_host=None), scope)
+    return planes(scratch_tiers(Capability("cpu", True, 0), [], admits_device=lambda n: True, admits_host=None), scope,
+                  "cpu")
 
 
 @pytest.mark.parametrize("family", ["qwen3_moe", "qwen4_exp"])
@@ -132,7 +133,7 @@ def test_layer_major_equals_full_model_stage1(family, tier, tmp_path):
     with ExitStack() as scope:
         place = (resident_planes(scope) if tier == "memory" else
                  planes(scratch_tiers(Capability("cpu", True, 0), [dict(path=str(tmp_path))],
-                                      admits_device=lambda n: False, admits_host=None), scope))
+                                      admits_device=lambda n: False, admits_host=None), scope, "cpu"))
         taps, b2 = run_layer_major(model, fit, dense, stacks, traces, place, waves=2)
     assert len(full_taps) > 3 * len(dense) and full_taps.keys() == taps.keys()
     for key, (x, g) in full_taps.items():

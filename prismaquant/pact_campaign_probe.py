@@ -504,6 +504,15 @@ def _stage1(spec, base, output, device, lifetime):
     def install(layer, ahead=None, load=install):
         progress(f"install layer {layer}")
         load(layer, ahead)
+
+    def release(layer, unload=release):
+        unload(layer)
+        if torch.device(device).type == "cuda":
+            # On unified memory the guard counts the allocator's spare blocks: log the layer's peak, then return them.
+            progress(f"release layer {layer}: cuda peak allocated {torch.cuda.max_memory_allocated(device)} "
+                     f"reserved {torch.cuda.max_memory_reserved(device)}")
+            release_streamed_anchor_allocator_cache(device)
+            torch.cuda.reset_peak_memory_stats(device)
     from .layer_streaming import _get_layer_list
     config = getattr(model.config, "text_config", model.config)
     modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
@@ -606,7 +615,8 @@ def _stage1(spec, base, output, device, lifetime):
                                   admits_device=admits(device_bytes=peak), admits_host=admits(cpu_bytes=host))
             # Entered after its planes, so its exit joins all plane I/O before they close.
             sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
-                                                   planes(tiers, scope), install=install, release=release))
+                                                   planes(tiers, scope, fit.device), install=install,
+                                                   release=release))
             progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
             sweep.forward()
             for layer in sweep.reverse():

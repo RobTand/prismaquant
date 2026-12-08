@@ -63,13 +63,28 @@ def scratch_tiers(cap, declared, *, admits_device, admits_host, headroom=0.10):
                           d.get("rdma", False)) for d in disks]
 
 
-class _Resident(dict):
-    def __init__(self, pinned):
-        super().__init__()
-        self.pinned = pinned
+class _Pinned(dict):
+    def __setitem__(self, key, tensor):
+        super().__setitem__(key, tensor.detach().cpu().pin_memory())
+
+
+class _Slab:
+    """A device plane as one allocation made at placement.
+
+    Its slots never share allocator segments with transients, and the guard's reading holds all its bytes from the start.
+    """
+    def __init__(self, shape, dtype, keys, device):
+        import torch
+        self.slots, self.written = dict(zip(keys, torch.empty((len(keys), *shape), dtype=dtype, device=device))), set()
 
     def __setitem__(self, key, tensor):
-        super().__setitem__(key, tensor.detach().cpu().pin_memory() if self.pinned else tensor.detach())
+        self.slots[key].copy_(tensor)
+        self.written.add(key)
+
+    def __getitem__(self, key):
+        if key not in self.written:
+            raise KeyError(key)
+        return self.slots[key]
 
 
 class _Disk:
@@ -83,7 +98,7 @@ class _Disk:
         return self.store[key]
 
 
-def planes(tiers, scope):
+def planes(tiers, scope, device):
     """Put each requested plane on the fastest tier that admits it and opens, in request order.
 
     A directory that its file system or the store refuses falls through to the next tier.
@@ -101,18 +116,20 @@ def planes(tiers, scope):
                 print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
                 continue
             if tier.name in ("device", "pinned"):
-                placed[i] += total
-                return _Resident(tier.name == "pinned")
-            from .perturbed_x_cache import ExactCotangentScratch
-            try:
-                store = ExactCotangentScratch([dict(name=f"cotangent-{a}-{b}", dtype=str(dtype), shape=list(shape),
-                                                    tensor_bytes=slot) for a, b in keys],
-                                              directory=tier.name, max_bytes=total, rdma=tier.rdma)
-            except (OSError, ValueError) as error:
-                print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
-                continue
+                plane = _Slab(shape, dtype, keys, device) if tier.name == "device" else _Pinned()
+            else:
+                from .perturbed_x_cache import ExactCotangentScratch
+                try:
+                    store = ExactCotangentScratch([dict(name=f"cotangent-{a}-{b}", dtype=str(dtype), shape=list(shape),
+                                                        tensor_bytes=slot) for a, b in keys],
+                                                  directory=tier.name, max_bytes=total, rdma=tier.rdma)
+                except (OSError, ValueError) as error:
+                    print(f"[scratch] {name} plane skips tier {tier.name}: {error}", flush=True)
+                    continue
+                scope.callback(store.close)
+                plane = _Disk(store)
             placed[i] += total
-            scope.callback(store.close)
-            return _Disk(store)
+            print(f"[scratch] {name} plane: {total} bytes on tier {tier.name}", flush=True)
+            return plane
         raise RuntimeError(f"no scratch tier admits the {name} plane ({total} bytes)")
     return place
