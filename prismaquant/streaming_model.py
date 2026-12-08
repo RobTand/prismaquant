@@ -480,12 +480,11 @@ class _ResidentSourceDemand(NamedTuple):
             cpu_transient += ahead_cpu
             device_transient += ahead_device
         if device.type == "cpu":
-            reserve_allocation(resource_check, label,
-                               cpu_bytes=remaining + device_transient)
-        else:
-            reserve_allocation(resource_check, label,
-                               cpu_bytes=cpu_transient,
-                               device_bytes=remaining + device_transient)
+            return reserve_allocation(resource_check, label,
+                                      cpu_bytes=remaining + device_transient)
+        return reserve_allocation(resource_check, label,
+                                  cpu_bytes=cpu_transient,
+                                  device_bytes=remaining + device_transient)
 
     def admit_payload(self, resource_check, device, num_layers, label, resident=None):
         """Admit the worst single-window peak before head or layer materialization.
@@ -2179,15 +2178,17 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
 
 @contextmanager
 def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch.dtype, offload_folder: str,
-                          resource_check, attn_implementation: str | None = None, source_authentication=None,
-                          replica_binding=None):
+                          resource_check, resource_probe, attn_implementation: str | None = None,
+                          source_authentication=None, replica_binding=None):
     """The source model with its head resident and one decoder layer installed at a time.
 
     Yields ``(model, install, release, attest, window, inflight)``. The guard admits the
     head and two layers, never the whole body. ``install(layer, ahead)`` admits
     and installs ``layer`` through the source cache, then admits and prefetches
     ``ahead`` (or nothing): the caller names the next layer, so no other read is
-    speculative. ``release(layer)`` unloads it. ``window`` is the ``(device, host)``
+    speculative. A prefetch only overlaps a read, so it never ends the run: when
+    ``resource_probe()`` (a check that commits nothing) has no room for it beside
+    ``layer``, the log says so and ``ahead`` loads at its own install. ``release(layer)`` unloads it. ``window`` is the ``(device, host)``
     bytes of two layers and their largest decode transients: a caller that admits
     work before a layer is installed adds them. ``attest()`` refuses when a source
     file changed since the model opened, and returns the initialization contract
@@ -2200,9 +2201,9 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
                          resource_check=resource_check, attn_implementation=attn_implementation,
                          source_authentication=source_authentication, replica_binding=replica_binding,
                          lookahead=1, resident_layers=2) as (context, demand):
-        def admit(layer, label):
-            demand.admit(resource_check, torch.device(device), demand.final_bytes[str(layer)], label,
-                         windows=(str(layer),))
+        def admit(layer, label, check=resource_check):
+            return demand.admit(check, torch.device(device), demand.final_bytes[str(layer)], label,
+                                windows=(str(layer),))
 
         ahead_of = []
 
@@ -2212,13 +2213,18 @@ def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch
             return demand.final_bytes[str(ahead_of[0])] if future is not None and not future.done() else 0
 
         def install(layer, ahead=None):
-            ahead_of[:] = [ahead] if ahead is not None else []
             admit(layer, f"streamed_source:before_layer:{layer}")
             context.schedule_prefetch(layer)
             context.install(layer, require_prefetched=True, prefetch_following=False,
                             resident_tensor_dtypes=demand.tensor_dtypes)
+            label = f"streamed_source:ahead_of_layer:{layer}"
+            if ahead is not None and not admit(ahead, label, resource_probe()):
+                print(f"[streaming] no room to prefetch layer {ahead} beside layer {layer}: it loads at its install",
+                      flush=True)
+                ahead = None
+            ahead_of[:] = [ahead] if ahead is not None else []
             if ahead is not None:
-                admit(ahead, f"streamed_source:ahead_of_layer:{layer}")
+                admit(ahead, label)
                 context.schedule_prefetch(ahead)
 
         files = sorted({*context.weight_shard.values(), *context.row_files})

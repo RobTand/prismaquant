@@ -272,13 +272,25 @@ def test_reverse_sweep_reads_ahead_and_writes_behind():
     assert observed == [("read of 1 ran ahead of 0", True), ("write of 0 waited for 1", True)]
 
 
-def test_streamed_teacher_equals_resident_teacher_with_one_layer_installed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("room", [True, False])
+def test_streamed_teacher_equals_resident_teacher_with_one_layer_installed(tmp_path, monkeypatch, capsys, room):
     from prismaquant import streaming_model
     from tests.native_source_contract_fixtures import producer_cpu_guard, producer_source
 
     # Four layers, two of them GDN, so the walk turns after more than one layer.
     root, _ = producer_source(tmp_path, num_hidden_layers=4, layer_types=["linear_attention", "full_attention"] * 2)
     guard = producer_cpu_guard(tmp_path, monkeypatch)
+    check, probe = guard.check, guard.reservation_probe
+    if not room:
+        # GB10 f76CFnqT6md: no room for a prefetch beside the installed layer. Its admission refused and ended the run.
+        def check(label, **charge):
+            if "ahead_of_layer" in label:
+                raise RuntimeError(f"capture physical memory refusal: {label}")
+            return guard.check(label, **charge)
+
+        def probe():
+            fits = guard.reservation_probe()
+            return lambda label, **charge: "ahead_of_layer" not in label and fits(label, **charge)
     load = dict(device=torch.device("cpu"), dtype=torch.bfloat16, resource_check=guard.check,
                 attn_implementation="eager")
     resident = streaming_model.load_resident_source_model(str(root), offload_folder=str(tmp_path / "resident"), **load)
@@ -295,8 +307,9 @@ def test_streamed_teacher_equals_resident_teacher_with_one_layer_installed(tmp_p
     full_taps, full_b2 = run_full(resident, fit, dense, stacks, weights, traces)
     del resident, dense, stacks, weights
     with ExitStack() as scope:
-        model, install, release, attest, _, _ = scope.enter_context(
-            streaming_model.streamed_source_model(str(root), offload_folder=str(tmp_path / "streamed"), **load))
+        model, install, release, attest, _, _ = scope.enter_context(streaming_model.streamed_source_model(
+            str(root), offload_folder=str(tmp_path / "streamed"), **load | dict(resource_check=check),
+            resource_probe=probe))
         layers = _get_layer_list(model)[1]
         installed = []
         for layer in layers:
@@ -307,6 +320,8 @@ def test_streamed_teacher_equals_resident_teacher_with_one_layer_installed(tmp_p
         taps, b2 = run_layer_major(model, fit, dense, stacks, traces, resident_planes(scope), attest=attest,
                                    install=install, release=release)
     assert installed and set(installed) == {1}
+    # Each skipped prefetch loads at its own install, and the bytes do not change.
+    assert ("no room to prefetch layer" in capsys.readouterr().out) == (not room)
     assert full_taps.keys() == taps.keys()
     assert all(torch.equal(x, taps[k][0]) and torch.equal(g, taps[k][1]) for k, (x, g) in full_taps.items())
     assert b2 == full_b2

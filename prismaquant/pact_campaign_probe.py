@@ -285,7 +285,7 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
     return model, profile, source_files
 
 
-def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check):
+def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check, resource_probe):
     """Stage 1's teacher: the head resident and one decoder layer installed at a time (no R1 limit).
 
     Returns ``(model, profile, source_files, install, release, attest, window, inflight)``; ``scope`` owns the stream.
@@ -294,7 +294,7 @@ def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check)
     hooks = []
 
     def load(path, **kwargs):
-        model, *rest = scope.enter_context(streamed_source_model(path, **kwargs))
+        model, *rest = scope.enter_context(streamed_source_model(path, resource_probe=resource_probe, **kwargs))
         hooks.extend(rest)
         return model
     return (*native_teacher(plan, spec, base, output, device=device, resource_check=resource_check, load=load), *hooks)
@@ -497,7 +497,8 @@ def _stage1(spec, base, output, device, lifetime):
     guard = campaign_capture_guard(device)
     progress(f"device {capability(device)}, load teacher")
     model, profile, source_files, install, release, attest, window, inflight = streamed_teacher(
-        plan, spec, base, output, lifetime, device=device, resource_check=guard.check)
+        plan, spec, base, output, lifetime, device=device, resource_check=guard.check,
+        resource_probe=guard.reservation_probe)
     progress("teacher head ready")
     window_device, window_host = window
 

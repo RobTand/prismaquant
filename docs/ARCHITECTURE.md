@@ -26534,7 +26534,11 @@ It writes results under `work_dir/b2-bundles`.
 The worker runs Stage 1 layer-major (`prismaquant/layer_major.py`) on a streamed teacher
 (`streaming_model.streamed_source_model`): the head stays resident, and the existing source cache installs one decoder
 layer at a time. The sweep names the one layer it installs next; the guard admits it before its prefetch starts, and
-no other read is speculative. The guard admits the head and two layers, never the whole body, so the teacher does not
+no other read is speculative. A prefetch only overlaps a read, so it never ends the run: when a guard reading that
+commits nothing (`reservation_probe`) has no room for it beside the installed layer, the log says so and that layer
+loads at its own install, after the current one is released. (GB10 2026-12-08: the prefetch admission of one Qwen4
+layer charges 20.4 GB above the host floor, and with the 68.7 GB cotangent plane on the device it ran 0-2 GB above
+that need.) The guard admits the head and two layers, never the whole body, so the teacher does not
 have to fit in memory. The source is read twice, once per sweep; the last forward layer prefetches itself again for the
 reverse sweep. Capture-routes and capture-hessians keep the resident teacher.
 Before a layer is installed, the early recompute admission, each fixed-wire decode and the device and pinned scratch
