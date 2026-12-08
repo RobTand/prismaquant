@@ -365,9 +365,11 @@ The Rust engine variables (`PQ_*_RS*`, `PACT_SOLVE_RS*`,
 `PRISMAQUANT_MEASURED_PRICES_RS*`) are not optional (#5975). Each bridge asks
 `prismaquant/rust_engines.py` `locate_engine` for its engine. The crate's own
 variables win. When they are unset, the engines built from this checkout
-(`rust/target/engines.json`, written by `python tools/build_rust_engines.py`) or
-the published fleet build (`prismaquant/rust_bins_manifests.json`, when its root
-is on the host) give the engine, after an `O_NOFOLLOW` SHA-256 check. With none
+(`rust/target/engines.json`, written by `python tools/build_rust_engines.py`; an
+entry counts only while the crate's sources still hash to its `source_sha256`) or
+the published fleet build (`prismaquant/rust_bins_manifests.json`, when that
+crate's directory is on the host) give the engine, after an `O_NOFOLLOW` SHA-256
+check. A binary bridge runs a sealed copy of the bytes it verified. With none
 of these, the call refuses with `no <crate> engine: set <VAR>, or build the
 engines with python tools/build_rust_engines.py`. A Python reference still
 answers the inputs an engine declines.

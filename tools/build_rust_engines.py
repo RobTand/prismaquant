@@ -1,7 +1,8 @@
-"""Build every rust/crates engine with cargo and record them in rust/target/engines.json.
+"""Build the engine of every Python bridge with cargo and record them in rust/target/engines.json.
 
-prismaquant.rust_engines.locate_engine reads that manifest on a host where no environment
-variable and no published fleet build names an engine.
+Each entry records the SHA-256 of the crate's build inputs; prismaquant.rust_engines.locate_engine
+uses an entry only while the checkout still holds those sources, and before the published fleet build.
+pq-graph-rs is CI tooling that Bazel builds, so it is not built here.
 """
 import json
 import platform
@@ -41,6 +42,7 @@ def main() -> int:
         path = cargo_build(crate, target)
         with open(path, "rb") as handle:
             entry = {"path": path, "path_env": path_env, "sha256": file_digest_sha256hex(handle),
+                     "source_sha256": rust_engines.crate_source_sha256(crate),
                      "sha256_env": sha_env}
         if mode is not None:
             entry |= {"mode_env": mode[0], "mode_value": mode[1][0]}

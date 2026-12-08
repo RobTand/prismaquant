@@ -20,6 +20,10 @@ from prismaquant.tessera_allocator import (
     tessera_pareto_frontier, tessera_rate_distortion_hull,
 )
 from prismaquant.tessera_formats import get_tessera_family
+from prismaquant import tessera_allocator as _ta
+
+if "PQ_TESSERA_ALLOCATOR_RS" not in os.environ:  # the Python reference arm
+    _ta._engine = lambda: None
 
 FAMILY = "TESSERA_E4M3_K1"
 # name: (candidates, repetitions, max_new_points)

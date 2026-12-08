@@ -28,7 +28,7 @@ counts = Counter()
 def compare(problem, *, backend="python", **kwargs):
     if backend == "rust":
         return reference(problem, backend=backend, **kwargs)
-    expected = reference(problem, **kwargs)
+    expected = reference(problem, backend="python", **kwargs)
     native = reference(problem, backend="rust", **kwargs)
     assert (native.status, native.complete, native.points) == (expected.status, expected.complete, expected.points)
     if kwargs["goal"] == "frontier":

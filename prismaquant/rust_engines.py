@@ -13,6 +13,8 @@ stdlib-only) so it remains a leaf of the import graph.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -239,12 +241,25 @@ def _load_rust_env_doc(
 
 #: Written by BUILD_COMMAND: the engines built from this checkout, in MANIFEST_SCHEMA.
 LOCAL_MANIFEST_PATH = Path(__file__).resolve().parents[1] / "rust" / "target" / "engines.json"
+CRATES_ROOT = Path(__file__).resolve().parents[1] / "rust" / "crates"
 BUILD_COMMAND = "python tools/build_rust_engines.py"
 _engines: dict[str, tuple[str, str | None]] = {}
 
 
+def crate_source_sha256(crate: str) -> str:
+    """SHA-256 over the build inputs of ``rust/crates/<crate>``: its Cargo files, ``build.rs`` and ``src/``."""
+    root = CRATES_ROOT / crate
+    files = [root / name for name in ("Cargo.toml", "Cargo.lock", "build.rs") if (root / name).is_file()]
+    digest = hashlib.sha256()
+    for path in files + sorted(p for p in (root / "src").rglob("*") if p.is_file()):
+        name = path.relative_to(root).as_posix().encode()
+        digest.update(len(name).to_bytes(8, "little") + name + path.stat().st_size.to_bytes(8, "little"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
 def _manifest_docs() -> Iterable[tuple[str, object]]:
-    """This checkout's build, then the published fleet build when its root is on this host."""
+    """This checkout's build, then the published fleet build."""
     if LOCAL_MANIFEST_PATH.is_file():
         yield str(LOCAL_MANIFEST_PATH), json.loads(
             LOCAL_MANIFEST_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
@@ -253,17 +268,27 @@ def _manifest_docs() -> Iterable[tuple[str, object]]:
                          object_pairs_hook=_manifest_object_pairs)["architectures"][platform.machine()]
     except (OSError, KeyError):
         return
-    if all(Path(entry["path"]).parent.is_dir() for entry in doc["crates"].values()):
-        yield f"{DEFAULT_MANIFESTS_PATH}[{platform.machine()}]", doc
+    yield f"{DEFAULT_MANIFESTS_PATH}[{platform.machine()}]", doc
+
+
+def _usable(source: str, entry: object, crate: str) -> bool:
+    """A local entry built from the current sources, or a published one whose directory is on this host."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+        return False
+    if source == str(LOCAL_MANIFEST_PATH):
+        return entry.get("source_sha256") == crate_source_sha256(crate)
+    return Path(entry["path"]).parent.is_dir()
 
 
 def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple[str, str | None]:
     """The path and SHA-256 pin of ``crate``'s engine.
 
     The crate's own environment variables win. Otherwise the first manifest from
-    :func:`_manifest_docs` that has the crate gives it, after an ``O_NOFOLLOW`` SHA-256
-    check. With neither, the engine is missing, and that is an error: no bridge has a
-    Python substitute for a missing engine.
+    :func:`_manifest_docs` with a usable entry for the crate gives it, after an
+    ``O_NOFOLLOW`` SHA-256 check; its pin is the manifest's SHA-256, even for a crate
+    whose bridge has no pin variable. A local entry built from older sources is skipped.
+    With neither, the engine is missing, and that is an error: no bridge has a Python
+    substitute for a missing engine.
     """
     path_env, sha_env, _ = KNOWN_CRATES[crate]
     environ = os.environ if environ is None else environ
@@ -273,10 +298,42 @@ def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple
         raise RustEnvError(f"{sha_env} is set without {path_env}")
     if crate not in _engines:
         for source, doc in _manifest_docs():
-            if isinstance(doc, dict) and crate in (doc.get("crates") or {}):
+            entry = (doc.get("crates") or {}).get(crate) if isinstance(doc, dict) else None
+            if _usable(source, entry, crate):
                 env = _load_rust_env_doc(doc, source=source, crates=[crate])
-                _engines[crate] = env[path_env], env.get(sha_env) if sha_env is not None else None
+                _engines[crate] = env[path_env], entry["sha256"]
                 break
         else:
             raise RustEnvError(f"no {crate} engine: set {path_env}, or build the engines with {BUILD_COMMAND}")
     return _engines[crate]
+
+
+def _memfd_create(name: str, flags: int) -> int:
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, flags)
+    import ctypes  # a Python built without the wrapper: call libc, whose signature we state
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.memfd_create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+    libc.memfd_create.restype = ctypes.c_int
+    fd = libc.memfd_create(name.encode(), flags)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    return fd
+
+
+def seal_engine(data: bytes, name: str) -> int:
+    """A read-only descriptor of a sealed in-memory copy of ``data``, so the executed bytes cannot change."""
+    flags = 1 | 2  # MFD_CLOEXEC | MFD_ALLOW_SEALING (some builds of os lack the names)
+    try:
+        writable = _memfd_create(name, flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
+    except OSError:
+        writable = _memfd_create(name, flags)
+    try:
+        with os.fdopen(writable, "wb", closefd=False) as out:
+            out.write(data)
+        fcntl.fcntl(writable, 1033, 1 | 2 | 4 | 8)  # F_ADD_SEALS: SEAL | SHRINK | GROW | WRITE
+        # exec refuses a file that any descriptor holds open for writing, so run from a read-only reopen.
+        return os.open(f"/proc/self/fd/{writable}", os.O_RDONLY | os.O_CLOEXEC)
+    finally:
+        os.close(writable)

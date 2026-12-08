@@ -3689,6 +3689,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/measured_prices_rs",
         ":prismaquant/measured_runtime_prices",
     ],
 )
@@ -6703,6 +6704,11 @@ pq_py_library(
         ":prismaquant/lane_spec",
         ":prismaquant/model_profiles/__init__",
     ],
+)
+
+filegroup(
+    name = "files/rust/crates",
+    srcs = glob(["rust/crates/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(

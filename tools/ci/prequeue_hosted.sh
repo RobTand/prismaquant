@@ -26,7 +26,8 @@ if ! command -v cargo > /dev/null; then  # the Rust engines, as the hosted lane 
   "$scratch/rustup-init" -y -q --no-modify-path --profile minimal --default-toolchain 1.88.0
 fi
 python tools/build_rust_engines.py
-eval "$(python -m prismaquant.rust_env --shell rust/target/engines.json)"
+exports=$(python -m prismaquant.rust_env --shell rust/target/engines.json)
+eval "$exports"
 printf '%s\n' "$2" > "$scratch/plan.json"
 python tools/ci/gate_run.py --plan "$scratch/plan.json" --workers 4 \
   --result "$BUILDBUDDY_ARTIFACTS_DIRECTORY/hosted-result.json" --junitxml "$scratch/junit.xml"

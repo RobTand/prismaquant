@@ -9,14 +9,20 @@ JSON line: wall seconds per repeat, CPU seconds of this process and of its child
 of both, and a digest of the result.
 """
 import argparse
+import contextlib
 import hashlib
 import json
+import os
 import random
 import resource
 import statistics
 import time
 
+from prismaquant import measured_prices_rs
 from prismaquant.measured_runtime_prices import bootstrap_sum
+
+if "PRISMAQUANT_MEASURED_PRICES_RS" not in os.environ:  # the Python reference arm
+    measured_prices_rs.kernel = contextlib.nullcontext
 
 
 def main():
