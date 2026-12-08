@@ -2020,7 +2020,7 @@ def _routed_checkpoint_layers(profile, config, text, layers):
     return {i for i in range(first, layers) if kinds[i] in ('sparse', 'moe', 'hash_moe')}
 
 
-def _require_checkpoint_experts(census, identity, names):
+def _require_checkpoint_experts(census, identity, names, *, resource_check=None, release_read_pages=False):
     requested = set(identity.get('unrouted_experts', ())).intersection(names)
     if not requested:
         return
@@ -2061,7 +2061,10 @@ def _require_checkpoint_experts(census, identity, names):
         raise RuntimeError('invalid unrouted expert scope: checkpoint profile has no routed layers')
     index = 'model.safetensors.index.json'
     index_data = source_json(index) if index in source_files else None
-    weight_map = index_data['weight_map'] if index_data is not None else None
+    weight_map = index_data.get('weight_map') if isinstance(index_data, dict) else None
+    if index_data is not None and (not isinstance(weight_map, dict) or not weight_map
+                                   or not all(isinstance(shard, str) for shard in weight_map.values())):
+        raise RuntimeError('invalid unrouted expert scope: malformed checkpoint index')
     prefix = profile.get('shard_regexes', {}).get('body_layer_prefix', 'model.layers')
     owner = 'feed_forward' if family == 'lfm2_moe' else 'mlp'
     rewrites = tuple(NameRewriteRule.from_dict(rule)
@@ -2086,16 +2089,31 @@ def _require_checkpoint_experts(census, identity, names):
                    for leaves in (splits.get(parent, (parent,)),) for leaf in leaves}
 
     def shard_shapes(shard):
-        expected = source_files.get(shard) if isinstance(shard, str) else None
+        expected = source_files.get(shard)
         if not is_sha256hex(expected) or not shard.endswith('.safetensors') or Path(shard).name != shard:
             raise RuntimeError(f'{shard}: unrouted expert shard has no authenticated digest')
         prefix_bytes = []
         with (open(os.open(root / shard, os.O_RDONLY | os.O_NONBLOCK), 'rb') as handle,
               DescriptorShardReader(handle.fileno(), 'pt',
                   consume_header=lambda prefix, body: prefix_bytes.extend((prefix, body))) as reader):
+            if release_read_pages and not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise RuntimeError('source hash page release requires a regular file')
             handle.seek(reader.header_digest[1])
-            blocks = iter(partial(handle.read, SOURCE_HASH_BLOCK_BYTES), b'')
-            if chunks_sha256hex(chain(prefix_bytes, blocks)) != expected:
+
+            def blocks():  # The guarded sha256() loop, over the bytes after the header the reader took.
+                advised, page = 0, os.sysconf('SC_PAGE_SIZE')
+                while True:
+                    if resource_check is not None:
+                        resource_check(f'before_capture_hash:{shard}')
+                    if not (block := handle.read(SOURCE_HASH_BLOCK_BYTES)):
+                        return
+                    yield block
+                    if release_read_pages and (end := handle.tell()//page*page) > advised:
+                        os.posix_fadvise(handle.fileno(), advised, end - advised, os.POSIX_FADV_DONTNEED)
+                        advised = end
+                    if resource_check is not None:
+                        resource_check(f'after_capture_hash:{shard}')
+            if chunks_sha256hex(chain(prefix_bytes, blocks())) != expected:
                 raise RuntimeError(f'{shard}: unrouted expert shard digest differs from capture')
             return {name: reader.tensor_span(name)[3] for name in reader.keys()}
 
@@ -2104,14 +2122,16 @@ def _require_checkpoint_experts(census, identity, names):
     else:
         # Every authenticated shard must hold exactly the tensors the index maps to it, so no
         # tensor the loader reads is invisible to the lookups below.
-        listed = defaultdict(set)
+        listed = {}
         for key, shard in weight_map.items():
-            listed[shard].add(key)
+            listed.setdefault(shard, set()).add(key)
+        shards = sorted({*listed, *(n for n in source_files if n.endswith('.safetensors'))})
         shapes = {}
-        for shard in sorted({*listed, *(n for n in source_files if n.endswith('.safetensors'))}, key=str):
-            shapes.update(header := shard_shapes(shard))
-            if set(header) != listed[shard]:
-                raise RuntimeError(f'{shard}: unrouted expert shard tensors differ from the checkpoint index')
+        with _on_io_engine({shard: partial(shard_shapes, shard) for shard in shards}) as header_of:
+            for shard in shards:
+                shapes.update(header := header_of(shard))
+                if set(header) != listed.get(shard):
+                    raise RuntimeError(f'{shard}: unrouted expert shard tensors differ from the checkpoint index')
     tensor_shape = shapes.get
 
     @cache
@@ -2224,7 +2244,8 @@ def publish_capture(root, *, census_path, identity, acts=None, hessians=None,
     names = _capture_scope_names(census, identity)
     if sealed_identity.get('unrouted_experts') and bytes_sha256hex(census_raw) != sealed_identity['census_sha256']:
         raise RuntimeError('calibration capture census differs from the sealed digest')
-    _require_checkpoint_experts(census, sealed_identity, names)
+    _require_checkpoint_experts(census, sealed_identity, names, resource_check=resource_check,
+                               release_read_pages=release_file_pages)
     if len({activation_cache_filename(n) for n in names}) != len(names):
         raise RuntimeError('calibration unit filenames collide')
     if existing_entries is None and any(set(values or {}) != set(names)
@@ -2946,7 +2967,8 @@ def prefetch_capture(path, *, expected_identity=None, census, names, device, cen
             raise RuntimeError('unrouted calibration capture has nonzero statistics')
         census = _decode_capture_census(census_raw)
         _require_capture_counts(census['counts'], stored_identity, names)
-        _require_checkpoint_experts(census, stored_identity, names)
+        _require_checkpoint_experts(census, stored_identity, names, resource_check=resource_check,
+                                   release_read_pages=release_file_pages)
     if metadata_owner is None:
         execution = _load_execution(verified_load_policy, stored_identity, load_execution)
     if execution is not None:

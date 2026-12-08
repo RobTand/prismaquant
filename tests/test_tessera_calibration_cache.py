@@ -206,6 +206,7 @@ def test_zero_count_capture_requires_routed_expert_and_zero_statistics(tmp_path,
     ('source+unlisted_router', 'block_sparse_moe.experts.{e}.w1', False),
     ('packed+unlisted_router_other_shard', 'mlp.experts.{e}.down_proj', False),
     ('source+unindexed_shard', 'block_sparse_moe.experts.{e}.w1', False),
+    ('source+empty_unindexed_shard', 'block_sparse_moe.experts.{e}.w1', False),
     ('packed+sibling', 'mlp.experts.{e}.down_proj', False),
     ('source+sibling', 'block_sparse_moe.experts.{e}.w2', False),
     ('packed+other_namespace', 'mlp.experts.{e}.down_proj', False),
@@ -281,8 +282,9 @@ def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path,
         unlisted = {layer + ('block_sparse_moe' if layout == 'packed' else 'mlp') + '.gate.weight': torch.tensor(0.0)}
         if split.startswith('unlisted'):
             shards[split.endswith('other_shard')].update(unlisted)
-        if split == 'unindexed_shard':
-            save_file(unlisted, source / 'extra.safetensors', metadata={'format': 'pt'})
+        if split.endswith('unindexed_shard'):
+            save_file({} if split.startswith('empty') else unlisted, source / 'extra.safetensors',
+                      metadata={'format': 'pt'})
         for file, shard in zip(files, shards):
             save_file(shard, source / file, metadata={'format': 'pt'})
         (source / 'model.safetensors.index.json').write_text(json.dumps({'metadata': {}, 'weight_map': weight_map}))
@@ -302,10 +304,13 @@ def test_zero_count_minimax_namespace_follows_authenticated_checkpoint(tmp_path,
     capture_id['unrouted_experts'] = [name]
     root = tmp_path / 'capture'
     manifest = root / 'capture_manifest.json'
-    publish = lambda: cc.publish_capture(root, census_path=path, identity=capture_id,
+    checks = []
+    publish = lambda: cc.publish_capture(root, census_path=path, identity=capture_id, resource_check=checks.append,
         acts={name: x}, hessians={name: h}, counts=census['counts'], maxima={name: 0.0})
     if valid:
         assert publish()['path'] == str(manifest)
+        assert {f'{when}_capture_hash:{file}' for when in ('before', 'after')
+                for file in (files if split else ['model.safetensors'])} <= set(checks)
     else:
         with pytest.raises(RuntimeError, match=reason):
             publish()
