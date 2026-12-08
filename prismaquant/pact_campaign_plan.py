@@ -640,7 +640,7 @@ def manifest_format(info):
     return fmt, contract
 
 
-def block_owners(plan, topology, *, config=None):
+def block_owners(plan, topology, *, config=None, contract=None):
     blocks = producer_blocks(plan, topology)
     members = {block["module"]: block["members"] for block in blocks}
     require(len(members) == len(blocks), "duplicate module in the block roster")
@@ -667,7 +667,7 @@ def block_owners(plan, topology, *, config=None):
                 head_blocks[block] = tensor
     for block, (native, actual) in owners.items():
         if block in head_blocks and architectures:
-            expected = censused_head_owner(architectures, head_blocks[block])
+            expected = censused_head_owner(architectures, head_blocks[block], contract=contract)
             owners[block] = expected, actual
         else:
             expected = profile.to_vllm_internal_name(block) if profile else block
@@ -692,7 +692,7 @@ def block_owners(plan, topology, *, config=None):
     return owners
 
 
-def deployed(plan, topo, manifest, *, config=None, files=None):
+def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
     """Bind producer module and role names to profile units in producer order."""
 
     require("export_partition" not in manifest, "unfinished export_partition shard")
@@ -724,7 +724,7 @@ def deployed(plan, topo, manifest, *, config=None, files=None):
         head = output_head_tensor(plan)
         architectures = tuple((config or plan).get("architectures", ()))
         if head and architectures:
-            target = censused_head_owner(architectures, head)
+            target = censused_head_owner(architectures, head, contract=contract)
             for module, native in dense.items():
                 if native == head.removesuffix(".weight"):
                     require(plan["runtime_modules"][module] == target,
@@ -733,7 +733,7 @@ def deployed(plan, topo, manifest, *, config=None, files=None):
         by_source = {source: module for module, source in sources.items()}
         require(len(by_source) == len(dense) + len(stacks), "ambiguous producer module mapping")
     else:
-        owners = block_owners(plan, topo, config=config)
+        owners = block_owners(plan, topo, config=config, contract=contract)
     source_keys = {v: k for k,v in plan["source_keys"].items()}
     source_keys.update({v["tensor"]: k for k,v in plan["expert_units"].items()})
     modules, assignment = {}, {}
@@ -751,7 +751,7 @@ def deployed(plan, topo, manifest, *, config=None, files=None):
             slices = _qkvz_sources(plan, module, grouped, native)
             require([(r["tensor"], r.get("role")) for r in info["roles"]] == slices, f"{module}: invalid QKVZ slices")
         require(module not in modules, "ambiguous producer module")
-        formats, contract = module_role_formats(info, source_keys)
+        formats, activation_contract = module_role_formats(info, source_keys)
         fmt = assignment_tag([formats[unit] for unit in grouped])
         source_roles = []
         for tensor, parts in groupby(info["roles"], key=lambda r: r["tensor"]):
@@ -774,7 +774,7 @@ def deployed(plan, topo, manifest, *, config=None, files=None):
             source_roles.append(dict(first, rows=total, cached_blob_sha256=role_digest([r["cached_blob_sha256"] for r in parts])))
         require(len(source_roles) == len(grouped), f"interleaved source rows at {module}")
         modules[module] = info | dict(source_module=native, member_order=grouped, source_roles=source_roles,
-                                      format=fmt, role_formats=formats, contract=contract)
+                                      format=fmt, role_formats=formats, contract=activation_contract)
         if topo is None or module in expected:
             assignment.update(formats)
         else:
