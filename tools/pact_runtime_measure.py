@@ -8,7 +8,15 @@ from statistics import mean
 import os
 
 from prismaquant.pact_campaign_plan import deployed, is_output_head, local_geometry, require_launch_geometry
-from prismaquant.campaign_container_spec import TESSERA_CONTRACT_TARGET, TESSERA_IMAGE_COMMIT
+from prismaquant.campaign_container_spec import (
+    NATIVE_LIBRARY_RECORD_ENV,
+    TESSERA_BUILT_SHA256_ENV,
+    TESSERA_CONTRACT_TARGET,
+    TESSERA_IMAGE_COMMIT,
+    TESSERA_LOAD_BUILT_ENV,
+    TESSERA_LOAD_BUILT_TARGET,
+    verify_built_extensions_bank,
+)
 from prismaquant.pact_campaign_io import captured_trace, pinned_campaign_contract, qualified_image, readonly_files
 from prismaquant.pact_campaign_io import require_spark_host, runtime_result, serve_runtime_request, serving_cell_code
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
@@ -171,6 +179,77 @@ def measure_arm(stage, spec, base, output):
         return _measure_arm(stage, spec, base, output)
 
 
+def _verify_built_extensions_in_container(stage, spec, plan, identity, contract, torch):
+    """Verify TESSERA_LOAD_BUILT bank inside the container before LLM startup (eliminates host TOCTOU, #5973)."""
+    import platform
+    from tessera.serving import backend as serving_backend
+    from tessera.serving.source_identity import serving_source_sha256
+
+    spec_built = spec.get("built_extensions")
+    env_built = (spec.get("environment") or {}).get("serving", {}).get("built_extensions")
+    plan_built = (plan.get("environment") or {}).get("serving", {}).get("built_extensions")
+    declared = spec_built or env_built or plan_built
+    for other in (spec_built, env_built, plan_built):
+        if other is not None and declared is not None:
+            require(other == declared, "built_extensions pin differs between plan, environment, and job spec")
+    load_env = os.environ.get(TESSERA_LOAD_BUILT_ENV)
+    sha_env = os.environ.get(TESSERA_BUILT_SHA256_ENV)
+    if declared is None and load_env is None and sha_env is None:
+        return None, None
+    require(load_env == str(TESSERA_LOAD_BUILT_TARGET),
+            f"{TESSERA_LOAD_BUILT_ENV} must equal {TESSERA_LOAD_BUILT_TARGET} for banked runs")
+    require(bool(sha_env) and (declared is None or sha_env == declared.get("build_json_sha256")),
+            f"{TESSERA_BUILT_SHA256_ENV} is missing or differs from the declared built_extensions pin")
+    rec_env = os.environ.get(NATIVE_LIBRARY_RECORD_ENV)
+    rec_dir = Path(rec_env).resolve(strict=True) if rec_env else None
+    bank_root = TESSERA_LOAD_BUILT_TARGET.resolve(strict=True)
+    require(rec_dir is not None and rec_dir.is_dir() and not rec_dir.is_relative_to(bank_root),
+            f"{NATIVE_LIBRARY_RECORD_ENV} must name an existing directory outside {TESSERA_LOAD_BUILT_TARGET}")
+    required_names = frozenset(
+        row["module_name_prefix"]
+        for row in contract["native_extensions"]
+        if not row["module_name_prefix"].endswith("_")
+    )
+    readonly_files([bank_root / "build.json", *(bank_root / name / f"{name}.so" for name in sorted(required_names))])
+    live_pkgs = {"python": platform.python_version(), "torch": torch.__version__, "cuda": torch.version.cuda or ""}
+    _root, _raw, doc, _so_bytes = verify_built_extensions_bank(
+        stage, str(bank_root), sha_env,
+        image_digest=identity["image_digest"],
+        contract_sha256=identity["contract_sha256"],
+        tessera_commit=identity["tessera_commit"],
+        serving_source_sha256=identity.get("serving_source_sha256") or serving_source_sha256(),
+        platform_token=serving_backend.probed_platform_token(torch=torch),
+        packages=live_pkgs,
+        required_names=required_names,
+    )
+    expected_so = {f"{row['name']}.so": row["library_so_sha256"] for row in doc["libraries"]}
+    return sha_env, expected_so
+
+
+def _verify_loaded_bank_records(bank_sha256, expected_so, extensions_by_rank):
+    """Confirm every mapped bank .so matches build.json and has a PASS audit record in NATIVE_LIBRARY_RECORD_DIR."""
+    import json
+
+    for by_file in extensions_by_rank:
+        for filename, digest in by_file.items():
+            require(filename in expected_so and expected_so[filename] == digest,
+                    f"mapped native extension {filename} differs from pinned built extension bank")
+    rec_dir = Path(os.environ[NATIVE_LIBRARY_RECORD_ENV])
+    passed = {}
+    for path in sorted(rec_dir.glob("pid-*.jsonl")):
+        for line in path.read_text().splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            require(row.get("identity_check") == "PASS" and row.get("build_json_sha256") == bank_sha256,
+                    f"NATIVE_LIBRARY_RECORD_DIR check failed for {row.get('name')!r}")
+            passed[f"{row['name']}.so"] = row["sha256"]
+    for by_file in extensions_by_rank:
+        for filename, digest in by_file.items():
+            require(passed.get(filename) == digest,
+                    f"missing PASS load_built audit record for {filename}")
+
+
 def _measure_arm(stage, spec, base, output):
     require_spark_host()
     plan = read_pin(base, spec["plan_inputs"])
@@ -178,6 +257,8 @@ def _measure_arm(stage, spec, base, output):
     identity, contract, contract_raw = serving_identity(plan, spec["image"])
     from prismaquant.pact_campaign_probe import read_tensors
     import torch
+
+    bank_sha256, expected_bank_so = _verify_built_extensions_in_container(stage, spec, plan, identity, contract, torch)
 
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different measurement topology")
@@ -190,6 +271,8 @@ def _measure_arm(stage, spec, base, output):
     runtime = dict(**identity, packages={k:version(k) for k in ("vllm", "torch", "transformers")}, flags=flags, tp=plan["tensor_parallel"],
         execution_mode="eager",
         decode_once=os.environ.get("TESSERA_E4M3_DECODE_ONCE", "unset"))
+    if bank_sha256 is not None:
+        runtime["built_extensions_sha256"] = bank_sha256
     kind = spec.get("kind")
     is_teacher = stage == "stage4" and kind == "teacher"
     checkpoint = Path(spec["checkpoint"])
@@ -300,6 +383,8 @@ def _measure_arm(stage, spec, base, output):
             from prismaquant.pact_campaign_gold import served_arm
             served_arm(spec, base, output, plan, modules, assignment, runtime, call, forward,
                        labels, manifest_ref, scope, scales, contract_raw=contract_raw)
+            if bank_sha256 is not None and not is_teacher:
+                _verify_loaded_bank_records(bank_sha256, expected_bank_so, call("extensions"))
             return
         split = "gate" if spec["placement"]["layout"] == "alternating" else "fit"
         ids_ref = spec[split+"_ids"]
@@ -369,6 +454,8 @@ def _measure_arm(stage, spec, base, output):
                 times[r][phase] = {m:dict(mean_ms=mean(values)) for m,values in draws[r].items()}
         inventories = call("inventory", labels=labels)
         extensions = call("extensions")
+        if bank_sha256 is not None:
+            _verify_loaded_bank_records(bank_sha256, expected_bank_so, extensions)
         wire = {m:info["container_bytes"] for m,info in modules.items()}
         rank_files = []
         for r in ranks:

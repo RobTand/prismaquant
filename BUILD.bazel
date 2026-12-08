@@ -4678,6 +4678,7 @@ pq_py_library(
         "prismaquant/__init__.py",
         "prismaquant/campaign_container_spec.py",
         "prismaquant/container_runtime_identity.py",
+        "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
         "tools/__init__.py",
         "tools/tessera_campaign_container.py",
     ],
@@ -13388,10 +13389,12 @@ pq_py_library(
     ],
     data = [
         "prismaquant/campaign_container_spec.py",
+        "prismaquant/digests.py",
         "prismaquant/tessera_producer_tree.py",
         "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
     ],
     deps = [
+        ":prismaquant/digests",
         ":prismaquant/tessera_producer_tree",
     ],
 )
@@ -13973,6 +13976,23 @@ pq_py_library(
         "@pq_pip//pillow",
         "@pq_pip//torch",
         "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
+    name = "tools/build_tessera_extension_bank",
+    srcs = [
+        "tools/build_tessera_extension_bank.py",
+    ],
+    data = [
+        "tools/build_tessera_extension_bank.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":tools/__init__",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 
