@@ -77,28 +77,19 @@ def extended_roster(formats, added):
     return (*formats[:-1], *sorted(added), "BF16")
 
 
-def added_format_recipe(read_contract, /, fmt, *, contract=None):
-    """Build the wire recipe from the family's attested template and reader rate range."""
-    family, sep, rate = str(fmt).rpartition("_R")
-    _require(bool(sep and family and rate.isdigit()), f"added format {fmt!r} is not spelled FAMILY_R<q256>")
-    q256 = int(rate)
-    if contract is None:
-        contract = read_contract()
+def _family_attested_template(contract, family):
+    """Validate and extract the rung-invariant attested wire template for ``family``."""
     rows = [row for row in contract.get("formats") or () if isinstance(row, dict) and row.get("family") == family]
     _require(len(rows) == 1, f"the pinned Tessera contract publishes {len(rows)} format rows for {family}")
     row = rows[0]
     _require(row.get("kind") == "tessera_wire", f"{family} is not a Tessera wire family")
     pattern = row.get("name_pattern")
-    if pattern is not None:
-        require_catalog_match(pattern.format(k=q256), fmt, f"{fmt}: the contract's name pattern")
     span = row.get("reader_rate_range_q256")
     step = row.get("reader_rate_step_q256")
     _require(isinstance(span, list) and len(span) == 2 and all(type(v) is int for v in span),
              f"{family} publishes no reader_rate_range_q256")
     _require(type(step) is int and step > 0, f"{family} publishes no reader_rate_step_q256")
     low, high = span
-    _require(low <= q256 <= high, f"{fmt}: q256 {q256} is outside the reader range [{low}, {high}]")
-    _require((q256 - low) % step == 0, f"{fmt}: q256 {q256} is off the reader step {step} from {low}")
     entries = row.get("attested_wire")
     _require(isinstance(entries, list) and entries and all(isinstance(e, dict) for e in entries),
              f"{family} publishes no attested_wire entries")
@@ -108,7 +99,22 @@ def added_format_recipe(read_contract, /, fmt, *, contract=None):
     grid = row.get("grid")
     _require(isinstance(grid, str) and templates[0].get("grid", grid) == grid,
              f"{family}: attested_wire grid differs from the format row")
-    return {**templates[0], "grid": grid, "q256": q256}
+    return pattern, low, high, step, grid, templates[0]
+
+
+def added_format_recipe(read_contract, /, fmt, *, contract=None):
+    """Build the wire recipe from the family's attested template and reader rate range."""
+    family, sep, rate = str(fmt).rpartition("_R")
+    _require(bool(sep and family and rate.isdigit()), f"added format {fmt!r} is not spelled FAMILY_R<q256>")
+    q256 = int(rate)
+    if contract is None:
+        contract = read_contract()
+    pattern, low, high, step, grid, template = _family_attested_template(contract, family)
+    if pattern is not None:
+        require_catalog_match(pattern.format(k=q256), fmt, f"{fmt}: the contract's name pattern")
+    _require(low <= q256 <= high, f"{fmt}: q256 {q256} is outside the reader range [{low}, {high}]")
+    _require((q256 - low) % step == 0, f"{fmt}: q256 {q256} is off the reader step {step} from {low}")
+    return {**template, "grid": grid, "q256": q256}
 
 
 def _hessian_reference_commitments(open_reference, /, hessian, where):

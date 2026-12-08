@@ -561,9 +561,32 @@ def build_inventory(domain_walks):
     return functools.cache(lambda: domain_walks(domain.build_inventory))
 
 
+def _clone_inventory(source: dict[str, object]) -> dict[str, object]:
+    """Return an owned copy of mutable inventory containers without rewalking frozen rows."""
+    cloned: dict[str, object] = {}
+    for key, value in source.items():
+        if key == "families":
+            cloned[key] = {
+                name: dataclasses.replace(
+                    entry,
+                    holes=dict(entry.holes),
+                    candidates_by_structure=dict(entry.candidates_by_structure),
+                )
+                for name, entry in value.items()
+            }
+        elif key == "attested_cells":
+            cloned[key] = [
+                {**row, "requires_serve_flags": list(row["requires_serve_flags"])}
+                for row in value
+            ]
+        else:
+            cloned[key] = deepcopy(value)
+    return cloned
+
+
 @pytest.fixture
 def inventory(build_inventory):
-    return deepcopy(build_inventory())
+    return _clone_inventory(build_inventory())
 
 
 def _candidate(inventory, family, rate, structure):
@@ -905,3 +928,14 @@ def test_native_walk_keeps_capture_failure_closed(monkeypatch):
 
     monkeypatch.setattr(runtime, "installed_runtime_snapshot", unreadable)
     assert domain.native_qualification_set() == frozenset()
+
+
+def test_clone_inventory_matches_source_and_isolates_mutable_containers(build_inventory):
+    source = build_inventory()
+    cloned = _clone_inventory(source)
+    assert cloned == source
+    assert cloned is not source
+    assert cloned["attested_cells"] is not source["attested_cells"]
+    if cloned["attested_cells"]:
+        cloned["attested_cells"][0]["requires_serve_flags"].append("MUTATED")
+        assert "MUTATED" not in source["attested_cells"][0]["requires_serve_flags"]

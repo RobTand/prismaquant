@@ -897,31 +897,45 @@ def attested_cells(payload: "Mapping[str, object] | None" = None
         if not image:
             continue
         flags = tuple(cell.get("requires_serve_flags") or ())
+        residencies = _residencies_from_flags(flags)
+        modes = tuple(str(mode) for mode in (runtime.get("execution_modes") or ()))
+        if not residencies or not modes:
+            continue
+        cell_id = str(cell.get("id"))
+        family = str(cell.get("family"))
+        structure = str(cell.get("structure"))
+        platform = str(cell.get("platform"))
+        regime = str(cell.get("regime"))
+        runtime_image = str(image)
+        route_status = str(cell.get("route_status"))
+        activation_contract = str(cell.get("activation_contract"))
         evidence = cell.get("evidence") or {}
+        evidence_grade = str(evidence.get("grade"))
         artifact = evidence.get("artifact")
-        smoke = evidence.get("smoke") or {}
+        evidence_artifact_id = (
+            None if not isinstance(artifact, Mapping) else str(artifact.get("id"))
+        )
+        smoke_status = str((evidence.get("smoke") or {}).get("status"))
         for rate in covered[str(cell["id"])]:
-            for residency in _residencies_from_flags(flags):
-                for mode in runtime.get("execution_modes") or ():
+            rate_q256 = int(rate)
+            for residency in residencies:
+                for mode in modes:
                     rows.append(AttestedCell(
-                        cell_id=str(cell.get("id")),
-                        family=str(cell.get("family")),
-                        rate_q256=int(rate),
-                        structure=str(cell.get("structure")),
-                        platform=str(cell.get("platform")),
-                        regime=str(cell.get("regime")),
-                        residency=str(residency),
-                        runtime_image=str(image),
-                        execution_mode=str(mode),
-                        route_status=str(cell.get("route_status")),
+                        cell_id=cell_id,
+                        family=family,
+                        rate_q256=rate_q256,
+                        structure=structure,
+                        platform=platform,
+                        regime=regime,
+                        residency=residency,
+                        runtime_image=runtime_image,
+                        execution_mode=mode,
+                        route_status=route_status,
                         requires_serve_flags=flags,
-                        activation_contract=str(cell.get("activation_contract")),
-                        evidence_grade=str(evidence.get("grade")),
-                        evidence_artifact_id=(
-                            None if not isinstance(artifact, Mapping)
-                            else str(artifact.get("id"))
-                        ),
-                        smoke_status=str(smoke.get("status")),
+                        activation_contract=activation_contract,
+                        evidence_grade=evidence_grade,
+                        evidence_artifact_id=evidence_artifact_id,
+                        smoke_status=smoke_status,
                     ))
     return tuple(rows)
 
@@ -951,14 +965,23 @@ def _native_qualification_set(cells: Sequence[AttestedCell]) -> frozenset[tuple[
         return frozenset()
 
     triples: set[tuple[str, int, str]] = set()
+    seen: set[tuple[str, object]] = set()
+    source_cache: list[str | None] = []
+    pin_ok: list[bool] = []
     for cell in cells:
         key = (cell.family, cell.rate_q256, cell.structure)
         if key in triples:
             continue
         try:
             name = candidate_format(f"{cell.family}_R{cell.rate_q256}", cell.activation_contract)
+            context = cell.serving_context()
+            query = (name, context)
+            if query in seen:
+                continue
+            seen.add(query)
             admission = _route_admission(
-                name, runtime, serving_context=cell.serving_context())
+                name, runtime, serving_context=context,
+                _serving_source_cache=source_cache, _pin_ok=pin_ok)
         except Exception:
             continue
         if admission.attested:
@@ -1234,7 +1257,7 @@ def schedule_signature(
         columns = int(shape[1])
         per_shape.append((
             columns,
-            tuple(sorted(set(spec.column_schedule(rate, columns, recipe=recipe)))),
+            spec.column_schedule_rates(rate, columns, recipe=recipe),
         ))
     return (
         _body_kind_name(recipe), int(recipe.span),

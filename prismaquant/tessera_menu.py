@@ -581,7 +581,11 @@ def _rate_is_readable(rung: int, span: "tuple[int, int] | None") -> bool:
     return span is not None and span[0] <= int(rung) <= span[1]
 
 
-def snapshot_rung_admission(name: str, snapshot, *, serving_context=None, tp_degree=1):
+def snapshot_rung_admission(
+    name: str, snapshot, *, serving_context=None, tp_degree=1,
+    _serving_source_cache: "list[str | None] | None" = None,
+    _pin_ok: "list[bool] | None" = None,
+):
     """One native-rung verdict over ``snapshot``, a captured runtime contract.
 
     Cells are selected first and the exact serving pin is then required of
@@ -591,12 +595,26 @@ def snapshot_rung_admission(name: str, snapshot, *, serving_context=None, tp_deg
     from .lane_eligibility import NativeRungVerdict
     from .tessera_serving_runtime_pin import TesseraServingRuntimePinError
 
-    verdict = snapshot.native_rung_verdict(name, serving_context=serving_context)
+    verdict = snapshot.native_rung_verdict(
+        name, serving_context=serving_context,
+        _serving_source_cache=_serving_source_cache)
     if not verdict.admitted:
         return verdict
-    try:
-        snapshot.require_exact_pin()
-    except TesseraServingRuntimePinError:
+    if _pin_ok is not None:
+        if not _pin_ok:
+            try:
+                snapshot.require_exact_pin()
+                _pin_ok.append(True)
+            except TesseraServingRuntimePinError:
+                _pin_ok.append(False)
+        pin_valid = _pin_ok[0]
+    else:
+        try:
+            snapshot.require_exact_pin()
+            pin_valid = True
+        except TesseraServingRuntimePinError:
+            pin_valid = False
+    if not pin_valid:
         cell = verdict.cells[0]
         return NativeRungVerdict(
             "pin", f"the packaged Tessera contract attests {len(verdict.cells)} native "
@@ -702,6 +720,8 @@ def _route_admission(
     name: str, runtime, *, serving_context: "ServingContext | None" = None,
     allowability=None, require_allowability: bool = False,
     allowability_scope: "Mapping | None" = None, tp_degree=1,
+    _serving_source_cache: "list[str | None] | None" = None,
+    _pin_ok: "list[bool] | None" = None,
 ) -> RouteAdmission:
     """One route decision from a runtime captured at the public query boundary.
 
@@ -776,7 +796,9 @@ def _route_admission(
             if serving_context is not None and not requires_context else ""
         )
         cells = (
-            (contract.native_cells(family.name, rung, serving_context=serving_context)
+            (contract.native_cells(
+                family.name, rung, serving_context=serving_context,
+                _serving_source_cache=_serving_source_cache)
              if serving_context is not None else contract.native_cells(family.name, rung))
             if not legacy_scope_reason and contract.governs(family.name) else ()
         )
@@ -813,7 +835,9 @@ def _route_admission(
         source = f"{_PACKAGED_ATTESTATION_SOURCE}:{version}"
         readable = _rate_is_readable(rung, runtime.reader_rate_range(family.name))
         requires_context = runtime.requires_serving_context
-        verdict = snapshot_rung_admission(name, runtime, serving_context=serving_context)
+        verdict = snapshot_rung_admission(
+            name, runtime, serving_context=serving_context,
+            _serving_source_cache=_serving_source_cache, _pin_ok=_pin_ok)
         cells = verdict.cells
         if verdict.admitted:
             status, flags = _attested_cell_conditions(name, cells)
@@ -1260,7 +1284,7 @@ def tessera_shape_legal(
             f"{span} super-symbols"
         )
     try:
-        spec.column_schedule(body_rate_q256, cols, recipe=recipe)
+        spec.column_schedule_rates(body_rate_q256, cols, recipe=recipe)
     except Exception as exc:  # tessera.grammar's GrammarError, by any name
         return False, f"schedule: {exc}"
 
@@ -1335,6 +1359,68 @@ class MenuRung:
         return payload
 
 
+def _candidate_attested_rungs(
+    spec: TesseraFamily, lo: int, hi: int, step: int,
+    runtime, serving_context: "ServingContext | None",
+    source_cache: "list[str | None]",
+):
+    """Rungs in ``range(lo, hi + 1, step)`` covered by at least one context-matching native cell."""
+    from .lane_eligibility import (
+        LaneEligibilityError, candidate_serving_context,
+        cell_matches_activation_scope, cell_matches_serving_context,
+    )
+    from .tessera_runtime_contract import TesseraContract
+
+    if lo > hi:
+        return ()
+    if serving_context is not None:
+        try:
+            serving_context = candidate_serving_context(
+                spec.format_name(lo), spec.name, serving_context)
+        except LaneEligibilityError as exc:
+            raise TesseraMenuError(str(exc)) from exc
+    if isinstance(runtime, TesseraContract):
+        if not runtime.governs(spec.name):
+            return ()
+        scoped = bool(getattr(runtime, "requires_serving_context", False))
+        if scoped != (serving_context is not None):
+            return ()
+        candidates = tuple(
+            cell for cell in runtime.cells
+            if cell.is_trellis and cell.family == spec.name and cell.native
+        )
+    else:
+        table = getattr(runtime, "_eligibility", None)
+        if table is None:
+            return range(lo, hi + 1, step)
+        if not table.present or not table.governs(spec.name):
+            return ()
+        scoped = table.requires_serving_context
+        if scoped != (serving_context is not None):
+            return ()
+        candidates = table._trellis_native_cells_by_family.get(spec.name, ())
+    if not candidates:
+        return ()
+    if scoped:
+        matching = tuple(
+            cell for cell in candidates
+            if cell_matches_serving_context(
+                cell, serving_context, _serving_source_cache=source_cache)
+        )
+    else:
+        matching = tuple(
+            cell for cell in candidates
+            if not cell.runtime_exact_image_only
+            and cell_matches_activation_scope(cell)
+        )
+    if not matching:
+        return ()
+    covered: set[int] = set()
+    for cell in matching:
+        covered.update(cell._covered_rates_set)
+    return sorted(r for r in covered if lo <= r <= hi and (r - lo) % step == 0)
+
+
 def expand_tessera_menu(
     shape: Sequence[int],
     *,
@@ -1382,13 +1468,22 @@ def expand_tessera_menu(
         n_params *= d
     runtime = _admission_runtime()
     tp_facts = _tensor_parallel_facts(runtime) if int(tp_degree) > 1 else None
+    step = max(1, int(step_q256))
+    source_cache: list[str | None] = []
+    pin_ok: list[bool] = []
     out: list[MenuRung] = []
     for spec in specs:
         lo, hi = spec.mathematical_q256_bounds
-        for rung in range(lo, hi + 1, max(1, int(step_q256))):
+        rungs = (
+            _candidate_attested_rungs(spec, lo, hi, step, runtime, serving_context, source_cache)
+            if mode == MENU_ATTESTED
+            else range(lo, hi + 1, step)
+        )
+        for rung in rungs:
             name = spec.format_name(rung)
             admission = _route_admission(
-                name, runtime, serving_context=serving_context, tp_degree=tp_degree)
+                name, runtime, serving_context=serving_context, tp_degree=tp_degree,
+                _serving_source_cache=source_cache, _pin_ok=pin_ok)
             if not admission.admits(mode):
                 continue
             if require_unquantized_activations and act_bits_quantize_input(admission.act_bits):
