@@ -333,10 +333,11 @@ mod tests {
                 .unwrap();
             ring.wait(ticket).unwrap();
         }
-        let mut check = vec![0u8; len];
+        // The descriptor may still hold O_DIRECT, which needs an aligned buffer.
+        let check = aligned(len, 4096, 0);
         for i in 0..8u8 {
             assert_eq!(
-                pread_full(fd, &mut check, u64::from(i) * 16384).unwrap(),
+                pread_full(fd, check, u64::from(i) * 16384).unwrap(),
                 len
             );
             assert!(check.iter().all(|&b| b == i));
