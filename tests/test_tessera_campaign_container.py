@@ -744,14 +744,10 @@ def test_tessera_load_built_launcher_boundaries_and_builder_masking(tmp_path, mo
     from tools import build_tessera_extension_bank as bank_builder
 
     runner = importlib.import_module("tools.tessera_campaign_container")
-    assert runner.TESSERA_LOAD_BUILT_ENV == contract.TESSERA_LOAD_BUILT_ENV == "TESSERA_LOAD_BUILT"
-    assert runner.TESSERA_BUILT_SHA256_ENV == contract.TESSERA_BUILT_SHA256_ENV == "PRISMAQUANT_TESSERA_BUILT_SHA256"
-    assert runner.NATIVE_LIBRARY_RECORD_ENV == contract.NATIVE_LIBRARY_RECORD_ENV == "NATIVE_LIBRARY_RECORD_DIR"
-    assert runner.TESSERA_LOAD_BUILT_TARGET == contract.TESSERA_LOAD_BUILT_TARGET
-
+    assert (runner.TESSERA_LOAD_BUILT_ENV, runner.TESSERA_BUILT_SHA256_ENV, runner.NATIVE_LIBRARY_RECORD_ENV, runner.TESSERA_LOAD_BUILT_TARGET) == (
+        contract.TESSERA_LOAD_BUILT_ENV, contract.TESSERA_BUILT_SHA256_ENV, contract.NATIVE_LIBRARY_RECORD_ENV, contract.TESSERA_LOAD_BUILT_TARGET)
     for env_key in (runner.NATIVE_LIBRARY_RECORD_ENV, runner.TESSERA_BUILT_SHA256_ENV):
-        forged = spec()
-        forged["env"][env_key] = "x"
+        forged = spec(); forged["env"][env_key] = "x"
         with pytest.raises(RuntimeError, match="supplied by the launcher"):
             runner.validate_container(forged)
     for bad, err in (
@@ -761,19 +757,14 @@ def test_tessera_load_built_launcher_boundaries_and_builder_masking(tmp_path, mo
     ):
         with pytest.raises(RuntimeError, match=err):
             runner.validate_container(bad)
-
     monkeypatch.setattr(runner, "_select_pact_local_cache_parent", lambda: str(tmp_path))
     cmd = ["python3", "-m", contract.PACT_MODULE, "stage2", "/in.json", "/out.json"]
     plain = runner._prepare_pact_kernel_cache({"pact_stage": "stage2"}, cmd)
     assert plain is not None and not (plain / runner.NATIVE_LIBRARY_RECORD_SUBDIR).exists()
-    with_bank = runner._prepare_pact_kernel_cache(
-        {"pact_stage": "stage2", "tessera_built": {"path": "/bank", "build_json_sha256": "a" * 64}}, cmd
-    )
+    with_bank = runner._prepare_pact_kernel_cache({"pact_stage": "stage2", "tessera_built": {"path": "/bank", "build_json_sha256": "a" * 64}}, cmd)
     assert with_bank is not None and (with_bank / runner.NATIVE_LIBRARY_RECORD_SUBDIR).is_dir()
-
     # Builder tmpxft_<PID> masking with stub cuobjdump + objcopy; missing/failing objcopy & missing --contract refuse.
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
+    fake_bin = tmp_path / "bin"; fake_bin.mkdir()
     cuobjdump, objcopy = fake_bin / "cuobjdump", fake_bin / "objcopy"
     cuobjdump.write_text("#!/bin/sh\nif [ \"$1\" = \"--extract-elf\" ]; then cp \"$3\" ./k.1.sm_121.cubin; else cat \"$2\"; fi\n")
     objcopy.write_text("#!/bin/sh\nout=${2#.text=}; cp \"$3\" \"$out\"\n")

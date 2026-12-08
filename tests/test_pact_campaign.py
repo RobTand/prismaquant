@@ -6078,8 +6078,7 @@ def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaig
         )
         assert f"type=bind,src={staged},dst={TESSERA_LOAD_BUILT_TARGET},readonly" in argv
         assert f"type=bind,src={bank},dst={TESSERA_LOAD_BUILT_TARGET}" not in argv
-        assert f"{TESSERA_LOAD_BUILT_ENV}={TESSERA_LOAD_BUILT_TARGET}" in argv
-        assert f"{TESSERA_BUILT_SHA256_ENV}={bank_sha}" in argv
+        assert f"{TESSERA_LOAD_BUILT_ENV}={TESSERA_LOAD_BUILT_TARGET}" in argv and f"{TESSERA_BUILT_SHA256_ENV}={bank_sha}" in argv
         assert f"{NATIVE_LIBRARY_RECORD_ENV}=/run/prismaquant/kernel-cache/native-records" in argv
         bad_staged = launch | {"container": launch["container"] | {"mounts": [
             *launch["container"]["mounts"], {"source": str(staged.parent), "target": "/mnt/rw-staged", "readonly": False}]}}
@@ -6135,9 +6134,7 @@ def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaig
         b_dir, b_sha, _ = make_bank(f"bad-{tag}", **bkw)
         with pytest.raises(ValueError, match=err):
             pact_built_extensions_mount("stage2", str(b_dir), b_sha, **kw)
-    fifo_bank = tmp_path / "fifo-bank"
-    fifo_bank.mkdir()
-    os.mkfifo(fifo_bank / "build.json")
+    fifo_bank = tmp_path / "fifo-bank"; fifo_bank.mkdir(); os.mkfifo(fifo_bank / "build.json")
     with pytest.raises(ValueError, match="regular non-symlink"):
         pact_built_extensions_mount("stage2", str(fifo_bank), bank_sha, **kw)
     so_path.write_bytes(b"tampered")
@@ -6153,12 +6150,10 @@ def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaig
     scope = SimpleNamespace(serving_source_sha256=QWEN4_CODE["serving_source_sha256"])
     verify_served_native_extensions([{ext_f: d1}], {"0": {ext_f: d1}}, rt, scope, contract=contract_doc, expected_bank_sha256=bank_sha)
     with pytest.raises(ValueError, match="built extension bank differs"):
-        verify_served_native_extensions([{ext_f: d1}], {"0": {ext_f: d1}}, rt | {"built_extensions_sha256": "0" * 64},
-                                        scope, contract=contract_doc, expected_bank_sha256=bank_sha)
+        verify_served_native_extensions([{ext_f: d1}], {"0": {ext_f: d1}}, rt | {"built_extensions_sha256": "0" * 64}, scope, contract=contract_doc, expected_bank_sha256=bank_sha)
     with pytest.raises(ValueError, match="single-digest"):
         verify_served_native_extensions([{ext_f: d1}], {"0": {ext_f: [d1, d2]}}, rt, scope, contract=contract_doc, expected_bank_sha256=bank_sha)
-    rec_dir = tmp_path / "rec"
-    rec_dir.mkdir()
+    rec_dir = tmp_path / "rec"; rec_dir.mkdir()
     monkeypatch.setenv(NATIVE_LIBRARY_RECORD_ENV, str(rec_dir))
     (rec_dir / "pid-1.jsonl").write_text(codec.text({"name": all_bare[0], "sha256": d1, "identity_check": "PASS", "build_json_sha256": bank_sha}) + "\n")
     _verify_loaded_bank_records(bank_sha, {ext_f: d1}, [{ext_f: d1}])
