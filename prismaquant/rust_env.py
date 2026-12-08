@@ -49,6 +49,7 @@ KNOWN_CRATES: dict[str, tuple[str, str | None, tuple[str, tuple[str, ...]] | Non
     "pq-catalog-rs": ("PQ_CATALOG_RS", "PQ_CATALOG_RS_SHA256", None),
     "pq-frontier-trace-rs": ("PQ_FRONTIER_TRACE_RS", "PQ_FRONTIER_TRACE_RS_SHA256", None),
     "pq-graph-rs": ("PQ_GRAPH_RS_BIN", None, None),
+    "pq-io-rs": ("PQ_IO_RS", "PQ_IO_RS_SHA256", None),
     "pq-joint-quanta-rs": (
         "PQ_JOINT_QUANTA_RS",
         "PQ_JOINT_QUANTA_RS_SHA256",
