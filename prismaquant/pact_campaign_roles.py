@@ -209,21 +209,22 @@ def _selective_embedding_owners() -> dict[str, str]:
 
 def censused_embedding_owner(architectures, tensor, *, contract=None):
     """Return (producer_owner, runtime_owner) for an admitted untied embedding_gather weight (#2755)."""
-    from tessera.serving.contract import classify_construction
-
     owner = embedding_owner(tensor)
     architectures = (architectures,) if isinstance(architectures, str) else tuple(architectures or ())
     construction_entry, vllm_module_name = _serving_contract_mapper()
     entry = construction_entry(architectures, contract)
     if entry is None:
         raise ValueError(f"{tensor}: no construction census entry for architectures {architectures!r}")
-    verdict, pattern = classify_construction(entry, owner)
     runtime = vllm_module_name(entry, owner)
-    offered = (verdict == "offered" and any(
-        row["class"] == "VocabParallelEmbedding" and row["prefix_pattern"] == pattern
-        for row in entry.get("offered_non_linear", ())
-    ))
-    selective = _selective_embedding_owners().get(entry.get("architecture")) == pattern
+    disagreed = any(row["prefix_pattern"] == runtime for row in entry.get("disagreements", ()))
+    selected = entry.get("selected_targets")
+    offered = (
+        not disagreed
+        and (selected is None or runtime in selected)
+        and any(row["class"] == "VocabParallelEmbedding" and row["prefix_pattern"] == runtime
+                for row in entry.get("offered_non_linear", ()))
+    )
+    selective = _selective_embedding_owners().get(entry.get("architecture")) == runtime
     if not (offered or selective):
         raise ValueError(f"{tensor}: no admitted VocabParallelEmbedding for {entry.get('architecture')!r} at {runtime!r}")
     return owner, runtime
