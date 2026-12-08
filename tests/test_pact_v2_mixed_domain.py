@@ -449,7 +449,8 @@ def test_qwen4_sliced_qkvz_schedule_cli_round_trip(tmp_path):
     roles = ("in_proj_qkv","in_proj_z")
     raw, uses, losses, blobs = dense_case(tmp_path, roles, "model.layers.0.linear_attn.in_proj_qkvz")
     use, = uses
-    groups = (("q","k","v"),("z",))
+    groups = (("in_proj_qkv.0", "in_proj_qkv.1", "in_proj_qkv.2"), ("in_proj_z",))
+    wire_roles = ("in_proj_qkv.0", "in_proj_qkv.1", "in_proj_qkv.2", "in_proj_z")
     for i,q in enumerate((1024,1088)):
         key = f"{q}/{use.module}"
         raw["scope"]["operators"][key]["role_rows"] = [8192,4096]
@@ -457,7 +458,7 @@ def test_qwen4_sliced_qkvz_schedule_cli_round_trip(tmp_path):
                                          for j,n in ((2,12+4*i),(3,13+4*i)))
     receipt, ref = seal(tmp_path,raw)
     fmts = [(str(q),BF+f"_R{q}") for q in (1024,1088)]
-    frames = {(use.module,fmt): len(pack_fused([(r,1,b"x") for r in "qkvz"]))-4+sum(blobs[m,fmt] for m in roles)
+    frames = {(use.module,fmt): len(pack_fused([(r,1,b"x") for r in wire_roles]))-4+sum(blobs[m,fmt] for m in roles)
               for _,fmt in fmts}
     times = {(D,f"{q}/{use.module}"): t for q,t in ((1024,10),(1088,13))}
     menu = compose_dense_mixed_options(receipt,uses,losses,blobs,member_wire_roles=groups,
@@ -465,16 +466,18 @@ def test_qwen4_sliced_qkvz_schedule_cli_round_trip(tmp_path):
     # Low q/k/v private backings occupy 10+11+12 bytes. High z occupies 17 bytes, plus 3 fixed bytes.
     option, = [o for o in menu.options if o.assignment[roles[1]] == BF+"_R1088"]
     assert option.resident_bytes == (53,) and option.phase_ms == {D:"12"}
-    assert option.wire_bytes == len(pack_fused([("q",2048,b"q"*5),("k",2048,b"k"*5),
-                                                ("v",4096,b"v"*10),("z",4096,b"z"*25)]))
+    assert option.wire_bytes == len(pack_fused([("in_proj_qkv.0",2048,b"q"*5),("in_proj_qkv.1",2048,b"k"*5),
+                                                ("in_proj_qkv.2",4096,b"v"*10),("in_proj_z",4096,b"z"*25)]))
     with pytest.raises(ValueError, match="wire role ownership"):
         compose_dense_mixed_options(receipt,uses,losses,blobs,role_names=roles,
                                     wire_bytes=frames,isolated_phase_ms=times)
     topo = single_topology(use)
-    spec = DenseMixedSpec(tuple("qkvz"), groups)
+    spec = DenseMixedSpec(wire_roles, groups)
     args = dict(candidate_formats=fmts,byte_scope="frames",role_blob_bytes=blobs)
     with pytest.raises(ValueError, match="wire role ownership"):
-        build_physical_schedule(topo,receipt,losses,frames,times,mixed_specs={0:replace(spec,member_wire_roles=(("q",),("k","v","z")))},**args)
+        build_physical_schedule(topo,receipt,losses,frames,times,mixed_specs={0:replace(spec,member_wire_roles=(("in_proj_qkv.0",),("in_proj_qkv.1","in_proj_qkv.2","in_proj_z")))},**args)
+    with pytest.raises(ValueError, match="wire role ownership"):
+        build_physical_schedule(topo,receipt,losses,frames,times,mixed_specs={0:DenseMixedSpec(tuple("qkvz"), (("q","k","v"),("z",)))},**args)
     # Reversed Qwen4 role_order must not assign Q/K/V shards 0..2 to in_proj_z.
     rev_roles = ("in_proj_z", "in_proj_qkv")
     rev_raw, rev_uses, rev_losses, rev_blobs = dense_case(tmp_path, rev_roles, "model.layers.0.linear_attn.in_proj_qkvz")
@@ -484,7 +487,7 @@ def test_qwen4_sliced_qkvz_schedule_cli_round_trip(tmp_path):
         rev_raw["resident_inventory"].extend(backing(key, rev_uses[0].module, f"tessera_native.roles.{j}.words", n)
                                              for j, n in ((2, 12 + 4 * i), (3, 13 + 4 * i)))
     rev_receipt, _ = seal(tmp_path, rev_raw)
-    rev_frames = dense_catalog(rev_uses, rev_blobs, wire_roles=tuple("qkvz"))
+    rev_frames = dense_catalog(rev_uses, rev_blobs, wire_roles=wire_roles)
     with pytest.raises(ValueError, match="wire role ownership"):
         build_physical_schedule(single_topology(rev_uses[0]), rev_receipt, rev_losses, rev_frames, dense_times(rev_uses),
                                 mixed_specs={0: spec}, candidate_formats=fmts, byte_scope="frames", role_blob_bytes=rev_blobs)
@@ -496,10 +499,10 @@ def test_qwen4_sliced_qkvz_schedule_cli_round_trip(tmp_path):
         three_raw["scope"]["operators"][key]["role_rows"] = [8192, 4096, 256]
         three_raw["resident_inventory"].append(backing(key, three_uses[0].module, "tessera_native.roles.3.words", 13 + 4 * i))
     three_receipt, _ = seal(tmp_path, three_raw)
-    three_frames = dense_catalog(three_uses, three_blobs, wire_roles=tuple("qkvz"))
+    three_frames = dense_catalog(three_uses, three_blobs, wire_roles=wire_roles)
     with pytest.raises(ValueError, match="wire role ownership"):
         build_physical_schedule(single_topology(three_uses[0]), three_receipt, three_losses, three_frames, dense_times(three_uses),
-                                mixed_specs={0: DenseMixedSpec(tuple("qkvz"), (("q", "k"), ("v",), ("z",)))},
+                                mixed_specs={0: DenseMixedSpec(wire_roles, (("in_proj_qkv.0", "in_proj_qkv.1"), ("in_proj_qkv.2",), ("in_proj_z",)))},
                                 candidate_formats=fmts, byte_scope="frames", role_blob_bytes=three_blobs)
     built = build_physical_schedule(topo,receipt,losses,frames,times,mixed_specs={0:spec},**args)
     cfg = pin(tmp_path,"inputs",dict(expected_scope=raw["scope"],topology=asdict(topo),b2_losses=losses,

@@ -106,13 +106,13 @@ def test_dense_export_refuses_other_family_or_activation(tmp_path, second):
         do_export(tmp_path, "qkv", {"q": FP8 + "_R512", "k": second}, routed=False)
 
 
-@pytest.mark.parametrize("change", ["reversed", "source", "extra", "roles"])
+@pytest.mark.parametrize("change", ["reversed", "source", "extra", "roles", "legacy-roles"])
 def test_qkvz_refuses_foreign_owners_and_slices(tmp_path, change):
     from tests.pact_v2_fixtures import QKVZ, QKVZ_UNITS
     qkv, z = QKVZ_UNITS
     source = {m: m+".weight" for m in QKVZ_UNITS}
     members = list(QKVZ_UNITS)
-    groups = [["q","k","v"],["z"]]
+    groups = [["in_proj_qkv.0", "in_proj_qkv.1", "in_proj_qkv.2"], ["in_proj_z"]]
     if change == "reversed":
         members.reverse()
     if change == "source":
@@ -122,7 +122,9 @@ def test_qkvz_refuses_foreign_owners_and_slices(tmp_path, change):
         source[members[-1]] = members[-1]+".weight"
         groups.append(["extra"])
     if change == "roles":
-        groups = [["q","k","z"],["v"]]
+        groups = [["in_proj_qkv.0", "in_proj_qkv.1", "in_proj_z"], ["in_proj_qkv.2"]]
+    if change == "legacy-roles":
+        groups = [["q", "k", "v"], ["z"]]
     fmt = BF+"_R1024"
     topology = dict(blocks=[dict(module=QKVZ, members=members, candidate_formats=[[fmt,fmt]])],fixed_wire_manifest={})
     def put(name, doc):
@@ -139,6 +141,29 @@ def test_qkvz_refuses_foreign_owners_and_slices(tmp_path, change):
     reason = "source tensor differs from the plan at " + qkv if change == "source" else "QKVZ"
     with pytest.raises(ValueError, match=reason):
         deployed(plan, topology, {"modules":{QKVZ:dict(roles=roles)}})
+
+
+def test_qkvz_wire_roles_match_tessera_partition_members():
+    from tessera.serving.dense_ownership import partition_members
+    from tests.pact_v2_fixtures import QKVZ, QKVZ_UNITS
+
+    native = QKVZ.replace("model.layers", "model.language_model.layers")
+    source_keys = {unit: unit.replace("model.layers", "model.language_model.layers") + ".weight" for unit in QKVZ_UNITS}
+    members = [source_keys[u] for u in QKVZ_UNITS]
+    parts = partition_members(native, members, {members[0]: 8192, members[1]: 4096}, [2048, 2048, 4096, 4096])
+    assert tuple(p.role for p in parts) == ("in_proj_qkv.0", "in_proj_qkv.1", "in_proj_qkv.2", "in_proj_z")
+    roles = [
+        dict(tensor=p.tensor, role=p.role, rows=p.rows, row_offset=p.row_offset, source_rows=8192 if p.tensor == members[0] else 4096,
+             cols=2048, padding_rows=p.padding_rows, q256=1024, cached_blob_sha256="a" * 64)
+        for p in parts
+    ]
+    plan = dict(source_keys=source_keys, expert_units={}, fixed_members={},
+                producer_modules={QKVZ: native}, runtime_modules={QKVZ: QKVZ})
+    topology = dict(blocks=[dict(module=QKVZ, members=list(QKVZ_UNITS))], fixed_wire_manifest={})
+    manifest = dict(modules={native: dict(roles=roles, family="TESSERA_BF16")})
+    modules, assignment = deployed(plan, topology, manifest)
+    assert assignment == dict.fromkeys(QKVZ_UNITS, BF + "_R1024")
+    assert [(r["tensor"], r["role"]) for r in modules[QKVZ]["roles"]] == [(p.tensor, p.role) for p in parts]
 
 
 def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch):
@@ -183,7 +208,8 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
                                   tie_word_embeddings=False))
     shard = write(tmp_path/"model", "model.safetensors", save({
         units[m]:torch.zeros(shape, dtype=torch.bfloat16) for m, shape in shapes.items()}))
-    specs = {QKVZ:dict(kind="dense_mixed", role_names=list("qkvz"), member_wire_roles=[list("qkv"),["z"]]),
+    qkvz_wire_roles = ["in_proj_qkv.0", "in_proj_qkv.1", "in_proj_qkv.2", "in_proj_z"]
+    specs = {QKVZ:dict(kind="dense_mixed", role_names=qkvz_wire_roles, member_wire_roles=[qkvz_wire_roles[:3], [qkvz_wire_roles[3]]]),
              head:dict(kind="rate_bracket"), moe:[dict(kind="routed_mixed", granularity=g)
                                                    for g in ("per_projection","expert_strata")]}
     menus = {k:[fmt(q) for q in rates[m]] for k,m in (("dense",QKVZ),("routed_moe",moe),(head,head))}
@@ -209,7 +235,7 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
     protocol = dict(route_capture_sha256=capture["sha256"], plan_inputs_sha256=inputs["sha256"], source_files_sha256=weights["sha256"], split="fit",
                     ids_sha256=tokens["fit_ids"]["sha256"], routing_sha256=route["sha256"], reps=8,
                     phases={D:dict(windows=[0], context_length=2)})
-    pieces = {QKVZ_UNITS[0]: (("q",2048), ("k",2048), ("v",4096)), QKVZ_UNITS[1]: (("z",4096),),
+    pieces = {QKVZ_UNITS[0]: (("in_proj_qkv.0",2048), ("in_proj_qkv.1",2048), ("in_proj_qkv.2",4096)), QKVZ_UNITS[1]: (("in_proj_z",4096),),
               head: (("logits",256),)}
     for unit in projections:
         pieces[unit] = ((unit.rsplit(".",1)[1], 256),)
