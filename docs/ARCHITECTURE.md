@@ -26541,12 +26541,29 @@ layer charges 20.4 GB above the host floor, and with the 68.7 GB cotangent plane
 that need.) The guard admits the head and two layers, never the whole body, so the teacher does not
 have to fit in memory. The source is read twice, once per sweep; the last forward layer prefetches itself again for the
 reverse sweep. Capture-routes and capture-hessians keep the resident teacher.
+The campaign plan's `experts` field (`{implementation, sequence_batch}`, read by
+`pact_campaign_io.campaign_experts`) names the expert backend and the sequences per forward. Both are campaign
+properties: the grouped and eager expert forwards round differently, and a router GEMM over B sequences may round
+differently from one over one, so the routing traces, the Hessians and Stage 1 must share both (the route check
+compares the teacher with traces of its own backend and batch). `native_teacher` installs
+`prismaquant.grouped_experts` on every expert stack: the SiLU-gated block's forward and backward as grouped GEMMs in
+the eager loop's (expert, slot, token) row order, on CUDA through `prismaquant.kernels.triton_grouped` (tile tables on
+the device, no host synchronization; `torch.nn.functional.grouped_mm` copies its offsets to the host on sm121).
+A tapped grouped stack records one zero tap per projection over its sorted rows. `LayerMajor(batch=B)` runs B
+sequences through each layer call and splits each window back per sequence: a dense tap on its batch dimension or on
+its flattened token rows, a grouped expert tap by the sequence of each row's token. A batched sweep refuses eager
+expert taps, whose rows carry no sequence. `capture_routes(batch=B)` records routes from the same batched forward.
+New plans default to `prismaquant_grouped` at 8 sequences; a plan without the field (and the pinned #5774 Qwen4
+spec) runs eager, one sequence per call. The fit Hessians replay the registered grouped block layer by layer, size
+each forward's token workspaces for its batch, and bind a non-eager-B1 backend and batch into the calibration
+identity (`experts_implementation`, `sequence_batch`); `wire_shard` reads a capture without them as eager B1, so a
+Hessian serves only a plan of its own backend and batch. The kernel addresses experts and rows with int64 offsets.
 Before a layer is installed, the early recompute admission, each fixed-wire decode and the device and pinned scratch
 tiers also charge the teacher's layer window: two layers and their largest decode transients, on the device and the host.
 The device tier also charges the head recompute, which the reverse sweep runs whether the head is priced or not.
 A job with fixed wires only walks every layer, so the initialization audit always covers the whole source. At the end,
 the audit must be complete and no source file may have changed since the teacher opened.
-A priced routed stack whose experts backend does not compute through `F.linear` (grouped or batched) refuses before
+A priced routed stack whose experts backend no tap observes (stock grouped or batched) refuses before
 any sweep.
 A projection belongs to the decoder layer that owns its module. The worker decodes a wire only while its layer is
 installed, because the decode reads the live source weight.
