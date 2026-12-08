@@ -3,7 +3,7 @@
 from functools import lru_cache
 import re
 
-from .activation_operators import candidate_activation, candidate_format, grid_family, resolve_activation_contract
+from .activation_operators import candidate_format, grid_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
@@ -27,16 +27,10 @@ def embedding_owner(name: str) -> str:
     return name.removesuffix(".weight")
 
 
-@lru_cache(maxsize=1)
-def _tessera_qwen4_mtp_vocab_capable() -> bool:
-    """Inspect Tessera's source without importing tessera.serving.mtp_draft_lifetime or torch."""
+def _parse_qwen4_mtp_vocab_source(source: str) -> bool:
     import ast
-    from importlib.resources import files
 
-    path = files("tessera").joinpath("serving", "mtp_draft_lifetime.py")
-    if not path.is_file():
-        return False
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree = ast.parse(source)
     names = set()
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
@@ -48,26 +42,43 @@ def _tessera_qwen4_mtp_vocab_capable() -> bool:
     return "_QWEN4_DRAFT_ARCHITECTURE" in names and "_Qwen4DraftLoad" in names
 
 
+@lru_cache(maxsize=1)
+def _tessera_qwen4_mtp_vocab_capable() -> bool:
+    """Inspect Tessera's source without importing tessera.serving.mtp_draft_lifetime or torch."""
+    from importlib.resources import files
+
+    path = files("tessera").joinpath("serving", "mtp_draft_lifetime.py")
+    return path.is_file() and _parse_qwen4_mtp_vocab_source(path.read_text(encoding="utf-8"))
+
+
 def tessera_supports_qwen4_mtp_shared_vocab() -> bool:
     """True iff installed Tessera includes Qwen4ExpMTP target lm_head + embed_tokens sharing (#2753)."""
     return _tessera_qwen4_mtp_vocab_capable()
 
 
+def _parse_qwen4_mtp_wires_source(source: str) -> bool:
+    import ast
+
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_qwen4_mtp_lookup":
+            pairs = set()
+            for sub in ast.walk(node):
+                if (isinstance(sub, ast.Tuple) and len(sub.elts) == 2
+                        and isinstance(sub.elts[0], ast.Constant) and isinstance(sub.elts[0].value, str)
+                        and isinstance(sub.elts[1], ast.Attribute)):
+                    pairs.add((sub.elts[0].value, sub.elts[1].attr))
+            return ("wire", "target_scheme") in pairs and ("ignore", "ignore") in pairs
+    return False
+
+
 @lru_cache(maxsize=1)
 def _tessera_qwen4_mtp_wires_capable() -> bool:
     """Inspect Tessera's source without importing tessera.serving.config or vllm."""
-    import ast
     from importlib.resources import files
 
     path = files("tessera").joinpath("serving", "config.py")
-    if not path.is_file():
-        return False
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_qwen4_mtp_lookup":
-            consts = {c.value for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str)}
-            return "wire" in consts and "ignore" in consts
-    return False
+    return path.is_file() and _parse_qwen4_mtp_wires_source(path.read_text(encoding="utf-8"))
 
 
 def tessera_supports_qwen4_mtp_wires() -> bool:
@@ -75,17 +86,94 @@ def tessera_supports_qwen4_mtp_wires() -> bool:
     return _tessera_qwen4_mtp_wires_capable()
 
 
-def qwen4_mtp_shares_vocab(config, *, runtime_supported=None) -> bool:
+def _parse_mtp_export_architectures_source(source: str) -> dict[str, str]:
+    import ast
+
+    tree = ast.parse(source)
+    has_selected_mtp = any(isinstance(n, ast.FunctionDef) and n.name == "selected_mtp" for n in tree.body)
+    if not has_selected_mtp:
+        return {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "MTP_DRAFT_ARCHITECTURES" for t in node.targets
+        ):
+            value = ast.literal_eval(node.value)
+            return dict(value) if isinstance(value, dict) else {}
+    return {}
+
+
+@lru_cache(maxsize=1)
+def _mtp_export_architectures() -> dict[str, str]:
+    """Inspect Tessera's exporter for selected_mtp + MTP_DRAFT_ARCHITECTURES (#2747 PR 3)."""
+    from importlib.resources import files
+
+    path = files("tessera").joinpath("export_serving.py")
+    return _parse_mtp_export_architectures_source(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def tessera_supports_mtp_export(architectures) -> bool:
+    """True iff installed Tessera exports selected mtp.* weights for every architecture (#2747 PR 3)."""
+    archs = (architectures,) if isinstance(architectures, str) else tuple(architectures or ())
+    return bool(archs) and set(archs) <= set(_mtp_export_architectures())
+
+
+def _parse_embedding_cached_export_source(export_source: str, parts_source: str) -> bool:
+    import ast
+
+    export_tree = ast.parse(export_source)
+    strings = [n.value for n in ast.walk(export_tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    if any("embedding_gather does not support --partition" in s for s in strings):
+        return False
+    if not (any("embedding_gather does not support --require-lane" in s for s in strings)
+            and any("tied_vocab does not support --partition" in s for s in strings)):
+        return False
+    parts_tree = ast.parse(parts_source)
+    for node in ast.walk(parts_tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "merge_serving_parts":
+            return any(
+                isinstance(c, ast.Constant) and c.value == "embedding_gather"
+                for c in ast.walk(node)
+            )
+    return False
+
+
+@lru_cache(maxsize=1)
+def _tessera_embedding_cached_export_capable() -> bool:
+    """Inspect Tessera's exporter for embedding_gather + --cached-units/--partition support (#2765)."""
+    from importlib.resources import files
+
+    root = files("tessera")
+    export_path, parts_path = root.joinpath("export_serving.py"), root.joinpath("serving_parts.py")
+    if not (export_path.is_file() and parts_path.is_file()):
+        return False
+    return _parse_embedding_cached_export_source(
+        export_path.read_text(encoding="utf-8"), parts_path.read_text(encoding="utf-8"),
+    )
+
+
+def tessera_supports_embedding_cached_export() -> bool:
+    """True iff installed Tessera exports embedding_gather alongside --cached-units/--partition (#2765)."""
+    return _tessera_embedding_cached_export_capable()
+
+
+def tie_word_embeddings_flags(config) -> list[bool]:
+    """Collect explicit tie_word_embeddings booleans across root and text_config (matching Tessera)."""
+    text = config.get("text_config", config)
+    scopes = (config, text) if text is not config else (config,)
+    ties = [scope["tie_word_embeddings"] for scope in scopes if "tie_word_embeddings" in scope]
+    if any(type(v) is not bool for v in ties):
+        raise ValueError("tie_word_embeddings must be a boolean")
+    return ties
+
+
+def qwen4_mtp_shares_vocab(config) -> bool:
     """True when Qwen4ExpMTP shares target lm_head and embed_tokens without duplicating storage (#2753)."""
     architectures = set(config.get("architectures") or ())
     if not architectures or not architectures <= QWEN_VL:
         return False
-    text = config.get("text_config", config)
-    tied = text.get("tie_word_embeddings", config.get("tie_word_embeddings", False))
-    if type(tied) is not bool:
-        raise ValueError("tie_word_embeddings must be a boolean")
-    if tied:
+    if any(tie_word_embeddings_flags(config)):
         return False
+    text = config.get("text_config", config)
     mtp_cfg = text.get("mtp") if isinstance(text.get("mtp"), dict) else config.get("mtp")
     mtp_cfg = mtp_cfg if isinstance(mtp_cfg, dict) else {}
     dedicated = text.get(
@@ -96,42 +184,54 @@ def qwen4_mtp_shares_vocab(config, *, runtime_supported=None) -> bool:
         raise ValueError("mtp_use_dedicated_embeddings must be a boolean")
     if dedicated:
         return False
-    supported = tessera_supports_qwen4_mtp_shared_vocab() if runtime_supported is None else bool(runtime_supported)
-    return supported
+    return tessera_supports_qwen4_mtp_shared_vocab()
+
+
+def _parse_selective_embedding_owners_source(source: str) -> dict[str, str]:
+    import ast
+
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "SELECTIVE_EMBEDDING_OWNERS" for t in node.targets
+        ):
+            value = ast.literal_eval(node.value)
+            return dict(value) if isinstance(value, dict) else {}
+    return {}
 
 
 @lru_cache(maxsize=1)
-def _selective_embedding_owners():
-    import ast
+def _selective_embedding_owners() -> dict[str, str]:
     from importlib.resources import files
 
     path = files("tessera").joinpath("embedding_export.py")
-    if path.is_file():
-        for node in ast.parse(path.read_text(encoding="utf-8")).body:
-            if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "SELECTIVE_EMBEDDING_OWNERS" for t in node.targets
-            ):
-                return dict(ast.literal_eval(node.value))
-    return {}
+    return _parse_selective_embedding_owners_source(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
 def censused_embedding_owner(architectures, tensor, *, contract=None):
     """Return (producer_owner, runtime_owner) for an admitted untied embedding_gather weight (#2755)."""
+    from tessera.serving.contract import classify_construction
+
     owner = embedding_owner(tensor)
     architectures = (architectures,) if isinstance(architectures, str) else tuple(architectures or ())
     construction_entry, vllm_module_name = _serving_contract_mapper()
     entry = construction_entry(architectures, contract)
     if entry is None:
         raise ValueError(f"{tensor}: no construction census entry for architectures {architectures!r}")
+    verdict, pattern = classify_construction(entry, owner)
     runtime = vllm_module_name(entry, owner)
-    offered = any(
-        row["class"] == "VocabParallelEmbedding" and row["prefix_pattern"] == runtime
+    offered = (verdict == "offered" and any(
+        row["class"] == "VocabParallelEmbedding" and row["prefix_pattern"] == pattern
         for row in entry.get("offered_non_linear", ())
-    )
-    selective = _selective_embedding_owners().get(entry.get("architecture")) == runtime
+    ))
+    selective = _selective_embedding_owners().get(entry.get("architecture")) == pattern
     if not (offered or selective):
         raise ValueError(f"{tensor}: no admitted VocabParallelEmbedding for {entry.get('architecture')!r} at {runtime!r}")
     return owner, runtime
+
+
+def is_weight_only_embedding_format(fmt: str) -> bool:
+    """True when fmt is a canonical weight-only embedding_gather format with no activation contract."""
+    return isinstance(fmt, str) and "@" not in fmt and tier_admits("blackwell", fmt, fixed=True)
 
 
 def _serving_contract_mapper():

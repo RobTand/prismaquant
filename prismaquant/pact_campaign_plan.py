@@ -21,7 +21,8 @@ from .pact_campaign_io import NEW_CAMPAIGN_EXPERTS, campaign_experts, campaign_j
 from .pact_campaign_roles import (
     MTP_COUNTS, QWEN_VL, censused_embedding_owner, censused_head_owner, format_lane, is_embedding_weight,
     module_role_formats, optional_component, require_distinct_block_owners, resolve_platform_tier,
-    tessera_supports_qwen4_mtp_wires, tier_admits,
+    tessera_supports_embedding_cached_export, tessera_supports_mtp_export, tessera_supports_qwen4_mtp_wires,
+    tie_word_embeddings_flags, tier_admits,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex, indent2_json_file_bytes, is_sha256hex
 
@@ -207,19 +208,59 @@ def _mtp_layer_count(config):
     return next(iter(values), 0)
 
 
+def _embedding_resident_bytes(grid_name, q256, rows, cols, degree):
+    """Exact EmbeddingLayout resident bytes per rank without importing torch or tessera.serving."""
+    from fractions import Fraction
+    from tessera.alphabet import grid_for_name
+    from tessera.grammar import bresenham_rate_schedule
+    from tessera.manifest import BodyKind, ScalePlaneKind, body_rate_cap
+    from tessera.vocab_geometry import embedding_partition
+    from tessera.wire_recipes import served_recipe
+
+    grid = grid_for_name(grid_name)
+    recipe = served_recipe(grid, q256)
+    require(recipe.body == BodyKind.WINDOW and 1 <= recipe.window_bits <= 16,
+            f"unsupported embedding recipe for {grid_name}@{q256}")
+    rates = bresenham_rate_schedule(Fraction(q256 * grid.arity, 256), cols, cap=body_rate_cap(BodyKind.WINDOW, grid))
+    out = []
+    for rank in range(degree):
+        _, start, stop = embedding_partition(rows, degree, rank)
+        if start == stop:
+            out.append(0)
+            continue
+        col = body = 0
+        for rate in rates:
+            begin = col + start // grid.arity * rate
+            end = col + (-(-stop // grid.arity)) * rate
+            body += 2 + (end + 7) // 8 - begin // 8
+            col += rows // grid.arity * rate
+        table = 4 * grid.arity * (1 << recipe.window_bits)
+        if recipe.scale_plane == ScalePlaneKind.LUT:
+            groups = cols // 16
+            first, last = start * groups, stop * groups
+            scales = (last + 1) // 2 - first // 2 + 4 * 16
+        else:
+            scales = 4 * (stop - start)
+        out.append(body + table + scales + 9 * cols)
+    return out
+
+
 def _plan_embedding(spec, config, header, fixed_patterns, degree):
     if "embedding_format" not in spec:
         return None
     from tessera.grammar import require_column_groups
     from tessera.vocab_geometry import embedding_partition
 
+    require(tessera_supports_embedding_cached_export(),
+            "installed Tessera does not support embedding_gather with --cached-units/--partition")
     fmt = candidate_format(spec["embedding_format"])
     require(candidate_activation(fmt) is None, "embedding_format cannot declare an activation contract")
     format_lane(fmt)
     entry = format_entry(fmt)
+    ties = tie_word_embeddings_flags(config)
+    require(bool(ties) and all(v is False for v in ties),
+            "embedding_format requires tie_word_embeddings explicitly false")
     text = config.get("text_config", config)
-    tied = text.get("tie_word_embeddings", config.get("tie_word_embeddings", False))
-    require(type(tied) is bool and not tied, "embedding_format requires untied embeddings")
     matches = sorted(k for k in header if is_embedding_weight(k))
     require(len(matches) == 1, f"expected one input embedding tensor, found {matches}")
     tensor = matches[0]
@@ -241,8 +282,10 @@ def _plan_embedding(spec, config, header, fixed_patterns, degree):
         require(shape[0] % 2 == 0, f"{tensor}: incomplete E2M1x2 tuple in {shape[0]} rows")
         require_column_groups(shape[1], 16)
     embedding_partition(shape[0], degree, 0)
+    resident_by_rank = _embedding_resident_bytes(grid, entry["q256"], shape[0], shape[1], degree)
     return dict(tensor=tensor, owner=owner, runtime_module=runtime, format=fmt,
-                entry={"grid": grid, "q256": entry["q256"]}, shape=list(shape))
+                entry={"grid": grid, "q256": entry["q256"]}, shape=list(shape),
+                resident_bytes_by_rank=resident_by_rank)
 
 
 def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree, *, placement=None):
@@ -252,7 +295,10 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
 
     raw_formats = spec["mtp_formats"]
     require(isinstance(raw_formats, dict) and raw_formats, "mtp_formats must be a non-empty mapping")
-    if set(config.get("architectures") or ()) & QWEN_VL:
+    architectures = tuple(config.get("architectures") or ())
+    require(tessera_supports_mtp_export(architectures),
+            f"installed Tessera exporter does not support mtp_formats for {list(architectures)}")
+    if set(architectures) & QWEN_VL:
         require(tessera_supports_qwen4_mtp_wires(),
                 "installed Tessera does not serve quantized Qwen4 MTP mtp.layers.* wires")
     mtp_count = _mtp_layer_count(config)
@@ -607,7 +653,8 @@ def build_campaign_plan(spec, base, output):
     quantizable_params = sum(sum(weights.values()) for name, weights in groups.items() if name not in manifest)
     require(unique_params >= quantizable_params, "quantizable parameters exceed the checkpoint inventory")
     # Headers give a source estimate. Pricing replaces it with unique live storage on each rank.
-    resident = (sum(fixed_source.values()) - shared.get("payload_bytes", 0),) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"]))
+    emb_resident = embedding_plan["resident_bytes_by_rank"][0] if embedding_plan is not None else 0
+    resident = (sum(fixed_source.values()) - shared.get("payload_bytes", 0) + emb_resident,) if degree == 1 else tuple(read_pin(base, spec["fixed_resident_by_rank"]))
     require(len(resident) == degree and all(type(n) is int and n >= 0 for n in resident), "invalid rank placement")
     fixed_wire = spec.get("fixed_wire", None if manifest else 0)
     if "fixed_wire" in spec:

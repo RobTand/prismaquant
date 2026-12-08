@@ -9,8 +9,9 @@ from collections import namedtuple
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .pact_campaign_roles import (
-    EDITIONS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, candidate_activation, qwen4_mtp_shares_vocab,
-    resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tier_admits,
+    EDITIONS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, is_weight_only_embedding_format,
+    qwen4_mtp_shares_vocab, resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags,
+    tier_admits,
 )
 
 GB = 10**9
@@ -192,11 +193,9 @@ def _has_dedicated_mtp_embedding(tensors):
     return False
 
 
-def mtp_head_error(config, tensors, *, shared_qwen4_vocab=None):
-    text = config.get("text_config", config)
-    tied = text.get("tie_word_embeddings", config.get("tie_word_embeddings", False))
-    require(type(tied) is bool, "tie_word_embeddings must be a boolean")
-    shares_vocab = qwen4_mtp_shares_vocab(config, runtime_supported=shared_qwen4_vocab)
+def mtp_head_error(config, tensors):
+    tied = any(tie_word_embeddings_flags(config))
+    shares_vocab = qwen4_mtp_shares_vocab(config)
     has_tessera_head = any(name.endswith((".wire_bytes", ".wire")) and name.split(".")[-2] == "lm_head" for name in tensors)
     has_bf16_head = "lm_head.weight" in tensors
     if shares_vocab:
@@ -281,7 +280,7 @@ class CheckpointCatalog:
             if shard in mtp_shards:
                 require(tier_admits("blackwell", fmt, fixed=True), f"unknown fixed frame format {fmt}")
             elif shard in base_shards and shard.startswith("embed-tokens-"):
-                require(tier_admits("blackwell", fmt, fixed=True) and candidate_activation(fmt) is None,
+                require(is_weight_only_embedding_format(fmt),
                         f"invalid embedding fixed frame format {fmt}")
             else:
                 require(tier_admits("a16", fmt, fixed=True), "a16 excludes a fixed frame format")

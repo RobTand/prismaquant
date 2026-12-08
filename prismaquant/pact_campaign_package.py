@@ -10,7 +10,10 @@ from tempfile import TemporaryDirectory
 from . import io_rs
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, read_pin, role_digest, wire_roles, write
-from .pact_campaign_report import _campaign_prices, _catalog_source, _edition_prices as _edition_prices, _optional_residency, _resident_backings
+from .pact_campaign_report import (
+    _campaign_prices, _catalog_source, _edition_prices as _edition_prices, _measured_embedding_resident_bytes,
+    _optional_residency, _resident_backings,
+)
 from .pact_campaign_roles import (
     block_format_key, optional_component, qwen4_mtp_shares_vocab, tier_admits, validate_serving_targets,
 )
@@ -196,6 +199,11 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
         for block, info in deployed_modules.items():
             fmt = block_format_key(info["role_formats"])
             if block in extra_blocks:
+                if (emb := plan.get("embedding")) and block == emb["owner"]:
+                    expected_ranks = emb["resident_bytes_by_rank"]
+                    require(info.get("resident_bytes_by_rank") == expected_ranks
+                            and info.get("resident_bytes_resident_mode") == expected_ranks[0],
+                            f"export embedding resident bytes differ from plan at {block}/{fmt}")
                 ident = codec.encoded(frame_identity(info, operative_frame_scales(block, info)))
                 require(extra_identities.setdefault((block, fmt), ident) == ident,
                         f"export frame identity differs across arms at {block}/{fmt}")
@@ -443,6 +451,11 @@ def package_campaign(spec, base, output):
     fixed_floor, = variants["blackwell"][1]["fixed_resident"]
     require(all([fixed_floor] == schedule["fixed_resident"] for _, schedule, _, _ in variants.values()),
             "fixed resident floors differ")
+    if emb := plan.get("embedding"):
+        expected_emb = emb["resident_bytes_by_rank"][0]
+        measured_emb = _measured_embedding_resident_bytes(priced, emb["runtime_module"])
+        require(measured_emb == expected_emb and fixed_floor >= expected_emb,
+                f"Stage 2 fixed floor embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_emb}")
     recipe = {}
     residency = _optional_residency(spec, base, priced, variants)
     with TemporaryDirectory(prefix=".mtp-", dir=catalog_root) as scratch:

@@ -26229,8 +26229,14 @@ Every tier and rung that selects the same choice reuses its shard.
 The output head uses an independent `lm-head-<format>.safetensors`
 file. The fixed base, vision and MTP each use dedicated files. The PLE files
 keep their input names and bytes and charge zero GPU resident bytes.
-When `plan_inputs` declares optional `embedding` (`embedding_format`, Tessera `#2755`)
-or `mtp_plan` (`mtp_formats`, Tessera `#2756`), `export_plan` emits the nested
+When `plan_inputs` declares optional `embedding` (`embedding_format`, gated on
+Tessera `#2755` selective ownership and `#2765` `--cached-units`/`--partition`
+export) or `mtp_plan` (`mtp_formats`, gated on Tessera `#2747` PR 3 exporter
+`selected_mtp`/`MTP_DRAFT_ARCHITECTURES` and `#2756` Qwen4 serving lookup),
+`build_campaign_plan` computes exact closed-form `EmbeddingLayout` resident
+bytes per rank into `embedding.resident_bytes_by_rank` (included in Stage 0
+`fixed_resident` and reconciled to `0 B` against Stage 2 live `stock` backings
+at pricing and packaging), `export_plan` emits the nested
 `model.language_model.embed_tokens.weight` (`embedding_gather`) and `mtp.layers.0.*`
 serving-plan entries, and the packager writes `embed-tokens-<format>.safetensors`
 (in `base`) and `mtp-frame-<NNN>.safetensors` (in `mtp`, gated per edition on
