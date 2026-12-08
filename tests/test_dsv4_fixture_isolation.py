@@ -7,7 +7,7 @@ from test_layer_streaming_mxfp4_isolation import CONTROLS, native_dsv4_session
 
 if TYPE_CHECKING:  # The session runs these files by path; this declares them as inputs.
     import test_deepseek_v4_profile, test_dsv4_layer_streaming_rename, test_dsv4_nested_rotary_init
-    import test_grouped_linear_fisher, test_model_walk_export_gate  # both import test_model_walk
+    import test_grouped_linear_fisher, test_model_walk_export_gate, test_probe_shard_reuse  # both import test_model_walk
 
 _SESSIONS = {}
 
@@ -35,6 +35,9 @@ _SESSIONS = {}
     pytest.param((
         "../test_grouped_linear_fisher.py::test_real_dsv4_wo_a_gets_a_priced_probe_row",
     ), id="grouped-fisher-1959"),
+    pytest.param((
+        "../test_probe_shard_reuse.py::test_shard_schedule_uses_profile_body_and_head_names",
+    ), id="probe-shard-reuse-5878"),
     pytest.param((
         "../test_dsv4_layer_streaming_rename.py::"
         "test_indexer_pooling_carries_the_coff_overlap_widening",
