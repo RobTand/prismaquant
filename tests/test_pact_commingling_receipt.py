@@ -14,7 +14,8 @@ from zipfile import ZipFile
 import pytest
 
 from prismaquant.commingling_receipt import (
-    COMMINGLING_RECEIPT_SCHEMA, ComminglingReceipt, ComminglingScope, exact_ms, load_commingling_penalties, verify_coverage,
+    COMMINGLING_RECEIPT_SCHEMA, ComminglingReceipt, ComminglingScope, _LAYOUT_COMMIT, exact_ms, load_commingling_penalties,
+    verify_coverage,
 )
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 import tools.build_commingling_receipt as gb10
@@ -441,14 +442,24 @@ def test_decoded_copies_forbidden_outside_their_serving_scope(tmp_path, document
     assert receipt.resident_bytes_by_rank(phase="prefill", selected=[("qk", "layer.0.qk")], decoded_only=True) == (0,)
 
 
-@pytest.mark.parametrize("decode_once", ["unset", "1"])
-def test_eager_resident_forward_requires_decoded_copy(tmp_path, document, decode_once):
-    document["scope"]["tessera_e4m3_decode_once"] = decode_once
+@pytest.mark.parametrize("decode_once,commit", [("1", "4"*40), ("1", _LAYOUT_COMMIT), ("unset", _LAYOUT_COMMIT)])
+def test_eager_resident_forward_requires_decoded_copy(tmp_path, document, decode_once, commit):
+    document["scope"].update(tessera_e4m3_decode_once=decode_once, tessera_commit=commit)
     receipt = load(tmp_path, document)
     assert receipt.resident_bytes_by_rank(phase="prefill", selected=[("qk", "layer.0.qk")], decoded_only=True) == (27,)
     document["resident_inventory"].clear()
     with pytest.raises(ValueError, match="missing.*decoded.weight"):
         load(tmp_path, document)
+
+
+@pytest.mark.parametrize("commit", ["4"*40, "5d683aa93ccb31cc09e1e7908bdee747da97a115"])
+def test_unset_decode_once_is_off_after_the_layout_commit(tmp_path, document, commit):
+    document["scope"].update(tessera_e4m3_decode_once="unset", tessera_commit=commit)
+    with pytest.raises(ValueError, match="decoded tensor outside dense resident E4M3 scope"):
+        load(tmp_path, document)
+    document["resident_inventory"].clear()
+    receipt = load(tmp_path, document)
+    assert receipt.resident_bytes_by_rank(phase="prefill", selected=[("qk", "layer.0.qk")], decoded_only=True) == (0,)
 
 
 def test_resident_compiled_forward_refuses_explicit_decode_once_even_without_inventory(tmp_path, document):
@@ -460,7 +471,7 @@ def test_resident_compiled_forward_refuses_explicit_decode_once_even_without_inv
 
 @pytest.mark.parametrize("decode_once", ["unset", "0"])
 def test_two_term_dense_e4m3_excludes_decoded_copy(tmp_path, document, decode_once):
-    document["scope"]["tessera_e4m3_decode_once"] = decode_once
+    document["scope"].update(tessera_e4m3_decode_once=decode_once, tessera_commit=_LAYOUT_COMMIT)
     document["scope"]["operators"]["qk"]["activation_contract"] = "e4m3_per_row_unfloored_t2"
     with pytest.raises(ValueError, match="decoded tensor outside dense resident E4M3 scope"):
         load(tmp_path, document)
@@ -480,7 +491,7 @@ def test_two_term_dense_e4m3_refuses_explicit_decode_once(tmp_path, document, mo
 
 
 def test_mixed_one_term_and_two_term_dense_e4m3_scope_prices_only_one_term_decoded_copy(tmp_path, document):
-    document["scope"]["tessera_e4m3_decode_once"] = "unset"
+    document["scope"].update(tessera_e4m3_decode_once="unset", tessera_commit=_LAYOUT_COMMIT)
     document["scope"]["operators"]["qk_t2"] = dict(
         document["scope"]["operators"]["qk"],
         modules=["layer.2.qk"],
