@@ -7,7 +7,7 @@ from statistics import mean, stdev
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
 from .pact_campaign_io import (
     cell_attests_launch, campaign_json, campaign_label, pin, pinned_snapshot, read_pin, require, require_campaign_runtime,
-    require_plan_serving_image, write,
+    require_plan_serving_image, verify_served_native_extensions, write,
 )
 
 
@@ -423,8 +423,7 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     binaries = protocol["native_extensions"]
     require(codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)) == scope.kernel_build_sha256,
             "serving toolchain differs from Stage 2")
-    for rank, loaded in enumerate(call("extensions")):
-        require(loaded and loaded.items() <= binaries[str(rank)].items(), "served kernel differs from Stage 2")
+    verify_served_native_extensions(call("extensions"), binaries, runtime, scope, contract=contract)
     rows = call("inventory",labels=labels)
     resident = [row["resident_cuda_bytes"] for row in rows]
     containers = {n:v["container_bytes"] for n,v in modules.items()}
