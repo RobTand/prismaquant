@@ -3,7 +3,7 @@
 from functools import lru_cache
 import re
 
-from .activation_operators import candidate_format, grid_family, resolve_activation_contract
+from .activation_operators import candidate_activation, candidate_format, grid_family, resolve_activation_contract
 from .digests import DIRECT_ASCII_STRICT as codec
 from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_platform_tier, tier_admits_format
 
@@ -11,6 +11,127 @@ from .pact_platform_tiers import TIER_ORDER as EDITIONS, format_family, resolve_
 _FORMAT = re.compile(r"(TESSERA_(?:BF16_K1|E4M3_K1|E2M1_K2))_R([1-9][0-9]*)(?:@([a-z0-9_]+))?")
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 OPTIONAL_HEADS = ("vision", "mtp")
+QWEN_VL = frozenset({"Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"})
+MTP_COUNTS = ("mtp_num_hidden_layers", "num_mtp_layers", "num_nextn_predict_layers")
+EMBEDDING_OWNERS = ("model.embed_tokens", "model.language_model.embed_tokens")
+EMBEDDING_WEIGHTS = tuple(owner + ".weight" for owner in EMBEDDING_OWNERS)
+
+
+def is_embedding_weight(name: str) -> bool:
+    return name in EMBEDDING_WEIGHTS
+
+
+def embedding_owner(name: str) -> str:
+    if not is_embedding_weight(name):
+        raise ValueError(f"{name}: expected an input embedding weight in {EMBEDDING_WEIGHTS}")
+    return name.removesuffix(".weight")
+
+
+@lru_cache(maxsize=1)
+def _tessera_qwen4_mtp_vocab_capable() -> bool:
+    """Inspect Tessera's source without importing tessera.serving.mtp_draft_lifetime or torch."""
+    import ast
+    from importlib.resources import files
+
+    path = files("tessera").joinpath("serving", "mtp_draft_lifetime.py")
+    if not path.is_file():
+        return False
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+    return "_QWEN4_DRAFT_ARCHITECTURE" in names and "_Qwen4DraftLoad" in names
+
+
+def tessera_supports_qwen4_mtp_shared_vocab() -> bool:
+    """True iff installed Tessera includes Qwen4ExpMTP target lm_head + embed_tokens sharing (#2753)."""
+    return _tessera_qwen4_mtp_vocab_capable()
+
+
+@lru_cache(maxsize=1)
+def _tessera_qwen4_mtp_wires_capable() -> bool:
+    """Inspect Tessera's source without importing tessera.serving.config or vllm."""
+    import ast
+    from importlib.resources import files
+
+    path = files("tessera").joinpath("serving", "config.py")
+    if not path.is_file():
+        return False
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_qwen4_mtp_lookup":
+            consts = {c.value for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+            return "wire" in consts and "ignore" in consts
+    return False
+
+
+def tessera_supports_qwen4_mtp_wires() -> bool:
+    """True iff installed Tessera serves quantized Qwen4ExpMTP mtp.layers.* wires (#2756)."""
+    return _tessera_qwen4_mtp_wires_capable()
+
+
+def qwen4_mtp_shares_vocab(config, *, runtime_supported=None) -> bool:
+    """True when Qwen4ExpMTP shares target lm_head and embed_tokens without duplicating storage (#2753)."""
+    architectures = set(config.get("architectures") or ())
+    if not architectures or not architectures <= QWEN_VL:
+        return False
+    text = config.get("text_config", config)
+    tied = text.get("tie_word_embeddings", config.get("tie_word_embeddings", False))
+    if type(tied) is not bool:
+        raise ValueError("tie_word_embeddings must be a boolean")
+    if tied:
+        return False
+    mtp_cfg = text.get("mtp") if isinstance(text.get("mtp"), dict) else config.get("mtp")
+    mtp_cfg = mtp_cfg if isinstance(mtp_cfg, dict) else {}
+    dedicated = text.get(
+        "mtp_use_dedicated_embeddings",
+        config.get("mtp_use_dedicated_embeddings", mtp_cfg.get("mtp_use_dedicated_embeddings", False)),
+    )
+    if type(dedicated) is not bool:
+        raise ValueError("mtp_use_dedicated_embeddings must be a boolean")
+    if dedicated:
+        return False
+    supported = tessera_supports_qwen4_mtp_shared_vocab() if runtime_supported is None else bool(runtime_supported)
+    return supported
+
+
+@lru_cache(maxsize=1)
+def _selective_embedding_owners():
+    import ast
+    from importlib.resources import files
+
+    path = files("tessera").joinpath("embedding_export.py")
+    if path.is_file():
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "SELECTIVE_EMBEDDING_OWNERS" for t in node.targets
+            ):
+                return dict(ast.literal_eval(node.value))
+    return {}
+
+
+def censused_embedding_owner(architectures, tensor, *, contract=None):
+    """Return (producer_owner, runtime_owner) for an admitted untied embedding_gather weight (#2755)."""
+    owner = embedding_owner(tensor)
+    architectures = (architectures,) if isinstance(architectures, str) else tuple(architectures or ())
+    construction_entry, vllm_module_name = _serving_contract_mapper()
+    entry = construction_entry(architectures, contract)
+    if entry is None:
+        raise ValueError(f"{tensor}: no construction census entry for architectures {architectures!r}")
+    runtime = vllm_module_name(entry, owner)
+    offered = any(
+        row["class"] == "VocabParallelEmbedding" and row["prefix_pattern"] == runtime
+        for row in entry.get("offered_non_linear", ())
+    )
+    selective = _selective_embedding_owners().get(entry.get("architecture")) == runtime
+    if not (offered or selective):
+        raise ValueError(f"{tensor}: no admitted VocabParallelEmbedding for {entry.get('architecture')!r} at {runtime!r}")
+    return owner, runtime
 
 
 def _serving_contract_mapper():

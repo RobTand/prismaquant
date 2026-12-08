@@ -14,8 +14,8 @@ def tessera_surface() -> SimpleNamespace:
             uniform_control, units_from_plan)
         from tessera.errors import TesseraError
         from tessera.export_serving import (
-            MOE_ROUTER, MOE_SOURCE_UNPACKED, body_layer, expert_stacks,
-            fused_module, packed_expert_stacks,
+            MOE_ROUTER, MOE_SOURCE_UNPACKED, PACKED_EXPERT_ND, ROUTED_EXPERT_2D,
+            body_layer, expert_stacks, fused_module, packed_expert_stacks,
             project_expert_plan, quantizable, source_padding_rows)
         from tessera.serving_parts import (
             SOURCE_ROSTER_FIELDS, source_roster_identity)
@@ -30,6 +30,7 @@ def tessera_surface() -> SimpleNamespace:
             f"Tessera pin. (import failed: {exc})") from exc
     return SimpleNamespace(
         MOE_ROUTER=MOE_ROUTER, MOE_SOURCE_UNPACKED=MOE_SOURCE_UNPACKED,
+        PACKED_EXPERT_ND=PACKED_EXPERT_ND, ROUTED_EXPERT_2D=ROUTED_EXPERT_2D,
         TesseraError=TesseraError,
         control_block=control_block, grid_for_name=grid_for_name,
         selection_requirement=selection_requirement,

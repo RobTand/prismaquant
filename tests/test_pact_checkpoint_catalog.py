@@ -316,7 +316,7 @@ def _expert_scheme(roles, rates, scheme, tensors, module):
 
 
 def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
-                   fixed_body=False, pure_text=False, text_mtp=False, fixed_format=FORMATS[2], mixed=None,
+                   fixed_body=False, pure_text=False, text_mtp=False, mtp_residency=False, fixed_format=FORMATS[2], mixed=None,
                    body=BODY, planned=None, fixed_text=None, body_formats=None):
     def put(name, value):
         return write(root, name, codec.encoded(value))
@@ -488,7 +488,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
         baseline_assignment_sha256=baseline["assignment_sha256"], baseline_census=baseline_ref,
         enabled_census=measure(key, size))) if size else None
              for key, size in (("vision", 0 if pure_text else 10),
-                               ("mtp", 22 if MTP in optional and (passthrough or tied or text_mtp) else 0))}
+                               ("mtp", 22 if MTP in optional and (passthrough or tied or text_mtp or mtp_residency) else 0))}
     tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "test": 1}, unk_token="[UNK]"))
     assets = dict([
         ("tokenizer.json", write(root, "tokenizer.json", tokenizer.to_str().encode())),
@@ -2238,3 +2238,207 @@ def test_stage2_measure_arm_threads_mounted_contract_without_export_serving_head
             runtime.measure_arm("stage2", request, tmp_path, tmp_path)
     finally:
         _cached_head_owner.cache_clear()
+
+
+def test_qwen4_mtp_shared_vocab_lifts_mtp_head_error_and_zeroes_duplicate_bytes(tmp_path, monkeypatch):
+    from prismaquant.pact_campaign_roles import qwen4_mtp_shares_vocab, tessera_supports_qwen4_mtp_shared_vocab
+    from prismaquant.pact_checkpoint_catalog import mtp_head_error
+
+    qwen_cfg = dict(
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        text_config=dict(tie_word_embeddings=False, mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False),
+    )
+    tessera_head_tensors = {"lm_head.wire_bytes", "model.language_model.embed_tokens.weight"}
+    tessera_both_tensors = {"lm_head.wire_bytes", "model.language_model.embed_tokens.wire_bytes"}
+    # Pre-T#2753 pin fails closed on Tessera lm_head.
+    if not tessera_supports_qwen4_mtp_shared_vocab():
+        assert not qwen4_mtp_shares_vocab(qwen_cfg)
+        assert mtp_head_error(qwen_cfg, tessera_head_tensors) == MTP_HEAD_ERROR
+
+    # With T#2753 capability, Qwen4 admits Tessera lm_head + BF16 or Tessera embed_tokens and fails closed on bad cases.
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_qwen4_mtp_vocab_capable", lambda: True)
+    assert qwen4_mtp_shares_vocab(qwen_cfg)
+    assert mtp_head_error(qwen_cfg, tessera_head_tensors) is None
+    assert mtp_head_error(qwen_cfg, tessera_both_tensors) is None
+    assert mtp_head_error(qwen_cfg, tessera_head_tensors | {"mtp.embed_tokens.weight"}) is not None
+    assert mtp_head_error(qwen_cfg, tessera_head_tensors | {"lm_head.weight"}) is not None
+    assert mtp_head_error(qwen_cfg, {"lm_head.wire_bytes"}) is not None
+    dedicated_cfg = dict(qwen_cfg, text_config=qwen_cfg["text_config"] | {"mtp_use_dedicated_embeddings": True})
+    assert not qwen4_mtp_shares_vocab(dedicated_cfg)
+    assert mtp_head_error(dedicated_cfg, tessera_head_tensors) == MTP_HEAD_ERROR
+    other_cfg = dict(architectures=["Qwen3ForCausalLM"], tie_word_embeddings=False)
+    assert not qwen4_mtp_shares_vocab(other_cfg) and mtp_head_error(other_cfg, tessera_head_tensors) == MTP_HEAD_ERROR
+
+    # End-to-end catalog packaging with Tessera lm_head + Qwen4 MTP enabled and 0 B duplicate vocab.
+    spec = _make_campaign(tmp_path, monkeypatch, fixed_head=True, mtp_residency=True)
+    root = _package(tmp_path, spec)
+    verify_revision_trees(root)
+    opened = _open(root)
+    assert opened.components["mtp"]["refusal"] is None and opened.components["mtp"]["shared_vocab"] is True
+    serving = _json(root / "catalog" / SERVING)
+    assert serving["mtp_duplicate_bytes"] == 0
+    choice = opened.select(gb_bytes("22"), "blackwell", vision=True, mtp=True)
+    assert any(s.startswith("lm-head-tessera_") for s in choice.shards)
+    assert "mtp-00001.safetensors" in choice.shards
+    docs = opened._checkpoint_documents(choice, serving)
+    assert docs[MANIFEST]["totals"]["per_rank"]["ranks"][0]["items"]["mtp_draft_embed_head_duplicate_bytes"] == 0
+
+    # Forged shared_vocab fails closed if runtime support is absent at materialization time.
+    monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_qwen4_mtp_vocab_capable", lambda: False)
+    with pytest.raises(ValueError, match=re.escape(MTP_HEAD_ERROR)):
+        opened._checkpoint_documents(choice, serving)
+
+
+def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeypatch):
+    from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan
+    from prismaquant.pact_campaign_roles import tessera_supports_qwen4_mtp_wires
+
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    cfg = dict(
+        architectures=["Qwen4MoeForConditionalGeneration"], model_type="qwen4_moe",
+        vision_config=dict(model_type="clip_vision_model"),
+        text_config=dict(
+            model_type="qwen4_moe_text", num_hidden_layers=1, num_experts=2,
+            hidden_size=256, vocab_size=512, moe_intermediate_size=256, tie_word_embeddings=False,
+            mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False,
+            mtp=dict(num_hidden_layers=1, layer_types=["full_attention"], rope_theta=10_000_000),
+        ),
+    )
+    (model / CONFIG).write_bytes(codec.encoded(cfg))
+    tensors = {
+        "model.language_model.embed_tokens.weight": torch.zeros(512, 256, dtype=torch.bfloat16),
+        "lm_head.weight": torch.zeros(512, 256, dtype=torch.bfloat16),
+        "model.language_model.norm.weight": torch.ones(256, dtype=torch.bfloat16),
+        "model.language_model.layers.0.self_attn.o_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16),
+        "model.language_model.layers.0.mlp.experts.gate_up_proj": torch.zeros(2, 512, 256, dtype=torch.bfloat16),
+        "model.language_model.layers.0.mlp.experts.down_proj": torch.zeros(2, 256, 256, dtype=torch.bfloat16),
+        "model.language_model.layers.0.mlp.gate.weight": torch.zeros(2, 256, dtype=torch.bfloat16),
+        "mtp.layers.0.mlp.experts.gate_up_proj": torch.zeros(2, 512, 256, dtype=torch.bfloat16),
+        "mtp.layers.0.mlp.experts.down_proj": torch.zeros(2, 256, 256, dtype=torch.bfloat16),
+        "mtp.layers.0.mlp.gate.weight": torch.zeros(2, 256, dtype=torch.bfloat16),
+        "mtp.layers.0.self_attn.q_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16),
+        "mtp.layers.0.self_attn.k_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16),
+        "mtp.layers.0.self_attn.v_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16),
+        "mtp.layers.0.self_attn.o_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16),
+        "mtp.layers.0.mlp.shared_expert.gate_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16),
+        "mtp.layers.0.mlp.shared_expert.up_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16),
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight": torch.zeros(256, 256, dtype=torch.bfloat16),
+        "mtp.fc_embedding.weight": torch.zeros(256, 256, dtype=torch.bfloat16),
+        "mtp.pre_fc_norm_embedding.weight": torch.ones(256, dtype=torch.bfloat16),
+    }
+    save_torch_file(tensors, model / "model.safetensors")
+    fp8_t2 = f"{FP8}_R1024@e4m3_per_row_unfloored_t2"
+    plan_spec = dict(
+        model="qwen4", tensor_parallel=1, lane="tessera", packed_source_layout="out_first_chunked",
+        candidate_formats=dict(dense=[FORMATS[2]], routed_moe=[FORMATS[2]]),
+        embedding_format=f"{FP4}_R896",
+        mtp_formats=dict(routed_moe=fp8_t2, dense=FORMATS[2]),
+    )
+    out = tmp_path / "planned"
+    # Pre-T#2755 / pre-T#2756 pins fail closed on selective Qwen4 embedding and quantized MTP wires.
+    if not tessera_supports_qwen4_mtp_wires():
+        with pytest.raises(ValueError, match="no admitted VocabParallelEmbedding"):
+            build_campaign_plan(plan_spec, tmp_path, tmp_path / "pre_emb")
+        monkeypatch.setattr("prismaquant.pact_campaign_roles._selective_embedding_owners",
+                            lambda: {"Qwen4MoeForConditionalGeneration": "language_model.model.embed_tokens"})
+        with pytest.raises(ValueError, match="quantized Qwen4 MTP"):
+            build_campaign_plan(plan_spec, tmp_path, tmp_path / "pre_mtp")
+        monkeypatch.setattr("prismaquant.pact_campaign_roles._tessera_qwen4_mtp_wires_capable", lambda: True)
+    build_campaign_plan(plan_spec, tmp_path, out)
+    plan = _json(out / "plan_inputs.json")
+    topo = _json(out / "topology.json")
+    assert plan["embedding"] == dict(
+        tensor="model.language_model.embed_tokens.weight", owner="model.language_model.embed_tokens",
+        runtime_module="language_model.model.embed_tokens", format=f"{FP4}_R896",
+        entry={"grid": "E2M1x2", "q256": 896}, shape=[512, 256],
+    )
+    assert "model.language_model.embed_tokens.weight" not in plan["fixed_source_bytes"]
+    mtp = plan["mtp_plan"]
+    assert set(mtp["formats"]) == {
+        "mtp.layers.0.mlp.experts", "mtp.layers.0.self_attn.qkv_proj", "mtp.layers.0.self_attn.o_proj",
+        "mtp.layers.0.mlp.shared_expert.gate_up_proj", "mtp.layers.0.mlp.shared_expert.down_proj",
+    }
+    assert mtp["entries"]["mtp.layers.0.mlp.experts"] == dict(
+        grid="E4M3", q256=1024, activation_contract="e4m3_per_row_unfloored_t2", source_layout="out_first_chunked",
+    )
+    assert "mtp.layers.0.mlp.experts.gate_up_proj" not in plan["fixed_source_bytes"]
+    assert {"mtp.layers.0.mlp.gate.weight", "mtp.fc_embedding.weight", "mtp.pre_fc_norm_embedding.weight"} <= set(plan["fixed_source_bytes"])
+    assert plan["optional_params"]["mtp"] > 0
+
+    assignment = {u: FORMATS[2] for b in topo["blocks"] for u in b["members"]}
+    exp_spec = dict(
+        topology=dict(path="planned/topology.json", sha256=file_sha256hex(out / "topology.json")),
+        plan_inputs=dict(path="planned/plan_inputs.json", sha256=file_sha256hex(out / "plan_inputs.json")),
+        assignment=_replace(tmp_path, "assign.json", assignment), platform="blackwell",
+    )
+    exp_out = tmp_path / "exported"
+    export_plan(exp_spec, tmp_path, exp_out)
+    exported = _json(exp_out / "plan.json")
+    assert exported["model.language_model.embed_tokens.weight"] == {"grid": "E2M1x2", "q256": 896}
+    assert exported["mtp.layers.0.mlp.experts"]["source_layout"] == "out_first_chunked"
+    assert exported["mtp.layers.0.self_attn.q_proj.weight"]["q256"] == 1024
+    # Ampere refuses FP8 MTP wire format while Blackwell and Hopper admit it.
+    with pytest.raises(ValueError, match="a16 excludes MTP format"):
+        export_plan(exp_spec | {"platform": "ampere"}, tmp_path, tmp_path / "exp_a16")
+    # Fail-closed embedding_format checks.
+    with pytest.raises(ValueError, match="cannot declare an activation contract"):
+        build_campaign_plan(plan_spec | {"embedding_format": f"{FP4}_R896{T2}"}, tmp_path, tmp_path / "bad_emb")
+
+
+def test_embedding_gather_and_quantized_mtp_shard_verification(tmp_path):
+    from tessera.fused_frame import pack_fused
+    from prismaquant.pact_checkpoint_catalog import INDEX_SCHEMA, SENSITIVITY_SCHEMA
+    from prismaquant.pact_checkpoint_files import operative_frame_scales, verified_module_tensors
+
+    # embedding_gather: NVFP4 without input_global_scale or cached_blob_sha256 verifies cleanly.
+    blob = bytes(range(16))
+    frame = pack_fused([("embed_tokens", 512, blob)])
+    owner = "model.language_model.embed_tokens"
+    wire_name = owner + ".wire_bytes"
+    save_torch_file({wire_name: torch.frombuffer(bytearray(frame), dtype=torch.uint8)}, tmp_path / "embed.safetensors")
+    mod = dict(structure="embedding_gather", family="TESSERA_NVFP4", grid="E2M1x2", q256=896,
+               rows=512, cols=256, container_bytes=len(frame),
+               roles=[dict(tensor=owner + ".weight", role="embed_tokens", rows=512, cols=256, q256=896, blob_bytes=len(blob))])
+    scheme = dict(structure="embedding_gather", family="TESSERA_NVFP4", grid="E2M1x2", q256=896,
+                  body="WINDOW", plane="LUT", rows=512, columns=256, roles=[["embed_tokens", 512]], wire_bytes=len(frame))
+    group = dict(format="TESSERA", targets=[owner], scheme=scheme)
+    assert operative_frame_scales(owner, mod) is None
+    parts = verified_module_tensors(owner, mod, group, tmp_path, {wire_name: "embed.safetensors"}, {wire_name}, {}, head=False)
+    assert set(parts) == {wire_name}
+
+    # CheckpointCatalog admits embed-tokens-*(E2M1) across editions and gates mtp-frame-*(FP8) per edition.
+    base_shards = {"base-fixed.safetensors": dict(bytes=10, sha256="1" * 64),
+                   "embed-tokens-tessera_e2m1_k2_r896.safetensors": dict(bytes=len(frame), sha256="2" * 64),
+                   "block-000-00.safetensors": dict(bytes=10, sha256="3" * 64),
+                   "mtp-00001.safetensors": dict(bytes=10, sha256="4" * 64),
+                   "mtp-frame-000.safetensors": dict(bytes=20, sha256="5" * 64)}
+    sens = dict(
+        schema=SENSITIVITY_SCHEMA, loss_scale=1, choice_width=1, formats=[FORMATS[2]],
+        blocks={"m": [[0, 1, 10, 10, 0]]}, shards=base_shards, mixed_formats={},
+        fixed_formats={"embed-tokens-tessera_e2m1_k2_r896.safetensors": f"{FP4}_R896",
+                       "mtp-frame-000.safetensors": FORMATS[1]},
+        frontiers={ed: [[20, 0, "AA=="]] for ed in ("a16", "fp8", "blackwell")},
+        components=dict(
+            base=dict(shards=["base-fixed.safetensors", "embed-tokens-tessera_e2m1_k2_r896.safetensors"], resident_bytes=10, params=10),
+            ple=dict(shards=[], resident_bytes=0, params=0),
+            vision=dict(shards=[], resident_bytes=0, params=0),
+            mtp=dict(shards=["mtp-00001.safetensors", "mtp-frame-000.safetensors"], resident_bytes=30,
+                     resident_receipt_sha256="6" * 64, params=5, refusal=None, shared_vocab=True),
+        ),
+        assets={"tokenizer.json": dict(bytes=2, sha256="7" * 64), "tokenizer_config.json": dict(bytes=2, sha256="8" * 64)},
+        quantizable_params=5, total_unique_params=15,
+    )
+    opt_res = {"mtp": dict(bytes=30, sha256="6" * 64)}
+    idx = dict(
+        schema=INDEX_SCHEMA, catalog_revision="catalog", sensitivity_sha256=codec.sha256(sens),
+        serving_sha256="9" * 64, priced_frames_sha256="a" * 64, fixed_source_sha256="b" * 64,
+        resident_backings_sha256="c" * 64, optional_residency_sha256=codec.sha256(opt_res),
+        stage0_2={}, text_only_engine_args=[], flagship="t", tiers={},
+    )
+    cat = CheckpointCatalog(codec.encoded(idx), codec.encoded(sens))
+    assert "embed-tokens-tessera_e2m1_k2_r896.safetensors" in cat.select(100, "a16", mtp=False).shards
+    assert "mtp-frame-000.safetensors" not in cat.select(100, "blackwell", mtp=False).shards
+    assert "mtp-frame-000.safetensors" in cat.select(100, "fp8", mtp=True).shards
+    with pytest.raises(ValueError, match="a16 excludes an MTP wire format"):
+        cat.select(100, "a16", mtp=True)
