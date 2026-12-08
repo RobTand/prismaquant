@@ -5466,6 +5466,8 @@ pq_py_library(
     data = [
         "prismaquant/rust_bins_manifests.json",
         "prismaquant/rust_engines.py",
+        "rust/Cargo.lock",
+        "rust/Cargo.toml",
     ],
     deps = [
         ":prismaquant/__init__",

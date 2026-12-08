@@ -369,7 +369,11 @@ variables win. When they are unset, the engines built from this checkout
 entry counts only while the crate's sources still hash to its `source_sha256`) or
 the published fleet build (`prismaquant/rust_bins_manifests.json`, when that
 crate's directory is on the host) give the engine, after an `O_NOFOLLOW` SHA-256
-check. A binary bridge runs a sealed copy of the bytes it verified. With none
+check. A binary bridge runs a sealed copy of the bytes it verified. The
+`pq-tessera-allocator-rs` manifest contract has no pin variable, so
+`rust_env.load_rust_env` exports its manifest SHA-256 as
+`PQ_TESSERA_ALLOCATOR_RS_SHA256`. With that pin, the bridge runs the sealed bytes;
+a bare `PQ_TESSERA_ALLOCATOR_RS` still runs the named file. With none
 of these, the call refuses with `no <crate> engine: set <VAR>, or build the
 engines with python tools/build_rust_engines.py`. A Python reference still
 answers the inputs an engine declines.

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,7 +22,7 @@ import posixpath
 import re
 import stat
 
-from .digests import file_digest_sha256hex, is_sha256hex
+from .digests import chunks_sha256hex, file_digest_sha256hex, is_sha256hex
 
 MANIFEST_SCHEMA = "prismaquant.rust_bins_manifest.v1"
 MANIFESTS_INDEX_SCHEMA = "prismaquant.rust_bins_manifests.v1"
@@ -68,12 +67,15 @@ KNOWN_CRATES: dict[str, tuple[str, str | None, tuple[str, tuple[str, ...]] | Non
 }
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+# A crate whose manifest contract names no pin variable still exports its manifest SHA-256 under
+# this name, so a child process runs the verified bytes; an operator may name the binary alone.
+PIN_EXPORTS: dict[str, str] = {"pq-tessera-allocator-rs": "PQ_TESSERA_ALLOCATOR_RS_SHA256"}
 ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
     key
     for path_env, sha_env, mode_pair in KNOWN_CRATES.values()
     for key in (path_env, sha_env, mode_pair[0] if mode_pair is not None else None)
     if key is not None
-)
+) | frozenset(PIN_EXPORTS.values())
 
 
 class RustEnvError(ValueError):
@@ -231,8 +233,8 @@ def _load_rust_env_doc(
             _verify_artifact_fd(art_path, sha256, crate=name, verify_sha256=must_hash)
 
         _set_env(exp_path_env, art_path, name)
-        if exp_sha_env is not None:
-            _set_env(exp_sha_env, sha256, name)
+        if exp_sha_env is not None or name in PIN_EXPORTS:
+            _set_env(exp_sha_env or PIN_EXPORTS[name], sha256, name)
         if exp_mode_pair is not None:
             _set_env(exp_mode_pair[0], mode_value, name)
 
@@ -247,15 +249,17 @@ _engines: dict[str, tuple[str, str | None]] = {}
 
 
 def crate_source_sha256(crate: str) -> str:
-    """SHA-256 over the build inputs of ``rust/crates/<crate>``: its Cargo files, ``build.rs`` and ``src/``."""
+    """SHA-256 over the build inputs of ``rust/crates/<crate>``: the ``rust/`` workspace Cargo files, its own
+    Cargo files, ``build.rs`` and ``src/``."""
     root = CRATES_ROOT / crate
-    files = [root / name for name in ("Cargo.toml", "Cargo.lock", "build.rs") if (root / name).is_file()]
-    digest = hashlib.sha256()
-    for path in files + sorted(p for p in (root / "src").rglob("*") if p.is_file()):
-        name = path.relative_to(root).as_posix().encode()
-        digest.update(len(name).to_bytes(8, "little") + name + path.stat().st_size.to_bytes(8, "little"))
-        digest.update(path.read_bytes())
-    return digest.hexdigest()
+    files = [path for path in (CRATES_ROOT.parent / "Cargo.toml", CRATES_ROOT.parent / "Cargo.lock",
+                               root / "Cargo.toml", root / "Cargo.lock", root / "build.rs") if path.is_file()]
+    def frames():
+        for path in files + sorted(p for p in (root / "src").rglob("*") if p.is_file()):
+            name, data = path.relative_to(CRATES_ROOT.parent).as_posix().encode(), path.read_bytes()
+            yield len(name).to_bytes(8, "little") + name + len(data).to_bytes(8, "little")
+            yield data
+    return chunks_sha256hex(frames())
 
 
 def _manifest_docs() -> Iterable[tuple[str, object]]:
@@ -291,6 +295,7 @@ def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple
     substitute for a missing engine.
     """
     path_env, sha_env, _ = KNOWN_CRATES[crate]
+    sha_env = sha_env or PIN_EXPORTS.get(crate)
     environ = os.environ if environ is None else environ
     if path_env in environ:
         return environ[path_env], environ.get(sha_env) if sha_env is not None else None
@@ -308,7 +313,7 @@ def locate_engine(crate: str, environ: Mapping[str, str] | None = None) -> tuple
     return _engines[crate]
 
 
-def _memfd_create(name: str, flags: int) -> int:
+def _engine_memfd(name: str, flags: int) -> int:
     if hasattr(os, "memfd_create"):
         return os.memfd_create(name, flags)
     import ctypes  # a Python built without the wrapper: call libc, whose signature we state
@@ -326,9 +331,9 @@ def seal_engine(data: bytes, name: str) -> int:
     """A read-only descriptor of a sealed in-memory copy of ``data``, so the executed bytes cannot change."""
     flags = 1 | 2  # MFD_CLOEXEC | MFD_ALLOW_SEALING (some builds of os lack the names)
     try:
-        writable = _memfd_create(name, flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
+        writable = _engine_memfd(name, flags | 0x10)  # MFD_EXEC, known to kernels since 6.3
     except OSError:
-        writable = _memfd_create(name, flags)
+        writable = _engine_memfd(name, flags)
     try:
         with os.fdopen(writable, "wb", closefd=False) as out:
             out.write(data)

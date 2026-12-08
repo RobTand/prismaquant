@@ -192,6 +192,7 @@ def _rs_read() -> bytes | None:
     return data
 
 
+@contextlib.contextmanager
 def _rs_engine(data: bytes | None):
     """Yield ``(argv, fd)`` for a sealed copy of the verified bytes ``data``, or None when there is no engine."""
     if data is None:

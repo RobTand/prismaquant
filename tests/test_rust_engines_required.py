@@ -34,10 +34,8 @@ def test_every_python_bridge_is_listed():
 
 @pytest.mark.parametrize("crate", sorted(ENTRY_POINTS))
 def test_a_missing_engine_is_refused(monkeypatch, crate):
-    for path_env, sha_env, mode in rust_engines.KNOWN_CRATES.values():
-        for name in (path_env, sha_env, mode and mode[0]):
-            if name:
-                monkeypatch.delenv(name, raising=False)
+    for name in rust_engines.ALLOWED_ENV_KEYS:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(rust_engines, "_manifest_docs", lambda: ())
     monkeypatch.setattr(rust_engines, "_engines", {})
     path_env = rust_engines.KNOWN_CRATES[crate][0]

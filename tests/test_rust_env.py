@@ -94,7 +94,7 @@ def _write_full_manifest(tmp_path: Path, *, arch: str | None = None) -> tuple[Pa
     return manifest, paths, shas
 
 
-def test_all_14_crates_and_29_env_keys(tmp_path: Path) -> None:
+def test_all_14_crates_and_30_env_keys(tmp_path: Path) -> None:
     manifest, paths, shas = _write_full_manifest(tmp_path)
     env = load_rust_env(manifest)
     expected_keys = {
@@ -103,10 +103,12 @@ def test_all_14_crates_and_29_env_keys(tmp_path: Path) -> None:
         for key in (path_env, sha_env, mode_pair[0] if mode_pair is not None else None)
         if key is not None
     }
+    expected_keys.add("PQ_TESSERA_ALLOCATOR_RS_SHA256")  # rust_engines.PIN_EXPORTS
     assert KNOWN_CRATES == EXPECTED_CRATE_CONTRACT
     assert ALLOWED_ENV_KEYS == expected_keys
-    assert len(expected_keys) == 29
+    assert len(expected_keys) == 30
     assert set(env) == expected_keys
+    assert env["PQ_TESSERA_ALLOCATOR_RS_SHA256"] == shas["pq-tessera-allocator-rs"]
     for name, (path_env, sha_env, mode_pair) in EXPECTED_CRATE_CONTRACT.items():
         assert env[path_env] == str(paths[name])
         if sha_env is not None:
