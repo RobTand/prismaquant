@@ -490,6 +490,8 @@ def test_pact_producer_refuses_stale_installed_contract(tmp_path, monkeypatch, p
     from prismaquant import pact_campaign_offload, pact_campaign_wire, tessera_serving_runtime_pin
 
     monkeypatch.setattr(pact_campaign_wire, "require_spark_host", lambda: None)
+    monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())  # a host export-arm, in any runner
+    monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
     monkeypatch.setattr(tessera_serving_runtime_pin, "installed_tessera_contract_sha256", lambda: "bb0bda34" + "0"*56)
     run = pact_campaign_wire.wire_shard if stage == "wire-shard" else pact_campaign_offload.export_arm
     with pytest.raises(ValueError, match="not the pinned Tessera"):
@@ -652,8 +654,9 @@ def test_host_stage_ignores_inherited_python_paths_and_refuses_a_changed_tree(tm
                                str(tmp_path / "arm.json"), str(tmp_path / "out")], capture_output=True, text=True,
                               env={"PATH": os.environ["PATH"], "PYTHONPATH": str(hostile), "HOME": str(tmp_path)})
 
-    passed = launch()  # the tree holds, so it runs the stage from the copied checkout, which has no stage module
-    assert passed.returncode != 0 and "hostile" not in passed.stderr and "prismaquant.pact_campaign" in passed.stderr
+    passed = launch()  # the tree holds, so the stage runs; it then fails on the missing spec or module
+    assert passed.returncode != 0 and "hostile" not in passed.stderr and "pact_campaign" in passed.stderr
+    assert "provisioned manifest" not in passed.stderr
     stale = next(pins.iterdir()) / "src/tessera/__pycache__/export.cpython-312.pyc"
     stale.parent.mkdir()
     stale.write_bytes(b"bytecode")
