@@ -6161,3 +6161,223 @@ def test_pact_serving_built_extension_bank_mounts_and_refusals(tmp_path, campaig
     _verify_loaded_bank_records(bank_sha, {ext_f: d1}, [{ext_f: d1}])
     with pytest.raises(ValueError, match="differs from pinned built extension bank"):
         _verify_loaded_bank_records(bank_sha, {ext_f: d1}, [{ext_f: d2}])
+
+
+def test_compiled_full_replay_scope_gold_and_runtime_options(tmp_path, monkeypatch):
+    import argparse, copy
+    from math import log
+    from safetensors.torch import save
+    from prismaquant.commingling_receipt import ComminglingScope
+    from prismaquant.pact_campaign_gold import (
+        campaign_export_metadata, kl_dispatch_counts, matches_serving_scope, score_window, served_arm,
+    )
+    from prismaquant.pact_campaign_io import cell_attests_launch
+    from prismaquant.serving_scope_metadata import recipe_serving_metadata
+    from prismaquant.tessera_runtime_contract import RuntimeContractSnapshot, installed_runtime_snapshot
+    from prismaquant.tessera_serving_scope import ServingTarget, add_serving_scope_arguments, serving_target_from_args
+    from tools import pact_runtime_measure as measure
+
+    # 1. ComminglingScope + ServingTarget + serving_scope_metadata graph_mode wiring & eager digest invariance.
+    raw = receipt_fixture(tmp_path)["scope"] | {"tessera_e4m3_decode_once": "0", "operators": {f"{BF}_R1024/q": op_row(BF, "q", ["q"], [1024])}}
+    eager = ComminglingScope.parse(raw)
+    assert eager.graph_mode == "none" and ComminglingScope.parse(raw | {"graph_mode": "none"}).digest() == eager.digest()
+    compiled = ComminglingScope.parse(raw | {"execution_mode": "compiled", "graph_mode": "full_replay"})
+    assert compiled.execution_mode == "compiled" and compiled.graph_mode == "full_replay" and compiled.digest() != eager.digest()
+    for bad, err in ((raw | {"execution_mode": "eager", "graph_mode": "full_replay"}, "requires graph_mode='none'"),
+                     (raw | {"execution_mode": "compiled", "graph_mode": "piecewise"}, "invalid graph_mode"),
+                     (raw | {"execution_mode": "compiled", "tessera_e4m3_decode_once": "1"}, "conflicts with")):
+        with pytest.raises(ValueError, match=err): ComminglingScope.parse(bad)
+    t_eager = ServingTarget("sm_121", QWEN4_IMAGE, "eager", "resident")
+    t_cg = ServingTarget("sm_121", QWEN4_IMAGE, "compiled", "resident", graph_mode="full_replay")
+    assert "graph_mode" not in t_eager.as_dict() and t_cg.as_dict()["graph_mode"] == "full_replay"
+    parser = argparse.ArgumentParser(); add_serving_scope_arguments(parser)
+    assert serving_target_from_args(parser.parse_args([
+        "--tessera-platform", "sm_121", "--tessera-runtime-image", QWEN4_IMAGE,
+        "--tessera-execution-mode", "compiled", "--tessera-residency", "resident", "--tessera-graph-mode", "full_replay"])) == t_cg
+    meta = campaign_export_metadata(compiled, image=QWEN4_IMAGE, platform="sm_121",
+                                    modules={"q": {"member_order": ["q"]}}, assignment={"q": BF + "_R1024"}, manifest={})
+    assert meta["tessera_serving_scope"]["target"]["graph_mode"] == "full_replay"
+    assert recipe_serving_metadata({"tessera_serving_scope": meta["tessera_serving_scope"]})["tessera_serving_scope"]["target"]["graph_mode"] == "full_replay"
+
+    # 2. cell_attests_launch + kl_dispatch_counts respect (execution_mode="compiled", graph_mode="full_replay").
+    contract_doc = campaign_json(installed_runtime_snapshot().raw)
+    src_cell = next(c for c in contract_doc["lane_eligibility"]["cells"]
+                    if c["platform"] == "sm_121" and c["structure"] == "dense" and c["family"] == BF
+                    and c["regime"] == "batch" and c.get("qualification") == "device_qualified"
+                    and "resident" in c.get("requires_serve_flags", ("",))[0])
+    cg_cell = copy.deepcopy(src_cell)
+    cg_cell["id"] = "tessera_bf16_k1_dense_sm121_batch_resident_full_replay"
+    cg_cell["runtime"]["execution_modes"] = ["compiled"]; cg_cell["runtime"]["graph_mode"] = "full_replay"
+    for row in cg_cell["evidence"].get("kl", ()): row["execution_modes"] = ["compiled"]
+    contract_cg = copy.deepcopy(contract_doc); contract_cg["lane_eligibility"]["cells"] = [cg_cell]
+    table_cg = RuntimeContractSnapshot.from_bytes(codec.encoded(contract_cg), "compiled_test").eligibility
+    launch_pair = (cg_cell["executes"][0]["symbol"], cg_cell["executes"][0]["decoder"])
+    op_scope = ComminglingScope.parse(raw | {
+        "execution_mode": "compiled", "graph_mode": "full_replay", "serving_source_sha256": cg_cell["runtime"].get("serving_source_sha256"),
+        "operators": {f"{BF}_R1024/lm_head": op_row(BF, "lm_head", ["lm_head"], [1024]) | {"launches": {p: list(launch_pair) for p in raw["phases"]}}}})
+    op = op_scope.operators[f"{BF}_R1024/lm_head"]
+    assert cell_attests_launch(table_cg, op_scope, op, launch_pair, "sm_121", 16, cg_cell["runtime"]["image"])
+    assert not cell_attests_launch(table_cg, replace(op_scope, graph_mode="none"), op, launch_pair, "sm_121", 16, cg_cell["runtime"]["image"])
+    head = ("lm_head", {"format": f"{BF}_R1024", "family": BF, "contract": op.activation_contract, "local_shape": (1024, 1024)})
+    rec = {"kind": "dense", "state": "served", "reason": None, "symbol": launch_pair[0], "decoder": launch_pair[1],
+           "contract": op.activation_contract, "policy": f"{BF}:resident", "platform": "sm_121", "shape": "M16:N1024:K1024"}
+    launches = {(f"{BF}_R1024/lm_head", p): [*launch_pair, op.activation_contract, "sm_121"] for p in op_scope.phases}
+    ranks = [{"rank": 0, "dispatch": [{"records": {"lm_head": rec}, "fallback_dispatches": 0},
+                                      {"records": {"lm_head": rec | {"shape": "M1:N1024:K1024"}}, "fallback_dispatches": 0}]}]
+    assert kl_dispatch_counts(ranks, head, 17, op_scope, launches, image=cg_cell["runtime"]["image"], table=table_cg) == (2, 0)
+    with pytest.raises(ValueError, match="unqualified KL head launch"):
+        kl_dispatch_counts(ranks, head, 17, replace(op_scope, graph_mode="none"), launches, image=cg_cell["runtime"]["image"], table=table_cg)
+
+    # 3. C11 serving_execution_scope + serving_options + matches_serving_scope.
+    base_plan, base_spec = {"tensor_parallel": 1, "shared_files": {}, "engine_options": {"max_model_len": 2048}}, {"checkpoint": "/ckpt"}
+    assert measure.serving_options(base_plan, base_spec)["enforce_eager"] is True
+    with pytest.raises(ValueError, match="refuses compilation_config"):
+        measure.serving_options(base_plan, base_spec | {"engine_options": {"compilation_config": {"mode": "NONE"}}})
+    cg_plan = base_plan | {"execution_mode": "compiled", "graph_mode": "full_replay",
+                           "engine_options": {"max_model_len": 2048, "compilation_config": {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}}}
+    opts = measure.serving_options(cg_plan, base_spec)
+    assert opts["enforce_eager"] is False and opts["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
+    assert measure.serving_execution_scope(cg_plan, base_spec)[:3] == ("compiled", "full_replay", False)
+    for bad_opts, err in (({"compilation_config": {"mode": "NONE", "cudagraph_mode": "PIECEWISE"}}, "requires a FULL cudagraph_mode"),
+                          ({"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"}}, "explicit compilation_config mode"),
+                          ({"compilation_config": {"mode": "NONE", "cudagraph_mode": "FULL_DECODE_ONLY"}, "enforce_eager": 0}, "enforce_eager=False")):
+        with pytest.raises(ValueError, match=err): measure.serving_execution_scope(cg_plan | {"engine_options": bad_opts}, base_spec)
+    with pytest.raises(ValueError, match="requires cudagraph_mode='NONE'"):
+        measure.serving_execution_scope(cg_plan | {"graph_mode": "none"}, base_spec)
+    rt = dict(contract_sha256=compiled.contract_sha256, tp=1, image_digest=compiled.runtime_image_digest,
+              tessera_commit=compiled.tessera_commit, execution_mode="compiled", graph_mode="full_replay", decode_once=compiled.tessera_e4m3_decode_once)
+    assert matches_serving_scope(rt, compiled) and not matches_serving_scope(rt | {"graph_mode": "none"}, compiled)
+    assert not matches_serving_scope(rt | {"forward_compiled": True}, compiled)
+
+    # 4. Stage 4 served_arm on full_replay verifies live graph_whole replay (graph_replays==1) & records graph_replay_ms.
+    gate = write(tmp_path, "cg_gate.safetensors", save({"input_ids": torch.tensor(((0, 1, 0), (1, 0, 2)), dtype=torch.int64)}))
+    flags = {"engine_options": codec.text({"dtype": "bfloat16"})}
+    cg_proto = write(tmp_path, "cg_t_proto.json", b"{}")
+    cg_rec = receipt_fixture(tmp_path)
+    cg_rec["evidence"] = {"protocol": cg_proto}
+    cg_rec["scope"].update(execution_mode="compiled", graph_mode="full_replay", tessera_e4m3_decode_once="0",
+                           protocol_sha256=cg_proto["sha256"], runtime_flags=flags,
+                           operators={f"{BF}_R1024/q": op_row(BF, "q", ["q"], [1024])})
+    cg_scope = ComminglingScope.parse(cg_rec["scope"])
+    cg_rt = dict(contract_sha256=cg_scope.contract_sha256, tp=1, image_digest=cg_scope.runtime_image_digest,
+                 tessera_commit=cg_scope.tessera_commit, execution_mode="compiled", graph_mode="full_replay", decode_once="0", flags=flags)
+    seen_modes = []
+    def run_teacher(graph_replays, out_name):
+        out_dir = tmp_path / out_name; out_dir.mkdir()
+        def call(_action, *, tokens, destination, teacher):
+            logits = torch.tensor([0.25, 0.25, 0.5], dtype=torch.float64).log().expand(len(tokens), -1)
+            return [score_window(SimpleNamespace(rank=0, hidden=logits, score_logits=lambda x: (x, {})), tokens, destination, teacher)]
+        def fwd(prompts, *, mode, routes):
+            seen_modes.append(mode)
+            if mode == "graph_whole": return [{"rank": 0, "whole": 25.1, "graph_replays": graph_replays}], []
+            return [], [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[2], logprobs=[{2: SimpleNamespace(logprob=log(0.5))}])])]
+        served_arm(dict(kind="teacher", arm="teacher", gate_ids=gate,
+                        source_files=write(tmp_path, f"src-{out_name}.json", codec.encoded({"m.safetensors": cg_scope.checkpoint_sha256})),
+                        receipt=write(tmp_path, f"rec-{out_name}.json", codec.encoded(cg_rec))),
+                   tmp_path, out_dir, dict(model="Qwen/Qwen4-35B-A3B", tensor_parallel=1), {}, {}, cg_rt, call, fwd, [], None, cg_scope, {}, contract_raw=None)
+        return campaign_json((out_dir / "arm.json").read_bytes())
+    assert run_teacher(1, "gold-cg-ok")["graph_replay_ms"] == 25.1 and "graph_whole" in seen_modes
+    with pytest.raises(ValueError, match="did not replay a FULL CUDA graph"): run_teacher(0, "gold-cg-fail")
+
+
+def test_compiled_full_replay_live_probe_and_stage2_trials(tmp_path, monkeypatch):
+    from prismaquant.commingling_receipt import ComminglingReceipt
+    from prismaquant.pact_campaign_receipt import slowest_rank_trials
+    from prismaquant.pact_v2_binder import PhysicalSchedule, PinnedFile, balanced_workload_spec, bind_commingling_plan
+    from prismaquant.pact_v2_schedule_builder import (
+        BlockTopology, EdgeTopology, ModelTopology, assemble_commingling_receipt, build_physical_schedule,
+    )
+    from tools.pact_runtime_live import LiveProbe
+
+    # 1. C12 LiveProbe graph_whole times torch.cuda.CUDAGraph.replay without triggering Python apply/forward hooks.
+    tick = iter([10.0, 35.1, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0])
+    class FakeEvent:
+        def __init__(self, enable_timing=True): self.t = 0.0
+        def record(self): self.t = next(tick)
+        def elapsed_time(self, other): return other.t - self.t
+    class FakeGraph:
+        def replay(self): return "replayed"
+    class FakeMethod:
+        def __init__(self): self.calls = 0
+        def resident_tensors(self, mod): return []
+        def apply(self, layer, x): self.calls += 1; return x
+    class FakeLayer(torch.nn.Module):
+        def __init__(self): super().__init__(); self.quant_method = FakeMethod()
+        def forward(self, x): return self.quant_method.apply(self, x)
+    class FakeModel(torch.nn.Module):
+        def __init__(self): super().__init__(); self.q = FakeLayer()
+        def forward(self, input_ids, positions): return self.q(input_ids)
+    monkeypatch.setitem(sys.modules, "tessera.serving", SimpleNamespace(
+        telemetry=SimpleNamespace(start_route_trace=lambda _p: SimpleNamespace(count=lambda l, r: None), stop_route_trace=lambda: None)))
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(
+        get_tensor_model_parallel_rank=lambda: 0, get_tensor_model_parallel_world_size=lambda: 1))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.vocab_parallel_embedding",
+                        SimpleNamespace(ParallelLMHead=type("FakeLMHead", (), {})))
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent, raising=False)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", FakeGraph, raising=False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    model = FakeModel()
+    probe = LiveProbe(model, {"q": "q"}, {"q": {"fixed": False}}, 1, str(tmp_path), 1)
+    try:
+        g = FakeGraph()
+        probe.begin("graph_whole", [[1]], {})
+        model(torch.tensor([[1]]), torch.tensor([[0]]))  # eager prefill step inside max_tokens=2
+        g.replay()                                        # single FULL CUDA-graph decode replay
+        assert probe.finish() == {"rank": 0, "whole": 25.1, "graph_replays": 1}
+        assert probe.handles == {} and probe.counts == {} and model.q.quant_method.calls == 1
+        probe.begin("graph_whole", [[1]], {})
+        with pytest.raises(ValueError, match="expected 1 CUDA graph replay"): probe.finish()
+        probe.begin("whole", [[1]], {})
+        model(torch.tensor([1]), torch.tensor([0])); g.replay()
+        with pytest.raises(ValueError, match="unexpected CUDA graph replay"): probe.finish()
+    finally:
+        probe.stack.close()
+
+    # 2. slowest_rank_trials compiled decode validation + schedule builder / binder end-to-end coverage.
+    draw_ok = {"phase": "decode", "rep": 0, "order": ["a", "b"],
+               "A": {"isolated": {"a": 1.0, "b": 2.0}, "whole": 3.4, "graph_replays": 1},
+               "B": {"isolated": {"a": 1.1, "b": 2.1}, "whole": 3.6, "graph_replays": 1}}
+    combined = slowest_rank_trials([[draw_ok]], compiled_decode_phases=frozenset({"decode"}))
+    assert combined[0]["A"]["whole"] == 3.4 and combined[0]["A"]["graph_replays"] == 1
+    for bad_a in (draw_ok["A"] | {"graph_replays": 0}, draw_ok["A"] | {"joined": {"b": 1.0}}):
+        with pytest.raises(ValueError, match="invalid compiled CUDA graph event draw"):
+            slowest_rank_trials([[draw_ok | {"A": bad_a}]], compiled_decode_phases=frozenset({"decode"}))
+
+    ev = {"p": write(tmp_path, "cg_proto.json", b"{}")}
+    sc = receipt_fixture(tmp_path)["scope"] | {
+        "execution_mode": "compiled", "graph_mode": "full_replay", "tessera_e4m3_decode_once": "0",
+        "phases": {"prefill": {"M": 4, "batch_size": 1, "context_length": 4}, "decode": {"M": 1, "batch_size": 1, "context_length": 1}},
+        "fixed_launches": {"prefill": [], "decode": []},
+        "operators": {f"{BF}_R1024/{m}": op_row(BF, m, [m], [1024]) | {"launches": {"prefill": ["s", "d"], "decode": ["s", "d"]}} for m in ("a", "b")},
+    }
+    obs = {"mean_ms": 0.1, "ci95_ms": [0.09, 0.11], "matched_aa_q95_ms": 0.005, "evidence": "p", "aa_evidence": "p"}
+    backings = [{"rank": 0, "backing": f"b-{m}", "byte_count": 64, "owners": [{"operator": f"{BF}_R1024/{m}", "module": m, "tensor": "w"}]} for m in ("a", "b")]
+    ev["resident_tensors"] = write(tmp_path, "cg_back.json", codec.encoded({
+        "scope_sha256": ComminglingReceipt.parse(
+            assemble_commingling_receipt(scope=sc, ticks_per_ms=1000, evidence=ev, inventory_basis="decoded_copy_only",
+                                         resident_inventory=[]).receipt, directory=tmp_path, expected_scope=sc).scope_digest,
+        "modules": {f"{BF}_R1024/{m}": [m] for m in ("a", "b")}, "backings": backings,
+    }))
+    def mk_rec(b_phases):
+        return ComminglingReceipt.parse(assemble_commingling_receipt(
+            scope=sc, ticks_per_ms=1000, evidence=ev, inventory_basis="resident_tensors",
+            resident_inventory=[b | {"evidence": "resident_tensors"} for b in backings],
+            boundary_rows=[{"phase": p, "edge": "a->b", "left": ["s", "d"], "right": ["s", "d"], "observation": obs} for p in b_phases],
+            checkpoint_rows=[{"phase": p, "active_set": [BF], "observation": obs} for p in ("prefill", "decode")],
+        ).receipt, directory=tmp_path, expected_scope=sc)
+    parsed_r = mk_rec(("prefill",))
+    topo = ModelTopology((BlockTopology(0, "a", "a", ("a",), "input", "a", candidate_formats=((f"{BF}_R1024", f"{BF}_R1024"),)),
+                          BlockTopology(0, "b", "b", ("b",), "input", "b", candidate_formats=((f"{BF}_R1024", f"{BF}_R1024"),))),
+                         (EdgeTopology("a->b", 0, 1),), fixed_resident=(0,))
+    sched = build_physical_schedule(
+        topo, parsed_r, {"a": {f"{BF}_R1024": 1.0}, "b": {f"{BF}_R1024": 1.0}}, {("a", f"{BF}_R1024"): 64, ("b", f"{BF}_R1024"): 64},
+        {(p, f"{BF}_R1024/{m}"): 1.0 for p in ("prefill", "decode") for m in ("a", "b")}, byte_scope="wire",
+    )
+    s_pin = write(tmp_path, "cg_sched.json", sched.raw_bytes)
+    sched_obj = PhysicalSchedule.read(PinnedFile(tmp_path / s_pin["path"], s_pin["sha256"]))
+    bound = bind_commingling_plan(parsed_r, sched_obj, balanced_workload_spec(1, 4))
+    assert (bound.edges[0].phase, bound.edges[0].equivalent_zero, bound.edges[0].ticks) == (0, True, {})
+    assert (bound.edges[1].phase, bound.edges[1].equivalent_zero) == (1, False) and next(iter(bound.checkpoint_ticks.values()))[0] > 0
+    with pytest.raises(ValueError, match="must not carry eager boundary rows"):
+        bind_commingling_plan(mk_rec(("prefill", "decode")), sched_obj, balanced_workload_spec(1, 4))

@@ -26048,6 +26048,29 @@ Stage 4 seals the priced role and operative activation scale identities in
 the workload evidence. Stage 5 checks the dispatch and frame evidence for
 each control and PACT point before selection.
 
+Compiled CUDA-graph campaigns (`#5774`) set `execution_mode="compiled"` and
+`graph_mode="full_replay"` in the plan, measurement spec, `ComminglingScope`,
+and `ServingTarget` (omitting `graph_mode` when `"none"` so eager scope digests
+remain byte-identical). `tools/pact_runtime_measure.py` resolves `enforce_eager`
+and `compilation_config` from the execution scope, seals `VLLM_USE_BREAKABLE_CUDAGRAPH`
+in compiled runtime flags, refuses `TESSERA_E4M3_DECODE_ONCE=1`, and requires a
+FULL `cudagraph_mode` for `full_replay`. Under `FULL_DECODE_ONLY`, prefill
+(`M > 1`) stays on the eager `LiveProbe` decomposition while `M=1` decode keeps
+device-only `isolated` timings and measures `whole` via `LiveProbe` `graph_whole`
+(`max_tokens=2` with paired CUDA events around `torch.cuda.CUDAGraph.replay`,
+bypassing Python hooks during replay and failing closed unless `graph_replays == 1`).
+Stage 2 `join-stage2` records the compiled `M=1` `whole_graph - sum(isolated)`
+residual in `checkpoint_rows` without emitting eager host-gap `boundary_rows`
+for graphed decode, and `pact_v2_binder.py` binds compiled `M=1` physical trace
+edges as `equivalent_zero=True` (refusing stray eager boundary rows) while
+pricing the whole-graph checkpoint residual in both Python and Rust exact
+solvers. Stage 4 `served_arm` admits compiled KL-head `compute_logits`
+launches against `(execution_mode, graph_mode)` cells and verifies a live
+`graph_whole` replay (`graph_replays == 1`). `validate_native_export.py` accepts
+optional Qwen4 engine flags (`--engram-config`, `--moe-backend`,
+`--language-model-only`, `--max-num-batched-tokens`, `--no-trust-remote-code`,
+and an identity-pinned `--tokenizer` directory).
+
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins
 for each edition. Stage 3 keeps only the specified choices in each block menu
