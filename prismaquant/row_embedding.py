@@ -25,7 +25,7 @@ def _close_fd_quietly(fd: int) -> None:
 
 class _BoundDescriptor:
     """One verified read-only file descriptor shared by RowEmbedding parts."""
-    __slots__ = ("path", "fd", "signature", "_finalizer")
+    __slots__ = ("path", "fd", "signature", "_finalizer", "__weakref__")
 
     def __init__(self, path: Path, fd: int, signature: tuple[int, int, int, int, int]):
         self.path = Path(path)

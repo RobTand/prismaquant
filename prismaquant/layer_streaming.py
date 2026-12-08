@@ -147,11 +147,14 @@ def _source_json(path, source_authentication=None):
 
 def _source_profile(model_path, source_authentication=None, *, config=None):
     """Select a profile from owned metadata or the existing path."""
+    from inspect import signature
     from .model_profiles import detect_profile
     if source_authentication is not None:
         if config is None:
             config = _source_json(os.path.join(model_path, 'config.json'), source_authentication)
-        profile = detect_profile(model_path, config=config)
+        profile = (detect_profile(model_path, config=config)
+                   if 'config' in signature(detect_profile).parameters
+                   else detect_profile(model_path))
         if getattr(source_authentication, 'is_qualified_original_material', False):
             profile._declare_checkpoint_index(_source_json(
                 os.path.join(model_path, 'model.safetensors.index.json'), source_authentication))

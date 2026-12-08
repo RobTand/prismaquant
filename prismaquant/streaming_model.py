@@ -1771,7 +1771,7 @@ def _build_streaming_context(model_path: str, *,
                 authenticated_config = _source_json(
                     os.path.join(model_path, "config.json"), source_authentication)
                 require_single_checkpoint_config(authenticated_config)
-                _profile = detect_profile(model_path, config=authenticated_config)
+                _profile = _source_profile(model_path, source_authentication, config=authenticated_config)
             else:
                 _profile = detect_profile(model_path)
     scope = None
