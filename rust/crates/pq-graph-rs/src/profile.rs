@@ -330,30 +330,35 @@ fn imports_ok(all: &[Node<'_>]) -> bool {
     })
 }
 
-/// True if any non-`ExprName` binding or `global`/`nonlocal` declaration in `nodes` names `target`.
-fn non_name_binds(nodes: &[Node<'_>], target: &str) -> bool {
-    nodes.iter().any(|node| match node {
-        Node::StmtFunctionDef(n) => n.name.as_str() == target,
-        Node::StmtClassDef(n) => n.name.as_str() == target,
-        Node::ExceptHandlerExceptHandler(n) => n.name.as_deref() == Some(target),
-        Node::PatternMatchAs(n) => n.name.as_deref() == Some(target),
-        Node::PatternMatchStar(n) => n.name.as_deref() == Some(target),
-        Node::PatternMatchMapping(n) => n.rest.as_deref() == Some(target),
-        Node::Parameter(n) => n.name.as_str() == target,
-        Node::TypeParamTypeVar(n) => n.name.as_str() == target,
-        Node::TypeParamTypeVarTuple(n) => n.name.as_str() == target,
-        Node::TypeParamParamSpec(n) => n.name.as_str() == target,
-        Node::StmtGlobal(n) => n.names.iter().any(|id| id.as_str() == target),
-        Node::StmtNonlocal(n) => n.names.iter().any(|id| id.as_str() == target),
-        Node::Alias(n) => {
-            n.name.as_str() == "*"
-                || n.asname
-                    .as_deref()
-                    .unwrap_or_else(|| n.name.as_str().split('.').next().unwrap_or(""))
-                    == target
-        }
-        _ => false,
-    })
+/// Every node in `nodes` that binds or declares `target` (`_profile_binding_sites`).
+fn binding_sites<'a>(nodes: &[Node<'a>], target: &str) -> Vec<Node<'a>> {
+    nodes
+        .iter()
+        .copied()
+        .filter(|node| match node {
+            Node::ExprName(n) => n.id.as_str() == target && n.ctx != ExprContext::Load,
+            Node::StmtFunctionDef(n) => n.name.as_str() == target,
+            Node::StmtClassDef(n) => n.name.as_str() == target,
+            Node::ExceptHandlerExceptHandler(n) => n.name.as_deref() == Some(target),
+            Node::PatternMatchAs(n) => n.name.as_deref() == Some(target),
+            Node::PatternMatchStar(n) => n.name.as_deref() == Some(target),
+            Node::PatternMatchMapping(n) => n.rest.as_deref() == Some(target),
+            Node::Parameter(n) => n.name.as_str() == target,
+            Node::TypeParamTypeVar(n) => n.name.as_str() == target,
+            Node::TypeParamTypeVarTuple(n) => n.name.as_str() == target,
+            Node::TypeParamParamSpec(n) => n.name.as_str() == target,
+            Node::StmtGlobal(n) => n.names.iter().any(|id| id.as_str() == target),
+            Node::StmtNonlocal(n) => n.names.iter().any(|id| id.as_str() == target),
+            Node::Alias(n) => {
+                n.name.as_str() == "*"
+                    || n.asname
+                        .as_deref()
+                        .unwrap_or_else(|| n.name.as_str().split('.').next().unwrap_or(""))
+                        == target
+            }
+            _ => false,
+        })
+        .collect()
 }
 
 /// `_serving_profile_call_chain_ok`: in-module wrappers and spec parsers read only `SPEC_FIELDS`.
@@ -443,8 +448,8 @@ fn call_chain_ok(
                     ensure(call.arguments.keywords.is_empty())?;
                     let var = name(&args[0])?;
                     let fn_nodes = subtree(accepts);
-                    let assigns = fn_nodes.iter().filter_map(|node| {
-                        let Node::StmtAssign(n) = node else {
+                    let assigns = accepts.body.iter().filter_map(|stmt| {
+                        let Stmt::Assign(n) = stmt else {
                             return None;
                         };
                         let [Expr::Name(target)] = &*n.targets else {
@@ -453,16 +458,23 @@ fn call_chain_ok(
                         (target.id.as_str() == var).then_some((target, &*n.value))
                     });
                     let (target, value) = single(assigns)?;
-                    ensure(!fn_nodes.iter().any(|node| {
-                        matches!(
-                            node,
-                            Node::ExprName(n)
-                                if n.id.as_str() == var
-                                    && n.ctx != ExprContext::Load
-                                    && !std::ptr::eq(*n, target)
-                        )
-                    }))?;
-                    ensure(!non_name_binds(&fn_nodes, var))?;
+                    let callable_param = single(
+                        accepts
+                            .parameters
+                            .args
+                            .iter()
+                            .chain(&accepts.parameters.kwonlyargs)
+                            .map(|arg| &arg.parameter)
+                            .filter(|param| param.name.as_str() == "callable_path"),
+                    )?;
+                    ensure(matches!(
+                        binding_sites(&fn_nodes, var).as_slice(),
+                        [site] if site.ptr_eq(target.into())
+                    ))?;
+                    ensure(matches!(
+                        binding_sites(&fn_nodes, "callable_path").as_slice(),
+                        [site] if site.ptr_eq(callable_param.into())
+                    ))?;
                     let Expr::BoolOp(value) = value else {
                         return None;
                     };
@@ -651,17 +663,20 @@ pub fn modules(
     }
     call_chain_ok(body, all, calls, &loaders)?;
 
-    ensure(!non_name_binds(all, TABLE))?;
+    ensure(
+        binding_sites(all, TABLE)
+            .iter()
+            .all(|site| matches!(site, Node::ExprName(_))),
+    )?;
     let mut uses: BTreeSet<_> = all
         .iter()
         .filter(|node| matches!(node, Node::ExprName(n) if n.id.as_str() == TABLE))
         .map(|node| node.as_ptr())
         .collect();
-    for node in all {
-        if let Node::ExprAttribute(n) = node
-            && n.attr.as_str() == "get"
-            && n.ctx == ExprContext::Load
-            && let Expr::Name(value) = &*n.value
+    for &call in calls {
+        if let Expr::Attribute(attr) = &*call.func
+            && attr.attr.as_str() == "get"
+            && let Expr::Name(value) = &*attr.value
         {
             uses.remove(&ptr(value));
         }
@@ -1090,6 +1105,150 @@ def _load_runtime_validator(callable_path):
         ];
         for (label, suffix) in cases {
             let source = format!("{PROFILE_LOADER}{suffix}");
+            let facts = scan("prismaquant/serving_profiles.py", &source)
+                .unwrap_or_else(|| panic!("{label}: failed to parse"));
+            assert!(facts.dynamic, "{label}: lost dynamic import");
+            assert!(
+                facts.serving_profile_modules.is_none(),
+                "{label}: call-chain proof unexpectedly succeeded"
+            );
+        }
+    }
+
+    #[test]
+    fn positional_or_keyword_callable_path_is_proved() {
+        let source = PROFILE_LOADER.replacen(
+            VALIDATOR_DEF,
+            "def _runtime_shape_validator_accepts(validator_id, callable_path=None):\n",
+            1,
+        );
+        assert_ne!(source, PROFILE_LOADER);
+        let facts = scan("prismaquant/serving_profiles.py", &source).unwrap();
+        assert!(facts.dynamic);
+        assert_eq!(
+            facts.serving_profile_modules.as_deref(),
+            Some(&["pkg.legacy".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn validator_scope_callable_path_and_table_get_bypasses_reject_proof() {
+        let cases = [
+            (
+                "nested_def_path_assign",
+                format!(
+                    "path = \"pkg.other:f\"\n{}",
+                    PROFILE_LOADER.replacen(
+                        VALIDATOR_ASSIGN,
+                        &format!("    def _g():\n    {VALIDATOR_ASSIGN}"),
+                        1,
+                    )
+                ),
+            ),
+            (
+                "nested_class_path_assign",
+                format!(
+                    "path = \"pkg.other:f\"\n{}",
+                    PROFILE_LOADER.replacen(
+                        VALIDATOR_ASSIGN,
+                        &format!("    class _C:\n    {VALIDATOR_ASSIGN}"),
+                        1,
+                    )
+                ),
+            ),
+            (
+                "conditional_path_assign",
+                format!(
+                    "path = \"pkg.other:f\"\n{}",
+                    PROFILE_LOADER.replacen(
+                        VALIDATOR_ASSIGN,
+                        &format!("    if False:\n    {VALIDATOR_ASSIGN}"),
+                        1,
+                    )
+                ),
+            ),
+            (
+                "callable_path_rebind_assign",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_ASSIGN,
+                    &format!("    callable_path = \"pkg.other:f\"\n{VALIDATOR_ASSIGN}"),
+                    1,
+                ),
+            ),
+            (
+                "callable_path_rebind_ann_assign",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_ASSIGN,
+                    &format!("    callable_path: str = \"pkg.other:f\"\n{VALIDATOR_ASSIGN}"),
+                    1,
+                ),
+            ),
+            (
+                "callable_path_rebind_named_expr",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_ASSIGN,
+                    &format!(
+                        "    if (callable_path := \"pkg.other:f\"):\n        pass\n{VALIDATOR_ASSIGN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "callable_path_kwargs_global",
+                format!(
+                    "callable_path = \"pkg.other:f\"\n{}",
+                    PROFILE_LOADER.replacen(
+                        VALIDATOR_DEF,
+                        "def _runtime_shape_validator_accepts(validator_id, **kw):\n",
+                        1,
+                    )
+                ),
+            ),
+            (
+                "callable_path_posonly_param",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_DEF,
+                    "def _runtime_shape_validator_accepts(validator_id, callable_path=None, /, **kw):\n",
+                    1,
+                ),
+            ),
+            (
+                "callable_path_kwarg_param",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_DEF,
+                    "def _runtime_shape_validator_accepts(validator_id, **callable_path):\n",
+                    1,
+                ),
+            ),
+            (
+                "callable_path_shadow_nested_param",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_ASSIGN,
+                    &format!(
+                        "    def _h(callable_path=\"pkg.other:f\"):\n        return callable_path\n{VALIDATOR_ASSIGN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "table_get_dunder_self_mutate",
+                format!(
+                    "{PROFILE_LOADER}_LEGACY_RUNTIME_VALIDATORS.get.__self__[\"old\"] = \"pkg.other:f\"\n"
+                ),
+            ),
+            (
+                "table_get_alias",
+                format!("{PROFILE_LOADER}_getter = _LEGACY_RUNTIME_VALIDATORS.get\n"),
+            ),
+            (
+                "table_get_passed_as_arg",
+                format!(
+                    "{PROFILE_LOADER}getattr(_LEGACY_RUNTIME_VALIDATORS.get, \"__self__\")[\"old\"] = \"pkg.other:f\"\n"
+                ),
+            ),
+        ];
+        for (label, source) in cases {
+            assert_ne!(source, PROFILE_LOADER, "{label}: fixture did not mutate");
             let facts = scan("prismaquant/serving_profiles.py", &source)
                 .unwrap_or_else(|| panic!("{label}: failed to parse"));
             assert!(facts.dynamic, "{label}: lost dynamic import");

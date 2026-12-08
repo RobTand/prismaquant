@@ -836,6 +836,7 @@ PROVED_PROFILE_LOADERS = [
     PROFILE_LOADER.replace(SHAPE_SOURCES, '_declared_formats((), sources=payload["formats_from"])'),
     PROFILE_LOADER.replace('_LEGACY_RUNTIME_VALIDATORS = {', '_LEGACY_RUNTIME_VALIDATORS: dict = {'),
     PROFILE_LOADER.replace(RETURN_IMPORT, TRY_IMPORT.format('')),
+    PROFILE_LOADER.replace(VALIDATOR_DEF, 'def _runtime_shape_validator_accepts(validator_id, callable_path=None):\n'),
 ]
 UNPROVEN_PROFILE_LOADERS = [
     PROFILE_LOADER + 'def other(module_name): return import_module(module_name)',
@@ -928,6 +929,20 @@ UNPROVEN_PROFILE_LOADERS = [
     PROFILE_LOADER + 'def _typed[*_LEGACY_RUNTIME_VALIDATORS]():\n    pass\n',
     PROFILE_LOADER + 'def _typed[**_LEGACY_RUNTIME_VALIDATORS]():\n    pass\n',
     PROFILE_LOADER + 'def _mut():\n    global _LEGACY_RUNTIME_VALIDATORS\n',
+    # Non-direct validator path assign, callable_path rebinding/missing param, and .get.__self__ bypass (#5889).
+    'path = "pkg.other:f"\n' + PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    def _g():\n    ' + VALIDATOR_ASSIGN),
+    'path = "pkg.other:f"\n' + PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    class _C:\n    ' + VALIDATOR_ASSIGN),
+    'path = "pkg.other:f"\n' + PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    if False:\n    ' + VALIDATOR_ASSIGN),
+    PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    callable_path = "pkg.other:f"\n' + VALIDATOR_ASSIGN),
+    PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    callable_path: str = "pkg.other:f"\n' + VALIDATOR_ASSIGN),
+    PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    if (callable_path := "pkg.other:f"):\n        pass\n' + VALIDATOR_ASSIGN),
+    'callable_path = "pkg.other:f"\n' + PROFILE_LOADER.replace(VALIDATOR_DEF, 'def _runtime_shape_validator_accepts(validator_id, **kw):\n'),
+    PROFILE_LOADER.replace(VALIDATOR_DEF, 'def _runtime_shape_validator_accepts(validator_id, callable_path=None, /, **kw):\n'),
+    PROFILE_LOADER.replace(VALIDATOR_DEF, 'def _runtime_shape_validator_accepts(validator_id, **callable_path):\n'),
+    PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    def _h(callable_path="pkg.other:f"):\n        return callable_path\n' + VALIDATOR_ASSIGN),
+    PROFILE_LOADER + '_LEGACY_RUNTIME_VALIDATORS.get.__self__["old"] = "pkg.other:f"\n',
+    PROFILE_LOADER + '_getter = _LEGACY_RUNTIME_VALIDATORS.get\n',
+    PROFILE_LOADER + 'getattr(_LEGACY_RUNTIME_VALIDATORS.get, "__self__")["old"] = "pkg.other:f"\n',
 ]
 MALFORMED_PROFILE_SPECS = [
     '["pkg.display"]', '{"detail":"pkg.display",',

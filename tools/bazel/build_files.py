@@ -761,20 +761,17 @@ def _profile_single_def(body, kind, name):
     return matches[0] if len(matches) == 1 else None
 
 
-def _profile_non_name_binds(nodes, target):
-    """Return True if any non-ast.Name binding or global/nonlocal declaration in `nodes` names `target`."""
-    if any(node.name == target for node in nodes.of(
-            ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
-            ast.MatchAs, ast.MatchStar, ast.TypeVar, ast.TypeVarTuple, ast.ParamSpec)):
-        return True
-    if any(node.arg == target for node in nodes.of(ast.arg)):
-        return True
-    if any(node.rest == target for node in nodes.of(ast.MatchMapping)):
-        return True
-    if any(target in node.names for node in nodes.of(ast.Global, ast.Nonlocal)):
-        return True
-    return any(alias.name == '*' or (alias.asname or alias.name.split('.')[0]) == target
-               for alias in nodes.of(ast.alias))
+def _profile_binding_sites(nodes, target):
+    """Every node in `nodes` that binds or declares `target`."""
+    return [*(node for node in nodes.of(ast.Name) if node.id == target and not isinstance(node.ctx, ast.Load)),
+            *(node for node in nodes.of(ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
+                                         ast.MatchAs, ast.MatchStar, ast.TypeVar, ast.TypeVarTuple, ast.ParamSpec)
+              if node.name == target),
+            *(node for node in nodes.of(ast.arg) if node.arg == target),
+            *(node for node in nodes.of(ast.MatchMapping) if node.rest == target),
+            *(node for node in nodes.of(ast.Global, ast.Nonlocal) if target in node.names),
+            *(alias for alias in nodes.of(ast.alias)
+              if alias.name == '*' or (alias.asname or alias.name.split('.')[0]) == target)]
 
 
 def _serving_profile_call_chain_ok(tree, functions):
@@ -856,14 +853,15 @@ def _serving_profile_call_chain_ok(tree, functions):
                     return False
                 var = call.args[0].id
                 fn_nodes = walk(fn)
-                assigns = [(stmt.targets[0], stmt.value) for stmt in fn_nodes.of(ast.Assign)
-                           if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == var]
+                assigns = [(stmt.targets[0], stmt.value) for stmt in fn.body if isinstance(stmt, ast.Assign)
+                           and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == var]
                 if len(assigns) != 1:
                     return False
                 target, value = assigns[0]
-                if (any(node is not target and node.id == var and not isinstance(node.ctx, ast.Load)
-                        for node in fn_nodes.of(ast.Name))
-                        or _profile_non_name_binds(fn_nodes, var)):
+                callable_params = [p for p in (*fn.args.args, *fn.args.kwonlyargs) if p.arg == 'callable_path']
+                if (_profile_binding_sites(fn_nodes, var) != [target]
+                        or len(callable_params) != 1
+                        or _profile_binding_sites(fn_nodes, 'callable_path') != callable_params):
                     return False
                 match value:
                     case ast.BoolOp(op=ast.Or(), values=[
@@ -1026,12 +1024,12 @@ def serving_profile_modules(tree, unnamed, bindings):
 
     table = '_LEGACY_RUNTIME_VALIDATORS'
     tree_nodes = walk(tree)
-    if _profile_non_name_binds(tree_nodes, table):
+    if any(not isinstance(site, ast.Name) for site in _profile_binding_sites(tree_nodes, table)):
         return None
     uses = {node for node in tree_nodes.of(ast.Name) if node.id == table}
-    for attr in tree_nodes.of(ast.Attribute):
-        if attr.attr == 'get' and isinstance(attr.ctx, ast.Load):
-            uses.discard(attr.value)
+    for call in tree_nodes.of(ast.Call):
+        if isinstance(call.func, ast.Attribute) and call.func.attr == 'get':
+            uses.discard(call.func.value)
     modules, defs = set(), 0
     for stmt in tree.body:
         match stmt:
