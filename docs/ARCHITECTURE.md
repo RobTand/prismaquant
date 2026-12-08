@@ -26566,12 +26566,12 @@ device memory, then pinned host RAM below a discrete device only, then each dire
 A device-tier plane is one allocation made at placement, so its slots never share allocator segments with the recompute
 transients and the guard's reading holds all of its bytes from the start. A slot that was not written refuses a read.
 A memory tier admits a plane only beside the reverse sweep's whole device and host demand (`scratch_tiers(beside=)`):
-the guard's host floor counts both sides, and on unified memory one pool serves them (GB10, 2026-12-08: a 68.7 GB
-cotangent plane admitted beside the device demand only left the host floor 4.4 MB short when the reverse sweep
-prefetched layer 38). Placement logs the guard reading and that demand, and each placement logs its tier and bytes.
-Each layer unload, and the head's reverse step, logs the step's peak CUDA allocated and reserved bytes, then returns
-the allocator's spare blocks: on unified memory the guard counts them (GB10, 2026-12-08: with a 68.7 GB
-cotangent plane filled slot by slot on the device, reserved bytes reached 105.7 GB of the 110.1 GB envelope).
+the guard's host floor counts both sides, and on unified memory one pool serves them. Placement logs the guard reading
+and that demand, and each placement logs its tier and bytes. Each layer unload, and the head's reverse step, logs the
+step's peak CUDA allocated and reserved bytes, then returns the allocator's spare blocks: on unified memory the guard
+counts them. GB10, 2026-12-08: with a 68.7 GB cotangent plane filled slot by slot on the device, reserved bytes reached
+105.7 GB of the 110.1 GB envelope. Later, the head's reverse step still held its spare blocks (76.7 GB reserved, its
+peak) when the reverse sweep prefetched layer 38, and the host floor was 4.4 MB short.
 The Stage 1 `jobs` request may declare `scratch_tiers`; the planner seals them into the launch environment with a
 writable identity mount each, never into the payload, so placement changes no shard digest. The launch refuses a
 tier without a positive `max_bytes`, or whose path or resolved path overlaps `/mnt/shared`, the Tessera pins, the
