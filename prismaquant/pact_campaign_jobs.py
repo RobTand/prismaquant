@@ -11,7 +11,7 @@ from .campaign_container_spec import validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import DigestVerifyPool
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
-from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
+from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, serving_cell_code, shard_suffix, write
 
 
@@ -216,6 +216,17 @@ def _wire_mount_roots(wires, blocked):
     return {Path(commonpath(paths)) for paths in branches.values()}
 
 
+def _require_body_view(fields, base):
+    """A host export reads the ``body-view`` directory that holds exactly the pinned mounts."""
+    mounts = pin(base, fields["checkpoint_mounts"])
+    table = read_pin(base, fields["checkpoint_mounts"])
+    view = Path(fields["body_source"])
+    require(view.is_absolute() and view.is_dir() and {p.name for p in view.iterdir()} == table.keys()
+            and all((view / name).samefile((mounts.path.parent / entry["source"]).resolve(strict=True))
+                    for name, entry in table.items()),
+            "body_source is not the body-view of checkpoint_mounts")
+
+
 def jobs(spec, base, output, published):
     stage = spec["stage"]
     capture_only = stage in ("capture-routes", "capture-hessians")
@@ -233,8 +244,8 @@ def jobs(spec, base, output, published):
         root = root.resolve()
     bundle_root = root / f"{prefix}-bundles"
     require(not bundled or not bundle_root.is_symlink(), "bundle output directory must not be a symlink")
-    def job_row(name, job, results=root, **resources):
-        return dict(name=name, spec=job, hosts=1, **SPARK_PLACEMENT, **resources,
+    def job_row(name, job, results=root, placement=SPARK_PLACEMENT, **resources):
+        return dict(name=name, spec=job, hosts=1, **placement, **resources,
                     argv=["python3", "-m", PACT_MODULE, stage, str(published/job["path"]), str(results/name)])
     if stage in ("solve", "select"):
         job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
@@ -278,6 +289,18 @@ def jobs(spec, base, output, published):
     if environment is not None:
         common["environment"] = pins
     rows = []
+    if stage == "export-arm":
+        # A host process, not a container: the producer tree was checked above and is checked again at run time.
+        for name, arm in spec["arms"].items():
+            require(not arm.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
+            fields = common | dict(arm=name, **arm)
+            if plan["shared_files"]:
+                _require_body_view(fields, base)
+            label = f"{stage}-{campaign_label(name)}"
+            rows.append(job_row(label, write(output, f"{label}.json", codec.encoded(job_pins(fields, base))),
+                                placement=X86_PLACEMENT, gpus=0))
+        write(output, "jobs.json", codec.encoded(rows))
+        return
     def add(name, inputs, ranks):
         require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
         directories = {published.resolve()}
@@ -297,9 +320,9 @@ def jobs(spec, base, output, published):
         if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
             replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
             mount(replica, replica)
-        if stage in ("export-arm", "stage2", "stage4") and plan["shared_files"]:
+        if serving and plan["shared_files"]:
             view = payload["checkpoint_mounts"]
-            target = Path(payload["body_source" if stage == "export-arm" else "checkpoint"])
+            target = Path(payload["checkpoint"])
             require(target.is_absolute(), "checkpoint mount target must be absolute")
             source_dir = pin(base,view).path.parent
             table = read_pin(base,view)
@@ -308,8 +331,8 @@ def jobs(spec, base, output, published):
                 require(Path(filename).name == filename and entry["read_only"] is True, "invalid checkpoint mount")
                 source = (source_dir/entry["source"]).resolve(strict=True)
                 mount(source, target/filename)
-        elif stage in ("export-arm", "stage2", "stage4") and not mounts:
-            target = Path(plan["model"] if stage == "export-arm" else payload["checkpoint"]).resolve(strict=True)
+        elif serving and not mounts:
+            target = Path(payload["checkpoint"]).resolve(strict=True)
             mount(target, target)
         if serving and payload.get("kind") != "teacher":
             config = Path(plan["model"]) / "config.json"
@@ -395,7 +418,7 @@ def jobs(spec, base, output, published):
         if bundled:
             for name, bundle in _layer_bundles(shards, layer_width, plan, prefix):
                 add(name, dict(shards=bundle), 1)
-    elif stage in ("export-arm", "stage2", "stage4"):
+    elif serving:
         if stage == "stage2":
             placements, orders = [], []
             for name, arm in spec["arms"].items():

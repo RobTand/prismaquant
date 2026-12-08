@@ -227,7 +227,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("wire-shard", "capture-routes", "capture-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
-                                          "export-plan", "export-arm", "body-source", "arm-view", "price", "report",
+                                          "export-plan", "export-arm", "body-source", "body-view", "arm-view", "price", "report",
                                           "solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
@@ -296,6 +296,9 @@ def main(argv=None):
                 _stage_attr("export_plan")(spec, base, staged)
             elif args.stage == "body-source":
                 _stage_attr("body_source")(spec, base, staged)
+            elif args.stage == "body-view":
+                from .pact_campaign_offload import body_view
+                body_view(spec, base, staged)
             elif args.stage == "arm-view":
                 _stage_attr("arm_view")(spec, base, staged)
             elif args.stage == "plan":

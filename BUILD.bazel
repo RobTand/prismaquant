@@ -6126,6 +6126,7 @@ pq_py_library(
         ":prismaquant/source_read_plan",
         ":prismaquant/staged_manifest",
         ":prismaquant/streamed_model_identity",
+        ":prismaquant/tessera_producer_tree",
         ":prismaquant/tessera_reuse_authority",
         ":prismaquant/tessera_serving_runtime_pin",
         "@pq_pip//safetensors",

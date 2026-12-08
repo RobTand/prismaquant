@@ -19669,6 +19669,7 @@ pq_py_test(
         "//:prismaquant/shipcard",
         "//:prismaquant/tessera_contract_resource",
         "//:prismaquant/tessera_hessian",
+        "//:prismaquant/tessera_producer_tree",
         "//:prismaquant/tessera_runtime_contract",
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:prismaquant/tessera_serving_scope",

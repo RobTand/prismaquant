@@ -5,7 +5,7 @@ import os
 import stat
 
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex, file_sha256hex
-from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write, require_spark_host
+from .pact_campaign_io import bind_source, campaign_json, pin, read_pin, require, source_model_config, write
 from .pact_campaign_roles import validate_serving_targets
 from .source_read_plan import read_safetensors_header, read_tensor_header, tensor_span
 from .streamed_model_identity import sha256_files
@@ -238,6 +238,40 @@ def body_source(spec, base, output):
     snapshot.require_unchanged()
 
 
+def bind_body(spec, base, plan, source_id):
+    """Return the body-source proof once ``source_id`` is exactly that body."""
+    proof = read_pin(base, spec["shared_proof"])
+    require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
+            and proof["source_files"] == spec["source_files"]["sha256"]
+            and source_id["config_sha256"] == plan["config_sha256"]
+            and source_id["auxiliary_sha256"][INDEX] == proof["body_index_sha256"]
+            and (source_id["tensors"], source_id["files"]) == (proof["tensors"], proof["files"]),
+            "export body differs from authenticated source")
+    return proof
+
+
+def body_view(spec, base, output):
+    """Hard-link the pinned body mounts into one host directory and prove it against the body proof.
+
+    Run once per body source, before any host export: each link changes the
+    ctime of a source shard, which the source snapshot and the digest cache
+    key on. The digest cache records a shard only once its ctime is older than
+    its quiescence window, so the first export after that window records the
+    digests and later exports reuse them.
+    """
+    from tessera.checkpoint_identity import SourceSnapshot, source_identity
+    from tessera.source_digest_cache import SourceDigestCache
+
+    plan = read_pin(base, spec["plan_inputs"])
+    mounts = pin(base, spec["checkpoint_mounts"])
+    for name, entry in read_pin(base, spec["checkpoint_mounts"]).items():
+        require(Path(name).name == name and entry["read_only"] is True, "invalid checkpoint mount")
+        os.link((mounts.path.parent / entry["source"]).resolve(strict=True), output / name)
+    snapshot = SourceSnapshot(output, SourceDigestCache.fingerprint)
+    bind_body(spec, base, plan, source_identity(output, snapshot=snapshot))
+    snapshot.require_unchanged()
+
+
 def arm_view(spec, base, output):
     """Add shared shard mounts to an exported body without copying a tensor per arm."""
     plan = read_pin(base, spec["plan_inputs"])
@@ -273,10 +307,13 @@ def arm_view(spec, base, output):
 
 
 def export_arm(spec, base, output):
-    """Adopt the exact scored wires in a normal Tessera checkpoint export."""
-    require_spark_host()
+    """Adopt the exact scored wires in a normal Tessera checkpoint export.
+
+    In a container the body is a read-only mount. On a host it is the
+    ``body_view`` directory, and the source snapshot fences it from hashing to
+    the end of the export.
+    """
     import errno
-    import os
     from shutil import copyfile
     import subprocess
     import sys
@@ -284,7 +321,7 @@ def export_arm(spec, base, output):
     from tessera.cached_unit import CACHE_SCHEMA
     from tessera.checkpoint_identity import SourceSnapshot, source_identity
     from tessera.source_digest_cache import SourceDigestCache
-    from .pact_campaign_io import wire_roles
+    from .pact_campaign_io import in_container, wire_roles
     from .tessera_reuse_authority import AUTHORITY_PATH
     from .pact_campaign_io import measured_environment
     from .pact_campaign_io import qualified_image
@@ -292,9 +329,16 @@ def export_arm(spec, base, output):
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
     plan = read_pin(base,spec["plan_inputs"])
-    measured_environment(plan, spec, "serving")
+    container = in_container()
+    measured_environment(plan, spec, "serving", launcher=container)
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
+    if not container:
+        # The container launcher checks the mounted producer tree; a host process checks the tree it imported.
+        import tessera
+        from .tessera_producer_tree import source_manifest_holds
+        require(source_manifest_holds(Path(tessera.__file__).resolve().parents[2], runtime_pin.producer_commit, strict=True),
+                "the imported Tessera producer tree differs from its provisioned manifest")
     head = output_head_tensor(plan)
     if head or plan.get("environment"):
         qualified_image(plan, spec["image"])
@@ -316,17 +360,10 @@ def export_arm(spec, base, output):
     cache_path.mkdir(exist_ok=True, parents=True)
     source_cache = SourceDigestCache(cache_path,source=source)
     snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
-    loader_inventory(source, snapshot=snapshot, readonly=True)
+    loader_inventory(source, snapshot=snapshot, readonly=container)
     source_id = source_identity(source,digest_cache=source_cache,snapshot=snapshot)
     if plan["shared_files"]:
-        proof = read_pin(base, spec["shared_proof"])
-        require(proof["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
-                and proof["source_files"] == table["source_files"]["sha256"]
-                and source_id["config_sha256"] == plan["config_sha256"]
-                and source_id["auxiliary_sha256"][INDEX] == proof["body_index_sha256"]
-                and (source_id["tensors"], source_id["files"]) == (proof["tensors"], proof["files"]),
-                "export body differs from authenticated source")
-        passthrough = proof["passthrough"]
+        passthrough = bind_body(spec, base, plan, source_id)["passthrough"]
     else:
         bind_source(plan, source_id, read_pin(base, spec["source_files"]))
         passthrough = passthrough_identity(source, source_id["tensors"], plan["fixed_source_bytes"])
