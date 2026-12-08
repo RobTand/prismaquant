@@ -288,7 +288,9 @@ def jobs(spec, base, output, published):
             label = f"{stage}-{campaign_label(name)}"
             row = job_row(label, write(output, f"{label}.json", codec.encoded(job_pins(fields, base))),
                           placement=X86_PLACEMENT, gpus=0)
-            rows.append(row | dict(argv=["python3", "-B", "-m", "tools.pact_host_stage", *row["argv"][3:]]))
+            # Isolated startup: no inherited PYTHONPATH or user site before the launcher checks the tree.
+            launcher = str(Path(checkout["source"]) / "tools/pact_host_stage.py")
+            rows.append(row | dict(argv=["python3", "-I", "-B", launcher, *row["argv"][3:]]))
         require(rows, "empty measurement job set")
         write(output, "jobs.json", codec.encoded(rows))
         return

@@ -19,7 +19,7 @@ _spec = runpy.run_path(str(CHECKOUT / "prismaquant/campaign_container_spec.py"))
 def host_stage_command(stage, operands, *, environ, executable):
     """Return the stage command and its environment, or refuse."""
     if stage not in HOST_STAGES or len(operands) != 2:
-        raise SystemExit(f"usage: python -B -m tools.pact_host_stage {{{','.join(HOST_STAGES)}}} SPEC OUTPUT")
+        raise SystemExit(f"usage: python -I -B {Path(__file__).name} {{{','.join(HOST_STAGES)}}} SPEC OUTPUT")
     if "PACT_IMAGE_DIGEST" in environ:
         raise SystemExit("a launcher image digest names a container stage, not a host stage")
     tree = _spec["pinned_tessera_mount"](CHECKOUT, stage)["source"]

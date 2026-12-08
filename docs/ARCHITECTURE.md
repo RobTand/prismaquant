@@ -25975,8 +25975,8 @@ Tier comparisons use the formats present in the replayed menus and the verified 
 to rebuild Wave 2C from its B2 tables, Stage 2 receipts and Stage 4 served records.
 The generated solver and measurement jobs set Flux placement to `aarch64` (sparky or sparklina).
 `export-arm` jobs set placement to `x86_64`. They run as host processes with no GPU and no container,
-through `python3 -B -m tools.pact_host_stage`. That standard-library step checks the pinned Tessera producer
-tree before any process imports Tessera, then runs the stage with only the checkout and that tree on
+through `python3 -I -B <checkout>/tools/pact_host_stage.py`. That isolated standard-library step checks the
+pinned Tessera producer tree before any process imports Tessera, then runs the stage with only the checkout and that tree on
 `PYTHONPATH` and no bytecode writes.
 PrismaQuant #5489 tracks a kernel hazard on dl380g10 in the Rust solver and residency mapping.
 The restricted CLI and Python entry points require a Spark host. Container jobs bind the host hostname file read-only so a private UTS hostname can identify the allocation. Selection with shipcard closure and direct checkpoint weight attestation also require a Spark. Generated jobs invoke the image's `python3` interpreter.

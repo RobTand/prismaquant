@@ -630,23 +630,58 @@ def test_host_stage_checks_the_provisioned_producer_tree_before_tessera_loads(tm
     assert refused.value.code == 2 and "differs from its provisioned manifest" in capsys.readouterr().err
 
 
+def test_host_stage_ignores_inherited_python_paths_and_refuses_a_changed_tree(tmp_path, campaign_checkout):
+    from shutil import copyfile
+    from prismaquant import campaign_container_spec
+
+    root, checkout = Path(__file__).resolve().parents[1], tmp_path / "launcher"
+    for name in ("tools/pact_host_stage.py", "prismaquant/campaign_container_spec.py", "prismaquant/tessera_producer_tree.py",
+                 "prismaquant/digests.py", "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"):
+        (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+        copyfile(root / name, checkout / name)
+    spec = checkout / "prismaquant/campaign_container_spec.py"
+    pins = campaign_container_spec.TESSERA_PINS_ROOT
+    spec.write_text(spec.read_text().replace('TESSERA_PINS_ROOT = Path("/mnt/shared/tessera-pins")',
+                                             f"TESSERA_PINS_ROOT = Path({str(pins)!r})"))
+    hostile = tmp_path / "hostile"
+    for module in ("json", "runpy", "pathlib"):
+        write(hostile, f"{module}.py", b"raise RuntimeError('hostile import')\n")
+
+    def launch():
+        return subprocess.run([sys.executable, "-I", "-B", str(checkout / "tools/pact_host_stage.py"), "export-arm",
+                               str(tmp_path / "arm.json"), str(tmp_path / "out")], capture_output=True, text=True,
+                              env={"PATH": os.environ["PATH"], "PYTHONPATH": str(hostile), "HOME": str(tmp_path)})
+
+    passed = launch()  # the tree holds, so it runs the stage from the copied checkout, which has no stage module
+    assert passed.returncode != 0 and "hostile" not in passed.stderr and "prismaquant.pact_campaign" in passed.stderr
+    stale = next(pins.iterdir()) / "src/tessera/__pycache__/export.cpython-312.pyc"
+    stale.parent.mkdir()
+    stale.write_bytes(b"bytecode")
+    refused = launch()
+    assert refused.returncode != 0 and "hostile" not in refused.stderr
+    assert "differs from its provisioned manifest" in refused.stderr
+
+
 @pytest.mark.parametrize("marker", [False, True])
 def test_container_export_arm_keeps_its_read_only_mount_check(tmp_path, monkeypatch, put, marker):
     from prismaquant.pact_campaign_io import readonly_files
     from prismaquant.pact_campaign_offload import export_arm
+
+    # A marker alone or a launcher digest alone selects the container checks. A marker with read-only
+    # mounts and no launcher digest is still refused, also for a plan with no environment pins.
 
     fmt = "TESSERA_E4M3_K1_R1024"
     spec = cached_head_input(tmp_path, monkeypatch, arch="Glm5NextForConditionalGeneration", model_type="glm5_next",
                              image=GLM_IMAGE, formats=(fmt,), legacy=True)
     spec["assignment"] = put("assignment.json", {"lm_head": fmt})
     export_plan(spec, tmp_path, tmp_path)
-    # A marker alone or a launcher digest alone selects the container checks.
+    assert read_pin(tmp_path, spec["plan_inputs"]).get("environment") is None
     if marker:
         monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", (tmp_path / "assignment.json",))
     else:
         monkeypatch.setenv("PACT_IMAGE_DIGEST", GLM_IMAGE.rpartition("@")[2])
-    monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", readonly_files)
-    with pytest.raises(ValueError, match="read-only mount"):
+        monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", readonly_files)
+    with pytest.raises(ValueError, match="launcher image differs" if marker else "read-only mount"):
         export_arm(spec, tmp_path, tmp_path)
     assert not (tmp_path / "export_binding.json").exists()
 
@@ -4661,14 +4696,14 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     jobs(request, inputs, dest, dest)
     row, = campaign_json((dest / "jobs.json").read_bytes())
     assert (row["placement"], row["flux_submit_args"], row["gpus"]) == ("x86_64", ["--requires=x86_64"], 0)
-    assert row["argv"] == ["python3", "-B", "-m", "tools.pact_host_stage", "export-arm",
+    assert row["argv"] == ["python3", "-I", "-B", str(campaign_checkout[0] / "tools/pact_host_stage.py"), "export-arm",
                            str(dest / "export-arm-sample.json"), str(tmp_path / "jobs" / "export-arm-sample")]
     assert campaign_json((dest / "export-arm-sample.json").read_bytes())["body_source"] == str(body)
     with pytest.raises(ValueError, match="empty measurement job set"):
         jobs(request | dict(arms={}), inputs, tmp_path / "jobs-empty", tmp_path / "jobs-empty")
     assert not (tmp_path / "jobs-empty" / "jobs.json").exists()
     views = {}
-    for alias in ("copy", "extra", "symlink"):
+    for alias in ("copy", "extra", "symlink", "fifo"):
         view = views[alias] = tmp_path / f"view-{alias}"
         view.mkdir()
         for name in table:
@@ -4679,8 +4714,10 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
             (view / "config.json").unlink()
             if alias == "copy":
                 copyfile(body / "config.json", view / "config.json")
-            else:
+            elif alias == "symlink":
                 (view / "config.json").symlink_to(body / "config.json")
+            else:
+                os.mkfifo(view / "config.json")  # an open would block: the check must come before any read
         with pytest.raises(ValueError, match="not the body-view"):
             jobs(request | dict(measurement=request["measurement"] | {"body_source": str(view)}), inputs,
                  tmp_path / f"jobs-{alias}", tmp_path / f"jobs-{alias}")

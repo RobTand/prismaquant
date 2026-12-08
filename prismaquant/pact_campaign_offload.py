@@ -333,6 +333,9 @@ def export_arm(spec, base, output):
 
     plan = read_pin(base,spec["plan_inputs"])
     container = container_stage()
+    # A container always names its launcher image, even for a plan with no environment pins.
+    digest = os.environ.get("PACT_IMAGE_DIGEST")
+    require(not container or digest and spec["image"].endswith("@" + digest), "launcher image differs from campaign")
     measured_environment(plan, spec, "serving", launcher=container)
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
@@ -350,6 +353,9 @@ def export_arm(spec, base, output):
     hessian = pin(base,spec["hessian_reference"])
     require(hessian.sha256 == table["hessian_reference"]["sha256"] == file_sha256hex(hessian.path), "different fit capture")
     source = Path(spec["body_source"] if plan["shared_files"] else plan["model"])
+    host_view = plan["shared_files"] and not container
+    if host_view:
+        require_body_view(spec, base)  # before any read: a FIFO or symlink is refused, not opened
     source_config = source_model_config(plan, source=source)
     plan_path = output / ("body-plan.json" if plan["shared_files"] else "plan.json")
     checkpoint = output / "checkpoint"
@@ -359,8 +365,8 @@ def export_arm(spec, base, output):
     snapshot = SourceSnapshot(source, SourceDigestCache.fingerprint)
     loader_inventory(source, snapshot=snapshot, readonly=container)
     source_id = source_identity(source,digest_cache=source_cache,snapshot=snapshot)
-    if plan["shared_files"] and not container:
-        require_body_view(spec, base)
+    if host_view:
+        require_body_view(spec, base)  # and again for the inodes the snapshot now watches
     if plan["shared_files"]:
         passthrough = bind_body(spec, base, plan, source_id)["passthrough"]
     else:
