@@ -458,6 +458,47 @@ def test_resident_compiled_forward_refuses_explicit_decode_once_even_without_inv
         load(tmp_path, document)
 
 
+@pytest.mark.parametrize("decode_once", ["unset", "0"])
+def test_two_term_dense_e4m3_excludes_decoded_copy(tmp_path, document, decode_once):
+    document["scope"]["tessera_e4m3_decode_once"] = decode_once
+    document["scope"]["operators"]["qk"]["activation_contract"] = "e4m3_per_row_unfloored_t2"
+    with pytest.raises(ValueError, match="decoded tensor outside dense resident E4M3 scope"):
+        load(tmp_path, document)
+    document["resident_inventory"].clear()
+    receipt = load(tmp_path, document)
+    assert receipt.resident_bytes_by_rank(phase="prefill", selected=[("qk", "layer.0.qk")], decoded_only=True) == (0,)
+
+
+@pytest.mark.parametrize("mode", ["resident", "streamed"])
+def test_two_term_dense_e4m3_refuses_explicit_decode_once(tmp_path, document, mode):
+    document["scope"]["tessera_serve_mode"] = mode
+    document["scope"]["tessera_e4m3_decode_once"] = "1"
+    document["scope"]["operators"]["qk"]["activation_contract"] = "e4m3_per_row_unfloored_t2"
+    document["resident_inventory"].clear()
+    with pytest.raises(ValueError, match="tessera_e4m3_decode_once=1 is unsupported for two-term dense E4M3"):
+        load(tmp_path, document)
+
+
+def test_mixed_one_term_and_two_term_dense_e4m3_scope_prices_only_one_term_decoded_copy(tmp_path, document):
+    document["scope"]["tessera_e4m3_decode_once"] = "unset"
+    document["scope"]["operators"]["qk_t2"] = dict(
+        document["scope"]["operators"]["qk"],
+        modules=["layer.2.qk"],
+        activation_contract="e4m3_per_row_unfloored_t2",
+    )
+    receipt = load(tmp_path, document)
+    assert receipt.resident_bytes_by_rank(
+        phase="prefill", selected=[("qk", "layer.0.qk"), ("qk_t2", "layer.2.qk")], decoded_only=True
+    ) == (27,)
+    document["resident_inventory"].append(
+        dict(rank=0, backing="layer.2.qk/decoded.weight",
+             owners=[dict(operator="qk_t2", module="layer.2.qk", tensor="decoded.weight")],
+             byte_count=15, evidence="trials")
+    )
+    with pytest.raises(ValueError, match="decoded tensor outside dense resident E4M3 scope"):
+        load(tmp_path, document)
+
+
 @pytest.mark.parametrize("value", [True, False, "yes"])
 def test_decode_once_refuses_invalid_wire_values(tmp_path, document, value):
     document["scope"]["tessera_e4m3_decode_once"] = value
