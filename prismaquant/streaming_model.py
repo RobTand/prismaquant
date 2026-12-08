@@ -480,15 +480,17 @@ class _ResidentSourceDemand(NamedTuple):
             cpu_transient += ahead_cpu
             device_transient += ahead_device
         if device.type == "cpu":
-            reserve_allocation(resource_check, label,
-                               cpu_bytes=remaining + device_transient)
-        else:
-            reserve_allocation(resource_check, label,
-                               cpu_bytes=cpu_transient,
-                               device_bytes=remaining + device_transient)
+            return reserve_allocation(resource_check, label,
+                                      cpu_bytes=remaining + device_transient)
+        return reserve_allocation(resource_check, label,
+                                  cpu_bytes=cpu_transient,
+                                  device_bytes=remaining + device_transient)
 
-    def admit_payload(self, resource_check, device, num_layers, label):
-        """Admit the worst single-window peak before head or layer materialization."""
+    def admit_payload(self, resource_check, device, num_layers, label, resident=None):
+        """Admit the worst single-window peak before head or layer materialization.
+
+        ``resident`` is how many decoder layers are installed at once; None is all.
+        """
         if not num_layers:
             self.admit(resource_check, device, self.final_bytes["head"], label, windows=("head",))
             return
@@ -496,7 +498,7 @@ class _ResidentSourceDemand(NamedTuple):
         head_cpu, head_dev = self._window_transients(("head",))
         layer_cpu, layer_dev = self._window_transients(layers)
         head_total = self.final_bytes["head"]
-        all_total = sum(self.final_bytes.values())
+        all_total = head_total + sum(sorted((self.final_bytes[layer] for layer in layers), reverse=True)[:resident])
         if head_cpu > layer_cpu or head_total + head_dev > all_total + layer_dev:
             self.admit(resource_check, device, head_total, label, windows=("head",))
         self.admit(resource_check, device, all_total, label, windows=layers)
@@ -1686,7 +1688,7 @@ def _build_streaming_context(model_path: str, *,
                              planned_source_window_bytes: int | None = None,
                              source_scope: str | None = None,
                              resident_resource_check=None, replica_binding=None,
-                             observe_source_read=nullcontext,
+                             observe_source_read=nullcontext, resident_layers=None,
                              ) -> StreamingContext:
     """One-time setup: AutoConfig + empty skeleton, then manually
     materialize only the always-resident head pieces. Decoder layers
@@ -1863,7 +1865,7 @@ def _build_streaming_context(model_path: str, *,
             fp8_scale_inv_map=fp8_scale_inv_map or {},
             pack_experts=expert_packer, merge_concat=concat_merger)
         resident_demand.admit_payload(resident_resource_check, device, num_layers,
-                                      "resident_source:before_payload")
+                                      "resident_source:before_payload", resident=resident_layers)
     if source_snapshot_only and (fp8_scale_inv_map or fp4_source):
         raise RuntimeError('selected tensor snapshots require unscaled floating source weights')
     if fp8_scale_inv_map:
@@ -2078,6 +2080,58 @@ def _build_streaming_context(model_path: str, *,
         raise
 
 
+@contextmanager
+def _source_context(model_path, *, device, dtype, offload_folder, resource_check, attn_implementation,
+                    source_authentication, replica_binding, lookahead, resident_layers=None):
+    """Build the source context with its head resident and its initialization audit begun.
+
+    The context shuts down on exit. On a failure its installed state is released.
+    """
+    if resource_check is None:
+        raise ValueError("resident source loading requires a memory guard")
+    device = torch.device(device)
+    context = None
+    heads = []
+    failure = None
+    try:
+        context = _build_streaming_context(
+            model_path, device=device, dtype=dtype, offload_folder=offload_folder,
+            cache_headroom_gb=0, layers_per_shard=1, max_cache_slots=1 + lookahead, prefetch_workers=lookahead,
+            prefetch_min_available_gb=0, attn_implementation=attn_implementation,
+            resident_resource_check=resource_check, source_authentication=source_authentication,
+            replica_binding=replica_binding, resident_layers=resident_layers)
+        demand = context._resident_source_demand
+        model = context.model
+        heads = _head_prefixes(model, _resolve_base_prefix(model, context.base_model))
+        for name, value in [*model.named_parameters(remove_duplicate=False),
+                            *model.named_buffers(remove_duplicate=False)]:
+            if (any(name.startswith(prefix) for prefix in heads)
+                    and value.is_floating_point()):
+                value.data = value.to(dtype=demand.tensor_dtypes[name])
+        value = None
+        context.begin_source_initialization_audit()
+        yield context, demand
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        if context is not None:
+            try:
+                context.shutdown()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+                    raise
+                failure.add_note(f"resident source shutdown failed: {error!r}")
+            finally:
+                if failure is not None:
+                    try:
+                        context.layer_cache.clear()
+                        _unload(context.model, [*heads, context.layers_prefix])
+                    except Exception as error:
+                        failure.add_note(f"resident source release failed: {error!r}")
+
+
 def load_resident_source_model(model_path: str, *, device: torch.device,
                                dtype: torch.dtype, offload_folder: str,
                                resource_check, attn_implementation: str | None = None,
@@ -2089,31 +2143,14 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
     Source decoding keeps its declared-grid BF16 arithmetic, then installed
     tensors take the requested dtype and the model's strict dtype plan.
     """
-    if resource_check is None:
-        raise ValueError("resident source loading requires a memory guard")
-    device = torch.device(device)
-    context = None
-    heads = []
-    failure = None
     lookahead = 1 + (prefetch_headroom is not None)
-    try:
-        context = _build_streaming_context(
-            model_path, device=device, dtype=dtype, offload_folder=offload_folder,
-            cache_headroom_gb=0, layers_per_shard=1, max_cache_slots=1 + lookahead, prefetch_workers=lookahead,
-            prefetch_min_available_gb=0, attn_implementation=attn_implementation,
-            resident_resource_check=resource_check, source_authentication=source_authentication,
-            replica_binding=replica_binding)
-        demand = context._resident_source_demand
+    with _source_context(model_path, device=device, dtype=dtype, offload_folder=offload_folder,
+                         resource_check=resource_check, attn_implementation=attn_implementation,
+                         source_authentication=source_authentication, replica_binding=replica_binding,
+                         lookahead=lookahead) as (context, demand):
+        device = torch.device(device)
         model = context.model
-        heads = _head_prefixes(model, _resolve_base_prefix(model, context.base_model))
-        for name, value in [*model.named_parameters(remove_duplicate=False),
-                            *model.named_buffers(remove_duplicate=False)]:
-            if (any(name.startswith(prefix) for prefix in heads)
-                    and value.is_floating_point()):
-                value.data = value.to(dtype=demand.tensor_dtypes[name])
-        value = None
         remaining = sum(demand.final_bytes.values()) - demand.final_bytes["head"]
-        context.begin_source_initialization_audit()
         prefetched = None
         for position, layer in enumerate(context.source_layers):
             if layer != prefetched:
@@ -2136,23 +2173,71 @@ def load_resident_source_model(model_path: str, *, device: torch.device,
         model._prismaquant_resident_source_initialization = context.source_initialization_contract()
         resource_check("resident_source:complete")
         model.requires_grad_(requires_grad)
-    except BaseException as error:
-        failure = error
-        raise
-    finally:
-        if context is not None:
-            try:
-                context.shutdown()
-            except BaseException as error:
-                if failure is None:
-                    failure = error
-                    raise
-                failure.add_note(f"resident source shutdown failed: {error!r}")
-            finally:
-                if failure is not None:
-                    try:
-                        context.layer_cache.clear()
-                        _unload(context.model, [*heads, context.layers_prefix])
-                    except Exception as error:
-                        failure.add_note(f"resident source release failed: {error!r}")
     return model
+
+
+@contextmanager
+def streamed_source_model(model_path: str, *, device: torch.device, dtype: torch.dtype, offload_folder: str,
+                          resource_check, resource_probe, attn_implementation: str | None = None,
+                          source_authentication=None, replica_binding=None):
+    """The source model with its head resident and one decoder layer installed at a time.
+
+    Yields ``(model, install, release, attest, window, inflight)``. The guard admits the
+    head and two layers, never the whole body. ``install(layer, ahead)`` admits
+    and installs ``layer`` through the source cache, then admits and prefetches
+    ``ahead`` (or nothing): the caller names the next layer, so no other read is
+    speculative. A prefetch only overlaps a read, so it never ends the run: when
+    ``resource_probe()`` (a check that commits nothing) has no room for it beside
+    ``layer``, the log says so and ``ahead`` loads at its own install. ``release(layer)`` unloads it. ``window`` is the ``(device, host)``
+    bytes of two layers and their largest decode transients: a caller that admits
+    work before a layer is installed adds them. ``attest()`` refuses when a source
+    file changed since the model opened, and returns the initialization contract
+    once a walk has installed every layer. ``inflight()`` is the device bytes of a
+    prefetch not yet delivered: the guard's reading does not hold them yet.
+    """
+    from .file_identity import file_stat_signature
+
+    with _source_context(model_path, device=device, dtype=dtype, offload_folder=offload_folder,
+                         resource_check=resource_check, attn_implementation=attn_implementation,
+                         source_authentication=source_authentication, replica_binding=replica_binding,
+                         lookahead=1, resident_layers=2) as (context, demand):
+        def admit(layer, label, check=resource_check):
+            return demand.admit(check, torch.device(device), demand.final_bytes[str(layer)], label,
+                                windows=(str(layer),))
+
+        ahead_of = []
+
+        def inflight():
+            with context._inflight_lock:
+                future = context._inflight.get(ahead_of[0]) if ahead_of else None
+            return demand.final_bytes[str(ahead_of[0])] if future is not None and not future.done() else 0
+
+        def install(layer, ahead=None):
+            admit(layer, f"streamed_source:before_layer:{layer}")
+            context.schedule_prefetch(layer)
+            context.install(layer, require_prefetched=True, prefetch_following=False,
+                            resident_tensor_dtypes=demand.tensor_dtypes)
+            label = f"streamed_source:ahead_of_layer:{layer}"
+            if ahead is not None and not admit(ahead, label, resource_probe()):
+                print(f"[streaming] no room to prefetch layer {ahead} beside layer {layer}: it loads at its install",
+                      flush=True)
+                ahead = None
+            ahead_of[:] = [ahead] if ahead is not None else []
+            if ahead is not None:
+                admit(ahead, label)
+                context.schedule_prefetch(ahead)
+
+        files = sorted({*context.weight_shard.values(), *context.row_files})
+        signatures = {path: file_stat_signature(os.stat(path)) for path in files}
+
+        def attest():
+            changed = [path for path, signature in signatures.items() if file_stat_signature(os.stat(path)) != signature]
+            if changed:
+                raise RuntimeError(f"teacher source files changed between sweeps: {changed[:3]}")
+            return context.source_initialization_contract()
+
+        layers = tuple(map(str, context.source_layers))
+        cpu, device_bytes = demand._window_transients(layers)
+        window = sum(sorted((demand.final_bytes[layer] for layer in layers), reverse=True)[:2]) + device_bytes, cpu
+        context.model.requires_grad_(False)
+        yield context.model, install, context.unload, attest, window, inflight

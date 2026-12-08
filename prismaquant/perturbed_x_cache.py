@@ -366,23 +366,27 @@ class ExactCotangentScratch:
     CLOSE_READER_WAIT_S = 60.0
 
     @staticmethod
-    def _require_local_disk(root):
+    def _require_scratch_root(root, rdma=False):
+        """A local disk; with ``rdma``, only an NFS mount over RDMA."""
         root = Path(root)
         if not root.is_absolute() or not root.is_dir() or root.is_symlink():
             raise ValueError("cotangent scratch requires an existing absolute local directory")
         resolved = root.resolve(strict=True)
-        matches = []
-        for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        matches = [(0, '', '')]
+        for line in _mountinfo().splitlines():
             left, right = line.split(' - ', 1)
-            fields = left.split()
+            fields, (fstype, _source, options) = left.split(), right.split()[:3]
             mount = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), fields[4]))
             if resolved == mount or mount in resolved.parents:
-                matches.append((len(mount.parts), right.split()[0]))
-        if not matches or max(matches)[1] not in {'ext4', 'xfs', 'btrfs', 'zfs'}:
-            raise ValueError("cotangent scratch requires local disk (NFS/tmpfs/overlay refused)")
-        return resolved
+                matches.append((len(mount.parts), fstype, options))
+        _, fstype, options = max(matches)
+        if (fstype in {'nfs', 'nfs4'} and 'proto=rdma' in options.split(',') if rdma
+                else fstype in {'ext4', 'xfs', 'btrfs', 'zfs'}):
+            return resolved
+        raise ValueError("cotangent scratch requires local disk, or for a tier declared rdma an NFS mount over "
+                         "RDMA (other NFS, tmpfs and overlay refused)")
 
-    def __init__(self, records, *, directory, max_bytes, max_tensor_bytes=None):
+    def __init__(self, records, *, directory, max_bytes, max_tensor_bytes=None, rdma=False):
         import tempfile
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("cotangent scratch requires a positive byte ceiling")
@@ -395,6 +399,8 @@ class ExactCotangentScratch:
         self._written = set()
         self._sealed = set()
         self._bounce_lock = threading.Lock()
+        # Serializes leaving O_DIRECT; each call reads ``_direct`` once and keeps that snapshot.
+        self._mode_lock = threading.Lock()
         self._readers = threading.Condition()
         self._reading = 0
         self.tensor_bytes = 0
@@ -422,7 +428,7 @@ class ExactCotangentScratch:
             self.max_slot_bytes = max(self.max_slot_bytes, size)
         if not self._slots or self.tensor_bytes > max_bytes:
             raise RuntimeError("cotangent scratch exceeds its sealed disk byte ceiling")
-        root = self._require_local_disk(directory)
+        root = self._require_scratch_root(directory, rdma)
         self._file = tempfile.TemporaryFile(prefix='pq-cotangent-', dir=root)
         self._direct = None
         self._bounce = None
@@ -439,35 +445,49 @@ class ExactCotangentScratch:
         """Switch the file to ``O_DIRECT`` when every slot is on its grid.
 
         Returns ``(memory, offset)`` alignment, or ``None`` to keep the
-        buffered path: a file system without direct I/O, or a slot size
-        that is not a whole number of its offset blocks.
+        buffered path: a file system without direct I/O, one that refuses
+        ``O_DIRECT`` (``EINVAL``), or a slot size that is not a whole number
+        of its offset blocks.
         """
         import fcntl
         fd = self._file.fileno()
         try:
             memory, offset = _direct_io_alignment(fd)
+            if any(size % offset for _start, size, _shape, _dtype in self._slots.values()):
+                return None
+            fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_DIRECT)
         except (OSError, RuntimeError):
             return None
-        if any(size % offset for _start, size, _shape, _dtype in self._slots.values()):
-            return None
-        fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_DIRECT)
         return memory, offset
+
+    def _buffered(self, error):
+        """Leave ``O_DIRECT`` when the file system refuses an aligned call (``EINVAL``)."""
+        import errno
+        import fcntl
+        if error.errno != errno.EINVAL:
+            raise error
+        with self._mode_lock:
+            if self._direct is not None:
+                fd = self._file.fileno()
+                fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~os.O_DIRECT)
+                self._direct = None
 
     def _drop_pages(self, fd=None):
         os.posix_fadvise(self._file.fileno() if fd is None else fd, 0, 0,
                          os.POSIX_FADV_DONTNEED)
 
-    def _on_grid(self, tensor):
-        return self._direct is None or tensor.data_ptr() % self._direct[0] == 0
+    def _on_grid(self, tensor, direct=None):
+        direct = self._direct if direct is None else direct
+        return direct is None or tensor.data_ptr() % direct[0] == 0
 
-    def _device_buffer(self, tensor, size):
+    def _device_buffer(self, tensor, size, direct):
         """A view the device may fill or drain: the tensor's own bytes when
         its address is on the memory grid, else the reused bounce buffer.
 
         The caller holds ``_bounce_lock`` whenever the tensor is off the
         grid: the bounce buffer is one buffer for every thread."""
         import mmap
-        if tensor.data_ptr() % self._direct[0] == 0:
+        if tensor.data_ptr() % direct[0] == 0:
             return memoryview(tensor.view(torch.uint8).reshape(-1).numpy()), False
         if self._bounce is None:
             # Page-aligned, which is on any memory grid a device reports.
@@ -483,8 +503,8 @@ class ExactCotangentScratch:
         import mmap
 
         _offset, size, shape, dtype = self._slots[key]
-        block = mmap.PAGESIZE if self._direct is None else max(
-            int(self._direct[0]), 1)
+        direct = self._direct
+        block = mmap.PAGESIZE if direct is None else max(int(direct[0]), 1)
         return _aligned_buffer(size, block, False).view(dtype).view(shape)
 
     def seal(self, keys):
@@ -501,13 +521,13 @@ class ExactCotangentScratch:
                 f"cotangent scratch cannot seal a slot it does not hold: {missing[0]!r}")
         self._sealed.update(keys)
 
-    def _direct_io(self, call, view, offset, size, what, fd):
+    def _direct_io(self, call, view, offset, size, what, fd, direct):
         done = 0
         while done < size:
-            moved = call(fd, [view[done:]], offset + done)
-            if moved <= 0 or moved % self._direct[1]:
-                # A resumed direct call would start off the grid.
-                raise RuntimeError(f"cotangent scratch short direct {what}")
+            with view[done:] as rest:  # released on a raise too: a traceback must not pin the bounce buffer
+                moved = call(fd, [rest], offset + done)
+            if moved <= 0 or moved % direct[1]:
+                raise RuntimeError(f"cotangent scratch short direct {what}")  # a resumed call starts off the grid
             done += moved
 
     def __len__(self):
@@ -557,25 +577,29 @@ class ExactCotangentScratch:
         if (out.device.type != 'cpu' or out.dtype != dtype
                 or tuple(out.shape) != shape or not out.is_contiguous()):
             raise ValueError("cotangent scratch read target differs from its slot")
-        if self._direct is not None:
-            on_grid = self._on_grid(out)
+        direct = self._direct
+        if direct is not None:
+            on_grid = self._on_grid(out, direct)
             if not on_grid and not bounce:
                 raise RuntimeError(
                     "cotangent scratch read target is off the direct-I/O grid and "
                     "the caller refused the shared bounce buffer")
-            with (nullcontext() if on_grid else self._bounce_lock):
-                view, bounced = self._device_buffer(out, size)
-                try:
-                    self._direct_io(os.preadv, view, offset, size, "read", fd)
-                    if bounced:
-                        target = memoryview(out.view(torch.uint8).reshape(-1).numpy())
-                        try:
-                            target[:] = view
-                        finally:
-                            target.release()
-                finally:
-                    view.release()
-            return out
+            try:
+                with (nullcontext() if on_grid else self._bounce_lock):
+                    view, bounced = self._device_buffer(out, size, direct)
+                    try:
+                        self._direct_io(os.preadv, view, offset, size, "read", fd, direct)
+                        if bounced:
+                            target = memoryview(out.view(torch.uint8).reshape(-1).numpy())
+                            try:
+                                target[:] = view
+                            finally:
+                                target.release()
+                    finally:
+                        view.release()
+                return out
+            except OSError as error:
+                self._buffered(error)
         view = memoryview(out.view(torch.uint8).reshape(-1).numpy())
         try:
             done = 0
@@ -603,22 +627,26 @@ class ExactCotangentScratch:
         self._written.discard(key)
         # At most one slot-sized compaction, as in the exact-entry writer.
         compact = tensor.detach().contiguous()
-        if self._direct is not None:
-            with (nullcontext() if self._on_grid(compact) else self._bounce_lock):
-                view, bounced = self._device_buffer(compact, size)
-                try:
-                    if bounced:
-                        source = memoryview(compact.view(torch.uint8).reshape(-1).numpy())
-                        try:
-                            view[:] = source
-                        finally:
-                            source.release()
-                    self._direct_io(os.pwritev, view, offset, size, "write",
-                                    self._file.fileno())
-                    self._written.add(key)
-                finally:
-                    view.release()
-            return
+        direct = self._direct
+        if direct is not None:
+            try:
+                with (nullcontext() if self._on_grid(compact, direct) else self._bounce_lock):
+                    view, bounced = self._device_buffer(compact, size, direct)
+                    try:
+                        if bounced:
+                            source = memoryview(compact.view(torch.uint8).reshape(-1).numpy())
+                            try:
+                                view[:] = source
+                            finally:
+                                source.release()
+                        self._direct_io(os.pwritev, view, offset, size, "write",
+                                        self._file.fileno(), direct)
+                        self._written.add(key)
+                    finally:
+                        view.release()
+                return
+            except OSError as error:
+                self._buffered(error)
         view = memoryview(compact.view(torch.uint8).reshape(-1).numpy())
         try:
             done = 0
@@ -899,6 +927,10 @@ def _direct_io_block(fd):
     if block & (block - 1):
         raise RuntimeError(f"Stage B spill direct-I/O alignment {block} is not a power of two")
     return block
+
+
+def _mountinfo():
+    return Path('/proc/self/mountinfo').read_text()
 
 
 def _direct_io_alignment(fd):

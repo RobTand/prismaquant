@@ -222,7 +222,8 @@ def coherent_glm_campaign(tmp_path):
     return probe, census, harvest, expert
 
 
-def producer_source(tmp_path, *, native=True, tied=False, omit_projection=False):
+def producer_source(tmp_path, *, native=True, tied=False, omit_projection=False, **overrides):
+    """``overrides`` set text-config fields, such as the layer count and types."""
     from prismaquant.model_runtime import initialize_model_runtime
     from test_mtp_module_arch import _minimal_moe_text_config
 
@@ -230,6 +231,8 @@ def producer_source(tmp_path, *, native=True, tied=False, omit_projection=False)
     from transformers import AutoModelForCausalLM
 
     config = _minimal_moe_text_config()
+    for key, value in overrides.items():
+        setattr(config, key, value)
     config.architectures = ["Qwen3_5MoeForCausalLM"]
     config.tie_word_embeddings = tied
     template = AutoModelForCausalLM.from_config(config, torch_dtype=torch.bfloat16)
