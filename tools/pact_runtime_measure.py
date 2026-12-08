@@ -213,8 +213,10 @@ def measure_arm(stage, spec, base, output):
         quantization = config.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),
                 "export changed the source configuration")
-        modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"])
-        validate_serving_targets(quantization, manifest["modules"], architectures=config.get("architectures"))
+        modules, assignment = deployed(plan, topo, manifest, config=config, files=binding["files"], contract=contract)
+        validate_serving_targets(
+            quantization, manifest["modules"], architectures=config.get("architectures"), contract=contract,
+        )
         if stage == "stage2":
             from prismaquant.pact_campaign_jobs import stage2_placement
 
