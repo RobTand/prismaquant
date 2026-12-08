@@ -224,6 +224,11 @@ def jobs(spec, base, output, published):
     root = Path(spec["work_dir"])
     require(root.is_absolute(), "work_dir must be absolute")
     bundled = stage in ("stage1", "wire-shard") and "layers_per_shard" in spec
+    # Stage 1 plane tiers of the executing hosts: launch inputs, never payload, so no shard digest changes.
+    tiers = spec.get("scratch_tiers")
+    require(tiers is None or stage == "stage1" and isinstance(tiers, list) and tiers
+            and all(isinstance(tier, dict) and Path(str(tier.get("path"))).is_absolute() for tier in tiers),
+            "invalid scratch_tiers")
     prefix = "wire" if stage == "wire-shard" else "b2"
     if bundled:
         layer_width = spec["layers_per_shard"]
@@ -331,6 +336,8 @@ def jobs(spec, base, output, published):
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
+        for tier in tiers or ():
+            mount(tier["path"], tier["path"], readonly=False)
         writable = {results}
         if "source_digest_cache" in payload:
             writable.add(Path(payload["source_digest_cache"]))
@@ -363,9 +370,9 @@ def jobs(spec, base, output, published):
             require(tessera_mount["target"] not in mounts, "campaign data overlaps the Tessera mount")
             mounts[tessera_mount["target"]] = tessera_mount
         launch = dict(pact_stage=stage, container=dict(image=image, mounts=list(mounts.values())), checkout_mount=checkout,
-                      env=pact_container_environment(stage, image))
+                      env=pact_container_environment(stage, image, tiers and codec.text(tiers)))
         launch_arg = codec.text(launch)
-        if shards is not None:
+        if shards is not None or tiers:
             validate_container(launch)
             validate_pact_mounts(launch, stage, launch["container"]["mounts"], Path(checkout["source"]))
             # Linux allows 32 pages per argument, including the terminator. Use 4 KiB pages.

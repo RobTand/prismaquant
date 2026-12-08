@@ -27,7 +27,8 @@ from prismaquant.pact_campaign_jobs import jobs
 from prismaquant.pact_campaign_offload import arm_view, bind_export, body_source, body_view
 from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan, shared_files
 from prismaquant.pact_campaign_prices import assemble_prices, cost_table
-from prismaquant.pact_campaign_probe import measure_b2, source_activation_scales
+from prismaquant.pact_campaign_probe import source_activation_scales
+from tests.full_model_b2 import full_model_windows, measure_full_model
 from prismaquant.pact_campaign_select import select, verify_workload_dispatch
 from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
 from tests.pact_v2_fixtures import BF16_LAUNCH, QKVZ, QKVZ_UNITS, QWEN4_ARCH, QWEN4_CODE, QWEN4_IMAGE
@@ -328,7 +329,7 @@ def test_frozen_independent_projection_b2_and_missing_cotangent():
     fit = torch.tensor([[0, 1], [1, 2]])
     renders = {("ple", fmt): torch.zeros(3, 3)}
     disconnect = False
-    values, seen = measure_b2(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
+    values, seen = measure_full_model(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
     expected = 0.
     for i, ids in enumerate(fit):
         rows = model.emb(ids).unsqueeze(0)
@@ -342,7 +343,7 @@ def test_frozen_independent_projection_b2_and_missing_cotangent():
     assert seen == {"ple": 2}
     disconnect = True
     with pytest.raises(ValueError, match="no gradient"):
-        measure_b2(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
+        measure_full_model(model, fit, {"ple": model.ple}, None, None, renders, (fmt,), {}, 2, 5774)
 
 
 @pytest.fixture
@@ -2050,13 +2051,13 @@ def test_zero_cotangent_and_exact_render_have_different_evidence():
     fmt = "TESSERA_BF16_K1_R1024"
     args = (model, torch.tensor([[0,1],[2,1]]), {"ple":model.proj}, None, None,
             {("ple",fmt):model.proj.weight}, [fmt], {}, 2, 5774)
-    assert measure_b2(*args)[0] == {("ple",fmt):0.}
-    assert measure_b2(*args[:7], {"ple":0.125}, *args[8:])[0] == {("ple",fmt):0.}
+    assert measure_full_model(*args)[0] == {("ple",fmt):0.}
+    assert measure_full_model(*args[:7], {"ple":0.125}, *args[8:])[0] == {("ple",fmt):0.}
     with pytest.raises(ValueError, match="dense owner marked unrouted"):
-        measure_b2(*args, unrouted=frozenset({"ple"}))
+        measure_full_model(*args, unrouted=frozenset({"ple"}))
     model.factor = 0.
     with pytest.raises(ValueError, match="nonzero cotangent"):
-        measure_b2(*args)
+        measure_full_model(*args)
 
 
 def test_serving_refuses_writable_shared_shard(tmp_path):
@@ -2122,11 +2123,11 @@ def test_packed_cotangent_is_checked_after_splitting():
     args = (model, torch.tensor([[0,1]]), {}, (model.experts, {"gate_up":{0:("gate","up")}}),
             lambda _: (ids,weights), {(n,fmt):torch.eye(3) for n in ("gate","up")}, [fmt], {}, 2, 5774)
     with pytest.raises(ValueError, match="nonzero cotangent.*up"):
-        measure_b2(*args)
+        measure_full_model(*args)
     with pytest.raises(ValueError, match="trace-unrouted owner received a gradient"):
-        measure_b2(*args, unrouted=frozenset({"up"}))
+        measure_full_model(*args, unrouted=frozenset({"up"}))
     with pytest.raises(ValueError, match="received no gradient"):
-        measure_b2(*args[:5], args[5] | {("absent", fmt):torch.eye(3)}, *args[6:])
+        measure_full_model(*args[:5], args[5] | {("absent", fmt):torch.eye(3)}, *args[6:])
 
 
 def test_selector_reopening_comparison_row_refuses_before_publication(tmp_path):
@@ -2627,7 +2628,6 @@ def test_readonly_inventory_precedes_first_header_read(tmp_path):
 
 
 def test_native_loader_scopes_unplanned_replica_on_failure(tmp_path, monkeypatch):
-    monkeypatch.setattr("prismaquant.pact_campaign_probe.require_spark_host", lambda: None)
     import prismaquant.pact_campaign_wire as producer
     from prismaquant import memory_management, streaming_model
     from prismaquant.pact_campaign_probe import native_teacher
@@ -2646,7 +2646,7 @@ def test_native_loader_scopes_unplanned_replica_on_failure(tmp_path, monkeypatch
                         lambda dev, *a, **kw: real_guard(dev, *a, cgroup_root=cgroup, membership=membership, **kw))
     monkeypatch.setenv("PRISMAQUANT_NGRAM_DIR", "/unplanned-replica")
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
-    monkeypatch.setattr(producer, "campaign_source", lambda *args, receipt: {"files":{}})
+    monkeypatch.setattr(producer, "campaign_source", lambda *args, **_: {"files":{}})
     class LoadStopped(Exception):
         pass
     def observe(*args, **kwargs):
@@ -2704,7 +2704,7 @@ def test_mixed_b2_uses_only_the_static_candidate_maximum():
     static = "TESSERA_E2M1_K2_R896"
 
     def prices(formats, maxima, structures=None):
-        return measure_b2(model, torch.tensor([[0, 1], [2, 3]]), {"proj": model.proj}, None, None,
+        return measure_full_model(model, torch.tensor([[0, 1], [2, 3]]), {"proj": model.proj}, None, None,
                           {("proj", fmt): model.proj.weight for fmt in formats}, formats, maxima, 2, 5774,
                           structures=structures)[0]
 
@@ -2760,7 +2760,7 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
     calls = Mock(wraps=qdq)
     monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", calls)
     args = (teacher, torch.arange(4).reshape(1, 4), {"p": proj}, None, None, renders, formats, maxima, 1, 21)
-    assert measure_b2(*args)[0] == reference
+    assert measure_full_model(*args)[0] == reference
     calls.reset_mock()
     monkeypatch.setattr(probe, "STAGE1_TILE_ELEMENTS", 48)
     matmuls = []
@@ -2770,53 +2770,14 @@ def test_b2_row_tiles_share_activation_matmuls(monkeypatch):
                 matmuls.append(args[0].shape[0])
             return func(*args, **(kwargs or {}))
     with Matmuls():
-        values, counts = measure_b2(*args)
+        values, counts = measure_full_model(*args)
     assert values == pytest.approx(reference, rel=1e-5) and counts == {"p": 1}
     assert [call.args[1].name for call in calls.call_args_list] == [formats[i] for i in (1, 3, 4)]
     assert Counter(matmuls) == {3: 12, 2: 4}  # One W and three distinct A products per tile.
 
 
-@pytest.mark.parametrize("head_is_logits", [False, True])
-def test_b2_replays_exact_output_head_draws_from_one_logit_row(tmp_path, head_is_logits):
-    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay, _b2_windows, _window_layout
-
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(5919)
-        head = torch.nn.Linear(3, 5, bias=False).requires_grad_(False)
-    ids = torch.tensor([[0, 1], [2, 0]])
-    def teacher(input_ids, **_):
-        logits = head(torch.nn.functional.one_hot(input_ids, 3).float())
-        return SimpleNamespace(logits=logits if head_is_logits else logits * 2)
-
-    args = (teacher, ids, {"head": head}, [], 4, 7000)
-    expected = list(_b2_windows(*args))
-    guard = SimpleNamespace(check=lambda *a, **kw: True)
-    with _B2Replay({"head": head.weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0)]) as replay:
-        stored = 0
-        for window in _b2_windows(*args, defer_logits=True):
-            stored += sum(t.nbytes for t in _window_layout(window)[1])
-            replay.write(window)
-        assert stored == ids.numel() * (3 + (5 if head_is_logits else 4 * 5)) * 4
-        for [(names, x, _, g)], [(_, original_x, _, original_g)] in zip(replay, expected, strict=True):
-            assert names == ("head",) and torch.equal(x, original_x) and torch.equal(g, original_g)
-
-
-def test_b2_replay_owns_its_logit_seed(monkeypatch):
-    from prismaquant.pact_campaign_probe import _b2_pullbacks
-
-    # The identity pullback has no kernels. Its native result aliases the seed.
-    monkeypatch.setattr(torch.cuda, "CUDAGraph", Mock)
-    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
-    logits = torch.tensor([2., 3.], requires_grad=True)
-    expected = torch.tensor([[1., -1.], [3., 2.], [-2., 4.]])
-    seeds = (row.clone() for row in expected)
-    observed = [g for g, in _b2_pullbacks(logits, [logits], seeds, 3, object(), ["head"])]
-    assert torch.equal(torch.stack(observed), expected)
-
-
 def test_b2_logit_cotangents_equal_autograd_of_each_probe_scalar():
     from prismaquant.kl_fisher import fisher_probe_scalar
-    from prismaquant.pact_campaign_probe import _b2_windows
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(5925)
@@ -2825,7 +2786,7 @@ def test_b2_logit_cotangents_equal_autograd_of_each_probe_scalar():
     def teacher(input_ids, **_):
         return SimpleNamespace(logits=head(torch.nn.functional.one_hot(input_ids, 3).float()))
 
-    windows = list(_b2_windows(teacher, ids, {"head": head}, [], 4, 7000))
+    windows = list(full_model_windows(teacher, ids, {"head": head}, [], 4, 7000))
     for row, [(names, x, _, g)] in enumerate(windows):
         logits = head(x).requires_grad_()
         expected = torch.stack([torch.autograd.grad(fisher_probe_scalar(
@@ -2875,7 +2836,7 @@ def test_b2_unit_scores_do_not_depend_on_wave_mates(monkeypatch, probes, tile):
                                             if isinstance(a, torch.Tensor))))
                 return func(*args, **(kwargs or {}))
         with Trace():
-            scores = measure_b2(teacher, torch.arange(12).reshape(2, 6), dense, None, None,
+            scores = measure_full_model(teacher, torch.arange(12).reshape(2, 6), dense, None, None,
                                 {k: r for k, r in renders.items() if k[1] in menu}, menu,
                                 {"p": 1.5, "q": 2.5}, probes, 21)[0]
         return scores, signatures
@@ -2964,7 +2925,7 @@ def test_b2_shares_only_identical_inputs_and_activation_scales(monkeypatch):
             expected[n, fmt] = sum(z * z for z in values) / 6
     calls = Mock(wraps=qdq)
     monkeypatch.setattr(perturbed_x_cache, "_activation_qdq", calls)
-    scores, seen = measure_b2(teacher, ids, dense, None, None, renders, formats, maxima, 3, 9)
+    scores, seen = measure_full_model(teacher, ids, dense, None, None, renders, formats, maxima, 3, 9)
     assert scores == pytest.approx(expected, rel=2e-5, abs=1e-12)
     assert seen == dict.fromkeys(dense, 1)
     assert [c.args[1].name for c in calls.call_args_list] == [dynamic, STATIC_NVFP4, STATIC_NVFP4]
@@ -2989,7 +2950,6 @@ def test_b2_tiles_reduce_weight_and_activation_separately_in_fp32(monkeypatch):
 
 @pytest.mark.parametrize("case", ["static-unavailable", "static-registered", "dynamic"])
 def test_stage1_binds_registered_quantizer_before_calibration(tmp_path, monkeypatch, case):
-    monkeypatch.setattr("prismaquant.pact_campaign_probe.require_spark_host", lambda: None)
     from prismaquant import nvfp4_activation_contract as owner
     from prismaquant import pact_campaign_probe as probe
 
@@ -4050,7 +4010,8 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
             super().__init__(dev, *a, cgroup_root=cgroup, membership=membership, **kw)
 
     monkeypatch.setattr(memory_management, "CaptureMemoryGuard", _BoundGuard)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: SimpleNamespace(total_memory=gb10_total))
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda _dev: SimpleNamespace(total_memory=gb10_total, is_integrated=True))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev: 2_100_000_000)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
@@ -4120,12 +4081,17 @@ def test_campaign_capture_guard_splits_cuda_device_from_cgroup_cap(tmp_path, mon
     (cgroup / "job/memory.max").write_text(str(2_342_641_664 + real_guard.MARGIN_BYTES + (2 << 20)))
     with pytest.raises(RuntimeError, match="capture CPU memory refusal"):
         workspace.check(looser_guard.check)
+    # A discrete 8 GiB card keeps an eighth back. The host floor lives in host RAM, not in VRAM.
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda _dev: SimpleNamespace(total_memory=8 << 30, is_integrated=False))
+    allocator_state["fractions"][0] = 1.0
+    assert campaign_capture_guard("cuda").device_bytes == 7 << 30
 
 
-@pytest.mark.parametrize("layers, count", [(0, 1), (1, 2), (2, 4), (3, 6)])
-def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers, count):
+@pytest.mark.parametrize("layers", [0, 1, 2, 3])
+def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers):
     from prismaquant import memory_management as memory
-    from prismaquant.pact_campaign_probe import _stage1_graph_bytes
+    from prismaquant.pact_campaign_probe import _stage1_layer_bytes
     from prismaquant.pact_campaign_workspace import stage1_space, stage1_waves, reserve_stage1_wave
 
     gib = 1 << 30
@@ -4151,7 +4117,7 @@ def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers, count):
     dense, stacks, traces, rosters = {}, {}, {}, []
     if not layers:
         dense["head"] = SimpleNamespace(out_features=248320)
-        rosters.append(({"head": weight((248320,2048))}, dense_rates))
+        rosters.append((40, {"head": weight((248320,2048))}, dense_rates))
     for layer in range(layers):
         shapes = [[(32,2048)]*2, [(8192,2048),(4096,2048)], [(2048,4096)], [(2048,512)], [(512,2048)]*2]
         if layer == 1:
@@ -4159,41 +4125,49 @@ def test_qwen4_v83_wave_admission(tmp_path, monkeypatch, layers, count):
         for block, group in enumerate(shapes):
             weights = {(layer,block,i): weight(shape) for i,shape in enumerate(group)}
             dense.update({n: SimpleNamespace(out_features=w.shape[0]) for n,w in weights.items()})
-            rosters.append((weights, dense_rates))
+            rosters.append((layer, weights, dense_rates))
         shapes = [(512,2048),(512,2048),(2048,512)]
-        rosters.append(({(e,i): weight(shape) for e in range(256) for i,shape in enumerate(shapes)}, routed_rates))
+        rosters.append((layer, {(e,i): weight(shape) for e in range(256) for i,shape in enumerate(shapes)}, routed_rates))
         module = SimpleNamespace(gate_up=weight((256,1024,2048)), down=weight((256,2048,512)))
         stacks[layer] = module, ("gate_up","down"), layer
         traces[layer] = {"topk_ids": torch.empty((256,512,8), device="meta")}
-    graph = _stage1_graph_bytes(config, 0 if layers else 40, 512, 4096 if layers else 2048, dense, stacks, traces)
-    spaces = {}
-    for i,(weights, rates) in enumerate(rosters):
-        for grid, rungs in rates.items():
-            for rate in rungs:
-                recipe = dict(grid=grid, q256=rate, body="window", window_bits=14)
-                # Body bytes plus an upper bound for row scales, tables and metadata.
-                records = {n: dict(blob_bytes=w.numel()*rate//2048 + 2*w.shape[0] + (1<<20),
-                                   identity=dict(recipe=recipe)) for n,w in weights.items()}
-                spaces[i,grid,rate] = stage1_space(weights, records, cuda=True, sigma_bytes=1<<20, graph_bytes=graph)
-    waves = stage1_waves(spaces, guard)
-    assert len(waves) == count and Counter(key for wave in waves for key in wave) == Counter(spaces.keys())
-    requests = []
-    def check(label, **kwargs):
-        reading = guard.check(label, **kwargs)
-        requests.append((reading["future_allocation_bytes"], reading["future_device_allocation_bytes"]))
-        return reading
-    check.separates_cpu_and_device_reservations = True
-    peaks = []
-    for wave in waves:
-        requests.clear()
-        assert reserve_stage1_wave(check, wave, spaces)
-        peaks.append((max(device for _, device in requests), max(cpu+device for cpu,device in requests)))
-    print(f"Qwen4 v83 layers={layers} (device, physical) wave bytes={peaks}")
+    boundary = 512 * 2048 * 4 * 2
+    plans = []
+    for at in sorted({layer for layer, _, _ in rosters}, reverse=True):
+        graph = _stage1_layer_bytes(config, at, 512, 4096 if layers else 2048,
+                                    {n: m for n, m in dense.items() if (40 if n == "head" else n[0]) == at},
+                                    [stack for stack in stacks.values() if stack[2] == at], traces, 16, boundary)
+        spaces = {}
+        for i, (layer, weights, rates) in enumerate(rosters):
+            for grid, rungs in rates.items():
+                for rate in rungs if layer == at else ():
+                    recipe = dict(grid=grid, q256=rate, body="window", window_bits=14)
+                    # Body bytes plus an upper bound for row scales, tables and metadata.
+                    records = {n: dict(blob_bytes=w.numel()*rate//2048 + 2*w.shape[0] + (1<<20),
+                                       identity=dict(recipe=recipe)) for n,w in weights.items()}
+                    spaces[i,grid,rate] = stage1_space(weights, records, cuda=True, sigma_bytes=1<<20, graph_bytes=graph)
+        waves = stage1_waves(spaces, guard)
+        assert Counter(key for wave in waves for key in wave) == Counter(spaces.keys())
+        requests = []
+        def check(label, **kwargs):
+            reading = guard.check(label, **kwargs)
+            requests.append((reading["future_allocation_bytes"], reading["future_device_allocation_bytes"]))
+            return reading
+        check.separates_cpu_and_device_reservations = True
+        peaks = []
+        for wave in waves:
+            requests.clear()
+            assert reserve_stage1_wave(check, wave, spaces)
+            peaks.append((max(device for _, device in requests), max(cpu+device for cpu,device in requests)))
+        assert all(device <= budget and physical <= budget for device, physical in peaks)
+        plans.append((at, len(waves), peaks))
+    print(f"Qwen4 v83 layers={layers} (layer, waves, (device, physical) bytes)={plans}")
+    # One layer's menu fits one wave on the GB10 budget.
+    assert [(at, count) for at, count, _ in plans] == ([(at, 1) for at in reversed(range(layers))] or [(40, 1)])
     if not layers:
-        assert 25*gib < peaks[0][0] <= peaks[0][1] < 28*gib
-    if layers == 1:
-        assert all(physical < budget - 3*gib for _, physical in peaks)
-    assert all(device <= budget and physical <= budget for device, physical in peaks)
+        assert 33*gib < plans[0][2][0][0] <= plans[0][2][0][1] < 34*gib
+    else:
+        assert all(physical < budget - 3*gib for _, _, peaks in plans for _, physical in peaks)
 
 
 def test_stage1_packs_the_minimum_number_of_waves():
@@ -4232,7 +4206,7 @@ def test_sliced_window_decode_matches_pinned_reader(monkeypatch, family, rate):
 
 @pytest.mark.parametrize("width, wires", [(2, mode) for mode in ("local", "symlink", "absolute")]
                          + [(width, "local") for width in ("omitted", None, 0, -1, True, "2")])
-def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
+def test_stage1_layer_jobs(tmp_path, tmp_path_factory, campaign_checkout, put, width, wires):
     model, outside = tmp_path / "model", tmp_path / "external"
     external, work = outside / "producer", (outside if wires == "symlink" else tmp_path) / "work"
     model.mkdir()
@@ -4263,6 +4237,11 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
                 work_dir=str(work), experts_per_shard=1)
     if width != "omitted":
         spec["layers_per_shard"] = width
+    # A tier lies outside every read-only input mount, and the planner mounts the pinned inputs' base read only.
+    tiers = ([dict(path=str(tmp_path_factory.mktemp("nvme")), bytes_per_second=1.5e9, max_bytes=1 << 30)]
+             if width == 2 else None)
+    if tiers:
+        spec["scratch_tiers"] = tiers
     if width not in ("omitted", 2):
         with pytest.raises(ValueError, match="invalid layers_per_shard"):
             jobs(spec, tmp_path, out, out)
@@ -4277,6 +4256,24 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
         assert launch["env"]["FLA_CACHE_MODE"] == "strict"
         producer, = (mount for mount in launch["container"]["mounts"] if mount["target"] == "/tessera-producer")
         assert producer["readonly"] and Path(producer["source"]).is_relative_to(tmp_path / "pins")
+        if tiers:
+            # The tiers seal into the launch only: a writable identity mount each and the declared env.
+            assert campaign_json(launch["env"]["PRISMAQUANT_SCRATCH_TIERS"].encode()) == tiers
+            assert dict(source=tiers[0]["path"], target=tiers[0]["path"], readonly=False) in launch["container"]["mounts"]
+            import json
+            from prismaquant.campaign_container_spec import validate_pact_mounts
+            link = tmp_path / "pinned-tier"
+            link.is_symlink() or link.symlink_to(tmp_path / "pins", target_is_directory=True)
+            # Refused: no ceiling, the pool, a symlink into the pins, the checkout, a read-only input.
+            for bad in ([dict(tiers[0], max_bytes=0)], [dict(tiers[0], path="/mnt/shared/spill")],
+                        [dict(tiers[0], path=str(link))], [dict(tiers[0], path=str(campaign_checkout[0] / "tier"))],
+                        [dict(tiers[0], path=str(work / "tier"))]):
+                forged = launch | dict(env=launch["env"] | dict(PRISMAQUANT_SCRATCH_TIERS=json.dumps(
+                    bad, sort_keys=True, separators=(",", ":"))), container=launch["container"] | dict(
+                        mounts=[*launch["container"]["mounts"],
+                                dict(source=bad[0]["path"], target=bad[0]["path"], readonly=False)]))
+                with pytest.raises(RuntimeError, match="scratch tier needs a writable identity mount"):
+                    validate_pact_mounts(forged, "stage1", forged["container"]["mounts"], campaign_checkout[0])
     if width == "omitted":
         assert [row["name"] for row in rows] == [f"b2-{b}-{s}-{e}" for b, s, e in bounds]
         assert [{k: payload[k] for k in part} for payload, part in zip(payloads, parts, strict=True)] == parts
@@ -4296,6 +4293,7 @@ def test_stage1_layer_jobs(tmp_path, campaign_checkout, put, width, wires):
 
 @pytest.fixture
 def stage1_bundle(tmp_path, monkeypatch, put):
+    from functools import partial
     from tessera.export import encode_linear_planes, served_recipe
     from tessera.fixture_build import fixture_build
     from tessera.tensor_digest import tensor_identity
@@ -4319,33 +4317,46 @@ def stage1_bundle(tmp_path, monkeypatch, put):
             return x + out * weights
 
     ids, forwards = torch.tensor([[0, 1, 0], [2, 4, 6]]), []
+    class Layer(torch.nn.Module):
+        def __init__(self, index, **modules):
+            super().__init__()
+            self.index = index
+            for name, module in modules.items():
+                self.add_module(name, module)
+
+        def forward(self, x, input_ids):
+            forwards.append((self.index, tuple(input_ids.flatten().tolist())))
+            x = self.dense(x[0]) if self.index == 0 else x[0]
+            route = input_ids[0, :, None] % 2 if self.index == 0 else torch.ones_like(input_ids[0, :, None])
+            return self.experts(x, route, torch.full_like(route, 0.5, dtype=x.dtype)).unsqueeze(0)
+
     class Teacher(torch.nn.Module):
         config = SimpleNamespace(vocab_size=4096, hidden_size=32, num_hidden_layers=2)
         def __init__(self):
             super().__init__()
-            self.emb = torch.nn.Embedding(8, 32, dtype=torch.bfloat16)
-            self.layers = torch.nn.ModuleList([torch.nn.ModuleDict(dict(
-                dense=torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16), experts=Experts())),
-                torch.nn.ModuleDict(dict(experts=Experts(), fixed=torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)))])
+            linear = partial(torch.nn.Linear, 32, 32, bias=False, dtype=torch.bfloat16)
+            self.model = torch.nn.Module()
+            self.model.emb = torch.nn.Embedding(8, 32, dtype=torch.bfloat16)
+            self.model.layers = torch.nn.ModuleList([Layer(0, dense=linear(), experts=Experts()),
+                                                     Layer(1, experts=Experts())])
+            self.model.head = linear()
 
         def forward(self, input_ids, use_cache):
-            forwards.append(tuple(input_ids.flatten().tolist()))
-            x = self.layers[0]["dense"](self.emb(input_ids[0]))
-            for i, layer in enumerate(self.layers):
-                route = input_ids[0, :, None] % 2 if i == 0 else torch.ones_like(input_ids[0, :, None])
-                x = layer["experts"](x, route, torch.full_like(route, 0.5, dtype=x.dtype))
-            logits = self.layers[1]["fixed"](x).unsqueeze(0)
+            x = self.model.emb(input_ids)
+            for layer in self.model.layers:
+                x = layer(x, input_ids=input_ids)
+            logits = self.model.head(x)
             return SimpleNamespace(logits=logits.repeat(1, 1, self.config.vocab_size // logits.shape[-1]))
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(5774)
         model = Teacher().requires_grad_(False)
-    profile = SimpleNamespace(live_to_recipe_name=lambda name: name,
+    profile = SimpleNamespace(live_to_recipe_name=lambda name: name.removeprefix("model."),
                               packed_expert_parent_for_projection=lambda role: "gate_up",
                               packed_expert_projection_names=lambda parent: ("gate", "up"))
     menus = [BF + "_R2560", FP8 + "_R2048@e4m3_per_row_unfloored_t2",
              FP4 + "_R1024@e2m1_group16_ue4m3_dynamic_t2", FP4 + "_R384@e2m1_group16_ue4m3_dynamic_t2"]
-    dense, fixed = "layers.0.dense", "layers.1.fixed"
+    dense, fixed = "layers.0.dense", "head"
     blocks = [dict(module=dense, layer_index=0, members=[dense], candidate_formats=[[f, f] for f in menus])]
     stacks, units, bounds = {}, {}, [(dense, 0, 1)]
     for i, name in enumerate(("layers.0.experts", "layers.1.experts")):
@@ -4359,7 +4370,7 @@ def stage1_bundle(tmp_path, monkeypatch, put):
     plan = dict(topology_sha256=topo_ref["sha256"], fixed_members={fixed: [fixed]}, stacks=stacks,
                 expert_units=units, source_keys={n: n + ".weight" for n in (dense, fixed)})
     save_file(dict(input_ids=ids), tmp_path / "ids")
-    save_file(probe.capture_routes(model, dict(enumerate(layer["experts"] for layer in model.layers)),
+    save_file(probe.capture_routes(model, dict(enumerate(layer.experts for layer in model.model.layers)),
                                    {"fit": ids}), tmp_path / "routes")
     spec = dict(plan_inputs=put("plan.json", plan), topology=topo_ref, fit_ids=file_pin(tmp_path / "ids"),
                 source_files=put("source.json", {"teacher": "a" * 64}), image=QWEN4_IMAGE, capture_image=QWEN4_IMAGE,
@@ -4373,7 +4384,8 @@ def stage1_bundle(tmp_path, monkeypatch, put):
         for j, (name, start, end) in enumerate([*bounds, (fixed, 0, 1)]):
             item = dict(block=name, start=start, end=end)
             block, members, formats = shard_roster(plan, topo, spec | item)
-            weights, _, packed = probe.block_projections(plan, block, members, dict(model.named_modules()), profile)
+            modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
+            weights, _, packed = probe.block_projections(plan, block, members, modules, profile)
             catalog = {}
             for fmt in formats:
                 family, rung = fmt.split("@")[0].split("_R")
@@ -4398,15 +4410,22 @@ def stage1_bundle(tmp_path, monkeypatch, put):
     monkeypatch.setattr(memory, "_host_memory_info", lambda: (32 << 30, 32 << 30))
     def guard(budget):
         return memory.CaptureMemoryGuard("cpu", cgroup_root=tmp_path, membership=tmp_path / "membership", device_bytes=budget)
-    teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"])))
+    # The fixture teacher stays resident: install and release keep every layer.
+    teacher = Mock(return_value=(model, profile, read_pin(tmp_path, spec["source_files"]), lambda *_: None,
+                                 lambda _: None, lambda: dict(status="completed"), (0, 0), lambda: 0))
     snapshot = Mock(wraps=probe.pinned_snapshot)
-    monkeypatch.setattr(probe, "require_spark_host", lambda: None)
-    monkeypatch.setattr(probe, "native_teacher", teacher)
+    monkeypatch.setattr(probe, "streamed_teacher", teacher)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda device: guard(2 << 20))
     monkeypatch.setattr(probe, "pinned_snapshot", snapshot)
-    monkeypatch.setattr(probe, "stage1_spill_tiers", lambda device: [probe.SpillTier(str(tmp_path), reserve=0)])
     return SimpleNamespace(spec=spec, parts=parts, guard=guard, teacher=teacher, snapshot=snapshot,
                            forwards=forwards, stage=probe.stage1, model=model)
+
+
+def assert_layer_major(forwards, reverse_passes):
+    """One forward pass per layer, then whole passes over both sequences from the last layer down."""
+    rows = [(0, 1, 0), (2, 4, 6)]
+    passes = [layer for layer, count in zip((1, 0), reverse_passes) for _ in range(count)]
+    assert forwards == [(layer, row) for layer in [0, 1, *passes] for row in rows]
 
 
 def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundle):
@@ -4435,9 +4454,9 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     bundled.mkdir()
     with run.model.register_forward_pre_hook(check_prior):
         run.stage(run.spec | {"shards": run.parts}, tmp_path, bundled, device="cpu")
-    assert released == [True]
+    assert released and all(released)
     assert run.teacher.call_count == run.snapshot.call_count == 1
-    assert run.forwards == [(0, 1, 0), (2, 4, 6)]
+    assert_layer_major(run.forwards, reverse_passes=[1, 1])
     refs = read_pin(bundled, read_pin(bundled, file_pin(bundled / "bundle.pin.json")))["shards"]
     assert [ref["sha256"] for ref in refs] == [ref["sha256"] for ref in single]
     expected_counts = [[2], [2, 2], [1, 1], [0, 0], [2, 2]]
@@ -4459,13 +4478,53 @@ def test_stage1_bundle_matches_single_shards(tmp_path, monkeypatch, stage1_bundl
     for shards, name in ((single, "joined-single"), (flat, "joined-bundle")):
         join_stage1(run.spec | {"shards": shards}, tmp_path, tmp_path / name)
     assert (tmp_path / "joined-single/catalog.json").read_bytes() == (tmp_path / "joined-bundle/catalog.json").read_bytes()
-    fixed = tmp_path / "fixed-only"
+    fixed, layer_calls = tmp_path / "fixed-only", len(run.forwards)
     run.stage(run.spec | {"shards": run.parts[-1:]}, tmp_path, fixed, device="cpu")
-    assert run.teacher.call_count == len(run.forwards) == 2
+    assert run.teacher.call_count == 2 and len(run.forwards) == layer_calls
     assert read_pin(fixed, read_pin(fixed, file_pin(fixed / "bundle.pin.json")))["shards"][0]["sha256"] == single[-1]["sha256"]
 
 
-@pytest.mark.parametrize("pressure", ["capacity", "retired", "after-plan"])
+def test_stage1_reads_only_the_installed_layer(tmp_path, stage1_bundle):
+    from itertools import chain
+
+    run = stage1_bundle
+    spec, out = run.spec | {"shards": run.parts}, tmp_path / "out"
+
+    def documents():
+        out.mkdir()
+        run.stage(spec, tmp_path, out, device="cpu")
+        found = {p.relative_to(out): p.read_bytes() for p in out.rglob("*.json")}
+        out.rename(tmp_path / f"run-{len(list(tmp_path.glob('run-*')))}")
+        return found
+
+    expected = documents()
+    layers = run.model.model.layers
+    tensors = [[t for t in chain(layer.parameters(), layer.buffers()) if t.is_floating_point()] for layer in layers]
+    kept = [[t.clone() for t in group] for group in tensors]
+    resident, observed = set(), []
+
+    def install(i, ahead=None):
+        for t, source in zip(tensors[i], kept[i], strict=True):
+            t.copy_(source)
+        resident.add(i)
+
+    def release(i):
+        # A released layer holds NaN. Any read of it would change a document.
+        for t in tensors[i]:
+            t.fill_(float("nan"))
+        resident.discard(i)
+
+    for i, layer in enumerate(layers):
+        release(i)
+        layer.experts.register_forward_pre_hook(lambda *_, i=i: observed.append((i, sorted(resident))))
+    model, profile, files, *_ = run.teacher.return_value
+    run.teacher.return_value = (model, profile, files, install, release, lambda: dict(status="completed"), (0, 0),
+                                lambda: 0)
+    assert documents() == expected
+    assert observed and all(installed == [i] for i, installed in observed) and not resident
+
+
+@pytest.mark.parametrize("pressure", ["capacity", "retired", "after-plan", "disk"])
 def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bundle, pressure):
     from prismaquant import memory_management as memory, pact_campaign_probe as probe
     from prismaquant import pact_campaign_wire as wire, pact_campaign_workspace as workspace
@@ -4513,7 +4572,7 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         return {p.relative_to(tmp_path): p.read_bytes() for root in (out, joined) for p in root.rglob("*.json")}
 
     expected = documents()
-    assert waves == [[16]]
+    assert waves == [[6], [10]]
     expected_decodes = decoded.copy()
     decoded.clear()
     out.rename(tmp_path / "control")
@@ -4521,8 +4580,19 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
     renders.clear()
     releases.clear()
     run.forwards.clear()
-    budget = max(s.renders + max(s.decode, s.score) for s in spaces)
-    if pressure != "capacity":
+    budget = 2 << 20 if pressure == "disk" else max(s.renders + max(s.decode, s.score) for s in spaces)
+    homes = []
+    if pressure == "disk":
+        # The device refuses the planes, so they go to the declared local disk.
+        import json
+        from prismaquant import hardware_tiers, perturbed_x_cache
+        tiers, scratch = hardware_tiers.scratch_tiers, perturbed_x_cache.ExactCotangentScratch
+        monkeypatch.setattr(hardware_tiers, "scratch_tiers",
+                            lambda cap, declared, **kw: tiers(cap, declared, **kw | dict(fits=lambda **charge: False)))
+        monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch",
+                            lambda *a, **kw: homes.append(kw["directory"]) or scratch(*a, **kw))
+        monkeypatch.setenv("PRISMAQUANT_SCRATCH_TIERS", json.dumps([dict(path=str(tmp_path), bytes_per_second=1)]))
+    elif pressure != "capacity":
         mib = 1 << 20
         budget = (17 if pressure == "after-plan" else 9) * mib
         monkeypatch.setattr(workspace, "stage1_space", lambda *args, graph_bytes, **kw:
@@ -4530,27 +4600,29 @@ def test_stage1_format_waves_preserve_every_pin(tmp_path, monkeypatch, stage1_bu
         # The first release retires the fixed wire. The second leaves 2 MiB of CUDA state.
         def reserved(_):
             retired = 2 * mib if len(releases) >= 2 else 0
-            return retired + (8 * mib if pressure == "after-plan" and len(waves) >= 2 else 0)
+            # After this run plans layer 0, 10 MiB more CUDA state forces a replan before its first wave.
+            return retired + (10 * mib if pressure == "after-plan" and len(waves) >= 4 else 0)
         monkeypatch.setattr(torch.cuda, "memory_reserved", reserved)
     guard = run.guard(budget)
     monkeypatch.setattr(probe, "campaign_capture_guard", lambda _: guard)
     assert documents() == expected
     assert decoded == expected_decodes and set(decoded.values()) == {1}
     assert guard.failure is None
-    if pressure != "capacity":
-        assert waves[1:] == [[16] if pressure == "after-plan" else [], [6, 5, 5]]
-        assert len(releases) == 4
-    else:
-        assert waves[1] == [] and len(waves[2]) >= 2
-        assert len(releases) == 1 + len(waves[2])
-    assert releases[0] > 0 and releases[1] == 0 and all(count > 0 for count in releases[2:])
-    assert run.forwards == [(0, 1, 0), (2, 4, 6)]
+    # Per layer, last first: the planned waves, the renders each scored wave released, and the recomputes.
+    plans, released, passes = {"capacity": ([[3, 3], [5, 5]], [6, 6, 8, 8], [2, 2]),
+                               "retired": ([[6], [5, 5]], [12, 8, 8], [1, 2]),
+                               "after-plan": ([[6], [10], [4, 3, 3]], [12, 6, 5, 5], [1, 3]),
+                               "disk": ([[6], [10]], [12, 16], [1, 1])}[pressure]
+    assert homes == ([str(tmp_path)] * 2 if pressure == "disk" else [])
+    assert (pressure, waves[2:], releases, run.forwards) == (pressure, plans, [1, *released], run.forwards)
+    assert_layer_major(run.forwards, reverse_passes=passes)
 
 
 def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monkeypatch, stage1_bundle):
     from prismaquant import pact_campaign_probe, pact_campaign_wire
 
     run = stage1_bundle
+    scored_wires = pact_campaign_wire.scored_wires
     spec = run.spec | {"shards": run.parts}
     out = tmp_path / "refused"
     out.mkdir()
@@ -4566,6 +4638,18 @@ def test_stage1_bundle_refuses_invalid_rosters_and_device_budget(tmp_path, monke
     with pytest.raises(RuntimeError, match="capture device memory refusal"):
         run.stage(spec, tmp_path, out, device="cpu")
     assert not list(out.iterdir())
+    # Before any layer is installed, the guard sees the teacher's layer window.
+    monkeypatch.setattr(run.model.config, "vocab_size", 4096)
+    model, profile, files, install, release, attest, _, inflight = run.teacher.return_value
+    run.teacher.return_value = (model, profile, files, install, release, attest, (1280 << 10, 0), inflight)
+    with pytest.raises(RuntimeError, match="capture device memory refusal"):
+        run.stage(spec, tmp_path, out, device="cpu")
+    assert not list(out.iterdir())
+    # A successor prefetch still in flight is charged to the reverse plan until it lands.
+    monkeypatch.setattr(pact_campaign_wire, "scored_wires", scored_wires)
+    run.teacher.return_value = (model, profile, files, install, release, attest, (0, 0), lambda: 1280 << 10)
+    with pytest.raises(RuntimeError, match="capture device memory refusal"):
+        run.stage(spec, tmp_path, out, device="cpu")
 
 
 def test_signed_latency_decomposition_conserves_each_tick():
@@ -5146,7 +5230,7 @@ def test_multiprobe_b2_scoring_stays_within_wave_tile_budget():
     cfg = SimpleNamespace(num_hidden_layers=1, hidden_size=in_dim, vocab_size=out_dim,
                           num_attention_heads=1, head_dim=in_dim, layer_types=())
     dense = {"head": SimpleNamespace(out_features=out_dim)}
-    graph = probe._stage1_graph_bytes(cfg, 1, tokens, in_dim, dense, {}, {}, probes)
+    graph = probe._stage1_layer_bytes(cfg, 1, tokens, in_dim, dense, [], {}, probes, 0)
     rec = {"head": dict(blob_bytes=16, identity=dict(recipe=dict(body="window", window_bits=8, q256=512)))}
     space = stage1_space({"head": weight}, rec, cuda=False, sigma_bytes=0, graph_bytes=graph)
     max_temp_bytes = 0
@@ -5180,88 +5264,6 @@ def test_multiprobe_b2_scoring_stays_within_wave_tile_budget():
     assert torch.allclose(tiny_scored["fmt"], tiny_expected, rtol=1e-4, atol=1e-4)
 
 
-def test_b2_replay_write_copies_noncontiguous_taps_without_extra_allocation(tmp_path):
-    from torch.utils._python_dispatch import TorchDispatchMode
-    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
-
-    gen = torch.Generator().manual_seed(5919)
-    base_x = torch.randn(1, 256, 512, generator=gen, dtype=torch.bfloat16)
-    strided_x = base_x.transpose(1, 2)
-    assert not strided_x.is_contiguous() and strided_x.shape == (1, 512, 256)
-    grad = torch.randn(2, 512, 256, generator=gen, dtype=torch.bfloat16)
-    weight = torch.randn(256, 256, generator=gen, dtype=torch.bfloat16)
-    reserved = []
-    guard = SimpleNamespace(check=lambda label, *, reserve_bytes=0, **kw: reserved.append((label, reserve_bytes)) or True)
-    allocs = []
-
-    class TrackAlloc(TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            out = func(*args, **(kwargs or {}))
-            if isinstance(out, torch.Tensor) and out.dim() and func in (
-                torch.ops.aten.empty.memory_format, torch.ops.aten.cat.default,
-                torch.ops.aten.clone.default, torch.ops.aten.contiguous.default,
-            ):
-                allocs.append((str(func), out.numel() * out.element_size()))
-            return out
-
-    size = strided_x.nbytes + grad.nbytes
-    with _B2Replay({"head": weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0)]) as replay:
-        with TrackAlloc():
-            replay.write([(["head"], strided_x, (weight,), grad)])
-            replay.finish()
-        # Only the two ring slabs: no device pack buffer and no compaction of the strided tap.
-        assert allocs == [("aten.empty.memory_format", size + 4096)] * 2
-        assert reserved == [("Stage 1 tap spill", 2 * (size + 4096))]
-        (names, rx, rweights, rg), = next(iter(replay))
-        assert names == ["head"] and torch.equal(rx, strided_x) and torch.equal(rg, grad)
-        assert rweights == (weight,)
-
-
-@pytest.mark.parametrize("split", [False, True])
-def test_stage1_sequence_chunks_keep_every_document_bit_exact(tmp_path, monkeypatch, stage1_bundle, split):
-    from prismaquant import pact_campaign_probe as probe
-    from prismaquant import pact_campaign_workspace as workspace
-
-    run = stage1_bundle
-    spec = run.spec | {"shards": run.parts}
-    plan, waves = workspace.stage1_waves, []
-    def planned(*a, single=False):
-        # The teacher does not fit beside the renders: capture, release it, then score from the spill.
-        # ``split`` scores one shard-format pair per wave, so each chunk replays its spill many times.
-        found = [] if single else [[key] for wave in plan(*a) for key in wave] if split else plan(*a)
-        waves.append(len(found))
-        return found
-    monkeypatch.setattr(workspace, "stage1_waves", planned)
-
-    def documents(name):
-        out = tmp_path / name
-        out.mkdir()
-        run.stage(spec, tmp_path, out, device="cpu")
-        return {p.relative_to(out): p.read_bytes() for p in out.rglob("*.json")}
-
-    run.forwards.clear()  # The fixture's route capture ran each row once.
-    whole = documents("whole")
-    assert run.teacher.call_count == 1 and run.forwards == [(0, 1, 0), (2, 4, 6)]
-    assert max(waves) > 1 or not split
-    run.forwards.clear()
-    rooms = []
-    monkeypatch.setattr(probe._B2Replay, "room", lambda self: rooms.append(len(self.windows)) or False)
-    assert documents("chunked") == whole
-    # One row per chunk: each row is captured once, the teacher reloads for the second chunk,
-    # and the FP64 sums carry across chunks in row order.
-    assert rooms == [1] and run.teacher.call_count == 3 and run.forwards == [(0, 1, 0), (2, 4, 6)]
-    # The reload identifies the source again; only the first load writes the job's receipt.
-    assert [call.kwargs["reload"] for call in run.teacher.call_args_list[1:]] == [False, True]
-    assert not [p for p in tmp_path.iterdir() if p.name.startswith("pq-cotangent-")]
-    if split:
-        return
-    # A reload that reads another source refuses before anything is published.
-    model, profile, files = run.teacher.return_value
-    run.teacher.side_effect = [run.teacher.return_value, (model, profile, dict(files, teacher="b" * 64))]
-    with pytest.raises(ValueError, match="teacher source changed between sequence chunks"):
-        documents("mutated")
-    assert not list((tmp_path / "mutated").rglob("*.json"))
-
 
 def test_campaign_source_reload_binds_again_without_a_second_receipt(tmp_path, monkeypatch, put):
     import tessera.serving_parts
@@ -5285,188 +5287,6 @@ def test_campaign_source_reload_binds_again_without_a_second_receipt(tmp_path, m
     identity = dict(identity, files={"model.safetensors": "b" * 64})
     with pytest.raises(ValueError, match="original body source identity differs"):
         campaign_source(plan, spec, tmp_path, out, receipt=False)
-
-
-def test_b2_replay_teardown_drains_every_write_before_closing(tmp_path, monkeypatch):
-    import threading
-    from prismaquant import perturbed_x_cache
-    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
-
-    gen = torch.Generator().manual_seed(5774)
-    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
-    window = [(("w",), torch.randn(1, 3, 8, generator=gen), (weight,), torch.randn(2, 3, 4, generator=gen))]
-    gates, wrote = [threading.Event(), threading.Event()], {}
-    def setitem(store, key, tensor):
-        i = [entry[2] for entry in replay.windows].index(store)
-        assert gates[i].wait(30)
-        if i == 0:
-            raise OSError("first write failed")
-        wrote[i] = store._file is not None  # The second write still owns an open file.
-    monkeypatch.setattr(perturbed_x_cache.ExactCotangentScratch, "__setitem__", setitem)
-    replay = _B2Replay({"w": weight}, SimpleNamespace(check=lambda *a, **kw: True), "cpu",
-                       [SpillTier(str(tmp_path), reserve=0)])
-    replay.write(window)
-    replay.write(window)
-    failures = []
-    def close():
-        try:
-            replay.close()
-        except OSError as error:
-            failures.append(error)
-    closing = threading.Thread(target=close)
-    closing.start()
-    gates[0].set()
-    closing.join(0.2)
-    assert closing.is_alive() and all(store._file is not None for _, _, store in replay.windows)
-    gates[1].set()
-    closing.join(30)
-    assert not closing.is_alive() and wrote == {1: True} and [str(e) for e in failures] == ["first write failed"]
-    assert not replay.windows
-
-
-def test_b2_replay_teardown_joins_the_read_ahead_before_closing(tmp_path, monkeypatch):
-    import threading
-    from prismaquant import perturbed_x_cache
-    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
-
-    gen = torch.Generator().manual_seed(5774)
-    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
-    windows = [[(("w",), torch.randn(1, 3, 8, generator=gen), (weight,), torch.randn(2, 3, 4, generator=gen))]
-               for _ in range(3)]
-    guard = SimpleNamespace(check=lambda *a, **kw: True)
-    replay = _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0)])
-    for window in windows:
-        replay.write(window)
-    replay.finish()
-    entered, gate, reads = threading.Event(), threading.Event(), []
-    real = perturbed_x_cache.ExactCotangentScratch.read_into
-    def read_into(store, *a, **kw):
-        reads.append(store)
-        if len(reads) == 2:  # The read ahead of the second window waits inside the worker.
-            entered.set()
-            assert gate.wait(30)
-        return real(store, *a, **kw)
-    monkeypatch.setattr(perturbed_x_cache.ExactCotangentScratch, "read_into", read_into)
-    monkeypatch.setattr(_B2Replay, "_unpack", Mock(side_effect=RuntimeError("scoring failed")))
-    with pytest.raises(RuntimeError, match="scoring failed"):
-        next(replay.replay())
-    assert entered.wait(30)
-    closing = threading.Thread(target=replay.close)
-    closing.start()
-    closing.join(0.2)
-    assert closing.is_alive()  # Teardown waits for the worker instead of closing its file.
-    gate.set()
-    closing.join(30)
-    assert not closing.is_alive() and replay._ahead is None and not replay.windows
-    assert all(store._file is None for store in reads)
-
-
-
-def test_b2_replay_tiers_overflow_release_and_surface_writer_failures(tmp_path, monkeypatch):
-    from prismaquant import perturbed_x_cache
-    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
-
-    gen = torch.Generator().manual_seed(5774)
-    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
-    windows = [[(("w",), torch.randn(1, 3, 8, generator=gen, dtype=torch.bfloat16), (weight,),
-                 torch.randn(2, 3, 4, generator=gen, dtype=torch.bfloat16))] for _ in range(3)]
-    guard = SimpleNamespace(check=lambda *a, **kw: True, reservation_probe=lambda: (lambda *a, **kw: True))
-    first, second = tmp_path / "nvme0", tmp_path / "nvme1"
-    first.mkdir(), second.mkdir()
-    stores = []
-    real = perturbed_x_cache.ExactCotangentScratch
-    def scratch(records, *, directory, **kw):
-        stores.append((Path(directory).name, real(records, directory=directory, **kw)))
-        return stores[-1][1]
-    monkeypatch.setattr(perturbed_x_cache, "ExactCotangentScratch", scratch)
-    tiers = [SpillTier(str(first), max_bytes=4096, reserve=0), SpillTier(str(second), max_bytes=12288, reserve=0)]
-    with _B2Replay({"w": weight}, guard, "cpu", tiers) as replay:
-        for i, window in enumerate(windows):
-            replay.write(window)
-            assert replay.room() == (i < 2)  # Room means two more windows of the largest size.
-        assert [name for name, _ in stores] == ["nvme0", "nvme1", "nvme1"]
-        for _ in range(2):  # Every wave of a chunk replays the same bytes.
-            for got, want in zip(replay, windows, strict=True):
-                assert all(torch.equal(a, b) for a, b in zip(got[0][1::2], want[0][1::2], strict=True))
-        list(replay.replay(release=True))
-        assert all(store._file is None for _, store in stores)
-    with pytest.raises(ValueError, match="no spill tier holds"):
-        _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(first), max_bytes=1, reserve=0)]).write(windows[0])
-
-    # A failed background write surfaces at the next settle point, and close leaves no file open.
-    monkeypatch.setattr(real, "__setitem__", lambda *a: (_ for _ in ()).throw(OSError("disk gone")))
-    stores.clear()
-    replay = _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(first), reserve=0)])
-    replay.write(windows[0])
-    with pytest.raises(OSError, match="disk gone"):
-        replay.finish()
-    replay.close()
-    assert stores and all(store._file is None for _, store in stores)
-
-
-@pytest.mark.parametrize("direct", [True, False])
-def test_b2_replay_writes_direct_or_synced_buffered_pages(tmp_path, monkeypatch, direct):
-    from prismaquant import perturbed_x_cache
-    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
-
-    if not direct:  # A file system without O_DIRECT keeps synced, dropped pages.
-        monkeypatch.setattr(perturbed_x_cache, "_direct_io_alignment", Mock(side_effect=OSError(22, "EINVAL")))
-    synced = Mock(wraps=os.fdatasync)
-    dropped = Mock(wraps=os.posix_fadvise)
-    monkeypatch.setattr(os, "fdatasync", synced)
-    monkeypatch.setattr(os, "posix_fadvise", dropped)
-    gen = torch.Generator().manual_seed(5774)
-    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
-    window = [(("w",), torch.randn(1, 5, 8, generator=gen), (weight,), torch.randn(3, 5, 4, generator=gen))]
-    guard = SimpleNamespace(check=lambda *a, **kw: True)
-    with _B2Replay({"w": weight}, guard, "cpu", [SpillTier(str(tmp_path), reserve=0)]) as replay:
-        replay.write(window)
-        replay.finish()
-        (_, _, store), = replay.windows
-        assert direct or store._direct is None
-        (_, x, _, g), = next(iter(replay))
-        assert torch.equal(x, window[0][1]) and torch.equal(g, window[0][3])
-    if not direct:
-        assert synced.call_count >= 2 and dropped.call_count >= 2
-
-
-@pytest.mark.parametrize("unified", [True, False])
-def test_stage1_spill_tiers_follow_memory_topology_and_declared_roots(tmp_path, monkeypatch, unified):
-    import tempfile
-    from prismaquant import memory_management as memory
-    from prismaquant.pact_campaign_probe import SpillTier, stage1_spill_tiers
-
-    monkeypatch.setattr(memory, "_use_host_available_for_uma", lambda device=None: unified)
-    monkeypatch.setattr(memory, "_host_memory_info", lambda: (40 << 30, 64 << 30))
-    monkeypatch.delenv("PRISMAQUANT_SPILL_ROOTS", raising=False)
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    host = [] if unified else [SpillTier(None, 20 << 30)]
-    assert stage1_spill_tiers("cuda") == host + [SpillTier(str(tmp_path))]
-    assert stage1_spill_tiers("cpu") == [SpillTier(str(tmp_path))]
-    fast, slow = tmp_path / "nvme0", tmp_path / "nvme1"
-    monkeypatch.setenv("PRISMAQUANT_SPILL_ROOTS", os.pathsep.join([str(fast), str(slow)]))
-    assert stage1_spill_tiers("cuda") == host + [SpillTier(str(fast)), SpillTier(str(slow))]
-
-
-def test_b2_replay_keeps_host_tier_windows_in_pinned_memory_without_files(tmp_path):
-    from prismaquant.pact_campaign_probe import SpillTier, _B2Replay
-
-    gen = torch.Generator().manual_seed(5774)
-    weight = torch.randn(4, 8, generator=gen, dtype=torch.bfloat16)
-    windows = [[(("w",), torch.randn(1, 3, 8, generator=gen), (weight,), torch.randn(2, 3, 4, generator=gen))]
-               for _ in range(2)]
-    admitted = []
-    guard = SimpleNamespace(check=lambda *a, **kw: True,
-                            reservation_probe=lambda: (lambda label, **kw: admitted.append(label) or True))
-    tiers = [SpillTier(None, max_bytes=4096), SpillTier(str(tmp_path), reserve=0)]
-    with _B2Replay({"w": weight}, guard, "cpu", tiers) as replay:
-        for window in windows:
-            replay.write(window)
-        # Host memory holds the first window; the directory takes the overflow.
-        assert isinstance(replay.windows[0][2], tuple) and not isinstance(replay.windows[1][2], tuple)
-        assert admitted == ["Stage 1 host spill"]
-        for got, want in zip(replay, windows, strict=True):
-            assert torch.equal(got[0][1], want[0][1]) and torch.equal(got[0][3], want[0][3])
 
 
 @pytest.mark.parametrize("read_ahead", [256 << 20, 1])
