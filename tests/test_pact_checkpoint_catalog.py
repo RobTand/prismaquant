@@ -1938,7 +1938,7 @@ def test_stage2_measurement_validates_placement_before_vllm(tmp_path, monkeypatc
     version = metadata.version
     monkeypatch.setattr(metadata, "version", lambda name: "test" if name == "vllm" else version(name))
     monkeypatch.setattr(runtime, "require_spark_host", lambda: None)
-    monkeypatch.setattr(runtime, "serving_identity", lambda *_: ({}, {}, b""))
+    monkeypatch.setattr(runtime, "serving_identity", lambda *_: ({}, None, b""))
     monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", lambda *_: None)
     monkeypatch.setattr(runtime, "readonly_files", lambda *_: None)
     with pytest.raises(ValueError, match=reason) if reason else pytest.raises(ReachedConstructor):
@@ -2078,3 +2078,163 @@ def test_qwen4_package_and_verify_refuse_mapped_ignore(tmp_path, monkeypatch, ca
     _repin_catalog_recipe(root, recipe)
     with pytest.raises(ValueError, match="both declared and ignored"):
         verify_revision_trees(root, spec=tmp_path / "valid.json")
+
+
+@pytest.mark.parametrize("legacy_export_serving", [False, True])
+def test_censused_head_owner_legacy_serving_fallback_and_mounted_contract(monkeypatch, legacy_export_serving):
+    import tessera.export_serving as export_serving
+    from prismaquant.pact_campaign_roles import _cached_head_owner
+
+    if legacy_export_serving:
+        monkeypatch.delattr(export_serving, "mapped_head_owner", raising=False)
+        monkeypatch.delattr(export_serving, "offered_head_owners", raising=False)
+    _cached_head_owner.cache_clear()
+    try:
+        assert censused_head_owner(("Qwen4MoeForConditionalGeneration",), "lm_head.weight") == "language_model.lm_head"
+
+        mounted = {
+            "construction": {
+                "architectures": [
+                    {
+                        "architecture": "SyntheticMountedHeadForCausalLM",
+                        "hf_to_vllm_mapper_unstacked": {
+                            "orig_to_new_prefix": {"lm_head.": "language_model.lm_head."},
+                            "orig_to_new_substr": {},
+                            "orig_to_new_suffix": {},
+                        },
+                        "offered_non_linear": [
+                            {"prefix_pattern": "language_model.lm_head", "class": "ParallelLMHead"},
+                            {"prefix_pattern": "language_model.model.layers.*.mlp.experts", "class": "RoutedExperts"},
+                        ],
+                    },
+                    {
+                        "architecture": "SyntheticMissingHeadForCausalLM",
+                        "hf_to_vllm_mapper_unstacked": {
+                            "orig_to_new_prefix": {},
+                            "orig_to_new_substr": {},
+                            "orig_to_new_suffix": {},
+                        },
+                        "offered_non_linear": [
+                            {"prefix_pattern": "language_model.lm_head", "class": "RoutedExperts"},
+                        ],
+                    },
+                    {
+                        "architecture": "SyntheticDroppedHeadForCausalLM",
+                        "hf_to_vllm_mapper_unstacked": {
+                            "orig_to_new_prefix": {"lm_head.": None},
+                            "orig_to_new_substr": {},
+                            "orig_to_new_suffix": {},
+                        },
+                        "offered_non_linear": [
+                            {"prefix_pattern": "language_model.lm_head", "class": "ParallelLMHead"},
+                        ],
+                    },
+                ],
+            },
+        }
+
+        assert censused_head_owner(
+            ("SyntheticMountedHeadForCausalLM",), "lm_head.weight", contract=mounted,
+        ) == "language_model.lm_head"
+        with pytest.raises(ValueError, match="no offered ParallelLMHead"):
+            censused_head_owner(("Qwen4MoeForConditionalGeneration",), "lm_head.weight", contract={})
+        with pytest.raises(ValueError, match="no offered ParallelLMHead"):
+            censused_head_owner(("SyntheticMissingHeadForCausalLM",), "lm_head.weight", contract=mounted)
+        with pytest.raises(ValueError, match="construction census lacks an output head"):
+            censused_head_owner(("SyntheticMountedHeadForCausalLM",), "output.weight", contract=mounted)
+        with pytest.raises(ValueError, match="DROPS"):
+            censused_head_owner(("SyntheticDroppedHeadForCausalLM",), "lm_head.weight", contract=mounted)
+    finally:
+        _cached_head_owner.cache_clear()
+
+
+@pytest.mark.parametrize("collision", ["ignored", "declared"])
+def test_validate_serving_targets_uses_mounted_contract(collision):
+    from prismaquant.pact_campaign_roles import validate_serving_targets
+
+    mounted = {
+        "construction": {
+            "architectures": [
+                {
+                    "architecture": "SyntheticMountedTargetsForCausalLM",
+                    "hf_to_vllm_mapper_unstacked": {
+                        "orig_to_new_prefix": {"model.custom.": "runtime.custom."},
+                        "orig_to_new_substr": {},
+                        "orig_to_new_suffix": {},
+                    },
+                    "offered_non_linear": [],
+                },
+            ],
+        },
+    }
+    producer = "model.custom.layers.0.proj"
+    runtime = "runtime.custom.layers.0.proj"
+    targets = [producer, runtime] if collision == "declared" else [producer]
+    config = dict(
+        config_groups={name: {"targets": [name]} for name in targets},
+        ignore=[runtime] if collision == "ignored" else [],
+    )
+    reason = "same runtime module" if collision == "declared" else "both declared and ignored"
+    with pytest.raises(ValueError, match=reason):
+        validate_serving_targets(
+            config, dict.fromkeys(targets),
+            architectures=["SyntheticMountedTargetsForCausalLM"], contract=mounted,
+        )
+
+
+def test_stage2_measure_arm_threads_mounted_contract_without_export_serving_head_helpers(tmp_path, monkeypatch):
+    from importlib import metadata
+    from types import SimpleNamespace
+    import tessera.export_serving as export_serving
+    from prismaquant.pact_campaign_plan import deployed
+    from prismaquant.pact_campaign_roles import _cached_head_owner
+    from tools import pact_runtime_measure as runtime
+
+    plan, block, mixed = _qwen_plan(tmp_path, fixed_head=True)
+    spec = _make_campaign(tmp_path, monkeypatch, planned=plan, body=block, mixed=mixed, fixed_head=True)
+    arm = spec["exports"][2]
+    topology = _json(tmp_path / "topology.json")
+    topo_ref = _replace(tmp_path, "measure-topology.json", topology)
+    plan_doc = _json(tmp_path / "plan.json") | dict(shared_files={}, topology_sha256=topo_ref["sha256"])
+    plan_ref = _replace(tmp_path, "measure-plan.json", plan_doc)
+    binding = _json(tmp_path / arm["binding"]["path"]) | dict(index_sha256=None, plan_inputs_sha256=plan_ref["sha256"])
+    checkpoint = tmp_path / arm["checkpoint"]
+    manifest = _json(checkpoint / MANIFEST)
+    _, assignment = deployed(plan_doc, topology, manifest)
+    request = dict(
+        topology=topo_ref, plan_inputs=plan_ref, checkpoint=str(checkpoint), image=QWEN4_IMAGE,
+        assignment=_replace(tmp_path, "assignment.json", assignment),
+        export_binding=_replace(tmp_path, "measure-binding.json", binding),
+        manifest_sha256=binding["manifest_sha256"],
+        source_files={"sha256": binding["source_files_sha256"]},
+        placement={"layout": "uniform"},
+    )
+    mounted_contract = export_serving.load_serving_contract()
+
+    class ReachedConstructor(Exception):
+        pass
+
+    def construct(**options):
+        assert options["model"] == str(checkpoint)
+        raise ReachedConstructor
+
+    monkeypatch.delattr(export_serving, "mapped_head_owner", raising=False)
+    monkeypatch.delattr(export_serving, "offered_head_owners", raising=False)
+    _cached_head_owner.cache_clear()
+    try:
+        monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=construct, SamplingParams=object))
+        version = metadata.version
+        monkeypatch.setattr(metadata, "version", lambda name: "test" if name == "vllm" else version(name))
+        monkeypatch.setattr(runtime, "require_spark_host", lambda: None)
+        monkeypatch.setattr("prismaquant.pact_campaign_io.readonly_files", lambda *_: None)
+        monkeypatch.setattr(runtime, "readonly_files", lambda *_: None)
+
+        monkeypatch.setattr(runtime, "serving_identity", lambda *_: ({}, mounted_contract, b""))
+        with pytest.raises(ReachedConstructor):
+            runtime.measure_arm("stage2", request, tmp_path, tmp_path)
+
+        monkeypatch.setattr(runtime, "serving_identity", lambda *_: ({}, {}, b""))
+        with pytest.raises(ValueError, match="no offered ParallelLMHead"):
+            runtime.measure_arm("stage2", request, tmp_path, tmp_path)
+    finally:
+        _cached_head_owner.cache_clear()
