@@ -11,6 +11,10 @@ name no evidence shows; the generator turns each into its library.
 """
 
 TEST_INPUTS = {
+    "//tests:test_rust_env": struct(
+        data = ["//tools/bazel:rust_bins"],
+        reason = "it checks that tools/bazel/runtime.py sets every engine variable from the runfiles rust_bins.",
+    ),
     "//tests:test_research_instrument_metadata_boundaries_audit": struct(
         modules = ["experiments/glm_manifest_read.py", "experiments/glm_nfs_row_read.py"],
         reason = "the reader module names are composed from parametrized f-strings.",

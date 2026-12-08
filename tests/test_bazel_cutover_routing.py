@@ -17,7 +17,7 @@ def platforms():
     def ignore(*args, **kwargs):
         pass
     scope = {name: ignore for name in (
-        'load', 'package', 'exports_files', 'filegroup', 'py_library', 'pq_crate')}
+        'load', 'package', 'exports_files', 'filegroup', 'py_library', 'pq_crate', 'rust_bins', 'select')}
     scope.update(platform=platform, glob=lambda *args, **kwargs: [])
     exec((ROOT / 'tools/bazel/BUILD.bazel').read_text(), scope)
     return found

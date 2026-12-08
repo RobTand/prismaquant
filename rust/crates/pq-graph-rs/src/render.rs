@@ -745,6 +745,13 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
+        // A child that another test thread forks keeps the lock until it execs; wait up to 30 s.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while flock(&contender, FlockOperation::NonBlockingLockExclusive) == Err(Errno::WOULDBLOCK)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         flock(&contender, FlockOperation::NonBlockingLockExclusive)?;
         assert_eq!(fs::read_to_string(first)?, "someone's edit");
         let backup = fs::read_dir(root)?

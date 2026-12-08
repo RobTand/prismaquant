@@ -31,19 +31,20 @@ DEFAULT_MANIFESTS_PATH = Path(__file__).resolve().with_name("rust_bins_manifests
 _DEFAULT_AUTOLOAD_DONE = False
 
 # Exact hardcoded contract for every known Rust crate:
-# crate_name -> (path_env, sha256_env_or_None, (mode_env, mode_value)_or_None)
-KNOWN_CRATES: dict[str, tuple[str, str | None, tuple[str, str] | None]] = {
+# crate_name -> (path_env, sha256_env_or_None, (mode_env, accepted mode values)_or_None);
+# the first mode value is the one the Bazel test runtime sets.
+KNOWN_CRATES: dict[str, tuple[str, str | None, tuple[str, tuple[str, ...]] | None]] = {
     "pact-solve-rs": ("PACT_SOLVE_RS", "PACT_SOLVE_RS_SHA256", None),
     "pq-alloc-candidates-rs": ("PQ_ALLOC_CANDIDATES_RS", "PQ_ALLOC_CANDIDATES_RS_SHA256", None),
     "pq-allocator-core-rs": (
         "PQ_ALLOCATOR_CORE_RS_LIB",
         "PQ_ALLOCATOR_CORE_RS_SHA256",
-        ("PQ_ALLOCATOR_CORE_ENGINE", "rust"),
+        ("PQ_ALLOCATOR_CORE_ENGINE", ("rust",)),
     ),
     "pq-anchored-cost-rs": (
         "PQ_ANCHORED_COST_RS_LIB",
         "PQ_ANCHORED_COST_RS_SHA256",
-        ("PQ_ANCHORED_COST_ENGINE", "rust"),
+        ("PQ_ANCHORED_COST_ENGINE", ("rust",)),
     ),
     "pq-catalog-rs": ("PQ_CATALOG_RS", "PQ_CATALOG_RS_SHA256", None),
     "pq-frontier-trace-rs": ("PQ_FRONTIER_TRACE_RS", "PQ_FRONTIER_TRACE_RS_SHA256", None),
@@ -51,7 +52,9 @@ KNOWN_CRATES: dict[str, tuple[str, str | None, tuple[str, str] | None]] = {
     "pq-joint-quanta-rs": (
         "PQ_JOINT_QUANTA_RS",
         "PQ_JOINT_QUANTA_RS_SHA256",
-        ("PQ_JOINT_QUANTA_RS_MODE", "rust"),
+        # The engine declines what the Python reference must answer, including its refusals:
+        # Bazel tests run auto, and the published fleet manifests pin rust.
+        ("PQ_JOINT_QUANTA_RS_MODE", ("auto", "rust")),
     ),
     "pq-measured-prices-rs": (
         "PRISMAQUANT_MEASURED_PRICES_RS",
@@ -211,10 +214,11 @@ def _load_rust_env_doc(
             if mode_env is not None or mode_value is not None:
                 raise RustEnvError(f"crate {name!r} does not accept mode_env/mode_value")
         else:
-            exp_mode_env, exp_mode_val = exp_mode_pair
-            if mode_env != exp_mode_env or mode_value != exp_mode_val:
+            exp_mode_env, exp_mode_vals = exp_mode_pair
+            if mode_env != exp_mode_env or mode_value not in exp_mode_vals:
                 raise RustEnvError(
-                    f"crate {name!r} requires {exp_mode_env}={exp_mode_val!r}, got {mode_env!r}={mode_value!r}"
+                    f"crate {name!r} requires {exp_mode_env}={' or '.join(map(repr, exp_mode_vals))}, "
+                    f"got {mode_env!r}={mode_value!r}"
                 )
 
         if exp_sha_env is None and not verify_files:
@@ -230,7 +234,7 @@ def _load_rust_env_doc(
         if exp_sha_env is not None:
             _set_env(exp_sha_env, sha256, name)
         if exp_mode_pair is not None:
-            _set_env(exp_mode_pair[0], exp_mode_pair[1], name)
+            _set_env(exp_mode_pair[0], mode_value, name)
 
     return dict(sorted(env.items()))
 
