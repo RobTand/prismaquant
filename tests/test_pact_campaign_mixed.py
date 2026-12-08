@@ -1,5 +1,6 @@
 """CPU campaign fixtures. One worker prices at most two experts per routed stack."""
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 from tessera.fused_frame import pack_fused
@@ -13,6 +14,7 @@ from prismaquant.pact_campaign_mixed import frame_key
 from prismaquant.pact_campaign_plan import deployed, export_plan, format_entry
 from prismaquant.pact_campaign_prices import assemble_prices, priced_frame_identities
 from prismaquant.pact_campaign_report import _replay_accounting, _replay_owner_index
+from prismaquant.pact_campaign_select import unit_structures
 from prismaquant.pact_v2_binder import WorkloadCaps, prefill_workload
 from prismaquant.pact_v2_schedule_builder import BlockTopology, ModelTopology
 from tests.pact_v2_fixtures import BF, D, FP4, FP8
@@ -1189,3 +1191,15 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
         bad_pin = put(f"rf_bad_{tag}", {"schema": "prismaquant.routed_class_fit.v1", "models": [base_entry | patch]})
         with pytest.raises(ValueError, match=msg):
             assemble_stage2(stage2_spec | {"routed_class_fit": bad_pin}, tmp_path, tmp_path / f"rf_bad_{tag}_out")
+
+
+@pytest.mark.parametrize("order", [("routed_moe", "dense"), ("dense", "routed_moe")])
+def test_unit_structures_refuse_conflicting_operator_structures(order):
+    ops = {f"op{i}": SimpleNamespace(modules=["m"], structure=s) for i, s in enumerate(order)}
+    with pytest.raises(ValueError, match="conflicting structures"):
+        unit_structures(ops, {"m": ["u"]})
+
+
+def test_unit_structures_allow_same_structure_owners_and_skip_unpriced_modules():
+    ops = {k: SimpleNamespace(modules=["m", "other"], structure="dense") for k in ("bf16", "e4m3", "e2m1")}
+    assert unit_structures(ops, {"m": ["u", "v"]}) == {"u": "dense", "v": "dense"}

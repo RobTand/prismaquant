@@ -3297,7 +3297,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                        assignment, runtime, None, None, [{"q": operator}], manifest, ComminglingScope.parse(scope),
                        {}, contract_raw=snapshot.raw)
         bound = put("stale-control", control | {"workload_dispatch_sha256": codec.sha256(dispatch)})
-        with pytest.raises(ValueError, match=refusal):
+        with pytest.raises(ValueError, match="conflicting structures" if scenario == "routed_moe" else refusal):
             selection.select(spec | {"arms": [bound]}, tmp_path, output)
         assert not (gold_output / "arm.json").exists() and not (output / "selected_layer_config.json").exists()
         return
