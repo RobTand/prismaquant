@@ -26122,6 +26122,27 @@ If supplied, `allowed_formats` must match those formats and agree across the pri
 The `a16`, `fp8`, and `blackwell` tiers admit one, two, and three precision families.
 The registry maps hardware names to these menus. Serving still requires the pinned runtime evidence.
 
+**Routed mixed-rate fitting & CUDA E2M1 multi-class (`#5774`, Tessera `#2736`).**
+`pact_v2_mixed_domain.py`, `pact_campaign_roles.py`, and `commingling_receipt.py`
+query `activation_operators.e2m1_multiclass_supported()` (pure-Python producer
+capability check on installed Tessera, loading neither `torch` nor
+`tessera.serving`) to fail closed on pre-`#2736` Tessera pins and admit
+multi-class `TESSERA_E2M1_K2` routed MoE stacks on CUDA once the runtime supports
+them (keeping equal-quartile `_strata` unchanged and preserving RDNA W4A4
+single-class refusal). `_routed_total` adds
+the exact `4 * experts` bytes of the `int32` storage inverse tensor
+(`tessera_expert_inverse`) when `len(classes) > 1` (0 B when uniform).
+`pact_campaign_receipt.fit_routed_class_models` (and `join-stage2`'s optional
+`routed_class_fit` input, schema `prismaquant.routed_class_fit.v1`)
+deterministically fits `routed_class_additive_v1` models and companion control /
+held-out evidence from paired Stage 2 measurements (`samples_ab_ms` standalone,
+or exact Stage 2 `runtime`/`native_extensions`/`prime_cycles`/plan/phase/launch/
+rung-verified `{trials, census, module}` rank pins copied into Stage 2 output at
+`join-stage2`), enforcing strict held-out tuple and pin disjointness from
+control arms and recording unmodified `ticks`, `q`, and `projection_delta_ticks`
+on multi-class `class_controls` rows so `verify_controls` recomputes projection
+deltas independently.
+
 **PACT checkpoint catalog (#5869).** Run
 `python -m prismaquant.pact_campaign package SPEC OUT` after the Stage 3 reports.
 Give `variants` three entries, `a16`, `fp8` and `blackwell`. Each entry supplies

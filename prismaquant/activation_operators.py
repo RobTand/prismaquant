@@ -1,4 +1,5 @@
 """Activation operator metadata and pricing keys."""
+from functools import lru_cache
 
 NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 FP8_T2 = "e4m3_per_row_unfloored_t2"
@@ -106,3 +107,21 @@ def nvfp4_static_scale_bytes(operator: str, *, experts: int | None = None) -> in
     if not requires_input_global_scale(operator):
         return 0
     return 4 if experts is None else 12 * experts + 8
+
+
+@lru_cache(maxsize=1)
+def _tessera_e2m1_multiclass_capable() -> bool:
+    """Inspect Tessera's producer source without importing torch or tessera.serving."""
+    import ast
+    from importlib.resources import files
+
+    src = files("tessera").joinpath("export_serving.py").read_text(encoding="utf-8")
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_e2m1_stack_resident_bytes":
+            return any(arg.arg == "expert_classes" for arg in (*node.args.args, *node.args.kwonlyargs))
+    return False
+
+
+def e2m1_multiclass_supported() -> bool:
+    """True iff the installed Tessera package admits multi-class CUDA E2M1 routed stacks (#2736)."""
+    return _tessera_e2m1_multiclass_capable()
