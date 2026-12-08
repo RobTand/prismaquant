@@ -5,6 +5,7 @@ from pathlib import Path
 import os
 import re
 import socket
+import stat
 
 from .commingling_receipt import exact_receipt_json
 from .contract_checks import strict_json_loads
@@ -14,14 +15,42 @@ from .pact_v2_binder import BalancedSelectionPolicy, PinnedFile, WorkloadCaps, W
 from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
 
-# Residency mapping and GPU/serving stages require a Spark (#5489); CPU-only solve runs on x86_64 too.
-SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "stage1", "wire-shard", "export-arm", "stage2", "stage4"}
+# Residency mapping and GPU/serving stages require a Spark (#5489); CPU-only solve and export-arm run on x86_64 too.
+SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "stage1", "wire-shard", "stage2", "stage4"}
 SPARK_PLACEMENT = dict(placement="aarch64", flux_submit_args=["--requires=aarch64"],
                        allowed_hosts=["sparky", "sparklina"],
                        placement_reason="PrismaQuant #5489: the solver and residency mapping require a Spark.")
+X86_PLACEMENT = dict(placement="x86_64", flux_submit_args=["--requires=x86_64"],
+                     placement_reason="PrismaQuant #5774: the CPU exporter reads the body on the storage host's local pool.")
 
 
 SPARK_HOST_FILE = Path("/run/prismaquant/flux-hostname")
+
+
+CONTAINER_MARKERS = (Path("/run/.containerenv"), Path("/.dockerenv"))
+
+
+def in_container():
+    return any(p.exists() for p in CONTAINER_MARKERS)
+
+
+def container_stage():
+    """A marker or a launcher image digest makes a container stage; either alone then fails a container check."""
+    return in_container() or "PACT_IMAGE_DIGEST" in os.environ
+
+
+def require_body_view(fields, base):
+    """A host body view holds exactly the pinned mounts: regular files, no symlinks, the same inodes."""
+    mounts = pin(base, fields["checkpoint_mounts"])
+    table = read_pin(base, fields["checkpoint_mounts"])
+    view = Path(fields["body_source"])
+    require(view.is_absolute() and view.resolve() == view and stat.S_ISDIR(view.lstat().st_mode)
+            and {p.name for p in view.iterdir()} == table.keys(), "body_source is not the body-view of checkpoint_mounts")
+    for name, entry in table.items():
+        held, source = (view / name).lstat(), (mounts.path.parent / entry["source"]).resolve(strict=True).stat()
+        require(Path(name).name == name and stat.S_ISREG(held.st_mode)
+                and (held.st_dev, held.st_ino) == (source.st_dev, source.st_ino),
+                f"body_source is not the body-view of checkpoint_mounts at {name}")
 
 
 def require_spark_host():
@@ -30,8 +59,7 @@ def require_spark_host():
         readonly_files([SPARK_HOST_FILE])
         physical = SPARK_HOST_FILE.read_text().strip().partition(".")[0]
     else:
-        require(not any(p.exists() for p in (Path("/run/.containerenv"), Path("/.dockerenv"))),
-                SPARK_PLACEMENT["placement_reason"] + " Mount the host hostname file read-only.")
+        require(not in_container(), SPARK_PLACEMENT["placement_reason"] + " Mount the host hostname file read-only.")
         physical = host
     require(host != "dl380g10" and physical in SPARK_PLACEMENT["allowed_hosts"],
             SPARK_PLACEMENT["placement_reason"])
@@ -231,8 +259,8 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def measured_environment(plan, spec, lane, *, capture_only=False):
-    """Check the launcher image and installed packages before loading the model."""
+def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True):
+    """Bind the job's image pins to the plan; a launcher image must also be the running one."""
     import os
     from importlib.metadata import version
 
@@ -245,9 +273,10 @@ def measured_environment(plan, spec, lane, *, capture_only=False):
                 and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or "")
                 and expected.get("packages", {}) == pins[key].get("packages", {}), f"unbound {key} environment")
     active = pins[lane]
-    require(spec["image"] == active["image"] and spec["image"].endswith("@" + os.environ.get("PACT_IMAGE_DIGEST", "")),
+    require(spec["image"] == active["image"]
+            and (not launcher or spec["image"].endswith("@" + os.environ.get("PACT_IMAGE_DIGEST", ""))),
             "launcher image differs from campaign")
-    for package, wanted in active.get("packages", {}).items():
+    for package, wanted in active.get("packages", {}).items() if launcher else ():
         require(version(package) == wanted, f"different {package} in {lane} image")
 
 

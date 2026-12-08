@@ -53,6 +53,12 @@ def pact_tessera_mount(stage, producer_commit, contract_sha256):
     return dict(source=str(source), target=str(target), readonly=True)
 
 
+def pinned_tessera_mount(checkout, stage):
+    """The checked Tessera mount for ``stage``, from the checkout's tracked pin."""
+    pin = json.loads((Path(checkout) / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json").read_bytes())
+    return pact_tessera_mount(stage, pin.get("producer_commit", pin.get("commit")), pin["contract_sha256"])
+
+
 def pact_container_environment(stage, image):
     path = "/workspace"
     if stage in PACT_PRODUCER_STAGES:
@@ -92,9 +98,7 @@ def validate_pact_mounts(spec, stage, mounts, checkout):
         raise RuntimeError("PACT container environment or PYTHONPATH differs from the stage")
     expected = None
     if stage != "capture-routes":
-        pin_path = checkout / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"
-        pin = json.loads(pin_path.read_bytes())
-        expected = pact_tessera_mount(stage, pin.get("producer_commit", pin.get("commit")), pin["contract_sha256"])
+        expected = pinned_tessera_mount(checkout, stage)
         if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
             raise RuntimeError("missing read-only pinned Tessera mount")
     for mount in mounts:
