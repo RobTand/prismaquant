@@ -112,7 +112,14 @@ def paired_observation(pairs):
     return dict(mean_ms=center,ci95_ms=[center-half,center+half],matched_aa_q95_ms=sorted(map(abs,aa))[ceil(.95*n)-1])
 
 
-def slowest_rank_trials(rank_trials):
+def compiled_decode_phase_names(graph_mode, phase_shapes):
+    """Return single-token decode phase names (M == batch_size) under full_replay CUDA graphs."""
+    if graph_mode != "full_replay":
+        return frozenset()
+    return frozenset(p for p, s in phase_shapes.items() if s["M"] == s["batch_size"])
+
+
+def slowest_rank_trials(rank_trials, *, compiled_decode_phases=frozenset()):
     """Take the slowest measured rank for each synchronous event span."""
     combined = []
     for ranks in zip(*rank_trials, strict=True):
@@ -121,17 +128,32 @@ def slowest_rank_trials(rank_trials):
                     (first["phase"], first["rep"], first["order"]) for r in ranks),
                 "different trial order across ranks")
         draw = dict(first)
+        compiled_decode = first["phase"] in compiled_decode_phases
         for side in ("A", "B"):
             values = [row[side] for row in ranks]
-            for value in values:
-                order = first["order"]
-                require(value["joined"].keys() == value["right"].keys() == set(order[1:])
-                        and value["left"].keys() == set(order[:-1]) and value["isolated"].keys() == set(order)
-                        and all(isfinite(n) and n > 0 for n in [value["whole"], *value["joined"].values(),
-                            *value["left"].values(), *value["right"].values(), *value["isolated"].values()]), "invalid CUDA event draw")
-            draw[side] = {key: {m: max(v[key][m] for v in values) for m in values[0][key]}
-                          for key in ("joined", "left", "right", "isolated")}
-            draw[side]["whole"] = max(v["whole"] for v in values)
+            order = first["order"]
+            if compiled_decode:
+                for value in values:
+                    require(set(value) == {"isolated", "whole", "graph_replays"}
+                            and type(value["graph_replays"]) is int and value["graph_replays"] == 1
+                            and value["isolated"].keys() == set(order)
+                            and all(type(n) in (int, float) and isfinite(n) and n > 0
+                                    for n in [value["whole"], *value["isolated"].values()]),
+                            "invalid compiled CUDA graph event draw")
+                draw[side] = dict(
+                    isolated={m: max(v["isolated"][m] for v in values) for m in values[0]["isolated"]},
+                    whole=max(v["whole"] for v in values),
+                    graph_replays=1,
+                )
+            else:
+                for value in values:
+                    require(value["joined"].keys() == value["right"].keys() == set(order[1:])
+                            and value["left"].keys() == set(order[:-1]) and value["isolated"].keys() == set(order)
+                            and all(isfinite(n) and n > 0 for n in [value["whole"], *value["joined"].values(),
+                                *value["left"].values(), *value["right"].values(), *value["isolated"].values()]), "invalid CUDA event draw")
+                draw[side] = {key: {m: max(v[key][m] for v in values) for m in values[0][key]}
+                              for key in ("joined", "left", "right", "isolated")}
+                draw[side]["whole"] = max(v["whole"] for v in values)
         combined.append(draw)
     return combined
 
@@ -313,7 +335,9 @@ def assemble_stage2(spec, base, output):
             launches = {name: (op["family"], op["launches"]) for name, op in by_name.items()}
             require(arm_launches in (None, launches), "different native launches across ranks")
             arm_launches = launches
-        combined = slowest_rank_trials(rank_trials)
+        graph_mode = runtime.get("graph_mode", "none")
+        compiled_decode_phases = compiled_decode_phase_names(graph_mode, phase_shapes)
+        combined = slowest_rank_trials(rank_trials, compiled_decode_phases=compiled_decode_phases)
         variable = {k: op for k, op in by_name.items() if k in blocks}
         families = tuple(sorted({op["family"] for op in by_name.values()}))
         trace = combined[0]["order"]
@@ -333,17 +357,20 @@ def assemble_stage2(spec, base, output):
                 trace = row["order"]
                 require(order in (None,trace) and set(trace)==variable.keys() and len(trace)==len(variable), "different live order")
                 order = trace
-                prices=defaultdict(list)
-                sequence = []
-                for left,right in zip(trace,trace[1:]):
-                    edge=(structural_edge_id(blocks, left, right),tuple(by_name[left]["launches"][phase]),tuple(by_name[right]["launches"][phase]))
-                    a,b=(d["joined"][right]-d["left"][left]-d["right"][right] for d in (row["A"],row["B"]))
-                    prices[edge].append(((a+b)/2,b-a))
-                    sequence.append(edge)
-                require(arm_edges in (None, sequence), "different edge sequence across reps")
-                arm_edges = sequence
-                for edge,v in prices.items():
-                    pairs[edge].append((sum(ab for ab,_ in v), sum(aa for _,aa in v), len(v)))
+                if phase not in compiled_decode_phases:
+                    prices=defaultdict(list)
+                    sequence = []
+                    for left,right in zip(trace,trace[1:]):
+                        edge=(structural_edge_id(blocks, left, right),tuple(by_name[left]["launches"][phase]),tuple(by_name[right]["launches"][phase]))
+                        a,b=(d["joined"][right]-d["left"][left]-d["right"][right] for d in (row["A"],row["B"]))
+                        prices[edge].append(((a+b)/2,b-a))
+                        sequence.append(edge)
+                    require(arm_edges in (None, sequence), "different edge sequence across reps")
+                    arm_edges = sequence
+                    for edge,v in prices.items():
+                        pairs[edge].append((sum(ab for ab,_ in v), sum(aa for _,aa in v), len(v)))
+                else:
+                    arm_edges = []
                 a,b=(d["whole"]-sum(d["isolated"].values()) for d in (row["A"],row["B"]))
                 whole.append(((a+b)/2,b-a))
             if layout!="alternating":
@@ -377,6 +404,8 @@ def assemble_stage2(spec, base, output):
         from .pact_campaign_io import read_tensors
         histogram = fit_histogram(plan, read_tensors(output, evidence["routing_traces"]), populations["fit"])
     files = read_pin(base, spec["source_files"])
+    graph_mode = runtime.get("graph_mode", "none")
+    forward_compiled = bool(runtime.get("forward_compiled", False))
     measured = dict(checkpoint_sha256=next(iter(files.values())) if len(files)==1 else codec.sha256(files),
         kernel_build_sha256=codec.sha256(dict(packages=runtime["packages"], native_extensions=binaries)),
         rank_ownership=[f"rank{r}" for r in ranks], fixed_launches={p: [] for p in phases},
@@ -385,13 +414,16 @@ def assemble_stage2(spec, base, output):
         routing_histogram=histogram, structure="routed_moe" if histogram else "dense", runtime_flags=runtime["flags"],
         runtime_image_digest=runtime["image_digest"],tessera_commit=runtime["tessera_commit"],contract_sha256=runtime["contract_sha256"],
         execution_mode=runtime["execution_mode"],tessera_serve_mode="resident",tessera_e4m3_decode_once=runtime["decode_once"],
-        forward_compiled=False,profile_sha256=spec["plan_inputs"]["sha256"],protocol_sha256=evidence["protocol"]["sha256"],
+        forward_compiled=forward_compiled,profile_sha256=spec["plan_inputs"]["sha256"],protocol_sha256=evidence["protocol"]["sha256"],
         routing_trace_sha256=evidence.get("routing_traces",{}).get("sha256"),required_fused_strata=spec.get("required_fused_strata", spec["scope"].get("required_fused_strata", [])))
+    if graph_mode != "none":
+        measured["graph_mode"] = graph_mode
     image = spec.get("runtime_image", spec.get("image"))
     if image is not None:
         require(spec.get("image", image) == image, "different requested runtime image")
         measured["runtime_image"] = image
     expected = spec["scope"]
+    require(expected.get("graph_mode", "none") == graph_mode, "requested graph_mode differs from measurement")
     if "serving_source_sha256" in runtime:
         measured["serving_source_sha256"] = runtime["serving_source_sha256"]
     require("serving_source_sha256" not in expected or

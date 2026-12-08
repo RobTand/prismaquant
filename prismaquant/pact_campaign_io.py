@@ -460,7 +460,8 @@ def cell_attests_launch(table, scope, op, pair, platform, m, image, *, rung=None
         rung, = set(op.reference_rungs)
     context = ServingContext(platform=platform, structure=op.structure, residency=scope.tessera_serve_mode,
                              runtime_image=image, execution_mode=scope.execution_mode,
-                             activation_contract=op.activation_contract)
+                             activation_contract=op.activation_contract,
+                             graph_mode=getattr(scope, "graph_mode", "none"))
     symbol, decoder = pair
     # The modular MoE census appends one backend suffix to the published symbol.
     base, _, suffix = symbol.partition(":")
