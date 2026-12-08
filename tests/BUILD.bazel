@@ -8420,6 +8420,7 @@ pq_py_library(
         "//:prismaquant/select_validated_frontier",
         "//:prismaquant/sensitivity_probe",
         "//:prismaquant/serving_profile_data",
+        "//:prismaquant/serving_scope_metadata",
         "//:prismaquant/streaming_model",
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_calibration_cache",

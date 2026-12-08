@@ -458,7 +458,7 @@ def build_campaign_plan(spec, base, output):
         producer_modules=producer_modules, output_head_tensor=head_tensor,
         runtime_modules=runtime_modules,
         lane=lane.id, architectures=config["architectures"], model_type=config.get("model_type"), engine_options=spec.get("engine_options", {}), environment=spec.get("environment"), model=str(model.resolve()), tensor_parallel=degree, rank_shapes=rank_shapes,
-        **{k: spec[k] for k in ("platform_tier", "mixed_specs") if k in spec},
+        **{k: spec[k] for k in ("platform_tier", "mixed_specs", "execution_mode", "graph_mode") if k in spec},
         experts=spec.get("experts", NEW_CAMPAIGN_EXPERTS),
         **({"tp_activation_k": verdicts} if placement else {}),
         shared_files=shared, format_entries=entries, fixed_members=fixed_members, fixed_entries=fixed_entries, passthrough=passthrough, fixed_source_bytes=fixed_source,

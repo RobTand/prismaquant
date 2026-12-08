@@ -43,10 +43,11 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured
     rung, = set(op.reference_rungs)
     if cells is None:
         cells = evidence_admitted_cells(contract)
+    graph_mode = getattr(scope, "graph_mode", "none")
     matched = [c["id"] for c in cells
                if c["platform"] == record["platform"] and (c["structure"], c["family"], c["regime"]) == (op.structure, op.family, regime)
                and cell_matches_runtime(c, image=image, execution_mode=scope.execution_mode,
-                                        activation_contract=op.activation_contract)
+                                        activation_contract=op.activation_contract, graph_mode=graph_mode)
                and "resident" in cell_residency_modes(c) and not c.get("predicates")
                and cell_covers_rung(c, rung, definition)
                and ("@" not in fmt or c.get("activation_contract") == op.activation_contract)
@@ -60,7 +61,7 @@ def launch_agreement(contract, scope, op, phase, fmt, record, image, *, measured
             {phase: {name: record}}, cells=cells, formats=contract["formats"], phase_regimes={phase: regime},
             platform=record["platform"], rungs_by_module={name: rung}, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
             structure=op.structure, runtime_image=image, execution_mode=scope.execution_mode,
-            activation_contract=op.activation_contract,
+            activation_contract=op.activation_contract, graph_mode=graph_mode,
             symbol_alias=scheme.moe_census_symbol_base if op.structure == "routed_moe" else None)
         result.update(agreement=agreement, problems=problems, platform=record["platform"], raw_launch=pair,
                       match_mode="literal_image_and_routed_alias" if op.structure == "routed_moe" else "literal_image_and_launch")
@@ -73,7 +74,8 @@ def capture_price_checks(contract, census, modules, plan, image):
     from prismaquant.commingling_receipt import OperatorScope
     from prismaquant.pact_campaign_io import evidence_admitted_cells
 
-    scope = SimpleNamespace(execution_mode=census["runtime"]["execution_mode"])
+    scope = SimpleNamespace(execution_mode=census["runtime"]["execution_mode"],
+                            graph_mode=census["runtime"].get("graph_mode", "none"))
     cells = evidence_admitted_cells(contract)
     checks = {}
     for key, raw in census["operators"].items():
@@ -98,15 +100,66 @@ def replay_price_census(request):
                     launch_agreement, operative_scales, replay_recipe=request.get("replay_recipe"))
 
 
+def is_compiled_decode_phase(graph_mode, *, batch_size, context_length):
+    """True when a phase is single-token decode (M == batch_size) under full_replay CUDA graphs."""
+    return graph_mode == "full_replay" and context_length == 1 and batch_size >= 1
+
+
+def serving_execution_scope(plan, spec):
+    """Resolve fail-closed (execution_mode, graph_mode, forward_compiled, enforce_eager, compilation_config)."""
+    pinned_mode = plan.get("execution_mode")
+    spec_mode = spec.get("execution_mode")
+    require(pinned_mode is None or spec_mode in (None, pinned_mode), "execution_mode differs from the plan")
+    execution_mode = pinned_mode if spec_mode is None else spec_mode
+    if execution_mode is None:
+        execution_mode = "eager"
+    require(execution_mode in ("eager", "compiled"), f"unsupported execution_mode {execution_mode!r}")
+
+    pinned_graph = plan.get("graph_mode")
+    spec_graph = spec.get("graph_mode")
+    require(pinned_graph is None or spec_graph in (None, pinned_graph), "graph_mode differs from the plan")
+    graph_mode = pinned_graph if spec_graph is None else spec_graph
+    if graph_mode is None:
+        graph_mode = "none"
+    require(graph_mode in ("none", "full_replay"), f"unsupported graph_mode {graph_mode!r}")
+
+    pinned_opts = plan.get("engine_options", {})
+    merged_opts = pinned_opts | spec.get("engine_options", {})
+    require(all(merged_opts[k] == v for k, v in pinned_opts.items()), "engine option differs from the plan")
+    compilation_config = merged_opts.get("compilation_config")
+    explicit_eager = merged_opts.get("enforce_eager")
+
+    if execution_mode == "eager":
+        require(graph_mode == "none", "eager execution_mode requires graph_mode='none'")
+        require(compilation_config is None and (explicit_eager is None or explicit_eager is True),
+                "eager execution_mode refuses compilation_config or enforce_eager=False")
+        return "eager", "none", False, True, None
+
+    require(graph_mode == "full_replay",
+            f"compiled execution_mode requires graph_mode='full_replay', got {graph_mode!r}")
+    require(isinstance(compilation_config, dict) and bool(compilation_config)
+            and (explicit_eager is None or explicit_eager is False),
+            "compiled execution_mode requires an explicit compilation_config dict and enforce_eager=False")
+    comp_mode = compilation_config.get("mode")
+    require(comp_mode == "NONE",
+            f"compiled full_replay requires compilation_config mode='NONE', got {comp_mode!r}")
+    cg_mode = compilation_config.get("cudagraph_mode")
+    require(cg_mode == "FULL_DECODE_ONLY",
+            f"compiled full_replay requires cudagraph_mode='FULL_DECODE_ONLY', got {cg_mode!r}")
+    return "compiled", graph_mode, False, False, compilation_config
+
+
 def serving_options(plan, spec):
+    _, _, _, enforce_eager, _ = serving_execution_scope(plan, spec)
     pinned = plan.get("engine_options", {})
     options = pinned | spec.get("engine_options", {})
     require(all(options[k] == v for k, v in pinned.items()), "engine option differs from the plan")
     require(options.setdefault("load_format", "safetensors") == "safetensors", "campaign requires the safetensors loader")
     require(options.keys() <= {"max_model_len", "max_num_seqs", "max_num_batched_tokens",
                                "gpu_memory_utilization", "kv_cache_memory_bytes", "language_model_only",
-                               "moe_backend", "load_format", "safetensors_load_strategy"}, "unknown campaign engine option")
-    return dict(options, model=spec["checkpoint"], dtype="bfloat16", enforce_eager=True,
+                               "moe_backend", "load_format", "safetensors_load_strategy",
+                               "compilation_config", "enforce_eager"}, "unknown campaign engine option")
+    return dict(options, model=spec["checkpoint"], dtype="bfloat16", enforce_eager=enforce_eager,
         tensor_parallel_size=plan["tensor_parallel"], distributed_executor_backend="mp" if plan["tensor_parallel"] > 1 else "uni",
         skip_tokenizer_init=True, enable_prefix_caching=False, async_scheduling=False, enable_chunked_prefill=False,
         trust_remote_code=False, **({"engram_config": {"disk_offload": True}} if plan["shared_files"] else {}))
@@ -263,16 +316,25 @@ def _measure_arm(stage, spec, base, output):
     topo = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "different measurement topology")
     trace = captured_trace(plan, spec, base) if stage == "stage2" and plan["stacks"] else None
+    execution_mode, graph_mode, forward_compiled, _, _ = serving_execution_scope(plan, spec)
     options = serving_options(plan, spec)
-    flags = {k: os.environ.get(k, "unset") for k in ("TESSERA_DENSE_FUSED", "TESSERA_FUSED_E4M3_MMA",
-             "VLLM_ENABLE_V1_MULTIPROCESSING", "VLLM_PLUGINS")}
+    decode_once = os.environ.get("TESSERA_E4M3_DECODE_ONCE", "unset")
+    require(execution_mode != "compiled" or decode_once != "1",
+            "TESSERA_E4M3_DECODE_ONCE=1 is unsupported under compiled execution_mode")
+    flag_names = ("TESSERA_DENSE_FUSED", "TESSERA_FUSED_E4M3_MMA", "VLLM_ENABLE_V1_MULTIPROCESSING", "VLLM_PLUGINS")
+    if execution_mode == "compiled":
+        flag_names = (*flag_names, "VLLM_USE_BREAKABLE_CUDAGRAPH")
+    flags = {k: os.environ.get(k, "unset") for k in flag_names}
     flags["engine_options"] = codec.encoded({k: v for k, v in options.items() if k != "model"}).decode()
     from importlib.metadata import version
     runtime = dict(**identity, packages={k:version(k) for k in ("vllm", "torch", "transformers")}, flags=flags, tp=plan["tensor_parallel"],
-        execution_mode="eager",
-        decode_once=os.environ.get("TESSERA_E4M3_DECODE_ONCE", "unset"))
+        execution_mode=execution_mode, decode_once=decode_once)
     if bank_sha256 is not None:
         runtime["built_extensions_sha256"] = bank_sha256
+    if graph_mode != "none":
+        runtime["graph_mode"] = graph_mode
+    if forward_compiled:
+        runtime["forward_compiled"] = True
     kind = spec.get("kind")
     is_teacher = stage == "stage4" and kind == "teacher"
     checkpoint = Path(spec["checkpoint"])
@@ -373,10 +435,12 @@ def _measure_arm(stage, spec, base, output):
     require(list(ranks) == list(range(degree)), "incomplete or unordered local vLLM ranks")
     def forward(prompts, *, mode, routes, stop_after=None):
         call("begin", mode=mode, prompts=prompts, routes=routes, stop_after=stop_after)
+        max_tokens = 2 if mode == "graph_whole" else 1
         generations = llm.generate([dict(prompt_token_ids=p) for p in prompts],
-            SamplingParams(temperature=0, max_tokens=1, logprobs=1, detokenize=False, ignore_eos=True), use_tqdm=False)
+            SamplingParams(temperature=0, max_tokens=max_tokens, logprobs=1, detokenize=False, ignore_eos=True), use_tqdm=False)
         rows = call("finish")
-        require_forward_geometry(rows, modules, prompts, plan)
+        if mode != "graph_whole":
+            require_forward_geometry(rows, modules, prompts, plan)
         return rows, generations
     try:
         if stage == "stage4":
@@ -420,16 +484,25 @@ def _measure_arm(stage, spec, base, output):
                     "execution order differs from bootstrap or across TP ranks")
             rng = Random(f"{spec['seed']}/{spec['arm']}/{phase}")
             draws = [defaultdict(list) for _ in ranks]
+            compiled_decode = is_compiled_decode_phase(graph_mode, batch_size=len(windows), context_length=length)
+            if compiled_decode and "max_num_seqs" in options:
+                require(len(windows) <= options["max_num_seqs"],
+                        "compiled decode batch_size exceeds max_num_seqs")
             for rep in range(spec["reps"]):
-                samples = [{side: {"left": {}} for side in ("A", "B")} for _ in ranks]
-                tasks = [(side, kind, None) for side in ("A", "B") for kind in ("joined", "isolated", "right", "whole")]
-                tasks.extend((side, "left", name) for side in ("A", "B") for name in order[:-1])
+                samples = [{side: ({} if compiled_decode else {"left": {}}) for side in ("A", "B")} for _ in ranks]
+                if compiled_decode:
+                    tasks = [(side, kind, None) for side in ("A", "B") for kind in ("isolated", "graph_whole")]
+                else:
+                    tasks = [(side, kind, None) for side in ("A", "B") for kind in ("joined", "isolated", "right", "whole")]
+                    tasks.extend((side, "left", name) for side in ("A", "B") for name in order[:-1])
                 rng.shuffle(tasks)
                 for side, kind, left in tasks:
                     if kind in ("isolated", "right"):
                         shuffled = order.copy() if kind == "isolated" else order[1:]
                         rng.shuffle(shuffled)
                         rows = call("isolate", order=shuffled, cycles=spec["isolated_stream_prime_cycles"])
+                    elif kind == "graph_whole":
+                        rows, _ = forward(prompts, mode="graph_whole", routes={})
                     else:
                         rows, _ = forward(prompts, mode=kind, routes=routes, stop_after=left)
                     for r, row in enumerate(rows):
@@ -439,6 +512,10 @@ def _measure_arm(stage, spec, base, output):
                             if kind == "isolated":
                                 for m, value in row.items():
                                     draws[r][m].append(value)
+                        elif kind == "graph_whole":
+                            require(row.get("graph_replays") == 1, "compiled decode step did not replay a FULL CUDA graph")
+                            sample["whole"] = row["whole"]
+                            sample["graph_replays"] = 1
                         else:
                             expected = order[:order.index(left)+1] if left else order
                             require(row["order"] == expected and all(captured[r]["records"][m] == rec
