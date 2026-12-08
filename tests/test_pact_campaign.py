@@ -5735,3 +5735,179 @@ def test_verify_served_native_extensions_stage4_strict_and_observed_set():
         verify_served_native_extensions(
             [{"rogue.so": d_bank}], {"0": {"rogue.so": [d1, d2]}}, runtime, scope, contract=contract,
         )
+
+
+def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put):
+    import shutil
+    from safetensors.torch import save
+    from prismaquant.pact_campaign_receipt import assemble_stage2, pool_boundary_observations
+    from prismaquant.pact_v2_binder import PinnedFile, WorkloadCaps, prefill_workload, solve_and_publish_v2
+    from prismaquant.tessera_runtime_contract import installed_runtime_snapshot
+
+    # Occurrence-weighted pooling gives every physical edge occurrence equal weight across fit arms.
+    assert pool_boundary_observations([[(1.20, 0.04, 2)], [(1.50, 0.02, 1)]]) == [pytest.approx((0.90, 0.02))]
+
+    snapshot = installed_runtime_snapshot()
+    fmt_lo, fmt_hi = f"{BF}_R512", f"{BF}_R1024"
+    fmts = [fmt_lo, fmt_hi]
+    modules = (
+        ("model.layers.0.qkv", 0, "qkv"),
+        ("model.layers.0.out", 0, "out"),
+        ("model.layers.1.qkv", 1, "qkv"),
+        ("model.layers.1.out", 1, "out"),
+    )
+    order = [m for m, _, _ in modules]
+    launch = ["tessera::fused_window_dense", "native_fused_window_dense_bf16"]
+    ext = {"tessera_routed_fused_value.so": "1" * 64}
+    fit = write(tmp_path, "fit", save({"input_ids": torch.arange(1024, dtype=torch.int32).reshape(2, 512)}))
+    gate = write(tmp_path, "gate", save({"input_ids": (torch.arange(1024, dtype=torch.int32) + 2048).reshape(2, 512)}))
+    source_files = put("files", {"model.safetensors": "1" * 64})
+    contract_ref = write(tmp_path, "contract.json", snapshot.raw)
+    rt = dict(
+        **QWEN4_CODE, packages={"torch": "2.14.0+cu130"}, tp=1,
+        flags={"engine_options": '{"dtype":"bfloat16"}'}, execution_mode="eager",
+        decode_once="0", contract_sha256=snapshot.sha256, image_digest=QWEN4_IMAGE.split("@")[1],
+    )
+
+    def build_inputs(tag, *, bad_group=False, hetero_rows=False):
+        blocks = [
+            dict(layer_index=layer, input_alias=f"in{mi}", module=mod, members=[mod],
+                 operator_suffix=mod, group_name=("" if bad_group and mod == order[0] else grp),
+                 candidate_formats=[[f, f] for f in fmts])
+            for mi, (mod, layer, grp) in enumerate(modules)
+        ]
+        edges = [
+            dict(edge_id=f"{blocks[i]['group_name']}->{blocks[i + 1]['group_name']}", left_block=i, right_block=i + 1)
+            for i in range(len(blocks) - 1)
+        ]
+        topo = put(f"topo-{tag}.json", dict(blocks=blocks, edges=edges, fixed_wire_manifest={}, fixed_wire=0))
+        plan_doc = dict(
+            tensor_parallel=1, topology_sha256=topo["sha256"], stacks={},
+            source_keys={m: f"{m}.weight" for m in order}, output_head_tensor=None, expert_units={},
+            fixed_members={}, producer_modules={m: m for m in order}, runtime_modules={m: m for m in order},
+            rank_shapes={m: [2048 if hetero_rows and m == order[2] else 1024, 1024] for m in order},
+            architectures=[QWEN4_ARCH], environment={"serving": {"image": QWEN4_IMAGE}},
+        )
+        profile = profile_from_config(plan_doc)
+        plan_doc["runtime_modules"] = {m: profile.to_vllm_internal_name(m) for m in order}
+        plan = put(f"plan-{tag}.json", plan_doc)
+        protocol_meta = dict(
+            source_files_sha256=source_files["sha256"], split="fit", ids_sha256=fit["sha256"],
+            routing_sha256=None, plan_inputs_sha256=plan["sha256"],
+            phases={"prefill": dict(windows=[0], context_length=512)}, reps=8,
+        )
+        arms = {}
+        for idx, (arm, rung, fmt) in enumerate((("lo", 512, fmt_lo), ("hi", 1024, fmt_hi))):
+            mods_manifest, ops, backings, wire_bytes, launches = {}, {}, [], {}, {}
+            backings.append(dict(rank=0, backing="s0", byte_count=64,
+                                 owners=[dict(operator="stock", module="norm", tensor="weight")]))
+            total_wire = 0
+            for mi, m in enumerate(order):
+                rows = 2048 if hetero_rows and m == order[2] else 1024
+                sz = 80 + idx * 10 + mi
+                total_wire += sz
+                wire_bytes[m] = sz
+                mods_manifest[m] = dict(
+                    family="TESSERA_BF16", activation_contract="bf16_unquantized", container_bytes=sz,
+                    roles=[dict(tensor=f"{m}.weight", rows=rows, cols=1024, q256=rung, cached_blob_sha256="a" * 64)],
+                )
+                op_key = f"{fmt}/{m}"
+                ops[op_key] = dict(
+                    rank=0, modules=[m], family=BF, structure="dense", activation_contract="bf16_unquantized",
+                    quantizer="bf16_unquantized", role_order=[m], role_rows=[rows], columns=1024,
+                    reference_rungs=[rung], alias=f"in{mi}", launches={"prefill": launch},
+                )
+                backings.append(dict(rank=0, backing=f"w{mi}", byte_count=sz,
+                                     owners=[dict(operator=op_key, module=m, tensor="wire")]))
+                launches[m] = dict(
+                    kind="dense", symbol=launch[0], decoder=launch[1], policy="TESSERA_BF16:resident",
+                    platform="sm_121", shape=f"M512:N{rows}:K1024", contract="bf16_unquantized",
+                    state="served", reason=None,
+                )
+            manifest = put(f"manifest-{tag}-{arm}", dict(modules=mods_manifest, totals=dict(on_disk_bytes=total_wire)))
+            census = put(f"census-{tag}-{arm}", dict(
+                arm=arm, rank=0, operators=ops, measurement=protocol_meta, fixed_modules=["norm"],
+                native_extensions=ext, checkpoint_manifest_sha256=manifest["sha256"],
+                placement=dict(layout="uniform"), isolated_stream_prime_cycles=2000,
+                backings=backings, resident_cuda_bytes=64 + total_wire,
+                launch_records={"prefill": launches}, wire_container_bytes=wire_bytes, runtime=rt,
+            ))
+            # L0 qkv->out = 0.40ms, L1 qkv->out = 0.80ms => pooled qkv->out = 0.60ms (x2 = 1.20ms).
+            # L0.out->L1.qkv = 0.30ms (x1). Whole residual above sum(iso)+1.50ms = 0.25ms.
+            iso = {m: 2.0 + idx for m in order}
+            left_t = {order[0]: 2.0, order[1]: 2.0, order[2]: 2.0}
+            right_t = {order[1]: 2.0, order[2]: 2.0, order[3]: 2.0}
+            joined_t = {order[1]: 4.40, order[2]: 4.30, order[3]: 4.80}
+            draw = dict(isolated=iso, left=left_t, right=right_t, joined=joined_t, whole=sum(iso.values()) + 1.75)
+            trials = put(f"trials-{tag}-{arm}", dict(
+                census_sha256=census["sha256"], prime_cycles=2000, measurement=protocol_meta,
+                rows=[dict(phase="prefill", rep=r, order=order, A=draw, B=draw) for r in range(8)],
+            ))
+            arms[arm] = dict(census=[census], trials=[trials], manifest=manifest)
+        return topo, plan, dict(
+            plan_inputs=plan, topology=topo, source_files=source_files, fit_ids=fit, gate_ids=gate,
+            image=QWEN4_IMAGE, scope=dict(checkpoint_kind="checkpoint"), arms=arms,
+        )
+
+    # 1. Positive multi-layer pooling + multiplicity checkpoint residual + M=512 prefill Stage 3 solve.
+    topo, plan, stage2_spec = build_inputs("ok")
+    out = tmp_path / "stage2-ok"
+    assemble_stage2(stage2_spec, tmp_path, out)
+    receipt = campaign_json((out / "commingling_penalties.json").read_bytes())
+    trace = read_pin(out, receipt["evidence"]["trace"])
+    assert trace == {"edges": [
+        ["qkv->out", order[0], order[1]],
+        ["out->qkv", order[1], order[2]],
+        ["qkv->out", order[2], order[3]],
+    ]}
+    by_edge = {r["edge"]: r["price"]["admitted_ticks"] for r in receipt["boundary_rows"]}
+    assert by_edge == {"qkv->out": 600_000, "out->qkv": 300_000}
+    assert [r["price"]["admitted_ticks"] for r in receipt["checkpoint_rows"]] == [250_000]
+
+    catalog = put("catalog.json", {"catalog": {
+        fmt: {m: dict(blob_sha256="a" * 64, source_wire_sha256="b" * 64) for m in order} for fmt in fmts
+    }})
+    b2 = put("b2.json", dict(
+        plan_inputs_sha256=plan["sha256"], weights_sha256="1" * 64, routing_traces_sha256=None,
+        fit_ids_sha256=fit["sha256"], total_seqs=2, k_probes=1, seed_base=42, seq_len=512,
+        token_scope="fixture", probe_distribution="fixture", temperature=1, components=[],
+        per_unit={m: {fmt_lo: dict(b2=2.0, shape=[1024, 1024], wire_sha256="b" * 64),
+                      fmt_hi: dict(b2=1.0, shape=[1024, 1024], wire_sha256="b" * 64)} for m in order},
+    ))
+    prices_dir = tmp_path / "prices-ok"
+    price_spec = dict(
+        plan_inputs=plan, topology=topo, receipt=file_pin(out / "commingling_penalties.json"),
+        scope=file_pin(out / "scope.json"), catalog=catalog, sensitivity=[b2],
+        runtime_contract=contract_ref, image=QWEN4_IMAGE, trial_evidence="trace",
+    )
+    assemble_prices(price_spec, tmp_path, prices_dir,
+                    lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)
+    solved = solve_and_publish_v2(
+        receipt=PinnedFile(out / "commingling_penalties.json", file_sha256hex(out / "commingling_penalties.json")),
+        expected_scope=receipt["scope"],
+        schedule=PinnedFile(prices_dir / "schedule.json", file_sha256hex(prices_dir / "schedule.json")),
+        workload=prefill_workload(512), caps=WorkloadCaps(None, None, None, None),
+        objective="prefill_ms", goal="frontier",
+    )
+    assert solved["complete"] is True and solved["status"] == "complete"
+    # lo uniform point: 4*2.0ms + 2*0.60ms + 0.30ms + 0.25ms = 9.75ms = 9_750_000 ticks.
+    lo_point, = [p for p in solved["points"] if set(p["assignment"].values()) == {fmt_lo}]
+    assert lo_point["workload_ticks"] == 9_750_000
+
+    # 2. Fail-closed refusals: missing group_name, heterogeneous geometry, stale layer-unique trace edge IDs.
+    with pytest.raises(ValueError, match="missing topology group_name"):
+        assemble_stage2(build_inputs("nogrp", bad_group=True)[2], tmp_path, tmp_path / "stage2-nogrp")
+    with pytest.raises(ValueError, match="heterogeneous operator geometry"):
+        assemble_stage2(build_inputs("hetero", hetero_rows=True)[2], tmp_path, tmp_path / "stage2-hetero")
+    stale_out = tmp_path / "stage2-stale"
+    shutil.copytree(out, stale_out)
+    stale_trace = codec.encoded({"edges": [[f"{a}->{b}", a, b] for a, b in zip(order, order[1:])]})
+    (stale_out / "trace.json").write_bytes(stale_trace)
+    stale_receipt = campaign_json((stale_out / "commingling_penalties.json").read_bytes())
+    stale_receipt["evidence"]["trace"]["sha256"] = file_sha256hex(stale_out / "trace.json")
+    stale_receipt["evidence"]["trace"]["byte_count"] = len(stale_trace)
+    (stale_out / "commingling_penalties.json").write_bytes(codec.encoded(stale_receipt))
+    with pytest.raises(ValueError, match="measured trace edge classes differ from planned topology"):
+        assemble_prices(price_spec | {"receipt": file_pin(stale_out / "commingling_penalties.json")},
+                        tmp_path, tmp_path / "prices-stale",
+                        lambda *a, **k: {"agreement": {"agrees": True}, "problems": []}, lambda _info: None)

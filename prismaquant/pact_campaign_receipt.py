@@ -17,6 +17,23 @@ from .pact_v2_schedule_builder import assemble_commingling_receipt
 from .student_t import student_t_upper_tail
 
 
+def structural_edge_id(blocks, left, right):
+    left_group = blocks[left].get("group_name")
+    right_group = blocks[right].get("group_name")
+    require(isinstance(left_group, str) and left_group and isinstance(right_group, str) and right_group,
+            f"missing topology group_name for edge {left}->{right}")
+    return f"{left_group}->{right_group}"
+
+
+def pool_boundary_observations(cases):
+    """Pool rep-aligned (sum_ab, sum_aa, count) boundary sums across arms weighted by physical occurrence count."""
+    return [
+        (sum(ab for ab, _, _ in values) / sum(n for _, _, n in values),
+         sum(aa for _, aa, _ in values) / sum(n for _, _, n in values))
+        for values in zip(*cases, strict=True)
+    ]
+
+
 def canonical_owners(row):
     return tuple(sorted((owner["operator"], owner["module"], owner["tensor"]) for owner in row["owners"]))
 
@@ -219,6 +236,7 @@ def assemble_stage2(spec, base, output):
     observed_binaries = {str(r): {} for r in ranks}
     censuses = defaultdict(list)
     boundaries, checkpoints = defaultdict(list), defaultdict(lambda:defaultdict(list))
+    group_geometry = {}
     runtime, phases, prime, order, phase_shapes = None,None,None,None,None
     assignments = {"fit":set(), "gate":set()}
     for arm, records in spec["arms"].items():
@@ -283,6 +301,13 @@ def assemble_stage2(spec, base, output):
             require(arm_inputs in (None, inputs), "different trials across ranks")
             arm_inputs = inputs
             by_name = {op["modules"][0]:op for op in census["operators"].values()}
+            for name, op in by_name.items():
+                if name in blocks:
+                    group = blocks[name].get("group_name")
+                    require(isinstance(group, str) and group, f"missing topology group_name for {name}")
+                    geom = (op["structure"], tuple(op["role_rows"]), op["columns"])
+                    require(group_geometry.setdefault((r, group), geom) == geom,
+                            f"topology group_name {group!r} pools heterogeneous operator geometry at {name}")
             launches = {name: (op["family"], op["launches"]) for name, op in by_name.items()}
             require(arm_launches in (None, launches), "different native launches across ranks")
             arm_launches = launches
@@ -301,27 +326,32 @@ def assemble_stage2(spec, base, output):
             synchronous.setdefault(arm,{})[phase] = {
                 name:mean(draw[side]["isolated"][name] for draw in rows for side in ("A","B")) for name in rows[0]["order"]}
             pairs,whole = defaultdict(list),[]
+            arm_edges = None
             for row in rows:
                 trace = row["order"]
                 require(order in (None,trace) and set(trace)==variable.keys() and len(trace)==len(variable), "different live order")
                 order = trace
                 prices=defaultdict(list)
+                sequence = []
                 for left,right in zip(trace,trace[1:]):
-                    edge=(f"{left}->{right}",tuple(by_name[left]["launches"][phase]),tuple(by_name[right]["launches"][phase]))
+                    edge=(structural_edge_id(blocks, left, right),tuple(by_name[left]["launches"][phase]),tuple(by_name[right]["launches"][phase]))
                     a,b=(d["joined"][right]-d["left"][left]-d["right"][right] for d in (row["A"],row["B"]))
                     prices[edge].append(((a+b)/2,b-a))
+                    sequence.append(edge)
+                require(arm_edges in (None, sequence), "different edge sequence across reps")
+                arm_edges = sequence
                 for edge,v in prices.items():
-                    pairs[edge].append(tuple(map(mean,zip(*v,strict=True))))
+                    pairs[edge].append((sum(ab for ab,_ in v), sum(aa for _,aa in v), len(v)))
                 a,b=(d["whole"]-sum(d["isolated"].values()) for d in (row["A"],row["B"]))
                 whole.append(((a+b)/2,b-a))
             if layout!="alternating":
                 for edge,values in pairs.items():
                     boundaries[phase,*edge].append(values)
-            checkpoints[phase,families][layout].append((whole,list(pairs),Counter(op["family"] for op in by_name.values())))
+            checkpoints[phase,families][layout].append((whole,arm_edges,Counter(op["family"] for op in by_name.values())))
     require(order and set(blocks) <= set(order), "missing block trace")
     solver_order = [n for n in order if n in blocks]
     evidence["synchronous_isolated"] = write(output,"isolated.json",codec.encoded(synchronous))
-    edges = [[f"{l}->{r}",l,r] for l,r in zip(solver_order,solver_order[1:])]
+    edges = [[structural_edge_id(blocks, l, r),l,r] for l,r in zip(solver_order,solver_order[1:])]
     trace = dict(edges=edges) if edges else dict(edges=edges, order=solver_order)
     evidence["trace"] = write(output,"trace.json",codec.encoded(trace))
     binaries = normalize_stage2_native_extensions(observed_binaries, runtime)
@@ -370,7 +400,7 @@ def assemble_stage2(spec, base, output):
                                      modules={k:v["modules"] for k,v in operators.items()},backings=backings)))
     def pooled(cases):
         return [tuple(map(mean,zip(*values,strict=True))) for values in zip(*cases,strict=True)]
-    boundary_rows = [dict(phase=ph,edge=edge,left=left,right=right,observation=dict(**paired_observation(pooled(v)),
+    boundary_rows = [dict(phase=ph,edge=edge,left=left,right=right,observation=dict(**paired_observation(pool_boundary_observations(v)),
                      evidence="protocol",aa_evidence="protocol")) for (ph,edge,left,right),v in boundaries.items()]
     mixed_specs = spec.get("mixed_specs", plan.get("mixed_specs", {}))
     mixed_capture = any(len(set(op["reference_rungs"])) > 1 for op in operators.values())

@@ -321,7 +321,12 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
     if planned:
         ordered = tuple(planned_blocks[module] for module in order)
         require(all(tuple(b.members) == members[b.module] for b in ordered), "producer role order differs from plan")
-        topology = replace(planned, blocks=ordered, edges=topology.edges, fixed_resident=live_fixed)
+        expected_edges = tuple(
+            EdgeTopology(f"{left.group_name}->{right.group_name}", i, i + 1)
+            for i, (left, right) in enumerate(zip(ordered, ordered[1:]))
+        )
+        require(topology.edges == expected_edges, "measured trace edge classes differ from planned topology")
+        topology = replace(planned, blocks=ordered, edges=expected_edges, fixed_resident=live_fixed)
         wire.update({(m, pinned[m]): n for m, n in fixed_frames.items()})
     if specs:
         if degree > 1:
