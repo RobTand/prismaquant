@@ -3132,6 +3132,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     if scenario == "rung_structure":
         family, route, activation = FP8, "TESSERA_FP8", "e4m3_per_row_unfloored_t2"
         pair = ("tessera::fused_window_dense_t2", "native_fused_window_dense_e4m3mma_t2")
+        scope["tessera_e4m3_decode_once"] = "unset"
     rung = 1088 if scenario in ("rung_structure", "mislabeled_rung") else 1024
     rows, cols, wire_bytes = 8, 8, 8
     if static:

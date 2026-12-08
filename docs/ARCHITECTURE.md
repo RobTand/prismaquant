@@ -26655,7 +26655,7 @@ The command prints the schedule SHA-256.
 It rounds CI95 endpoints outward and the matched A/A `q95` band inward to integer ticks before it classifies each price.
 A mixed-family checkpoint requires a held-out interval within the held-out A/A equivalence band.
 If the held-out comparison is absent or fails equivalence, the builder clears the fitted bounds and records `hold`.
-The scope records `tessera_e4m3_decode_once` as the string `"unset"`, `"0"`, or `"1"`.
+The scope records `tessera_e4m3_decode_once` as the string `"unset"`, `"0"`, or `"1"`. Two-term dense E4M3 (`e4m3_per_row_unfloored_t2`) never attaches a decode-once copy (`decoded.weight`/`decoded.scale`) and refuses explicit `tessera_e4m3_decode_once="1"` (#5982).
 For a full census, the builder requires every backing row to name the `resident_tensors` evidence reference. The receipt loader verifies the files.
 
 CPU controls run in `tests/test_pact_v2_schedule_builder.py`.

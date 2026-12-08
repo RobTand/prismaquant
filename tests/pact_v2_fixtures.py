@@ -83,7 +83,7 @@ def census_row(rank, backing, size, owners):
 
 def register(receipt, key, op):
     receipt["scope"]["operators"][key] = op
-    if op["family"] == FP8:
+    if op["family"] == FP8 and op.get("activation_contract") != "e4m3_per_row_unfloored_t2":
         rows = sum(op["role_rows"])
         for m in op["modules"]:
             for tensor, size in (("decoded.weight", rows*op["columns"]), ("decoded.scale", 4*rows)):

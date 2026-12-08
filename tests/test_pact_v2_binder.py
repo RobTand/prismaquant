@@ -644,6 +644,7 @@ def test_physical_receipt_requires_the_same_activation_operator(tmp_path, receip
     wire = receipt_fixture(tmp_path)
     scope = op_row(FP8, "x", ("x",), (1024,))
     if receipt_matches:
+        wire["scope"]["tessera_e4m3_decode_once"] = "unset"
         scope["activation_contract"] = FP8_T2
     register(wire, "fp8", scope)
     wire["checkpoint_rows"] = [dict(phase=D, active_set=[FP8], price=price(0))]
@@ -662,6 +663,7 @@ def test_shared_fp8_alias_separates_t1_and_t2_and_default_scope_round_trips(tmp_
     from prismaquant.activation_operators import FP8_T2
 
     wire = receipt_fixture(tmp_path)
+    wire["scope"]["tessera_e4m3_decode_once"] = "unset"
     t1 = "fp8_per_token_dynamic"
     for key, activation in (("one", t1), ("two", FP8_T2)):
         register(wire, key, op_row(FP8, key, ("proj",), (1024,)) |

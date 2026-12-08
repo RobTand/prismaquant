@@ -23,7 +23,7 @@ from typing import Any, Literal, TypeVar
 from .contract_checks import Contract, unique_json_object
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .staged_manifest import open_regular
-from .activation_operators import candidate_format, resolve_activation_contract
+from .activation_operators import FP8_T2, candidate_format, resolve_activation_contract
 from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
 
 __all__ = [
@@ -390,6 +390,11 @@ class ComminglingScope:
             check.require(d["structure"] == "routed_moe" or op.structure == "dense", "routed operator in a dense scope")
             check.integer(op.rank, where="operator rank", minimum=0, maximum=d["tensor_parallel"] - 1)
             check.require(op.launches.keys() == d["phases"].keys(), "operator launches differ from phases")
+            check.require(
+                not (d["tessera_e4m3_decode_once"] == "1" and op.structure == "dense"
+                     and op.family == _E4M3 and op.activation_contract == FP8_T2),
+                "tessera_e4m3_decode_once=1 is unsupported for two-term dense E4M3",
+            )
             owners.extend((op.rank, module, *op.format_scope) for module in op.modules)
         _distinct(owners, "rank/module/format")
         d["fixed_launches"] = _receipt_map(d["fixed_launches"], "fixed_launches", lambda pairs:
@@ -1059,7 +1064,10 @@ def _resident_inventory(raw, scope, basis, evidence):
     check.require(basis in ("resident_tensors", "decoded_copy_only"), "unknown resident inventory basis")
     decoded_ops = {}
     if scope.tessera_e4m3_decode_once != "0" and scope.tessera_serve_mode == "resident" and not scope.forward_compiled:
-        decoded_ops = {k: op for k, op in scope.operators.items() if op.structure == "dense" and op.family == _E4M3}
+        decoded_ops = {
+            k: op for k, op in scope.operators.items()
+            if op.structure == "dense" and op.family == _E4M3 and op.activation_contract != FP8_T2
+        }
     rows, seen_tensors, seen_backings = [], set(), set()
     for item in _row_array(raw, "resident_inventory"):
         d = _record_fields(ResidentInventoryRow, item)
