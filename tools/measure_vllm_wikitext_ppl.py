@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import sys
 import time
 from pathlib import Path
@@ -23,6 +22,7 @@ from tools.gold_engine_options import (
     add_gold_engine_arguments,
     gold_engine_kwargs,
     gold_provenance,
+    resolve_serve_image as _resolve_serve_image,
     validate_gold_engine_arguments,
 )
 from tools.gold_measurement_fidelity import wikitext_ppl_fidelity
@@ -100,24 +100,6 @@ def _validate_workload_args(args) -> None:
             or value < 2
         ):
             raise ValueError(f"--{name.replace('_', '-')} must be an integer >= 2")
-
-
-def _resolve_serve_image(args) -> str:
-    """The container image this measurement runs in -- never guessed.
-
-    The image used to come from the Gridbook lane's serving pin, retired
-    2026-09-02 (archive/gridbook_lane_2026-09-02/), so a caller could get one
-    without naming it. A wrong image tag is a silent reproducibility confound
-    (R15), so this fails closed: name it with --serve-image or PQ_SERVE_IMAGE.
-    """
-    image = (args.serve_image or os.environ.get("PQ_SERVE_IMAGE") or "").strip()
-    if not image:
-        raise RuntimeError(
-            "the serving container image is unknown: pass --serve-image or "
-            "set PQ_SERVE_IMAGE. The serve fingerprint that makes two PPL "
-            "numbers comparable is not evidence without it."
-        )
-    return image
 
 
 def _provenance(args) -> dict:

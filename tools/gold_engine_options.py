@@ -37,6 +37,7 @@ __all__ = [
     "gold_fabric_request",
     "gold_provenance",
     "headless_peer_argv",
+    "resolve_serve_image",
     "validate_gold_engine_arguments",
 ]
 
@@ -334,6 +335,22 @@ def parse_headless_peer_argv(argv: list[str]) -> tuple[str, int, dict[str, Any]]
             f"peer argv states {', '.join(stated)} without --compilation-config: "
             "headless_peer_argv states it only for a declared compilation config")
     return model, node_rank, kwargs
+
+
+def resolve_serve_image(args: argparse.Namespace) -> str:
+    """The container image a gold measurement runs in -- never guessed.
+
+    A wrong image tag is a silent reproducibility confound (R15), so this
+    fails closed: name it with --serve-image or PQ_SERVE_IMAGE.
+    """
+    image = (args.serve_image or os.environ.get("PQ_SERVE_IMAGE") or "").strip()
+    if not image:
+        raise RuntimeError(
+            "the serving container image is unknown: pass --serve-image or "
+            "set PQ_SERVE_IMAGE. The serve fingerprint that makes two gold "
+            "numbers comparable is not evidence without it."
+        )
+    return image
 
 
 def gold_provenance(tool: str, args: argparse.Namespace, *, engine_kwargs,
