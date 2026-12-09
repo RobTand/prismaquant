@@ -14961,6 +14961,16 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_digest_export_lane_1599",
+    path = "tests/test_digest_export_lane_1599.py",
+    library = ":test_digest_export_lane_1599_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_gate_node_partition",
     path = "tests/test_gate_node_partition.py",
     library = ":test_gate_node_partition_lib",
@@ -32949,6 +32959,22 @@ pq_py_library(
     ],
     deps = [
         "//:experiments/pq267_native_receipt_qualification",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "test_digest_export_lane_1599_lib",
+    srcs = [
+        "test_digest_export_lane_1599.py",
+    ],
+    data = [
+        ":files/fixtures",
+        "test_digest_export_lane_1599.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
         "@pq_pip//pytest",
     ],
 )
