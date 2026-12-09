@@ -18745,7 +18745,7 @@ bit target and tolerance. Otherwise the binned search proceeds as before.
 The outer exact artifact/sidecar budget filter remains mandatory. This avoids
 rounding away a feasible zero-loss endpoint without a BF16-specific default,
 changing DP bin charges, re-probing or claiming global artifact optimality.
-Gate: `tests/test_allocator_quality_endpoint.py`.
+Gate: `tests/test_allocator_solver_bins.py`.
 
 Re-stamped (2026-09-07, `fix/joint-aura-validation-cost`) for allocator-local
 joint-AURA probe identity reuse. After loading a cost table, the allocator
