@@ -256,6 +256,16 @@ def test_package_loader_needs_only_the_initializer_in_its_directory(tmp_path):
     assert 'archive/irrelevant/__init__.py' not in found.runs('prismaquant/loader.py')
 
 
+def test_a_handwritten_file_loaded_by_path_brings_what_it_loads(tmp_path):
+    # graph_impact_imports loads tools/bazel/build_files.py, which loads tools/ci/gate_select.py (#5669).
+    loads = ('from importlib.util import spec_from_file_location\nfrom pathlib import Path\n'
+             'ROOT = Path(__file__).resolve().parents[2]\nspec_from_file_location("x", ROOT / {!r})\n')
+    found = evidence(tmp_path, {'tools/ci/imports.py': loads.format('tools/bazel/generator.py'),
+                                'tools/bazel/generator.py': loads.format('tools/ci/selector.py'),
+                                'tools/ci/selector.py': 'import json\n'})
+    assert 'tools/ci/selector.py' in found.of('tools/ci/imports.py')[0]
+
+
 def test_bare_file_names_count_only_when_a_path_is_built_from_them():
     tree = ast.parse(
         "SCRIPTS = ('worker_loop.py', 'tier_loop.py')\n"
