@@ -14938,6 +14938,21 @@ pq_py_test(
 )
 
 pq_py_test(
+    name = "test_is_sha256hex_core_3061",
+    path = "tests/test_is_sha256hex_core_3061.py",
+    library = ":test_is_sha256hex_core_3061_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_diverse_calibration_target_domain_audit",
     path = "tests/test_diverse_calibration_target_domain_audit.py",
     library = ":test_diverse_calibration_target_domain_audit_lib",
@@ -41795,6 +41810,24 @@ pq_py_test(
         ":test_tessera_joint_aura_lib",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_is_sha256hex_core_3061_lib",
+    srcs = [
+        "test_is_sha256hex_core_3061.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/calibration_data",
+        "//:prismaquant/joint_catalog_extension",
+        "//:prismaquant/joint_layer_quanta",
+        "//:prismaquant/shipcard_slots",
+        "//:prismaquant/streamed_model_identity",
+        "//:prismaquant/streaming_production_cache",
+        "//:prismaquant/tessera_route_trace_gate",
+        "@pq_pip//pytest",
+    ],
 )
 
 pq_py_library(
