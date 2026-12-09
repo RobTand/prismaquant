@@ -118,6 +118,27 @@ def test_a_report_that_cannot_be_carried_never_fails_a_finished_capture(
     json.dumps(block, sort_keys=True, allow_nan=False)
 
 
+
+def test_produced_output_records_keep_the_replaced_json_bytes(tmp_path):
+    """#2541: the spaced strict default=repr profile keeps the replaced json.dumps text."""
+    from prismaquant.joint_cost_stage_a import (
+        FAILED_PRODUCED_OUTPUT_RECORDS, _failed_produced_output_record, _produced_output_block)
+
+    class Owner:
+        def produced_output_report(self):
+            return {"b": OwnerLock, "a": [1.5, "\u00e9"]}
+
+    recipe = {"sort_keys": True, "default": repr, "allow_nan": False}
+    expected = json.loads(json.dumps(Owner().produced_output_report(), **recipe))
+    assert _produced_output_block(Owner()) == {"produced_output": expected}
+    with pytest.raises(RuntimeError):
+        with _failed_produced_output_record(tmp_path, Owner()):
+            raise RuntimeError("boom")
+    line, = (tmp_path / FAILED_PRODUCED_OUTPUT_RECORDS).read_text().splitlines()
+    parsed = json.loads(line)
+    assert parsed["produced_output"] == expected and parsed["error"] == "RuntimeError: boom"
+    assert line == json.dumps(parsed, **recipe)
+
 # Moved from test_stage_a_produced_stager (PQ #6031).
 # Only owner bookkeeping remains; asynchronous IO belongs to io_engine.
 def test_the_owner_lock_is_given_up_around_a_call_and_taken_back():

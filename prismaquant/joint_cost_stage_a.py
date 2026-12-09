@@ -48,7 +48,8 @@ import torch
 
 from .cost_stage_checkpoint import atomic_write_bytes, canonical_json_sha256
 from .dev_mode import NOT_COMPUTED, dev_mode_enabled, seal_check
-from .digests import DIRECT_ASCII_INDENT2_LAX, INSERTION_ASCII_SPACED_LAX, bytes_sha256hex, indent2_json_file_bytes
+from .digests import (DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_SPACED_STRICT_DEFAULT_REPR,
+                      INSERTION_ASCII_SPACED_LAX, bytes_sha256hex, indent2_json_file_bytes)
 from .stage_a_selected_row_diagnostic import (
     RECEIPT_SCHEMA as DIAGNOSTIC_RECEIPT_SCHEMA,
     SelectedRowDiagnosticRefused, bind_diagnostic_draw, diagnostic_marker_path,
@@ -2318,8 +2319,8 @@ def _produced_output_block(storage) -> dict:
         report = produced()
         if report is None:
             return {}
-        return {"produced_output": json.loads(json.dumps(
-            report, sort_keys=True, default=repr, allow_nan=False))}
+        return {"produced_output": json.loads(
+            DIRECT_ASCII_SPACED_STRICT_DEFAULT_REPR.text(report))}
     except Exception as exc:
         return {"produced_output": {"report_error": repr(exc)[:400]}}
 
@@ -2349,11 +2350,11 @@ def _failed_produced_output_record(space, storage, *, path=None):
         try:
             block = _produced_output_block(storage)
             if block:
-                line = json.dumps({
+                line = DIRECT_ASCII_SPACED_STRICT_DEFAULT_REPR.text({
                     "schema": "prismaquant.stage_a.produced_output_failure.v1",
                     "unix": time.time(),
                     "error": f"{type(error).__name__}: {error}"[:2000],
-                    **block}, sort_keys=True, default=repr, allow_nan=False)
+                    **block})
                 target = (Path(space) / FAILED_PRODUCED_OUTPUT_RECORDS if path is None
                           else Path(path))
                 target.parent.mkdir(parents=True, exist_ok=True)

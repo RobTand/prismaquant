@@ -38,7 +38,8 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
-from .digests import DIRECT_ASCII_SPACED_STRICT, INSERTION_ASCII_SPACED_LAX, bytes_sha256hex
+from .digests import (DIRECT_ASCII_INDENT2_STRICT_DEFAULT_STR, DIRECT_ASCII_SPACED_STRICT,
+                      INSERTION_ASCII_SPACED_LAX, bytes_sha256hex, indent2_json_file_bytes)
 from .joint_campaign_ledger import (LAYER_QUANTUM_SCHEMA as QUANTUM_RECORD_SCHEMA,
                                    require_quantum_identity, require_quantum_campaign)
 from .cost_stage_checkpoint import atomic_write_bytes, canonical_json_sha256
@@ -3697,8 +3698,7 @@ def write_failure_counters(record, *, counters, io_spans, sampler, error,
         path = Path(target)
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_bytes(
-            path, (json.dumps(document, sort_keys=True, indent=2,
-                              allow_nan=False, default=str) + "\n").encode())
+            path, (DIRECT_ASCII_INDENT2_STRICT_DEFAULT_STR.text(document) + "\n").encode())
         print(f"quantum counters: wrote the failed run's counters to {path} "
               f"(open spans {open_names})", flush=True)
         return path
@@ -3739,15 +3739,14 @@ def publish_quantum_outputs(record, *, payload, result, counters,
     result["passed"] = status == "complete"
     counters = {**counters, "outcome": {"status": status}}
     counters_path = Path(record["output_space"]["counters"])
-    counters_bytes = (
-        json.dumps(counters, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+    counters_bytes = indent2_json_file_bytes(counters)
     atomic_write_bytes(counters_path, counters_bytes)
     result["counters"] = {"path": str(counters_path),
                           "sha256": bytes_sha256hex(counters_bytes),
                           "bytes": len(counters_bytes)}
     atomic_write_bytes(
         Path(record["output_space"]["results"]),
-        (json.dumps(result, sort_keys=True, indent=2, allow_nan=False) + "\n").encode())
+        indent2_json_file_bytes(result))
     status_record = {
         "schema": QUANTUM_STATUS_SCHEMA,
         "quantum_id": record["quantum_id"],
