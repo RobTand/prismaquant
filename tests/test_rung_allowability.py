@@ -9,7 +9,7 @@ import pytest
 
 from prismaquant.allocator_contracts import FormatApplicability
 
-from _rung_publication import BUILD, FAMILY, _formats, _load, publication
+from _rung_publication import BUILD, FAMILY, _formats, _load, allowability_cli_args, publication
 from prismaquant import rung_allowability, tessera_lane, tessera_menu
 
 
@@ -226,3 +226,33 @@ def test_widened_current_scope_never_borrows_stored_narrow_measurements(
         _drift_on_second_index_read(publication, monkeypatch, publish)
         with pytest.raises(ValueError, match="scope"):
             _load(publication)
+
+
+def _allocation_args(publication, tmp_path, monkeypatch, suffix: bytes):
+    """CLI args plus the packaged contract replaced by its bytes + ``suffix``."""
+    from argparse import Namespace
+    from prismaquant import tessera_runtime_contract as runtime
+
+    moved = tmp_path / "runtime_contract.json"
+    moved.write_bytes(runtime.contract_path().read_bytes() + suffix)
+    monkeypatch.setattr(runtime, "contract_path", lambda: moved)
+    argv = allowability_cli_args(publication)
+    return Namespace(tessera_rung_allowability_root=Path(argv[1]),
+                     tessera_rung_kernel_builds=Path(argv[3]))
+
+
+def test_allocation_allowability_refuses_unpinned_contract_bytes(publication, tmp_path, monkeypatch):
+    from prismaquant.tessera_serving_runtime_pin import TesseraServingRuntimePinError
+    args = _allocation_args(publication, tmp_path, monkeypatch, b"\n")
+    reads = []
+    real = rung_allowability.read_allowability_json
+    monkeypatch.setattr(rung_allowability, "read_allowability_json",
+                        lambda *a, **k: reads.append(a) or real(*a, **k))
+    with pytest.raises(TesseraServingRuntimePinError, match="is not the pinned Tessera"):
+        tessera_lane.allocation_rung_allowability(args)
+    assert reads == []
+
+
+def test_allocation_allowability_reads_the_exact_pinned_contract(publication, tmp_path, monkeypatch):
+    args = _allocation_args(publication, tmp_path, monkeypatch, b"")
+    assert tessera_lane.allocation_rung_allowability(args)[FAMILY].allows(1024)
