@@ -21491,7 +21491,7 @@ from Tessera's `ActivationSource.config_block()`, excluding only Hessian
 capture identity and explanatory prose. It retains every producer setting,
 including an unset trailing refit objective, a disabled Gauss-Seidel sweep
 and producer-normalized per-plane maps. Encoder defaults and bytes do not
-change. Gate: `tests/test_tessera_encoder_recipe.py`; both completeness
+change. Gate: `tests/test_tessera_hessian_reference_handoff.py`; both completeness
 regressions failed before the fix on the omitted settings.
 
 Re-stamped (2026-09-04, `codex/pq-tessera-v5-scope`) for **legacy scope
