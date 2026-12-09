@@ -6042,6 +6042,11 @@ pq_py_library(
         "tools/ci/gate_durations.json",
         "tools/ci/graph_impact_imports.py",
     ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":tools/ci/gate_select",
+    ],
 )
 
 pq_py_library(

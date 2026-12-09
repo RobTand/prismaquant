@@ -3458,6 +3458,17 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "test_graph_impact_imports_library_lib",
+    srcs = [
+        "test_graph_impact_imports_library.py",
+    ],
+    deps = [
+        "//:tools/__init__",
+        "//:tools/ci/graph_impact_imports",
+    ],
+)
+
+pq_py_library(
     name = "test_streaming_source_pages_lib",
     srcs = [
         "test_streaming_source_pages.py",
@@ -15833,6 +15844,22 @@ pq_py_library(
         "//:tools/ci/gate_run",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_graph_impact_imports_library",
+    path = "tests/test_graph_impact_imports_library.py",
+    library = ":test_graph_impact_imports_library_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/tessera_runtime_contract",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/resolve_tessera_dev_pin",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(

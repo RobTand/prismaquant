@@ -53,6 +53,16 @@ pub fn optional(root: &Path, path: &str) -> Result<String> {
     Ok(Checkout::open(root)?.optional(path)?.unwrap_or_default())
 }
 
+fn read_facts(root: &Checkout<'_>, path: &str) -> Result<Option<Facts>> {
+    let mut bytes = Vec::new();
+    root.file(path)?
+        .take((MAX_SOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= MAX_SOURCE_BYTES)
+        .then(|| scan(path, &decode(&bytes)))
+        .flatten())
+}
+
 pub fn is_module(path: &str) -> bool {
     path.ends_with(".py") && !path.starts_with(HANDWRITTEN)
 }
@@ -418,6 +428,36 @@ impl<'a> Evidence<'a> {
         })
     }
 
+    /// Modules that handwritten tools/bazel files, loaded by path, import or load in turn (#5669):
+    /// build_files.py loads tools/ci/gate_select.py, which graph_impact_imports then needs too.
+    fn handwritten_needs(&mut self, loaded: &Bits) -> Result<Bits> {
+        let catalog = self.catalog;
+        let handwritten = |id: &usize| {
+            let path = &catalog.paths[*id];
+            path.starts_with(HANDWRITTEN) && path.ends_with(".py")
+        };
+        let mut found = Bits::new();
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<_> = loaded.ones().filter(handwritten).collect();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(fact) = read_facts(self.root, &catalog.paths[id])? else {
+                continue;
+            };
+            found.union_with(&self.imports(fact.names.iter().map(String::as_str)));
+            let loaders = fact.loaders.iter().filter(|p| !wildcard(p));
+            let exact = self.referenced(loaders.map(String::as_str), false).0;
+            found.union_with(&bits(exact.ones().filter(|&id| {
+                let path = &catalog.paths[id];
+                is_module(path) && !is_test_side(path)
+            })));
+            pending.extend(exact.ones().filter(handwritten));
+        }
+        Ok(found)
+    }
+
     fn imports<'b>(&self, names: impl IntoIterator<Item = &'b str>) -> Bits {
         let mut output = Bits::new();
         for name in names {
@@ -716,17 +756,7 @@ impl Graph {
         population.extend(&catalog.scripts);
         let scanned: Vec<_> = population
             .par_iter()
-            .map(|&id| {
-                let path = &catalog.paths[id];
-                let mut bytes = Vec::new();
-                root.file(path)?
-                    .take((MAX_SOURCE_BYTES + 1) as u64)
-                    .read_to_end(&mut bytes)?;
-                let facts = (bytes.len() <= MAX_SOURCE_BYTES)
-                    .then(|| scan(path, &decode(&bytes)))
-                    .flatten();
-                Ok((id, facts))
-            })
+            .map(|&id| Ok((id, read_facts(&root, &catalog.paths[id])?)))
             .collect::<Result<_>>()?;
         let mut facts: Vec<_> = catalog.paths.iter().map(|_| None).collect();
         let mut uncertain: BTreeMap<usize, BTreeSet<&'static str>> = BTreeMap::new();
@@ -769,6 +799,9 @@ impl Graph {
                     false,
                 )
                 .0;
+            if !test_side {
+                imports.union_with(&evidence.handwritten_needs(&loaded)?);
+            }
             imports.union_with(&bits(loaded.ones().filter(|&id| {
                 let path = &catalog.paths[id];
                 is_module(path) && (test_side || !is_test_side(path))
