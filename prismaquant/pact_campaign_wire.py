@@ -8,7 +8,7 @@ from pathlib import Path
 from .activation_operators import grid_activation_contract, requires_input_global_scale
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE
-from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
+from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
 from .pact_campaign_plan import output_head_tensor, producer_blocks
 from .pact_campaign_io import qualified_image, role_digest, wire_roles
 
@@ -82,8 +82,7 @@ def wire_shard(spec, base, output, *, device="cuda"):
         require(owner.document_sha256 == hessian.sha256, "opened Hessian reference differs from pin")
         require_hessian_source(plan, read_pin(base, spec["source_files"]), owner.canonical_manifest()["identity"]["source_files"])
         _, calibration = campaign_fit_draw(plan, spec, base)
-        require(all(k in activation.provenance and activation.provenance[k] == v for k, v in calibration.items()),
-                "wire capture and native calibration differ")
+        require_fit_calibration(plan, activation.provenance, calibration)
         checkpoint = _wire_checkpoint(plan, spec, base, output)
         refs = []
         for sub, block, members, formats in rosters:
@@ -99,12 +98,15 @@ def wire_shard(spec, base, output, *, device="cuda"):
 
 def _dense_partitions(config, owner, runtime, rows, *, head_tensor):
     from tessera.export_serving import (
-        construction_entry, mapped_head_owner, offered_head_owners, output_partitions, partition_members,
-        source_padding_rows,
+        MTP_TENSOR, construction_owner, mapped_head_owner, offered_head_owners, output_partitions,
+        partition_members, source_padding_rows,
     )
 
-    census = construction_entry(config["architectures"])
+    census = construction_owner(config)(owner)
     sizes = output_partitions(census, owner) if census else None
+    if (sizes is not None and MTP_TENSOR.match(owner) and owner.endswith(".self_attn.qkv_proj")
+            and len(sizes) == len(rows) + 1):
+        sizes = sizes[:-1]
     if head_tensor in rows:
         require(rows.keys() == {head_tensor} and head_tensor == owner + ".weight"
                 and mapped_head_owner(census, head_tensor, offered_head_owners(census)) == runtime,
@@ -135,19 +137,22 @@ def _wire_checkpoint(plan, spec, base, output):
     return campaign_json((source / "config.json").read_bytes()), campaign_source(plan, spec, base, output)["tensors"]
 
 
-def _dense_roles(plan, spec, base, module, shapes, model, formats):
+def _dense_roles(plan, spec, base, module, shapes, model, formats, *,
+                 owner=None, runtime=None, format_entries=None):
     from tessera.export_serving import read_input_scales, validate_nvfp4_dense_input_scales
 
     rows = {key: shape[0] for key, shape in shapes.items()}
-    owner = plan["producer_modules"][module]
-    parts = _dense_partitions(model, owner, plan["runtime_modules"][module], rows, head_tensor=output_head_tensor(plan))
+    owner = plan["producer_modules"][module] if owner is None else owner
+    runtime = plan["runtime_modules"][module] if runtime is None else runtime
+    entries = plan["format_entries"] if format_entries is None else format_entries
+    parts = _dense_partitions(model, owner, runtime, rows, head_tensor=output_head_tensor(plan))
     partitions, scales = defaultdict(list), {}
     for part in parts:
         require(not part.padding_rows, f"{owner} needs padded source wires")
         partitions[part.tensor].append(part)
     if len(parts) > len(rows):
         for fmt in formats:
-            entry = plan["format_entries"][fmt]
+            entry = entries[fmt]
             operator = grid_activation_contract(entry["grid"], entry.get("activation_contract"))
             if requires_input_global_scale(operator):
                 ref = pin(base, spec["input_scales"])
@@ -173,7 +178,7 @@ def _wire_chunks(units, shapes, plane_count):
         yield chunk
 
 
-def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, scales, submit):
+def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, scales, submit, *, file_prefix=""):
     from tessera.cached_unit import dense_role_input_identity, dense_role_name, encoding_input_identity
     from tessera.export import encode_linears_planes
     from tessera.export_serving import cached_input_identity, split_by_shared_schedule
@@ -212,7 +217,7 @@ def _encode_chunk(chunk, read, device, recipes, planes, activation, partitions, 
                         channel_sigma=recipe.channel_sigma, verify=True)
                     for (key, _, identity, rank_role), frame in zip(items, encoded, strict=True):
                         i, _, j = key
-                        submit(key, rank_role, f"{i}-{j}-{fmt}.tessera", frame[0].blob, identity)
+                        submit(key, rank_role, f"{file_prefix}{i}-{j}-{fmt}.tessera", frame[0].blob, identity)
                     del encoded, frame
 
 
@@ -311,6 +316,84 @@ def _encode_wire_shard(plan, spec, base, output, device, block, members, formats
         catalog[formats[f]][name] = records[0] if len(records) == 1 else records
     if rank_roles:
         _capture_rank_sizes(plan, module, output, rank_roles)
+    result = write(output, "wire-shard.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
+    write(output, "wire-shard.pin.json", codec.encoded(result))
+    return result
+
+
+def wire_mtp(spec, base, output, *, device="cuda"):
+    """Encode planned mtp.layers.* fixed-format wires against their canonical MTP Hessian reference."""
+    from safetensors import safe_open
+    from tessera.export import ActivationSource
+    from tessera.export_serving import grid_for, packed_expert_weight
+    from tessera.wire_recipes import served_recipe
+    from .pact_campaign_plan import format_entry
+    from .tessera_reuse_authority import CANONICAL_CAPTURE
+    from .tessera_serving_runtime_pin import require_pinned_tessera_runtime
+
+    require_spark_host()
+    plan = read_pin(base, spec["plan_inputs"])
+    mtp_plan = plan.get("mtp_plan")
+    require(mtp_plan, "wire-mtp requires mtp_plan in plan_inputs")
+    read_pin(base, spec["topology"])
+    require(plan["topology_sha256"] == spec["topology"]["sha256"], "different MTP wire topology")
+    measured_environment(plan, spec, "serving")
+    require_pinned_tessera_runtime()
+    if plan.get("environment"):
+        qualified_image(plan, spec["image"])
+    hessian = pin(base, spec["mtp_hessian_reference"])
+    require(hessian.path.name.endswith(".references.json") and file_sha256hex(hessian.path) == hessian.sha256,
+            "expected a pinned MTP fit Hessian reference")
+    activation = ActivationSource.from_capture(hessian.path, canonical_capture=CANONICAL_CAPTURE)
+    with activation.hessians as owner:
+        require(owner.document_sha256 == hessian.sha256, "opened MTP Hessian reference differs from pin")
+        require_hessian_source(plan, read_pin(base, spec["source_files"]), owner.canonical_manifest()["identity"]["source_files"])
+        _, calibration = campaign_fit_draw(plan, spec, base)
+        require_fit_calibration(plan, activation.provenance, calibration)
+        model, source_map = _wire_checkpoint(plan, spec, base, output)
+        source = Path(plan["model"])
+        catalog = defaultdict(dict)
+        for mod_idx, (module, fmt) in enumerate(sorted(mtp_plan["formats"].items())):
+            members = mtp_plan["members"][module]
+            kind = "routed_moe" if module in mtp_plan["stacks"] else "dense"
+            entry = format_entry(fmt)
+            grid, rate = grid_for(entry["grid"]), entry["q256"]
+            recipes = {fmt: (grid, rate, served_recipe(grid, rate, kind))}
+            planes = (recipes[fmt][2].scale_plane,)
+            by_source = defaultdict(list)
+            for i, name in enumerate(members):
+                routed = mtp_plan["expert_units"].get(name)
+                tensor = routed["tensor"] if routed else mtp_plan["source_keys"][name]
+                by_source[routed["source_tensor"] if routed else tensor].append((i, tensor, routed))
+            results = {}
+            prefix = f"mtp-{mod_idx}-"
+            with _wire_writer(output, results) as submit:
+                if kind == "dense":
+                    with ExitStack() as stack:
+                        files = {file: stack.enter_context(safe_open(source / file, framework="pt", device="cpu"))
+                                 for file in dict.fromkeys(source_map[key] for key in by_source)}
+                        shapes = {key: files[source_map[key]].get_slice(key).get_shape() for key in by_source}
+                        parts, scales = _dense_roles(
+                            plan, spec, base, module, shapes, model, [fmt],
+                            owner=module, runtime=mtp_plan["runtime_modules"][module],
+                            format_entries={fmt: entry})
+                        def read(tensor, _routed):
+                            return files[source_map[tensor]].get_tensor(tensor)
+                        for chunk in _wire_chunks((u for units in by_source.values() for u in units), shapes, len(planes)):
+                            _encode_chunk(chunk, read, device, recipes, planes, activation, parts, scales, submit,
+                                          file_prefix=prefix)
+                else:
+                    for key, units in by_source.items():
+                        with safe_open(source / source_map[key], framework="pt", device="cpu") as handle:
+                            packed = handle.get_tensor(key)
+                            for chunk in _wire_chunks(units, {}, len(planes)):
+                                _encode_chunk(chunk, lambda _, unit: packed_expert_weight(packed, unit), device,
+                                              recipes, planes, activation, {}, {}, submit, file_prefix=prefix)
+                            del packed
+            for (i, _), keys in groupby(sorted(results), key=lambda key: key[:2]):
+                name = members[i]
+                records = [results[key][1] for key in keys]
+                catalog[fmt][name] = records[0] if len(records) == 1 else records
     result = write(output, "wire-shard.json", codec.encoded(dict(inputs=spec, catalog=catalog)))
     write(output, "wire-shard.pin.json", codec.encoded(result))
     return result

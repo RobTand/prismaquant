@@ -25,6 +25,9 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant import shipcard, shipcard_rs
+from prismaquant.rust_engines import RustEnvError
+
+_SHIPCARD_ENGINE = shipcard_rs.shipcard_engine
 
 
 D = "a" * 64
@@ -40,12 +43,6 @@ def _engine(tmp_path, monkeypatch, reply, code=0, name="engine"):
     monkeypatch.setenv(shipcard_rs.PIN, hashlib.sha256(script.read_bytes()).hexdigest())
     monkeypatch.delenv("PQ_SHIPCARD_RS_MODE", raising=False)
     return script
-
-
-def test_unset_engine_runs_reference(monkeypatch):
-    monkeypatch.delenv(shipcard_rs.ENGINE, raising=False)
-    monkeypatch.delenv(shipcard_rs.PIN, raising=False)
-    assert shipcard_rs.native_or_reference(shipcard_rs.shipcard_engine(), "identity", lambda: "ref", root="/x") == "ref"
 
 
 @pytest.mark.parametrize("op,reply,code,mode,expected", [
@@ -117,7 +114,7 @@ def test_configuration_fails_closed_before_any_input(tmp_path, monkeypatch, faul
     for call in (lambda: shipcard.compute_model_sha(absent), lambda: shipcard.build_weight_content_manifest(absent),
                  lambda: shipcard.verify_safetensors_content_once(absent, expected_weight_manifest=None,
                                                                   expected_tensor_sha256={})):
-        with pytest.raises(RuntimeError, match=shipcard_rs.ENGINE):
+        with pytest.raises((RuntimeError, RustEnvError), match=shipcard_rs.ENGINE):
             call()
 
 
@@ -390,8 +387,7 @@ def test_hidden_checkpoint_files_bind_load_snapshot_and_rust_identity(tmp_path, 
     import tempfile
 
     engine = os.environ[shipcard_rs.ENGINE]
-    monkeypatch.delenv(shipcard_rs.ENGINE)
-    monkeypatch.delenv(shipcard_rs.PIN)
+    monkeypatch.setattr(shipcard_rs, "shipcard_engine", lambda: None)  # the Python reference
     try:
         shipcard._require_protected_path_chain(tmp_path)
     except ValueError:
@@ -454,8 +450,7 @@ def _run_hidden_checkpoint_files_parity(tmp_path, engine):
 @pytest.mark.parametrize("ext", ["safetensors", "pqcb", "gguf"])
 def test_python_and_rust_refuse_nested_weight_containers(tmp_path, monkeypatch, ext):
     engine = os.environ[shipcard_rs.ENGINE]
-    monkeypatch.delenv(shipcard_rs.ENGINE)
-    monkeypatch.delenv(shipcard_rs.PIN)
+    monkeypatch.setattr(shipcard_rs, "shipcard_engine", lambda: None)  # the Python reference
     (tmp_path / "model.safetensors").write_bytes(b"fixture weights")
     nested = tmp_path / "subdir"
     nested.mkdir()
@@ -480,7 +475,6 @@ def test_python_and_rust_refuse_nested_weight_containers(tmp_path, monkeypatch, 
 
 @needs_engine
 def test_engine_matches_interpreter_digit_limit_and_symlinked_roots(tmp_path, monkeypatch):
-    pinned = {n: os.environ[n] for n in (shipcard_rs.ENGINE, shipcard_rs.PIN)}
     real = tmp_path / "real"
     real.mkdir()
     (real / "quant_config.json").write_text('{"n": ' + "7" * 700 + "}")
@@ -491,8 +485,7 @@ def test_engine_matches_interpreter_digit_limit_and_symlinked_roots(tmp_path, mo
             sys.set_int_max_str_digits(digits)
             outcomes = []
             for engine in (False, True):
-                for name, value in pinned.items():
-                    monkeypatch.setenv(name, value) if engine else monkeypatch.delenv(name, raising=False)
+                monkeypatch.setattr(shipcard_rs, "shipcard_engine", _SHIPCARD_ENGINE if engine else lambda: None)
                 outcomes.append(_outcome(lambda: shipcard.accepted_model_shas(root)))
             assert outcomes[0] == outcomes[1], (digits, root)
     finally:
@@ -528,12 +521,10 @@ def test_randomized_differential_parity(tmp_path, monkeypatch):
     rng, tally = random.Random(5649), Counter()
     for case in range(cases):
         root = tmp_path / f"case{case}"
-        for name in pinned:
-            monkeypatch.delenv(name)
         _tree(rng, root)
+        monkeypatch.setattr(shipcard_rs, "shipcard_engine", lambda: None)
         reference = {name: _outcome(call) for name, call in _calls(root).items()}
-        for name, value in pinned.items():
-            monkeypatch.setenv(name, value)
+        monkeypatch.setattr(shipcard_rs, "shipcard_engine", _SHIPCARD_ENGINE)
         for name, call in _calls(root).items():
             replies.clear()
             assert _outcome(call) == reference[name], (case, name)

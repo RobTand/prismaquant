@@ -258,15 +258,41 @@ def test_full_partition_balances_measured_test_time_and_keeps_every_build_target
                                                shard_count=4, durations=durations)
 
 
-def test_cloud_shards_take_the_longest_tests_that_fit_their_share():
-    tests = [f'//tests:test_{index}' for index in range(12)]
-    durations = dict(zip(tests, [40, 39, 38, 37, 36, 35, 6, 5, 4, 3, 2, 1]))
+def test_shards_split_test_time_by_pool_rate():
+    tests = [f'//tests:test_{index}' for index in range(22)]
+    durations = dict.fromkeys(tests, 10)
+    # One cloud and one self-hosted shard: cloud runs about 10 times faster, so it takes 20 of 22 equal tests.
+    shards = gate.partition_population(tests, tests=tests, shard_count=2, durations=durations, cloud=True)
+    assert [len(shard) for shard in shards] == [20, 2]
+    # Two tests would both finish first on cloud, but each shard keeps one test.
+    shards = gate.partition_population(tests[:2], tests=tests[:2], shard_count=2, durations=durations, cloud=True)
+    assert [len(shard) for shard in shards] == [1, 1]
+    # Without the cloud pool every shard has one rate.
+    shards = gate.partition_population(tests, tests=tests, shard_count=2, durations=durations)
+    assert [len(shard) for shard in shards] == [11, 11]
+
+
+def test_cloud_shards_take_the_longest_tests_and_their_pool_rate_share():
+    tests = [f'//tests:test_{index}' for index in range(1, 61)]
+    durations = {label: index for index, label in enumerate(tests, 1)}
     shards = gate.partition_population(tests, tests=tests, shard_count=6, durations=durations, cloud=True)
     assert [gate.cloud_shard(index, 6) for index in range(6)] == [True, True, False, False, False, False]
-    # The two cloud shards take the two longest tests, then fill to the 41 s share with the shortest.
-    assert shards[:2] == [sorted([tests[0], tests[11]]), sorted([tests[1], tests[10]])]
-    assert [sum(map(durations.get, shard)) for shard in shards] == [41] * 6
-    assert not gate.cloud_shard(0, 1)
+    assert {tests[-1], tests[-2]} <= set(shards[0] + shards[1])
+    # Both pools finish together: cloud's share of the time is its share of the summed pool rates, within one test.
+    cloud = sum(durations[label] for shard in shards[:2] for label in shard)
+    share = gate.POOL_RATES[True] / (gate.POOL_RATES[True] + gate.POOL_RATES[False])
+    assert abs(cloud - share * sum(durations.values())) <= max(durations.values())
+    assert [gate.cloud_shard(index, count) for count in (1, 2, 3, 6) for index in range(count)] == [
+        True, True, False, True, False, False, True, True, False, False, False, False]
+    assert not gate.cloud_shard(-1, 1)
+
+
+def test_single_cloud_shard_takes_every_test_without_float_rounding_failure():
+    tests = [f'//tests:test_{index}' for index in range(3)]
+    for durations in ([2.8, 1.7, 1.4], [0.1, 0.2, 0.3]):
+        shards = gate.partition_population(tests, tests=tests, shard_count=1,
+                                           durations=dict(zip(tests, durations)), cloud=True)
+        assert shards == [tests]
 
 
 def test_full_partition_uses_median_for_untimed_tests_and_count_without_timings():

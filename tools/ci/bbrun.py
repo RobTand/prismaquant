@@ -14,7 +14,7 @@ CPU pools, chosen by --arch, with no automatic cloud fallback. --cloud sends
 the actions to BuildBuddy's cloud executors; prequeue uses it for its cloud
 shards, and other callers need coordinator approval. Remote Bazel runners stay in cloud.
 Legacy invocations without a mode still run bazel test. Agent test commands
-require --jobs=16 after configs. Step commands exec through an environment
+require one --jobs=N, N from 1 to 16, after configs. Step commands exec through an environment
 allowlist. A repo script may skip its own secret scan only when
 BBRUN_FINAL_SCAN=1. This non-secret marker is set only for a command in a
 request ending with the key-holding scan; the scanner itself is never marked.
@@ -1012,11 +1012,11 @@ def build_run_request(args):
                 r'(?i)(api.key|token|remote_header|test_env|action_env)', arg) for arg in command):
             raise RemoteError('credential and environment flags are forbidden')
         if verb in ('test', 'build'):
-            if '--jobs=16' not in command or any(
-                    arg.startswith(('--jobs', '-j')) and arg != '--jobs=16' for arg in command):
-                raise RemoteError('agent runs require --jobs=16')
-            if any(arg.startswith('--config') for arg in command[command.index('--jobs=16') + 1:]):
-                raise RemoteError('--jobs=16 must follow all configs')
+            jobs = [index for index, arg in enumerate(command) if arg.startswith(('--jobs', '-j'))]
+            if len(jobs) != 1 or not re.fullmatch(r'--jobs=(?:[1-9]|1[0-6])', command[jobs[0]]):
+                raise RemoteError('agent runs require one --jobs=N, N from 1 to 16')
+            if any(arg.startswith('--config') for arg in command[jobs[0] + 1:]):
+                raise RemoteError('--jobs must follow all configs')
     command = agent_command(command, args.repo, getattr(args, 'cloud', False), getattr(args, 'arch', 'amd64'))
     return {
         'repo': args.repo, 'commit_sha': args.commit, 'branch': args.branch,
@@ -2343,7 +2343,15 @@ def selftest():
                 # Preserve the pre-mode CLI and enforce the original load limit.
                 legacy = parse_args([*common, '--', *commands['test']])
                 assert legacy.mode == 'test' and build_run_request(legacy)['wait_until'] == 'STARTED'
+                # Prequeue's concurrent shards share a pool budget: 8 or 9 jobs each.
+                legacy.command = ['bazel', 'test', '--config=remote', '--jobs=8', '//tests:test_core']
+                build_run_request(legacy)
                 for command in (['bazel', 'test', '//tests:test_core', '--jobs=40'],
+                                ['bazel', 'test', '//tests:test_core', '--jobs=17'],
+                                ['bazel', 'test', '//tests:test_core', '--jobs=0'],
+                                ['bazel', 'test', '//tests:test_core'],
+                                ['bazel', 'test', '//tests:test_core', '-j8'],
+                                ['bazel', 'test', '//tests:test_core', '--jobs=8', '--jobs=8'],
                                 ['bazel', 'test', '--jobs=16', '--config=remote']):
                     legacy.command = command
                     try:

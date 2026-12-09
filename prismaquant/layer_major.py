@@ -39,11 +39,11 @@ def _hidden(args, kwargs):
 
 
 def _run(model, ids, replace):
-    """Run the model's own forward with each decoder layer's forward replaced."""
+    """Run the model's own forward with each decoder layer's forward replaced; ``ids`` is one sequence or a batch."""
     with ExitStack() as stack:
         for i, layer in enumerate(_layers(model)):
             stack.enter_context(patch.object(layer, "forward", partial(replace, i)))
-        return model(input_ids=ids.unsqueeze(0), use_cache=False)
+        return model(input_ids=ids if ids.dim() == 2 else ids.unsqueeze(0), use_cache=False)
 
 
 def layer_call(model, ids, layer):
@@ -170,14 +170,18 @@ class _Overlap:
 class LayerMajor:
     """Layer inputs and probe cotangents for one exact reverse sweep.
 
+    ``batch`` sequences run through each layer call; scoring still receives one window per sequence.
+    The batch is a campaign property (the route traces must come from forwards of the same batch).
+
     ``place(name, shape, dtype, keys)`` returns a plane with those slots.
     ``install(layer, ahead)`` and ``release(layer)`` bracket the residency of each
     decoder layer; ``ahead`` is the layer the walk installs next, or None.
     Use it as a context manager: its exit joins all plane I/O before the planes close.
     """
 
-    def __init__(self, model, fit, first, probes, seed, place, *, install=None, release=None):
+    def __init__(self, model, fit, first, probes, seed, place, *, install=None, release=None, batch=1):
         self.model, self.fit, self.first, self.probes, self.seed = model, fit, first, probes, seed
+        self.groups = [range(s, min(s + batch, len(fit))) for s in range(0, len(fit), batch)]
         self.layers = _layers(model)
         self.count = len(self.layers)
         self.install, self.release = install or (lambda layer, ahead: None), release or (lambda _: None)
@@ -210,18 +214,25 @@ class LayerMajor:
             self.install(layer, layer + 1 if layer + 1 < self.count else turn)
             try:
                 with torch.no_grad():
-                    for s, ids in enumerate(self.fit):
-                        h0, (args, kwargs) = layer_call(self.model, ids, layer)
-                        h = h0 if layer == 0 else self.io.get(self.hidden, (self._slot(layer), s))
-                        if layer and s + 1 < len(self.fit):
-                            self.io.ahead(self.hidden, (self._slot(layer), s + 1))
+                    for i, group in enumerate(self.groups):
+                        h0, (args, kwargs) = layer_call(self.model, self.fit[group.start:group.stop], layer)
+                        h = h0 if layer == 0 else self._gather(self.hidden, self._slot(layer), group)
+                        if layer and i + 1 < len(self.groups):
+                            for s in self.groups[i + 1]:
+                                self.io.ahead(self.hidden, (self._slot(layer), s))
                         out = self.layers[layer](h, *args, **kwargs)
                         if not (isinstance(out, torch.Tensor) and out.shape == h.shape and out.dtype == h.dtype):
                             raise ValueError("a decoder layer output differs from its input boundary")
-                        self.io.put(self.hidden, (self._slot(layer + 1), s), out)
+                        for b, s in enumerate(group):
+                            self.io.put(self.hidden, (self._slot(layer + 1), s), out[b:b + 1])
             finally:
                 self.release(layer)
         self.io.drain()
+
+    def _gather(self, plane, slot, group, dim=0):
+        import torch
+        parts = [self.io.get(plane, (slot, s)) for s in group]
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim)
 
     def reverse(self):
         """The output head, then each layer from the last down to the first scored one."""
@@ -238,52 +249,90 @@ class LayerMajor:
     def windows(self, layer, taps, *, expected=frozenset(), propagate):
         """Yield one scoring window per sequence.
 
-        ``taps(sequence, observe)`` observes the priced projections of ``layer``.
+        ``taps(sequences, observe)`` observes the priced projections of ``layer`` for one group of sequences.
         With ``propagate``, the pass also writes the cotangents of the layer input.
         """
         import torch
         head = layer == self.count
-        for s, ids in enumerate(self.fit):
+        tokens = self.fit.shape[1]
+        for i, group in enumerate(self.groups):
+            ids = self.fit[group.start:group.stop]
             h0, call = (None, None) if head else layer_call(self.model, ids, layer)
-            h = (h0 if layer == 0 else self.io.get(self.hidden, (self._slot(layer), s))).detach().requires_grad_(True)
+            h = (h0 if layer == 0 else self._gather(self.hidden, self._slot(layer), group)).detach().requires_grad_(True)
             if not head:
-                incoming = self.io.get(self.grads, ((layer + 1) % 2, s))
-            if s + 1 < len(self.fit):
-                if layer:
-                    self.io.ahead(self.hidden, (self._slot(layer), s + 1))
-                if not head:
-                    self.io.ahead(self.grads, ((layer + 1) % 2, s + 1))
+                incoming = self._gather(self.grads, (layer + 1) % 2, group, dim=1)
+            if i + 1 < len(self.groups):
+                for s in self.groups[i + 1]:
+                    if layer:
+                        self.io.ahead(self.hidden, (self._slot(layer), s))
+                    if not head:
+                        self.io.ahead(self.grads, ((layer + 1) % 2, s))
             captured = []
 
-            def observe(names, x, weights, out):
-                captured.append((out.requires_grad_(True), names, x, weights))
+            def observe(names, x, weights, out, rows=None, tokens=None):
+                captured.append((out.requires_grad_(True), names, x, weights, rows, tokens))
 
-            with taps(s, observe):
+            with taps(group, observe):
                 out = tail_logits(self.model, ids, h) if head else self.layers[layer](h, *call[0], **call[1])
-            names = [name for _, group, _, _ in captured for name in group]
+            names = [name for _, group_names, *_ in captured for name in group_names]
             if not (len(names) == len(set(names)) and expected <= set(names)):
                 raise ValueError("incomplete or repeated taps")
-            # The head draws one logit cotangent at a time, never all probes at once.
-            draws = probe_draws(out, self.probes, self.seed, s, self.fit.numel()) if head else None
-            outputs = [o for o, *_ in captured]
+            # The head draws one logit cotangent per sequence at a time, never all probes at once.
+            draws = ([probe_draws(out[b:b + 1], self.probes, self.seed, s, self.fit.numel()) for b, s in enumerate(group)]
+                     if head else None)
+            outputs = list(dict.fromkeys(o for o, *_ in captured))
             pulled, below = [], []
             for p in range(self.probes):
-                cotangent = next(draws) if head else incoming[p]
+                # Each sequence's closed-form logit cotangent, stacked on the batch dimension.
+                cotangent = (torch.cat([next(d) for d in draws]) if len(draws) > 1 else next(draws[0])) if head else incoming[p]
                 *grads, g = torch.autograd.grad(out, [*outputs, h], cotangent, retain_graph=p + 1 < self.probes,
                                                 allow_unused=True)
                 del cotangent
                 if g is None or any(t is None for t in grads):
                     raise ValueError(f"priced projection has no gradient: {names[:3]}")
-                pulled.append(grads)
+                pulled.append(dict(zip(outputs, grads)))
                 below.append(g)
+            below = torch.stack(below)
             if propagate:
-                self.io.put(self.grads, (layer % 2, s), torch.stack(below))
-            inputs = {x: x.detach() for _, _, x, _ in captured}
-            window = [(group_names, inputs[x], weights,
-                       torch.stack([probe[k] for probe in pulled]).reshape(self.probes, -1, o.shape[-1]))
-                      for k, (o, group_names, x, weights) in enumerate(captured)]
-            # Release this sequence's graph and cotangents before the next forward.
-            del captured, outputs, pulled, below, grads, g, out, inputs, h0, h, call, draws
+                for b, s in enumerate(group):
+                    self.io.put(self.grads, (layer % 2, s), below[:, b:b + 1])
+            cotangents = {o: torch.stack([probe[o] for probe in pulled]) for o in outputs}
+            # Release this group's graph before scoring its windows.
+            windows = self._split(captured, cotangents, len(group), tokens, expected)
+            del captured, outputs, pulled, below, grads, g, out, h0, h, call, draws, cotangents
             incoming = None
-            yield window
-            del window  # the consumer's drop then frees it before the next forward
+            for window in windows:
+                yield window
+                del window
+            del windows
+
+    def _split(self, captured, cotangents, batch, tokens, dense):
+        """One window per sequence of the group.
+
+        A dense tap splits on its batch dimension, or on its token rows when the model flattened them;
+        a grouped expert tap splits its rows by the sequence of each row's token.
+        """
+        windows = [[] for _ in range(batch)]
+        detached = {}
+        for out, names, x, weights, rows, token in captured:
+            g = cotangents[out]
+            if rows is None:
+                flat = x.dim() == 2 and x.shape[0] == batch * tokens
+                if batch > 1 and not (set(names) <= dense and (flat or x.shape[0] == batch)):
+                    raise ValueError("a batched sweep needs grouped expert taps; an eager expert row has no sequence")
+                for b in range(batch):
+                    part = slice(b * tokens, (b + 1) * tokens) if flat else slice(b, b + 1)
+                    if (id(x), b) not in detached:
+                        detached[id(x), b] = (x if batch == 1 else x[part]).detach()
+                    gb = g if batch == 1 else g[:, part] if flat else g[:, b:b + 1]
+                    windows[b].append((names, detached[id(x), b], weights, gb.reshape(self.probes, -1, out.shape[-1])))
+                continue
+            g = g[:, rows[0]:rows[1]]
+            owner = token // tokens
+            for b in range(batch):
+                keep = owner == b
+                if batch == 1:
+                    windows[b].append((names, x.detach(), weights, g))
+                elif keep.any():
+                    windows[b].append((names, x[keep].detach(), weights, g[:, keep]))
+        return windows

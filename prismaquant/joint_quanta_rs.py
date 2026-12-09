@@ -46,6 +46,7 @@ import threading
 from array import array
 
 from .digests import bytes_sha256hex
+from .rust_engines import locate_engine
 
 ENGINE = "PQ_JOINT_QUANTA_RS"
 PIN = f"{ENGINE}_SHA256"
@@ -70,15 +71,15 @@ def _jq_address(buffer: array) -> int:
 
 def _jq_configuration():
     """``None`` for the Python reference, else ``(mode, path, pin)``. Raises on any bad setting."""
-    raw = (os.environ.get(MODE), os.environ.get(ENGINE), os.environ.get(PIN))
-    if raw in _parsed:
-        return _parsed[raw]
-    mode, path, pin = raw
+    mode = os.environ.get(MODE)
     if mode is not None and mode not in _MODES:
         raise RuntimeError(f"{MODE} must be one of {', '.join(_MODES)}")
-    if path is None and pin is None:
-        if mode in ("auto", "rust"):
-            raise RuntimeError(f"{MODE}={mode} needs {ENGINE} and {PIN}")
+    unset = mode == "python" and ENGINE not in os.environ and PIN not in os.environ
+    raw = (mode, *((None, None) if unset else locate_engine("pq-joint-quanta-rs")))
+    if raw in _parsed:
+        return _parsed[raw]
+    path, pin = raw[1:]
+    if unset:
         result = None
     elif path is None or pin is None:
         raise RuntimeError(f"{ENGINE} and {PIN} must be set together")

@@ -23,7 +23,7 @@ from typing import Any, Literal, TypeVar
 from .contract_checks import Contract, unique_json_object
 from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from .staged_manifest import open_regular
-from .activation_operators import FP8_T2, candidate_format, resolve_activation_contract
+from .activation_operators import FP8_T2, candidate_format, e2m1_multiclass_supported, resolve_activation_contract
 from .tessera_legal_domain import CONTROL_FAMILIES, PRIMARY_FAMILIES
 
 __all__ = [
@@ -132,6 +132,8 @@ def _scope_mapping(value):
         omitted = ("activation_contract",)
     elif isinstance(value, ComminglingScope):
         omitted = tuple(k for k in ("serving_source_sha256", "runtime_image") if getattr(value, k) is None)
+        if value.graph_mode == "none":
+            omitted = (*omitted, "graph_mode")
     if is_dataclass(value):
         value = vars(value)
     if isinstance(value, Mapping):
@@ -156,7 +158,9 @@ def _normalize_raw_scope(value):
                                     and contract == resolve_activation_contract(family)):
                 op = {k: v for k, v in op.items() if k != "activation_contract"}
         normalized[label] = op
-    return {**{k: v for k, v in value.items() if k not in ("serving_source_sha256", "runtime_image") or v is not None},
+    return {**{k: v for k, v in value.items()
+               if (k not in ("serving_source_sha256", "runtime_image") or v is not None)
+               and not (k == "graph_mode" and v in (None, "none"))},
             "operators": normalized}
 
 
@@ -342,6 +346,7 @@ class ComminglingScope:
     required_fused_strata: tuple[str, ...]
     serving_source_sha256: str | None = None
     runtime_image: str | None = None
+    graph_mode: str = "none"
 
     def digest(self) -> str:
         """Hash the serving scope with the receipt's canonical JSON encoding."""
@@ -349,7 +354,8 @@ class ComminglingScope:
 
     @classmethod
     def parse(cls, raw):
-        d = _record_fields(cls, {"serving_source_sha256": None, "runtime_image": None, **check.mapping(raw, where=cls.__name__)})
+        d = _record_fields(cls, {"serving_source_sha256": None, "runtime_image": None, "graph_mode": "none",
+                                 **check.mapping(raw, where=cls.__name__)})
         check.require(d["checkpoint_kind"] in ("checkpoint", "operator_fixture"), "unknown checkpoint_kind")
         for key in ("checkpoint_sha256", "profile_sha256", "contract_sha256", "kernel_build_sha256", "protocol_sha256"):
             check.sha256(d[key], where=key)
@@ -364,12 +370,16 @@ class ComminglingScope:
         check.require(d["tessera_e4m3_decode_once"] in ("unset", "0", "1"), "invalid tessera_e4m3_decode_once")
         check.require(type(d["forward_compiled"]) is bool, "invalid forward_compiled")
         check.require(not (d["tessera_e4m3_decode_once"] == "1"
-                           and d["tessera_serve_mode"] == "resident" and d["forward_compiled"]),
-                      "tessera_e4m3_decode_once conflicts with forward_compiled")
+                           and d["tessera_serve_mode"] == "resident"
+                           and (d["forward_compiled"] or d["execution_mode"] == "compiled")),
+                      "tessera_e4m3_decode_once conflicts with forward_compiled or compiled execution_mode")
         d["runtime_flags"] = _receipt_map(d["runtime_flags"], "runtime_flags", lambda v: check.string(v, where="flag"))
         check.require(not {"TESSERA_SERVE_MODE", "TESSERA_E4M3_DECODE_ONCE"}.intersection(d["runtime_flags"]),
                       "runtime_flags repeats an explicit scope flag")
-        check.require(d["execution_mode"] in ("eager", "cuda_graph"), "invalid execution_mode")
+        check.require(d["execution_mode"] in ("eager", "compiled", "cuda_graph"), "invalid execution_mode")
+        check.require(d["graph_mode"] in ("none", "full_replay"), "invalid graph_mode")
+        check.require(d["execution_mode"] != "eager" or d["graph_mode"] == "none",
+                      "eager execution_mode requires graph_mode='none'")
         check.require(d["structure"] in ("dense", "routed_moe"), "invalid structure")
         for key in ("timing_rule", "workload_denominator"):
             check.string(d[key], where=key)
@@ -770,6 +780,13 @@ def _window_uniform(lane):
     return None
 
 
+def is_rdna_routed_lane(lane) -> bool:
+    """True when a launch pair targets the RDNA register-direct routed lane."""
+    return (isinstance(lane, (tuple, list)) and len(lane) == 2
+            and isinstance(lane[0], str) and isinstance(lane[1], str)
+            and (lane[0].startswith("tessera::rdna_regdirect_") or lane[1].startswith("native_rdna_regdirect_")))
+
+
 def _routed_library(lane, contract, *, uniform):
     from tessera.metadata import FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2
     from tessera.regdirect_launch import REGDIRECT_T2_PAIR
@@ -838,7 +855,26 @@ class RoutedClassAdditiveModel:
         for row in _row_array(capture["observations"], "routed controls"):
             key = row["group"], _positive_coordinate(row["coordinate"], "control coordinate")
             check.require(key not in observed, "duplicate routed control")
-            observed[key] = _duration(_tick_integer(row["ticks"]), scope.phases[self.phase])
+            raw_ticks = _duration(_tick_integer(row["ticks"]), scope.phases[self.phase])
+            if row["group"] == "class_count" and (key[1] > 1 or "q" in row):
+                check.require("q" in row, "routed class control with more than one class has no expert tuple q")
+                q_flat = _rungs(row["q"])
+                check.require(len(q_flat) == 2 * len(self.routing_histogram), "wrong routed class control expert count")
+                pairs = tuple(zip(q_flat[::2], q_flat[1::2], strict=True))
+                check.require(len(set(pairs)) == key[1], "routed class control expert tuple has wrong class count")
+                total = 0
+                for pair, count in zip(pairs, self.routing_histogram, strict=True):
+                    check.require(pair[0] in self.w13_deltas and pair[1] in self.w2_deltas, "uncovered routed class control profile")
+                    total += count * (self.w13_deltas[pair[0]].delta_ticks + self.w2_deltas[pair[1]].delta_ticks)
+                proj_delta = round(Fraction(total, sum(self.routing_histogram)))
+                if "projection_delta_ticks" in row:
+                    check.require(_tick_integer(row["projection_delta_ticks"]) == proj_delta,
+                                  "routed class control projection delta differs from model deltas")
+                observed[key] = _duration(raw_ticks - proj_delta, scope.phases[self.phase])
+            else:
+                check.require("projection_delta_ticks" not in row and "q" not in row,
+                              "unexpected projection adjustment on non-class routed control")
+                observed[key] = raw_ticks
         check.require(observed == expected, "routed control timings differ from measurements")
 
     def admits_classes(self, count: int) -> bool:
@@ -883,8 +919,10 @@ class RoutedClassAdditiveModel:
         uniform = _window_uniform(d["lane"])
         check.require(_routed_library(d["lane"], op.activation_contract, uniform=uniform is not False) == base_lib,
                       "routed library differs from uniform reference")
-        if op.family == "TESSERA_E2M1_K2":
-            check.require(bounds == (1, 1), "E2M1 requires a single expert class")
+        if op.family == "TESSERA_E2M1_K2" and bounds != (1, 1):
+            if is_rdna_routed_lane(d["lane"]):
+                raise check.exception("RDNA E2M1 requires a single expert class")
+            check.require(e2m1_multiclass_supported(), "E2M1 requires a single expert class on this Tessera runtime")
         domains = []
         for group in ("w13", "w2"):
             key = f"covered_{group}_rungs"
@@ -1063,7 +1101,10 @@ class ResidentInventoryRow:
 def _resident_inventory(raw, scope, basis, evidence):
     check.require(basis in ("resident_tensors", "decoded_copy_only"), "unknown resident inventory basis")
     decoded_ops = {}
-    if scope.tessera_e4m3_decode_once != "0" and scope.tessera_serve_mode == "resident" and not scope.forward_compiled:
+    # Tessera defaulted TESSERA_E4M3_DECODE_ONCE on only at _LAYOUT_COMMIT; every later commit defaults it off.
+    decode_once = scope.tessera_e4m3_decode_once == "1" or (
+        scope.tessera_e4m3_decode_once == "unset" and scope.tessera_commit == _LAYOUT_COMMIT)
+    if decode_once and scope.tessera_serve_mode == "resident" and not scope.forward_compiled:
         decoded_ops = {
             k: op for k, op in scope.operators.items()
             if op.structure == "dense" and op.family == _E4M3 and op.activation_contract != FP8_T2
