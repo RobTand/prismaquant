@@ -390,6 +390,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/served_task_witness_core",
+    srcs = [
+        "prismaquant/served_task_witness_core.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/staged_manifest",
+        ":prismaquant/tessera_serving_pin_core",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "tools/joint_prepare_startup_probe",
     srcs = [
         "tools/joint_prepare_startup_probe.py",
@@ -1008,11 +1023,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/contract_checks",
         ":prismaquant/digests",
-        ":prismaquant/staged_manifest",
+        ":prismaquant/served_task_witness_core",
         ":prismaquant/tessera_serving_runtime_pin",
-        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -8051,6 +8064,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/quality_replay",
         ":prismaquant/quality_stage",
+        "@pq_pip//lm_eval",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -8102,9 +8116,11 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/quality_replay",
         ":prismaquant/quality_stage",
         ":prismaquant/shipcard",
         ":prismaquant/shipcard_slots",
+        ":prismaquant/tessera_serving_runtime_pin",
         ":tools/__init__",
         ":tools/gold_engine_options",
         "@pq_pip//torch",
@@ -10014,6 +10030,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/tessera_serving_pin_core",
+    srcs = [
+        "prismaquant/tessera_serving_pin_core.py",
+    ],
+    data = [
+        ":files/prismaquant/tessera_runtime",
+        "prismaquant/tessera_serving_pin_core.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+    ],
+)
+
+pq_py_library(
     name = "experiments/stream_row_head_640/compare_arms",
     srcs = [
         "experiments/stream_row_head_640/compare_arms.py",
@@ -11754,6 +11785,7 @@ pq_py_library(
         ":prismaquant/measurement_fidelity",
         ":prismaquant/model_runtime",
         ":prismaquant/schemas",
+        ":prismaquant/served_task_witness_core",
         ":prismaquant/stage_inputs",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/tokenizer_identity",
@@ -13627,6 +13659,7 @@ pq_py_library(
         ":prismaquant/format_registry",
         ":prismaquant/schemas",
         "@pq_pip//numpy",
+        "@pq_pip//scipy",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -14117,6 +14150,7 @@ pq_py_library(
         "prismaquant/tessera_legal_domain.py",
         "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
         "prismaquant/tessera_runtime_contract.py",
+        "prismaquant/tessera_serving_pin_core.py",
         "prismaquant/tessera_serving_runtime_pin.py",
         "tools/ci/bazel_artifacts.py",
         "tools/ci/bazel_gate.py",
@@ -15425,14 +15459,10 @@ pq_py_library(
     srcs = [
         "prismaquant/tessera_serving_runtime_pin.py",
     ],
-    data = [
-        ":files/prismaquant/tessera_runtime",
-        "prismaquant/tessera_serving_runtime_pin.py",
-    ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/digests",
         ":prismaquant/tessera_contract_resource",
+        ":prismaquant/tessera_serving_pin_core",
     ],
 )
 
@@ -16106,6 +16136,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/schemas",
+        "@pq_pip//scipy",
     ],
 )
 
