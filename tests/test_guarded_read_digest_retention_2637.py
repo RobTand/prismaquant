@@ -70,12 +70,14 @@ MANIFEST_SOURCE_BLOBS = {
 # R9 checks render shapes before replay. The guarded digest functions are unchanged.
 # In #5946 the cotangent scratch accepts an RDMA tier, leaves O_DIRECT on EINVAL and releases each direct-I/O view
 # on a raise. The guarded functions match the base.
+# In #5759 eight dead private re-exports leave the import block. The guarded functions match the base.
+# In #2541/#1301 digests.py adds two strict JSON profiles and blake2b_16_hex; all guarded callers are unchanged.
 CURRENT_SOURCE_BLOBS = {'prismaquant/activation_cache_io.py': ('6a3372f27ad5113d0aa03891bea609ccdf964a72',
                                         '3eedab034bd837bc1c8ef66393f3a741c0ffc1cb7be73f6b83027adfdc4ed536'),
- 'prismaquant/perturbed_x_cache.py': ('2d3a88a1d5d91c7a527fb22d4ca8089f16766c1f',
-                                      '867ee0a1d8a51d307b882dc8cb98cf41e9d42ab798267118d234040ff0349208'),
- 'prismaquant/digests.py': ('46c531112a31b13d14ada9932c3bb4eb7039a872',
-                            'c0972548cf4196313282af8e2f28ce8c09840f4a380da48a4d8a34a33d9ae233'),
+ 'prismaquant/perturbed_x_cache.py': ('82d669c8dcc051f49610ed400df01ef4887cfe30',
+                                      '7c6f7bf2e6c0372ced337625e041ac65276d79f0861f8d25c3b5fb30d30b2635'),
+ 'prismaquant/digests.py': ('1cc678ff95323c09bc967235aa707dab6a2c12dc',
+                            'c67d2c763a83fe0062b694f532c3325ee2b2961f5edc968ab773b02c71c7ba7e'),
  'prismaquant/tensor_digests.py': ('9f9d37ddda938868f2a71ea33b4ea1b8f1596f09',
                                    '4535fa85e1665d2186996f8e258c6491f319abaedc97d5679a1663abed8ec0c1'),
  'prismaquant/tessera_census_cache.py': ('2f8143e6af37a0c49ec223b14873cdbdc8f9d44d',
@@ -238,7 +240,7 @@ def test_manifest_records_no_exact_owner(retained_rows):
 
 
 def test_manifest_keeps_gap_dispositions(census_refresh, retained_rows):
-    """All six no-owner decisions are evidenced retentions, not eligible gaps."""
+    """The #2540 snapshot records all six no-owner decisions as retentions, not gaps."""
     indexed = json.loads(retained_rows)
     for call_id in IDS:
         _assert_retention(indexed[call_id])

@@ -107,10 +107,13 @@ def run_layer_major(model, fit, dense, stacks, traces, place, waves=1, attest=No
             return projection_taps(dense_at, [(m, g, partial(_stage1_route_at, traces[at], s)) for m, g, at in stacks_at],
                                    observe)
         for wave in range(waves):
-            windows = []
-            for window in sweep.windows(layer, tap, expected=dense_at.keys(), propagate=wave == 0):
+            windows, wave_taps = [], {}
+            for window in sweep.windows(layer, tap, expected=dense_at.keys(), propagate=wave == waves - 1):
                 windows.append(window)
-                taps.update(((len(windows) - 1, n), (x, g)) for n, x, _, g in window)
+                wave_taps.update(((len(windows) - 1, n), (x, g)) for n, x, _, g in window)
+            # Each wave reads the same output cotangents: only the last wave writes over them.
+            assert all(torch.equal(g, taps[key][1]) for key, (_, g) in wave_taps.items() if key in taps)
+            taps.update(wave_taps)
             scores, counts = measure_b2(fit, dense_at, {(n, FP8): w * 0.875 for n, w in weights.items()},
                                         dict.fromkeys(weights, (FP8,)), {}, PROBES,
                                         _trace_unrouted({at: s for at, s in stacks.items() if at == layer}, traces),
@@ -177,6 +180,88 @@ def test_layer_major_keeps_one_decoder_layer_resident():
     assert b2 == full_b2
 
 
+def image_indexer(tokens):
+    """The model's own per-query loop (transformers 5.16.1 has it in ``forward``) behind the method of the campaign
+    image's build, and the inputs that the model gives it for ``tokens`` keys, one of them padded."""
+    model, _ = tiny("qwen4_exp")
+    indexer = model.model.layers[1].self_attn.indexer
+    seen = []
+    indexer.register_forward_hook(lambda _m, args, out: seen.append((args, out)))
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        torch.manual_seed(tokens)
+        ids = torch.randint(3, 64, (2, tokens))
+        model(input_ids=ids, attention_mask=torch.ones_like(ids).index_fill_(1, torch.tensor([0]), 0), use_cache=False)
+    (hidden, (cos, sin), mask, cache), stock = seen[-1]
+
+    class TextQSAIndexer(torch.nn.Module):
+        token_budget, compress_ratio, block_topk = indexer.token_budget, indexer.compress_ratio, indexer.block_topk
+        loops, real = 0, True
+
+        def _select_tokens(self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, **kwargs):
+            self.loops += 1
+            if not self.real:
+                return "loop"
+            selected = indexer(hidden_states, (full_cos, full_sin), attention_mask, cache)
+            return selected if selected.dtype == torch.bool else selected == 0
+
+    return model, indexer, TextQSAIndexer, (hidden, None, None, cos, sin), mask, stock == 0
+
+
+@pytest.mark.parametrize("tokens", [3, 4, 5, 9])
+def test_key_selection_without_the_loop_equals_the_models_own_loop(tokens):
+    """Up to the token budget (4 here), the indexer's per-query loop selects the visible mask; past it, the loop runs."""
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    model, indexer, Image, args, mask, stock = image_indexer(tokens)
+    image, past = Image(), tokens > indexer.token_budget
+    select_visible_keys(image)
+    assert stock.any() and not stock.all()
+    selected = image._select_tokens(*args, mask)
+    assert selected.dtype == torch.bool and torch.equal(selected, stock) and image.loops == past
+    # By keyword, and with a keyword that the loop ignores: no caller can move the budget.
+    assert torch.equal(image._select_tokens(*args, attention_mask=mask, budget=1 << 20), stock) and image.loops == 2 * past
+    # A boolean mask with more than one channel: the loop reads channel 0, and the result is not a view of the mask.
+    visible = (mask == 0).expand(-1, 3, -1, -1).contiguous()
+    selected = image._select_tokens(*args, visible)
+    assert torch.equal(selected, stock) and selected.data_ptr() != visible.data_ptr() and image.loops == 3 * past
+    select_visible_keys(model)  # this build has its loop in forward: nothing to replace
+    assert "_select_tokens" not in vars(indexer)
+
+
+def test_key_selection_keeps_the_loop_for_every_call_it_cannot_prove():
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    _, indexer, Image, args, mask, _ = image_indexer(4)
+    first, second = Image(), Image()
+    both = torch.nn.ModuleList([first, second])
+    select_visible_keys(both)
+    replaced = first._select_tokens
+    select_visible_keys(both)  # a second call changes nothing, and each indexer keeps its own loop
+    assert first._select_tokens is replaced is not second._select_tokens
+    first.real = False
+    torch.set_default_dtype(torch.float16)  # the loop joins its key indices through the default float dtype
+    try:
+        assert first._select_tokens(*args, mask) == "loop"
+    finally:
+        torch.set_default_dtype(torch.float32)
+    for other in (None, mask[0, 0], mask[:1], mask[:, :, :-1], mask[:, :0]):  # no mask, 2D, other batch, other queries
+        assert first._select_tokens(*args, other) == "loop"
+    assert (first.loops, second.loops) == (6, 0)
+
+    class OtherTextQSAIndexer(Image):
+        def _select_tokens(self, hidden_states, q, raw_keys, full_cos, full_sin, mask, **kwargs):
+            return "loop"
+
+    refused = [OtherTextQSAIndexer(), Image(), Image(), Image(), Image()]
+    refused[1].block_topk += 1
+    refused[2].compress_ratio = 0
+    refused[3].token_budget = True
+    refused[4]._select_tokens = None
+    for image in refused:
+        select_visible_keys(image)
+    assert not any(callable(getattr(vars(image).get("_select_tokens"), "loop", None)) for image in refused)
+
+
 def test_layer_major_refuses_state_carried_across_layers():
     from prismaquant.layer_major import layer_call
 
@@ -200,8 +285,9 @@ def test_layer_major_refuses_state_carried_across_layers():
         layer_call(Model(), torch.tensor([1, 2]), 1)
 
 
-def test_plane_writes_and_reads_overlap_the_neighbouring_sequence():
-    """A write of sequence 0 finishes after sequence 1 starts; a read of sequence 1 starts before sequence 0."""
+@pytest.mark.parametrize("batch", [1, 2])
+def test_plane_writes_and_reads_overlap_the_neighbouring_group(batch):
+    """Every write of group 0 finishes after group 1 starts; a read of group 1 starts before group 0."""
     from collections import Counter
     from threading import Event
 
@@ -211,12 +297,12 @@ def test_plane_writes_and_reads_overlap_the_neighbouring_sequence():
 
     class Boundary(dict):
         def __setitem__(self, key, value):
-            if key == (3, 0):  # layer 0 output of sequence 0
+            if key[0] == 3 and key[1] < batch:  # layer 0 outputs of group 0: none of them holds the layer's thread
                 observed.append(("write of 0 waited for 1", second.wait(60)))
             super().__setitem__(key, value)
 
         def __getitem__(self, key):
-            if key == (3, 1):
+            if key == (3, batch):
                 ahead.set()
             return super().__getitem__(key)
 
@@ -229,8 +315,9 @@ def test_plane_writes_and_reads_overlap_the_neighbouring_sequence():
 
     for i in (0, 1):
         layers[i].mlp.register_forward_pre_hook(partial(count, i))
-    LayerMajor(model, fit, 0, PROBES, SEED, lambda name, *_: Boundary() if name == "boundary" else {}).forward()
-    assert observed == [("write of 0 waited for 1", True), ("read of 1 ran ahead of 0", True)]
+    LayerMajor(model, fit, 0, PROBES, SEED, lambda name, *_: Boundary() if name == "boundary" else {},
+               batch=batch).forward()
+    assert observed == [("write of 0 waited for 1", True)] * batch + [("read of 1 ran ahead of 0", True)]
 
 
 def test_reverse_sweep_reads_ahead_and_writes_behind():
@@ -242,17 +329,17 @@ def test_reverse_sweep_reads_ahead_and_writes_behind():
     model, fit = tiny("qwen3_moe")
     layers = _get_layer_list(model)[1]
     last = len(layers) - 1
-    below, above = last % 2, (last + 1) % 2
     second, ahead, observed, calls = Event(), Event(), [], Counter()
 
     class Cotangent(dict):
         def __setitem__(self, key, value):
-            if key == (below, 0):
+            calls[key] += 1
+            if key == (0, 0) and calls[key] == 2:  # the head wrote this slot first; the layer writes over it
                 observed.append(("write of 0 waited for 1", second.wait(60)))
             super().__setitem__(key, value)
 
         def __getitem__(self, key):
-            if key == (above, 1):
+            if key == (0, 1):
                 ahead.set()
             return super().__getitem__(key)
 
@@ -476,6 +563,63 @@ def test_boundary_perturbation_moves_every_bf16_value():
         verify_boundary(Model(), torch.tensor([1, 2]))
 
 
+def test_one_cotangent_slot_per_sequence_and_the_propagating_pass_is_the_last():
+    from contextlib import nullcontext
+
+    model, fit = tiny("qwen3_moe")
+    placed = {}
+    sweep = LayerMajor(model, fit, 0, PROBES, SEED, lambda name, shape, dtype, keys: placed.setdefault(name, keys) and {})
+    assert placed["cotangent"] == [(0, s) for s in range(len(fit))]
+    sweep.forward()
+
+    def run(layer, propagate):
+        for _ in sweep.windows(layer, lambda s, observe: nullcontext(), propagate=propagate):
+            pass
+    refusal = pytest.raises(RuntimeError, match=f"not of layer {sweep.count}")
+    with refusal:
+        run(sweep.count - 1, False)  # the head did not write its input cotangents yet
+    layers = sweep.reverse()
+    run(next(layers), True)
+    layer = next(layers)
+    run(layer, False)  # an earlier wave reads the layer's output cotangents and leaves them
+    run(layer, True)
+    with refusal:
+        run(layer, False)
+    layer = next(layers)
+    torn = sweep.windows(layer, lambda s, observe: nullcontext(), propagate=True)
+    next(torn)
+    torn.close()  # a propagating pass that stops after one group leaves a plane that no layer can read
+    for reader in (layer, layer - 1):
+        with pytest.raises(RuntimeError, match="input cotangents of layer None"):
+            run(reader, False)
+
+
+def test_a_written_group_is_free_when_its_write_ends():
+    """The write-behind record keeps the keys of a group, not its tensors: 1 GB of cotangents for each Qwen4 group."""
+    import gc
+    from threading import Event
+    from time import monotonic
+    from weakref import ref
+    from prismaquant.layer_major import _Overlap
+
+    written = Event()
+
+    class Plane(dict):
+        def __setitem__(self, key, tensor):
+            super().__setitem__(key, tensor.clone())
+            written.set()
+
+    io, plane, tensor = _Overlap(torch.device("cpu")), Plane(), torch.ones(4)
+    held = ref(tensor)
+    io.put(plane, {(0, 0): tensor})
+    del tensor
+    assert written.wait(60)
+    limit = monotonic() + 60  # the pool thread drops its work item just after the write returns
+    while held() is not None and monotonic() < limit:
+        gc.collect()
+    assert held() is None and torch.equal(io.get(plane, (0, 0)), torch.ones(4))
+
+
 def test_a_yielded_window_is_free_before_the_next_forward():
     from contextlib import nullcontext
     from weakref import ref
@@ -521,6 +665,71 @@ def test_batched_sweep_matches_one_sequence_per_call(family):
             torch.testing.assert_close(taps[key][1], g, rtol=1e-4, atol=1e-6)
         assert b2.keys() == one_b2.keys()
         assert b2 == pytest.approx(one_b2, rel=1e-4, abs=1e-12)
+
+
+def test_the_head_runs_one_sequence_per_call_at_every_batch():
+    """On the same boundary plane the head pass is the same at each batch, bit for bit; a decoder layer keeps its batch."""
+    from contextlib import nullcontext
+
+    model, fit = grouped("qwen4_exp", 4)
+    count = len(model.model.layers)
+    head = {n: m for n, m in priced(model, fit, experts=False)[0].items() if layer_of(n, count) == count}
+    logit_rows = []
+    model.lm_head.register_forward_hook(lambda _module, _args, out: logit_rows.append(out.numel() // out.shape[-1]))
+    sweeps = {batch: LayerMajor(model, fit, 0, PROBES, SEED, lambda *_: {}, batch=batch) for batch in (4, 1)}
+    sweeps[4].forward()
+    sweeps[1].hidden = sweeps[4].hidden  # one boundary plane: a batched forward may round differently
+
+    def run(sweep, layer, dense):
+        calls = []
+
+        def taps(sequences, observe):
+            calls.append(len(sequences))
+            return projection_taps(dense, [], observe) if dense else nullcontext()
+        windows = list(sweep.windows(layer, taps, expected=dense.keys(), propagate=True))
+        sweep.io.drain()
+        b2 = measure_b2(fit, dense, {(n, FP8): m.weight * 0.875 for n, m in dense.items()}, dict.fromkeys(dense, (FP8,)),
+                        {}, PROBES, frozenset(), windows=windows) if dense else None
+        return calls, windows, dict(sweep.grads), b2
+
+    (calls, windows, grads, b2), (one_calls, one_windows, one_grads, one_b2) = (
+        run(sweeps[batch], sweeps[batch].count, head) for batch in (4, 1))
+    assert "lm_head" in head and calls == one_calls == [1] * len(fit)
+    assert logit_rows == [fit.shape[1]] * 2 * len(fit), "each head forward holds the logits of one sequence"
+    assert b2 == one_b2 and grads.keys() == one_grads.keys() and all(torch.equal(grads[k], one_grads[k]) for k in grads)
+    for window, one_window in zip(windows, one_windows, strict=True):
+        assert [names for names, *_ in window] == [names for names, *_ in one_window]
+        assert all(torch.equal(x, y) and torch.equal(g, h) for (_, x, _, g), (_, y, _, h) in zip(window, one_window))
+    assert run(sweeps[4], sweeps[4].count - 1, {})[0] == [len(fit)], "a decoder layer call takes the whole batch"
+
+
+def test_the_guard_charges_the_head_for_one_sequence_and_a_decoder_layer_for_its_batch():
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_probe import _stage1_layer_bytes
+
+    config = SimpleNamespace(num_hidden_layers=2, hidden_size=16, vocab_size=64, num_attention_heads=2, head_dim=8,
+                             layer_types=())
+    taps = {2: {"lm_head": SimpleNamespace(out_features=64)}, 1: {"layers.1.proj": SimpleNamespace(out_features=16)}}
+
+    def charge(layer, batch):
+        return _stage1_layer_bytes(config, layer, 9, 16, taps[layer], [], {}, PROBES, 9 * 16 * 2, batch)
+    assert charge(2, 8) == charge(2, 1) > 0 and charge(1, 8) == 8 * charge(1, 1) > 0
+
+
+def test_a_head_only_job_charges_the_forward_sweep_at_its_batch():
+    """The head runs one sequence per call, but the forward sweep below it runs every decoder layer at the batch."""
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_probe import _stage1_layer_bytes, _stage1_sweep_bytes
+
+    config = SimpleNamespace(num_hidden_layers=2, hidden_size=16, vocab_size=64, num_attention_heads=2, head_dim=8,
+                             layer_types=())
+    tokens, boundary = 2048, 2048 * 16 * 2
+    head = _stage1_layer_bytes(config, 2, tokens, 16, {"lm_head": SimpleNamespace(out_features=64)}, [], {}, PROBES, boundary, 8)
+    forward = _stage1_sweep_bytes(config, tokens, boundary, 1, {2: 0})
+    # 2 heads * 2048 * 2048 scores at 8 bytes in a full-attention layer: more than the head's 64-wide rows.
+    assert forward > 2 * tokens * tokens * 8 and 8 * forward > head
+    assert _stage1_sweep_bytes(config, tokens, boundary, 8, {2: head}) == 8 * forward
+    assert _stage1_sweep_bytes(config, 9, 9 * 16 * 2, 1, {2: head}) == head, "a larger recompute keeps its charge"
 
 
 def test_grouped_expert_taps_split_rows_per_sequence():

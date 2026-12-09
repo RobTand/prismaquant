@@ -146,7 +146,7 @@ from .serve_constraints import (
 from .serve_dispatch_table import DispatchTableError, load_dispatch_table
 from .decision_units import block_id_from_qname
 from .layer_config import LAYER_CONFIG_META_KEY
-from .saturation_select import log_error_values as _log_error_values
+from .saturation_select import kneedle_chord_index, log_error_values as _log_error_values
 from .schemas import validate_cost_payload, validate_probe_payload
 
 
@@ -271,25 +271,6 @@ _RD_LOG_LINEAR_R2_THRESHOLD = 0.99
 # ---------------------------------------------------------------------------
 # Kneedle knee detection
 # ---------------------------------------------------------------------------
-def _kneedle_convex_decreasing(x: list[float], y: list[float]) -> int:
-    """Return index of the knee in a convex-decreasing curve."""
-    if len(x) < 3:
-        return 0
-    xs = [xi for xi in x]
-    ys = [yi for yi in y]
-    xmin, xmax = min(xs), max(xs)
-    ymin, ymax = min(ys), max(ys)
-    if xmax == xmin or ymax == ymin:
-        return 0
-    x_norm = [(xi - xmin) / (xmax - xmin) for xi in xs]
-    y_norm = [(yi - ymin) / (ymax - ymin) for yi in ys]
-    # For a convex-decreasing curve, the knee is the point with max
-    # distance below the chord from (0,1) to (1,0).
-    diffs = [yn - (1.0 - xn) for xn, yn in zip(x_norm, y_norm)]
-    # Convex-decreasing, so we want the most-negative diff (max dip).
-    return min(range(len(diffs)), key=lambda i: diffs[i])
-
-
 def _log_error_tail_start(y: list[float]) -> int:
     """Return the first index in the operational log-error frontier.
 
@@ -313,22 +294,18 @@ def _log_error_tail_start(y: list[float]) -> int:
 
 def kneedle_raw_linear(x: list[float], y: list[float]) -> int:
     """Return the historical raw-error Kneedle index."""
-    return _kneedle_convex_decreasing(x, y)
+    return kneedle_chord_index(x, y) or 0
 
 
 def kneedle_log_error_global(x: list[float], y: list[float]) -> int:
     """Return Kneedle over the full log10(error) range."""
-    return _kneedle_convex_decreasing(x, _log_error_values(y))
+    return kneedle_chord_index(x, _log_error_values(y)) or 0
 
 
 def kneedle_log_error(x: list[float], y: list[float]) -> int:
     """Return the primary post-cliff Kneedle index on log10(error)."""
     start = _log_error_tail_start(y)
-    local = _kneedle_convex_decreasing(
-        x[start:],
-        _log_error_values(y[start:]),
-    )
-    return start + local
+    return start + (kneedle_chord_index(x[start:], _log_error_values(y[start:])) or 0)
 
 
 def kneedle(x: list[float], y: list[float]) -> int:

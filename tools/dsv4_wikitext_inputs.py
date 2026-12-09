@@ -11,7 +11,6 @@ tokenizer, sampling, and token-value identities without importing
 from __future__ import annotations
 
 from collections.abc import Mapping
-import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import random
@@ -19,6 +18,8 @@ import re
 from typing import Any
 
 import torch
+
+from prismaquant.digests import bytes_sha256hex
 
 
 DSV4_WIKITEXT_INPUTS_SCHEMA = "prismaquant.dsv4_wikitext_inputs/1"
@@ -102,9 +103,7 @@ def canonical_sha256(value: object) -> str:
 
 def _tensor_sha256(value: torch.Tensor) -> str:
     tensor = value.detach().to(device="cpu", dtype=torch.long).contiguous()
-    return hashlib.sha256(
-        tensor.view(torch.uint8).numpy().tobytes(order="C")
-    ).hexdigest()
+    return bytes_sha256hex(tensor.view(torch.uint8).numpy().tobytes(order="C"))
 
 
 def _strict_json_load(
@@ -124,7 +123,7 @@ def _strict_json_load(
         if expected_sha256 is not None and (
             not isinstance(expected_sha256, str)
             or _SHA256_RE.fullmatch(expected_sha256) is None
-            or hashlib.sha256(raw).hexdigest() != expected_sha256
+            or bytes_sha256hex(raw) != expected_sha256
         ):
             raise DSv4WikiTextInputsError("WikiText input file SHA256 differs")
         from prismaquant.schemas import strict_json_loads

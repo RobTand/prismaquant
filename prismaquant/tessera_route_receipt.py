@@ -230,13 +230,22 @@ def parse_census_json(text, *, where):
 
 
 def _current_scoped_contract():
-    """Read the packaged contract through its existing dependency-free home."""
+    """Parse the packaged contract only after the serving pin binds the bytes read (#6080, #6118)."""
+    from dataclasses import replace
     from importlib.resources import as_file
     from . import tessera_runtime_contract as runtime
-    from .lane_eligibility import load_eligibility_table, load_published_formats
-    with as_file(runtime.contract_path()) as path:
-        return (load_eligibility_table(contract_path=path),
-                load_published_formats(contract_path=path))
+    from .lane_eligibility import LaneContractSnapshot
+    from .tessera_serving_runtime_pin import (
+        TesseraServingRuntimePinError, load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin)
+    try:
+        with as_file(runtime.contract_path()) as path:
+            raw = path.read_bytes()
+    except OSError as exc:
+        raise TesseraServingRuntimePinError(
+            f"cannot read the installed Tessera runtime contract, so the pin cannot be verified: {exc}") from exc
+    require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=bytes_sha256hex(raw))
+    snapshot = LaneContractSnapshot.from_bytes(raw, str(path))
+    return replace(snapshot.eligibility, runtime_version=""), snapshot.published_formats
 
 
 #: The one rule for a flat legacy census on a box with a current runtime,
@@ -255,7 +264,7 @@ def current_table_refuses_flat_census():
 
     ``None`` means either no ``tessera`` is installed (a historical, unscoped
     card does not acquire a runtime dependency) or the installed table is not
-    of the scoped schema.  A contract that is present but unreadable raises
+    of the scoped schema.  A contract that is present but unreadable or unpinned raises
     (``ValueError``/``OSError``) for the caller to report -- it is not a pass.
     """
     from . import lane_eligibility as lane

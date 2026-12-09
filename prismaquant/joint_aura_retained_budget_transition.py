@@ -59,15 +59,12 @@ import argparse
 import copy
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import re
-import weakref
 
-from .digests import (
-    DIRECT_UTF8_STRICT, INSERTION_ASCII_SPACED_LAX, LengthFramedSourceSha256, bytes_sha256hex, file_sha256hex,
-)
+from .digests import DIRECT_UTF8_STRICT, INSERTION_ASCII_SPACED_LAX
 from .joint_aura_transition_base import (
+    PREPARED_SCHEMA,
     VERIFIERS,
     _COMMIT,
     _bound,
@@ -75,12 +72,18 @@ from .joint_aura_transition_base import (
     _committed_package,
     _require,
     actual_execution,
+    issue_transition,
+    load_prepared_record,
     load_source_rewrites,
+    read_bound_receipt,
+    reconstruct_source,
+    require_issued_transition,
+    unit_provenance,
+    write_receipt,
 )
 
 VERSION = "meta_skeleton_render_proof_retained_budget_v1"
 SCHEMA = "prismaquant.joint_aura.run_source_transition.v2"
-PREPARED_SCHEMA = "prismaquant.tessera_joint_aura.prepared.v3"
 #: The budget object's own schema. It is not an admitted key, so a plan that
 #: renames or reversions the budget refuses with every other residue change.
 BUDGET_SCHEMA = "prismaquant.joint_retained_window_budget.v1"
@@ -140,29 +143,8 @@ _INPUT_LABELS = ("prepared_plan", "run_plan", "prepared", "campaign_identity")
 def source_proof(package_root=None):
     """Reconstruct the sealed package's bytes; any other source change fails closed."""
     root = Path(package_root) if package_root is not None else Path(__file__).resolve().parent
-    current, original = LengthFramedSourceSha256(), LengthFramedSourceSha256()
-    seen = set()
-
-    for path in sorted(root.rglob("*")):
-        if (not path.is_file() or "__pycache__" in path.relative_to(root).parts
-                or path.suffix in {".pyc", ".pyo"}):
-            continue
-        name = path.relative_to(root).as_posix()
-        payload = path.read_bytes()
-        current.update(name, payload)
-        if name in _NEW_FILES:
-            seen.add(name)
-            continue
-        for old, new in reversed(_SOURCE_REWRITES.get(name, ())):
-            _require(payload.count(new.encode()) == 1, f"unapproved or missing source hunk in {name}")
-            payload = payload.replace(new.encode(), old.encode(), 1)
-            seen.add(name)
-        original.update(name, payload)
-    _require(seen == set(_SOURCE_REWRITES) | _NEW_FILES, "incomplete source proof")
-    _require(original.hexdigest() == _CONTRACT["source_sha256"], "unapproved producer package change")
-    return {"producer_source_sha256": current.hexdigest(),
-            "reconstructed_source_sha256": original.hexdigest(),
-            "transition_module_sha256": file_sha256hex(root / "joint_aura_retained_budget_transition.py")}
+    return reconstruct_source(root, new_files=_NEW_FILES, rewrites=_SOURCE_REWRITES, contract=_CONTRACT,
+                              module="joint_aura_retained_budget_transition.py")
 
 
 def _take(plan, path):
@@ -245,8 +227,7 @@ def plan_difference(prepared_plan, run_plan):
 
 def _actual_execution():
     """The package that is executing: its bytes, and the commit it runs as."""
-    root = Path(__file__).resolve().parents[1]
-    return actual_execution(source_proof, root)
+    return actual_execution(source_proof, Path(__file__).resolve().parents[1])
 
 
 def _load_inputs(bindings):
@@ -261,35 +242,10 @@ def _load_inputs(bindings):
                  bindings[label].get("sha256") == _CONTRACT[f"{label}_sha256"], f"unapproved {label}")
     prepared_plan = json.loads(_bound(bindings["prepared_plan"], "prepared plan").read_bytes())
     run_plan = json.loads(_bound(bindings["run_plan"], "run plan").read_bytes())
-    prepared = json.loads(_bound(bindings["prepared"], "prepared").read_bytes())
-    _bound(bindings["campaign_identity"], "campaign identity")
-    _require(prepared.get("schema") == PREPARED_SCHEMA and prepared.get("status") == "complete",
-             "prepared completion")
-    _require(prepared.get("implementation_sha256") == _CONTRACT["source_sha256"], "prepared source mismatch")
-    _require(prepared.get("plan_sha256") == bindings["prepared_plan"]["sha256"], "prepared plan mismatch")
-    _require(prepared.get("measured_cells") == _CONTRACT["measured_cells"], "prepared cell count mismatch")
-    cache = prepared.get("production_cache")
-    _require(isinstance(cache, dict) and cache.get("sha256") == _CONTRACT["production_cache_sha256"],
-             "PWC binding mismatch")
-    _bound(cache, "prepared production cache")
+    prepared = load_prepared_record(bindings, plan_sha256=bindings["prepared_plan"]["sha256"], contract=_CONTRACT)
     difference = plan_difference(prepared_plan, run_plan)
     return {"prepared_plan": prepared_plan, "run_plan": run_plan, "prepared": prepared,
             "plan_difference": difference}
-
-
-def _read_receipt(bound_receipt, *, execution):
-    path = _bound(bound_receipt, "transition receipt")
-    raw = path.read_bytes()
-    _require(bytes_sha256hex(raw) == bound_receipt["sha256"], "receipt changed during read")
-    receipt = json.loads(raw)
-    _require(isinstance(receipt, dict) and set(receipt) == _RECEIPT_FIELDS, "unexpected receipt fields")
-    _require(receipt["schema"] == SCHEMA and receipt["version"] == VERSION and receipt["original"] == _CONTRACT,
-             "unapproved transition contract")
-    actual = receipt["execution"]
-    _require(isinstance(actual, dict) and re.fullmatch(_COMMIT, str(actual.get("git_commit", ""))) is not None
-             and _bytes_identity(actual) == _bytes_identity(execution),
-             "receipt execution source differs from current package")
-    return receipt, raw
 
 
 def create_transition(*, bindings, output):
@@ -297,18 +253,9 @@ def create_transition(*, bindings, output):
     root = Path(__file__).resolve().parents[1]
     execution = {**_actual_execution(), **_committed_package(root)}
     loaded = _load_inputs(bindings)
-    receipt = {"schema": SCHEMA, "version": VERSION, "execution": execution,
-               "original": dict(_CONTRACT), "inputs": bindings,
-               "plan_difference": loaded["plan_difference"]}
-    raw = DIRECT_UTF8_STRICT.encoded(receipt) + b"\n"
-    with Path(output).open("xb") as handle:
-        handle.write(raw)
-        handle.flush()
-        os.fsync(handle.fileno())
-    return {"path": str(output), "sha256": bytes_sha256hex(raw)}
-
-
-_ISSUED = weakref.WeakSet()
+    return write_receipt({"schema": SCHEMA, "version": VERSION, "execution": execution,
+                          "original": dict(_CONTRACT), "inputs": bindings,
+                          "plan_difference": loaded["plan_difference"]}, output)
 
 
 @dataclass(frozen=True, eq=False)
@@ -350,35 +297,24 @@ class VerifiedRetainedBudgetTransition:
         _require(actual.get("producer_source_sha256") == receipt["execution"]["producer_source_sha256"] and
                  actual.get("git_commit") == self._observed_git_commit,
                  "actual checkpoint source does not match admitted execution")
-        identity = dict(actual)
-        identity["git_commit"] = _CONTRACT["git_commit"]
-        identity["producer_source_sha256"] = _CONTRACT["source_sha256"]
-        return identity
+        return {**actual, "git_commit": _CONTRACT["git_commit"], "producer_source_sha256": _CONTRACT["source_sha256"]}
 
     def final_provenance(self):
-        from .cost_stage_checkpoint import (unit_path as _aura_unit_checkpoint_path)
-        from .aura_checkpoint_journal import (load_unit as _load_aura_unit_checkpoint)
-        root = Path(self._checkpoint_dir)
-        manifest = json.loads((root / "manifest.json").read_bytes())
+        manifest = json.loads((Path(self._checkpoint_dir) / "manifest.json").read_bytes())
         _require(manifest["identity"]["git_commit"] == _CONTRACT["git_commit"] and
                  manifest["identity"]["producer_source_sha256"] == _CONTRACT["source_sha256"],
                  "checkpoint manifest carries another measurement source")
-        provenance = self.execution_provenance
-        count = 0
-        for row in manifest["units"]:
-            name = row["qname"]
-            path = _aura_unit_checkpoint_path(root, name)
-            _require(path.is_file(), f"missing unit checkpoint: {name}")
-            state = _load_aura_unit_checkpoint(path, qname=name, identity_sha256=manifest["identity_sha256"])
-            _require(state.get("execution_provenance") == provenance,
-                     f"unit lacks bound execution provenance: {name}")
-            count += 1
-        return {**provenance, "units": count, "observed_git_commit": self._observed_git_commit}
+        return unit_provenance(self._checkpoint_dir, manifest, self.execution_provenance, self._observed_git_commit)
 
 
 def load_transition(bound_receipt, *, config, plan_sha256, prepared, checkpoint_dir):
     execution = _actual_execution()
-    receipt, raw = _read_receipt(bound_receipt, execution=execution)
+    receipt, raw = read_bound_receipt(bound_receipt, fields=_RECEIPT_FIELDS, schema=SCHEMA, version=VERSION,
+                                      contract=_CONTRACT)
+    actual = receipt["execution"]
+    _require(isinstance(actual, dict) and re.fullmatch(_COMMIT, str(actual.get("git_commit", ""))) is not None
+             and _bytes_identity(actual) == _bytes_identity(execution),
+             "receipt execution source differs from current package")
     loaded = _load_inputs(receipt["inputs"])
     _require(receipt["plan_difference"] == loaded["plan_difference"],
              "recorded plan difference is not the difference between the bound plans")
@@ -395,19 +331,13 @@ def load_transition(bound_receipt, *, config, plan_sha256, prepared, checkpoint_
     else:
         _require(not any((root / "units").glob("*.pkl")) if (root / "units").is_dir() else True,
                  "checkpoint units exist without a manifest")
-    verified = VerifiedRetainedBudgetTransition(raw, str(Path(bound_receipt["path"])), bound_receipt["sha256"],
-                                                str(root.resolve()), execution["git_commit"])
-    _ISSUED.add(verified)
-    return verified
+    return issue_transition(VerifiedRetainedBudgetTransition(
+        raw, str(Path(bound_receipt["path"])), bound_receipt["sha256"], str(root.resolve()), execution["git_commit"]))
 
 
 def require_verified_transition(value, *, checkpoint_dir, resume, joint_activation):
-    _require(type(value) is VerifiedRetainedBudgetTransition and value in _ISSUED,
-             "transition must be issued by the verified receipt loader")
-    _require(resume is True and joint_activation is True and checkpoint_dir is not None and
-             Path(checkpoint_dir).resolve() == Path(value._checkpoint_dir),
-             "transition is restricted to bound joint resume")
-    _require(file_sha256hex(value._receipt_path) == value._receipt_sha256, "admitted receipt bytes changed")
+    require_issued_transition(value, VerifiedRetainedBudgetTransition, checkpoint_dir=checkpoint_dir, resume=resume,
+                              joint_activation=joint_activation)
     execution = _actual_execution()
     receipt = json.loads(value._receipt_bytes)
     _require(_bytes_identity(receipt["execution"]) == _bytes_identity(execution) and

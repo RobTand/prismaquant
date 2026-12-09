@@ -32,7 +32,10 @@ from prismaquant.perturbed_x_cache import (
     _ParamPlan,
     _module_input_member_name,
 )
-from prismaquant.production_recache import apply_activation_max_abs_to_cache
+from prismaquant.production_recache import (
+    activation_max_abs_delta_summary,
+    apply_activation_max_abs_to_cache,
+)
 from prismaquant.production_weight_cache import (
     ProductionWeightCache,
     fill_packed_expert_cache_entries,
@@ -313,6 +316,136 @@ def test_recache_refits_indexed_per_expert_linear_scales():
     assert scales["model.layers.0.block_sparse_moe.experts.2.w1"] == 8.0
     meta = cache.metadata["activation_recache"]
     assert "n_packed_expert_scales_preserved" not in meta
+
+
+def test_recache_preserves_scales_the_replay_does_not_observe():
+    # #6079: the replay runs the base causal-LM forward, which never runs the
+    # MTP head. Calibrated keys the replay does not observe must keep their
+    # value, or export ships UNCALIBRATED_INPUT_GLOBAL_SCALE for them.
+    cache = _empty_cache()
+    unobserved = {
+        "mtp.fc": 1.5,
+        "mtp.layers.0.self_attn.q_proj": 2.5,
+        "model.layers.1.self_attn.o_proj": 3.0,
+    }
+    cache.activation_max_abs = {
+        **unobserved,
+        "model.layers.0.self_attn.q_proj": 2.0,
+        "model.layers.0.self_attn.k_proj": 6.0,
+    }
+    apply_activation_max_abs_to_cache(
+        cache,
+        {
+            "model.layers.0.self_attn.q_proj": 5.0,
+            # An unrouted or unexecuted Linear reports 0.0: not a measurement.
+            "model.layers.0.self_attn.k_proj": 0.0,
+        },
+    )
+    assert cache.activation_max_abs == {
+        **unobserved,
+        "model.layers.0.self_attn.q_proj": 5.0,
+        "model.layers.0.self_attn.k_proj": 6.0,
+    }
+    meta = cache.metadata["activation_recache"]
+    assert meta["n_unobserved_scales_preserved"] == 4
+    assert "n_packed_expert_scales_preserved" not in meta
+    delta = meta["activation_max_abs_delta"]
+    assert delta["n_common"] == 1
+    assert delta["ratio_min"] == delta["ratio_max"] == 5.0 / 2.0
+
+
+def test_recache_drops_a_previous_alias_of_a_measured_owner():
+    # #6117: two spellings of one recipe owner must not both survive, or
+    # recipe_activation_max_abs refuses the duplicate canonical owner. The
+    # recache CLI does not bind the cache: the caller's profile decides.
+    from types import SimpleNamespace
+    profile = SimpleNamespace(
+        live_to_recipe_name=lambda n: n.replace("model.language_model.", "model."))
+    cache = _empty_cache()
+    cache.activation_max_abs = {
+        "model.language_model.layers.0.self_attn.q_proj": 2.0,
+        "mtp.fc": 1.5,
+    }
+    apply_activation_max_abs_to_cache(
+        cache, {"model.layers.0.self_attn.q_proj": 5.0}, profile=profile)
+    assert cache.activation_max_abs == {
+        "model.layers.0.self_attn.q_proj": 5.0, "mtp.fc": 1.5}
+    assert cache.recipe_activation_max_abs(profile) == cache.activation_max_abs
+
+
+def _alias_profile():
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        live_to_recipe_name=lambda n: n.replace("model.language_model.", "model."))
+
+
+_LM_Q = "model.language_model.layers.0.self_attn.q_proj"
+_Q = "model.layers.0.self_attn.q_proj"
+
+
+@pytest.mark.parametrize("previous,replay,expected", [
+    ({_LM_Q: 2.0}, {_Q: 5.0}, {_Q: 5.0}),
+    ({_Q: 2.0}, {_LM_Q: 5.0}, {_LM_Q: 5.0}),
+    ({_LM_Q: 2.0}, {_Q: 0.0}, {_LM_Q: 2.0}),
+    ({_LM_Q: 2.0}, {_Q: float("nan")}, {_LM_Q: 2.0}),
+], ids=["alias-previous", "alias-replay", "zero-replay", "nan-replay"])
+def test_recache_on_a_bound_cache_keeps_one_alias_per_owner(previous, replay, expected):
+    # #6117 R1: a cache bound to a profile needs no profile argument.
+    cache = _empty_cache()
+    cache.bind_recipe_names(_alias_profile())
+    cache.activation_max_abs = {**previous, "mtp.fc": 1.5}
+    apply_activation_max_abs_to_cache(cache, replay)
+    assert cache.activation_max_abs == {**expected, "mtp.fc": 1.5}
+    assert len(cache.recipe_activation_max_abs()) == 2
+
+
+INVALID_SCALES = [0.0, -1.0, float("nan"), float("inf"), -float("inf")]
+
+
+@pytest.mark.parametrize("bad", INVALID_SCALES, ids=repr)
+def test_recache_drops_invalid_previous_scales(bad):
+    # Export derives input_global_scale from each kept value and refuses a
+    # value that is not finite and positive: keep none of them.
+    cache = _empty_cache()
+    cache.activation_max_abs = {
+        "mtp.fc": bad,
+        "model.layers.0.mlp.experts.down_proj": bad,
+        "model.layers.0.self_attn.q_proj": 2.0,
+    }
+    apply_activation_max_abs_to_cache(cache, {})
+    assert cache.activation_max_abs == {"model.layers.0.self_attn.q_proj": 2.0}
+    meta = cache.metadata["activation_recache"]
+    assert meta["n_unobserved_scales_preserved"] == 1
+    assert "n_packed_expert_scales_preserved" not in meta
+    assert "activation_max_abs_delta" not in meta
+
+
+@pytest.mark.parametrize("bad", INVALID_SCALES, ids=repr)
+def test_recache_invalid_replay_value_keeps_calibrated_scale(bad):
+    # The replay capture does not filter inf: an invalid replay value is not
+    # a measurement, so it neither replaces nor adds a scale.
+    cache = _empty_cache()
+    cache.activation_max_abs = {"model.layers.0.self_attn.q_proj": 2.0}
+    apply_activation_max_abs_to_cache(
+        cache,
+        {
+            "model.layers.0.self_attn.q_proj": bad,
+            "model.layers.0.self_attn.k_proj": bad,
+        },
+    )
+    assert cache.activation_max_abs == {"model.layers.0.self_attn.q_proj": 2.0}
+    meta = cache.metadata["activation_recache"]
+    assert meta["n_unobserved_scales_preserved"] == 1
+    assert "activation_max_abs_delta" not in meta
+
+
+def test_activation_max_abs_delta_summary_ignores_invalid_scales():
+    delta = activation_max_abs_delta_summary(
+        {"a": float("inf"), "b": 2.0, "c": float("nan"), "d": 0.0, "e": 1.0},
+        {"a": 4.0, "b": 4.0, "c": 1.0, "d": 1.0, "e": float("inf")},
+    )
+    assert delta["n_common"] == 1
+    assert delta["ratio_min"] == delta["ratio_max"] == 2.0
 
 
 def test_lazy_fp8_fill_does_not_clobber_eager_scales_or_sidecar(tmp_path):

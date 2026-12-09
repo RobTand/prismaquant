@@ -148,97 +148,6 @@ def freeze(args):
     print(json.dumps({"status": "frozen", "panel_sha256": sha256(args.out)}, sort_keys=True))
 
 
-def probe(args):
-    """Run the shared CLI on exact inputs after one resident/streamed check."""
-    from prismaquant.model_runtime import initialize_model_runtime
-    initialize_model_runtime()
-    import gc
-    import torch
-    from transformers import AutoModelForCausalLM
-    from prismaquant import aura_cost, genuine_weight_initialization
-    from prismaquant.calibration_data import load_calibration_input
-    from prismaquant.joint_aura_rows import validate_joint_aura_entry
-    from prismaquant.model_profiles import detect_profile
-
-    inputs = json.loads(checked(args.inputs, args.inputs_sha256).read_text())
-    root = args.inputs.parent
-    plan = json.loads(checked(root / inputs["preparation_plan_file"], inputs["preparation_plan_sha256"]).read_text())
-    capture, _census, capture_identity, calibration, _calibration_receipt = load_canonical_capture(plan)
-    if inputs.get("source_capture", {}).get("manifest_sha256") != plan["capture_sha256"]:
-        raise ValueError("native PWC inputs are not bound to this canonical capture")
-    request = inputs["probe_request"]
-    checked(root / "production.pkl", inputs["artifacts"]["production.pkl"])
-    if args.out.exists():
-        raise ValueError("refuse overwriting joint probe output")
-    args.out.mkdir(parents=True)
-    detect_profile(request["source_model"])
-    # A new model architecture must agree with its ordinary HF forward before
-    # its streamed cotangents can qualify this panel. This is one bounded
-    # first-sequence check, not a model-wide parity or performance claim.
-    # Transformers rebuilds nonpersistent buffers while finalizing a checkpoint.
-    # The ordinary reference needs their genuine initializers (not probe no-init).
-    with genuine_weight_initialization():
-        reference_model = AutoModelForCausalLM.from_pretrained(request["source_model"],
-            dtype=torch.bfloat16, trust_remote_code=True,
-            local_files_only=True, attn_implementation="eager").to("cuda").eval()
-    with torch.inference_mode():
-        reference = reference_model(calibration[:1].cuda(), use_cache=False).logits.detach().cpu()
-    del reference_model
-    gc.collect()
-    torch.cuda.empty_cache()
-    actual_compute = aura_cost.compute_aura_cost_streamed
-
-    def checked_compute(runner, calib, formats, **kwargs):
-        runner.require_prefetched_residency = True
-        with torch.inference_mode():
-            observed = runner(calib[:1]).logits.detach()
-        expected = reference.to(device=observed.device)
-        delta = (observed.float() - expected.float()).abs()
-        limit = plan["numerics"]["atol"] + plan["numerics"]["rtol"] * expected.float().abs()
-        finite = bool(torch.isfinite(observed).all() and torch.isfinite(expected).all())
-        passed = finite and bool((delta <= limit).all())
-        dump(args.out / "streamed-forward-parity.json", {
-            "status": "passed" if passed else "failed", "scope": "first calibration sequence only",
-            "shape": list(reference.shape), "numerics": plan["numerics"],
-            "max_abs_error": float(delta.max()) if finite else None,
-            "max_normalized_error": float((delta / limit).max()) if finite else None,
-            "require_prefetched_residency": True})
-        if not passed:
-            raise ValueError("streamed LFM forward differs from resident source reference")
-        del observed, expected, delta, limit
-        return actual_compute(runner, calib, formats, **kwargs)
-
-    argv = ["--model", request["source_model"], "--dtype", "bfloat16", "--streaming", "--joint-activation",
-            "--production-cache", str(root / "production.pkl"), "--require-production-cache",
-            "--formats", inputs["format"], "--unit-filter", "^" + re.escape(inputs["unit"]) + "$",
-            "--allow-packed-expert-omission", "--n-probes", str(request["n_probes"]),
-            "--seed-base", str(request["seed_base"]), "--token-scope", request["token_scope"],
-            "--temperature", str(request["temperature"]), "--min-free-gib", "2",
-            "--calibration-input", plan["calibration_input"], "--calibration-input-sha256", plan["calibration_input_sha256"],
-            "--n-calib-samples", str(capture_identity["nsamples"]),
-            "--calib-seqlen", str(capture_identity["seqlen"]),
-            "--checkpoint-dir", str(args.out / "checkpoints"),
-            "--streaming-offload-dir", str(args.out / "streaming"), "--output", str(args.out / "joint.pkl")]
-    dump(args.out / "probe-request.json", {"inputs_sha256": args.inputs_sha256, "argv": argv,
-                                           "probe_request": request, "scope": "one dense unit; no model-wide cost coverage"})
-    aura_cost.compute_aura_cost_streamed = checked_compute
-    try:
-        code = aura_cost.main(argv)
-    finally:
-        aura_cost.compute_aura_cost_streamed = actual_compute
-    if code != 0:
-        raise RuntimeError(f"shared joint probe failed with exit status {code}")
-    with (args.out / "joint.pkl").open("rb") as stream:
-        result = pickle.load(stream)
-    row = result["costs"][inputs["unit"]][inputs["format"]]
-    if not validate_joint_aura_entry(row):
-        raise ValueError("shared probe did not return actual joint currency")
-    print(json.dumps({"status": "measured_joint_row", "unit": inputs["unit"], "format": inputs["format"],
-        "cost_sha256": sha256(args.out / "joint.pkl"), "predicted_dloss": row["predicted_dloss"],
-        "predicted_dloss_stderr": row["predicted_dloss_stderr"], "probe_identity_sha256": row["probe_identity_sha256"],
-        "joint_operator_identity_sha256": row["joint_operator_identity_sha256"]}, sort_keys=True))
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -246,10 +155,6 @@ def main():
     prep.add_argument("--plan", required=True, type=Path)
     prep.add_argument("--plan-sha256", required=True)
     prep.add_argument("--out", required=True, type=Path)
-    probed = sub.add_parser("probe")
-    probed.add_argument("--inputs", required=True, type=Path)
-    probed.add_argument("--inputs-sha256", required=True)
-    probed.add_argument("--out", required=True, type=Path)
     frozen = sub.add_parser("freeze")
     for name in ("inputs", "preflight", "cost"):
         frozen.add_argument("--" + name, required=True, type=Path)
@@ -264,8 +169,6 @@ def main():
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args)
-    elif args.command == "probe":
-        probe(args)
     elif args.command == "freeze":
         freeze(args)
     else:

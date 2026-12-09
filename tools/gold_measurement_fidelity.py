@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from prismaquant.measurement_fidelity import FIDELITY_SCHEMA, tr3_kl_fidelity
+from prismaquant.measurement_fidelity import FIDELITY_SCHEMA
 
 
 def full_kl_fidelity(

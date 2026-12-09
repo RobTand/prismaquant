@@ -24,6 +24,7 @@ from .digests import (
     bytes_sha256hex,
     file_digest_sha256hex,
     indent2_json_file_bytes,
+    is_sha256hex,
 )
 from .file_identity import file_stat_signature
 from .joint_catalog_schema import (
@@ -383,11 +384,9 @@ def validated_encoder_adoption(adoption, *, fmt):
     reference, candidate = adoption["reference_encoding_identity"], adoption["candidate_encoding_identity"]
     old, new = reference.get("encoder_source_sha256"), candidate.get("encoder_source_sha256")
     for value in (old, new):
-        _require(isinstance(value, str) and len(value) == 64
-                 and all(c in '0123456789abcdef' for c in value), "encoder adoption needs exact source seals")
+        _require(is_sha256hex(value), "encoder adoption needs exact source seals")
     fixture = reference.get("encoder_fixture_id")
-    _require(isinstance(fixture, str) and len(fixture) == 64
-             and all(c in '0123456789abcdef' for c in fixture), "encoder adoption needs an exact fixture identity")
+    _require(is_sha256hex(fixture), "encoder adoption needs an exact fixture identity")
     _same(fixture, candidate.get("encoder_fixture_id"), "adopted encoder fixture")
     proof = adoption.get("encoder_source_proof")
     stratum = (unit_kind(candidate["unit"]), reseal_rate_family(fmt))
@@ -632,14 +631,11 @@ def verify_catalog_pair(inputs):
             _same(cell["source_weight"], source_by_name.get(pair[0]), "added candidate source " + repr(pair))
             for key in ("encoding_identity_sha256", "wire_sha256", "render_file_sha256"):
                 value = cell[key]
-                _require(isinstance(value, str) and len(value) == 64
-                         and all(c in "0123456789abcdef" for c in value), "added candidate lacks " + key)
+                _require(is_sha256hex(value), "added candidate lacks " + key)
             _require(isinstance(extended.weights[pair], str), "added render must name its existing file")
             rendered = cell["rendered_weight"]
             digest = rendered.get("content_sha256") if isinstance(rendered, dict) else None
-            _require(isinstance(digest, str) and len(digest) == 64
-                     and all(c in "0123456789abcdef" for c in digest),
-                     "added candidate lacks measured rendered tensor identity")
+            _require(is_sha256hex(digest), "added candidate lacks measured rendered tensor identity")
             _same(rendered.get("shape"), cell["source_weight"].get("shape"), "added render shape")
             adoption = cell.get("catalog_source_adoption")
             _require(isinstance(adoption, dict) and adoption.get("schema") == ADOPTION_SCHEMA,

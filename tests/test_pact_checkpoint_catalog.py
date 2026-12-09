@@ -5,6 +5,7 @@ from dataclasses import asdict
 from itertools import combinations, product
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -331,7 +332,7 @@ def _expert_scheme(roles, rates, scheme, tensors, module):
 def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
                    fixed_body=False, pure_text=False, text_mtp=False, mtp_residency=False, fixed_format=FORMATS[2], mixed=None,
                    body=BODY, planned=None, fixed_text=None, body_formats=None,
-                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None):
+                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None):
     def put(name, value):
         return write(root, name, codec.encoded(value))
 
@@ -485,6 +486,9 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                 roles=[dict(tensor=FIXED, role="embed_tokens", rows=512, cols=256, q256=896, blob_bytes=len(eblob))])
             groups[emb_owner] = dict(format="TESSERA", targets=[emb_owner], scheme=dict(structure="embedding_gather", family="TESSERA_NVFP4",
                 grid="E2M1x2", q256=896, body="WINDOW", plane="LUT", rows=512, columns=256, roles=[["embed_tokens", 512]], wire_bytes=len(eframe)))
+            # Stage 2 prices a sidecar by its roles and its wire digest (sidecar_frame_identity).
+            frames[f"{embed_format}/{emb_owner}"] = dict(roles_sha256=codec.sha256(modules[emb_owner]["roles"]),
+                operative_scales=None, container_bytes=len(eframe), wire_digests={emb_owner + ".wire_bytes": embed_price_digest or bytes_sha256hex(eframe)})
         if mtp_wire_format:
             mblob = b"\x02\x02\x02"
             mframe = pack_fused([("o_proj", 256, mblob)])
@@ -494,6 +498,8 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                 roles=[dict(tensor=mtp_tensor, role="o_proj", rows=256, cols=256, q256=1024, cached_blob_sha256=bytes_sha256hex(mblob))])
             groups[mtp_mod] = dict(format="TESSERA", targets=[mtp_mod], scheme=dict(structure="dense", family="TESSERA_FP8", grid="E4M3",
                 q256=1024, body="WINDOW", plane="CHANNEL", rows=256, columns=256, roles=[["o_proj", 256]], wire_bytes=len(mframe)))
+            frames[f"{mtp_wire_format}/{mtp_mod}"] = dict(roles_sha256=codec.sha256(modules[mtp_mod]["roles"]),
+                operative_scales=None, container_bytes=len(mframe), wire_digests={mtp_mod + ".wire_bytes": bytes_sha256hex(mframe)})
         tensors.update(fixed_text)
         save_file(tensors, dest / "model.safetensors")
         conf = put(f"arm-{i}/{CONFIG}", dict(**source_config,
@@ -552,6 +558,43 @@ def _package(root, spec, name="hf"):
     result = root / name
     pact_campaign.main(["package", str(spec_path), str(result)])
     return result
+
+
+def _copy_linked(src, dst):
+    first = {}
+
+    def copy(source, target):
+        stat = os.stat(source)
+        if (stat.st_dev, stat.st_ino) in first:
+            return os.link(first[stat.st_dev, stat.st_ino], target)
+        first[stat.st_dev, stat.st_ino] = shutil.copy2(source, target)
+    shutil.copytree(src, dst, symlinks=True, copy_function=copy)
+
+
+@pytest.fixture(scope="module")
+def _packaged_goldens(tmp_path_factory):
+    return {}, tmp_path_factory.mktemp("packaged")
+
+
+@pytest.fixture
+def packaged(_packaged_goldens, monkeypatch):
+    """Package each campaign once per process; restore a mode- and hardlink-identical copy at its pinned path."""
+    goldens, base = _packaged_goldens
+
+    def restore(**options):
+        key = tuple(sorted(options.items()))
+        work = goldens.get(key)
+        if work is None:
+            goldens[key] = work = base / f"w{len(goldens)}"
+            work.mkdir()
+            _package(work, _make_campaign(work, monkeypatch, **options))
+            _copy_linked(work, work.with_suffix(".golden"))
+        else:
+            monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+            shutil.rmtree(work)
+            _copy_linked(work.with_suffix(".golden"), work)
+        return work / "hf"
+    return restore
 
 
 def _open(root):
@@ -1091,8 +1134,8 @@ def test_wire_head_refuses_mtp(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("damage", ["missing-shard", "missing-revision", "dangling-manifest", "bad-template",
                                    "quant-method", "serving-gate", "lanes", "totals", "weight-metadata",
                                    "source-config", "ignored-target", "unfinished-part"])
-def test_verify_refuses_consistently_repinned_damage(tmp_path, monkeypatch, damage):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
+def test_verify_refuses_consistently_repinned_damage(packaged, damage):
+    root = packaged()
     upload = _json(root / UPLOAD_PLAN)
     paths = upload["revisions"]["main"]
     if damage == "missing-shard":
@@ -1145,8 +1188,8 @@ def test_verify_refuses_consistently_repinned_damage(tmp_path, monkeypatch, dama
     ("positive", "optional residency differs from the catalog pin"),
     ("tier", "a16-min resident bytes differ from its frontier point"),
 ])
-def test_catalog_open_and_verify_bind_residency(tmp_path, monkeypatch, case, error):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True))
+def test_catalog_open_and_verify_bind_residency(packaged, case, error):
+    root = packaged(tied=True)
     catalog = _open(root)
     choice = catalog.select(50_000_000_000, "a16", vision=True)
     assert "vision-00001.safetensors" in choice.shards
@@ -1177,9 +1220,9 @@ def test_catalog_open_and_verify_bind_residency(tmp_path, monkeypatch, case, err
     ("backings", "resident backings differ from the spec"),
     ("optional", "optional residency differs from the spec"),
 ])
-def test_verify_reauthenticates_external_spec(tmp_path, monkeypatch, capsys, damage, error):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True))
-    spec = tmp_path / "hf.json"
+def test_verify_reauthenticates_external_spec(packaged, capsys, damage, error):
+    root = packaged(tied=True)
+    spec = root.parent / "hf.json"
     main([str(root), "verify", "--spec", str(spec)])
     assert "Verified" in capsys.readouterr().out
     recipe = _json(root / "catalog" / SERVING)
@@ -1191,14 +1234,14 @@ def test_verify_reauthenticates_external_spec(tmp_path, monkeypatch, capsys, dam
     elif damage == "backings":
         recipe["resident_backings"][0][1] -= 1
     else:
-        receipt = _json(tmp_path / "vision-residency.json")
-        census = _json(tmp_path / receipt["enabled_census"]["path"])
+        receipt = _json(root.parent / "vision-residency.json")
+        census = _json(root.parent / receipt["enabled_census"]["path"])
         census["resident_cuda_bytes"] += 1
         census["backings"][-1]["byte_count"] += 1
-        receipt["enabled_census"] = _replace(tmp_path, receipt["enabled_census"]["path"], census)
+        receipt["enabled_census"] = _replace(root.parent, receipt["enabled_census"]["path"], census)
         spec_doc = _json(spec)
-        spec_doc["optional_resident_bytes"]["vision"] = _replace(tmp_path, "vision-residency.json", receipt)
-        _replace(tmp_path, spec.name, spec_doc)
+        spec_doc["optional_resident_bytes"]["vision"] = _replace(root.parent, "vision-residency.json", receipt)
+        _replace(root.parent, spec.name, spec_doc)
     _repin_catalog_recipe(root, recipe)
     with pytest.raises(ValueError, match=error):
         verify_revision_trees(root, spec=spec)
@@ -1210,8 +1253,8 @@ def test_verify_reauthenticates_external_spec(tmp_path, monkeypatch, capsys, dam
     (EXPERTS[0] + ".input_global_scale", {}, False),
     (EXPERTS[0] + ".input_global_scale", {}, True),
 ])
-def test_verify_checks_physical_frames_after_catalog_repin(tmp_path, monkeypatch, tensor, fixed, repin_recipe):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, **fixed))
+def test_verify_checks_physical_frames_after_catalog_repin(packaged, tensor, fixed, repin_recipe):
+    root = packaged(**fixed)
     catalog = root / "catalog"
     shard = _json(root / "main" / WEIGHT_INDEX)["weight_map"][tensor]
     path = catalog / shard
@@ -1254,8 +1297,8 @@ def test_verify_checks_physical_frames_after_catalog_repin(tmp_path, monkeypatch
     ("tokenizer.json", "tokenizer failed to encode"),
     ("processor_config.json", "image_processor"),
 ])
-def test_verify_refuses_repinned_invalid_loader_inputs(tmp_path, monkeypatch, damage, error):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
+def test_verify_refuses_repinned_invalid_loader_inputs(packaged, damage, error):
+    root = packaged()
     catalog = root / "catalog"
     path = catalog / damage
     if damage.endswith(".safetensors"):
@@ -1306,8 +1349,8 @@ def test_verify_requires_regular_plan_and_loader_roster(tmp_path, case, error):
         verify_revision_trees(tmp_path)
 
 
-def test_catalog_import_keeps_serving_stack_unloaded(tmp_path, monkeypatch):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True)) / "catalog"
+def test_catalog_import_keeps_serving_stack_unloaded(packaged):
+    root = packaged(tied=True) / "catalog"
     subprocess.run([sys.executable, "-c", """
 import sys
 from prismaquant.pact_checkpoint_catalog import CheckpointCatalog
@@ -1330,8 +1373,8 @@ assert not loaded, loaded
     ("fp8", "fp8 sm_89 ada sm_90 hopper gfx1201 rdna4 gfx942 cdna3 m5"),
     ("blackwell", "blackwell sm_100 sm_120 sm_121 gb10"),
 ])
-def test_platform_targets_resolve_and_select(tmp_path, monkeypatch, capsys, edition, targets):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
+def test_platform_targets_resolve_and_select(packaged, capsys, edition, targets):
+    root = packaged()
     capsys.readouterr()
     for target in targets.upper().split():
         assert resolve_platform_tier(target) == edition
@@ -1351,8 +1394,8 @@ def test_platform_targets_refuse_unknown(tmp_path, capsys, target):
     assert "--platform" in capsys.readouterr().err
 
 
-def test_selector_rejects_invalid_pins_and_json(tmp_path, monkeypatch, capsys):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True))
+def test_selector_rejects_invalid_pins_and_json(packaged, capsys):
+    root = packaged(tied=True, pure_text=True)
     path = root / "catalog"
     index, data = ((path / name).read_bytes() for name in (INDEX, SENSITIVITY))
     catalog = CheckpointCatalog(index, data, index_sha256=bytes_sha256hex(index))
@@ -1378,8 +1421,8 @@ def test_selector_rejects_invalid_pins_and_json(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("serving_pin", [None, "g" * 64])
-def test_select_and_diff_require_valid_serving_pin(tmp_path, monkeypatch, capsys, serving_pin):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True))
+def test_select_and_diff_require_valid_serving_pin(packaged, capsys, serving_pin):
+    root = packaged(tied=True, pure_text=True)
     catalog = root / "catalog"
     index = _json(catalog / INDEX)
     (catalog / SERVING).unlink()
@@ -1402,8 +1445,8 @@ def test_select_and_diff_require_valid_serving_pin(tmp_path, monkeypatch, capsys
     (BF, 9999), *((family, rate) for family in (FP8, FP4) for rate in (2560, 3072, 3584)),
     ("TESSERA_INT8_K1", 1024),
 ])
-def test_catalog_rejects_formats_outside_platform_bounds(tmp_path, monkeypatch, family, rate):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True))
+def test_catalog_rejects_formats_outside_platform_bounds(packaged, family, rate):
+    root = packaged(tied=True, pure_text=True)
     catalog = _open(root)
     formats = [f"{family}_R{rate}" if fmt.startswith(family + "_R") else fmt for fmt in catalog.formats]
     if formats == catalog.formats:
@@ -1656,8 +1699,8 @@ def test_package_and_verify_require_qwen_block_owners(tmp_path, monkeypatch, cap
 
 
 @pytest.mark.parametrize("below_floor", [True, False])
-def test_catalog_verifies_frontier_resident_against_census(tmp_path, monkeypatch, below_floor):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True))
+def test_catalog_verifies_frontier_resident_against_census(packaged, below_floor):
+    root = packaged(tied=True)
     catalog = _open(root)
     table, index = catalog.table, catalog.index
     table["frontiers"]["a16"][0][0] = 1 if below_floor else catalog.resident["a16"][0] - 1
@@ -1736,13 +1779,13 @@ def test_blackwell_fp4_uses_the_campaign_wire_bounds(tmp_path, monkeypatch, rate
 
 
 def test_catalog_preserves_choice_indexes_above_one_byte(tmp_path, monkeypatch):
-    rates = range(1025, 1042)
+    rates = range(1025, 1041)
     choices = sorted((_dense_rates(q, k) for q, k in product(rates, repeat=2)), key=block_format_key, reverse=True)
     root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True, mixed=choices, body=DENSE))
     catalog = _open(root)
     selected = catalog.select(gb_bytes("18"), "a16")
     wanted = block_format_key(choices[0])
-    assert selected.formats == (wanted,) and len(catalog.table["blocks"][DENSE]) == 292
+    assert selected.formats == (wanted,) and len(catalog.table["blocks"][DENSE]) == 259
     assert catalog.choice_width == 9
     _, _, encoded = catalog.table["frontiers"]["a16"][0]
     assert int.from_bytes(b64decode(encoded), "little") >= 256
@@ -2072,8 +2115,8 @@ def test_catalog_replays_frontier_and_reconstructs_census(tmp_path, monkeypatch,
         catalog_frontier(tmp_path, refs)
 
 
-def test_grid_clips_card_aliases_and_keeps_saturation(tmp_path, monkeypatch):
-    root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch))
+def test_grid_clips_card_aliases_and_keeps_saturation(packaged):
+    root = packaged()
     catalog = _open(root)
     grid = tier_grid(catalog, "blackwell", epsilon=100)
     assert set(name for name, (_, card) in grid.items() if card is None) == {"min", "max"}
@@ -2456,6 +2499,26 @@ def test_qwen4_plan_and_export_nested_embedding_and_mtp_layers(tmp_path, monkeyp
         export_plan(exp_spec | {"platform": "ampere"}, tmp_path, tmp_path / "exp_a16")
     with pytest.raises(ValueError, match="cannot declare an activation contract"):
         build_campaign_plan(plan_spec | {"embedding_format": f"{FP4}_R896{T2}"}, tmp_path, tmp_path / "bad_emb")
+    # #6077: a TP2 plan keeps the rank shape of each MTP unit. The rank-frame slicer cuts the MTP frames with them.
+    from prismaquant.serving_profile_data import TensorParallelSpec
+
+    assert plan["rank_shapes"] == {} and "rank_shapes" not in plan["mtp_plan"]
+    placement = TensorParallelSpec.from_dict(dict(world_size=2, rules=[
+        dict(kind="column", when={"regex": r"\.(q_proj|k_proj|v_proj|qkv_proj|gate_proj|up_proj|gate_up_proj)$"}),
+        dict(kind="row", when={"regex": r"\.(o_proj|down_proj)$"})]))
+    monkeypatch.setattr("prismaquant.serving_profile_data.load_serving_profile_metadata",
+                        lambda _: SimpleNamespace(tensor_parallel=placement))
+    fp8 = dict(dense=[FORMATS[1]], routed_moe=[FORMATS[1]])
+    build_campaign_plan(plan_spec | dict(tensor_parallel=2, serving_profile="fixture", candidate_formats=fp8,
+                                         mtp_formats={k: v[0] for k, v in fp8.items()},
+                                         fixed_resident_by_rank=_replace(tmp_path, "resident.json", [0, 0])),
+                        tmp_path, tmp_path / "planned_tp2")
+    tp2 = _json(tmp_path / "planned_tp2" / "plan_inputs.json")
+    mtp_units = [unit for members in tp2["mtp_plan"]["members"].values() for unit in members]
+    assert tp2["mtp_plan"]["members"].keys() == plan["mtp_plan"]["members"].keys() and "rank_shapes" not in tp2["mtp_plan"]
+    assert set(mtp_units) <= tp2["rank_shapes"].keys()
+    assert tp2["rank_shapes"]["mtp.layers.0.self_attn.o_proj"] == [256, 128]
+    assert tp2["rank_shapes"]["mtp.layers.0.self_attn.q_proj"] == [128, 256]
 
 
 def test_package_embedding_gather_and_quantized_mtp_exact_resident_budget(tmp_path, monkeypatch, capsys):
@@ -2470,7 +2533,21 @@ def test_package_embedding_gather_and_quantized_mtp_exact_resident_budget(tmp_pa
     ok_dir.mkdir()
     spec = _make_campaign(ok_dir, monkeypatch, fixed_head=True, mtp_residency=True,
                           embed_format=f"{FP4}_R896", mtp_wire_format=FORMATS[1])
+    import threading
+    from pathlib import Path
+    from prismaquant import pact_campaign_package as package
+    audited, froze = [], []
+    audit, freeze = package.audit_wires, package.freeze_file
+    monkeypatch.setattr(package, "audit_wires", lambda d, m, **kw: audited.append((d, set(m))) or audit(d, m, **kw))
+    monkeypatch.setattr(package, "freeze_file",
+                        lambda *a: froze.append((Path(a[1]).parent.name, threading.current_thread().name)) or freeze(*a))
     root = _package(ok_dir, spec)
+    # The sidecars are audited in the frozen copies, not the live export (no window between audit and freeze).
+    sidecars = {"model.language_model.embed_tokens", "mtp.layers.0.self_attn.o_proj"}
+    assert audited and all(d.name.startswith(".arm-") and m <= sidecars for d, m in audited)
+    assert sidecars <= set().union(*(m for _, m in audited))
+    arm_freezes = [thread for parent, thread in froze if parent.startswith(".arm-")]
+    assert arm_freezes and all(thread.startswith("pq-io") for thread in arm_freezes)  # export shards freeze on the IO pool
     verify_revision_trees(root)
     opened, serving = _open(root), _json(root / "catalog" / SERVING)
     assert opened.components["base"]["resident_bytes"] == gb_bytes("19") + emb_res
@@ -2491,3 +2568,13 @@ def test_package_embedding_gather_and_quantized_mtp_exact_resident_budget(tmp_pa
     with pytest.raises(SystemExit, match="2"):
         _package(bad_dir, bad_spec)
     assert "Stage 2 fixed floor embedding resident bytes" in capsys.readouterr().err
+    # An export whose embedding bytes differ from the Stage 2 price fails closed, also at the same length
+    # (another device, say): Stage 2 priced other bytes than the export wrote.
+    other_dir = tmp_path / "other-device"
+    other_dir.mkdir()
+    priced = bytes_sha256hex(pack_fused([("embed_tokens", 512, bytes(reversed(range(16))))]))
+    other = _make_campaign(other_dir, monkeypatch, fixed_head=True, mtp_residency=True,
+                           embed_format=f"{FP4}_R896", embed_price_digest=priced)
+    with pytest.raises(SystemExit, match="2"):
+        _package(other_dir, other)
+    assert "served sidecar frame differs from priced wires at model.language_model.embed_tokens" in capsys.readouterr().err

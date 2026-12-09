@@ -177,7 +177,7 @@ def main(argv=None):
                                  operator_windows=execution['operator_windows'],
                                  boundary_storage=execution['boundary_storage'])
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(plan, indent=1, sort_keys=True) + '\n')
+    args.out.write_text(digests.DIRECT_ASCII_INDENT1_LAX.text(plan) + '\n')
     print(digests.INSERTION_ASCII_INDENT1_LAX.text({
         'out': str(args.out.resolve()), 'sha256': _sha256(args.out),
         'superseded_plan_sha256': plan_sha256,

@@ -660,3 +660,37 @@ def test_headless_peer_argv_names_the_staged_checkpoint_rank0_loads(monkeypatch,
     args._staged_model_path = "/models/.pq-staged-ckpt-fixture"
     module._load_llm(args, max_model_len=513) if runner.endswith("full_kl") else module._load_llm(args)
     assert seen["model"] == headless_peer_argv(module._ENGINE_KWARGS, node_rank=1)[1] == args._staged_model_path
+
+
+@pytest.mark.parametrize("runner", RUNNERS)
+def test_both_gold_tools_load_their_engine_through_the_one_owner(monkeypatch, runner):
+    """#3061: one body builds the gold engine. Each tool states only its own
+    extra kwargs, its guard context and its guard; the kwargs are recorded
+    before `LLM` exists, so a receipt can name the engine it asked for."""
+    from tools import gold_engine_options as owner
+
+    module = importlib.import_module(runner)
+    full_kl = runner.endswith("full_kl")
+    sentinel, guarded = object(), {}
+    def llm(**kwargs):
+        assert module._ENGINE_KWARGS == kwargs
+        return sentinel
+    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(LLM=llm))
+    monkeypatch.setattr(module, "refuse_if_spec_decode", lambda **kw: guarded.update(kw) or True)
+    monkeypatch.setattr(module, "_ENGINE_KWARGS", None)
+    monkeypatch.setattr(module, "_SPEC_DECODE_DETECTED", None)
+    args = _args(quantization="compressed-tensors", allow_spec_decode=True,
+                 _staged_model_path="/models/.pq-staged-ckpt-fixture")
+    assert (module._load_llm(args, max_model_len=513) if full_kl
+            else module._load_llm(args)) is sentinel
+    want = owner.gold_llm_kwargs(args, max_model_len=513,
+                                 **({"max_logprobs": 100} if full_kl else {}))
+    assert module._ENGINE_KWARGS == want
+    assert (want["model"], want["quantization"], want["max_num_batched_tokens"]) == (
+        "/models/.pq-staged-ckpt-fixture", "compressed-tensors", 1024)
+    assert ("max_logprobs" in want) is full_kl
+    assert guarded == {"llm": sentinel, "allow": True, "context": "kl" if full_kl else "ppl"}
+    assert module._SPEC_DECODE_DETECTED is True
+    names = set(module._load_llm.__code__.co_names)
+    assert {"gold_llm_kwargs", "load_gold_llm"} <= names
+    assert not names & {"vllm", "gold_engine_kwargs"}

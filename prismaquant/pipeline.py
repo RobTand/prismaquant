@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from prismaquant.digests import (
-    DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex)
+    DIRECT_ASCII_INDENT1_LAX, DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, bytes_sha256hex, file_digest_sha256hex, file_sha256hex)
 from prismaquant.layer_config import (
     kl_measurement_scope, require_common_kl_input_binding, row_matches_kl_scope,
     verified_resolved_assignment_payload,
@@ -907,7 +907,7 @@ def _record_unverified_reuse(
         payload["stages"] = stages
         payload["schema"] = STAGE_MANIFEST_SCHEMA
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n")
+        manifest_path.write_text(DIRECT_ASCII_INDENT1_LAX.text(payload) + "\n")
     except OSError as exc:
         return f"{manifest_path}: {exc}"
     return None
@@ -1065,7 +1065,7 @@ def _record_stage_settings(
     payload["stages"] = stages
     payload["schema"] = STAGE_MANIFEST_SCHEMA
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n")
+    manifest_path.write_text(DIRECT_ASCII_INDENT1_LAX.text(payload) + "\n")
 
 
 @dataclass(frozen=True)
@@ -2107,7 +2107,7 @@ def main(argv: list[str] | None = None) -> int:
         document = stage_settings_document(parse_settings(args.setting))
         out = Path(args.write_stage_settings)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(document, indent=1, sort_keys=True) + "\n")
+        out.write_text(DIRECT_ASCII_INDENT1_LAX.text(document) + "\n")
         print(f"[pipeline-spec] wrote {out}")
         return 0
 

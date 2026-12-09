@@ -1,7 +1,7 @@
 """Whole-public-call benchmark of anchored_cost; one case per process, one JSON line out.
 
-Usage: python bench.py CASE   (run it from a checkout root with PYTHONPATH=.)
-The same file runs on the base and head trees, under PQ_ANCHORED_COST_ENGINE=python|rust.
+Usage: python bench.py CASE [python|rust]   (run it from a checkout root with PYTHONPATH=.)
+``python`` patches the engine lookup to None, so the Python reference answers (#6074).
 Peak RSS is process-wide, so every case runs in its own process.
 """
 from __future__ import annotations
@@ -125,4 +125,10 @@ def main(case: str) -> None:
 
 
 if __name__ == "__main__":
+    engine = (sys.argv[2:] or ["rust"])[0]
+    if len(sys.argv) > 3 or engine not in ("python", "rust"):
+        sys.exit(__doc__)
+    if engine == "python":
+        from prismaquant import anchored_cost_rs
+        anchored_cost_rs.engine = lambda: None
     main(sys.argv[1])

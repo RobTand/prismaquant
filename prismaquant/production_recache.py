@@ -8,6 +8,7 @@ perturbed-X measurement.
 """
 from __future__ import annotations
 
+import math
 import pickle
 import tempfile
 import time
@@ -252,11 +253,23 @@ def measure_production_activation_max_abs(
     return unified
 
 
+def _is_positive_finite(value: object) -> bool:
+    """True for a usable activation range: export derives a scale from it."""
+    if isinstance(value, bool) or value is None:
+        return False
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(numeric) and numeric > 0.0
+
+
 def apply_activation_max_abs_to_cache(
     production_weight_cache,
     activation_max_abs: Mapping[str, float],
     *,
     metadata: Mapping[str, object] | None = None,
+    profile=None,
 ) -> None:
     """Update a ProductionWeightCache with re-fitted activation ranges.
 
@@ -276,22 +289,42 @@ def apply_activation_max_abs_to_cache(
     layouts) are NOT preserved: each is its own module plan, so the replay
     capture is the correct per-projection tensor and the re-fit is the whole
     point of this stage.
+
+    Calibrated keys the replay does not measure (no finite positive value)
+    are also PRESERVED. A value that is not finite and positive is never kept:
+    export derives ``input_global_scale`` from each kept value. The replay
+    runs the base causal-LM ``forward()``, which never executes the MTP head,
+    so every ``mtp.*`` Linear is unobserved; deleting its scale makes export
+    ship ``UNCALIBRATED_INPUT_GLOBAL_SCALE`` (#6079). Preservation compares
+    recipe owners under ``profile`` (default: the cache's bound profile), so a
+    previous alias of a measured owner is dropped (#6117).
     """
     from prismaquant.production_weight_cache import (
         is_packed_expert_param_qname,
+        recipe_owner_name,
     )
 
     previous = dict(getattr(production_weight_cache, "activation_max_abs", {}) or {})
-    values = {
+    measured = {
         str(k): float(v)
         for k, v in activation_max_abs.items()
-        if v > 0 and not is_packed_expert_param_qname(str(k))
+        if _is_positive_finite(v) and not is_packed_expert_param_qname(str(k))
     }
-    preserved_expert_scales = 0
+    if profile is None:
+        profile = getattr(production_weight_cache, "_recipe_cache_profile", None)
+    measured_owners = {recipe_owner_name(k, profile) for k in measured}
+    values = dict(measured)
+    preserved_expert_scales = preserved_unobserved_scales = 0
     for key, prev in previous.items():
-        if is_packed_expert_param_qname(str(key)):
-            values[str(key)] = float(prev)
+        key = str(key)
+        if not _is_positive_finite(prev):
+            continue
+        if is_packed_expert_param_qname(key):
+            values[key] = float(prev)
             preserved_expert_scales += 1
+        elif recipe_owner_name(key, profile) not in measured_owners:
+            values[key] = float(prev)
+            preserved_unobserved_scales += 1
     production_weight_cache.activation_max_abs = values or None
     production_weight_cache.activation_scales = production_weight_cache.activation_max_abs
     meta = dict(getattr(production_weight_cache, "metadata", {}) or {})
@@ -301,17 +334,17 @@ def apply_activation_max_abs_to_cache(
     if preserved_expert_scales:
         recache_meta.setdefault(
             "n_packed_expert_scales_preserved", preserved_expert_scales)
-    # Delta over the RE-FITTED subset only — preserved packed-expert keys are
-    # identical by construction and would dilute the summary to ~1.0 ratios.
+    if preserved_unobserved_scales:
+        recache_meta.setdefault(
+            "n_unobserved_scales_preserved", preserved_unobserved_scales)
+    # Delta over the RE-FITTED subset only: preserved keys are identical by
+    # construction and would dilute the summary to ~1.0 ratios.
     refit_prev = {
-        k: v for k, v in previous.items()
-        if not is_packed_expert_param_qname(str(k))
+        str(k): float(v)
+        for k, v in previous.items()
+        if str(k) in measured and _is_positive_finite(v)
     }
-    refit_new = {
-        k: v for k, v in values.items()
-        if not is_packed_expert_param_qname(str(k))
-    }
-    delta = activation_max_abs_delta_summary(refit_prev, refit_new)
+    delta = activation_max_abs_delta_summary(refit_prev, measured)
     if delta:
         recache_meta.setdefault("activation_max_abs_delta", delta)
     meta["activation_recache"] = recache_meta
@@ -341,7 +374,7 @@ def activation_max_abs_delta_summary(
     ratios: list[float] = []
     for qname, old in before.items():
         new = after.get(qname)
-        if old and old > 0 and new and new > 0:
+        if _is_positive_finite(old) and _is_positive_finite(new):
             ratios.append(float(new) / float(old))
     if not ratios:
         return {}
@@ -405,6 +438,7 @@ def recache_production_weight_cache(
     apply_activation_max_abs_to_cache(
         production_weight_cache,
         max_abs,
+        profile=profile,
         metadata={
             "include_activation_quant": bool(include_activation_quant),
             "microbatch_size": int(microbatch_size),

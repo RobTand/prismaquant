@@ -13,6 +13,7 @@ import test_pwc_source_framing_1764 as pwc_framing
 import hashlib
 import struct
 from prismaquant import joint_aura_retained_budget_transition, joint_aura_run_transition, joint_aura_source_transition
+from prismaquant import joint_aura_transition_base
 from source_framing_recording import record_source_frames
 
 
@@ -112,7 +113,7 @@ def _spy(module, monkeypatch):
 def test_source_proof_routes(module_name, payload, tmp_path, monkeypatch):
     module = import_module(module_name)
     root, label, current, original = _fixture(module, tmp_path, monkeypatch, payload)
-    batches = _spy(module, monkeypatch)
+    batches = _spy(joint_aura_transition_base, monkeypatch)
     actual = module.source_proof(root)
     assert actual == {
         "producer_source_sha256": _legacy(current),
@@ -160,7 +161,7 @@ def test_run_dev_mode_records_actual_tree_without_reconstruction(tmp_path, monke
         "transition_module_sha256": hashlib.sha256((root / label).read_bytes()).hexdigest(),
         "dev_uncertified": True,
     }
-    assert batches == [current, []]
+    assert batches == [current]
     assert len(warnings) == 1 and digest in warnings[0]
 
 

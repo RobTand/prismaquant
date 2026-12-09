@@ -40,7 +40,10 @@ def runtime_bindings(runtime_records):
 def test_producer_identity_hashes_the_served_fidelity_implementation(monkeypatch):
     monkeypatch.setattr(teacher, "_teacher_producer_identity", lambda: {})
     files = served.producer_identity()["measurement_tool_files"]
+    from prismaquant import measurement_fidelity
+    assert served.tr3_kl_fidelity is measurement_fidelity.tr3_kl_fidelity
     source = Path(inspect.getfile(served.tr3_kl_fidelity))
+    assert set(files) == {"prismaquant/measurement_fidelity.py"}
     assert files["prismaquant/measurement_fidelity.py"] == hashlib.sha256(source.read_bytes()).hexdigest()
 
 

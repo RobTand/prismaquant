@@ -85,6 +85,63 @@ def frame_price_identity(price):
     return {key: price[key] for key in ("roles_sha256", "operative_scales")}
 
 
+def role_wire(module, role):
+    """Return the checkpoint tensor that holds the frame of a role."""
+    return role["wire"] if "source_layout" in module else module["source_module"] + ".wire_bytes"
+
+
+def sidecar_frame_identity(module, digests):
+    """Bind a frame that no operator measures: its roles, its container bytes and the digest of each of its wires."""
+    return dict(frame_identity(module, None), container_bytes=module["container_bytes"],
+                wire_digests={key: digests.get(key) for key in sorted({role_wire(module, role) for role in module["roles"]})})
+
+
+def require_sidecar_frames(priced, sidecars, digests):
+    """Refuse a served sidecar frame whose roles, container bytes or wire content differ from its Stage 2 price."""
+    for name, info in sidecars.items():
+        require(priced["frames"][f"{info['format']}/{name}"] == sidecar_frame_identity(info, digests),
+                f"served sidecar frame differs from priced wires at {name}")
+
+
+def audit_wires(checkpoint, modules, *, complete=True):
+    """Return the digest of each exported frame. An incomplete audit reads only the frames of the given modules."""
+    from safetensors import safe_open
+    from tessera.fused_frame import parse_fused
+
+    expected, readers = defaultdict(list), {}
+    for info in modules.values():
+        field, read = role_blob_evidence(info)
+        for role in info["roles"]:
+            key = role_wire(info, role)
+            expected[key].append((role["role"],role["rows"],role[field]))
+            readers[key] = read
+    digests, size = {}, 0
+    for shard in sorted(checkpoint.glob("*.safetensors")):
+        with safe_open(shard, framework="pt",device="cpu") as f:
+            for key in f.keys():
+                if key not in expected:
+                    require(not complete or not key.endswith((".wire",".wire_bytes")), f"undeclared exported wire {key}")
+                    continue
+                data = f.get_tensor(key).numpy().tobytes()
+                require(key not in digests and [(v.name,v.rows,readers[key](v.blob)) for v in parse_fused(data)] == expected[key],
+                        f"invalid exported frame {key}")
+                digests[key] = bytes_sha256hex(data)
+                size += len(data)
+    require(digests.keys() == expected.keys() and size == sum(v["container_bytes"] for v in modules.values()),
+            "exported wire or container roster differs")
+    return digests
+
+
+def role_blob_evidence(module):
+    """Return the role field that binds each blob of a module, and the function that reads its value from a blob.
+
+    A cached role records the digest of its blob. The exporter encodes an embedding_gather frame and records its size.
+    """
+    if module.get("structure") == "embedding_gather" and all("cached_blob_sha256" not in role for role in module["roles"]):
+        return "blob_bytes", len
+    return "cached_blob_sha256", bytes_sha256hex
+
+
 def operative_frame_scales(name, info):
     from tessera.metadata import module_activation_contract, requires_input_global_scale
 
@@ -155,12 +212,9 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
             members = parse_fused(data)
         except GrammarError as exc:
             raise ValueError(f"invalid wire frame {wire}: {exc}") from exc
-        if embedding and all("cached_blob_sha256" not in role for role in ordered):
-            observed = [(member.name, member.rows, len(member.blob)) for member in members]
-            expected = [(role["role"], role["rows"], role["blob_bytes"]) for role in ordered]
-        else:
-            observed = [(member.name, member.rows, bytes_sha256hex(member.blob)) for member in members]
-            expected = [(role["role"], role["rows"], role["cached_blob_sha256"]) for role in ordered]
+        field, read = role_blob_evidence(module)
+        observed = [(member.name, member.rows, read(member.blob)) for member in members]
+        expected = [(role["role"], role["rows"], role[field]) for role in ordered]
         require(len(data) == end - start and observed == expected, f"wire frame differs from priced roles at {wire}")
         if routed:
             key = ordered[0]["group"]

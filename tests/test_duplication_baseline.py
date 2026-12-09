@@ -190,6 +190,39 @@ def test_duplication_inventory_retains_its_own_shingles_digest_site():
     assert "hashlib:tools/duplication_inventory.py::_shingles" in sites
 
 
+def test_digest_closure_audit_2544_matches_live_and_baseline(root_inventory, baseline):
+    """#2544: every remaining primitive digest site is explicitly retained and zero supplemental calls exist."""
+    import hashlib
+
+    audit = json.loads((ROOT / "docs/audits/digest_closure_audit_2544.json").read_text(encoding="utf-8"))
+    assert audit["schema"] == "prismaquant.digest-closure-audit.v1"
+    assert audit["unresolved_eligible_scopes"] == []
+    assert audit["supplemental_json_dump_sort_keys_calls"] == []
+    assert set(audit["digest_owners"]) == inventory.DIGEST_OWNERS
+    retained = [row["scope"] for row in audit["retained_scopes"]]
+    assert len(retained) == len(set(retained)) == 38
+    assert set(root_inventory["primitive_digest_sites"]) == set(baseline["primitive_digest_sites"]) == set(retained)
+    for row in audit["retained_scopes"]:
+        assert (ROOT / row["file"]).is_file(), row["file"]
+        assert row["reason"].strip() and row["verification_ref"].strip(), row["scope"]
+        assert row["scope"].startswith(f"{row['family']}:{row['file']}::"), row["scope"]
+    canonical = json.dumps(baseline, sort_keys=True, separators=(",", ":")).encode()
+    assert hashlib.sha256(canonical).hexdigest() == audit["duplication_baseline_sha256"]
+    supplemental = []
+    for path in inventory._files(ROOT):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in inventory.DIGEST_OWNERS:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "dump"
+                    and any(kw.arg == "sort_keys" and isinstance(kw.value, ast.Constant)
+                            and kw.value.value is True for kw in node.keywords)):
+                supplemental.append((rel, node.lineno))
+    assert supplemental == []
+
+
 def test_minhash_numpy_and_pure_python_fallback_match(monkeypatch):
     import random
     rng = random.Random(7)

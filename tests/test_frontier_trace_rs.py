@@ -14,10 +14,10 @@ import threading
 import pytest
 
 from prismaquant import frontier_trace_rs as rs
-from prismaquant.rust_engines import RustEnvError
+from prismaquant.rust_engines import RustEnvError, locate_engine
 from prismaquant import tessera_route_trace_gate as gate
 
-REAL = {k: os.environ[k] for k in (rs.BINARY_ENV, rs.PIN_ENV) if k in os.environ}
+REAL = dict(zip((rs.BINARY_ENV, rs.PIN_ENV), locate_engine("pq-frontier-trace-rs")))
 FIELDS = ["rank", "world_size", "rank_source", "rank_conflict", "platform", "identity_version"]
 HEADER = {"rank": 0, "world_size": 1, "rank_source": "torch.distributed", "rank_conflict": None,
           "platform": "sm121", "identity_version": 1, "present": sorted(FIELDS)}
@@ -286,7 +286,6 @@ def digit_doc(shape):
     return json.dumps({"schema": "tessera.route_trace/1", "entries": [entry]})
 
 
-@pytest.mark.skipif(len(REAL) != 2, reason="no real engine configured (PQ_FRONTIER_TRACE_RS, PQ_FRONTIER_TRACE_RS_SHA256)")
 @pytest.mark.parametrize("shape", ["M1:N{d}:K3", "M1:N2:K{d}", "M{d}:N2:K3"])
 def test_the_real_engine_declines_every_shape_dimension_python_refuses_on_digits(monkeypatch, shape):
     for key, value in REAL.items():
@@ -305,7 +304,6 @@ def test_the_real_engine_declines_every_shape_dimension_python_refuses_on_digits
         sys.set_int_max_str_digits(old)
 
 
-@pytest.mark.skipif(len(REAL) != 2, reason="no real engine configured (PQ_FRONTIER_TRACE_RS, PQ_FRONTIER_TRACE_RS_SHA256)")
 def test_real_engine_answers_a_legacy_trace(monkeypatch):
     for key, value in REAL.items():
         monkeypatch.setenv(key, value)

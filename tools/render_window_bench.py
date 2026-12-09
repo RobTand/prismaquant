@@ -47,7 +47,6 @@ Writes only under ``--scratch``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import inspect
 import json
 import os
@@ -59,6 +58,11 @@ import threading
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prismaquant"))  # host side: no package init
+from digests import (DIRECT_ASCII_INDENT1_LAX, DIRECT_ASCII_SPACED_LAX,  # noqa: E402
+                     IncrementalSha256, bytes_sha256hex)
+sys.path.pop(0)
 
 MARKER = "RENDER-WINDOW-BENCH "
 FORMATS = ("FP8_E4M3", "NVFP4A16")
@@ -86,8 +90,8 @@ def _renders(args, root: Path):
             path = root / f"{name}.{fmt}.pt"
             torch.save((source + (index + 1) / 128).to(torch.bfloat16), path)
             manifest[f"{name}|{fmt}"] = {
-                "path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-    (root / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True))
+                "path": str(path), "sha256": bytes_sha256hex(path.read_bytes())}
+    (root / "manifest.json").write_text(DIRECT_ASCII_INDENT1_LAX.text(manifest))
     return manifest
 
 
@@ -300,7 +304,7 @@ def cmd_child(args) -> int:
         torch.cuda.synchronize(device)
         timers.add("backward_gpu", time.perf_counter() - started)
 
-    digest = hashlib.sha256()
+    digest = IncrementalSha256()
 
     def consume(probe_index, terms, diagnostics, receipt):
         for key in sorted(terms):
@@ -354,7 +358,7 @@ def cmd_child(args) -> int:
               "gpu_power": _power_summary(power.watts_between(started, ended)),
               "projection_digest": digest.hexdigest(), "windows": windows,
               "outside_windows": per_window.get("None", {})}
-    Path(args.result).write_text(json.dumps(result, indent=1, sort_keys=True))
+    Path(args.result).write_text(DIRECT_ASCII_INDENT1_LAX.text(result))
     print(MARKER + json.dumps({"label": args.label, "replay_s": result["replay_s"],
                                "projection_digest": result["projection_digest"]}), flush=True)
     return 0
@@ -395,11 +399,6 @@ def _spy_main_shares(path: Path, rate: int):
 
 
 def cmd_analyze(args) -> int:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prismaquant"))
-    try:
-        from digests import DIRECT_ASCII_SPACED_LAX
-    finally:
-        sys.path.pop(0)
     out = Path(args.out)
     results = [json.loads(path.read_text()) for path in sorted(out.glob("*-r*.json"))]
     by_arm = defaultdict(list)
@@ -435,7 +434,7 @@ def cmd_analyze(args) -> int:
         }
     digests = {digest for arm in summary.values() for digest in arm["projection_digests"]}
     report = {"arms": summary, "identical_projections": len(digests) == 1}
-    (out / "analysis.json").write_text(json.dumps(report, indent=1, sort_keys=True))
+    (out / "analysis.json").write_text(DIRECT_ASCII_INDENT1_LAX.text(report))
     print(MARKER + "analysis " + DIRECT_ASCII_SPACED_LAX.text(report), flush=True)
     return 0 if len(digests) == 1 else 3
 

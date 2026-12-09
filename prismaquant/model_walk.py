@@ -145,7 +145,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.overrides import TorchFunctionMode
 from .walk_claims import ClaimRule, WalkNode
-from .digests import DIRECT_ASCII_LAX_DEFAULT_STR, INSERTION_ASCII_SPACED_LAX, bytes_sha256hex
+from .digests import DIRECT_ASCII_INDENT1_LAX, DIRECT_ASCII_LAX_DEFAULT_STR, INSERTION_ASCII_SPACED_LAX, bytes_sha256hex
 
 __all__ = [
     "BYTE_POLICY_REPLICATED",
@@ -865,8 +865,7 @@ def save_walk(
         "provenance": provenance.to_json_dict(),
         "result": result.to_json_dict(),
     }
-    blob = (json.dumps(payload, indent=1, sort_keys=True) + "\n").encode(
-        "utf-8")
+    blob = (DIRECT_ASCII_INDENT1_LAX.text(payload) + "\n").encode("utf-8")
     tmp = target.with_name(target.name + ".tmp")
     tmp.write_bytes(blob)
     os.replace(tmp, target)
@@ -1971,7 +1970,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.output:
         out = pathlib.Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
+        out.write_text(DIRECT_ASCII_INDENT1_LAX.text(report) + "\n")
         print(f"[model-walk] wrote {out}")
 
     counts = verdict.provenance["claims_by_disposition"]

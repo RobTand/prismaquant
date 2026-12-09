@@ -21,6 +21,7 @@ import types
 import pytest
 
 import prismaquant.tessera_rate_surface as rates
+from prismaquant.rust_engines import locate_engine
 from prismaquant.tessera_formats import (
     TesseraFormatError,
     family_rate_cap,
@@ -355,8 +356,7 @@ def test_leave_one_anchor_out_observed_dloss_paths():
 
 # --- Rust core differential oracle: the Python reference is the oracle, bit for bit (#5643) ---------------
 
-RS = os.environ.get("PQ_RATE_SURFACE_RS")
-needs_rs = pytest.mark.skipif(not RS, reason="PQ_RATE_SURFACE_RS names the built pq-rate-surface-rs binary")
+RS, PIN = locate_engine("pq-rate-surface-rs")
 
 
 def _stack(rng, name, experts, targets, projections, spread, weighted):
@@ -392,9 +392,6 @@ def _outcome(call):
         return "ok", call()
     except Exception as exc:  # refusals and overflows must also match the reference
         return type(exc).__name__, str(exc)
-
-
-PIN = os.environ.get("PQ_RATE_SURFACE_RS_SHA256")
 
 
 _RS_READ = rates._rs_read
@@ -563,7 +560,7 @@ def test_the_executed_bytes_are_the_verified_bytes_even_if_the_file_changes_afte
     assert seen == [original]
 
 
-@pytest.mark.parametrize("engine", ["", pytest.param(RS, marks=needs_rs)])
+@pytest.mark.parametrize("engine", ["", RS])
 def test_an_infeasible_primary_budget_is_refused_before_a_huge_sensitivity_factor_overflows(monkeypatch, engine):
     _engine_env(monkeypatch, engine or None)
     records, kwargs = _gate_case(1)
@@ -571,7 +568,6 @@ def test_an_infeasible_primary_budget_is_refused_before_a_huge_sensitivity_facto
         rates.stack_transfer_regret_gate(records, **{**kwargs, "byte_budget": 2, "budget_sensitivity": (1e308,)})
 
 
-@needs_rs
 def test_transfer_gate_runs_in_rust_and_matches_python_bit_for_bit(monkeypatch, served):
     outcomes = []
     for seed in range(120):
@@ -583,7 +579,6 @@ def test_transfer_gate_runs_in_rust_and_matches_python_bit_for_bit(monkeypatch, 
     assert served.count(("transfer_regret", 0)) > 60 and ("transfer_regret", 2) in served
 
 
-@needs_rs
 def test_a_subclass_that_overrides_the_reference_total_is_left_to_python(monkeypatch, served):
     class Doubled(rates.StackRateSample):
         def reference_total(self):
@@ -609,7 +604,6 @@ def _surfaces_case(seed):
     return surfaces, truth, sizes, budget
 
 
-@needs_rs
 def test_interior_chords_and_greedy_match_python_bit_for_bit(monkeypatch, served):
     for seed in range(200):
         surfaces, truth, sizes, budget = _surfaces_case(seed)
@@ -638,14 +632,12 @@ def _moment(**kw):
     (rates.TesseraRateSurface("e", "TESSERA_E2M1_K1", "tight", "c", (-2 ** 63, -2 ** 63 + 4), (4.0, 1.0), (0.1, 0.1)), (-2 ** 63 + 2,), "chord"),
     (_moment(), (768, 800, 1024, 1100, 1280), "moment"),
     (_moment(activation_energy=0.0, anchor_cross_moment=(0.0, 0.0, 0.0)), (900, 1280), "moment")])
-@needs_rs
 def test_dense_rung_prices_match_python_exactly_and_wide_spans_are_refused(monkeypatch, served, surface, rungs, ran):
     want, got = _both(monkeypatch, lambda: rates._rs_predict([(surface, rungs)], rates._rs_read()) or [{r: surface.predict(r) for r in rungs}])
     assert got == want and want[0] == "ok"
     assert served == [("predict", 2 if ran == "refused" else 0)]
 
 
-@needs_rs
 @pytest.mark.parametrize(("surface", "shape", "rungs", "alphabets"), [
     (_surface(), (96, 256), [384, 640, 768], {1: [0] * 4, 2: [0] * 8, 3: [0] * 16}), (_moment(), (64, 256), [896, 1152, 1280], None)])
 def test_densify_prices_its_dense_rungs_in_one_rust_call(monkeypatch, served, surface, shape, rungs, alphabets):
@@ -685,7 +677,6 @@ class _Problem:
         return solve, loss
 
 
-@needs_rs
 def test_production_gate_scores_in_rust_and_matches_python_bit_for_bit(monkeypatch, served):
     for seed in range(12):
         records, population = _population(random.Random(seed))
@@ -697,7 +688,6 @@ def test_production_gate_scores_in_rust_and_matches_python_bit_for_bit(monkeypat
     assert served.count(("transfer_scores", 0)) >= 10
 
 
-@needs_rs
 def test_a_string_reference_mse_is_never_coerced_for_the_engine(monkeypatch, served):
     records, population = _population(random.Random(0))
     records["s0"].reference_mse[0]["down"] = "1.5"  # passes construction; the production gate multiplies it unconverted
@@ -708,7 +698,6 @@ def test_a_string_reference_mse_is_never_coerced_for_the_engine(monkeypatch, ser
     assert "transfer_scores" not in {op for op, _ in served}
 
 
-@needs_rs
 def test_a_schedule_callback_that_edits_list_backed_anchors_is_priced_by_python(monkeypatch, served):
     def densify():
         surface = rates.TesseraRateSurface("u", "TESSERA_E2M1_K1", "tight", "c", [256, 512, 768], [4.0, 2.0, 1.0], [0.1] * 3)
@@ -724,7 +713,6 @@ def test_a_schedule_callback_that_edits_list_backed_anchors_is_priced_by_python(
     assert got == want and want[0] == "ok" and want[1][0] > 4.0 and not served
 
 
-@needs_rs
 def test_the_engine_never_panics_on_extremes_and_exit_codes_are_distinct():
     run = lambda text: subprocess.run([RS], input=text, capture_output=True, text=True)
     query = lambda q, rung: json.dumps(dict(op="predict", queries=[dict(surface=dict(kind="chord", q=q, d=[2.0, 1.0]), rungs=[rung])]))

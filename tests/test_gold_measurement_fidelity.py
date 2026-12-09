@@ -24,6 +24,11 @@ from tools.gold_measurement_fidelity import (
 )
 
 
+def test_tr3_fidelity_is_not_re_exported_from_the_tool():
+    import tools.gold_measurement_fidelity as gold_measurement_fidelity
+    assert not hasattr(gold_measurement_fidelity, "tr3_kl_fidelity")
+
+
 def test_final_scoring_is_labelled_full_vocabulary_with_no_tail_bucket():
     """`--score-positions final` asks the engine for every column."""
     fidelity = full_kl_fidelity(

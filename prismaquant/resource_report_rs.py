@@ -29,6 +29,7 @@ import subprocess
 import threading
 from typing import Any, Mapping
 
+from .contract_checks import strict_json_loads
 from .digests import bytes_sha256hex
 from .rust_engines import locate_engine
 
@@ -147,22 +148,13 @@ def _nonnegative(value: Any) -> bool:
     return type(value) is int and value >= 0
 
 
-def _strict_object(pairs: list) -> dict:
-    keys = [key for key, _ in pairs]
-    if len(set(keys)) != len(keys):
-        raise ValueError("duplicate key")
-    return dict(pairs)
-
-
 def _rr_reply(mode: str, text: bytes) -> dict:
     def refuse(why: str) -> RuntimeError:
         return _unusable(f"{mode} reply {why}")
 
-    def no_constant(name: str):
-        raise ValueError(name)
-
     try:
-        out = json.loads(text.decode("utf-8"), object_pairs_hook=_strict_object, parse_constant=no_constant)
+        out = strict_json_loads(text.decode("utf-8"), duplicate=lambda _: ValueError("duplicate key"),
+                                constant=ValueError)
     except (ValueError, UnicodeError) as exc:
         raise refuse(f"is not strict UTF-8 JSON: {exc}") from exc
     if not _native(out):

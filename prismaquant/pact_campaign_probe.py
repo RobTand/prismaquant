@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from .digests import DIRECT_ASCII_STRICT as codec
+from .layer_major import LayerMajor, call_batch
 from .pact_campaign_wire import STAGE1_TILE_ELEMENTS
 from .pact_campaign_io import shard_suffix, captured_trace, read_tensors, measured_environment, pin, pinned_snapshot, read_pin, require, write
 
@@ -345,15 +346,23 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
                 attn_implementation="eager").eval().requires_grad_(False)
         # The expert backend is a campaign property: routes, Hessians and Stage 1 run the same forward.
         from . import grouped_experts
+        from .io_engine import ENGINE
         from .pact_campaign_io import campaign_experts
+        from .row_embedding import RowEmbedding
         if campaign_experts(plan)[0] == grouped_experts.IMPLEMENTATION:
             grouped_experts.use(model)
+        if target.type == "cuda" and ENGINE.width > 1:
+            # A row lookup reads its shards at the same time on the shared I/O pool; the rows do not change.
+            for table in model.modules():
+                if isinstance(table, RowEmbedding):
+                    table.forward = partial(table.forward, submit_read=ENGINE.submit)
         if shared:
-            from .row_embedding import RowEmbedding
             table, = [m for name, m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
             require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
                     and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
                     "native teacher did not load the pinned file-backed table")
+        from .model_profiles.qwen4_exp import select_visible_keys
+        select_visible_keys(model)
         return model, profile, source_files
 
 
@@ -499,8 +508,8 @@ def _stage1_saved_activations(config, first_layer, tokens):
     return 4 * (block + attention + hyper)
 
 
-def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, probes, boundary):
-    """Charge one layer recompute with its taps and the probe cotangents on both sides."""
+def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, probes, boundary, batch=1):
+    """Charge one call of a layer recompute with its taps and the probe cotangents on both sides."""
     tapped = sum(module.out_features for module in dense.values()) + sum(
         traces[at]["topk_ids"].shape[-1] * sum(getattr(module, parent).shape[-2] for parent in groups)
         for module, groups, at in stacks)
@@ -508,7 +517,16 @@ def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, pro
     saved = _stage1_saved_activations(config, layer, tokens) - _stage1_saved_activations(config, layer + 1, tokens)
     # Logits and Fisher buffers at the head, input QDQ and deltas, tapped outputs and their cotangents.
     # Rows: the input, its gradient, the cotangents above and below, and one read ahead and one write behind.
-    return 4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved + (4 * probes + 3) * boundary
+    # A call over a batch holds every term once per sequence: attention is quadratic only within a sequence.
+    return call_batch(layer, config.num_hidden_layers, batch) * (
+        4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved + (4 * probes + 3) * boundary)
+
+
+def _stage1_sweep_bytes(config, tokens, boundary, batch, recompute):
+    """The largest charge of the two sweeps. The forward sweep runs every decoder layer at the batch, also the
+    layers below the first scored one, with no taps and no cotangents."""
+    return max(*recompute.values(), *(_stage1_layer_bytes(config, layer, tokens, 0, {}, [], {}, 0, boundary, batch)
+                                      for layer in range(config.num_hidden_layers)))
 
 
 def _trace_unrouted(stacks, traces):
@@ -533,7 +551,6 @@ def _stage1(spec, base, output, device, lifetime):
     import torch
     from .hardware_tiers import capability, planes, scratch_tiers
     from .pact_campaign_io import campaign_json
-    from .layer_major import LayerMajor
     from .pact_campaign_io import campaign_experts
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from importlib.util import find_spec
@@ -631,11 +648,10 @@ def _stage1(spec, base, output, device, lifetime):
                  if b["module"] not in fixed for w in weights.values()), default=0)
     # One sequence's boundary row of the BF16 teacher.
     boundary = fit.shape[1] * config.hidden_size * max(getattr(config, "hc_count", 0) or 1, 1) * torch.bfloat16.itemsize
-    # A layer call over a batch holds every term once per sequence: attention is quadratic only within a sequence.
     batch = min(campaign_experts(plan)[1], len(fit))
     def layer_bytes(layer):
-        return batch * _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
-                                           spec["k_probes"], boundary)
+        return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
+                                   spec["k_probes"], boundary, batch)
     sigma = 16 * len(set(BF16_GRID.values)) + 8
     spaces, fixed_work, wires = {}, {}, []
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
@@ -650,10 +666,11 @@ def _stage1(spec, base, output, device, lifetime):
             (fixed_work if fixed_block else spaces)[i, fmt] = request
     first = min((layer_of[i] for i, _ in spaces), default=config.num_hidden_layers)
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
+    largest = _stage1_sweep_bytes(config, fit.shape[1], boundary, batch, recompute)
     if spaces:
         # No layer is installed yet: charge the teacher's layer window with the recompute.
         reserve_allocation(guard.check, "Stage 1 layer recompute", cpu_bytes=window_host,
-                           device_bytes=max(recompute.values()) + window_device)
+                           device_bytes=largest + window_device)
     for request in fixed_work.values():
         # A fixed wire decodes while its layer window is installed.
         request._replace(host=request.host + window_host, decode=request.decode + window_device).check(guard.check)
@@ -691,7 +708,7 @@ def _stage1(spec, base, output, device, lifetime):
     with ExitStack() as scope:
         if spaces:
             # The reverse sweep always recomputes the head, priced or not.
-            peak = max(*(s.renders + max(s.decode, s.score) for s in spaces.values()), *recompute.values()) + window_device
+            peak = max(*(s.renders + max(s.decode, s.score) for s in spaces.values()), largest) + window_device
             host = max(s.host for s in spaces.values()) + window_host
             reading = guard.check("Stage 1 scratch placement")
             progress(f"scratch placement beside device {peak} host {host} bytes: available "
@@ -720,13 +737,13 @@ def _stage1(spec, base, output, device, lifetime):
                 layer_spaces = {key: item._replace(decode=item.decode + pending, score=item.score + pending)
                                 for key, item in spaces.items() if layer_of[key[0]] == layer}
                 waves = stage1_waves(layer_spaces, guard) if layer_spaces else [[]]
-                counts_at, propagate = None, True
+                counts_at = None
                 while waves:
                     if layer_spaces and not reserve_stage1_wave(guard.reservation_probe(), waves[0], layer_spaces):
                         waves = stage1_waves({key: layer_spaces[key] for wave in waves for key in wave}, guard)
                     wave = waves.pop(0)
-                    windows = sweep.windows(layer, taps, expected=dense_at.keys(), propagate=propagate)
-                    propagate = False
+                    # The input cotangents replace the output cotangents that each wave reads; no layer reads the first's.
+                    windows = sweep.windows(layer, taps, expected=dense_at.keys(), propagate=not waves and layer > first)
                     if not wave:
                         for _ in windows:
                             pass

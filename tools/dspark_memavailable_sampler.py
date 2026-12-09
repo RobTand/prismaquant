@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import fcntl
-import json
 import math
 import os
 from pathlib import Path
@@ -21,6 +20,10 @@ import stat
 import sys
 import time
 from typing import NoReturn, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prismaquant"))  # stdlib-only owner
+from digests import DIRECT_ASCII_INDENT2_STRICT, DIRECT_ASCII_STRICT  # noqa: E402
+sys.path.pop(0)
 
 
 PHASES = ("startup", "ready", "warmup", "measured", "post")
@@ -88,15 +91,7 @@ def _append_sample(path: Path, *, sequence: int, phase: str) -> None:
             "phase": phase,
             "mem_available_bytes": _mem_available(),
         }
-        data = (
-            json.dumps(
-                row,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            )
-            + "\n"
-        ).encode("ascii")
+        data = (DIRECT_ASCII_STRICT.text(row) + "\n").encode("ascii")
         os.write(descriptor, data)
         os.fsync(descriptor)
     finally:
@@ -126,10 +121,7 @@ def _record_error(state_dir: Path, exc: BaseException) -> None:
     try:
         _exclusive_write(
             state_dir / "error.json",
-            (
-                json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
-                + "\n"
-            ).encode("utf-8"),
+            (DIRECT_ASCII_INDENT2_STRICT.text(payload) + "\n").encode("utf-8"),
         )
     except BaseException:
         pass

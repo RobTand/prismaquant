@@ -749,3 +749,26 @@ def test_census_binds_activation_while_wire_is_identical(tmp_path, monkeypatch, 
     else:
         with pytest.raises(receipt.TesseraRouteReceiptError, match="written activation_contract"):
             make(data)
+
+
+@pytest.mark.parametrize("suffix", [b"", b"\n"])
+def test_route_gates_read_only_the_exact_pinned_contract_bytes(tmp_path, monkeypatch, suffix):
+    """#6080: route.census and route.trace refuse contract bytes the serving pin does not bind."""
+    from prismaquant import tessera_route_trace_gate as gate
+    from prismaquant import tessera_runtime_contract as runtime
+    from prismaquant.tessera_serving_pin_core import TesseraServingRuntimePinError
+
+    loader = receipt._current_scoped_contract
+    data = fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(receipt, "_current_scoped_contract", loader)
+    copy = tmp_path / "installed_runtime_contract.json"
+    copy.write_bytes(runtime.contract_path().read_bytes() + suffix)
+    monkeypatch.setattr(runtime, "contract_path", lambda: copy)
+    if not suffix:
+        assert loader()[0].schema in lane.SCOPED_LANE_SCHEMAS and gate.load_trace_contract()[0]
+        return
+    for read in (loader, gate.load_trace_contract):
+        with pytest.raises(TesseraServingRuntimePinError, match="is not the pinned Tessera"):
+            read()
+    with pytest.raises(receipt.TesseraRouteReceiptError, match="is not the pinned Tessera"):
+        make(data)

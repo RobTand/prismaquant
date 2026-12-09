@@ -1,5 +1,6 @@
 """Compose regular-file checkpoint views for a body export and shared BF16 shards."""
 from collections import defaultdict
+from concurrent.futures import wait
 from pathlib import Path
 import os
 import stat
@@ -306,6 +307,27 @@ def arm_view(spec, base, output):
     write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
 
 
+def _stage_unit(pair):
+    """Hard-link one cached wire. Copy it when the wire is on another file system."""
+    path, target = pair
+    import errno
+    from shutil import copyfile
+    try:
+        os.link(path, target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        copyfile(path, target)
+
+
+def each_on_io_pool(fn, items):
+    """Run ``fn`` on each item on the IO pool. Raise the first failure in item order after all calls end."""
+    from .io_engine import ENGINE
+    futures = [ENGINE.submit(fn, item) for item in items]
+    wait(futures)
+    [future.result() for future in futures]
+
+
 def _write_hessian_collection(directory: Path, references: list[tuple[Path, str]]) -> Path:
     from tessera.hessian_capture import COLLECTION_SCHEMA, ReferenceHessians, capture_sha256_from_units
     from .tessera_reuse_authority import CANONICAL_CAPTURE
@@ -343,8 +365,6 @@ def export_arm(spec, base, output):
     Tessera runs from the tree this process imported, which the launcher
     checked, and writes no bytecode into it.
     """
-    import errno
-    from shutil import copyfile
     import subprocess
     import sys
     from tempfile import TemporaryDirectory
@@ -354,11 +374,15 @@ def export_arm(spec, base, output):
     import tessera
     from .pact_campaign_io import container_stage, require_body_view, wire_roles
     from .tessera_reuse_authority import AUTHORITY_PATH
-    from .pact_campaign_io import measured_environment
+    from .pact_campaign_io import measured_environment, require_spark_host
     from .pact_campaign_io import qualified_image
     from .pact_campaign_plan import output_head_tensor
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
+    device = spec.get("device", "cpu")
+    require(device in ("cpu", "cuda"), "device must be cpu or cuda")
+    if device == "cuda":
+        require_spark_host()  # Only a Spark export holds a GPU.
     plan = read_pin(base,spec["plan_inputs"])
     container = container_stage()
     # A container always names its launcher image, even for a plan with no environment pins.
@@ -424,17 +448,11 @@ def export_arm(spec, base, output):
         passthrough = passthrough_identity(source, source_id["tensors"], plan["fixed_source_bytes"])
     with TemporaryDirectory(dir=output,prefix=".cache-") as tmp:
         directory = Path(tmp)
-        units = {}
+        units, staged = {}, []
         for name,fmt in assignment.items():
             for row in wire_roles(table["catalog"][fmt][name]):
-                path = Path(row["rel_path"])
                 target = f"unit-{len(units)}.tessera"
-                try:
-                    os.link(path, directory / target)
-                except OSError as exc:
-                    if exc.errno != errno.EXDEV:
-                        raise
-                    copyfile(path, directory / target)
+                staged.append((Path(row["rel_path"]), directory / target))
                 identity = row["identity"]
                 require(identity["unit"] not in units, "repeated producer unit")
                 units[identity["unit"]] = dict(file=target,blob_sha256=row["blob_sha256"],blob_bytes=row["blob_bytes"],identity=identity)
@@ -452,23 +470,19 @@ def export_arm(spec, base, output):
                         require(row.get("source_wire_sha256") == row["blob_sha256"],
                                 f"MTP wire source digest differs from blob digest at {name}")
                         target = f"unit-{len(units)}.tessera"
-                        try:
-                            os.link(path, directory / target)
-                        except OSError as exc:
-                            if exc.errno != errno.EXDEV:
-                                raise
-                            copyfile(path, directory / target)
+                        staged.append((path, directory / target))
                         identity = row["identity"]
                         require(identity["unit"] not in units, "repeated producer unit")
                         units[identity["unit"]] = dict(file=target, blob_sha256=row["blob_sha256"],
                                                        blob_bytes=row["blob_bytes"], identity=identity)
+        each_on_io_pool(_stage_unit, staged)
         hessian_arg = (_write_hessian_collection(directory, [(hessian.path, hessian.sha256),
                                                              (mtp_hessian.path, mtp_hessian.sha256)])
                        if mtp_hessian is not None else hessian.path)
         manifest = write(directory,"manifest.json",codec.encoded(dict(schema=CACHE_SCHEMA,source=source_id,units=units)))
         destination = directory / "part" if head_image else checkpoint
         cmd = [sys.executable,"-B","-m","tessera.export_serving",str(source),str(destination),"--plan-json",str(plan_path),
-               "--device","cpu","--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian_arg),
+               "--device",device,"--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian_arg),
                "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path)]
         if head_image:
             cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image,
@@ -484,6 +498,7 @@ def export_arm(spec, base, output):
             from tessera.serving_parts import merge_serving_parts
 
             merge_serving_parts([destination], checkpoint, source, move=True, source_digest_cache=source_cache)
+        each_on_io_pool(os.unlink, (target for _, target in staged))  # rmtree removes the rest, and all of it after a failure
     config = campaign_json((checkpoint / "config.json").read_bytes())
     quantization = config.pop("quantization_config")
     require(codec.encoded(config) == codec.encoded(source_config),

@@ -38,6 +38,7 @@ import torch
 import torch.nn as nn
 
 from prismaquant.build_rtn_cache import iter_quantizable_tensors
+from prismaquant.digests import is_sha256hex
 from prismaquant.measure_quant_cost import (
     ActivationIndex,
     resolve_cost_target_name,
@@ -360,7 +361,6 @@ PRODUCTION_ANCHOR_RENDERER_IDENTITY_SCHEMA = (
 def validate_completed_production_anchor_identity(value, *, where):
     """Parse the renderer's complete sparse source contract without a model."""
     from .cost_stage_checkpoint import canonical_json
-    from .digests import is_sha256hex
     from .streamed_model_identity import validate_streamed_model_identity
 
     if (not isinstance(value, Mapping)
@@ -914,9 +914,7 @@ class StreamedProductionAnchorRenderer:
                 raise RuntimeError(
                     f"production anchor source shape differs for {name}"
                 )
-            if len(digest) != 64 or any(
-                char not in "0123456789abcdef" for char in digest
-            ):
+            if not is_sha256hex(digest):
                 raise RuntimeError(
                     f"production anchor source SHA-256 is invalid for {name}"
                 )

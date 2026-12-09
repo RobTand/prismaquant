@@ -2,12 +2,46 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import inspect
 import re
 
+import torch
 from torch import nn
 
 from .base import ModelProfile, _read_config_value
 from .qwen3_5 import Qwen3_5Profile
+
+
+def select_visible_keys(model):
+    """Give each QSA indexer its key selection without the per-query loop where the loop changes nothing, bit for bit.
+
+    The loop keeps ``token_budget // compress_ratio`` blocks of visible keys and the tail of each query. A query that
+    sees at most ``token_budget`` keys keeps all of them: the selection is the visible mask, and no score has an effect.
+    All other calls run the model's own loop: a longer key axis, a mask that is not the 4D mask of this batch, and a
+    16-bit default float dtype (the loop joins its key indices through that dtype, which rounds them).
+    Only an indexer with the loop in ``_select_tokens``, with these parameters and a consistent budget, is changed.
+    """
+    def without_loop(loop, budget):
+        def select(hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, **kwargs):
+            mask = attention_mask
+            if (torch.get_default_dtype() in (torch.float32, torch.float64) and isinstance(mask, torch.Tensor)
+                    and mask.ndim == 4 and mask.shape[1] >= 1 and mask.shape[-1] <= budget
+                    and (mask.shape[0], mask.shape[2]) == tuple(hidden_states.shape[:2])):
+                first = mask[:, :1]
+                return first.clone() if first.dtype == torch.bool else first == 0
+            return loop(hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, **kwargs)
+        select.loop = loop
+        return select
+
+    for indexer in model.modules():
+        loop = getattr(indexer, "_select_tokens", None)
+        budget, ratio = getattr(indexer, "token_budget", None), getattr(indexer, "compress_ratio", None)
+        if (type(indexer).__name__.endswith("TextQSAIndexer") and callable(loop) and not hasattr(loop, "loop")
+                and type(budget) is int and type(ratio) is int and ratio > 0
+                and getattr(indexer, "block_topk", None) == budget // ratio
+                and [p.name for p in inspect.signature(loop).parameters.values() if p.kind is not p.VAR_KEYWORD]
+                == ["hidden_states", "q", "raw_keys", "full_cos", "full_sin", "attention_mask"]):
+            indexer._select_tokens = without_loop(loop, budget)
 
 
 class Qwen4ExpProfile(ModelProfile):

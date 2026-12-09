@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import runpy
@@ -336,6 +337,51 @@ def mount_paths_overlap(left, right):
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
+def canonical_absolute(value):
+    """The value when it is an absolute POSIX path in one spelling, else ``None``.
+
+    No ``//`` prefix (Linux reads it as ``/``), no ``.`` or ``..`` part, no NUL byte and no edge whitespace.
+    """
+    ok = (isinstance(value, str) and value.startswith("/") and not value.startswith("//") and "\x00" not in value
+          and value == value.strip() and posixpath.normpath(value) == value)
+    return value if ok else None
+
+
+def published_engine_roots(checkout):
+    """Each architecture's engine root in the checkout's ``rust_bins_manifests.json``, as ``rust_engines.fleet_root``."""
+    def unique(pairs):
+        if len({key for key, _ in pairs}) != len(pairs):
+            raise RuntimeError("rust_bins_manifests.json repeats a key")
+        return dict(pairs)
+    raw = _read_regular_file_nofollow(Path(checkout) / "prismaquant/rust_bins_manifests.json", label="rust_bins_manifests.json")
+    doc = json.loads(raw, object_pairs_hook=unique)
+    arches = doc.get("architectures") if doc.get("schema") == "prismaquant.rust_bins_manifests.v1" else None
+    if not isinstance(arches, dict) or not arches:
+        raise RuntimeError("rust_bins_manifests.json publishes no architecture")
+    roots = set()
+    for arch, row in arches.items():
+        crates = row.get("crates") if isinstance(row, dict) else None
+        paths = [entry.get("path") if isinstance(entry, dict) else None for entry in (crates or {}).values()]
+        if not paths or not all(canonical_absolute(path) and posixpath.dirname(path) != path for path in paths):
+            raise RuntimeError(f"rust_bins_manifests.json has no canonical {arch} engine paths")
+        root = posixpath.commonpath([posixpath.dirname(path) for path in paths])
+        if root in ("/", "/mnt", "/mnt/shared"):
+            raise RuntimeError(f"the published {arch} engines share no private directory: {root}")
+        roots |= {Path(root), Path(root).resolve()}
+    return roots
+
+
+def require_unwritable_rust_engines(mounts, checkout):
+    """Refuse a writable bind beneath or over the engine root of any published architecture."""
+    roots = published_engine_roots(checkout)
+    for mount in mounts:
+        if not all(canonical_absolute(mount[field]) for field in ("source", "target")):
+            raise RuntimeError(f"PACT mount paths must be canonical absolute paths: {mount['source']} -> {mount['target']}")
+        paths = (Path(mount["source"]), Path(mount["source"]).resolve(), Path(mount["target"]))
+        if not mount.get("readonly") and any(mount_paths_overlap(path, root) for path in paths for root in roots):
+            raise RuntimeError(f"writable PACT mount {mount['target']} overlaps the Rust engines")
+
+
 def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None):
     image = spec["container"]["image"]
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
@@ -382,6 +428,7 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
     if expected_built is not None:
         if expected_built not in spec["container"].get("mounts", []) or mounts.count(expected_built) != 1:
             raise RuntimeError("missing read-only pinned Tessera built extension bank mount")
+    require_unwritable_rust_engines(mounts, checkout)
     for mount in mounts:
         if mount == expected or mount == expected_built:
             continue
@@ -544,9 +591,7 @@ def validate_container(spec: dict, *, bounded: bool = False) -> None:
             raise RuntimeError("container mount must declare source, target and optional readonly")
         for field in ("source", "target"):
             value = mount.get(field)
-            if (not isinstance(value, str) or not value.startswith("/")
-                    or "," in value or "\x00" in value
-                    or str(PurePosixPath(value)) != value or ".." in PurePosixPath(value).parts):
+            if canonical_absolute(value) is None or "," in value:
                 raise RuntimeError(f"container mount {field} must be a canonical absolute path")
         target = PurePosixPath(mount["target"])
         workspace = PurePosixPath("/workspace")

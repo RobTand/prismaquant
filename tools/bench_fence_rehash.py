@@ -36,6 +36,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from prismaquant.digests import DIRECT_ASCII_SPACED_LAX, IncrementalSha256, bytes_sha256hex  # noqa: E402
 
 
 def _fadvise_drop(path):
@@ -53,7 +54,7 @@ def _write_drifted_wires(root, n, mib):
     wires = []
     for index in range(n):
         path = root / f"wire-{index:05d}.bin"
-        digest = hashlib.sha256()
+        digest = IncrementalSha256()
         with open(path, "wb") as handle:
             for chunk in range(mib):
                 piece = index.to_bytes(8, "little") + chunk.to_bytes(8, "little") + block[16:]
@@ -120,7 +121,7 @@ def main(argv=None):
         blob = wires[0][0].read_bytes()
         started = time.perf_counter()
         for _ in range(4):
-            hashlib.sha256(blob).hexdigest()
+            bytes_sha256hex(blob)
         report["sha256_in_memory_bytes_per_s"] = 4 * len(blob) / (time.perf_counter() - started)
         del blob
         if args.cold:
@@ -183,7 +184,6 @@ def main(argv=None):
 
 
 def _finish(report, root, total):
-    from prismaquant.digests import DIRECT_ASCII_SPACED_LAX
     shutil.rmtree(root, ignore_errors=True)
     walls = sorted(r["wall_s"] for r in report["runs"])
     report["median_wall_s"] = walls[len(walls) // 2]

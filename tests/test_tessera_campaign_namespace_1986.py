@@ -656,7 +656,8 @@ def test_mount_component_adapter_refuses_self_consistent_alias_before_docker(tmp
     monkeypatch.setattr(adapter, "checkout_commit", lambda cwd: COMMIT)
     monkeypatch.setattr(adapter.subprocess, "run", lambda *a, **k: type("Result", (), {"returncode": 0, "stdout": ""})())
     monkeypatch.setattr(adapter, "inspect_or_load", lambda *a: pytest.fail("container engine reached"))
-    with pytest.raises(RuntimeError, match="namespace paths must be canonical"):
+    # The namespace check or validate_container, whichever runs first, refuses the // alias before docker.
+    with pytest.raises(RuntimeError, match="canonical absolute path"):
         adapter.main(["--spec", json.dumps(spec), "--", *row["argv"][6:]])
     assert {path: path.read_bytes() for path in before} == before
     assert not (directory / "environment").exists()

@@ -15,6 +15,8 @@ import json
 import os
 from typing import Any, Mapping
 
+from prismaquant.digests import DIRECT_ASCII_LAX
+
 try:  # package mode (`python -m tools.measure_vllm_full_kl`)
     from .serve_fingerprint import NCCL_FABRIC_ENV
 except ImportError:  # script mode (`python /repo/tools/measure_vllm_full_kl.py`)
@@ -35,8 +37,11 @@ __all__ = [
     "add_gold_engine_arguments",
     "gold_engine_kwargs",
     "gold_fabric_request",
+    "gold_llm_kwargs",
     "gold_provenance",
     "headless_peer_argv",
+    "load_gold_llm",
+    "resolve_serve_image",
     "validate_gold_engine_arguments",
 ]
 
@@ -277,8 +282,7 @@ def headless_peer_argv(
         if name in _PEER_JSON_SPELLING:
             if not isinstance(value, dict):
                 raise ValueError(f"{name} must be a JSON object (dict), got {value!r}")
-            argv.extend([_PEER_JSON_SPELLING[name],
-                         json.dumps(value, separators=(",", ":"), sort_keys=True)])
+            argv.extend([_PEER_JSON_SPELLING[name], DIRECT_ASCII_LAX.text(value)])
             continue
         flag = _PEER_FLAG_SPELLING.get(name)
         if flag is None:
@@ -336,6 +340,22 @@ def parse_headless_peer_argv(argv: list[str]) -> tuple[str, int, dict[str, Any]]
     return model, node_rank, kwargs
 
 
+def resolve_serve_image(args: argparse.Namespace) -> str:
+    """The container image a gold measurement runs in -- never guessed.
+
+    A wrong image tag is a silent reproducibility confound (R15), so this
+    fails closed: name it with --serve-image or PQ_SERVE_IMAGE.
+    """
+    image = (args.serve_image or os.environ.get("PQ_SERVE_IMAGE") or "").strip()
+    if not image:
+        raise RuntimeError(
+            "the serving container image is unknown: pass --serve-image or "
+            "set PQ_SERVE_IMAGE. The serve fingerprint that makes two gold "
+            "numbers comparable is not evidence without it."
+        )
+    return image
+
+
 def gold_provenance(tool: str, args: argparse.Namespace, *, engine_kwargs,
                     spec_decode_detected, producer_identity, self_manifest,
                     serve_image) -> dict:
@@ -376,3 +396,50 @@ def gold_provenance(tool: str, args: argparse.Namespace, *, engine_kwargs,
         "serve_manifest": manifest,
         "spec_decode_detected": spec_decode_detected,
     }
+
+
+def gold_llm_kwargs(args: argparse.Namespace, *, max_model_len: int, **extra) -> dict:
+    """The kwargs a gold tool builds its in-process `LLM` with (#3061).
+
+    `extra` carries a tool's own engine arguments (full KL's `max_logprobs`);
+    a tool that passes none states none. The staged checkpoint view replaces
+    the model path, so rank 0 and every headless peer load the same bytes.
+    """
+    staged = getattr(args, "_staged_model_path", None)
+    kwargs = {
+        "model": args.model if staged is None else staged,
+        "trust_remote_code": True,
+        "dtype": args.dtype,
+        **gold_engine_kwargs(args),
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "max_model_len": max_model_len,
+        "max_num_seqs": 1,
+        **extra,
+        "enforce_eager": args.enforce_eager,
+        "disable_log_stats": True,
+    }
+    if args.quantization:
+        kwargs["quantization"] = args.quantization
+    if args.max_num_batched_tokens is not None:
+        # Mamba/DeltaNet hybrids (e.g. Qwen3.6-35B-A3B) need
+        # max_num_batched_tokens >= their chunk-alignment floor (~2096);
+        # a seqlen-sized max_model_len alone can undershoot it.
+        kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
+    return kwargs
+
+
+def load_gold_llm(args: argparse.Namespace, kwargs: Mapping[str, Any], *,
+                  context: str, refuse_spec_decode) -> tuple[Any, bool | None]:
+    """Build the gold `LLM` and refuse a speculative engine: `(llm, detected)`.
+
+    Spec-decode routes prompt logprobs through the DRAFT model, so an
+    unrefused number would be the MTP head's. `refuse_spec_decode` is the
+    caller's own guard, so a test that replaces it on the tool still reaches
+    this body. The caller's environment bootstrap must precede this first
+    vLLM import.
+    """
+    from vllm import LLM
+
+    llm = LLM(**kwargs)
+    return llm, refuse_spec_decode(
+        llm=llm, allow=getattr(args, "allow_spec_decode", False), context=context)

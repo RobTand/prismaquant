@@ -1,7 +1,6 @@
 """The Rust engine, differenced against the Python reader that stays its oracle.
 
-``PQ_RESOURCE_REPORT_RS`` names the built binary; without it the differential tests skip (the Bazel gate does
-not build the crate). Each case runs the public read/consume with and without the engine and demands the same
+The differential tests run the engine that ``rust_engines.locate_engine`` finds. Each case runs the public read/consume with and without the engine and demands the same
 verdict or refusal text; the sweep also counts what Rust decided, since a count padded with deferrals is a screen.
 """
 import collections
@@ -17,13 +16,13 @@ import pytest
 from prismaquant import full_engine_resource_report as consumer
 from prismaquant import resource_report_rs as bridge
 from prismaquant.measured_runtime_prices import RuntimePriceError
+from prismaquant.rust_engines import locate_engine
 from prismaquant.full_engine_resource_report import DOMAINS
 from tests.full_engine_report_fixtures import CLOSED_STEPS, NON_STEP_ROWS, closed_report, stepped, supplied, written
 
 PIN_ENV = "PQ_RESOURCE_REPORT_RS_SHA256"
-ENGINE, PIN = os.environ.get(bridge.ENV), os.environ.get(PIN_ENV)
+ENGINE, PIN = locate_engine("pq-resource-report-rs")
 _RR_ENGINE = bridge._rr_engine
-needs_engine = pytest.mark.skipif(not (ENGINE and PIN), reason=f"{bridge.ENV} and {PIN_ENV} name no built engine")
 
 
 def rank_report(rank):
@@ -96,15 +95,14 @@ def paths(node, path=()):
 
 
 def edit(doc, path, new):
-    """``doc`` with the leaf at ``path`` replaced, or removed when ``new`` is the type ``object``."""
-    doc = copy.deepcopy(doc)
-    parent = doc
-    for key in path[:-1]:
-        parent = parent[key]
-    if new is object:
-        del parent[path[-1]]
+    """``doc`` with the leaf at ``path`` replaced, or removed when ``new`` is the type ``object``; other branches are shared."""
+    doc = copy.copy(doc)
+    if len(path) > 1:
+        doc[path[0]] = edit(doc[path[0]], path[1:], new)
+    elif new is object:
+        del doc[path[0]]
     else:
-        parent[path[-1]] = new
+        doc[path[0]] = new
     return doc
 
 
@@ -132,24 +130,26 @@ def fixtures():
 @pytest.fixture
 def parity(monkeypatch, tmp_path, request):
     """``same(label, doc, mode, **kwargs)``: engine and oracle must agree. Counts are this test's own."""
-    tally, found = collections.Counter(), []
+    tally, found, asked, decide = collections.Counter(), [], [], bridge.decide
+    monkeypatch.setattr(bridge, "decide", lambda *args, **kw: asked.append(decide(*args, **kw)) or asked[-1])
 
-    def run(doc, engine, mode, kwargs):
+    def run(reference, engine, mode, kwargs):
+        asked.clear()
         for name, value in ((bridge.ENV, ENGINE), (PIN_ENV, PIN)):
             monkeypatch.setenv(name, value) if engine else monkeypatch.delenv(name, raising=False)
         monkeypatch.setattr(bridge, "_rr_engine", _RR_ENGINE if engine else lambda: None)
         call = consumer.consume_full_engine_resource_report if mode == "consume" else consumer.read_full_engine_resource_report
         try:
-            return "ok", call(written(tmp_path, doc), root=tmp_path, **kwargs)
+            return "ok", call(reference, root=tmp_path, **kwargs)
         except RuntimePriceError as refusal:
             return "raise", str(refusal)
 
     def same(label, doc, mode="consume", **kwargs):
-        python, rust = run(doc, False, mode, kwargs), run(doc, True, mode, kwargs)
+        python, rust = run(reference := written(tmp_path, doc), False, mode, kwargs), run(reference, True, mode, kwargs)
         if rust != python:
             found.append((label, mode, kwargs, python, rust))
-        raw = Path(written(tmp_path, doc)["path"]).read_bytes()
-        answered = bridge.decide(mode, raw, kwargs.get("expected_run_identity")) is not None
+        # The engine run already asked the engine about these bytes; ask again only if the reader refused before it.
+        answered = (asked or [decide(mode, Path(reference["path"]).read_bytes(), kwargs.get("expected_run_identity"))])[-1] is not None
         tally[f"{label}/{mode}/{'decided' if answered else 'deferred'}/{python[0]}"] += 1
         return python
 
@@ -166,7 +166,6 @@ def parity(monkeypatch, tmp_path, request):
         (Path(os.environ["PQ_PARITY_STATS"]) / f"{name}.json").write_text(json.dumps(tally, sort_keys=True))
 
 
-@needs_engine
 @pytest.mark.parametrize("name", sorted(fixtures()))
 def test_every_fixture_reads_and_consumes_identically(parity, name):
     doc = fixtures()[name]
@@ -177,7 +176,6 @@ def test_every_fixture_reads_and_consumes_identically(parity, name):
     parity.settle()
 
 
-@needs_engine
 @pytest.mark.parametrize("part", range(4))
 @pytest.mark.parametrize("name", sorted(fixtures()))
 def test_single_leaf_mutations_agree_with_the_oracle(parity, name, part):
@@ -189,7 +187,6 @@ def test_single_leaf_mutations_agree_with_the_oracle(parity, name, part):
     parity.settle()
 
 
-@needs_engine
 def test_perturbed_consistent_ledgers_reach_the_recomputation_and_agree(parity):
     rng = random.Random(2026)
     for number in range(400):
@@ -200,7 +197,6 @@ def test_perturbed_consistent_ledgers_reach_the_recomputation_and_agree(parity):
     assert sum(n for key, n in parity.settle().items() if "/decided/ok" in key) > 200
 
 
-@needs_engine
 @pytest.mark.parametrize("edit", [
     lambda t: t.replace('"device_id": 0', '"device_id": true', 1), lambda t: t.replace('"bytes": 4096', '"bytes": 4096.0', 1),
     lambda t: t.replace('"bytes": 4096', '"bytes": -0', 1), lambda t: t.replace('"bytes": 4096', '"bytes": NaN', 1),
@@ -215,7 +211,6 @@ def test_exotic_bytes_agree_or_defer(parity, edit):
     parity.settle(0)
 
 
-@needs_engine
 @pytest.mark.parametrize("mode", ["read", "consume"])
 def test_invalid_admission_domain_states_refuse_in_member_order(parity, mode):
     doc = as_v2(closed_report(steps=CLOSED_STEPS))
@@ -227,7 +222,6 @@ def test_invalid_admission_domain_states_refuse_in_member_order(parity, mode):
     parity.settle()
 
 
-@needs_engine
 def test_an_expected_string_of_surrogate_code_units_is_not_a_unicode_character(parity):
     doc = supplied()
     doc["identity"]["run"]["device_uuid"] = doc["partition"]["identity"]["device_uuid"] = "\U0001f600"

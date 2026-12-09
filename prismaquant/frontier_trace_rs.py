@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
-import json
 import math
 import os
 import stat
@@ -39,6 +38,7 @@ import threading
 from collections import Counter
 from contextlib import ExitStack
 
+from .contract_checks import strict_json_loads
 from .digests import chunks_sha256hex, is_sha256hex
 from .rust_engines import locate_engine
 
@@ -236,17 +236,6 @@ def route_trace(payload) -> tuple[dict, str, dict, dict | None] | None:
     return None if reply is None else _checked_trace(reply)
 
 
-def _json_object(pairs):
-    keys = [key for key, _ in pairs]
-    if len(set(keys)) != len(keys):
-        raise ValueError("duplicate key")
-    return dict(pairs)
-
-
-def _ft_reject_constant(name):
-    raise ValueError(f"non-finite constant {name}")
-
-
 def _require_plain(value) -> None:
     """Refuse what the engine never writes: a lone surrogate (it cannot encode) or a non-finite number."""
     if type(value) is str:
@@ -292,7 +281,8 @@ def _is_text_list(value) -> bool:
 
 def _checked_trace(reply: bytes) -> tuple[dict, str, dict, dict | None]:
     try:
-        doc = json.loads(reply.decode("utf-8"), object_pairs_hook=_json_object, parse_constant=_ft_reject_constant)
+        doc = strict_json_loads(reply.decode("utf-8"), duplicate=lambda _: ValueError("duplicate key"),
+                                constant=lambda name: ValueError(f"non-finite constant {name}"))
         _require_plain(doc)
         histogram, modules, header = doc["histogram"], doc["modules"], doc["header"]
         grade, tokens = doc["grade"], doc["token_counts"]

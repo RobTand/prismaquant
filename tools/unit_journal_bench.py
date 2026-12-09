@@ -41,7 +41,6 @@ Writes only under ``--scratch``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import pickle
@@ -57,6 +56,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from prismaquant.digests import DIRECT_ASCII_INDENT1_LAX, bytes_sha256hex  # noqa: E402
 
 MARKER = "[unit-journal-bench] "
 ARMS = ("clean", "pyspy-block", "pyspy-nonblock", "pressure")
@@ -205,7 +205,7 @@ def _commit_unit(inputs, name, root: Path, identity_sha256: str, timings: dict |
     from prismaquant.cost_stage_checkpoint import atomic_write_bytes
     state_bytes = pickle.dumps(dict(state), protocol=pickle.HIGHEST_PROTOCOL)
     pickled = time.perf_counter()
-    digest = hashlib.sha256(state_bytes).hexdigest()
+    digest = bytes_sha256hex(state_bytes)
     hashed = time.perf_counter()
     encoded = pickle.dumps({"schema": AURA_CHECKPOINT_UNIT_SCHEMA, "qname": str(name),
                             "identity_sha256": str(identity_sha256),
@@ -245,7 +245,7 @@ def cmd_child(args) -> int:
     root = Path(args.scratch) / f"checkpoints-{args.arm}-{args.repeat}"
     shutil.rmtree(root, ignore_errors=True)
     (root / "units").mkdir(parents=True)
-    identity_sha256 = hashlib.sha256(b"unit-journal-bench").hexdigest()
+    identity_sha256 = bytes_sha256hex(b"unit-journal-bench")
     result = {"arm": args.arm, "repeat": args.repeat, "pid": os.getpid(),
               "cgroup": str(group) if group else None,
               "formats": len(inputs.formats), "render_formats": len(inputs.render_formats),
@@ -273,9 +273,9 @@ def cmd_child(args) -> int:
     result["windows"] = windows
     sizes = sorted({path.stat().st_size for path in (root / "units").glob("*.pkl")})
     result["checkpoint_bytes"] = sizes
-    result["checkpoint_sha256_first"] = hashlib.sha256(
-        sorted((root / "units").glob("*.pkl"))[0].read_bytes()).hexdigest()
-    Path(args.result).write_text(json.dumps(result, indent=1, sort_keys=True))
+    result["checkpoint_sha256_first"] = bytes_sha256hex(
+        sorted((root / "units").glob("*.pkl"))[0].read_bytes())
+    Path(args.result).write_text(DIRECT_ASCII_INDENT1_LAX.text(result))
     _drop_cache(root)
     shutil.rmtree(root, ignore_errors=True)
     return 0
@@ -402,7 +402,7 @@ def cmd_host(args) -> int:
             if proc.returncode:
                 print(MARKER + json.dumps({"arm": arm, "repeat": repeat,
                                            "stderr_tail": record["stderr_tail"]}), flush=True)
-    (out / "records.json").write_text(json.dumps(records, indent=1, sort_keys=True))
+    (out / "records.json").write_text(DIRECT_ASCII_INDENT1_LAX.text(records))
     print(MARKER + json.dumps({"analysis": _analyze(records)}, indent=1), flush=True)
     return 0 if all(record["returncode"] == 0 for record in records) else 1
 

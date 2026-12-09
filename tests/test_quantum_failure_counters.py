@@ -134,6 +134,28 @@ def test_success_counters_carry_their_outcome(tmp_path):
     assert document["outcome"] == {"status": "gapped"}
 
 
+
+def test_counter_and_result_files_keep_the_replaced_json_bytes(tmp_path):
+    """#2541: the profiles write the bytes of the json.dumps calls they replaced."""
+    from prismaquant.joint_cost_quantum import publish_quantum_outputs, write_failure_counters
+
+    strict = {"sort_keys": True, "indent": 2, "allow_nan": False}
+    root = tmp_path / "layer-044"
+    root.mkdir()
+    record = _record(tmp_path, counters=str(root / "counters.json"), results=str(root / "results.json"))
+    result = {}
+    publish_quantum_outputs(record, payload=None, result=result, counters={"b": 1.5, "a": "\u00e9"})
+    counters = {"b": 1.5, "a": "\u00e9", "outcome": {"status": "gapped"}}
+    assert (root / "counters.json").read_bytes() == (json.dumps(counters, **strict) + "\n").encode()
+    assert (root / "results.json").read_bytes() == (json.dumps(result, **strict) + "\n").encode()
+    with pytest.raises(ValueError):
+        publish_quantum_outputs(record, payload=None, result={}, counters={"x": float("inf")})
+    document = {"b": Path("p"), "a": "\u2603"}
+    path = write_failure_counters(
+        record, counters=SimpleNamespace(finish=lambda **_: document), sampler=None,
+        io_spans=SimpleNamespace(open_names=[], close_open=lambda error: None), error=RuntimeError("x"))
+    assert path.read_bytes() == (json.dumps(document, default=str, **strict) + "\n").encode()
+
 @pytest.fixture(scope="module")
 def producer_digest():
     from prismaquant.aura_provenance import producer_package_sha256

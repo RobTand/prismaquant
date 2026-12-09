@@ -5,18 +5,15 @@ from contextvars import ContextVar, copy_context
 import json
 import os
 from pathlib import Path
-import re
 
 from .contract_checks import checkpoint_index_json, strict_json_loads
 from .file_identity import file_stat_signature
 
 from prismaquant.dev_mode import dev_mode_enabled, dev_stamp, dev_warning, seal_check
-from .digests import DIRECT_ASCII_LAX, DIRECT_UTF8_INDENT2_STRICT, SafetensorsSpanDigests, file_digest_sha256hex, file_sha256hex
+from .digests import DIRECT_ASCII_LAX, DIRECT_UTF8_INDENT2_STRICT, SafetensorsSpanDigests, file_digest_sha256hex, file_sha256hex, is_sha256hex
 from .streamed_identity_cache import (
     STREAMED_MODEL_IDENTITY_CACHE_SCHEMA, STREAMED_MODEL_IDENTITY_SCHEMA,
-    TENSOR_INDEX_ORIGIN,
-    _CLIENT_LOCAL_DEVICE_FILESYSTEMS, _FINGERPRINT_FIELDS, _MOUNTINFO, _REUSE_FINGERPRINT_FIELDS,
-    _local_checkpoint_shards, indexed_checkpoint_tensors, _mount_filesystem_type, _read_streamed_model_identity_cache,
+    TENSOR_INDEX_ORIGIN, _MOUNTINFO, _local_checkpoint_shards, indexed_checkpoint_tensors, _mount_filesystem_type, _read_streamed_model_identity_cache,
     _well_formed_fingerprint, device_number_is_client_local, stat_fingerprint,
     stat_fingerprint_reuse, stat_fingerprint_reusable, validate_streamed_model_identity,
 )
@@ -110,10 +107,7 @@ def _read_source_checkpoint_digest_cache(
             continue
         fingerprint = entry.get("fingerprint")
         digest = str(entry.get("sha256", "")).lower()
-        if (
-            not isinstance(fingerprint, dict)
-            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-        ):
+        if not isinstance(fingerprint, dict) or not is_sha256hex(digest):
             continue
         reusable[canonical_fingerprint_key(fingerprint)] = {
             "fingerprint": fingerprint,
@@ -758,8 +752,7 @@ def validate_source_model_binding(
                     or Path(row["name"]).is_absolute()
                     or ".." in Path(row["name"]).parts
                     or type(row.get("size")) is not int or row["size"] < 0
-                    or not isinstance(row.get("sha256"), str)
-                    or re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) is None):
+                    or not is_sha256hex(row.get("sha256"))):
                 raise ValueError(f"{where} checkpoint {field} row is malformed")
             names.add(row["name"])
     body = {key: checkpoint[key] for key in ("schema", "shards", "metadata")}
@@ -815,8 +808,7 @@ def _strict_streamed_digest_entries(cache_path, *, root, checkpoint_weight_map,
                     or shard['path'] != path
                     or type(shard['size']) is not int or shard['size'] <= 0
                     or shard['size'] != old['size']
-                    or not isinstance(shard['sha256'], str)
-                    or re.fullmatch(r'[0-9a-f]{64}', shard['sha256']) is None
+                    or not is_sha256hex(shard['sha256'])
                     or not stat_fingerprint_reusable(current, old)):
                 raise RuntimeError(f'current shard/stat correspondence differs: {path}')
             entries[canonical_fingerprint_key(old)] = {
@@ -1062,7 +1054,7 @@ def build_streamed_model_identity(
                     continue
                 if (isinstance(prior_shard, dict)
                         and prior_shard.get('size') == prior_fp.get('size')
-                        and re.fullmatch(r'[0-9a-f]{64}', str(prior_shard.get('sha256', '')).lower())):
+                        and is_sha256hex(str(prior_shard.get('sha256', '')).lower())):
                     reusable_sha[path_key] = str(prior_shard['sha256']).lower()
                     if reuse is None:
                         recorded_by_path[path_key] = prior_fp

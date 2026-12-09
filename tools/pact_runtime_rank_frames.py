@@ -44,6 +44,20 @@ def _rank_roles(plan, module, units, roles, blobs):
         yield local_roles
 
 
+def _embedding_rank_frames(degree, info, member, parent):
+    """Each rank reads the whole embedding frame and gathers the rows of its vocabulary partition."""
+    from tessera.vocab_geometry import embedding_partition
+    from prismaquant.pact_checkpoint_files import role_blob_evidence
+
+    field, read = role_blob_evidence(info)
+    require(read(member.blob) == info["roles"][0][field], "producer frame blob differs")
+    digest = bytes_sha256hex(parent)
+    for rank in range(degree):
+        _, start, stop = embedding_partition(member.rows, degree, rank)
+        yield dict(bytes=len(parent), sha256=digest, parent_sha256=digest,
+                   roles=[[member.name, stop - start, bytes_sha256hex(member.blob)]])
+
+
 def producer_role_rank_sizes(plan, module, unit, role, blob):
     """Capture the bytes of one wire role on each rank during Stage 1 encoding."""
     return [len(parts[0][2]) for parts in _rank_roles(plan, module, {role["tensor"]: unit}, [role], [blob])]
@@ -75,10 +89,15 @@ def producer_rank_frames(plan, modules, checkpoint):
             members = parse_fused(parent)
             require([(v.name, v.rows) for v in members] == [(r["role"], r["rows"]) for r in roles],
                     f"producer frame role differs at {key}")
-            for rank, local_roles in enumerate(_rank_roles(plan, module, units, roles, [v.blob for v in members])):
-                frame = pack_fused(local_roles)
-                by_rank[rank].setdefault(module,{})[key] = dict(bytes=len(frame), sha256=bytes_sha256hex(frame),
-                    parent_sha256=bytes_sha256hex(parent), roles=[[n,r,bytes_sha256hex(b)] for n,r,b in local_roles])
+            if info.get("structure") == "embedding_gather":
+                rows = _embedding_rank_frames(degree, info, *members, parent)
+            else:
+                rows = (dict(bytes=len(frame), sha256=bytes_sha256hex(frame), parent_sha256=bytes_sha256hex(parent),
+                             roles=[[n,r,bytes_sha256hex(b)] for n,r,b in local_roles])
+                        for local_roles in _rank_roles(plan, module, units, roles, [v.blob for v in members])
+                        for frame in [pack_fused(local_roles)])
+            for rank, row in enumerate(rows):
+                by_rank[rank].setdefault(module,{})[key] = row
     return by_rank
 
 

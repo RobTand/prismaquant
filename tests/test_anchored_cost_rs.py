@@ -1,4 +1,4 @@
-"""Rust anchored-cost engine (#5647); kernel tests need PQ_ANCHORED_COST_RS_LIB and its SHA-256."""
+"""Rust anchored-cost engine (#5647); the kernel tests run the engine that ``locate_engine`` finds."""
 from __future__ import annotations
 
 import math
@@ -15,7 +15,6 @@ from prismaquant import anchored_cost_rs as rs, rust_engines
 from prismaquant.anchored_shape import LogShapeObservation, fit_centered_log_shape
 from prismaquant.digests import bytes_sha256hex
 
-needs_lib = pytest.mark.skipif(not os.environ.get(rs.LIB_ENV), reason="no pq-anchored-cost-rs library")
 CASES = int(os.environ.get("PQ_ANCHORED_COST_PARITY_CASES", "4000"))
 EXTREMES = (5e-324, 1e-300, 1e300, 1.7976931348623157e308, 0.0, -0.0, -1.0, math.inf, math.nan)
 
@@ -29,19 +28,18 @@ def test_engine_selection_never_falls_back_silently(monkeypatch):
     monkeypatch.setattr(rust_engines, "_engines", {})
     monkeypatch.delenv(rs.LIB_ENV, raising=False)
     monkeypatch.delenv(rs.SHA_ENV, raising=False)
-    monkeypatch.setenv(rs.ENGINE_ENV, "python")
-    assert rs.engine() is None
-    for mode in (None, "auto", "rust"):
-        monkeypatch.setenv(rs.ENGINE_ENV, mode) if mode else monkeypatch.delenv(rs.ENGINE_ENV)
+    for mode in (None, "rust"):
+        monkeypatch.setenv(rs.ENGINE_ENV, mode) if mode else monkeypatch.delenv(rs.ENGINE_ENV, raising=False)
         with pytest.raises(rust_engines.RustEnvError, match=f"no pq-anchored-cost-rs engine: set {rs.LIB_ENV}"):
             rs.engine()
     monkeypatch.setenv(rs.ENGINE_ENV, "rust")
     monkeypatch.setenv(rs.LIB_ENV, "/nonexistent/libpq.so")
     with pytest.raises(RuntimeError, match=rs.SHA_ENV):
         rs.engine()
-    monkeypatch.setenv(rs.ENGINE_ENV, "fast")
-    with pytest.raises(RuntimeError, match=rs.ENGINE_ENV):
-        rs.engine()
+    for mode in ("fast", "auto", "python"):
+        monkeypatch.setenv(rs.ENGINE_ENV, mode)
+        with pytest.raises(RuntimeError, match=f"{rs.ENGINE_ENV} must be rust"):
+            rs.engine()
 
 
 @pytest.fixture
@@ -71,7 +69,6 @@ def _panel(rng: random.Random):
     return observations, features
 
 
-@needs_lib
 def test_fit_kernel_matches_python_bit_for_bit_and_refuses_together(lib):
     rng, accepted, before = random.Random(5647), 0, rs.calls["fit"]
     for _ in range(CASES):
@@ -99,7 +96,6 @@ def _floats(rng: random.Random, n: int) -> list[float]:
     return [rng.choice(EXTREMES) if rng.random() < 0.08 else 10.0 ** rng.uniform(-30, 30) for _ in range(n)]
 
 
-@needs_lib
 def test_dex_kernel_matches_the_reference_diagnostic(lib):
     rng, accepted, before = random.Random(5648), 0, rs.calls["dex"]
     for _ in range(CASES):
