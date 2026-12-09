@@ -5480,6 +5480,8 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     # The stage reads the checked tree on a host, and the mount of the launcher in a container.
     assert pact_campaign._cached_producer_tree({}) is None
     assert pact_campaign._cached_producer_tree({"cached_producer_commit": old}) == Path(cached_mount["source"])
+    with pytest.raises(ValueError, match="cached_producer_commit must be a full Git SHA"):
+        pact_campaign._cached_producer_tree({"cached_producer_commit": None})
     monkeypatch.setenv("PACT_IMAGE_DIGEST", "sha256:" + "0" * 64)
     assert pact_campaign._cached_producer_tree({}) is None
     for launcher, job in ((None, old), (old, None), (old, "2" * 40)):  # the job file names the launcher's commit, or none
@@ -5495,6 +5497,7 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
                             (cuda | dict(arms={"sample": {"cached_producer_commit": old}}), "overrides campaign identity"),
                             (cuda | {"cached_producer_commit": load_tessera_serving_runtime_pin().producer_commit}, "other than the pinned producer"),
                             (cached | {"stage": "stage4"}, "only supported for export-arm"),
+                            (cuda | {"cached_producer_commit": None}, "must be a full Git SHA"),
                             (request | dict(arms={"sample": {"device": "cuda"}}), "overrides campaign identity"),
                             (request | dict(measurement=request["measurement"] | {"device": "rocm"}), "cpu or cuda")):
         with pytest.raises(ValueError, match=reason):
@@ -5582,8 +5585,8 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
         assert binding["config_sha256"] == file_sha256hex(out / "checkpoint" / "config.json")
 
 
-def test_an_export_serves_on_the_image_of_its_export_arm_only():
-    from prismaquant.pact_campaign_io import require_export_image
+def test_an_export_serves_on_the_image_of_its_export_arm_only(tmp_path, put):
+    from prismaquant.pact_campaign_io import priced_serving_image, require_export_image
     from prismaquant.pact_campaign_offload import require_mtp_wire_image
 
     plan, head = {"environment": {"serving": {"image": QWEN4_IMAGE}}}, {"export_identity": {"runtime_image": QWEN4_IMAGE}}
@@ -5597,6 +5600,18 @@ def test_an_export_serves_on_the_image_of_its_export_arm_only():
             ({}, plan, {}, QWEN4_UPGRADE, False), (new, plan, {}, QWEN4_IMAGE, False)):
         with nullcontext() if served else pytest.raises(ValueError, match="export-arm used a different serving image"):
             require_export_image(binding, planned, image, manifest)
+    # Prices that name no image used the one qualified image of the Stage 2 digest. package resolves that image.
+    def priced(image, digest=QWEN4_IMAGE.split("@")[1]):
+        return dict(input_directory=str(tmp_path), inputs=dict(image=image, runtime_contract=contract,
+                                                               scope=put(f"scope-{digest[-4:]}", {"runtime_image_digest": digest})))
+    contract = write(tmp_path, "contract", installed_runtime_snapshot().raw)
+    assert priced_serving_image(priced(None)) == QWEN4_IMAGE and priced_serving_image(priced(QWEN4_UPGRADE, "x")) == QWEN4_UPGRADE
+    with pytest.raises(ValueError, match="does not identify one qualified Tessera image"):
+        priced_serving_image(priced(None, "sha256:" + "0" * 64))
+    require_export_image({"image": QWEN4_IMAGE}, {}, priced_serving_image(priced(None)), {})
+    for binding, image in (({"image": None}, QWEN4_IMAGE), (new, QWEN4_IMAGE), ({"image": None}, None), ({}, None)):
+        with pytest.raises(ValueError, match="export-arm used a different serving image"):
+            require_export_image(binding, {}, image, {})
     # wire-mtp stays on the plan image, so its receipt names that image in the two places.
     old, upgraded = ({"capture": {"image": GLM_IMAGE}, "serving": {"image": image}} for image in (QWEN4_IMAGE, QWEN4_UPGRADE))
     plan, spec = {"environment": old}, {"image": QWEN4_UPGRADE, "environment": upgraded}
@@ -5605,6 +5620,8 @@ def test_an_export_serves_on_the_image_of_its_export_arm_only():
     for wired in ({"image": QWEN4_UPGRADE, "environment": old}, {"image": QWEN4_IMAGE, "environment": upgraded}, {"environment": old}):
         with pytest.raises(ValueError, match="MTP wires and export-arm differ on environment"):
             require_mtp_wire_image(plan, spec, wired)
+    with pytest.raises(ValueError, match="MTP wires and export-arm differ on environment"):
+        require_mtp_wire_image({}, {}, {})  # no plan pin and no job image: an absent image is not an image
 
 
 def test_cached_producer_flags_need_one_source_seal(tmp_path):

@@ -370,8 +370,9 @@ def require_mtp_wire_image(plan, spec, wired):
     """``wire-mtp`` runs on the plan's serving image only, also when export-arm serves its audited upgrade (#6184)."""
     from .pact_campaign_io import at_plan_serving_image, plan_serving_image
 
+    image = plan_serving_image(plan) or spec.get("image")
     require(wired.get("environment") == at_plan_serving_image(plan, spec.get("environment"))
-            and wired.get("image") == (plan_serving_image(plan) or spec.get("image")),
+            and isinstance(image, str) and image and wired.get("image") == image,
             "MTP wires and export-arm differ on environment")
 
 

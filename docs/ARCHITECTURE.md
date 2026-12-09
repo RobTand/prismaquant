@@ -26020,6 +26020,8 @@ A campaign uses one serving image for its later stages. `export_binding.json` re
 An older binding records none, and the plan image then stands for it. The Tessera manifest of an export with an output
 head records the image in `export_identity.runtime_image`. Stage 2 and Stage 4 require each of these names to be their
 image, and `package` requires each to be the image of the prices. A null image in a binding is refused.
+Prices that name no image used the one qualified image of the Stage 2 digest, and `package` resolves that image
+from the contract that the prices pin.
 `join-stage2` refuses arms with different runtime records. Stage 4 uses the image of the prices, and selection reads it from them.
 `wire-mtp` runs on the plan image only. `export-arm` requires the MTP wire receipt to name the plan image in `inputs.image`,
 and an environment that is its own with the plan's serving image.

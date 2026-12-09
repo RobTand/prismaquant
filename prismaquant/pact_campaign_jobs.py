@@ -298,8 +298,8 @@ def jobs(spec, base, output, published):
         image = spec["image"]
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
     built_mount = None
-    cached_producer = spec.get("cached_producer_commit")
-    require(cached_producer is None or stage == "export-arm", "cached_producer_commit is only supported for export-arm")
+    cached_producer = spec.get("cached_producer_commit")  # a declared commit is a full Git SHA, never null
+    require("cached_producer_commit" not in spec or stage == "export-arm", "cached_producer_commit is only supported for export-arm")
     built_extensions = spec.get("built_extensions")
     env_built = pins["serving"].get("built_extensions") if environment is not None and serving else None
     if built_extensions is not None and env_built is not None:
@@ -310,7 +310,7 @@ def jobs(spec, base, output, published):
         require(isinstance(built_extensions, dict) and set(built_extensions) == {"path", "build_json_sha256"},
                 "built_extensions must declare path and build_json_sha256 only")
     # The Tessera that wrote the cached units verifies them, and the pinned Tessera exports them (#6184).
-    cached_mount = None if cached_producer is None else pact_cached_producer_mount(cached_producer, tessera_pin.producer_commit)
+    cached_mount = ("cached_producer_commit" in spec or None) and pact_cached_producer_mount(cached_producer, tessera_pin.producer_commit)
     if serving:
         cells = require_plan_serving_image(plan, image, contract=contract)
         cell_commit, cell_source = serving_cell_code(cells)

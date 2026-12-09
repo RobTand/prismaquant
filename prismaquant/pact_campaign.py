@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -328,6 +329,8 @@ def _cached_producer_tree(spec):
     from .pact_campaign_io import container_stage
 
     commit = spec.get("cached_producer_commit")
+    require("cached_producer_commit" not in spec or isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit),
+            "cached_producer_commit must be a full Git SHA")
     if container_stage():  # the launcher checked its commit and its mount; the job file must name that commit or none
         require(os.environ.get(CACHED_PRODUCER_ENV) == commit, "cached producer commit differs from the launcher")
         return None if commit is None else TESSERA_CACHED_PRODUCER_TARGET

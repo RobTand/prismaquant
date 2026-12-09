@@ -556,8 +556,20 @@ def require_export_image(binding, plan, image, manifest):
     """
     pinned, recorded = plan_serving_image(plan), manifest.get("export_identity", {}).get("runtime_image")
     names = [binding["image"]] if "image" in binding else [] if pinned is None else [pinned]
-    require(all(name == image for name in names + ([] if recorded is None else [recorded])),
+    require(isinstance(image, str) and image and all(name == image for name in names + ([] if recorded is None else [recorded])),
             "export-arm used a different serving image")
+
+
+def priced_serving_image(priced):
+    """The serving image of the prices. Prices that name none used the one qualified image of the Stage 2 digest."""
+    inputs, root = priced["inputs"], Path(priced["input_directory"])
+    if inputs.get("image") is not None:
+        return inputs["image"]
+    digest = read_pin(root, inputs["scope"])["runtime_image_digest"]
+    cells = evidence_admitted_cells(campaign_json(pinned_bytes(root, inputs["runtime_contract"])))
+    images = {cell["runtime"]["image"] for cell in cells if cell["runtime"]["image"].endswith("@" + digest)}
+    require(len(images) == 1, "measured image does not identify one qualified Tessera image")
+    return images.pop()
 
 
 def at_plan_serving_image(plan, environment):
