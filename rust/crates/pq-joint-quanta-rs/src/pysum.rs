@@ -43,4 +43,29 @@ mod tests {
         assert_eq!(py_sum([1e100, 1.0, -1e100]), Some(1.0));
         assert_eq!(py_sum([f64::MAX, f64::MAX]), None);
     }
+
+    /// CPython adds the first term to int 0, so each zero sum is `+0.0`.
+    #[test]
+    fn py_sum_zero_is_positive() {
+        let zeros: [&[f64]; 7] = [
+            &[],
+            &[-0.0],
+            &[-0.0, -0.0],
+            &[0.0, -0.0],
+            &[-0.0, 0.0],
+            &[1.0, -1.0],
+            &[-0.0, 1.0, -1.0],
+        ];
+        for xs in zeros {
+            let sum = py_sum(xs.iter().copied());
+            assert!(
+                sum.is_some_and(|s| s == 0.0 && s.is_sign_positive()),
+                "{xs:?} -> {sum:?}"
+            );
+        }
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(py_sum([x]), None);
+            assert_eq!(py_sum([-0.0, x]), None);
+        }
+    }
 }
