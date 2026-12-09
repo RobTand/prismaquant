@@ -2737,15 +2737,14 @@ of `tessera_campaign_table`: the SHA-256 counter-mode draw of `draw_stack_sample
 standard library and `digests` (itself stdlib-only), so the import graph gains no
 cycle. The engine is off by default. `PQ_JOINT_QUANTA_RS` names the library by an
 absolute, normalized path and `PQ_JOINT_QUANTA_RS_SHA256` pins its bytes; they are set
-together. `PQ_JOINT_QUANTA_RS_MODE` is `python`, `auto` (the default once the library
-is configured) or `rust`.
+together. `PQ_JOINT_QUANTA_RS_MODE` is `auto` (the default) or `rust`; the `python`
+mode was removed in #6074.
 
 The configuration contract has two halves. Syntax is checked in every mode, before any
 input is looked at (including before a census or an empty draw returns): an unknown
 mode, one variable without the other, a relative, empty, padded, NUL-holding or
 unnormalized path (`//`, `.`, `..`, a trailing `/`) and a malformed pin raise. In
-`python` mode nothing more happens: the file is never opened, so `python` works with
-no library built. In `auto` and `rust` the first call that names a `(path, pin)` pair
+both modes the first call that names a `(path, pin)` pair
 loads the library under a lock: the path is walked through directory descriptors opened
 with `O_DIRECTORY|O_NOFOLLOW`, the leaf must be a regular file, its bytes are hashed
 once against the pin, written into a sealed `memfd` and loaded from
@@ -24761,7 +24760,7 @@ centered log-shape fit (with `rank_and_solve`) and the weight-MSE residual diagn
 `math.fsum` and calls the C library's `log10`, so every result matches the Python reference bit for bit.
 Receipts, hashing, plugin calls, validation and pricing stay in Python. Set `PQ_ANCHORED_COST_RS_LIB` (an explicit
 path to a regular file, never a link) and its `PQ_ANCHORED_COST_RS_SHA256` to select Rust
-(`PQ_ANCHORED_COST_ENGINE` is `rust` by default, `auto` is its old spelling, and `python` selects the reference). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. The loader hashes the bytes it read and `dlopen`s a private `0o700` copy of exactly those bytes under `TMPDIR`.
+(`PQ_ANCHORED_COST_ENGINE`, when set, must be `rust`; #6074 removed `python` and the old spelling `auto`). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. The loader hashes the bytes it read and `dlopen`s a private `0o700` copy of exactly those bytes under `TMPDIR`.
 The kernel reads raw buffers, so only exact built-in inputs reach it: `CandidateSpec` itself (not a subclass), `str`
 labels that are not blank, and plain `float` values. A validated spec already holds `float` features (an `int` is
 normalized to `float` first), and observation values go through `float()` before the check, so plain `int` inputs
@@ -25412,8 +25411,8 @@ Source: `rust/crates/pq-allocator-core-rs`, `prismaquant/allocator_core_rs.py` a
 sweep, argmax and backtrack, with the `-1e30` sentinel arithmetic of the numpy reference. Python
 keeps `round`, `sum`, the int division, `_charged_bins` and the dict order, and hands the kernel
 integers and doubles. Set `PQ_ALLOCATOR_CORE_RS_LIB` (an absolute path to a regular file) and its
-`PQ_ALLOCATOR_CORE_RS_SHA256` to select Rust (`PQ_ALLOCATOR_CORE_ENGINE` is `auto`, `python` or
-`rust`; `rust` is the default and `auto` its old spelling). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. The configuration is checked on every call, in every mode, before
+`PQ_ALLOCATOR_CORE_RS_SHA256` to select Rust (`PQ_ALLOCATOR_CORE_ENGINE`, when set, must be
+`rust`; #6074 removed `python` and the old spelling `auto`). Since 2026-12-08 (#5975) the engine is mandatory: when its variables are unset, `rust_engines.locate_engine` finds this checkout's build or the published fleet build, and a missing engine refuses. The configuration is checked on every call, before
 any input is read; the path must be normalized and absolute. The bridge opens the file one path
 component at a time with `O_NOFOLLOW` (`O_NONBLOCK` on the file), hashes the bytes once, and loads
 them from a sealed memfd under a lock. The bridge declines a gain whose type is not exactly `float`.
