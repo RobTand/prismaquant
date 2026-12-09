@@ -320,8 +320,8 @@ def _stage_unit(pair):
         copyfile(path, target)
 
 
-def _each(fn, items):
-    """Run each NFS metadata call on the IO pool. Raise the first failure in item order after all calls end."""
+def each_on_io_pool(fn, items):
+    """Run ``fn`` on each item on the IO pool. Raise the first failure in item order after all calls end."""
     from .io_engine import ENGINE
     futures = [ENGINE.submit(fn, item) for item in items]
     wait(futures)
@@ -475,7 +475,7 @@ def export_arm(spec, base, output):
                         require(identity["unit"] not in units, "repeated producer unit")
                         units[identity["unit"]] = dict(file=target, blob_sha256=row["blob_sha256"],
                                                        blob_bytes=row["blob_bytes"], identity=identity)
-        _each(_stage_unit, staged)
+        each_on_io_pool(_stage_unit, staged)
         hessian_arg = (_write_hessian_collection(directory, [(hessian.path, hessian.sha256),
                                                              (mtp_hessian.path, mtp_hessian.sha256)])
                        if mtp_hessian is not None else hessian.path)
@@ -498,7 +498,7 @@ def export_arm(spec, base, output):
             from tessera.serving_parts import merge_serving_parts
 
             merge_serving_parts([destination], checkpoint, source, move=True, source_digest_cache=source_cache)
-        _each(os.unlink, (target for _, target in staged))  # rmtree removes the rest, and all of it after a failure
+        each_on_io_pool(os.unlink, (target for _, target in staged))  # rmtree removes the rest, and all of it after a failure
     config = campaign_json((checkpoint / "config.json").read_bytes())
     quantization = config.pop("quantization_config")
     require(codec.encoded(config) == codec.encoded(source_config),

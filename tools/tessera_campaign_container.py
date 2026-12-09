@@ -28,6 +28,7 @@ _spec_contract = runpy.run_path(str(
     Path(__file__).resolve().parents[1] / "prismaquant/campaign_container_spec.py"))
 SAFE_PATH_ENV = _spec_contract["SAFE_PATH_ENV"]
 CHECKOUT_COMMIT_ENV = _spec_contract["CHECKOUT_COMMIT_ENV"]
+canonical_absolute = _spec_contract["canonical_absolute"]
 BOUNDED_CAPTURE_ENV = _spec_contract["BOUNDED_CAPTURE_ENV"]
 GPU_RUNTIME_FLAGS = _spec_contract["GPU_RUNTIME_FLAGS"]
 DEFAULT_GPU_RUNTIME = _spec_contract["DEFAULT_GPU_RUNTIME"]
@@ -123,20 +124,6 @@ def staged_input_environment(spec: dict, environ) -> "tuple[dict, list[dict]]":
     return env, []
 
 
-def _canonical_absolute(value: object) -> "str | None":
-    """The value when it is a canonical absolute POSIX path, else ``None``.
-
-    Same spelling rule as container mount sources and targets: absolute,
-    normalized, no parent references, no NUL byte.
-    """
-
-    if (not isinstance(value, str) or not value.startswith("/")
-            or "\x00" in value or ".." in PurePosixPath(value).parts
-            or str(PurePosixPath(value)) != value):
-        return None
-    return value
-
-
 COTANGENT_SCRATCH_ENV = ("PRISMAQUANT_STAGE_B_COTANGENT_ROOT",
                          "PRISMAQUANT_STAGE_B_COTANGENT_MAX_BYTES")
 
@@ -185,12 +172,12 @@ def container_cache_scratch_environment(spec: dict, environ) -> dict:
     if (not isinstance(maximum, str) or re.fullmatch(r"[0-9]+", maximum) is None
             or int(maximum) <= 0):
         raise RuntimeError("container cache needs a sealed positive byte ceiling")
-    root = _canonical_absolute(environ.get(names[0]))
+    root = canonical_absolute(environ.get(names[0]))
     if root is not None:
         cache = PurePosixPath(root)
         for other_names, _ in LOCAL_SCRATCH_KINDS:
             other = environ.get(other_names[0])
-            if other_names == names or _canonical_absolute(other) is None:
+            if other_names == names or canonical_absolute(other) is None:
                 continue
             path = PurePosixPath(other)
             if cache == path or cache in path.parents or path in cache.parents:
@@ -308,7 +295,7 @@ def container_cache_environment(spec: dict, scratch: dict) -> "tuple[dict, list[
         defaults = {}
         for name, subdir in CONTAINER_CACHE_ENV:
             if name == "PRISMAQUANT_TMPDIR":
-                value = _canonical_absolute(declared.get(name))
+                value = canonical_absolute(declared.get(name))
                 if value is None:
                     raise RuntimeError("TMPDIR needs an explicit separate charged workspace")
                 workspaces = [PurePosixPath(scratch[names[0]])
@@ -322,7 +309,7 @@ def container_cache_environment(spec: dict, scratch: dict) -> "tuple[dict, list[
                                    for root in workspaces)):
                     raise RuntimeError("TMPDIR needs an explicit separate charged workspace")
             else:
-                value = _canonical_absolute(declared.get(name, str(cache / subdir)))
+                value = canonical_absolute(declared.get(name, str(cache / subdir)))
                 if value is None:
                     raise RuntimeError(f"{name} must stay within the charged cache root")
                 path = PurePosixPath(value)
@@ -348,7 +335,7 @@ def _bounded_local_environment(spec, environ, names, label):
     if not any(environ.get(name) or declared.get(name) for name in names):
         return {}
     root, maximum = (environ.get(name) for name in names)
-    if _canonical_absolute(root) is None or root in ("/", "/mnt/shared"):
+    if canonical_absolute(root) is None or root in ("/", "/mnt/shared"):
         raise RuntimeError(f"{label} needs a sealed canonical absolute root")
     if not isinstance(maximum, str) or not maximum.isdecimal() or int(maximum) <= 0:
         raise RuntimeError(f"{label} needs a sealed positive byte ceiling")
