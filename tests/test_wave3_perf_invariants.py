@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from prismaquant import io_engine
 from prismaquant import pact_campaign_offload as offload
 from tools.pact_runtime_live import LiveProbe
 
@@ -82,7 +83,17 @@ def test_isolate_names_the_first_operator_in_order_that_differs(change, first):
         isolating(outputs)
 
 
-def test_staging_runs_on_the_pool_and_raises_the_first_failure_in_item_order():
+@pytest.fixture
+def engine(monkeypatch):
+    engine = io_engine.IOEngine()
+    engine.width = 4
+    monkeypatch.setattr(io_engine, "ENGINE", engine)
+    yield engine
+    if engine._pool is not None:
+        engine._pool.shutdown()
+
+
+def test_staging_runs_on_the_pool_and_raises_the_first_failure_in_item_order(engine):
     meet = threading.Barrier(2, timeout=60)
     late, done = threading.Event(), []
     def call(item):
@@ -101,7 +112,7 @@ def test_staging_runs_on_the_pool_and_raises_the_first_failure_in_item_order():
     assert sorted(done) == ["x", "y", "z"]  # Every call ends before the first failure is raised.
 
 
-def test_stage_unit_links_copies_across_devices_and_refuses_other_errors(tmp_path, monkeypatch):
+def test_stage_unit_links_copies_across_devices_and_refuses_other_errors(tmp_path, engine, monkeypatch):
     wires = [tmp_path / f"wire-{i}" for i in range(3)]
     for i, wire in enumerate(wires):
         wire.write_bytes(bytes([i]) * 4)

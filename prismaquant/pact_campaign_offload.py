@@ -1,6 +1,6 @@
 """Compose regular-file checkpoint views for a body export and shared BF16 shards."""
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait
 from pathlib import Path
 import os
 import stat
@@ -321,11 +321,10 @@ def _stage_unit(pair):
 
 
 def _each(fn, items):
-    """Run NFS metadata calls 16 at a time: they wait on the server, not on a core.
-
-    Raise the first failure in item order after all calls end."""
-    with ThreadPoolExecutor(16) as pool:
-        futures = [pool.submit(fn, item) for item in items]
+    """Run each NFS metadata call on the IO pool. Raise the first failure in item order after all calls end."""
+    from .io_engine import ENGINE
+    futures = [ENGINE.submit(fn, item) for item in items]
+    wait(futures)
     [future.result() for future in futures]
 
 
