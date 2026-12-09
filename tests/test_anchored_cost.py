@@ -863,6 +863,12 @@ def test_rank_detection_is_invariant_to_plugin_feature_units():
 
 
 needs_rust_lib = pytest.mark.skipif(not os.environ.get(rs.LIB_ENV), reason="no pq-anchored-cost-rs library")
+_RUST_ENGINE = rs.engine
+
+
+def _use(monkeypatch, engine):
+    """Select the Python reference (``python``) or the configured Rust engine."""
+    monkeypatch.setattr(rs, "engine", (lambda: None) if engine == "python" else _RUST_ENGINE)
 
 
 @pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_rust_lib)])
@@ -870,10 +876,10 @@ def test_public_api_agrees_across_engines(monkeypatch, engine):
     units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
     requests = plan_anchor_requests(units, plugin)
     anchors = anchors_from_results(requests, _render_receipts(requests, plugin))
-    monkeypatch.setenv(rs.ENGINE_ENV, "python")
+    _use(monkeypatch, "python")
     expected = (_fits(units, plugin), price_anchored_candidates(units, plugin, anchors, _fits(units, plugin)))
     before = dict(rs.calls)
-    monkeypatch.setenv(rs.ENGINE_ENV, engine)
+    _use(monkeypatch, engine)
     fits = _fits(units, plugin)
     assert (fits, price_anchored_candidates(units, plugin, anchors, fits)) == expected
     assert (rs.calls != before) == (engine == "rust")
@@ -882,7 +888,7 @@ def test_public_api_agrees_across_engines(monkeypatch, engine):
 
 @pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_rust_lib)])
 def test_blank_unit_label_refuses_before_a_later_bad_cell(monkeypatch, engine):
-    monkeypatch.setenv(rs.ENGINE_ENV, engine)
+    _use(monkeypatch, engine)
     units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
     rows = list(_observations(units, "direction_alpha", plugin))
     segment = rows[0].segment
@@ -904,7 +910,7 @@ class _Float(float):
 
 
 def _fit_outcome(monkeypatch, engine, features, names, zero_last=False):
-    monkeypatch.setenv(rs.ENGINE_ENV, engine)
+    _use(monkeypatch, engine)
     plugin, segment = _SyntheticPlugin(), _segment(_EQUIVALENCE_A)
     candidates = tuple(
         _Loose(name, 1.0 + i, 100, _FAMILY, _EQUIVALENCE_A, row, float(i))
