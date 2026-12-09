@@ -26147,7 +26147,8 @@ Each Stage 2 fit arm must pin its `manifest` (copied under `routed_fit/manifest/
 whose digest equals the census `checkpoint_manifest_sha256` and, for a census naming
 a Stage 2 arm, that arm's manifest; its placement layout is `uniform` or `blocked`, a
 named `execution_order` digest is a SHA-256 (required when `blocked`), and it equals the
-measurement's `execution_order_sha256` (#6014).
+measurement's `execution_order_sha256`; every rank of a TP fit arm shares one measurement,
+placement, order, arm and manifest before the per-repetition rank maximum pools them (#6014).
 
 **PACT checkpoint catalog (#5869).** Run
 `python -m prismaquant.pact_campaign package SPEC OUT` after the Stage 3 reports.

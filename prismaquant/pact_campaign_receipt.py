@@ -157,7 +157,7 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
     require(isinstance(module, str) and module in op.modules and isinstance(trials_pins, list) and isinstance(census_pins, list)
             and len(trials_pins) == len(census_pins) == degree,
             "routed fit arm measurement requires one trial and census pin per TP rank for an operator module")
-    rank_series, arm_profiles, pin_refs = [], None, []
+    rank_series, arm_profiles, pin_refs, arm_run = [], None, [], None
     expected_phase = scope.phases[phase]
     for r, (t_pin, c_pin) in enumerate(zip(trials_pins, census_pins, strict=True)):
         census_doc = read_pin(base, c_pin)
@@ -190,6 +190,10 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
                 and isinstance(arm_name, str) and arm_name
                 and (expected_manifests or {}).get(arm_name, manifest_sha) == manifest_sha,
                 "routed fit census execution order or Stage 2 arm manifest differs")
+        # Every rank's file must come from the one run the max below pools (as Stage 2's arm loop requires).
+        run = (meas, layout, order, arm_name, manifest_sha)
+        require(arm_run in (None, run), "routed fit ranks come from different runs (measurement, placement, arm or manifest)")
+        arm_run = run
         ph = meas.get("phases", {}).get(phase)
         require(isinstance(ph, dict) and isinstance(ph.get("windows"), list) and ph["windows"]
                 and type(ph.get("context_length")) is int and ph["context_length"] > 0
