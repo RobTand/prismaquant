@@ -26275,7 +26275,16 @@ at pricing and packaging), `export_plan` emits the nested
 `model.language_model.embed_tokens.weight` (`embedding_gather`) and `mtp.layers.0.*`
 serving-plan entries, and the packager writes `embed-tokens-<format>.safetensors`
 (in `base`) and `mtp-frame-<NNN>.safetensors` (in `mtp`, gated per edition on
-`tier_admits`). When the pinned Tessera runtime supports Qwen4ExpMTP target
+`tier_admits`). For campaigns with `mtp_plan`, `capture-mtp-hessians` captures a
+disjoint canonical child `hessian_capture.references.json` over the planned
+`mtp.layers.*` dense and packed expert modules on teacher-forced shifted pairs
+`(body_hidden[:, :-1], embed_tokens(input_ids[:, 1:]))`, `wire-mtp` encodes those
+fixed MTP modules (resolving `Qwen4ExpMTP` dense partitions via Tessera's
+`construction_owner`, stripping the unfused `qkv_proj` indexer tail), and
+`export-arm` unites the pinned body and MTP Hessian references into a
+`tessera.hessian_capture.collection.v1` (`.collection.references.json`) and adds
+the MTP cached wires into `--cached-units` alongside the body catalog without
+re-encoding body layers. When the pinned Tessera runtime supports Qwen4ExpMTP target
 vocabulary sharing (Tessera `#2753`) on untied Qwen4 checkpoints with
 `mtp_use_dedicated_embeddings: false`, `pact_checkpoint_catalog.mtp_head_error`
 admits Tessera `lm_head` and `embed_tokens` wires on `-mtp` tiers, sets
