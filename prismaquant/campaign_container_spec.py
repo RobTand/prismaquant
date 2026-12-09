@@ -25,6 +25,9 @@ PACT_CONTAINER_STAGES = PACT_CAPTURE_STAGES | PACT_PRODUCER_STAGES | PACT_SERVIN
 PACT_MODULE = "prismaquant.pact_campaign"
 TESSERA_PINS_ROOT = Path("/mnt/shared/tessera-pins")
 TESSERA_PRODUCER_TARGET = Path("/tessera-producer")
+TESSERA_CACHED_PRODUCER_TARGET = Path("/tessera-cached-producer")
+#: The launcher's checked ``cached_producer_commit``. A container export-arm job compares its job file with it.
+CACHED_PRODUCER_ENV = "PACT_CACHED_PRODUCER_COMMIT"
 TESSERA_CONTRACT_TARGET = Path("/run/prismaquant/tessera_runtime_contract.json")
 TESSERA_IMAGE_COMMIT = Path("/opt/tessera/commit")
 PACT_KERNEL_CACHE_TARGET = Path("/run/prismaquant/kernel-cache")
@@ -39,7 +42,7 @@ TESSERA_BUILT_SHA256_ENV = "PRISMAQUANT_TESSERA_BUILT_SHA256"
 NATIVE_LIBRARY_RECORD_ENV = "NATIVE_LIBRARY_RECORD_DIR"
 NATIVE_LIBRARY_RECORD_SUBDIR = "native-records"
 PACT_PROTECTED_TARGETS = (
-    TESSERA_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, PACT_KERNEL_CACHE_TARGET,
+    TESSERA_PRODUCER_TARGET, TESSERA_CACHED_PRODUCER_TARGET, TESSERA_CONTRACT_TARGET, PACT_KERNEL_CACHE_TARGET,
     TESSERA_LOAD_BUILT_TARGET,
     Path("/usr"), Path("/opt"), Path("/workspace"),
 )
@@ -66,6 +69,24 @@ def pact_tessera_mount(stage, producer_commit, contract_sha256):
     source, target = ((src, TESSERA_PRODUCER_TARGET) if stage in PACT_PRODUCER_STAGES
                       else (contract, TESSERA_CONTRACT_TARGET))
     return dict(source=str(source), target=str(target), readonly=True)
+
+
+def pact_cached_producer_mount(commit, producer_commit):
+    """The provisioned tree of the Tessera that wrote a campaign's cached units, for export-arm to verify them."""
+    if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit) or commit == producer_commit:
+        raise ValueError("the cached producer commit must be a full Git SHA other than the pinned producer")
+    src = TESSERA_PINS_ROOT / commit / "src"
+    tree = runpy.run_path(str(Path(__file__).with_name("tessera_producer_tree.py")))
+    if (src.resolve(strict=True) != src or not src.is_dir()
+            or not tree["source_manifest_holds"](src.parent, commit, strict=True)):
+        raise ValueError("the cached producer tree differs from its provisioned manifest")
+    return dict(source=str(src), target=str(TESSERA_CACHED_PRODUCER_TARGET), readonly=True)
+
+
+def pinned_cached_producer_mount(checkout, commit):
+    """The checked cached producer mount, for a commit other than the producer of the checkout's tracked pin."""
+    pin = json.loads((Path(checkout) / "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json").read_bytes())
+    return pact_cached_producer_mount(commit, pin.get("producer_commit", pin.get("commit")))
 
 
 #: Stage 1 plane tiers the jobs request declares (``hardware_tiers.scratch_tiers``).
@@ -299,7 +320,7 @@ def stage_verified_built_extensions(
     return dest
 
 
-def pact_container_environment(stage, image, scratch_tiers=None, *, built_extensions=False):
+def pact_container_environment(stage, image, scratch_tiers=None, *, built_extensions=False, cached_producer=None):
     """``scratch_tiers`` is the planner's encoded tier list, passed through unchanged."""
     path = "/workspace"
     if stage in PACT_PRODUCER_STAGES:
@@ -313,6 +334,8 @@ def pact_container_environment(stage, image, scratch_tiers=None, *, built_extens
         if stage not in PACT_SERVING_STAGES:
             raise ValueError("TESSERA_LOAD_BUILT is only supported for serving stages (stage2, stage4)")
         env[TESSERA_LOAD_BUILT_ENV] = str(TESSERA_LOAD_BUILT_TARGET)
+    if cached_producer is not None:
+        env[CACHED_PRODUCER_ENV] = cached_producer
     if scratch_tiers is not None:
         env[SCRATCH_TIERS_ENV] = scratch_tiers
     return env
@@ -391,6 +414,13 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
         expected = pinned_tessera_mount(checkout, stage)
         if expected not in spec["container"].get("mounts", []) or mounts.count(expected) != 1:
             raise RuntimeError("missing read-only pinned Tessera mount")
+    expected_cached = None
+    if "tessera_cached_producer" in spec:
+        if stage != "export-arm":
+            raise RuntimeError("tessera_cached_producer is only supported for export-arm")
+        expected_cached = pinned_cached_producer_mount(checkout, spec["tessera_cached_producer"])
+        if expected_cached not in spec["container"].get("mounts", []) or mounts.count(expected_cached) != 1:
+            raise RuntimeError("missing read-only cached Tessera producer mount")
     built = spec.get("tessera_built")
     expected_built = None
     bank_roots = []
@@ -410,7 +440,8 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
         if staged_built_dir is not None:
             bank_roots.append(Path(staged_built_dir).resolve(strict=True))
     tiers = (spec.get("env") or {}).get(SCRATCH_TIERS_ENV)
-    if spec.get("env") != pact_container_environment(stage, image, tiers, built_extensions=expected_built is not None):
+    if spec.get("env") != pact_container_environment(stage, image, tiers, built_extensions=expected_built is not None,
+                                                     cached_producer=spec.get("tessera_cached_producer")):
         raise RuntimeError("PACT container environment or PYTHONPATH differs from the stage")
     for tier in json.loads(tiers or "[]"):
         path = Path(tier["path"])
@@ -430,7 +461,7 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
             raise RuntimeError("missing read-only pinned Tessera built extension bank mount")
     require_unwritable_rust_engines(mounts, checkout)
     for mount in mounts:
-        if mount == expected or mount == expected_built:
+        if mount in (expected, expected_built, expected_cached):
             continue
         target = Path(mount["target"])
         source = Path(mount["source"]).resolve()

@@ -269,7 +269,7 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
         receipt["evidence"]["manifest/measured"] = put("measured-producer.json", _json(root / "arm-0" / MANIFEST))
     receipt["resident_inventory"] = [dict(row, evidence="resident_tensors") for row in records]
     shared = dict(scope=put("scope.json", scope), receipt=put("receipt.json", receipt),
-                  sensitivity=[put("b2.json", {"per_unit": b2})], plan_inputs=plan, topology=topology,
+                  sensitivity=[put("b2.json", {"per_unit": b2})], plan_inputs=plan, topology=topology, image=QWEN4_IMAGE,
                   catalog=put("wires.json", dict(catalog=wires, source_files=source, plan_inputs=plan)))
     editions, baseline = {}, None
     case = dict(workload=dict(unit="step", denominator=1, phases=[[1, 1]], decode_only=True),
@@ -912,6 +912,7 @@ def test_indexed_mtp_source_needs_every_mtp_shard(tmp_path, damage):
     ("source-config", "export changed the source configuration"),
     ("ignored-target", "both declared and ignored"),
     ("unfinished-part", "unfinished export_partition"),
+    ("export-image", "export-arm used a different serving image"),
 ])
 def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
     spec = _make_campaign(tmp_path, monkeypatch, missing_scale=case == "no-scale", passthrough=case == "mtp-flagship")
@@ -986,6 +987,9 @@ def test_package_refuses_bad_inputs(tmp_path, monkeypatch, capsys, case, error):
                     config["quantization_config"]["ignore"] = [HEAD]
                 binding["config_sha256"] = _replace(root, CONFIG, config)["sha256"]
             arm["binding"] = _replace(tmp_path, ref, binding)
+    elif case == "export-image":  # #6184: one export was made for another serving image than the prices
+        ref = spec["exports"][0]["binding"]["path"]
+        spec["exports"][0]["binding"] = _replace(tmp_path, ref, _json(tmp_path / ref) | {"image": "other.example/image@sha256:" + "0" * 64})
     with pytest.raises(SystemExit, match="2"):
         _package(tmp_path, spec)
     assert error in capsys.readouterr().err
