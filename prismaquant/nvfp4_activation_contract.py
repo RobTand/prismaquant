@@ -20,7 +20,7 @@ claims no versioned fused contract.
 from __future__ import annotations
 
 from sys import modules as _modules
-from .digests import is_sha256hex
+from .digests import IncrementalSha256, is_sha256hex
 from .format_grids import FP4_E2M1_MAX, FP8_E4M3_MAX, _E2M1_POSITIVE, _e2m1_positive_table
 from .native_render_policies import (
     FULL_E4M3_INPUT_GLOBAL_SCALE_POLICY, LEGACY_INPUT_GLOBAL_SCALE_POLICY,
@@ -33,7 +33,6 @@ from .name_projection import fused_dense_group, fused_sibling_group_key
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-import hashlib
 import math
 import os
 from pathlib import Path
@@ -1040,7 +1039,7 @@ def stage_values_sha256(
             f"unknown NVFP4 calibration source {calibration_source!r}; "
             f"expected one of {sorted(NVFP4_CALIBRATION_SOURCES)}"
         )
-    digest = hashlib.sha256()
+    digest = IncrementalSha256()
     for field in (
         NVFP4_ROUTED_MOE_STAGE_SCHEMA,
         canonical_policy,
@@ -1062,7 +1061,7 @@ def routed_moe_stages_sha256(
 ) -> str:
     """Digest the whole stage section from its per-stage digests."""
 
-    digest = hashlib.sha256()
+    digest = IncrementalSha256()
     encoded = NVFP4_ROUTED_MOE_STAGE_SCHEMA.encode("utf-8")
     digest.update(struct.pack("<I", len(encoded)))
     digest.update(encoded)
@@ -1249,7 +1248,7 @@ def target_values_sha256(
     """
 
     canonical_policy = resolve_input_global_scale_policy(policy)
-    digest = hashlib.sha256()
+    digest = IncrementalSha256()
     for field in (NVFP4_ACTIVATION_CONTRACT_SCHEMA, canonical_policy):
         encoded = field.encode("utf-8")
         digest.update(struct.pack("<I", len(encoded)))

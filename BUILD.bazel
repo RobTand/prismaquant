@@ -12444,6 +12444,7 @@ pq_py_library(
         ":prismaquant/calibration_data",
         ":prismaquant/cluster_campaign",
         ":prismaquant/cost_currency",
+        ":prismaquant/digests",
         ":prismaquant/format_registry",
         ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_catalog_extension",
@@ -16697,6 +16698,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/layer_streaming",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
@@ -17773,6 +17775,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/joint_aura",
         ":prismaquant/production_weight_cache",
         ":prismaquant/source_load_contract",
