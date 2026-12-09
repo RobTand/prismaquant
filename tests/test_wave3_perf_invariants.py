@@ -106,9 +106,9 @@ def test_staging_runs_on_the_pool_and_raises_the_first_failure_in_item_order(eng
             late.set()
             raise OSError(errno.EIO, "second")
         done.append(item)
-    offload._each(call, ["x", "y"])
+    offload.each_on_io_pool(call, ["x", "y"])
     with pytest.raises(OSError, match="first"):
-        offload._each(call, ["first", "second", "z"])
+        offload.each_on_io_pool(call, ["first", "second", "z"])
     assert sorted(done) == ["x", "y", "z"]  # Every call ends before the first failure is raised.
 
 
@@ -117,16 +117,16 @@ def test_stage_unit_links_copies_across_devices_and_refuses_other_errors(tmp_pat
     for i, wire in enumerate(wires):
         wire.write_bytes(bytes([i]) * 4)
     staged = [(wire, tmp_path / f"unit-{i}.tessera") for i, wire in enumerate(wires)]
-    offload._each(offload._stage_unit, staged)
+    offload.each_on_io_pool(offload._stage_unit, staged)
     assert all(target.samefile(wire) for wire, target in staged)
-    offload._each(os.unlink, [target for _, target in staged])
+    offload.each_on_io_pool(os.unlink, [target for _, target in staged])
     assert not any(target.exists() for _, target in staged) and all(wire.exists() for wire in wires)
     for code, copied in ((errno.EXDEV, True), (errno.EPERM, False)):
         def refuse(*_, code=code):
             raise OSError(code, os.strerror(code))
         monkeypatch.setattr(os, "link", refuse)
         if copied:
-            offload._each(offload._stage_unit, staged)
+            offload.each_on_io_pool(offload._stage_unit, staged)
             assert all(t.read_bytes() == w.read_bytes() and not t.samefile(w) for w, t in staged)
         else:
             with pytest.raises(PermissionError):

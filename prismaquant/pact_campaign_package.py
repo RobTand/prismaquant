@@ -169,7 +169,7 @@ def _mtp_source_parts(spec, base, plan, scratch):
 
 def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fixed, extra_fixed, fixed_floor, residency,
                   fixed_source, config, scratch):
-    from .pact_campaign_offload import passthrough_identity
+    from .pact_campaign_offload import each_on_io_pool, passthrough_identity
     from .pact_campaign_plan import deployed, is_output_head
 
     # _catalog_source verified each pinned MTP source shard; the copy passes the same file digests.
@@ -204,9 +204,6 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                     require(info.get("resident_bytes_by_rank") == expected_ranks
                             and info.get("resident_bytes_resident_mode") == expected_ranks[0],
                             f"export embedding resident bytes differ from plan at {block}/{fmt}")
-                # As in Stage 4, the sidecar's roles and wire bytes must be the Stage 2 price: a CPU and a CUDA
-                # export of one campaign cannot both pass unless they wrote the same bytes.
-                require_sidecar_frames(priced, {block: info}, audit_wires(checkpoint, {block: info}, complete=False))
                 continue
             price = priced["frames"][f"{fmt}/{block}"]
             expected_frame = priced["fixed_frames"].get(block, price["container_bytes"])
@@ -225,13 +222,18 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
     for checkpoint, binding, doc, groups, deployed_modules in arms:
         with TemporaryDirectory(prefix=".arm-", dir=root) as scratch:
             frozen = Path(scratch)
-            for name, digest in binding["files"].items():
-                require(flat_filename(name) and name.endswith(".safetensors"), "invalid export shard name")
-                freeze_file(checkpoint / name, frozen / name, digest)
+            require(all(flat_filename(name) and name.endswith(".safetensors") for name in binding["files"]),
+                    "invalid export shard name")
+            # Each copy hashes in Rust without the GIL; every copy ends before the first failure is raised.
+            each_on_io_pool(lambda row: freeze_file(checkpoint / row[0], frozen / row[0], row[1]), binding["files"].items())
             if digest := binding["body_index_sha256"]:
                 (frozen / WEIGHT_INDEX).write_bytes(pinned_bytes(checkpoint, dict(path=WEIGHT_INDEX, sha256=digest)))
             mapped = loader_inventory(frozen)
             require(mapped == binding["tensors"], "frozen arm tensor roster differs from export binding")
+            # As in Stage 4, each sidecar's roles and frozen wire bytes must be the Stage 2 price: a CPU and a
+            # CUDA export of one campaign cannot both pass unless they wrote the same bytes.
+            if sidecars := {block: info for block, info in deployed_modules.items() if block in extra_blocks}:
+                require_sidecar_frames(priced, sidecars, audit_wires(frozen, sidecars, complete=False))
             remainder, headers = set(mapped), {}
             pending = {}
             for block, info in deployed_modules.items():
