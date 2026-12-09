@@ -898,11 +898,6 @@ def expected_native_library_status(found: Sequence[str]) -> list[dict[str, Any]]
     ]
 
 
-def _same_json(a: Any, b: Any) -> bool:
-    """Equal as JSON text, so ``1``/``0`` never stand in for ``true``/``false``."""
-    return json.dumps(a, sort_keys=True, default=repr) == json.dumps(b, sort_keys=True, default=repr)
-
-
 def _replay_native_library_status(manifest: Mapping[str, Any]) -> str | None:
     """Replay ``native_library_status`` when carried; a manifest written before it (#6050) has no key."""
     if "native_library_status" not in manifest:
@@ -915,7 +910,9 @@ def _replay_native_library_status(manifest: Mapping[str, Any]) -> str | None:
         expected = expected_native_library_status([str(name) for name in (raw_exts or ())])
     except Exception as exc:
         return f"native_library_status cannot be replayed: {exc}"
-    if not _same_json(carried, expected):
+    # `resident` is the one non-string leaf: 1/0 must not stand in for true/false.
+    if (not isinstance(carried, list) or carried != expected
+            or any(type(row.get("resident")) is not bool for row in carried)):
         return "native_library_status disagrees with resident_extensions and the pinned library rows"
     return None
 
@@ -941,7 +938,7 @@ def _replay_native_extension_status(manifest: Mapping[str, Any]) -> str | None:
             f"not exactly the pinned runtime rows {sorted(expected)}"
         )
     for prefix, row in carried_by_prefix.items():
-        if not _same_json(row, expected[prefix]):
+        if row != expected[prefix] or type(row.get("resident")) is not bool:
             return (
                 f"native_extension_status for {prefix!r} disagrees with "
                 "resident_extensions"

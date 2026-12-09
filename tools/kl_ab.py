@@ -218,17 +218,12 @@ def _native_extension_status_problem(
                 f"native_extension_status carries {prefix!r}, which the "
                 "current tool rows do not publish"
             )
-        if not _same_json(row, expected[prefix]):
+        if dict(row) != dict(expected[prefix]) or type(row.get("resident")) is not bool:
             return (
                 f"native_extension_status for {prefix!r} disagrees with "
                 "resident_extensions"
             )
     return None
-
-
-def _same_json(a: Any, b: Any) -> bool:
-    """Equal as JSON text, so ``1``/``0`` never stand in for ``true``/``false``."""
-    return json.dumps(a, sort_keys=True, default=repr) == json.dumps(b, sort_keys=True, default=repr)
 
 
 def _native_library_status_problem(manifest: Mapping[str, Any]) -> str | None:
@@ -248,7 +243,9 @@ def _native_library_status_problem(manifest: Mapping[str, Any]) -> str | None:
         expected = native_library_status(raw_exts)
     except Exception as exc:
         return f"native_library_status cannot be replayed: {exc}"
-    if not _same_json(carried, expected):
+    # `resident` is the one non-string leaf: 1/0 must not stand in for true/false.
+    if (not isinstance(carried, list) or carried != expected
+            or any(type(row.get("resident")) is not bool for row in carried)):
         return "native_library_status disagrees with resident_extensions and the pinned library rows"
     return None
 
