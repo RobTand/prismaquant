@@ -490,3 +490,17 @@ def test_fill_route_census_cli_refuses_a_decoder_less_census(tmp_path):
     ]) == 2
     assert load_shipcard(
         model_dir / "shipcard.json")["slots"][ROUTE_CENSUS_SLOT] is None
+
+
+@pytest.mark.parametrize("raw", [b"[]", b"null", b'"text"'], ids=repr)
+def test_scoped_contract_checks_the_pin_before_the_parse(tmp_path, monkeypatch, raw):
+    """#6118: unpinned bytes are a structured pin refusal, never a parse fault."""
+    from prismaquant import tessera_route_receipt as receipt
+    from prismaquant import tessera_runtime_contract as trc
+
+    contract = tmp_path / "runtime_contract.json"
+    contract.write_bytes(raw)
+    monkeypatch.setattr(trc, "contract_path", lambda: contract)
+    with pytest.raises(ValueError) as refused:
+        receipt._current_scoped_contract()
+    assert type(refused.value).__name__ == "TesseraServingRuntimePinError"
