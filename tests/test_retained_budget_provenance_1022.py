@@ -132,7 +132,7 @@ def _rebind_receipt(layout, plan_sha):
 
 
 def _declared_plan(tmp_path, *, candidate_delta_bytes):
-    from test_stageb_prepared_inputs_bridge import _campaign_files
+    from test_stageb_prepared_render_inputs import _campaign_files
     layout = _campaign_files(tmp_path)
     plan = copy.deepcopy(layout["plan"])
     plan["execution"]["retained_operator_windows"]["budget"][
@@ -163,7 +163,7 @@ def _regen(layout, plan_path, plan_sha, records_out, run_root, *extra):
 def test_regen_refuses_an_undelivered_declared_budget_before_the_head_intake(
         tmp_path, capsys, monkeypatch):
     import regenerate_joint_quanta as regen
-    from test_stageb_prepared_inputs_bridge import SHAPE
+    from test_stageb_prepared_render_inputs import SHAPE
     # Every fixture matrix needs a 4 * rows * cols fp32 delta; declare half.
     delta = 4 * SHAPE[0] * SHAPE[1]
     layout, plan_path, plan_sha = _declared_plan(
@@ -186,7 +186,7 @@ def test_regen_refuses_an_undelivered_declared_budget_before_the_head_intake(
 
 def test_regen_accepts_a_declared_budget_its_roster_fits(tmp_path):
     """A declared budget is refused only when it does not admit the roster."""
-    from test_stageb_prepared_inputs_bridge import SHAPE
+    from test_stageb_prepared_render_inputs import SHAPE
     delta = 4 * SHAPE[0] * SHAPE[1]
     layout, plan_path, plan_sha = _declared_plan(
         tmp_path, candidate_delta_bytes=delta)
@@ -200,7 +200,7 @@ def test_regen_refuses_a_plan_whose_budget_is_not_its_policys(
         tmp_path, capsys, monkeypatch):
     import regenerate_joint_quanta as regen
     import prismaquant.joint_stageb_resources as resources
-    from test_stageb_prepared_inputs_bridge import _campaign_files
+    from test_stageb_prepared_render_inputs import _campaign_files
     layout = _campaign_files(tmp_path)
     plan = copy.deepcopy(layout["plan"])
     derived = copy.deepcopy(plan["execution"]["retained_operator_windows"]["budget"])

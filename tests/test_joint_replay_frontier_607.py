@@ -21,7 +21,7 @@ if str(ROOT / "tools") not in sys.path:
 if str(ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests"))
 
-import test_glm_joint_data_manifest_at_submit as campaign_fixture  # noqa: E402
+import glm_joint_data_manifest_support as campaign_fixture  # noqa: E402
 
 
 _spec = importlib.util.spec_from_file_location(

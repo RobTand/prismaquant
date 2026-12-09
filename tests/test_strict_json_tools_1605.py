@@ -48,7 +48,7 @@ def _write(path: Path, text: str) -> Path:
 def test_pin_loader_accepts_and_refuses(tmp_path: Path) -> None:
     good = _write(tmp_path / "pin.json", '{"a": 1}')
     assert sf._read_tessera_serving_pin_payload(good) == {"a": 1}
-    with pytest.raises(ValueError, match="serving pin repeats JSON key"):
+    with pytest.raises(ValueError, match="serving pin repeats JSON key 'a'"):
         sf._read_tessera_serving_pin_payload(
             _write(tmp_path / "dup.json", '{"a": 1, "a": 2}'))
     with pytest.raises(ValueError, match="not valid JSON"):
@@ -67,7 +67,7 @@ def test_models_endpoint_binding_accepts_and_refuses() -> None:
         json.dumps(CARD).encode(), request_url="http://x/v1",
         expected_served_model=MODEL)
     assert bound["model_count"] == 1
-    with pytest.raises(ValueError, match="repeats JSON key"):
+    with pytest.raises(ValueError, match="models response repeats JSON key 'object'"):
         sf.models_endpoint_binding_from_bytes(
             b'{"object": "list", "object": "list", "data": []}',
             request_url="http://x/v1", expected_served_model=MODEL)
@@ -85,7 +85,7 @@ def test_models_endpoint_binding_accepts_and_refuses() -> None:
 def test_snapshot_manifest_accepts_and_refuses(tmp_path: Path) -> None:
     good = _write(tmp_path / "m.json", '{"a": 1}')
     assert snap._load_manifest(good) == {"a": 1}
-    with pytest.raises(snap.SnapshotError, match="duplicate manifest member"):
+    with pytest.raises(snap.SnapshotError, match="duplicate manifest member 'a'"):
         snap._load_manifest(_write(tmp_path / "d.json", '{"a": 1, "a": 2}'))
     with pytest.raises(snap.SnapshotError, match="non-finite JSON value"):
         snap._load_manifest(_write(tmp_path / "n.json", '{"a": NaN}'))
@@ -96,7 +96,7 @@ def test_snapshot_manifest_accepts_and_refuses(tmp_path: Path) -> None:
 def test_container_identity_accepts_and_refuses(tmp_path: Path) -> None:
     good = _write(tmp_path / "o.json", '{"a": 1}')
     assert cri._load_json_object(good, where="probe") == {"a": 1}
-    with pytest.raises(cri.RuntimeIdentityError, match="duplicate JSON member"):
+    with pytest.raises(cri.RuntimeIdentityError, match="duplicate JSON member 'a'"):
         cri._load_json_object(
             _write(tmp_path / "d.json", '{"a": 1, "a": 2}'), where="probe")
     # No constant= here either: NaN still parses as today.

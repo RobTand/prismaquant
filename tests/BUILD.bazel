@@ -1362,7 +1362,7 @@ pq_py_library(
         "//:tools/regenerate_joint_quanta",
         ":staged_native_fixtures",
         ":test_joint_stageb_resources_lib",
-        ":test_stageb_prepared_inputs_bridge_lib",
+        ":test_stageb_prepared_render_inputs_lib",
         "@pq_pip//pytest",
     ],
 )
@@ -3295,21 +3295,6 @@ pq_py_library(
 )
 
 pq_py_test(
-    name = "test_stageb_prepared_inputs_bridge",
-    path = "tests/test_stageb_prepared_inputs_bridge.py",
-    library = ":test_stageb_prepared_inputs_bridge_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
     name = "test_stageb_host_checkpoint_replay_1367",
     path = "tests/test_stageb_host_checkpoint_replay_1367.py",
     library = ":test_stageb_host_checkpoint_replay_1367_lib",
@@ -3521,20 +3506,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_native_render_codec_seam_lib",
-    srcs = [
-        "test_native_render_codec_seam.py",
-    ],
-    data = [
-        "//:files/experiments",
-        "//:files/prismaquant",
-        "//:files/tools",
-        "//tools/bazel:files",
-        "test_native_render_codec_seam.py",
-    ],
 )
 
 pq_py_library(
@@ -3917,23 +3888,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "test_dispatch_digest_routing_1670_lib",
-    srcs = [
-        "test_dispatch_digest_routing_1670.py",
-    ],
-    data = [
-        "//:tools/dispatch_joint_quanta.py",
-        "test_dispatch_digest_routing_1670.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/dev_mode",
-        "//:prismaquant/digests",
-        "//:tools/dispatch_joint_quanta",
-    ],
-)
-
-pq_py_library(
     name = "test_projected_unit_check_1935_lib",
     srcs = [
         "test_projected_unit_check_1935.py",
@@ -4016,33 +3970,6 @@ pq_py_library(
         ":test_joint_projection_backend_lib",
         "@pq_pip//pytest",
         "@pq_pip//tessera_quant",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "test_stageb_prepared_inputs_bridge_lib",
-    srcs = [
-        "test_stageb_prepared_inputs_bridge.py",
-    ],
-    data = [
-        "test_stageb_prepared_inputs_bridge.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/io_engine",
-        "//:prismaquant/joint_cost_quantum",
-        "//:prismaquant/joint_layer_quanta",
-        "//:prismaquant/joint_replay_spill",
-        "//:prismaquant/production_weight_cache",
-        "//:prismaquant/staged_tier_policy",
-        "//:tools/dispatch_joint_quanta",
-        "//:tools/regenerate_joint_quanta",
-        ":prepared_input_fixtures",
-        ":staged_native_fixtures",
-        ":test_native_strict_reader_contract_lib",
-        ":test_quantum_executable_readset_lib",
-        "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
 )
@@ -4492,23 +4419,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_original_fp8_map_config_2010_lib",
-    srcs = [
-        "test_original_fp8_map_config_2010.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/layer_streaming",
-        "//:prismaquant/model_profiles/__init__",
-        "//:prismaquant/model_profiles/default",
-        ":native_original_fixtures",
-        ":test_capture_original_material_lib",
-        ":test_original_streaming_bootstrap_2010_lib",
-        "@pq_pip//pytest",
-    ],
-)
-
 pq_py_test(
     name = "test_head_resume_parallel_822",
     path = "tests/test_head_resume_parallel_822.py",
@@ -4937,6 +4847,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -5172,17 +5083,6 @@ pq_py_library(
         "//:prismaquant/streaming_model",
         "//:prismaquant/streaming_production_cache",
         "@pq_pip//pytest",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "test_cold_expert_atlas_lib",
-    srcs = [
-        "test_cold_expert_atlas.py",
-    ],
-    deps = [
-        "//:scripts/cold_expert_atlas",
         "@pq_pip//torch",
     ],
 )
@@ -5988,22 +5888,6 @@ pq_py_library(
     ],
 )
 
-pq_py_test(
-    name = "test_forward_manifest_identity_1171",
-    path = "tests/test_forward_manifest_identity_1171.py",
-    library = ":test_forward_manifest_identity_1171_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/joint_adjoint_capture",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_joint_forward_campaign_lib",
     srcs = [
@@ -6181,7 +6065,7 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/joint_replay_frontier",
         "//:prismaquant/tessera_joint_aura",
-        ":test_glm_joint_data_manifest_at_submit_lib",
+        ":glm_joint_data_manifest_support",
         "@pq_pip//pytest",
     ],
 )
@@ -6293,6 +6177,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -6368,16 +6253,6 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
-)
-
-pq_py_test(
-    name = "test_xdist_safety_investigation_record",
-    path = "tests/test_xdist_safety_investigation_record.py",
-    library = ":test_xdist_safety_investigation_record_lib",
-    deps = [
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_library(
@@ -7232,6 +7107,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -7771,6 +7647,24 @@ pq_py_test(
 )
 
 pq_py_library(
+    name = "glm_joint_data_manifest_support",
+    srcs = [
+        "glm_joint_data_manifest_support.py",
+    ],
+    data = [
+        "//:prismaquant/joint_replay_frontier.py",
+        "glm_joint_data_manifest_support.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/joint_replay_frontier",
+        "//:prismaquant/render_cache_paths",
+        "//:prismaquant/tessera_campaign_scope",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_indomain_split_capture_lib",
     srcs = [
         "test_indomain_split_capture.py",
@@ -7882,21 +7776,6 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
-)
-
-pq_py_test(
-    name = "test_joint_aura_one_squaring",
-    path = "tests/test_joint_aura_one_squaring.py",
-    library = ":test_joint_aura_one_squaring_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_library(
@@ -8558,21 +8437,6 @@ pq_py_test(
 )
 
 pq_py_test(
-    name = "test_stage_b_prep_produced_1070",
-    path = "tests/test_stage_b_prep_produced_1070.py",
-    library = ":test_stage_b_prep_produced_1070_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
     name = "test_test_growth",
     path = "tests/test_test_growth.py",
     library = ":test_test_growth_lib",
@@ -8838,6 +8702,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -9470,21 +9335,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_export_buffer_precision_lib",
-    srcs = [
-        "test_export_buffer_precision.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/export_native_compressed",
-        "//:prismaquant/layer_streaming",
-        "@pq_pip//pytest",
-        "@pq_pip//safetensors",
-        "@pq_pip//torch",
-    ],
-)
-
 pq_py_test(
     name = "test_tessera_amd_serving_profiles",
     path = "tests/test_tessera_amd_serving_profiles.py",
@@ -9541,31 +9391,6 @@ pq_py_test(
         "//:files/prismaquant/lane_specs",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_stage_b_prep_produced_1070_lib",
-    srcs = [
-        "test_stage_b_prep_produced_1070.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/cost_stage_checkpoint",
-        "//:prismaquant/joint_adjoint_capture",
-        "//:prismaquant/joint_adjoint_checkpoints",
-        "//:prismaquant/joint_layer_quanta",
-        "//:prismaquant/native_results",
-        "//:prismaquant/perturbed_x_cache",
-        "//:prismaquant/stage_a_produced_output",
-        "//:prismaquant/stage_b_prep_io",
-        "//:tools/__init__",
-        "//:tools/regenerate_joint_quanta",
-        "//:tools/stage_b_preparation_submission",
-        ":prepared_input_fixtures",
-        ":produced_native_fixtures",
-        "@pq_pip//pytest",
-        "@pq_pip//torch",
-    ],
 )
 
 pq_py_test(
@@ -9831,6 +9656,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -9989,19 +9815,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_joint_statistics_scale_profile_lib",
-    srcs = [
-        "test_joint_statistics_scale_profile.py",
-    ],
-    deps = [
-        "//:experiments/joint_statistics_scale_profile",
-        ":test_joint_allocator_turnover_profile_lib",
-        "@pq_pip//pytest",
-        "@pq_pip//torch",
-    ],
 )
 
 pq_py_test(
@@ -10213,6 +10026,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -10280,16 +10094,6 @@ pq_py_test(
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_file_read_audit",
-    path = "tests/test_file_read_audit.py",
-    library = ":test_file_read_audit_lib",
-    deps = [
         ":conftest",
     ],
     timeout = "moderate",
@@ -11527,24 +11331,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_glm_joint_data_manifest_at_submit_lib",
-    srcs = [
-        "test_glm_joint_data_manifest_at_submit.py",
-    ],
-    data = [
-        "//:prismaquant/joint_replay_frontier.py",
-        "test_glm_joint_data_manifest_at_submit.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/joint_replay_frontier",
-        "//:prismaquant/render_cache_paths",
-        "//:prismaquant/tessera_campaign_scope",
-        "@pq_pip//pytest",
-    ],
-)
-
 pq_py_test(
     name = "test_diff_entry_missing_nested_key_audit",
     path = "tests/test_diff_entry_missing_nested_key_audit.py",
@@ -11630,21 +11416,6 @@ pq_py_library(
         ":container_admission",
         "@pq_pip//pytest",
     ],
-)
-
-pq_py_test(
-    name = "test_joint_qualification_profile",
-    path = "tests/test_joint_qualification_profile.py",
-    library = ":test_joint_qualification_profile_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_library(
@@ -13383,16 +13154,26 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/cost_stage_checkpoint",
+        "//:prismaquant/joint_adjoint_capture",
+        "//:prismaquant/joint_adjoint_checkpoints",
         "//:prismaquant/joint_layer_quanta",
         "//:prismaquant/layer_streaming",
+        "//:prismaquant/native_results",
+        "//:prismaquant/perturbed_x_cache",
+        "//:prismaquant/stage_a_produced_output",
         "//:prismaquant/stage_b_prep_io",
         "//:prismaquant/staged_launch",
+        "//:tools/__init__",
         "//:tools/regenerate_joint_quanta",
         "//:tools/stage_b_preparation_submission",
         ":descriptor_observers",
+        ":prepared_input_fixtures",
+        ":produced_native_fixtures",
         ":test_quantum_executable_readset_lib",
         ":test_stageb_readset_source_coverage_lib",
         "@pq_pip//pytest",
+        "@pq_pip//torch",
     ],
 )
 
@@ -13506,7 +13287,10 @@ pq_py_library(
         "//:prismaquant/staged_manifest",
         "//:prismaquant/staged_tier_policy",
         "//:tools/dispatch_joint_quanta",
+        "//:tools/regenerate_joint_quanta",
+        ":prepared_input_fixtures",
         ":staged_native_fixtures",
+        ":test_native_strict_reader_contract_lib",
         ":test_quantum_executable_readset_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
@@ -13550,22 +13334,6 @@ pq_py_library(
         "own_process_samples/sample_hangs.py",
     ],
     deps = [
-        "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
-    name = "test_calibration_stability_study_lib",
-    srcs = [
-        "test_calibration_stability_study.py",
-    ],
-    data = [
-        "//:calib-study/calibration_stability.py",
-        "test_calibration_stability_study.py",
-    ],
-    deps = [
-        "//:calib-study/calibration_stability",
-        "@pq_pip//numpy",
         "@pq_pip//pytest",
     ],
 )
@@ -15070,26 +14838,6 @@ pq_py_library(
     ],
 )
 
-pq_py_test(
-    name = "test_glm_joint_data_manifest_at_submit",
-    path = "tests/test_glm_joint_data_manifest_at_submit.py",
-    library = ":test_glm_joint_data_manifest_at_submit_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/__init__",
-        "//:prismaquant/cost_stage_checkpoint",
-        "//:prismaquant/joint_replay_frontier",
-        "//:prismaquant/source_prefetch",
-        "//:prismaquant/tessera_joint_aura",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_band_serial_handoff_produced_lib",
     srcs = [
@@ -15127,16 +14875,6 @@ pq_py_test(
     ],
     data = [
         "//:files/prismaquant/lane_specs",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_cold_expert_atlas",
-    path = "tests/test_cold_expert_atlas.py",
-    library = ":test_cold_expert_atlas_lib",
-    deps = [
-        ":conftest",
     ],
     timeout = "moderate",
 )
@@ -15194,19 +14932,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_forward_manifest_identity_1171_lib",
-    srcs = [
-        "test_forward_manifest_identity_1171.py",
-    ],
-    deps = [
-        "//:tools/__init__",
-        "//:tools/build_stagea_split_package",
-        ":test_dispatch_stage_a_forward_split_lib",
-        "@pq_pip//pytest",
-    ],
 )
 
 pq_py_test(
@@ -15908,8 +15633,24 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:tools/__init__",
+        "//:prismaquant/allocator",
+        "//:prismaquant/aura_additivity_gate",
+        "//:prismaquant/build_production_cache",
+        "//:prismaquant/expert_empirical_cost",
+        "//:prismaquant/export_gguf",
+        "//:prismaquant/export_native_compressed",
+        "//:prismaquant/incremental_measure_quant_cost",
+        "//:prismaquant/incremental_probe",
+        "//:prismaquant/joint_adjoint_capture",
+        "//:prismaquant/lane_shipcard",
+        "//:prismaquant/pipeline",
+        "//:prismaquant/prepriced_cost",
+        "//:prismaquant/production_recache",
+        "//:prismaquant/select_validated_frontier",
+        "//:prismaquant/shipcard_cli",
+        "//:prismaquant/validate_assignments_kl",
         "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pq_profile_child",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -17351,23 +17092,6 @@ pq_py_test(
         "//:pqtel/__init__",
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_dispatch_digest_routing_1670",
-    path = "tests/test_dispatch_digest_routing_1670.py",
-    library = ":test_dispatch_digest_routing_1670_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/joint_adjoint_capture",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pq_profile_child",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
@@ -19321,30 +19045,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_stage_b_spill_bound_strict_reads_1139_lib",
-    srcs = [
-        "test_stage_b_spill_bound_strict_reads_1139.py",
-    ],
-    data = [
-        "test_stage_b_spill_bound_strict_reads_1139.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/joint_replay_spill",
-        "//:prismaquant/stage_b_prep_io",
-        "//:prismaquant/staged_manifest",
-        "//:tools/regenerate_joint_quanta",
-        ":staged_native_fixtures",
-        ":test_quantum_executable_readset_lib",
-        ":test_stage_b_prep_io_1070_lib",
-        ":test_stage_b_prep_staged_reads_1092_lib",
-        ":test_stageb_prepared_inputs_bridge_lib",
-        ":test_stageb_readset_source_coverage_lib",
-        "@pq_pip//pytest",
-    ],
-)
-
 pq_py_test(
     name = "test_shared_cotangent_replay",
     path = "tests/test_shared_cotangent_replay.py",
@@ -20088,9 +19788,16 @@ pq_py_library(
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/lfm2_moe",
         "//:prismaquant/perturbed_x_cache",
+        "//:prismaquant/staged_manifest",
         "//:tools/dispatch_joint_quanta",
+        "//:tools/regenerate_joint_quanta",
+        ":staged_native_fixtures",
+        ":test_quantum_executable_readset_lib",
+        ":test_stage_b_prep_io_1070_lib",
+        ":test_stage_b_prep_staged_reads_1092_lib",
         ":test_stageb_one_pass_spill_lib",
         ":test_stageb_prepared_render_inputs_lib",
+        ":test_stageb_readset_source_coverage_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -20403,6 +20110,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -20857,17 +20565,6 @@ pq_py_library(
         "//:prismaquant/transient_charge_boundary",
         "@pq_pip//pytest",
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "test_xdist_safety_investigation_record_lib",
-    srcs = [
-        "test_xdist_safety_investigation_record.py",
-    ],
-    data = [
-        "//:docs/audits/xdist_safety_investigation_2026-11-30.md",
-        "test_xdist_safety_investigation_record.py",
     ],
 )
 
@@ -21947,24 +21644,6 @@ pq_py_test(
 )
 
 pq_py_library(
-    name = "test_stage_a_seed_package_lib",
-    srcs = [
-        "test_stage_a_seed_package.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/stage_a_chain_seed",
-        "//:prismaquant/staged_tier_policy",
-        "//:prismaquant/tessera_joint_aura",
-        "//:tools/__init__",
-        "//:tools/build_stagea_seed_package",
-        ":test_layer_major_boundary_capture_lib",
-        ":test_stage_a_chain_seed_lib",
-        "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
     name = "test_glm_native_wire_screen_plan_lib",
     srcs = [
         "test_glm_native_wire_screen_plan.py",
@@ -22311,17 +21990,6 @@ pq_py_test(
 )
 
 pq_py_library(
-    name = "test_band_serial_handoff_gap_report_lib",
-    srcs = [
-        "test_band_serial_handoff_gap_report.py",
-    ],
-    data = [
-        "//:docs/audits/band_serial_handoff_1007.md",
-        "test_band_serial_handoff_gap_report.py",
-    ],
-)
-
-pq_py_library(
     name = "test_dependency_metadata_1756_lib",
     srcs = [
         "test_dependency_metadata_1756.py",
@@ -22651,6 +22319,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -23247,21 +22916,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_test(
-    name = "test_original_fp8_map_config_2010",
-    path = "tests/test_original_fp8_map_config_2010.py",
-    library = ":test_original_fp8_map_config_2010_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_campaign_amax_residency_lib",
     srcs = [
@@ -23384,6 +23038,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -26377,16 +26032,6 @@ pq_py_library(
     ],
 )
 
-pq_py_test(
-    name = "test_native_render_codec_seam",
-    path = "tests/test_native_render_codec_seam.py",
-    library = ":test_native_render_codec_seam_lib",
-    deps = [
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_quality_prefill_dry_run_lib",
     srcs = [
@@ -27701,6 +27346,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -28725,6 +28371,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -29005,26 +28652,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "test_joined_hessian_readers_1273_lib",
-    srcs = [
-        "test_joined_hessian_readers_1273.py",
-    ],
-    data = [
-        "test_joined_hessian_readers_1273.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/joint_catalog_extension",
-        "//:prismaquant/tessera_joint_aura",
-        ":test_hessian_identity_content_equal_lib",
-        ":test_joint_catalog_extension_lib",
-        ":test_tessera_joint_aura_lib",
-        "@pq_pip//pytest",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "test_tautology_lib",
     srcs = [
         "test_tautology.py",
@@ -29129,21 +28756,6 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
-)
-
-pq_py_test(
-    name = "test_strict_json_keeps_1660",
-    path = "tests/test_strict_json_keeps_1660.py",
-    library = ":test_strict_json_keeps_1660_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/serve_checkpoint",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_test(
@@ -29641,37 +29253,6 @@ pq_py_library(
 )
 
 pq_py_test(
-    name = "test_joined_hessian_readers_1273",
-    path = "tests/test_joined_hessian_readers_1273.py",
-    library = ":test_joined_hessian_readers_1273_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/allocator",
-        "//:prismaquant/aura_additivity_gate",
-        "//:prismaquant/build_production_cache",
-        "//:prismaquant/expert_empirical_cost",
-        "//:prismaquant/export_gguf",
-        "//:prismaquant/export_native_compressed",
-        "//:prismaquant/incremental_measure_quant_cost",
-        "//:prismaquant/incremental_probe",
-        "//:prismaquant/joint_adjoint_capture",
-        "//:prismaquant/lane_shipcard",
-        "//:prismaquant/pipeline",
-        "//:prismaquant/prepriced_cost",
-        "//:prismaquant/production_recache",
-        "//:prismaquant/select_validated_frontier",
-        "//:prismaquant/shipcard_cli",
-        "//:prismaquant/validate_assignments_kl",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
     name = "test_operating_point_target_domain_audit",
     path = "tests/test_operating_point_target_domain_audit.py",
     library = ":test_operating_point_target_domain_audit_lib",
@@ -29871,6 +29452,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -31098,23 +30680,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_joint_aura_one_squaring_lib",
-    srcs = [
-        "test_joint_aura_one_squaring.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/cost_stage_checkpoint",
-        "//:prismaquant/format_registry",
-        "//:prismaquant/joint_aura",
-        "//:prismaquant/joint_aura_rows",
-        "//:prismaquant/streamed_model_identity",
-        ":test_joint_price_step_lib",
-        "@pq_pip//torch",
-    ],
-)
-
 pq_py_test(
     name = "test_m4_frontier_expert_selection",
     path = "tests/test_m4_frontier_expert_selection.py",
@@ -31414,6 +30979,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -31496,6 +31062,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -32869,17 +32436,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_file_read_audit_lib",
-    srcs = [
-        "test_file_read_audit.py",
-    ],
-    deps = [
-        "//:experiments/file_read_audit",
-        "@pq_pip//torch",
-    ],
-)
-
 pq_py_test(
     name = "test_g3_quality_replay",
     path = "tests/test_g3_quality_replay.py",
@@ -33127,6 +32683,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -34755,21 +34312,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_test(
-    name = "test_stage_b_spill_bound_strict_reads_1139",
-    path = "tests/test_stage_b_spill_bound_strict_reads_1139.py",
-    library = ":test_stage_b_spill_bound_strict_reads_1139_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_dispatch_pbwait_verdict_lib",
     srcs = [
@@ -34796,21 +34338,6 @@ pq_py_library(
         ":golden_table",
         "@pq_pip//pytest",
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "test_strict_json_keeps_1660_lib",
-    srcs = [
-        "test_strict_json_keeps_1660.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/container_runtime_identity",
-        "//:tools/__init__",
-        "//:tools/prismaquant_runtime_snapshot",
-        "//:tools/serve_fingerprint",
-        "@pq_pip//pytest",
     ],
 )
 
@@ -36797,6 +36324,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -37488,6 +37016,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -38658,6 +38187,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -39912,6 +39442,8 @@ pq_py_library(
         "//:prismaquant/stage_a_chain_seed",
         "//:prismaquant/staged_tier_policy",
         "//:prismaquant/tessera_joint_aura",
+        "//:tools/__init__",
+        "//:tools/build_stagea_seed_package",
         "//:tools/compare_stage_a_checkpoints",
         ":produced_native_fixtures",
         ":test_joint_forward_resume_lib",
@@ -41260,16 +40792,6 @@ pq_py_test(
 )
 
 pq_py_test(
-    name = "test_calibration_stability_study",
-    path = "tests/test_calibration_stability_study.py",
-    library = ":test_calibration_stability_study_lib",
-    deps = [
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
     name = "test_allocator_menu_floor_3132",
     path = "tests/test_allocator_menu_floor_3132.py",
     library = ":test_allocator_menu_floor_3132_lib",
@@ -42454,21 +41976,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_test(
-    name = "test_joint_statistics_scale_profile",
-    path = "tests/test_joint_statistics_scale_profile.py",
-    library = ":test_joint_statistics_scale_profile_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_vision_alloc_failclosed_1921_lib",
     srcs = [
@@ -43115,21 +42622,6 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
-)
-
-pq_py_test(
-    name = "test_export_buffer_precision",
-    path = "tests/test_export_buffer_precision.py",
-    library = ":test_export_buffer_precision_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_test(
@@ -44029,6 +43521,7 @@ pq_py_test(
         "full_engine_report_fixtures.py",
         "full_model_b2.py",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -44115,8 +43608,8 @@ pq_py_library(
         ":test_layer_streaming_mxfp4_isolation_lib",
         ":test_quantum_executable_readset_lib",
         ":test_stage_b_prep_io_1070_lib",
-        ":test_stage_b_spill_bound_strict_reads_1139_lib",
-        ":test_stageb_prepared_inputs_bridge_lib",
+        ":test_stage_b_spill_ceiling_sealed_lib",
+        ":test_stageb_prepared_render_inputs_lib",
         ":test_stageb_readset_source_coverage_lib",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
@@ -44261,7 +43754,10 @@ pq_py_library(
         "//:prismaquant/tessera_calibration_cache",
         "//:prismaquant/tessera_campaign",
         "//:prismaquant/tessera_export_lane",
+        "//:prismaquant/tessera_joint_aura",
         "//:prismaquant/tessera_menu",
+        ":test_joint_catalog_extension_lib",
+        ":test_tessera_joint_aura_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
@@ -46135,6 +45631,7 @@ pq_py_test(
         "g3job/__init__.py",
         "g3job/data-manifest.json",
         "glm-dense-authentic-activation-quantizers.json",
+        "glm_joint_data_manifest_support.py",
         "golden_table.py",
         "graph_lane_fixtures.py",
         "graph_receipt_fixtures.py",
@@ -46377,23 +45874,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_stage_a_seed_package",
-    path = "tests/test_stage_a_seed_package.py",
-    library = ":test_stage_a_seed_package_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    shard_count = 2,
-    timeout = "long",
 )
 
 pq_py_test(
@@ -48270,16 +47750,6 @@ pq_py_test(
 )
 
 pq_py_test(
-    name = "test_band_serial_handoff_gap_report",
-    path = "tests/test_band_serial_handoff_gap_report.py",
-    library = ":test_band_serial_handoff_gap_report_lib",
-    deps = [
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
     name = "test_tessera_canonical_census",
     path = "tests/test_tessera_canonical_census.py",
     library = ":test_tessera_canonical_census_lib",
@@ -49303,18 +48773,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_joint_qualification_profile_lib",
-    srcs = [
-        "test_joint_qualification_profile.py",
-    ],
-    deps = [
-        "//:experiments/joint_qualification_profile",
-        "@pq_pip//pytest",
-        "@pq_pip//torch",
-    ],
 )
 
 pq_py_test(

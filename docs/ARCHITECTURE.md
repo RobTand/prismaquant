@@ -9629,7 +9629,7 @@ path. That is about 10.9 GB, the bulk of the head phase. PQ #1082 routes it.
 Gates:
 - `tests/test_stage_b_prep_staged_reads_1092.py`: a real PrismaBuild lease
   stack in which every generator input opens at its map `stage_path`;
-- `tests/test_stage_b_spill_bound_strict_reads_1139.py`: the spill bound
+- `tests/test_stage_b_spill_ceiling_sealed.py`: the spill bound
   sealed under strict reads over a resolver double (no PrismaBuild), with
   `config.json` read only off the stage; without its header read the run
   refuses;
@@ -9780,7 +9780,7 @@ owns the legacy residency-map path rule. The preparation's reads remain plain
 file reads, so the staged copy is not yet what they read.
 Gates: `tests/test_stage_b_prep_io_1070.py` (an audit
 hook shows every file the generator opens is in its manifest),
-`tests/test_stage_b_prep_produced_1070.py` (a real admitted owner on the
+`tests/test_stage_b_prep_io_1070.py` (a real admitted owner on the
 published generation pinned in `tests/pb_runtime_generation_pin.json`: every file
 under the metadata root is in a committed batch with its digest, and a replay
 commits nothing). A new submission contract for one tool; no format, pipeline
@@ -9903,7 +9903,7 @@ own pickle plus a digest-checked index. The pack is written with one fsync
 and one directory fsync. v1 and v2 checkpoints still read. See "Packed
 shared states (#1037)". Gates: `tests/test_packed_shared_states.py`,
 `tests/test_referenced_adjoint_checkpoint.py`,
-`tests/test_stage_a_seed_package.py`. No format, pipeline default, stage or
+`tests/test_stage_a_chain_seed.py`. No format, pipeline default, stage or
 ship gate changes. A Stage B band slice built from a v3 checkpoint differs
 from a v2 one in `checkpoint.schema`, `shared_state_entries` and
 `cotangent_sha256`, so its slice digests differ; the loaded states are
@@ -9923,7 +9923,7 @@ run identity; run identities, checkpoints and planes are unchanged. No Stage
 A data manifest declares the walk's reads any more: on R12's manifest the
 head phase falls from 10.97 GB to 2.87 GB. See "Stage A takes its head from
 the prepared completion (#1051)". Gates: `tests/test_stage_a_head_skip.py`,
-`tests/test_stage_a_seed_package.py`,
+`tests/test_stage_a_chain_seed.py`,
 `tests/test_forward_recovery_chain_tools.py`. No format, pipeline default or
 ship gate changes; Stage A no longer runs the head walk.
 
@@ -9940,7 +9940,7 @@ manifest. Every reader parses both schemas through one helper,
 `joint_adjoint_slices.checkpoint_cotangent_plane`, so the v1 checkpoints R12
 sealed still read. See "Referenced checkpoints (#1036)". Gates:
 `tests/test_referenced_adjoint_checkpoint.py`,
-`tests/test_stage_a_seed_package.py`,
+`tests/test_stage_a_chain_seed.py`,
 `tests/test_stage_a_produced_boundary_chain.py`. No format, pipeline
 default, stage or ship gate changes. A Stage B band slice built from a v2 checkpoint names
 other rows than one built from v1, so its slice digests differ. The tensor
@@ -9990,7 +9990,7 @@ sealed plane from another under one bind identity: bitwise equality,
 relative L2 and largest difference. `tools/build_stagea_seed_package.py`
 derives a seed's data manifest from the source run's own and seals the spec
 beside it. See "Stage A seed mode (#1016)". Gates:
-`tests/test_stage_a_chain_seed.py`, `tests/test_stage_a_seed_package.py`. No
+`tests/test_stage_a_chain_seed.py`. No
 format, pipeline default, stage or ship gate changes; a run without
 `--chain-seed` is unchanged.
 
@@ -12799,8 +12799,7 @@ callback enters the render phase and awaits those entries using the existing
 bounded staged-read readiness API before the PWC loading pool starts. Strict
 leases remain authoritative for actual reads. This introduces no dynamic
 rendering, second mover, source fallback, or production metadata regeneration.
-Gates: `test_stageb_prepared_inputs_bridge.py` and
-`test_stageb_prepared_render_inputs.py` (CPU synthetic tensor fixtures).
+Gate: `test_stageb_prepared_render_inputs.py` (CPU synthetic tensor fixtures).
 
 Re-stamped (2026-09-22, `diagnose/r4-retiring-cover-20260922`) for **a retiring
 cover yielding to an independently leased overlap** (PQ #916). A broad head
@@ -15316,7 +15315,7 @@ check but before source identity metadata, prewarm read sets, or allocator
 touches. The device cap still follows pure input refusals and precedes the
 first device allocation. No format, calibration arithmetic, residency budget,
 or serving gate changes. Regression gates:
-`tests/test_glm_joint_data_manifest_at_submit.py` exercises `cmd_submit_joint`
+`tests/glm_joint_data_manifest_support.py` exercises `cmd_submit_joint`
 through the launcher's Docker argv; `tests/test_tessera_joint_aura.py` checks
 the early refusal and existing device ordering.
 
@@ -15516,7 +15515,7 @@ must be re-sealed. The checkpoint bind costs one sequential read per
 submission: it hashes the artifact rather than trusting the plan's own number,
 and it does not parse the 6.8 GB identity into a graph. Gates:
 `tests/test_joint_campaign_scope.py`,
-`tests/test_glm_joint_data_manifest_at_submit.py`.
+`tests/glm_joint_data_manifest_support.py`.
 
 Re-stamped (2026-09-16, `codex/509-pq-route-trace-gate`) for **the exact
 per-module route-trace grade** (§7.1, §9.4; the Tessera lane's serve-side leg,
@@ -15610,7 +15609,7 @@ refused. The manifest producer runs in a CPU environment with no GPU image,
 so both ends load `prismaquant/joint_replay_frontier.py` by path. Gates:
 `tests/test_joint_replay_frontier_607.py`,
 `tests/test_joint_qualification_windows.py`,
-`tests/test_glm_joint_data_manifest_at_submit.py`. **Not claimed:** no
+`tests/glm_joint_data_manifest_support.py`. **Not claimed:** no
 resumed GPU subset has been run under a sealed frontier, so the ARC payoff
 and the resumed wall-clock are unmeasured here; this stamp records the
 contract.
@@ -16048,7 +16047,7 @@ or export verification. No full-campaign elapsed-time or energy improvement
 is claimed without paired profiles and both-box Netdata. Gates:
 `tests/test_tessera_joint_aura.py`, `tests/test_pwc_file_load_receipts.py`,
 `tests/test_tessera_selected_cache.py`,
-`tests/test_glm_joint_data_manifest_at_submit.py`.
+`tests/glm_joint_data_manifest_support.py`.
 
 Re-stamped (2026-09-13, `codex/sampled-stack-proposal-20260913`) for an
 **opt-in diagnostic whole-stack proposal adapter** (#597). The scoped
@@ -16303,7 +16302,7 @@ compressed bytes in the action key.
 The withdrawn 2026-09-13 b59 request retains its original seal and evidence; a
 new request must rebuild its manifest from these source bytes. Gates:
 `tests/test_selected_source_authentication.py`,
-`tests/test_glm_joint_data_manifest_at_submit.py`, and the joint prepare tests.
+`tests/glm_joint_data_manifest_support.py`, and the joint prepare tests.
 
 Research acquisition bridge (2026-09-13, `codex/glm-full-domain-price-bridge-20260913`, #581):
 `tessera_full_domain_acquisition` joins the grammar-derived complete rate domain
@@ -16997,7 +16996,7 @@ calibration, backend and compatibility records, which the pass opens after
 64 MiB plain-manifest ceiling: this read set was 105 MB of compact JSON, so
 the then-current submit path refused rather than truncating it. The deployed
 PB reader now accepts gzip as stated in the newer stamp above. Gates:
-`tests/test_glm_joint_data_manifest_at_submit.py`.
+`tests/glm_joint_data_manifest_support.py`.
 
 Re-stamped (2026-09-13, `pq/prefill-frontier-sweep`) for the **prefill-vs-
 accuracy frontier sweep** (#540, the sweep half of #237):
@@ -18934,7 +18933,7 @@ Caches without this policy stamp are invalidated through the existing manifest
 comparison, so replay cannot retain FP32 labels over values narrowed by an old
 reader. Parameter dtype and format policy are unchanged. CPU source-read,
 full streaming emission, serialized buffer-byte identity, and legacy-cache
-invalidation are covered by `tests/test_export_buffer_precision.py` and
+invalidation are covered by
 `tests/test_export_buffer_resume.py`; no served artifact gate is claimed.
 
 Re-stamped (2026-09-07, `codex/joint-fused-promotion-20260907`) for **explicit
@@ -19148,7 +19147,7 @@ Caches without this policy stamp are invalidated through the existing manifest
 comparison, so replay cannot retain FP32 labels over values narrowed by an old
 reader. Parameter dtype and format policy are unchanged. CPU source-read,
 full streaming emission, serialized buffer-byte identity, and legacy-cache
-invalidation are covered by `tests/test_export_buffer_precision.py` and
+invalidation are covered by
 `tests/test_export_buffer_resume.py`; no served artifact gate is claimed.
 
 Re-stamped (2026-09-07, `codex/joint-fused-promotion-20260907`) for **explicit
@@ -35700,7 +35699,7 @@ Tensor shape, dtype, byte count and payload are the same, as
 
 Gates: `tests/test_referenced_adjoint_checkpoint.py` (no copy, pin through
 rollover and close, a control rollover that still unlinks, each identity
-refusal, and v1/v2 payload equality), `tests/test_stage_a_seed_package.py`
+refusal, and v1/v2 payload equality), `tests/test_stage_a_chain_seed.py`
 (the seed stages the owner's plane) and
 `tests/test_stage_a_produced_boundary_chain.py` (the consumed-lifetime
 refusal on a real bound instance). The Stage A chain, resume, seed and
@@ -35787,7 +35786,7 @@ Gates: `tests/test_packed_shared_states.py`:
 - each pack structure fault refuses, forged with a valid whole-file digest;
 - the band reader and band-serial read the pack.
 
-`tests/test_stage_a_seed_package.py`, `tests/test_stage_a_chain_resume.py` and
+`tests/test_stage_a_chain_seed.py`, `tests/test_stage_a_chain_resume.py` and
 `tests/test_quantum_band_serial.py` run on v3 end to end.
 
 ### Stage A chain resume (#1001)

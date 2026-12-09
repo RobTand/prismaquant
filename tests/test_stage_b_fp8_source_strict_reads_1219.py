@@ -49,9 +49,9 @@ from test_quantum_executable_readset import (  # noqa: E402
     _exec_campaign, _exec_receipt)
 from test_stage_b_prep_io_1070 import (  # noqa: E402
     _recorded_reads, generator_args, write_submission)
-from test_stage_b_spill_bound_strict_reads_1139 import (  # noqa: E402
+from test_stage_b_spill_ceiling_sealed import (  # noqa: E402
     SPILL, _bind_stage, _bounds, _opened, _sha)
-from test_stageb_prepared_inputs_bridge import (  # noqa: E402
+from test_stageb_prepared_render_inputs import (  # noqa: E402
     QWEN3_CONFIG, SPILL_EXECUTION)
 from test_stageb_readset_source_coverage import (  # noqa: E402
     CKPT_PREFIX, PREFIX, _with_source_paths)
@@ -265,7 +265,7 @@ def test_deepseek_v4_pairs_its_scales_from_the_callers_index(tmp_path, monkeypat
 # -- the generator, strict, over an FP8 source -------------------------------
 
 def _fp8_layout(tmp_path, config):
-    """``test_stage_b_spill_bound_strict_reads_1139._layout`` over an FP8
+    """``test_stage_b_spill_ceiling_sealed._layout`` over an FP8
     source checkpoint declaring ``config``."""
     pool = tmp_path / "pool"
     pool.mkdir()
