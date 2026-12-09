@@ -588,7 +588,16 @@ def _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size
     return config
 
 
+def _tokenizer_tree_sha256(root: Path) -> str:
+    """Content digest of every file under a compatibility tokenizer directory."""
+    from .digests import provisioning_tree_sha256
+
+    files = sorted(path for path in root.rglob("*") if path.is_file())
+    return provisioning_tree_sha256((path.relative_to(root).as_posix(), path.read_bytes()) for path in files)
+
+
 def _optional_llm_kwargs(args):
+    """The vLLM overrides, the pinned tokenizer, and the record of every non-default one."""
     from .digests import canonical_json
 
     extra = {}
@@ -622,7 +631,12 @@ def _optional_llm_kwargs(args):
         st = tok_path.stat()
         tok_identity = {"device": st.st_dev, "inode": st.st_ino}
         extra["tokenizer"] = str(tok_path)
-    return extra, tok_path, tok_identity
+    overrides = {name: value for name, value in extra.items() if name != "tokenizer"}
+    if getattr(args, "no_trust_remote_code", False):
+        overrides["trust_remote_code"] = False
+    if tok_path is not None:
+        overrides["tokenizer"] = {"path": str(tok_path), "tree_sha256": _tokenizer_tree_sha256(tok_path)}
+    return extra, tok_path, tok_identity, overrides
 
 
 def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, enforce_eager, arm, sweep_path):
@@ -661,7 +675,7 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, e
         from vllm import LLM, SamplingParams
 
         tensor_parallel_size = getattr(args, "tensor_parallel_size", 1)
-        extra_llm, tokenizer_path, tokenizer_identity = _optional_llm_kwargs(args)
+        extra_llm, tokenizer_path, tokenizer_identity, overrides = _optional_llm_kwargs(args)
         llm = LLM(
             model=str(view.path),
             quantization=NATIVE_QUANTIZATION,
@@ -684,7 +698,7 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, e
             scope, resolved, ranks = _graph_serve_scope(
                 llm, config, view.path, compilation, image=image,
                 source_sha256=source_sha256, config_sha256=config_sha256)
-            graph_metrics["serve_scope"] = scope
+            graph_metrics["serve_scope"] = {**scope, "engine_overrides": overrides}
             graph_metrics["graph_smoke_observation"] = {"resolved": resolved, "ranks": ranks,
                                                        "model_sha_before": model_sha}
         hooks = _install_route_sweep_hooks(llm, sweep_path)
@@ -699,6 +713,8 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, e
             print(f"  output: {text!r}", flush=True)
         produced = sum(len(t) for t in texts)
         view.check_unchanged()
+        if tokenizer_path is not None and _tokenizer_tree_sha256(tokenizer_path) != overrides["tokenizer"]["tree_sha256"]:
+            raise ValueError("the compatibility tokenizer changed during the smoke")
         if not enforce_eager:
             graph_metrics["graph_smoke_observation"].update(
                 model_sha_after=model_sha,
@@ -711,7 +727,7 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, e
             check_load_unchanged=view.check_unchanged)
         metrics = {"arm": arm, "generated_chars": produced,
                    "enforce_eager": enforce_eager,
-                   "max_new_tokens": args.max_new_tokens}
+                   "max_new_tokens": args.max_new_tokens, "engine_overrides": overrides}
         metrics.update(graph_metrics)
         if sweep_written is not None:
             metrics["route_sweep"] = str(sweep_written)

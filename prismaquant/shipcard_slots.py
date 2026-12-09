@@ -339,6 +339,8 @@ def _verify_graph_receipt(
         problems.append(f"{slot}: producer linkage names another graph_receipt_sha256")
     resolved = observed.get("resolved")
     try:
+        if canonical_json_bytes(scope.get("engine_overrides"), where=slot) != canonical_json_bytes(metrics.get("engine_overrides"), where=slot):
+            problems.append(f"{slot}: serve_scope.engine_overrides differs from the recorded engine overrides")
         if canonical_json_bytes(observed.get("compilation_config"), where=slot) != canonical_json_bytes(scope["compilation_config"], where=slot):
             problems.append(f"{slot}: producer compilation_config differs from serve_scope")
         if not isinstance(resolved, Mapping) or set(resolved) != {"compilation_config", "ir_op_priority"}:
