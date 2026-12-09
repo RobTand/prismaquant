@@ -3604,6 +3604,7 @@ pq_py_library(
         "//:prismaquant/full_engine_resource_report",
         "//:prismaquant/measured_runtime_prices",
         "//:prismaquant/resource_report_rs",
+        "//:prismaquant/rust_engines",
         ":full_engine_report_fixtures",
         "@pq_pip//pytest",
     ],
@@ -5052,6 +5053,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/rust_engines",
         "//:prismaquant/tessera_formats",
         "//:prismaquant/tessera_rate_surface",
         "@pq_pip//pytest",
@@ -13689,6 +13691,9 @@ pq_py_test(
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
+    ],
+    data = [
+        "//:files/rust/crates",
     ],
     timeout = "moderate",
 )
@@ -41710,6 +41715,9 @@ pq_py_test(
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
+    ],
+    data = [
+        "//:files/rust/crates",
     ],
     shard_count = 4,
     timeout = "moderate",
