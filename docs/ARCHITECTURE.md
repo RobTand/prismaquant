@@ -9780,7 +9780,7 @@ owns the legacy residency-map path rule. The preparation's reads remain plain
 file reads, so the staged copy is not yet what they read.
 Gates: `tests/test_stage_b_prep_io_1070.py` (an audit
 hook shows every file the generator opens is in its manifest),
-`tests/test_stage_b_prep_produced_1070.py` (a real admitted owner on the
+`tests/test_stage_b_prep_io_1070.py` (a real admitted owner on the
 published generation pinned in `tests/pb_runtime_generation_pin.json`: every file
 under the metadata root is in a committed batch with its digest, and a replay
 commits nothing). A new submission contract for one tool; no format, pipeline
@@ -15316,7 +15316,7 @@ check but before source identity metadata, prewarm read sets, or allocator
 touches. The device cap still follows pure input refusals and precedes the
 first device allocation. No format, calibration arithmetic, residency budget,
 or serving gate changes. Regression gates:
-`tests/test_glm_joint_data_manifest_at_submit.py` exercises `cmd_submit_joint`
+`tests/glm_joint_data_manifest_support.py` exercises `cmd_submit_joint`
 through the launcher's Docker argv; `tests/test_tessera_joint_aura.py` checks
 the early refusal and existing device ordering.
 
@@ -15516,7 +15516,7 @@ must be re-sealed. The checkpoint bind costs one sequential read per
 submission: it hashes the artifact rather than trusting the plan's own number,
 and it does not parse the 6.8 GB identity into a graph. Gates:
 `tests/test_joint_campaign_scope.py`,
-`tests/test_glm_joint_data_manifest_at_submit.py`.
+`tests/glm_joint_data_manifest_support.py`.
 
 Re-stamped (2026-09-16, `codex/509-pq-route-trace-gate`) for **the exact
 per-module route-trace grade** (§7.1, §9.4; the Tessera lane's serve-side leg,
@@ -15610,7 +15610,7 @@ refused. The manifest producer runs in a CPU environment with no GPU image,
 so both ends load `prismaquant/joint_replay_frontier.py` by path. Gates:
 `tests/test_joint_replay_frontier_607.py`,
 `tests/test_joint_qualification_windows.py`,
-`tests/test_glm_joint_data_manifest_at_submit.py`. **Not claimed:** no
+`tests/glm_joint_data_manifest_support.py`. **Not claimed:** no
 resumed GPU subset has been run under a sealed frontier, so the ARC payoff
 and the resumed wall-clock are unmeasured here; this stamp records the
 contract.
@@ -16048,7 +16048,7 @@ or export verification. No full-campaign elapsed-time or energy improvement
 is claimed without paired profiles and both-box Netdata. Gates:
 `tests/test_tessera_joint_aura.py`, `tests/test_pwc_file_load_receipts.py`,
 `tests/test_tessera_selected_cache.py`,
-`tests/test_glm_joint_data_manifest_at_submit.py`.
+`tests/glm_joint_data_manifest_support.py`.
 
 Re-stamped (2026-09-13, `codex/sampled-stack-proposal-20260913`) for an
 **opt-in diagnostic whole-stack proposal adapter** (#597). The scoped
@@ -16303,7 +16303,7 @@ compressed bytes in the action key.
 The withdrawn 2026-09-13 b59 request retains its original seal and evidence; a
 new request must rebuild its manifest from these source bytes. Gates:
 `tests/test_selected_source_authentication.py`,
-`tests/test_glm_joint_data_manifest_at_submit.py`, and the joint prepare tests.
+`tests/glm_joint_data_manifest_support.py`, and the joint prepare tests.
 
 Research acquisition bridge (2026-09-13, `codex/glm-full-domain-price-bridge-20260913`, #581):
 `tessera_full_domain_acquisition` joins the grammar-derived complete rate domain
@@ -16996,7 +16996,7 @@ calibration, backend and compatibility records, which the pass opens after
 64 MiB plain-manifest ceiling: this read set was 105 MB of compact JSON, so
 the then-current submit path refused rather than truncating it. The deployed
 PB reader now accepts gzip as stated in the newer stamp above. Gates:
-`tests/test_glm_joint_data_manifest_at_submit.py`.
+`tests/glm_joint_data_manifest_support.py`.
 
 Re-stamped (2026-09-13, `pq/prefill-frontier-sweep`) for the **prefill-vs-
 accuracy frontier sweep** (#540, the sweep half of #237):
@@ -18932,7 +18932,7 @@ Caches without this policy stamp are invalidated through the existing manifest
 comparison, so replay cannot retain FP32 labels over values narrowed by an old
 reader. Parameter dtype and format policy are unchanged. CPU source-read,
 full streaming emission, serialized buffer-byte identity, and legacy-cache
-invalidation are covered by `tests/test_export_buffer_precision.py` and
+invalidation are covered by
 `tests/test_export_buffer_resume.py`; no served artifact gate is claimed.
 
 Re-stamped (2026-09-07, `codex/joint-fused-promotion-20260907`) for **explicit
@@ -19146,7 +19146,7 @@ Caches without this policy stamp are invalidated through the existing manifest
 comparison, so replay cannot retain FP32 labels over values narrowed by an old
 reader. Parameter dtype and format policy are unchanged. CPU source-read,
 full streaming emission, serialized buffer-byte identity, and legacy-cache
-invalidation are covered by `tests/test_export_buffer_precision.py` and
+invalidation are covered by
 `tests/test_export_buffer_resume.py`; no served artifact gate is claimed.
 
 Re-stamped (2026-09-07, `codex/joint-fused-promotion-20260907`) for **explicit
