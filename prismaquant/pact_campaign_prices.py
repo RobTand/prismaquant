@@ -33,13 +33,6 @@ def priced_frame_identities(priced, modules):
     return identities
 
 
-def require_sidecar_frames(priced, sidecars, digests):
-    """Refuse a served sidecar frame whose roles, container bytes or wire content differ from its Stage 2 price."""
-    for name, info in sidecars.items():
-        require(priced["frames"][f"{info['format']}/{name}"] == sidecar_frame_identity(info, digests),
-                f"served sidecar frame differs from priced wires at {name}")
-
-
 def bind_static_costs(info, units, costs, scale_ref, scales, *, assignment=None):
     if scales is None:
         return

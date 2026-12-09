@@ -336,7 +336,7 @@ def mount_paths_overlap(left, right):
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None):
+def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None, rust_root=None):
     image = spec["container"]["image"]
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
         raise RuntimeError("PACT container image must have a digest")
@@ -389,8 +389,9 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
         source = Path(mount["source"]).resolve()
         if (any(mount_paths_overlap(target, path) for path in PACT_PROTECTED_TARGETS)
                 or not mount.get("readonly") and mount_paths_overlap(source, TESSERA_PINS_ROOT)
-                or not mount.get("readonly") and any(mount_paths_overlap(source, root) for root in bank_roots)):
-            raise RuntimeError("PACT mount overlaps the Tessera source, contract, built bank, or image runtime")
+                or not mount.get("readonly") and any(mount_paths_overlap(source, root) for root in bank_roots)
+                or not mount.get("readonly") and rust_root and any(mount_paths_overlap(path, rust_root) for path in (source, target))):
+            raise RuntimeError("PACT mount overlaps the Tessera source, contract, built bank, Rust engines or image runtime")
 
 
 #: The native staged-input names the launcher alone supplies (``staged_launch.launch`` exports

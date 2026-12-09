@@ -10,6 +10,7 @@ from .campaign_container_spec import mount_paths_overlap, pact_built_extensions_
 from .campaign_container_spec import validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import DigestVerifyPool
+from .rust_engines import fleet_root
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
 from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, placement_feasible, placement_layout, qualified_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, write
@@ -340,10 +341,11 @@ def jobs(spec, base, output, published):
     if built_extensions is not None:
         common["built_extensions"] = built_extensions
     rows = []
-    if stage == "export-arm":
+    require(common.get("device", "cpu") in ("cpu", "cuda"), "device must be cpu or cuda")
+    if stage == "export-arm" and common.get("device", "cpu") == "cpu":
         # A host process: tools.pact_host_stage checks the producer tree before anything imports Tessera.
         for name, arm in spec["arms"].items():
-            require(not arm.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
+            require(not arm.keys() & {"image", "environment", "plan_inputs", "topology", "device"}, "arm overrides campaign identity")
             fields = common | dict(arm=name, **arm)
             if plan["shared_files"]:
                 require_body_view(fields, base)
@@ -357,7 +359,7 @@ def jobs(spec, base, output, published):
         write(output, "jobs.json", codec.encoded(rows))
         return
     def add(name, inputs, ranks):
-        require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology"}, "arm overrides campaign identity")
+        require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology", "device"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
         wires = set()
@@ -375,9 +377,10 @@ def jobs(spec, base, output, published):
         if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
             replica, = {Path(row["source"]).parent for row in plan["shared_files"]["files"].values()}
             mount(replica, replica)
-        if serving and plan["shared_files"]:
+        exported = serving or stage == "export-arm"  # A CUDA export reads its body view as mounts, like a serve.
+        if exported and plan["shared_files"]:
             view = payload["checkpoint_mounts"]
-            target = Path(payload["checkpoint"])
+            target = Path(payload["checkpoint" if serving else "body_source"])
             require(target.is_absolute(), "checkpoint mount target must be absolute")
             source_dir = pin(base,view).path.parent
             table = read_pin(base,view)
@@ -386,13 +389,15 @@ def jobs(spec, base, output, published):
                 require(Path(filename).name == filename and entry["read_only"] is True, "invalid checkpoint mount")
                 source = (source_dir/entry["source"]).resolve(strict=True)
                 mount(source, target/filename)
-        elif serving and not mounts:
-            target = Path(payload["checkpoint"]).resolve(strict=True)
+        elif exported and not mounts:
+            target = Path(payload["checkpoint"] if serving else plan["model"]).resolve(strict=True)
             mount(target, target)
         if serving and payload.get("kind") != "teacher":
             config = Path(plan["model"]) / "config.json"
             mount(config.resolve(strict=True), config)
         mount("/etc/hostname", SPARK_HOST_FILE)
+        rust = fleet_root(SPARK_PLACEMENT["placement"])
+        mount(rust, rust)  # The Rust engines are mandatory (cac2c364e).
         for tier in tiers or ():
             mount(tier["path"], tier["path"], readonly=False)
         writable = {results}
@@ -413,6 +418,13 @@ def jobs(spec, base, output, published):
                                    if not any(path.is_relative_to(parent) for parent in roots)
                                    and (not path.is_relative_to(root)
                                         or any(path.is_relative_to(directory) for directory in writable))}
+        if stage == "export-arm":  # A container export reads the cached wires at the paths that catalog.json names.
+            blocked = {*PACT_PROTECTED_TARGETS, SPARK_HOST_FILE.parent, Path(checkout["source"]),
+                       *writable, *(path.resolve() for path in writable), *map(Path, mounts)}
+            require(not any(mount_paths_overlap(path, other) for path in catalog_wires for other in blocked),
+                    "cached wire directory overlaps a writable, protected or mounted directory")
+            roots = _wire_mount_roots(catalog_wires, blocked)
+            directories = roots | {path for path in directories if not any(path.is_relative_to(r) for r in roots)}
         for path in sorted(directories - {root}):
             if str(path) not in mounts:
                 mount(path, path)
@@ -442,9 +454,9 @@ def jobs(spec, base, output, published):
                 build_json_sha256=built_extensions["build_json_sha256"],
             )
         launch_arg = codec.text(launch)
-        if shards is not None or tiers or built_mount is not None:
+        if shards is not None or tiers or built_mount is not None or stage == "export-arm":
             validate_container(launch)
-            validate_pact_mounts(launch, stage, launch["container"]["mounts"], Path(checkout["source"]))
+            validate_pact_mounts(launch, stage, launch["container"]["mounts"], Path(checkout["source"]), rust_root=Path(rust))
             # Linux allows 32 pages per argument, including the terminator. Use 4 KiB pages.
             require(len(launch_arg) < 128 * 1024,
                     f"{stage} mounts exceed the Linux argument limit ({len(launch_arg) + 1} bytes). "
@@ -490,7 +502,14 @@ def jobs(spec, base, output, published):
         if bundled:
             for name, bundle in _layer_bundles(shards, layer_width, plan, prefix):
                 add(name, dict(shards=bundle), 1)
-    elif serving:
+    elif serving or stage == "export-arm":
+        if stage == "export-arm":
+            catalog = read_pin(base, common["catalog"])
+            catalog_wires = {Path(row["rel_path"]).parent for units in catalog["catalog"].values()
+                             for record in units.values() for row in wire_roles(record)}
+            if scales := catalog["input_scales"]:  # export_arm reads the input scales that the catalog pins
+                catalog_wires.add(pin(base, scales).path.resolve().parent)
+            require(all(path.is_absolute() for path in catalog_wires), "catalog wire paths must be absolute")
         if stage == "stage2":
             placements, orders = [], []
             for name, arm in spec["arms"].items():
@@ -502,7 +521,7 @@ def jobs(spec, base, output, published):
             require(len(set(orders)) <= 1, "submitted mixed arms use different execution orders")
             require_submitted_pairs(placements)
         for name, arm in spec["arms"].items():
-            add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"])
+            add(f"{stage}-{campaign_label(name)}", dict(arm=name, **arm), plan["tensor_parallel"] if serving else 1)
     require(rows, "empty measurement job set")
     write(output, "jobs.json", codec.encoded(rows))
 

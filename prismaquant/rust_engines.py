@@ -275,6 +275,19 @@ def _manifest_docs() -> Iterable[tuple[str, object]]:
     yield f"{DEFAULT_MANIFESTS_PATH}[{platform.machine()}]", doc
 
 
+def fleet_root(arch: str) -> str:
+    """The directory of the published ``arch`` engines, which a container mounts read-only."""
+    doc = json.loads(DEFAULT_MANIFESTS_PATH.read_text(encoding="utf-8"), object_pairs_hook=_manifest_object_pairs)
+    crates = (doc.get("architectures") or {}).get(arch, {}).get("crates") if doc.get("schema") == MANIFESTS_INDEX_SCHEMA else None
+    if not isinstance(crates, dict) or not crates:
+        raise RustEnvError(f"{DEFAULT_MANIFESTS_PATH.name} publishes no {arch} engines")
+    root = posixpath.commonpath([posixpath.dirname(_validate_normalized_abs_path(
+        entry.get("path") if isinstance(entry, dict) else None, crate)) for crate, entry in crates.items()])
+    if root in ("/", "/mnt", "/mnt/shared"):
+        raise RustEnvError(f"the published {arch} engines share no private directory: {root}")
+    return root
+
+
 def _usable(source: str, entry: object, crate: str) -> bool:
     """A local entry built from the current sources, or a published one whose directory is on this host."""
     if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
