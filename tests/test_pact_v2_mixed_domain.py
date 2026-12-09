@@ -109,9 +109,9 @@ def test_bracket_prices_high_bf16_and_checks_both_anchors(tmp_path):
         anchor_hi_ticks=111, held_out=[trial(lane, [2560], 104)], evidence="trials")
     raw["fused_models"] = [row]
     pin_timing_capture(tmp_path, raw, "trials", {"held_out":[held_out_capture(row)]})
-    # BF16 native dense retains padded words, an L14 table, two scale arrays, run descriptors and column maps.
+    # CUDA LANE_FUSED BF16 (value): words + module/role wscales + init + has_init + runs + bdesc + table16.
     def expected(q):
-        return 512*256*(q//256)//8 + 32768 + 2*256*4 + 16 + 256*8
+        return 512*256*(q//256)//8 + 2*256*4 + 256*4 + 4 + 32 + 48*(256//32) + 32768
     raw["resident_inventory"] = [backing(f"{q}/lm_head","lm_head","native",expected(q)) for q in (qs[0],qs[-1])]
     receipt, ref = seal(tmp_path, raw)
     model, = receipt.fused_models
@@ -174,8 +174,8 @@ def test_bracket_prices_high_bf16_and_checks_both_anchors(tmp_path):
 
 @pytest.mark.parametrize("family", [FP8, BF, FP4])
 @pytest.mark.parametrize("method", ["per_projection","per_expert","expert_strata"])
-def test_routed_class_prices(tmp_path, family, method):
-    multi = method != "per_projection" and family != FP4
+def test_routed_class_prices(tmp_path, monkeypatch, family, method):
+    multi = method != "per_projection"
     receipt, _, uses, losses, blobs, size = routed_case(tmp_path, family, 2, multi)
     frames, times = routed_catalog_and_times(receipt, uses, blobs)
     options = compose_routed_moe_mixed_options(receipt, uses, losses, blobs, granularity=method, max_strata=2,
@@ -199,10 +199,13 @@ def test_routed_class_prices(tmp_path, family, method):
     with pytest.raises(ValueError, match="gate"):
         expert_profiles(op, (768,1024,768)*2)
     if family == FP4:
-        assert any(o.assignment[uses[0].members[0]] == op.candidate(768) and
-                   o.assignment[uses[0].members[2]] == op.candidate(1024) for o in options)
+        if not multi:
+            assert any(o.assignment[uses[0].members[0]] == op.candidate(768) and
+                       o.assignment[uses[0].members[2]] == op.candidate(1024) for o in options)
+        assert expert_profiles(op, (768, 768, 768, 1024, 1024, 768)) == ((768, 768), (1024, 768))
+        monkeypatch.setattr("prismaquant.activation_operators._tessera_e2m1_multiclass_capable", lambda: False)
         with pytest.raises(ValueError, match="experts disagree"):
-            expert_profiles(op,(768,768,768,1024,1024,768))
+            expert_profiles(op, (768, 768, 768, 1024, 1024, 768))
     if family == BF:
         model, = receipt.fused_models
         shifted = replace(model, lane=routed_class_launch_pair("value", uniform=multi))
@@ -913,5 +916,7 @@ def test_dense_bracket_residency_matches_exporter(family, contract, rungs):
         rate, extra = divmod(q * arity, 256)
         roles.append(dict(rows=count, cols=256, rates=[rate]*(256-extra)+[rate+1]*extra,
                           window_bits=14, tile_rows=512, arity=arity, half=16))
-    expected = dense_resident_bytes_resident_mode(native, sum(rows), 256, native_roles=roles, activation_contract=contract)
+    native_library = {BF: "value", FP8: "e4m3mma", FP4: None}[family]
+    expected = dense_resident_bytes_resident_mode(
+        native, sum(rows), 256, native_roles=roles, activation_contract=contract, native_library=native_library)
     assert _dense_window_bytes(op, rungs) == expected

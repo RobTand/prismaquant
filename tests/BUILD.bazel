@@ -15861,6 +15861,7 @@ pq_py_library(
     data = [
         "//:files/prismaquant/tessera_runtime",
         "//:tools/measure_vllm_full_kl.py",
+        "//:tools/serve_fingerprint.py",
     ],
     deps = [
         "//:prismaquant/__init__",
@@ -47349,6 +47350,7 @@ pq_py_library(
     data = [
         "//:files/prismaquant/tessera_runtime",
         "//:tools/measure_vllm_wikitext_ppl.py",
+        "//:tools/serve_fingerprint.py",
     ],
     deps = [
         "//:prismaquant/__init__",

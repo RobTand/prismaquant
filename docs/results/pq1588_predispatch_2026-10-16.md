@@ -141,3 +141,10 @@ The contract SHA-256 is `0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51e
 The grammar SHA-256 is `ba216df21824500f83cd347ec5da1c6eb112eaa67fd6bffc9c28d3121aebc0e8`.
 The JSON records the current cell coverage for the 14 requested rows.
 The hour estimates and unpriced flags retain their October values.
+
+## Contract v86 pin update, 2026-12-09
+
+The producer and serving pin is `d4cc54645c7adee5cc89dcb1de49df25101d293f`.
+The contract SHA-256 is `04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c`.
+The grammar SHA-256 is `9bafb08dc651b8c7bef98e1f5a227b7d3995c00b86ea42f0860458bdc0c4b1d5`.
+The exporter and wire recipe digests are unchanged. The 14 requested rows retain their cell coverage and October estimates.

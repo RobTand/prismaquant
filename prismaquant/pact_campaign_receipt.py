@@ -132,7 +132,8 @@ def _parse_pos_int_key(key, label):
 
 
 def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_arms=False,
-                       expected_measurement=None, expected_runtime=None, expected_binaries=None, expected_prime=None):
+                       expected_measurement=None, expected_runtime=None, expected_binaries=None, expected_prime=None,
+                       expected_manifests=None):
     require(isinstance(source, dict), "routed fit measurement source must be a JSON object")
     if set(source) == {"samples_ab_ms"}:
         require(not require_pinned_arms, "Stage 2 routed_class_fit requires pinned {trials, census, module} measurements")
@@ -149,11 +150,14 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
             "routed fit source must specify either samples_ab_ms or {trials, census, module}")
     trials_pins, census_pins, module = source["trials"], source["census"], source["module"]
     manifest_pin = source.get("manifest")
+    require(manifest_pin is not None or not require_pinned_arms, "Stage 2 routed fit arm requires its manifest pin")
+    if manifest_pin is not None:
+        read_pin(base, manifest_pin)
     degree = scope.tensor_parallel
     require(isinstance(module, str) and module in op.modules and isinstance(trials_pins, list) and isinstance(census_pins, list)
             and len(trials_pins) == len(census_pins) == degree,
             "routed fit arm measurement requires one trial and census pin per TP rank for an operator module")
-    rank_series, arm_profiles, pin_refs = [], None, []
+    rank_series, arm_profiles, pin_refs, arm_run = [], None, [], None
     expected_phase = scope.phases[phase]
     for r, (t_pin, c_pin) in enumerate(zip(trials_pins, census_pins, strict=True)):
         census_doc = read_pin(base, c_pin)
@@ -172,6 +176,24 @@ def _read_paired_ab_ms(source, base, *, phase, lane, op, scope, require_pinned_a
                 and meas.get("plan_inputs_sha256") == scope.profile_sha256
                 and meas.get("routing_sha256") == scope.routing_trace_sha256,
                 "routed fit trial does not match its rank census or Stage 2 plan")
+        # A fit arm is a uniform or blocked placement; its order digest, when named, is a real SHA-256.
+        placement = census_doc.get("placement")
+        layout = placement.get("layout") if isinstance(placement, dict) else None
+        order_doc = placement.get("execution_order") if layout else None
+        order = order_doc.get("sha256") if isinstance(order_doc, dict) else None
+        arm_name = census_doc.get("arm")
+        require(layout in ("uniform", "blocked")
+                and ("execution_order" not in placement or is_sha256hex(order))
+                and (layout == "uniform" or order is not None)
+                and ("execution_order_sha256" not in meas or order is not None)
+                and meas.get("execution_order_sha256") == order
+                and isinstance(arm_name, str) and arm_name
+                and (expected_manifests or {}).get(arm_name, manifest_sha) == manifest_sha,
+                "routed fit census execution order or Stage 2 arm manifest differs")
+        # Every rank's file must come from the one run the max below pools (as Stage 2's arm loop requires).
+        run = (meas, layout, order, arm_name, manifest_sha)
+        require(arm_run in (None, run), "routed fit ranks come from different runs (measurement, placement, arm or manifest)")
+        arm_run = run
         ph = meas.get("phases", {}).get(phase)
         require(isinstance(ph, dict) and isinstance(ph.get("windows"), list) and ph["windows"]
                 and type(ph.get("context_length")) is int and ph["context_length"] > 0
@@ -284,7 +306,7 @@ def _operator_routing_histogram(op, scope):
 def fit_routed_class_models(fit_spec, base, *, scope: ComminglingScope, ticks_per_ms: int = 1_000_000,
                             default_evidence_key: str = "routed_fit", require_pinned_arms: bool = False,
                             expected_measurement=None, expected_runtime=None, expected_binaries=None,
-                            expected_prime=None, audit_pins=None):
+                            expected_prime=None, expected_manifests=None, audit_pins=None):
     """Deterministically fit and verify routed_class_additive_v1 models from pinned paired Stage 2 measurements."""
     require(type(ticks_per_ms) is int and ticks_per_ms > 0, "invalid ticks_per_ms")
     require(isinstance(fit_spec, dict), "routed_class_fit must be a JSON object or pin")
@@ -334,18 +356,21 @@ def fit_routed_class_models(fit_spec, base, *, scope: ComminglingScope, ticks_pe
         total_weight = sum(weights)
         read_kw = dict(phase=phase, lane=lane, op=op, scope=scope, require_pinned_arms=require_pinned_arms,
                        expected_measurement=expected_measurement, expected_runtime=expected_runtime,
-                       expected_binaries=expected_binaries, expected_prime=expected_prime)
+                       expected_binaries=expected_binaries, expected_prime=expected_prime,
+                       expected_manifests=expected_manifests)
         control_profiles = {((ref_q, ref_q),) * len(weights)}
         control_pin_shas = set()
 
-        def _record_audit(refs):
+        def _record_audit(refs, source):
             if audit_pins is not None:
                 for t_pin, c_pin in refs:
                     audit_pins.append((fit_base, "trials", t_pin))
                     audit_pins.append((fit_base, "census", c_pin))
+                if source.get("manifest") is not None:
+                    audit_pins.append((fit_base, "manifest", source["manifest"]))
 
         ref_pairs, ref_profiles, ref_refs = _read_paired_ab_ms(entry["reference"], fit_base, **read_kw)
-        _record_audit(ref_refs)
+        _record_audit(ref_refs, entry["reference"])
         control_pin_shas.update((t["sha256"], c["sha256"]) for t, c in ref_refs)
         if ref_profiles is not None:
             require(ref_profiles == ((ref_q, ref_q),) * len(weights),
@@ -361,7 +386,7 @@ def fit_routed_class_models(fit_spec, base, *, scope: ComminglingScope, ticks_pe
                 coord = _parse_pos_int_key(raw_k, label)
                 require(coord not in measured, f"duplicate {label} coordinate {coord}")
                 pairs, profiles, refs = _read_paired_ab_ms(src, fit_base, **read_kw)
-                _record_audit(refs)
+                _record_audit(refs, src)
                 control_pin_shas.update((t["sha256"], c["sha256"]) for t, c in refs)
                 raw_ticks, _, _ = _paired_tick_summary(pairs, ticks_per_ms=ticks_per_ms, min_ticks=min_ticks)
                 if adjust is not None:
@@ -424,7 +449,7 @@ def fit_routed_class_models(fit_spec, base, *, scope: ComminglingScope, ticks_pe
 
         raw_held = entry["held_out"]
         require(isinstance(raw_held, list) and raw_held, "routed fit requires held_out verification trials")
-        held_trials, seen_held = [], set()
+        held_trials, seen_held, held_pin_shas = [], set(), set()
         for trial in raw_held:
             require(isinstance(trial, dict) and set(trial) <= {"stratum", "q", "measurement", "lane"}
                     and {"stratum", "q", "measurement"} <= set(trial),
@@ -440,9 +465,11 @@ def fit_routed_class_models(fit_spec, base, *, scope: ComminglingScope, ticks_pe
             require((stratum, tuple(q)) not in seen_held, "duplicate routed fit held_out trial")
             seen_held.add((stratum, tuple(q)))
             h_pairs, h_profiles, h_refs = _read_paired_ab_ms(trial["measurement"], fit_base, **read_kw)
-            _record_audit(h_refs)
-            require({(t["sha256"], c["sha256"]) for t, c in h_refs}.isdisjoint(control_pin_shas),
-                    "routed fit held_out measurement reuses a control arm")
+            _record_audit(h_refs, trial["measurement"])
+            h_shas = {(t["sha256"], c["sha256"]) for t, c in h_refs}
+            require(h_shas.isdisjoint(control_pin_shas), "routed fit held_out measurement reuses a control arm")
+            require(h_shas.isdisjoint(held_pin_shas), "routed fit held_out measurement reuses another held-out trial")
+            held_pin_shas |= h_shas
             if h_profiles is not None:
                 require([v for pair in h_profiles for v in pair] == q,
                         "routed fit held_out census rungs differ from declared q")
@@ -854,6 +881,7 @@ def assemble_stage2(spec, base, output):
                 "phases": coordinates["fit"],
             },
             expected_runtime=runtime, expected_binaries=binaries, expected_prime=prime,
+            expected_manifests={arm: records["manifest"]["sha256"] for arm, records in spec["arms"].items()},
             audit_pins=audit_pins,
         )
         existing_keys = {(m.get("operator"), m.get("phase"), tuple(m.get("lane", ()))) for m in models if isinstance(m, dict)}

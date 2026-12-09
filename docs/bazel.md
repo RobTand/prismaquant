@@ -162,14 +162,16 @@ x64 executors. Post-merge records stay on `selfhosted-amd64`, because they run o
 shard at a time and give the times in `tools/ci/gate_durations.json`.
 The lowest third of the shards, at least one, send the remote execution headers
 `use-self-hosted-executors=false` and `Pool=default` (`bbrun.pool_headers`).
-The other shards stay on `selfhosted-amd64`. The planner fills the cloud shards
-with the longest tests, up to their share of the estimated time, and balances the
-rest across the self-hosted shards. Bazel computes the action key on the client
+The other shards stay on `selfhosted-amd64`. The planner gives each shard its
+pool's measured rate divided among that pool's shards (`bazel_gate.POOL_RATES`,
+in `gate_durations.json` seconds per wall second). Longest first, it puts each test
+on the shard that would finish it first, so both pools finish together and the
+cloud shards take the longest tests. Bazel computes the action key on the client
 from the platform properties. The headers are request metadata that BuildBuddy
 applies after those properties, so they do not change the key. Thus both pools
 read and write the same action-cache entries: the prequeue and gate shard counts
-and pool splits can differ without a cache miss. Prequeue starts its shards in
-pairs of one cloud and one self-hosted shard and sends `--cloud` to `bbrun.py`
+and pool splits can differ without a cache miss. Prequeue starts all of its shards and
+the hosted lane at once, then reads each result. It sends `--cloud` to `bbrun.py`
 for each cloud shard.
 
 PR fallback submits six amd64 shards. For an impacted PR, each shard budget is
@@ -183,8 +185,9 @@ selected tests. Each child runs one partition. Post-merge records and
 development runs submit one shard at a time. Concurrent amd64 shards share the
 budget of their pool: 36 jobs on `selfhosted-amd64` and 16 on cloud x64. Each
 shard sets `--jobs` to its pool budget divided by the number of its pool's shards
-in the batch, rounded down, with a maximum of 16: 8 for each cloud shard and 9
-for each self-hosted shard of a six-shard PR gate, and 16 for a record shard. Each arm64
+in the batch, rounded down, with a maximum of 16 (`bazel_gate.pool_jobs`): 8 for each
+cloud shard and 9 for each self-hosted shard of a six-shard PR gate or prequeue, and
+16 for a record shard. Each arm64
 shard uses `--jobs=16`. Each child runner has a 55-minute request cap and a
 58-minute controller deadline. GitHub allows 140 minutes for the job.
 Mergify applies its separate 90-minute check timeout.
@@ -192,8 +195,8 @@ Mergify applies its separate 90-minute check timeout.
 `tools/ci/gate_durations.json` records the sum of executor seconds across test
 shards from amd64 post-merge records. The generator splits tests above 60 seconds
 into up to eight shards. Run `python tools/ci/record_durations.py LOG...` to update the file times.
-The planner assigns the longest tests first to the shard with the lowest total
-time. It uses the median for untimed tests and distributes build-only targets by
+The planner assigns the longest tests first to the shard that would finish them
+first. It uses the median for untimed tests and distributes build-only targets by
 count. Without matching file times, the planner uses test counts and distributes
 targets by count.
 
