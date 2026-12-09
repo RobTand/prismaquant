@@ -20,6 +20,7 @@ from experiments import glm_tr3_full_vocab as exp
 from experiments import build_glm_tr3_teacher as teacher
 from experiments import measure_glm_tr3_vllm as served
 from experiments import authenticate_glm_tr3_source as authentication
+import tracemalloc
 
 ROOT = Path(__file__).resolve().parents[1]
 FULL_VOCAB = ROOT / "experiments" / "glm_tr3_full_vocab.py"
@@ -1603,3 +1604,42 @@ def test_tr3_pair_dumps_requires_matching_manifest_binding(tr3_execution_dumps, 
     dump["serve_manifest"]["runtime_binding"]["engine_kwargs"]["enforce_eager"] = side == "compiled"
     with pytest.raises(ValueError, match="manifest runtime binding"):
         served.check_paired_execution_dumps(compiled, eager)
+
+
+# Exercise the real single-buffer memory gate inside a caller's trace session.
+@pytest.mark.parametrize("allocation_state", ["retained", "historical"])
+def test_single_buffer_gate_isolates_existing_traces(tmp_path, monkeypatch, allocation_state):
+    already_tracing = tracemalloc.is_tracing()
+    traceback_limit = tracemalloc.get_traceback_limit() if already_tracing else 1
+    try:
+        if not already_tracing:
+            test_teacher_window_single_read_holds_one_window_on_the_host(tmp_path)
+            assert not tracemalloc.is_tracing(), "memory gate left tracing enabled"
+            tracemalloc.start()
+
+        # More than the gate's ~4 MiB window. The retained case requires
+        # subtracting current traced bytes; the released case requires ignoring
+        # a historical peak. Keep the retained object alive across both loads.
+        unrelated = bytearray(16 * 1024 * 1024)
+        if allocation_state == "historical":
+            del unrelated
+
+        test_teacher_window_single_read_holds_one_window_on_the_host(tmp_path)
+        assert tracemalloc.is_tracing(), "memory gate stopped its caller's tracing"
+
+        # A numerically correct but two-copy loader must still fail this gate.
+        # The first invocation above always exercises the production loader.
+        def two_copy_load(path, descriptor):
+            return np.load(io.BytesIO(path.read_bytes()), allow_pickle=False)
+
+        monkeypatch.setattr(served, "load_teacher_window", two_copy_load)
+        with pytest.raises(AssertionError):
+            test_teacher_window_single_read_holds_one_window_on_the_host(tmp_path)
+        assert tracemalloc.is_tracing(), "failing memory gate stopped its caller's tracing"
+    finally:
+        if not already_tracing:
+            tracemalloc.stop()
+        elif not tracemalloc.is_tracing():
+            # Best-effort cleanup after a broken gate: restarting cannot restore
+            # the caller's lost traces, and must not count as preservation.
+            tracemalloc.start(traceback_limit)

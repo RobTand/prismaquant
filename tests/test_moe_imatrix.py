@@ -18,6 +18,7 @@ from prismaquant.moe_imatrix import (
     _load_tensors,
     synthesize_packed_expert_col_weights,
 )
+from prismaquant.moe_imatrix import canonical_imatrix_sha256
 
 HID, INTER, E = 16, 8, 2
 
@@ -437,3 +438,11 @@ def test_synthesize_packed_minimax_m2_uses_live_packed_prefix(tmp_path):
         rows[0].square().mean(0).reshape(1, 1, -1),
         rtol=0, atol=0,
     )
+
+
+def test_imatrix_value_hash_is_qname_sorted_and_value_sensitive():
+    first = {"b": torch.tensor([2.0]), "a": torch.tensor([1.0])}
+    second = {"a": torch.tensor([1.0]), "b": torch.tensor([2.0])}
+    assert canonical_imatrix_sha256(first) == canonical_imatrix_sha256(second)
+    second["b"] = torch.tensor([3.0])
+    assert canonical_imatrix_sha256(first) != canonical_imatrix_sha256(second)
