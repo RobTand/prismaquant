@@ -7669,6 +7669,7 @@ pq_py_library(
         "//:prismaquant/full_engine_resource_report",
         "//:prismaquant/measured_runtime_prices",
         "//:prismaquant/runtime_provenance",
+        "//:prismaquant/transient_charge_boundary",
         ":test_full_engine_resource_report_lib",
         "@pq_pip//pytest",
     ],

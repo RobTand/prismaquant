@@ -324,14 +324,14 @@ def test_a_budget_or_charge_vector_must_cover_every_rank(budgets, charge, diagno
                            charge_per_rank=charge, charge_refusal=None)
 
 
-def _ranked_row(prefill_ms, residents, *, world=2):
+def _ranked_row(prefill_ms, residents, *, world=2, activation=0):
     return RuntimeRankResources.from_dict(
         {"schema": RANK_RESOURCES_SCHEMA, "world_size": world, "timing_rule": RANK_TIMING_RULE,
          "prefill_ms": prefill_ms, "decode_ms": None,
          "rank_medians_ms": {"prefill": [prefill_ms] * world, "decode": [None] * world},
          "wire_bytes": 1000, "wire_sha256": "0" * 64,
          "ranks": [{"rank": rank, "resident_bytes": residents[rank], "peak_scratch_bytes": 0,
-                    "activation_bytes": 0, "workspace_resident_bytes": 0,
+                    "activation_bytes": activation, "workspace_resident_bytes": 0,
                     "workspace_sha256": "a" * 64, "bound_sha256": "b" * 64}
                    for rank in range(world)]},
         tensor_parallel=world)
@@ -374,6 +374,28 @@ def test_a_rank_budget_forces_the_frontier_to_keep_the_option_that_fits():
                                       rank_devices=_admitted_bounds([1000, 800], [1, 1]))
     assert [allocation.assignment["unit"] for allocation in budgeted] == ["SLOW"]
     assert budgeted[0].device_bytes is None, "a ranked row publishes no scalar device total"
+
+
+def test_the_rank_budget_adds_row_activation_only_where_the_boundary_charges_it():
+    """#6093: under v1 the row activation is a witness, and the fixed charge owns that term."""
+    from prismaquant.allocator_solver import Candidate, solve_runtime_frontier
+    from prismaquant.transient_charge_boundary import BOUNDARIES, BOUNDARY_V1
+
+    def solve(budgets, boundary):
+        diag = {}
+        frontier = solve_runtime_frontier(
+            {"unit": [Candidate("ONLY", 4.0, 1000, 1.0)]},
+            {("unit", "ONLY"): _ranked_row(1.0, [100, 100], activation=500)},
+            max_memory_bytes=10 ** 6, max_prefill_ms=10.0, diagnostics=diag, boundary=boundary,
+            rank_devices=_admitted_bounds(budgets, [20, 20]))
+        return bool(frontier), diag["row_activation_charged"]
+
+    v1 = BOUNDARIES[BOUNDARY_V1]
+    assert solve([150, 150], v1) == (True, False), "100 resident + 20 fixed fits; 500 is a witness"
+    assert solve([119, 150], v1) == (False, False)
+    assert solve([150, 150], None) == (False, True), "no boundary charges 100 + 500 + 20"
+    assert solve([620, 620], None) == (True, True)
+    assert solve([619, 620], None) == (False, True)
 
 
 def _workspace_row(prefill_ms, residents, workspace, *, world=2):
