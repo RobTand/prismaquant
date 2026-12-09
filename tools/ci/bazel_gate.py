@@ -43,10 +43,11 @@ CLOUD_TASK_BUDGET = 16
 # bbrun.pool_headers(cloud=True); tests/test_prequeue.py keeps the two equal.
 CLOUD_HEADERS = ['--remote_exec_header=x-buildbuddy-platform.use-self-hosted-executors=false',
                  '--remote_exec_header=x-buildbuddy-platform.Pool=default']
-# Pool throughput in gate_durations.json seconds per wall second, keyed by cloud. Medians of uncached fallback
-# prequeue shards of 5,888 estimated seconds, one shard per pool at --jobs=16 (Flux pq5975-prequeue-96kQLC, IkmbbK,
-# ItwCsw and tXl17S, 2026-12-08 14:21-16:26Z): 7 cloud x64 shards, median 226.2 s; 12 selfhosted-amd64, 548.6 s.
-POOL_RATES = {True: 5888 / 226.2, False: 5888 / 548.6}
+# Pool throughput in gate_durations.json seconds per wall second, keyed by cloud: each pool's estimated seconds
+# over its median shard wall time, with all six shards concurrent at 8 cloud and 9 self-hosted jobs (fallback
+# prequeue Flux f7FLKbXEJGF, 2026-12-09 04:31-05:13Z): cloud x64 25,029.7 s in 587.4 s; selfhosted-amd64
+# 10,319.5 s in 2,410.9 s.
+POOL_RATES = {True: 25029.7 / 587.4, False: 10319.5 / 2410.9}
 
 
 def cloud_shard(index, count):
