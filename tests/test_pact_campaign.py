@@ -3825,7 +3825,7 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
                 caps=dict(wire=None, resident=None, placement=None, latency_ms=None),
                 objective="workload_ms", max_loss_rel=2)
 
-    def edition(name, allowed, settings):
+    def edition(name, allowed, settings, goal="frontier"):
         output = tmp_path / name
         priced_schedule = schedule if allowed is None else subset_priced_schedule(
             schedule, allowed, fixed_formats=fixed_formats.values())
@@ -3836,7 +3836,7 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
                       stock=fixed_owners, fixed_frames=fixed_frames, shared_bf16_bytes=0, quantizable_params=400, uniform_endpoints={},
                       members={"x": ["x"]}, frames=frames, cell_launch_agreement={}, decode_once="0", **menu_input)
         price_pin = write(output, "prices.json", codec.encoded(prices))
-        pact_campaign.solve_campaign(shared | dict(schedule=schedule_pin, cases={"decode": settings}, goal="frontier", limits={}),
+        pact_campaign.solve_campaign(shared | dict(schedule=schedule_pin, cases={"decode": settings}, goal=goal, limits={}),
                                      tmp_path, output, schedule_base=output)
         solved = output / "stage3_frontier_summary.json"
         frontier = campaign_json((output / "decode/frontier.json").read_bytes())
@@ -3970,6 +3970,21 @@ def test_stage3_variant_frontiers_share_prices_and_compare_exact_budgets(tmp_pat
     assert matched["resident_budget_bytes"] == 110
     assert (matched["delta_surrogate_loss"], matched["delta_workload_latency_ms"]) == ("-1", "3/2")
     assert comparison["matched_resident_budgets"]["blackwell"]["universal"]["decode"][0]["matched_point_id"] is None
+    if change == "none":
+        # Each edition gives one optimum under the same 110-byte resident cap. BF16 needs 150 bytes.
+        capped = case | {"max_loss_rel": None, "caps": case["caps"] | {"resident": [110]}}
+        optimum = compare_variant_frontiers({name: edition(name + "-optimum", allowed, capped, goal="optimum")[0]
+                                             for name, allowed in (("blackwell", full), ("universal", universal))}, tmp_path)
+        solved = {name: row["cases"]["decode"] for name, row in optimum["variants"].items()}
+        assert all(row["goal"] == "optimum" and row["caps"]["resident"] == [110] for row in solved.values())
+        assert {name: [(p["total_resident_bytes"], p["surrogate_loss"], p["marginal_loss_per_gb"]) for p in row["pareto_curve"]]
+                for name, row in solved.items()} == {"blackwell": [(60, 3, {"wire": None, "resident": None})],
+                                                     "universal": [(110, 4, {"wire": None, "resident": None})]}
+        budgets = optimum["matched_resident_budgets"]
+        row, = budgets["universal"]["blackwell"]["decode"]
+        assert (row["resident_budget_bytes"], row["delta_surrogate_loss"], row["delta_workload_latency_ms"]) == (110, "-1", "3/2")
+        row, = budgets["blackwell"]["universal"]["decode"]
+        assert (row["resident_budget_bytes"], row["matched_point_id"]) == (60, None)
 
     def compare_one(name, refs):
         return compare_variant_frontiers({"blackwell": variants["blackwell"], name: refs}, tmp_path)

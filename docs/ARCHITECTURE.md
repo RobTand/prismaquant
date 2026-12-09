@@ -26120,9 +26120,12 @@ Run `python -m prismaquant.pact_campaign compare-variants SPEC OUT`. Give
 files. The comparison verifies the Stage 0–2 files, replays the pinned solve,
 and checks each point's replay proof for exact wire and resident byte totals.
 Rust replays require a Spark host. Each case requires a complete, nonempty
-frontier and the same solve policy in every edition. The policy
-includes the selection rule and relative loss tolerance. A null tolerance
+frontier and the same solve policy in every edition. The goal can be
+`frontier` or `optimum` (#6179). The policy includes the goal, the caps,
+the selection rule and relative loss tolerance. A null tolerance
 and a zero tolerance are different policies.
+A case with a cap that only one edition uses, such as its minimum resident bytes, makes the policies differ.
+For the comparison, use `join-solve` to join only the shared cases into a second solve summary, and report that summary.
 `variant_frontier_comparison.json` pairs each point with the lowest-loss point
 in each other edition that fits its resident byte budget on every rank.
 Ties favor lower workload latency, then point ID. The exact deltas are target
@@ -26167,8 +26170,20 @@ placement, order, arm and manifest before the per-repetition rank maximum pools 
 **PACT checkpoint catalog (#5869).** Run
 `python -m prismaquant.pact_campaign package SPEC OUT` after the Stage 3 reports.
 Give `variants` three entries, `a16`, `fp8` and `blackwell`. Each entry supplies
-the pinned `prices` and `summary` files and the name of a complete,
-unconstrained `case`. The reports must use the same text-only TP1 census
+the pinned `prices` and `summary` files and either `case` or `cases`.
+`case` names a complete, unconstrained `frontier` case.
+`cases` lists complete `optimum` cases (#6179). Use it when the `frontier` search cannot complete.
+Each listed case must hold one point and can cap only `resident`.
+The list must give a point at the minimum resident bytes and a point at the saturation bytes.
+The minimum is the fixed floor plus the smallest choice of each block.
+The saturation bytes are the fixed floor plus, for each block, the smallest choice that has the lowest loss of the block.
+The saturation point must have the lowest loss. A case with a resident cap at the saturation bytes gives this point.
+An uncapped case can be above it, because the solver breaks a loss tie on wire bytes before resident bytes.
+These sums are exact only when each census backing of a block has no owner in a second module. The catalog refuses any other census.
+The catalog then holds one exact optimum for each cap. `select` gives the published point with the lowest loss that fits the budget.
+That is the exact optimum at each cap. Between two caps, the loss is not above the optimum of the lower cap.
+`verify --spec` replays the cases of the spec and refuses a catalog whose frontier rows differ from that replay.
+The reports must use the same text-only TP1 census
 and Stage 0–2 inputs. Blackwell must cover every block's candidate formats
 in the pinned topology. Each lower tier must keep all choices it admits
 and use the same prices and frame evidence. Shared fixed frames must use

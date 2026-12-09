@@ -3,7 +3,6 @@
 from collections import defaultdict
 from contextlib import ExitStack
 from fractions import Fraction
-from math import lcm
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,7 +10,7 @@ from . import io_rs
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, read_pin, role_digest, wire_roles, write
 from .pact_campaign_report import (
-    _campaign_prices, _catalog_source, _edition_prices as _edition_prices, _measured_embedding_resident_bytes,
+    _campaign_prices, _catalog_curves, _catalog_source, _edition_prices as _edition_prices, _measured_embedding_resident_bytes,
     _optional_residency, _resident_backings,
 )
 from .pact_campaign_roles import (
@@ -41,34 +40,6 @@ def _embed_filename(fmt):
     name = f"embed-tokens-{fmt.lower()}.safetensors"
     require(flat_filename(name) and len(name) <= 255, f"invalid embedding format {fmt}")
     return name
-
-
-def _project_frontier(frontier, members, blocks, allowed, loss_scale, fixed_wire, width):
-    candidates = []
-    expected_units = {unit for units in members.values() for unit in units}
-    indexes = {block: {fmt: i for i, fmt in enumerate(sorted(menu))} for block, menu in blocks.items()}
-    for point in frontier["points"]:
-        assignment = point["assignment"]
-        require(assignment.keys() == expected_units, "frontier point has an incomplete block assignment")
-        indices = []
-        wire = loss = 0
-        for block, menu in blocks.items():
-            fmt = block_format_key({unit: assignment[unit] for unit in members[block]})
-            require(fmt in allowed[block], "frontier format is outside its edition menu")
-            indices.append(indexes[block][fmt])
-            _, nbytes, _, ticks = menu[fmt]
-            wire += nbytes
-            loss += ticks
-        require(wire + fixed_wire == point["wire_bytes"] and
-                Fraction(loss, loss_scale) == Fraction(point["loss"], frontier["loss_scale"]),
-                "catalog prices differ from replayed frontier point")
-        resident, = point["resident_by_rank"]
-        candidates.append((resident, loss, tuple(indices)))
-    result = []
-    for row in sorted(candidates):
-        if not result or row[1] < result[-1][1]:
-            result.append((*row[:2], encode_choices(row[2], width)))
-    return result
 
 
 def _stable_shard(destination, parts):
@@ -415,7 +386,7 @@ def package_campaign(spec, base, output):
     catalog_root.mkdir()
     members = dict(sorted(priced["members"].items()))
     full = menus["blackwell"]
-    scale = lcm(*(row[2].denominator for menu in full.values() for row in menu.values()))
+    scale, curves = _catalog_curves(priced, variants, menus)
     mixed_formats = {key: min(roles.values()) for menu in full.values() for key, (_, _, _, roles) in menu.items()
                      if len(set(roles.values())) > 1}
     head = output_head_tensor(plan)
@@ -447,9 +418,9 @@ def package_campaign(spec, base, output):
                        for fmt, (wire, resident, loss, _) in sorted(full[module].items())}
               for module in members}
     width = max(1, (max(map(len, blocks.values())) - 1).bit_length())
-    frontiers = {edition: _project_frontier(frontier, members, blocks, menus[edition], scale,
-                                           sum(priced["fixed_frames"].values()), width)
-                 for edition, (_, _, frontier, _) in variants.items()}
+    indexes = [{fmt: i for i, fmt in enumerate(menu)} for menu in blocks.values()]
+    frontiers = {edition: [(resident, loss, encode_choices([index[fmt] for index, fmt in zip(indexes, formats)], width))
+                           for resident, loss, formats in rows] for edition, rows in curves.items()}
     fixed_floor, = variants["blackwell"][1]["fixed_resident"]
     require(all([fixed_floor] == schedule["fixed_resident"] for _, schedule, _, _ in variants.values()),
             "fixed resident floors differ")

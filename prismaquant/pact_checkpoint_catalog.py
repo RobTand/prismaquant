@@ -390,7 +390,11 @@ class CheckpointCatalog:
         return heads
 
     def select(self, budget_bytes, edition, *, vision=False, mtp=False, kv_reserve_bytes=0):
-        """Minimize exact Stage 3 loss under the budget, including the selected heads."""
+        """Return the published frontier point with the lowest loss that fits the budget, including the selected heads.
+
+        A complete frontier gives the exact optimum for each budget. A catalog from sampled cases gives the exact
+        optimum at each sampled cap. Between two caps, the loss is not above the optimum of the lower cap.
+        """
         edition = resolve_platform_tier(edition)
         require(type(budget_bytes) is int and type(kv_reserve_bytes) is int
                 and 0 <= kv_reserve_bytes <= budget_bytes, "invalid weight budget or KV reserve")
@@ -627,7 +631,10 @@ def main(argv=None):
        [--vision | --no-vision] [--mtp | --no-mtp] [--kv-reserve GB]
        [--output CHECKPOINT] [--acknowledge-engine-args]
        REPOSITORY diff BEFORE AFTER
-       REPOSITORY verify [--spec SPEC]""")
+       REPOSITORY verify [--spec SPEC]
+select gives the published point with the lowest loss that fits the budget.
+A catalog from sampled cases is exact at each sampled cap.
+Between two caps, the loss is not above the optimum of the lower cap.""")
         return
     try:
         require(len(argv) >= 2, "expected REPOSITORY and select, diff, or verify")
