@@ -11,7 +11,7 @@ from random import Random
 import pytest
 
 from prismaquant.activation_operators import NVFP4_T2, candidate_format
-from prismaquant.commingling_receipt import ComminglingScope, load_commingling_penalties
+from prismaquant.commingling_receipt import _LAYOUT_COMMIT, ComminglingScope, load_commingling_penalties
 from prismaquant.digests import DIRECT_ASCII_STRICT, bytes_sha256hex
 from prismaquant.pact_v2_binder import (
     OperatorUse, PhysicalSchedule, PinnedFile, WorkloadCaps, WorkloadSpec, decode_workload, replay_pareto_v2,
@@ -402,11 +402,12 @@ def test_full_census_refuses_a_backing_from_other_pinned_evidence(tmp_path):
         assemble_commingling_receipt(**args)
 
 
-@pytest.mark.parametrize("state,decoded", [("unset", 12), ("0", 0), ("1", 12)])
-def test_three_states_bind_selected_and_fixed_decoded_bytes_by_rank(tmp_path, state, decoded):
+@pytest.mark.parametrize("state,commit,decoded", [
+    ("unset", _LAYOUT_COMMIT, 12), ("unset", "4"*40, 0), ("0", "4"*40, 0), ("1", "4"*40, 12)])
+def test_three_states_bind_selected_and_fixed_decoded_bytes_by_rank(tmp_path, state, commit, decoded):
     wire = receipt_fixture(tmp_path, ranks=2)
     scope = wire["scope"]
-    scope["tessera_e4m3_decode_once"] = state
+    scope.update(tessera_e4m3_decode_once=state, tessera_commit=commit)
     scope["operators"]["e/mod"] = op_row(FP8, "w", ("w",), (1024,)) | {"role_rows": [2], "columns": 2}
     scope["operators"]["pinned"] = op_row(FP8, "other", ("other",), (1024,), rank=1) | {"role_rows": [3], "columns": 4}
     rows = [dict(rank=rank, backing=name, byte_count=size, evidence="trials",
