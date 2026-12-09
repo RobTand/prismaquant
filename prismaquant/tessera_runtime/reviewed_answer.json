@@ -325,16 +325,16 @@
       ],
       "when_unavailable": {
         "resident": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact"
+          "status": "refused",
+          "decoder": null
         },
         "streamed": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact"
+          "status": "refused",
+          "decoder": null
         }
       },
       "lane": {
-        "decoder": "native_routed_fused_window",
+        "decoder": "native_routed_window_classes",
         "requires": {
           "column_rates": [
             1,
@@ -381,16 +381,16 @@
       ],
       "when_unavailable": {
         "resident": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact"
+          "status": "refused",
+          "decoder": null
         },
         "streamed": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact"
+          "status": "refused",
+          "decoder": null
         }
       },
       "lane": {
-        "decoder": "native_routed_fused_window_e4m3mma",
+        "decoder": "native_routed_window_classes_e4m3mma",
         "requires": {
           "column_rates": [
             1,
@@ -437,16 +437,16 @@
       ],
       "when_unavailable": {
         "resident": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact_bf16"
+          "status": "refused",
+          "decoder": null
         },
         "streamed": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact_bf16"
+          "status": "refused",
+          "decoder": null
         }
       },
       "lane": {
-        "decoder": "native_routed_fused_window_bf16",
+        "decoder": "native_routed_window_classes_bf16",
         "requires": {
           "column_rates": [
             1,
@@ -553,6 +553,17 @@
             1
           ]
         }
+      }
+    }
+  ],
+  "native_libraries": [
+    {
+      "name": "tessera-wire-rs.so",
+      "filename_glob": "memfd:tessera-wire-rs.so*",
+      "match": "basename_fnmatch",
+      "when_unavailable": {
+        "status": "substituted",
+        "decoder": "python_reference"
       }
     }
   ],

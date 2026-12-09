@@ -670,11 +670,20 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
     maps.parent.mkdir()
     maps.write_text(
         "7f00-7f01 r-xp 00000000 00:00 1 /tmp/my cache/tessera_multi_term_nvfp4.so (deleted)\n"
-        "7f02-7f03 r-xp 00000000 00:00 2 /tmp/tessera_mla_prefill_0123.so (deleted)\n",
+        "7f02-7f03 r-xp 00000000 00:00 2 /tmp/tessera_mla_prefill_0123.so (deleted)\n"
+        "7f04-7f05 r-xp 00000000 00:01 3 /memfd:tessera-wire-rs.so (deleted)\n",
         encoding="utf-8")
     monkeypatch.setattr(module, "Path", lambda p: Path(str(p).replace("/proc", str(tmp_path))))
     found, _, _ = module.residency_scan(["999"])
-    assert found == ["tessera_mla_prefill_0123.so", "tessera_multi_term_nvfp4.so"]
+    assert found == ["memfd:tessera-wire-rs.so", "tessera_mla_prefill_0123.so", "tessera_multi_term_nvfp4.so"]
+    # Contract v84 native_libraries (tessera-wire-rs.so) transcribed into pin and fingerprint.
+    pub_libs = [
+        {k: lib[k] for k in ("name", "filename_glob", "match", "when_unavailable")}
+        for lib in raw_contract.get("native_libraries", ())
+    ]
+    assert pin.native_library_rows() == pub_libs and list(module.TESSERA_NATIVE_LIBRARIES) == pub_libs
+    assert [lib["name"] for lib in pub_libs] == ["tessera-wire-rs.so"]
+    assert module.matches_tracked_extension("/memfd:tessera-wire-rs.so") is True
     # Standalone loader refuses absent, empty, duplicate, or overlapping override tables.
     base = json.loads(tessera_serving_runtime_pin_path().read_text(encoding="utf-8"))
     overlap_row = {
@@ -784,6 +793,19 @@ def test_stock_override_libraries_are_transcribed_and_fingerprinted(tmp_path, mo
         mutator(bad_raw)
         with pytest.raises(trc.TesseraContractError):
             trc._parse(bad_raw, commit="test", sha="test", path=str(trc.contract_path()))
+    stripped_libs = {**base, "serving_native_libraries": []}
+    with pytest.raises(TesseraServingRuntimePinError, match="tessera-wire-rs.so"):
+        trc.require_pin_native_extensions_match_contract(
+            contract, pin=parse_tessera_serving_runtime_pin(stripped_libs, where="stripped_libs"))
+    for bad_lib_pin in (
+        {k: v for k, v in base.items() if k != "serving_native_libraries"},
+        {**base, "serving_native_libraries": []},
+        {**base, "serving_native_libraries": base["serving_native_libraries"] * 2},
+    ):
+        p_lib = tmp_path / "bad_lib_pin.json"
+        p_lib.write_text(json.dumps(bad_lib_pin), encoding="utf-8")
+        with pytest.raises(ValueError):
+            module._load_tessera_native_libraries_from_pin(p_lib)
     for bad_contract in (
         dataclasses.replace(
             contract,
