@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 from importlib.metadata import version
-import json
 from pathlib import Path
 import random
 import sys
@@ -32,6 +30,9 @@ from tools.dsv4_wikitext_inputs import (
     seal_dsv4_wikitext_inputs,
 )
 from tools.full_kl_teacher_payload import atomic_json_write, tokenizer_identity
+from prismaquant.digests import (
+    DIRECT_ASCII_INDENT2_LAX, DIRECT_UTF8_STRICT, bytes_sha256hex, text_sha256hex,
+)
 
 
 def _load_corpus(*, split: str, cache_dir: str, dataset_repo: str = WIKITEXT_DATASET) -> tuple[object, str, dict]:
@@ -58,7 +59,7 @@ def _load_corpus(*, split: str, cache_dir: str, dataset_repo: str = WIKITEXT_DAT
         "split": split,
         "revision": WIKITEXT_REVISION,
         "fingerprint": fingerprint,
-        "corpus_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "corpus_sha256": text_sha256hex(text),
     }
 
 
@@ -128,17 +129,9 @@ def _build_payload(*, model: Path, cache_dir: str, input_schema: str = "dsv4-v1"
     import torch
 
     window_tensor = torch.tensor(windows, dtype=torch.long).contiguous()
-    window_sha = hashlib.sha256(
-        window_tensor.view(torch.uint8).numpy().tobytes(order="C")
-    ).hexdigest()
+    window_sha = bytes_sha256hex(window_tensor.view(torch.uint8).numpy().tobytes(order="C"))
     ppl_ids = [int(value) for value in test_ids[:PPL_N_TOKENS]]
-    ppl_sha = hashlib.sha256(json.dumps(
-        ppl_ids,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")).hexdigest()
+    ppl_sha = DIRECT_UTF8_STRICT.sha256(ppl_ids)
     payload = {
         "schema": DSV4_WIKITEXT_INPUTS_SCHEMA,
         "datasets_distribution": {
@@ -185,7 +178,7 @@ def _build_payload(*, model: Path, cache_dir: str, input_schema: str = "dsv4-v1"
             raise RuntimeError("model config changed during materialization")
         payload.update(schema=MODEL_WIKITEXT_INPUTS_SCHEMA, model=identity,
             source_config={"bytes": len(config_bytes),
-                           "sha256": hashlib.sha256(config_bytes).hexdigest()})
+                           "sha256": bytes_sha256hex(config_bytes)})
         return seal_model_wikitext_inputs(payload,
             expected_tokenizer_identity=tokenizer_attestation,
             expected_model_identity=identity)
@@ -208,16 +201,16 @@ def main() -> int:
         parser.error("refusing to overwrite existing WikiText inputs")
     payload = _build_payload(model=model, cache_dir=args.dataset_cache_dir, input_schema=args.input_schema)
     atomic_json_write(payload, output)
-    print(json.dumps({
+    print(DIRECT_ASCII_INDENT2_LAX.text({
         "output": str(output.resolve()),
-        "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+        "sha256": bytes_sha256hex(output.read_bytes()),
         "schema": payload["schema"],
         "semantic_sha256": payload["semantic_sha256"],
         "full_kl_token_ids_tensor_sha256": (
             payload["full_kl"]["token_ids_tensor_sha256"]
         ),
         "ppl_token_ids_sha256": payload["ppl"]["token_ids_sha256"],
-    }, indent=2, sort_keys=True))
+    }))
     return 0
 
 
