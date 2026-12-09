@@ -12,7 +12,7 @@ from operator import or_
 
 from tessera.fused_frame import frame_bytes
 
-from .activation_operators import candidate_format
+from .activation_operators import candidate_format, e2m1_multiclass_supported
 from .commingling_receipt import (
     covered_coordinates, role_permutation,
     ComminglingReceipt, OperatorScope, RateBracketModel, _routed_library, expert_role_indices, expert_projection_name, require_pricing_pin,
@@ -287,8 +287,9 @@ def routed_profiles(family, role_order, columns, rungs):
     from tessera.expert_classes import validate_gate_up_schedule
 
     matrix = [(rungs[g], rungs[u], rungs[d]) for g,u,d in expert_role_indices(tuple(role_order))]
-    if family == "TESSERA_E2M1_K2":
-        coverage.require(len(set(matrix)) == 1, "experts disagree on their run tables")
+    if family == "TESSERA_E2M1_K2" and len({(g, d) for g, _, d in matrix}) > 1:
+        coverage.require(e2m1_multiclass_supported(),
+                         "E2M1 experts disagree on their rate schedule on this Tessera runtime")
     for g,u in {(g,u) for g,u,_ in matrix}:
         validate_gate_up_schedule(g, u, columns)
         coverage.require(g == u, "gate and up must share one rung")
@@ -296,19 +297,33 @@ def routed_profiles(family, role_order, columns, rungs):
 
 
 def _routed_formula(op, profiles, degree):
+    from .commingling_receipt import is_rdna_routed_lane
+
     roles = expert_role_indices(op.role_order)
     hidden = op.columns
     intermediate = op.role_rows[roles[0][0]]
     coverage.require(all((op.role_rows[g], op.role_rows[u], op.role_rows[d]) == (intermediate, intermediate, hidden)
                          for g,u,d in roles), "inconsistent routed geometry")
+    if op.family == "TESSERA_E2M1_K2" and len(set(profiles)) > 1:
+        coverage.require(not any(is_rdna_routed_lane(lane) for lane in op.launches.values()),
+                         "RDNA W4A4 serves one expert class per stack")
+        coverage.require(e2m1_multiclass_supported(),
+                         "E2M1 routed stack serves one expert class on this Tessera runtime")
     libs = {_routed_library(lane, op.activation_contract, uniform=True) for lane in op.launches.values()}
     coverage.require(len(libs) == 1, "routed census changes resident library across phases")
     return _routed_total(op.family, op.activation_contract, libs.pop(), degree, hidden, intermediate,
                          tuple(sorted(Counter(profiles).items())))
 
 
-@lru_cache(maxsize=512)
 def _routed_total(family, contract, library, degree, hidden, intermediate, counts):
+    if family == "TESSERA_E2M1_K2" and len(counts) > 1:
+        coverage.require(e2m1_multiclass_supported(),
+                         "E2M1 routed stack serves one expert class on this Tessera runtime")
+    return _routed_total_cached(family, contract, library, degree, hidden, intermediate, counts)
+
+
+@lru_cache(maxsize=512)
+def _routed_total_cached(family, contract, library, degree, hidden, intermediate, counts):
     from tessera.expert_classes import build_expert_metadata
     from tessera.fragment_geometry import regdirect_stack_resident_bytes, require_routed_stack
     from tessera.metadata import FP8_T2, TESSERA_NVFP4
@@ -337,9 +352,10 @@ def _routed_total(family, contract, library, degree, hidden, intermediate, count
     element_bytes = 1 if native == TESSERA_NVFP4 or library == "e4m3mma" else 2
     table = routed_fused_table_bytes(recipe.window_bits, element_bytes=element_bytes)
     if native == TESSERA_NVFP4:
-        coverage.require(len(counts) == 1, "experts disagree on their run tables")
         projections = len({p["projection"] for p in layouts})
-        total = table + projections * parts.routed_window_part_resident_bytes(experts) + 2 * parts.static_input_scale_bytes(native, contract)
+        inverse = 4 * experts if len(classes) > 1 else 0
+        total = (table + projections * parts.routed_window_part_resident_bytes(experts)
+                 + inverse + 2 * parts.static_input_scale_bytes(native, contract))
     else:
         # Each launch price includes the table. All projections share one copy.
         total = 4 * experts + 8 * len(classes) - (len(layouts) - 1) * table

@@ -180,10 +180,14 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             raise UnrecordedPriceChecks(census_key)
         manifest = evidence(f"manifest/{arm}")
         modules = manifest["modules"] if historical else deployed(inputs, topo_doc, manifest)[0]
+        extra_fixed = (
+            ({inputs["embedding"]["owner"]} if inputs.get("embedding") else set())
+            | (set(inputs["mtp_plan"]["formats"]) if inputs.get("mtp_plan") else set())
+        ) if not historical else set()
         head = next((name for name, info in modules.items() if is_output_head(info, head_plan)), None)
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
-                and set(modules) == set(order) | pinned.keys(), f"manifest or census differs for {arm}")
+                and set(modules) == set(order) | pinned.keys() | extra_fixed, f"manifest or census differs for {arm}")
         if not historical:
             trials_key = f"trials/{arm}" + (f"/rank-{rank}" if degree > 1 else "")
             require(trials_key in ev, f"missing Stage 2 trials evidence for {arm}")
@@ -305,7 +309,22 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
         owners += [(("stock" if not rank else f"rank{rank}/stock"), m) for m in census["fixed_modules"]]
         live = receipt.resident_bytes_by_rank(phase=phases[0], selected=owners)
-        total = sum(fixed_frames.values()) + sum(proofs[f"{fmt}/{module}"]["container_bytes"] for module, fmt in arm_formats.items())
+        extra_wire = sum(modules[m]["container_bytes"] for m in extra_fixed)
+        if not historical and (emb := inputs.get("embedding")):
+            emb_info = modules[emb["owner"]]
+            expected_ranks = emb["resident_bytes_by_rank"]
+            require(emb_info.get("resident_bytes_by_rank") == expected_ranks
+                    and emb_info.get("resident_bytes_resident_mode") == expected_ranks[0],
+                    f"embedding resident bytes differ from plan for {arm}")
+            emb_modules = {emb["runtime_module"], emb["runtime_module"] + ".gather"}
+            stock_op = "stock" if not rank else f"rank{rank}/stock"
+            measured_emb = receipt.resident_bytes_by_rank(
+                phase=phases[0],
+                selected=[(stock_op, m) for m in census["fixed_modules"] if m in emb_modules],
+            )[rank]
+            require(measured_emb == expected_ranks[rank],
+                    f"Stage 2 census embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_ranks[rank]} for {arm}")
+        total = sum(fixed_frames.values()) + extra_wire + sum(proofs[f"{fmt}/{module}"]["container_bytes"] for module, fmt in arm_formats.items())
         require(total == manifest["totals"]["on_disk_bytes"] and live[rank] == census["resident_cuda_bytes"],
                 f"wire or resident totals differ for {arm}")
         if census["placement"]["layout"] == "uniform":

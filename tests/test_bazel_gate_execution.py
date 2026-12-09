@@ -266,7 +266,17 @@ def test_cloud_shards_take_the_longest_tests_that_fit_their_share():
     # The two cloud shards take the two longest tests, then fill to the 41 s share with the shortest.
     assert shards[:2] == [sorted([tests[0], tests[11]]), sorted([tests[1], tests[10]])]
     assert [sum(map(durations.get, shard)) for shard in shards] == [41] * 6
-    assert not gate.cloud_shard(0, 1)
+    assert [gate.cloud_shard(index, count) for count in (1, 2, 3, 6) for index in range(count)] == [
+        True, True, False, True, False, False, True, True, False, False, False, False]
+    assert not gate.cloud_shard(-1, 1)
+
+
+def test_single_cloud_shard_takes_every_test_without_float_rounding_failure():
+    tests = [f'//tests:test_{index}' for index in range(3)]
+    for durations in ([2.8, 1.7, 1.4], [0.1, 0.2, 0.3]):
+        shards = gate.partition_population(tests, tests=tests, shard_count=1,
+                                           durations=dict(zip(tests, durations)), cloud=True)
+        assert shards == [tests]
 
 
 def test_full_partition_uses_median_for_untimed_tests_and_count_without_timings():

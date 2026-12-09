@@ -146,16 +146,20 @@ def _source_json(path, source_authentication=None):
 
 
 def _source_profile(model_path, source_authentication=None, *, config=None):
-    """Select a profile from owned original metadata or the existing path."""
+    """Select a profile from owned metadata or the existing path."""
+    from inspect import signature
     from .model_profiles import detect_profile
-    if getattr(source_authentication, 'is_qualified_original_material', False):
+    if source_authentication is not None:
         if config is None:
             config = _source_json(os.path.join(model_path, 'config.json'), source_authentication)
-        profile = detect_profile(model_path, config=config)
-        profile._declare_checkpoint_index(_source_json(
-            os.path.join(model_path, 'model.safetensors.index.json'), source_authentication))
+        profile = (detect_profile(model_path, config=config)
+                   if 'config' in signature(detect_profile).parameters
+                   else detect_profile(model_path))
+        if getattr(source_authentication, 'is_qualified_original_material', False):
+            profile._declare_checkpoint_index(_source_json(
+                os.path.join(model_path, 'model.safetensors.index.json'), source_authentication))
         return profile
-    return detect_profile(model_path)
+    return detect_profile(model_path) if config is None else detect_profile(model_path, config=config)
 
 
 # Direct CUDA loading is enabled by default; PRISMAQUANT_DIRECT_CUDA_LOAD=0
@@ -184,10 +188,20 @@ def _safe_open_kwargs(device: torch.device) -> dict:
 def _checkpoint_weight_map(model_path, *, source_authentication=None, source_reads=None):
     """Checkpoint names from the loader's indexed or single-file source owner."""
     index = os.path.join(model_path, "model.safetensors.index.json")
-    if getattr(source_authentication, 'is_qualified_original_material', False) or os.path.exists(index):
+    closed = getattr(source_authentication, 'is_closed_roster', False)
+    index_expected = (getattr(source_authentication, 'is_qualified_original_material', False)
+                      or (closed and source_authentication.authorizes(index)))
+    index_present = os.path.lexists(index) if closed else os.path.exists(index)
+    if index_expected or index_present:
         if source_reads is not None:
             return json.loads(source_reads.whole(index, where="checkpoint index"))["weight_map"]
-        return _source_json(index, source_authentication)["weight_map"]
+        weight_map = _source_json(index, source_authentication)["weight_map"]
+        if closed:
+            for shard in set(weight_map.values()):
+                if Path(shard).name != shard or not source_authentication.authorizes(
+                        os.path.join(model_path, shard)):
+                    raise RuntimeError(f"checkpoint index names shard outside pinned inventory: {shard}")
+        return weight_map
     single = os.path.join(model_path, "model.safetensors")
     if not os.path.exists(single):
         raise FileNotFoundError(f"no safetensors under {model_path}")
@@ -650,17 +664,20 @@ def _build_fp8_scale_inv_map(model_path: str, *,
                                               config=config),
         )
 
-    index_file = os.path.join(model_path, "model.safetensors.index.json")
     if raw_weight_map is not None:
         raw = raw_weight_map
-    elif os.path.exists(index_file):
-        raw = _source_json(index_file, source_authentication)["weight_map"]
+    elif source_authentication is not None:
+        raw = _checkpoint_weight_map(model_path, source_authentication=source_authentication)
     else:
-        single = os.path.join(model_path, "model.safetensors")
-        if not os.path.exists(single):
-            return Fp8ScaleInvMap()
-        with _source_safe_open(single, framework="pt", source_authentication=source_authentication) as f:
-            raw = {k: single for k in f.keys()}
+        index_file = os.path.join(model_path, "model.safetensors.index.json")
+        if os.path.exists(index_file):
+            raw = _source_json(index_file, source_authentication)["weight_map"]
+        else:
+            single = os.path.join(model_path, "model.safetensors")
+            if not os.path.exists(single):
+                return Fp8ScaleInvMap()
+            with _source_safe_open(single, framework="pt", source_authentication=source_authentication) as f:
+                raw = {k: single for k in f.keys()}
 
     out: dict[str, tuple[str, str]] = {}
     for ck_key, shard in raw.items():

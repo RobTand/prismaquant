@@ -68,6 +68,37 @@ def _packed_forward_tap(module, groups, observe, routes):
     return patch.object(module, "forward", forward)
 
 
+def _grouped_expert_tap(module, groups, observe, routes):
+    """Tap a ``prismaquant.grouped_experts`` stack: one zero tap per projection over its sorted rows.
+
+    ``observe(names, x, weights, tap, rows=(start, end), tokens=...)`` receives each routed tapped expert,
+    with the batch-flat token of each of its rows.
+    """
+    from . import grouped_experts
+
+    native = module.forward
+    parents = ("gate_up_proj", "down_proj")
+    require(groups.keys() <= set(parents), "unexpected packed expert parameter")
+
+    def forward(hidden_states, top_k_index, top_k_weights):
+        require_fit_routes(top_k_index, top_k_weights, routes)
+        if not groups:
+            return native(hidden_states, top_k_index, top_k_weights)
+        record = {}
+        out = grouped_experts.experts(module, hidden_states, top_k_index, top_k_weights, record)
+        starts = [0, *record["ends"].tolist()]
+        require(starts[-1] == top_k_index.numel(), "a tapped stack received sentinel expert ids")
+        for parent, tap in zip(parents, record["taps"]):
+            for expert, names in sorted(groups.get(parent, {}).items()):
+                start, end = starts[expert], starts[expert + 1]
+                if end > start:
+                    observe(names, record[parent][start:end], getattr(module, parent)[expert].chunk(len(names), 0),
+                            tap, rows=(start, end), tokens=record["rows"][start:end])
+        return out
+
+    return patch.object(module, "forward", forward)
+
+
 @contextmanager
 def projection_taps(dense, packed, observe, *, capture_packed=None):
     """Observe Linear outputs and check routing on each native packed stack."""
@@ -79,7 +110,9 @@ def projection_taps(dense, packed, observe, *, capture_packed=None):
             taps.enter_context(module.register_forward_hook(partial(hook, name)))
         for module, groups, routes in packed:
             override = None if capture_packed is None else capture_packed.get(module)
-            taps.enter_context(_packed_forward_tap(module, groups, observe, routes) if override is None
+            from .grouped_experts import active
+            tap = _grouped_expert_tap if active(module) else _packed_forward_tap
+            taps.enter_context(tap(module, groups, observe, routes) if override is None
                                else patch.object(module, "forward", partial(override, routes)))
         yield
 
@@ -232,57 +265,96 @@ def campaign_capture_guard(device):
 
 
 def native_teacher(plan, spec, base, output, *, device="cuda", source_authentication=None, resource_check=None,
-                   prefetch_headroom=None, load=None):
-    """The pinned source teacher. ``load`` defaults to the resident source loader."""
+                   prefetch_headroom=None, load=None, reload=False, scope=None):
+    """The pinned source teacher. ``load`` defaults to the resident source loader.
+
+    A ``reload`` re-authenticates the source without writing a second digest receipt.
+    """
     import os
     import torch
+    from .checkpoint_read_scope import require_single_checkpoint_config
+    from .dev_mode import CERTIFIED_VALUE, DEV_MODE_ENV
     from .model_profiles import detect_profile
+    from .pact_campaign_io import INDEX, loader_inventory, readonly_files
+    from .pact_campaign_offload import bind_shared_view
+    from .pact_campaign_wire import campaign_source
     from .streaming_model import load_resident_source_model
-    from .pact_campaign_io import campaign_json
+    from .tessera_calibration_cache import CaptureSourceAuthentication
 
     load = load or partial(load_resident_source_model, prefetch_headroom=prefetch_headroom)
-
     source = Path(plan["model"])
-    from .pact_campaign_io import loader_inventory, readonly_files
-    from .pact_campaign_offload import bind_shared_view
     loader_inventory(source, readonly=True)
-    config_path = source / "config.json"
-    config = (source_authentication.read_json(config_path) if source_authentication is not None
-              else campaign_json(config_path.read_bytes()))
-    profile = detect_profile(str(source), config=config)
-    from .pact_campaign_wire import campaign_source
-    source_files = (read_pin(base, spec["source_files"]) if source_authentication is not None
-                    else campaign_source(plan, spec, base, output)["files"])
-    if shared := plan["shared_files"]:
-        require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
-                "offloaded teacher requires a native-only profile with file-backed row loading")
-        directories = {str(Path(row["source"]).parent) for row in shared["files"].values()}
-        directory, = directories
-        from .ngram_source import open_replica
-        replica = Path(directory)
-        readonly_files([replica/"ngram.index.json", replica/"row-binding.json"])
-        mapping, binding = open_replica(source, replica)
-        require(binding == shared["row_binding"] and mapping == shared["weight_map"],
-                "native replica differs from authenticated index or binding")
-        bind_shared_view(shared, replica, mapping)
-
     target = torch.device(device)
-    with patch.dict(os.environ):
-        os.environ.pop("PRISMAQUANT_NGRAM_DIR", None)
+    with ExitStack() as local:
+        owner = source_authentication
+        if owner is None:
+            identity = campaign_source(plan, spec, base, output, receipt=not reload)
+            source_files = identity["files"]
+            config_sha256 = identity.get("config_sha256") or plan.get("config_sha256")
+            index_sha256 = (plan["index_sha256"] if "index_sha256" in plan
+                            else identity.get("auxiliary_sha256", {}).get(INDEX))
+            pinned = bool(source_files or config_sha256 is not None or "index_sha256" in plan)
+            if pinned:
+                require(bool(source_files) and bool(config_sha256),
+                        "pinned campaign teacher requires verified source_files and config_sha256")
+                producer = dict(
+                    files=dict(source_files),
+                    config_sha256=config_sha256,
+                    auxiliary_sha256={INDEX: index_sha256} if index_sha256 is not None else {},
+                )
+            else:
+                producer = dict(identity)
+            lifetime = local if scope is None else scope
+            lifetime.enter_context(patch.dict(os.environ, {DEV_MODE_ENV: CERTIFIED_VALUE}))
+            owner = lifetime.enter_context(CaptureSourceAuthentication.recording(
+                source, producer, resource_check=resource_check, release_read_pages=True,
+                closed_roster=pinned))
+        else:
+            source_files = read_pin(base, spec["source_files"])
+            if "index_sha256" in plan and plan["index_sha256"] is None:
+                require(not os.path.lexists(source / INDEX) and not owner.authorizes(source / INDEX),
+                        "unexpected checkpoint index outside pinned campaign inventory")
+
+        config = owner.read_json(source / "config.json")
+        require_single_checkpoint_config(config)
+        profile = detect_profile(str(source), config=config)
+        if shared := plan["shared_files"]:
+            require(getattr(profile, "trust_remote_code", True) is False and getattr(profile, "file_backed_embedding", None),
+                    "offloaded teacher requires a native-only profile with file-backed row loading")
+            directories = {str(Path(row["source"]).parent) for row in shared["files"].values()}
+            directory, = directories
+            from .ngram_source import open_replica
+            replica = Path(directory)
+            readonly_files([replica / "ngram.index.json", replica / "row-binding.json"])
+            mapping, binding = open_replica(source, replica, source_authentication=owner)
+            require(binding == shared["row_binding"] and mapping == shared["weight_map"],
+                    "native replica differs from authenticated index or binding")
+            bind_shared_view(shared, replica, mapping)
+
+        check = resource_check or campaign_capture_guard(target).check
+        if source_authentication is None and owner.resource_check is None:
+            owner.resource_check = check
+        with patch.dict(os.environ):
+            os.environ.pop("PRISMAQUANT_NGRAM_DIR", None)
+            if shared:
+                os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
+            model = load(str(source), device=target, dtype=torch.bfloat16,
+                offload_folder=str(output / "source"), resource_check=check,
+                source_authentication=owner,
+                replica_binding=shared["row_binding"] if shared else None,
+                attn_implementation="eager").eval().requires_grad_(False)
+        # The expert backend is a campaign property: routes, Hessians and Stage 1 run the same forward.
+        from . import grouped_experts
+        from .pact_campaign_io import campaign_experts
+        if campaign_experts(plan)[0] == grouped_experts.IMPLEMENTATION:
+            grouped_experts.use(model)
         if shared:
-            os.environ["PRISMAQUANT_NGRAM_DIR"] = directory
-        model = load(str(source), device=target, dtype=torch.bfloat16,
-            offload_folder=str(output / "source"), resource_check=resource_check or campaign_capture_guard(target).check,
-            source_authentication=source_authentication,
-            replica_binding=shared["row_binding"] if shared and source_authentication is not None else None,
-            attn_implementation="eager").eval().requires_grad_(False)
-    if shared:
-        from .row_embedding import RowEmbedding
-        table, = [m for name,m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
-        require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
-                and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
-                "native teacher did not load the pinned file-backed table")
-    return model, profile, source_files
+            from .row_embedding import RowEmbedding
+            table, = [m for name, m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
+            require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
+                    and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
+                    "native teacher did not load the pinned file-backed table")
+        return model, profile, source_files
 
 
 def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check, resource_probe):
@@ -297,11 +369,15 @@ def streamed_teacher(plan, spec, base, output, scope, *, device, resource_check,
         model, *rest = scope.enter_context(streamed_source_model(path, resource_probe=resource_probe, **kwargs))
         hooks.extend(rest)
         return model
-    return (*native_teacher(plan, spec, base, output, device=device, resource_check=resource_check, load=load), *hooks)
+    return (*native_teacher(plan, spec, base, output, device=device, resource_check=resource_check,
+                            load=load, scope=scope), *hooks)
 
 
-def capture_routes(model, stacks, splits):
-    """Capture the indices and weights received by the native eager experts."""
+def capture_routes(model, stacks, splits, *, batch=1):
+    """Capture the indices and weights received by the native experts, ``batch`` sequences per forward.
+
+    The batch is a campaign property, as the expert backend is: a router GEMM over more rows may round differently.
+    """
     import torch
     packed = {}
     with ExitStack() as handles, torch.no_grad():
@@ -314,14 +390,15 @@ def capture_routes(model, stacks, splits):
             handles.enter_context(module.register_forward_pre_hook(partial(tap, layer)))
         for split, windows in splits.items():
             draws = defaultdict(list)
-            for tokens in windows:
+            for first in range(0, len(windows), batch):
+                tokens = windows[first:first + batch]
                 received.clear()
-                model(input_ids=tokens.unsqueeze(0), use_cache=False)
+                model(input_ids=tokens, use_cache=False)
                 require(received.keys() == stacks.keys(), "native forward missed a routed stack")
                 for layer, (ids, weights) in received.items():
                     require(ids.ndim == 2 and ids.shape[0] == tokens.numel(), "invalid native route shape")
                     for key, value in (("topk_ids", ids), ("topk_weights", weights)):
-                        draws[f"{split}.layers.{layer}.{key}"].append(value)
+                        draws[f"{split}.layers.{layer}.{key}"].extend(value.view(len(tokens), -1, value.shape[-1]))
             packed.update({key: torch.stack(rows) for key, rows in draws.items()})
     return packed
 
@@ -353,16 +430,16 @@ def source_activation_scales(plan, block, scales, device, *, campaign):
 
 
 def _require_tappable_experts(stacks):
-    """Refuse before any sweep when a priced expert stack does not compute through ``F.linear``.
+    """Refuse before any sweep when a priced expert stack runs a backend no tap observes.
 
     A dispatching experts class (``use_experts_implementation``) runs its own
     forward only for the eager backend; a grouped or batched backend never calls
-    ``F.linear``, so its taps would refuse only after a whole sweep.
+    ``F.linear``, so its taps would refuse only after a whole sweep. ``prismaquant_grouped`` has its own tap.
     """
     for module, _, layer in stacks.values():
         backend = getattr(getattr(module, "config", None), "_experts_implementation", None)
-        require(not hasattr(type(module).forward, "__wrapped__") or backend in (None, "eager"),
-                f"layer {layer} experts run the {backend} backend, which the F.linear tap cannot observe")
+        require(not hasattr(type(module).forward, "__wrapped__") or backend in (None, "eager", "prismaquant_grouped"),
+                f"layer {layer} experts run the {backend} backend, which no Stage 1 tap can observe")
 
 
 def _stage1_routes(plan, spec, base, output, fit, layers):
@@ -382,8 +459,11 @@ def _stage1_routes(plan, spec, base, output, fit, layers):
     return traces
 
 
-def _stage1_route_at(trace, sequence):
-    return trace["topk_ids"][sequence], trace["topk_weights"][sequence] if "topk_weights" in trace else None
+def _stage1_route_at(trace, sequences):
+    """The routes of one sequence, or of a range of sequences in one forward, as (tokens, top-k) rows."""
+    sequences = slice(sequences.start, sequences.stop) if isinstance(sequences, range) else sequences
+    ids = trace["topk_ids"][sequences].reshape(-1, trace["topk_ids"].shape[-1])
+    return ids, trace["topk_weights"][sequences].reshape(ids.shape) if "topk_weights" in trace else None
 
 
 def _stage1_saved_activations(config, first_layer, tokens):
@@ -454,6 +534,7 @@ def _stage1(spec, base, output, device, lifetime):
     from .hardware_tiers import capability, planes, scratch_tiers
     from .pact_campaign_io import campaign_json
     from .layer_major import LayerMajor
+    from .pact_campaign_io import campaign_experts
     from .joint_served_activation import bind_joint_served_quantizer, static_activation_contract_for
     from importlib.util import find_spec
     from tessera.alphabet import BF16_GRID
@@ -550,9 +631,11 @@ def _stage1(spec, base, output, device, lifetime):
                  if b["module"] not in fixed for w in weights.values()), default=0)
     # One sequence's boundary row of the BF16 teacher.
     boundary = fit.shape[1] * config.hidden_size * max(getattr(config, "hc_count", 0) or 1, 1) * torch.bfloat16.itemsize
+    # A layer call over a batch holds every term once per sequence: attention is quadratic only within a sequence.
+    batch = min(campaign_experts(plan)[1], len(fit))
     def layer_bytes(layer):
-        return _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
-                                   spec["k_probes"], boundary)
+        return batch * _stage1_layer_bytes(config, layer, fit.shape[1], width, *taps_at.get(layer, ({}, [])), traces,
+                                           spec["k_probes"], boundary)
     sigma = 16 * len(set(BF16_GRID.values)) + 8
     spaces, fixed_work, wires = {}, {}, []
     gpu_unpack = fit.device.type == "cuda" and find_spec("triton") is not None
@@ -623,13 +706,13 @@ def _stage1(spec, base, output, device, lifetime):
             # Entered after its planes, so its exit joins all plane I/O before they close.
             sweep = scope.enter_context(LayerMajor(model, fit, first, spec["k_probes"], spec["seed_base"],
                                                    planes(tiers, scope, fit.device), install=install,
-                                                   release=release))
+                                                   release=release, batch=batch))
             progress(f"forward sweep: {sweep.count} layers, {len(fit)} sequences, first scored layer {first}")
             sweep.forward()
             for layer in sweep.reverse():
                 dense_at, stacks_at = taps_at.get(layer, ({}, []))
-                def taps(sequence, observe, dense_at=dense_at, stacks_at=stacks_at):
-                    return projection_taps(dense_at, [(module, groups, partial(_stage1_route_at, traces[at], sequence))
+                def taps(sequences, observe, dense_at=dense_at, stacks_at=stacks_at):
+                    return projection_taps(dense_at, [(module, groups, partial(_stage1_route_at, traces[at], sequences))
                                                       for module, groups, at in stacks_at], observe)
                 # The next layer's prefetch is not in the guard's reading until it lands: charge it to every wave.
                 pending = inflight()

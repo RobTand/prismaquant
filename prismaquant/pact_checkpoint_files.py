@@ -12,8 +12,8 @@ from struct import unpack
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_range_sha256hex
 from .pact_campaign_roles import (
-    block_format_key, censused_head_owner, modeled_roles_digest, module_role_formats, optional_component,
-    require_distinct_block_owners, routed_rungs, validate_serving_targets,
+    block_format_key, censused_embedding_owner, censused_head_owner, modeled_roles_digest, module_role_formats,
+    optional_component, require_distinct_block_owners, routed_rungs, tier_admits, validate_serving_targets,
 )
 from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -88,6 +88,8 @@ def frame_price_identity(price):
 def operative_frame_scales(name, info):
     from tessera.metadata import module_activation_contract, requires_input_global_scale
 
+    if info.get("structure") == "embedding_gather":
+        return None
     if not requires_input_global_scale(module_activation_contract(info["family"], info, name)):
         return None
     if info.get("structure") != "routed_moe":
@@ -116,7 +118,8 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
     require(declared["family"] == module["family"] and declared["activation_contract"] == operator
             and declared["structure"] == module.get("structure", "dense"),
             f"scheme lane or structure differs from manifest at {name}")
-    static = requires_input_global_scale(operator)
+    embedding = module.get("structure") == "embedding_gather"
+    static = not embedding and requires_input_global_scale(operator)
     routed = module.get("structure") == "routed_moe"
     if routed:
         _verify_expert_rates(name, module, declared)
@@ -152,8 +155,12 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
             members = parse_fused(data)
         except GrammarError as exc:
             raise ValueError(f"invalid wire frame {wire}: {exc}") from exc
-        observed = [(member.name, member.rows, bytes_sha256hex(member.blob)) for member in members]
-        expected = [(role["role"], role["rows"], role["cached_blob_sha256"]) for role in ordered]
+        if embedding and all("cached_blob_sha256" not in role for role in ordered):
+            observed = [(member.name, member.rows, len(member.blob)) for member in members]
+            expected = [(role["role"], role["rows"], role["blob_bytes"]) for role in ordered]
+        else:
+            observed = [(member.name, member.rows, bytes_sha256hex(member.blob)) for member in members]
+            expected = [(role["role"], role["rows"], role["cached_blob_sha256"]) for role in ordered]
         require(len(data) == end - start and observed == expected, f"wire frame differs from priced roles at {wire}")
         if routed:
             key = ordered[0]["group"]
@@ -289,6 +296,9 @@ def verify_catalog_shards(root, recipe, catalog):
             if head:
                 expected = censused_head_owner(tuple(config["architectures"]), roles[0]["tensor"])
                 require(name == expected, f"producer module differs from the construction census at {filename}")
+            elif module.get("structure") == "embedding_gather":
+                owner, expected = censused_embedding_owner(tuple(config["architectures"]), roles[0]["tensor"])
+                require(name == owner, f"embedding producer module differs from the construction census at {filename}")
             else:
                 expected = profile.to_vllm_internal_name(blocks[filename])
             require(runtime == expected, f"runtime module differs from the profile or construction census at {filename}")
@@ -421,7 +431,10 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers):
     for shard in selected:
         row = recipe["shards"][shard]
         fmt = catalog.frame_formats.get(shard)
-        require(fmt is None or fmt in catalog.allowed[choice.edition] or shard in catalog.fixed_formats,
+        require(fmt is None or fmt in catalog.allowed[choice.edition]
+                or (shard in catalog.fixed_formats and (
+                    (shard in catalog.components["base"]["shards"] and shard.startswith("embed-tokens-"))
+                    or tier_admits(choice.edition, fmt, fixed=True))),
                 f"{choice.edition} checkpoint contains an excluded format")
         verify_manifest_formats(shard, row, fmt, catalog.mixed_formats)
     method = checkpoint_method(module_activation_contract(g["scheme"]["family"], g["scheme"], name)
@@ -441,8 +454,11 @@ def checkpoint_documents(catalog, choice, recipe, config, args, draft_layers):
             routed_moe_resident_mode_bytes=sum(row["resident_bytes_resident_mode"] for row in routed.values()),
             dense_static_input_scale_bytes=4 * sum(
                 requires_input_global_scale(module_activation_contract(row["family"], row, name))
-                for name, row in modules.items() if name not in routed and evidence["pricing_backend"] == "cuda"),
+                for name, row in modules.items()
+                if name not in routed and row.get("structure") != "embedding_gather" and evidence["pricing_backend"] == "cuda"),
             mtp_draft_embed_head_duplicate_bytes=recipe["mtp_duplicate_bytes"] if choice.mtp else 0)
+        if emb_mods := [row for row in modules.values() if row.get("structure") == "embedding_gather"]:
+            items["embedding_gather_bytes"] = sum(row["resident_bytes_resident_mode"] for row in emb_mods)
         totals["per_rank"] = dict(tp_size=1, mtp_draft_layers=draft_layers,
                                   ranks=[dict(rank=0, items=items, total_bytes=sum(items.values()))],
                                   note="These line items exclude other dense tensors and passthrough tensors.")

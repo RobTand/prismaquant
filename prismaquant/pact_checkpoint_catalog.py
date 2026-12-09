@@ -8,7 +8,11 @@ from collections import namedtuple
 
 from .contract_checks import Contract, strict_json_loads
 from .digests import DIRECT_ASCII_STRICT as codec, bytes_sha256hex, file_sha256hex
-from .pact_campaign_roles import EDITIONS, OPTIONAL_HEADS as HEADS, resolve_platform_tier, tier_admits
+from .pact_campaign_roles import (
+    EDITIONS, MTP_COUNTS, OPTIONAL_HEADS as HEADS, QWEN_VL, is_weight_only_embedding_format,
+    qwen4_mtp_shares_vocab, resolve_platform_tier, tessera_supports_qwen4_mtp_wires, tie_word_embeddings_flags,
+    tier_admits,
+)
 
 GB = 10**9
 INDEX = "manifests/index.json"
@@ -20,9 +24,7 @@ MANIFEST = "tessera_serving_manifest.json"
 LOADER_FILES = (CONFIG, WEIGHT_INDEX, MANIFEST)
 REVISION_README = "README" + ".md"
 UPLOAD_PLAN = "upload-plan.json"
-QWEN_VL = {"Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"}
 MTP_HEAD_ERROR = "The pinned MTP draft loader needs passthrough lm_head.weight or tied embeddings. Tessera wire heads need draft-loader support."
-MTP_COUNTS = ("mtp_num_hidden_layers", "num_mtp_layers", "num_nextn_predict_layers")
 MTP_ENGINE_ARGS = ("--speculative-config", '{"method":"mtp","num_speculative_tokens":1}')
 CHECK = Contract()
 require = CHECK.require
@@ -183,15 +185,34 @@ def required_engine_args(config, vision, mtp=False):
     return speculative
 
 
+def _has_dedicated_mtp_embedding(tensors):
+    for name in tensors:
+        bare = name.removeprefix("model.language_model.").removeprefix("language_model.")
+        if bare.startswith(("mtp.embed_tokens.", "model.mtp.embed_tokens.")):
+            return True
+    return False
+
+
 def mtp_head_error(config, tensors):
-    text = config.get("text_config", config)
-    tied = text.get("tie_word_embeddings", config.get("tie_word_embeddings", False))
-    require(type(tied) is bool, "tie_word_embeddings must be a boolean")
-    if any(name.endswith((".wire_bytes", ".wire")) and name.split(".")[-2] == "lm_head" for name in tensors):
+    tied = any(tie_word_embeddings_flags(config))
+    shares_vocab = qwen4_mtp_shares_vocab(config)
+    has_tessera_head = any(name.endswith((".wire_bytes", ".wire")) and name.split(".")[-2] == "lm_head" for name in tensors)
+    has_bf16_head = "lm_head.weight" in tensors
+    if shares_vocab:
+        if _has_dedicated_mtp_embedding(tensors):
+            return "Qwen4 MTP shared vocabulary refuses dedicated draft embedding tensors."
+        if has_tessera_head and has_bf16_head:
+            return "MTP checkpoint declares both passthrough and Tessera lm_head tensors."
+        if not (has_bf16_head or has_tessera_head):
+            return MTP_HEAD_ERROR
+        if not any(name.endswith((".embed_tokens.weight", ".embed_tokens.wire_bytes")) for name in tensors):
+            return "Qwen4 MTP shared vocabulary requires target embed_tokens weights or Tessera wire."
+        return None
+    if has_tessera_head:
         return MTP_HEAD_ERROR
     if tied and not any(name.endswith(".embed_tokens.weight") for name in tensors):
         return "The pinned MTP draft loader needs passthrough tied embeddings."
-    if not tied and "lm_head.weight" not in tensors:
+    if not tied and not has_bf16_head:
         return MTP_HEAD_ERROR
     return None
 
@@ -252,9 +273,20 @@ class CheckpointCatalog:
         self.fixed_formats = CHECK.mapping(self.table.get("fixed_formats"), where="fixed frame formats")
         self.text_engine_args = tuple(self.index["text_only_engine_args"])
         require(self.components.keys() == {"base", "ple", *HEADS}, "invalid component roster")
-        require(self.fixed_formats.keys() <= set(self.components["base"]["shards"])
-                and all(tier_admits("a16", fmt, fixed=True) for fmt in self.fixed_formats.values()),
-                "a16 excludes a fixed frame format")
+        base_shards = set(self.components["base"]["shards"])
+        mtp_shards = set(self.components["mtp"]["shards"])
+        require(self.fixed_formats.keys() <= base_shards | mtp_shards, "a16 excludes a fixed frame format")
+        for shard, fmt in self.fixed_formats.items():
+            if shard in mtp_shards:
+                require(tier_admits("blackwell", fmt, fixed=True), f"unknown fixed frame format {fmt}")
+            elif shard in base_shards and shard.startswith("embed-tokens-"):
+                require(is_weight_only_embedding_format(fmt),
+                        f"invalid embedding fixed frame format {fmt}")
+            else:
+                require(tier_admits("a16", fmt, fixed=True), "a16 excludes a fixed frame format")
+        shared_vocab = self.components["mtp"].get("shared_vocab", False)
+        require(type(shared_vocab) is bool and not (shared_vocab and self.components["mtp"]["refusal"]),
+                "invalid MTP shared_vocab flag")
         require(blocks and self.table["frontiers"].keys() == set(EDITIONS), "invalid edition or block roster")
         require(type(self.choice_width) is int
                 and self.choice_width == max(1, (max(map(len, self.menus)) - 1).bit_length()) <= 16,
@@ -394,7 +426,12 @@ class CheckpointCatalog:
         require(assigned_loss == loss, "frontier loss differs from the selected prices")
         for part in [self.components["base"], self.components["ple"], *heads]:
             shards.extend(part["shards"])
-        require(not mtp or not any(name.startswith("lm-head-tessera_") for name in shards), MTP_HEAD_ERROR)
+        require(not mtp or self.components["mtp"].get("shared_vocab")
+                or not any(name.startswith("lm-head-tessera_") for name in shards), MTP_HEAD_ERROR)
+        if mtp:
+            require(all(tier_admits(edition, self.fixed_formats[s], fixed=True)
+                        for s in self.components["mtp"]["shards"] if s in self.fixed_formats),
+                    f"{edition} excludes an MTP wire format")
         args = (() if vision else self.text_engine_args) + (MTP_ENGINE_ARGS if mtp else ())
         return CheckpointChoice(edition, tuple(formats), tuple(sorted(shards)), resident + extra, loss,
                                 wire, cap, kv_reserve_bytes, vision, mtp, args)
@@ -459,8 +496,14 @@ class CheckpointCatalog:
         counts, _, _ = _mtp_fields(config)
         layers = counts[0][0][counts[0][1]] if counts else 0
         documents = checkpoint_documents(self, choice, recipe, config, args, layers)
-        if choice.mtp and (refusal := mtp_head_error(config, documents[1]["weight_map"])):
-            raise ValueError(refusal)
+        if choice.mtp:
+            require(not self.components["mtp"].get("shared_vocab") or qwen4_mtp_shares_vocab(config), MTP_HEAD_ERROR)
+            if (set(config.get("architectures") or ()) & QWEN_VL
+                    and any(s in self.fixed_formats for s in self.components["mtp"]["shards"])):
+                require(tessera_supports_qwen4_mtp_wires(),
+                        "installed Tessera does not serve quantized Qwen4 MTP mtp.layers.* wires")
+            if refusal := mtp_head_error(config, documents[1]["weight_map"]):
+                raise ValueError(refusal)
         require(args == choice.required_engine_args, "checkpoint engine arguments differ")
         return dict(zip(LOADER_FILES, documents, strict=True))
 

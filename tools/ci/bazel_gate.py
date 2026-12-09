@@ -46,8 +46,8 @@ CLOUD_HEADERS = ['--remote_exec_header=x-buildbuddy-platform.use-self-hosted-exe
 
 
 def cloud_shard(index, count):
-    """The lowest third of a multi-shard amd64 PR run, at least one shard, runs on cloud x64."""
-    return count > 1 and index < max(1, count // 3)
+    """The lowest third of an amd64 PR run's shards, at least one, runs on cloud x64."""
+    return 0 <= index < max(1, count // 3)
 
 
 class GateError(RuntimeError):
@@ -171,7 +171,7 @@ def partition_population(population, *, shard_count=8, tests=None, durations=Non
             target = sum(estimated.values()) / count
             for label in sorted(tests, key=lambda label: (-estimated[label], label)):
                 index = min(range(front), key=lambda index: (loads[index], len(shards[index]), index), default=None)
-                if index is None or shards[index] and loads[index] + estimated[label] > target:
+                if index is None or front < count and shards[index] and loads[index] + estimated[label] > target:
                     index = min(range(front, count), key=lambda index: (loads[index], len(shards[index]), index))
                 shards[index].append(label)
                 loads[index] += estimated[label]
@@ -394,9 +394,11 @@ def execute_shard(manifest, *, root=None, runner=subprocess.run, fetch=None):
     config = 'remote' if architecture == 'amd64' else 'remote-arm64'
     count = manifest.get('shards', 1)
     # Records run one shard at a time and feed gate_durations.json, so they stay on one pool.
-    cloud = manifest['mode'] == 'pr' and architecture == 'amd64' and cloud_shard(manifest['index'], count)
+    def on_cloud(index):
+        return manifest['mode'] == 'pr' and architecture == 'amd64' and cloud_shard(index, count)
+    cloud = on_cloud(manifest['index'])
     # Concurrent shards share their pool's budget. A record shard keeps 16, so that it leaves room for gates.
-    peers = min(manifest.get('concurrent_shards', 1), sum(cloud_shard(i, count) == cloud for i in range(count)))
+    peers = min(manifest.get('concurrent_shards', 1), sum(on_cloud(i) == cloud for i in range(count)))
     jobs = min(16, (CLOUD_TASK_BUDGET if cloud else AMD64_TASK_BUDGET) // peers) if architecture == 'amd64' else 16
     command = ['bazel', 'test' if tests else 'build', '--config=' + config, '--config=ci', f'--jobs={jobs}',
                *(CLOUD_HEADERS if cloud else []),
