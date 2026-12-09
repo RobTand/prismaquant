@@ -72,13 +72,14 @@ def solve_case(name, *, root, inputs):
         raise ValueError(f"{name}: {doc['status']} {doc['first_refusal']}")
     raw = codec.encoded(doc)
     frontier = write(root, Path(name) / "frontier.json", raw)
-    checks = _stage_attr("replay_pareto_v2")(doc, raw, frontier["sha256"], point_id=None, **inputs)
+    if doc.get("independent_python_verified") is not True:  # A native solve already replayed these exact bytes.
+        _stage_attr("replay_pareto_v2")(doc, raw, frontier["sha256"], point_id=None, **inputs)
     points = {}
-    for point, check in zip(doc["points"], checks, strict=True):
-        subdir = Path(name) / check.point_id
+    for point in doc["points"]:
+        subdir = Path(name) / point["point_id"]
         assignment = point["assignment"]
-        proposal = _stage_attr("replay_proposal_bytes")(doc, point, check.frontier_sha256)
-        points[check.point_id] = {
+        proposal = _stage_attr("replay_proposal_bytes")(doc, point, frontier["sha256"])
+        points[point["point_id"]] = {
             "assignment": write(root, subdir / "assignment.json", codec.encoded(assignment)),
             "proposal": write(root, subdir / "replay_proposal.json", proposal)}
     print(f"{name} {doc['status']} {len(points)} replayed", flush=True)
