@@ -391,7 +391,7 @@ def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(chang
         new[0]["runtime"][change] += ".post1"
     elif change == "no_code":
         for key in QWEN4_UPGRADE_CODE:
-            del new[-1]["runtime"][key]
+            del new[0]["runtime"][key]
     elif change == "no_plan_cells":
         cells[:] = [cell for cell in cells if cell["runtime"]["image"] != QWEN4_IMAGE]
     plan = {"architectures": [QWEN4_ARCH], "environment": {"serving": {"image": QWEN4_IMAGE}}}
@@ -406,7 +406,9 @@ def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(chang
             require_plan_serving_image(plan, image, contract=contract)
         return
     admitted = require_plan_serving_image(plan, image, contract=contract)
-    assert [cell["id"] for cell in admitted] == [cell["id"] for cell in new]
+    # Evidence admits 16 of the 20 Qwen4 cells, on the plan image and on its copy.
+    assert len(admitted) == len(qualified_image({"architectures": [QWEN4_ARCH]}, QWEN4_IMAGE)) == 16
+    assert {cell["runtime"]["image"] for cell in admitted} == {QWEN4_UPGRADE}
     assert serving_cell_code(admitted) == tuple(QWEN4_UPGRADE_CODE.values())
     with pytest.raises(ValueError, match="construction census"):  # the census moved, so the plan image is not served again
         require_plan_serving_image(plan, QWEN4_IMAGE, contract=contract)
