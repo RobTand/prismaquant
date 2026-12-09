@@ -36,7 +36,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
-import hashlib
 import io
 import json
 import os
@@ -66,6 +65,7 @@ from prismaquant.shipcard import (  # noqa: E402
     verify,
     update_shipcard,
 )
+from prismaquant.digests import DIRECT_ASCII_STRICT, IncrementalSha256, bytes_sha256hex, text_sha256hex  # noqa: E402
 REPO_TYPES = ("model", "dataset", "space")
 SNAPSHOT_BLOCK_BYTES = 8 * 1024 * 1024
 SNAPSHOT_INLINE_BYTES = 16 * 1024 * 1024
@@ -528,7 +528,7 @@ class _VerifiedBlockReader(io.BufferedIOBase):
                 f"frozen source became unreadable: "
                 f"{self._entry.relative_path}: {exc}"
             ) from exc
-        observed = hashlib.sha256(data).hexdigest()
+        observed = bytes_sha256hex(data)
         expected = self._entry.block_sha256[index]
         if observed != expected:
             raise FrozenSnapshotError(
@@ -641,7 +641,7 @@ def _scan_file(fd: int, size: int) -> _ScannedFile:
     2026-09-02 (see archive/gridbook_lane_2026-09-02/).
     """
 
-    whole = hashlib.sha256()
+    whole = IncrementalSha256()
     blocks: list[str] = []
     sample = b""
     inline_chunks: list[bytes] | None = [] if size <= SNAPSHOT_INLINE_BYTES else None
@@ -654,7 +654,7 @@ def _scan_file(fd: int, size: int) -> _ScannedFile:
         if offset == 0:
             sample = data[:512]
         whole.update(data)
-        blocks.append(hashlib.sha256(data).hexdigest())
+        blocks.append(bytes_sha256hex(data))
         if inline_chunks is not None:
             inline_chunks.append(data)
 
@@ -710,7 +710,7 @@ def _freeze_artifact(
         raise FrozenSnapshotError(f"artifact root is unreadable: {exc}") from exc
 
     card_text = _policy_text(root / SHIPCARD_FILENAME)
-    if hashlib.sha256(card_text.encode("utf-8")).hexdigest() != expected_shipcard_sha256:
+    if text_sha256hex(card_text) != expected_shipcard_sha256:
         raise FrozenSnapshotError("canonical shipcard changed before snapshot")
     canonical_card = json.loads(card_text)
     census_name = card_route_census_evidence(canonical_card)
@@ -867,12 +867,7 @@ def _freeze_artifact(
             }
             for entry in sorted(entries, key=lambda item: item.relative_path)
         ]
-        manifest_sha = hashlib.sha256(json.dumps(
-            manifest_rows,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")).hexdigest()
+        manifest_sha = DIRECT_ASCII_STRICT.sha256(manifest_rows)
         snapshot = _FrozenSnapshot(
             source_root=root,
             source_root_identity=source_root_identity,
@@ -1024,7 +1019,7 @@ def _replay_frozen_digests(snapshot: _FrozenSnapshot) -> None:
     for entry in snapshot.entries:
         if entry.fd is None:
             continue
-        digest = hashlib.sha256()
+        digest = IncrementalSha256()
         size = 0
         while True:
             block = os.pread(entry.fd, SNAPSHOT_BLOCK_BYTES, size)
@@ -1507,7 +1502,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         canonical_bytes = shipcard_path.read_bytes()
-        expected_shipcard_sha = hashlib.sha256(canonical_bytes).hexdigest()
+        expected_shipcard_sha = bytes_sha256hex(canonical_bytes)
     except OSError as exc:
         print(
             f"[publish] REFUSED: canonical shipcard became unreadable: {exc}",

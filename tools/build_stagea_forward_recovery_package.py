@@ -16,7 +16,6 @@ left out.
 """
 import argparse
 import gzip
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -26,7 +25,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX, DIRECT_ASCII_LAX, DIRECT_ASCII_SPACED_LAX
-from prismaquant.digests import INSERTION_ASCII_INDENT2_LAX, INSERTION_ASCII_SPACED_LAX
+from prismaquant.digests import INSERTION_ASCII_INDENT2_LAX, INSERTION_ASCII_SPACED_LAX, bytes_sha256hex
 from prismaquant.joint_forward_resume import _read, chain_documents, chain_records
 from prismaquant.stage_a_head import drop_source_head_walk_reads
 
@@ -77,7 +76,7 @@ def load_original(path, campaign, plan):
     not bind.
     """
     wire = Path(path).read_bytes()
-    if hashlib.sha256(wire).hexdigest() != campaign.get('original_manifest_sha256'):
+    if bytes_sha256hex(wire) != campaign.get('original_manifest_sha256'):
         raise ValueError('original scientific read manifest changed')
     if plan['sha256'] != campaign.get('campaign_bindings', {}).get('plan_sha256'):
         raise ValueError('the plan is not the one the campaign binds')
@@ -181,7 +180,7 @@ def main():
     from prismaquant.data_manifest_contract import check_manifest_v2
     check_manifest_v2(manifest)
     wire = gzip.compress((DIRECT_ASCII_LAX.text(manifest) + '\n').encode(), mtime=0)
-    digest = hashlib.sha256(wire).hexdigest()
+    digest = bytes_sha256hex(wire)
     # Render before writing anything, so a field error leaves no package.
     launcher = render_launcher(campaign, label=label, source_head=args.source_head,
                                manifest_sha256=digest, capsule=bound)
@@ -199,10 +198,10 @@ def main():
     (root / 'launch-fields.json').write_text(INSERTION_ASCII_INDENT2_LAX.text({
         'campaign': campaign, 'label': label, 'source_head': args.source_head,
         'manifest_sha256': digest, 'capsule': bound, 'head_walk_reads_dropped': dropped,
-        'template_sha256': hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()}) + '\n')
+        'template_sha256': bytes_sha256hex(TEMPLATE.read_bytes())}) + '\n')
     names += ['stagea-512-template-r7.json', 'launch-fields.json']
     (root / 'package-pins.json').write_text(DIRECT_ASCII_INDENT2_LAX.text(
-        {name: hashlib.sha256((root/name).read_bytes()).hexdigest() for name in names}) + '\n')
+        {name: bytes_sha256hex((root/name).read_bytes()) for name in names}) + '\n')
     (root / f'launch-{label}.py').write_text(launcher)
     print(DIRECT_ASCII_SPACED_LAX.text({'package': str(root), 'source_head': args.source_head,
         'data_manifest_sha256': digest, 'capsule': bound, 'frontier': capsule['frontier'],
