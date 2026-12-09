@@ -210,6 +210,8 @@ def test_full_draw_attention_measurement_and_publication(tmp_path):
         stored = torch.load(root / "inputs" / activation_cache_filename(name), weights_only=True)
         assert list(stored["hessian"].shape) == [shape[1], shape[1]]
         assert stored["count"] == 262144 and stored["inputs"].shape == (257, shape[1])
-        torch.testing.assert_close(stored["hessian"].double(), expected_h[name], rtol=2e-5, atol=1e-3)
+        torch.testing.assert_close(stored["hessian"], hessians[name], rtol=0, atol=0)
+        torch.testing.assert_close(stored["hessian"].double(), expected_h[name],
+                                   rtol=torch.finfo(torch.float32).eps * counts[name] ** 0.5, atol=1e-3)
         torch.testing.assert_close(stored["inputs"], rows[name], rtol=0, atol=0)
         assert stored["max_abs"] == maxima[name]

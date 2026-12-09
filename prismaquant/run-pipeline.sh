@@ -2324,11 +2324,12 @@ sys.exit(whole_artifact_budget_from_assignment_payload(payload, where="Tessera c
   # dispatches when every rank has TESSERA_ROUTE_TRACE set, and route.trace
   # stays unfilled -- so the card stays unpublishable -- until every rank's
   # trace agrees with the priced contracts. A missing rank exits 3.
-  echo "  Route trace: start the eager serve with TESSERA_ROUTE_TRACE=<routes-rank<N>.json> on every rank."
+  echo "  Route trace: start the eager serve through prismaquant.serve_checkpoint with TESSERA_ROUTE_TRACE=<routes-rank<N>.json> on every rank."
+  echo "  Serve manifest: while it serves, run tools.serve_fingerprint write --out <serve_manifest.json> --source-checkpoint ${WORK_DIR}/exported --base-url <url> inside the serving container."
   printf '  Close trace: '
   printf ' %q' python3 -m prismaquant.shipcard_cli fill-route-trace \
     "${WORK_DIR}/exported/shipcard.json" --trace '<routes-rank0.json>' \
-    --expected-ranks '<world-size>' --model-dir "${WORK_DIR}/exported"
+    --expected-ranks '<world-size>' --model-dir "${WORK_DIR}/exported" --serve-manifest '<serve_manifest.json>'
   printf '\n'
   echo "  Verify:      python -m prismaquant.shipcard_cli verify ${WORK_DIR}/exported/shipcard.json"
   exit 0
