@@ -412,6 +412,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/autoscale",
+        ":prismaquant/digests",
         ":prismaquant/memory_management",
         ":prismaquant/tessera_joint_aura",
     ],
@@ -1510,6 +1511,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/aura_checkpoint_journal",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
         ":prismaquant/io_spans",
         ":prismaquant/joint_aura_rows",
         ":prismaquant/joint_price_step",
@@ -5425,6 +5427,8 @@ pq_py_library(
         "tools/exl3_grouped_down_replay.py",
     ],
     deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
         "@pq_pip//torch",
     ],
 )
@@ -12632,6 +12636,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/io_spans",
         ":prismaquant/layer_streaming",
         ":prismaquant/mount_facts",
@@ -17284,6 +17289,12 @@ pq_py_library(
     name = "tools/benchmarks/joint_validation_pair",
     srcs = [
         "tools/benchmarks/joint_validation_pair.py",
+    ],
+    data = [
+        "tools/benchmarks/joint_validation_pair.py",
+    ],
+    deps = [
+        ":prismaquant/digests",
     ],
 )
 

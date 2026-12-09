@@ -1,22 +1,26 @@
 """PB-only paired allocator profiles against an exact Git baseline/input receipt."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import pstats
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "prismaquant"))  # stdlib-only owner
+from digests import file_digest_sha256hex  # noqa: E402
+sys.path.pop(0)
+
 
 def sha(path):
     with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        return file_digest_sha256hex(stream)
 
 
 def audit_outputs(output, inv, root):

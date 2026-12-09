@@ -20,13 +20,17 @@ Each arm:
 Read-only. Writes nothing anywhere.
 """
 import argparse
-import hashlib
 import json
 import os
+from pathlib import Path
 import resource
 import statistics
 import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prismaquant"))  # stdlib-only owner
+from digests import bytes_sha256hex  # noqa: E402
+sys.path.pop(0)
 
 
 def drop_client_cache(paths):
@@ -42,8 +46,7 @@ def digest_tensor(tensor, torch):
     reader's; unnamed it lands inside the read's frame and reads as if the
     reader spent it.
     """
-    return hashlib.sha256(
-        memoryview(tensor.reshape(-1).view(torch.uint8).numpy())).hexdigest()
+    return bytes_sha256hex(memoryview(tensor.reshape(-1).view(torch.uint8).numpy()))
 
 
 def stage_counters(counters, stage_mount):

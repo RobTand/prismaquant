@@ -54,7 +54,6 @@ Reads only the declared inputs; writes under ``--scratch`` and ``--out``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -65,21 +64,21 @@ import urllib.request
 from collections import Counter, defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prismaquant"))  # host side: no package init
+from digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex, file_sha256hex  # noqa: E402
+sys.path.pop(0)
+
 MARKER = "CHAIN-ROLL-BENCH "
 HEAD_EXCLUDE = ("model.visual.",)
 
 
 def _sha256_file(path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return file_sha256hex(path, block_size=1 << 20)
 
 
 def load_verified_json(path, sha256):
     raw = Path(path).read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
+    digest = bytes_sha256hex(raw)
     if digest != sha256:
         raise SystemExit(f"{path}: sha256 {digest} is not {sha256}")
     return json.loads(raw)
@@ -186,12 +185,6 @@ def cmd_manifest(args) -> int:
 # -- spec (host) -------------------------------------------------------------------
 
 def cmd_spec(args) -> int:
-    # Host-side spec generation does not initialize the scientific package.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prismaquant"))
-    try:
-        from digests import DIRECT_ASCII_SPACED_LAX
-    finally:
-        sys.path.pop(0)
     spec = json.loads(Path(args.base_spec).read_text())
     mounts = list(spec["container"]["mounts"])
     mounts.append({"source": args.scratch, "target": args.scratch, "readonly": False})
@@ -332,7 +325,6 @@ def _drop_client_cache(resolver, paths) -> int:
 
 
 def cmd_child(args) -> int:
-    from prismaquant.digests import DIRECT_ASCII_SPACED_LAX
     import inspect
 
     import torch
