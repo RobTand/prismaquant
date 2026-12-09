@@ -354,6 +354,51 @@ def test_recache_preserves_scales_the_replay_does_not_observe():
     assert delta["ratio_min"] == delta["ratio_max"] == 5.0 / 2.0
 
 
+def test_recache_drops_a_previous_alias_of_a_measured_owner():
+    # #6117: two spellings of one recipe owner must not both survive, or
+    # recipe_activation_max_abs refuses the duplicate canonical owner. The
+    # recache CLI does not bind the cache: the caller's profile decides.
+    from types import SimpleNamespace
+    profile = SimpleNamespace(
+        live_to_recipe_name=lambda n: n.replace("model.language_model.", "model."))
+    cache = _empty_cache()
+    cache.activation_max_abs = {
+        "model.language_model.layers.0.self_attn.q_proj": 2.0,
+        "mtp.fc": 1.5,
+    }
+    apply_activation_max_abs_to_cache(
+        cache, {"model.layers.0.self_attn.q_proj": 5.0}, profile=profile)
+    assert cache.activation_max_abs == {
+        "model.layers.0.self_attn.q_proj": 5.0, "mtp.fc": 1.5}
+    assert cache.recipe_activation_max_abs(profile) == cache.activation_max_abs
+
+
+def _alias_profile():
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        live_to_recipe_name=lambda n: n.replace("model.language_model.", "model."))
+
+
+_LM_Q = "model.language_model.layers.0.self_attn.q_proj"
+_Q = "model.layers.0.self_attn.q_proj"
+
+
+@pytest.mark.parametrize("previous,replay,expected", [
+    ({_LM_Q: 2.0}, {_Q: 5.0}, {_Q: 5.0}),
+    ({_Q: 2.0}, {_LM_Q: 5.0}, {_LM_Q: 5.0}),
+    ({_LM_Q: 2.0}, {_Q: 0.0}, {_LM_Q: 2.0}),
+    ({_LM_Q: 2.0}, {_Q: float("nan")}, {_LM_Q: 2.0}),
+], ids=["alias-previous", "alias-replay", "zero-replay", "nan-replay"])
+def test_recache_on_a_bound_cache_keeps_one_alias_per_owner(previous, replay, expected):
+    # #6117 R1: a cache bound to a profile needs no profile argument.
+    cache = _empty_cache()
+    cache.bind_recipe_names(_alias_profile())
+    cache.activation_max_abs = {**previous, "mtp.fc": 1.5}
+    apply_activation_max_abs_to_cache(cache, replay)
+    assert cache.activation_max_abs == {**expected, "mtp.fc": 1.5}
+    assert len(cache.recipe_activation_max_abs()) == 2
+
+
 INVALID_SCALES = [0.0, -1.0, float("nan"), float("inf"), -float("inf")]
 
 
