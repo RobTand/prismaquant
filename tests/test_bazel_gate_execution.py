@@ -264,6 +264,9 @@ def test_shards_split_test_time_by_pool_rate():
     # One cloud and one self-hosted shard: cloud runs about 2.4 times faster, so it takes 5 of 7 equal tests.
     shards = gate.partition_population(tests, tests=tests, shard_count=2, durations=durations, cloud=True)
     assert [len(shard) for shard in shards] == [5, 2]
+    # Two tests would both finish first on cloud, but each shard keeps one test.
+    shards = gate.partition_population(tests[:2], tests=tests[:2], shard_count=2, durations=durations, cloud=True)
+    assert [len(shard) for shard in shards] == [1, 1]
     # Without the cloud pool every shard has one rate.
     shards = gate.partition_population(tests, tests=tests, shard_count=2, durations=durations)
     assert [len(shard) for shard in shards] == [4, 3]

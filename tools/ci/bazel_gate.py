@@ -179,8 +179,11 @@ def partition_population(population, *, shard_count=8, tests=None, durations=Non
             pools = [cloud and cloud_shard(index, count) for index in range(count)]
             speeds = [POOL_RATES[pool] / pools.count(pool) for pool in pools]
             loads = [0] * count
-            for label in sorted(tests, key=lambda label: (-estimated[label], label)):
-                index = min(range(count), key=lambda index: (
+            ordered = sorted(tests, key=lambda label: (-estimated[label], label))
+            for position, label in enumerate(ordered):
+                # The last tests fill empty shards, so a slow pool's shard is never left without work.
+                empty = [index for index in range(count) if not shards[index]]
+                index = min(empty if len(ordered) - position <= len(empty) else range(count), key=lambda index: (
                     (loads[index] + estimated[label]) / speeds[index], len(shards[index]), index))
                 shards[index].append(label)
                 loads[index] += estimated[label]
