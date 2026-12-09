@@ -17,8 +17,6 @@ no model bytes and never touches CUDA, so it is a CPU probe by construction.
 from __future__ import annotations
 
 import argparse
-import hashlib
-import json
 import os
 import sys
 from pathlib import Path
@@ -31,6 +29,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     from prismaquant import autoscale, memory_management, tessera_joint_aura
+    from prismaquant.digests import DIRECT_ASCII_INDENT1_LAX, bytes_sha256hex
 
     # 1. The environment the pass will require at its first bounded step.
     observed_env = {name: os.environ.get(name)
@@ -43,7 +42,7 @@ def main(argv=None) -> int:
     # 3. The sealed plan, through the pass's own config construction.
     plan_path = Path(args.plan)
     if args.plan_sha256 is not None:
-        actual = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+        actual = bytes_sha256hex(plan_path.read_bytes())
         if actual != args.plan_sha256:
             raise SystemExit(
                 f"plan {plan_path} hashes to {actual}, not {args.plan_sha256}")
@@ -80,7 +79,7 @@ def main(argv=None) -> int:
     }
     assert record["bounded_capture_env_observed"] == record["bounded_capture_env_required"]
     assert record["guard"]["host_floor_bytes"] >= record["guard"]["min_host_floor_bytes"]
-    print(json.dumps(record, indent=1, sort_keys=True), flush=True)
+    print(DIRECT_ASCII_INDENT1_LAX.text(record), flush=True)
     return 0
 
 
