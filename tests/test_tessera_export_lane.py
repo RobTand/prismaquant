@@ -31,6 +31,12 @@ from prismaquant.tessera_serving_runtime_pin import (
     TESSERA_SERVING_RUNTIME_REPOSITORY,
     require_pinned_tessera_runtime,
 )
+import hashlib
+from tessera.cached_unit import CACHE_SCHEMA, COMPOSED_CACHE_SCHEMA
+from prismaquant import tessera_export_lane as export
+from types import SimpleNamespace
+from prismaquant.tessera_reuse_authority import PRODUCER_AUTHORITY
+from tessera import cached_unit
 
 #: The same non-real commit ``test_tessera_lane_admission`` uses: it exists to
 #: prove the machinery and the constants are monkeypatched to match it, so no
@@ -483,3 +489,115 @@ def test_the_preflight_runs_the_producer_repo_gate(
         lambda *a, **k: calls.append(True) or ("checked",))
     tel.preflight(_model_dir(tmp_path), target=target)
     assert calls, "preflight did not run the producer-repo gate"
+
+
+# --- moved from test_tessera_cached_child_composition.py ------------------------------------
+# Export admission preserves the original cached child receipts.
+
+def _child(tmp_path, name, seal, source):
+    root = tmp_path / name
+    root.mkdir()
+    path = root / "cached_units.json"
+    record = {"file": name + ".tessera", "blob_sha256": "b" * 64,
+              "blob_bytes": 8, "identity": {"unit": name,
+              "encoder_source_sha256": seal}}
+    path.write_text(json.dumps({"schema": CACHE_SCHEMA, "source": source,
+                                "units": {name: record}}))
+    return path, record
+
+
+def _descriptor(path, seal):
+    return {"manifest": {"path": str(path),
+                         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
+            "producer_package": {"path": str(path.parent), "sha256": seal}}
+
+
+def test_composed_cache_admission_keeps_child_receipts_and_original_seals(tmp_path):
+    # The two closed children must agree on the whole source, even though
+    # their selected unit rosters are disjoint.
+    source = {"config_sha256": "c" * 64, "auxiliary_sha256": {},
+              "files": {"model.safetensors": "f" * 64},
+              "tensors": {"body.weight": "model.safetensors"}}
+    body, original_body = _child(tmp_path, "body", "a" * 64, source)
+    mtp, original_mtp = _child(tmp_path, "mtp", "d" * 64, source)
+    parent = {"schema": COMPOSED_CACHE_SCHEMA, "source": source,
+              "children": [_descriptor(body, "a" * 64), _descriptor(mtp, "d" * 64)]}
+
+    output = tmp_path / "combined.json"
+    output.write_text(json.dumps(parent))
+    scope = {"by_unit": {"body": {}, "mtp": {}},
+             "expert_projection": {"source": source, "units": {"body": original_body}},
+             "mtp_expert_projection": {"source": source}}
+    metadata = {"mtp_selection": {"mtp_expert_wires": {"mtp": original_mtp}}}
+    accepted = export.require_composed_cached_units(output, scope=scope, metadata=metadata)
+    assert accepted["units"] == 2
+    assert json.loads(body.read_text())["units"]["body"] == original_body
+    assert json.loads(mtp.read_text())["units"]["mtp"] == original_mtp
+    wrong = json.loads(json.dumps(metadata))
+    wrong["mtp_selection"]["mtp_expert_wires"]["mtp"]["blob_sha256"] = "0" * 64
+    with pytest.raises(export.TesseraExportLaneError, match="MTP receipt differs"):
+        export.require_composed_cached_units(output, scope=scope, metadata=wrong)
+
+
+def test_preflight_refuses_mtp_selection_without_composed_cache(tmp_path):
+    assignment = tmp_path / "layer_config.json"
+    assignment.write_text(json.dumps({"__prismaquant__": {"mtp_selection": {
+        "mtp_expert_wires": {"mtp": {}}}}}))
+    with pytest.raises(export.TesseraExportLaneError, match="no encode fallback"):
+        export.preflight(tmp_path, assignment_path=assignment)
+
+
+# --- moved from test_tessera_cached_reader_mode.py ------------------------------------------
+# Cached intake follows the shared dev policy and preserves its warnings.
+
+@pytest.mark.parametrize("value,expected", [(None, "permissive"), ("", "permissive"),
+                                            ("1", "permissive"), ("0", "strict")])
+def test_reader_mode_is_explicit_and_warnings_are_not_dropped(monkeypatch, capsys, value, expected):
+    if value is None:
+        monkeypatch.delenv("PRISMAQUANT_DEV_MODE", raising=False)
+    else:
+        monkeypatch.setenv("PRISMAQUANT_DEV_MODE", value)
+    stamp = {"unit": "model.layers.3.mlp.experts", "reason": "missing_encoder_source_proof"}
+    warnings = [stamp] if expected == "permissive" else []
+    bundle = SimpleNamespace(encoder_source_proof_mode=expected, warnings=warnings)
+    arguments = ({"schema": "fixture"}, "directory", {"unit"}, {"source": "fixture"})
+
+    def reader(*args, **kwargs):
+        assert args == arguments
+        assert kwargs == {"encoder_source_proof_mode": expected, "authority": PRODUCER_AUTHORITY}
+        return bundle
+
+    monkeypatch.setattr(cached_unit, "CachedUnitBundle", reader)
+    assert export.read_cached_unit_bundle(*arguments) is bundle
+    assert export.cached_unit_encoder_source_proof_mode() == expected
+    output = capsys.readouterr()
+    assert not output.out
+    if warnings:
+        assert json.dumps(stamp, sort_keys=True) in output.err
+    else:
+        assert not output.err
+
+
+@pytest.mark.parametrize("value,expected", [("0", "strict"), ("1", "permissive")])
+def test_composed_preflight_retains_reader_warnings(tmp_path, monkeypatch, value, expected):
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", value)
+    path = tmp_path / "composed.json"
+    path.write_text(json.dumps({"schema": cached_unit.COMPOSED_CACHE_SCHEMA}))
+    body, mtp = {"body": {"wire": "a"}}, {"mtp": {"wire": "b"}}
+    source = {"checkpoint": "fixture"}
+    warning = {"unit": "body", "reason": "missing_encoder_source_proof"}
+    stamps = [warning] if expected == "permissive" else []
+
+    def reader(*args, **kwargs):
+        assert args[2:] == ({"body", "mtp"}, source)
+        assert kwargs == {"encoder_source_proof_mode": expected, "authority": PRODUCER_AUTHORITY}
+        return SimpleNamespace(units={**body, **mtp}, child_manifests=[],
+                               encoder_source_proof_mode=expected, warnings=stamps)
+
+    monkeypatch.setattr(cached_unit, "CachedUnitBundle", reader)
+    accepted = export.require_composed_cached_units(path,
+        scope={"by_unit": {**body, **mtp}, "expert_projection": {"source": source, "units": body},
+               "mtp_expert_projection": {"source": source}},
+        metadata={"mtp_selection": {"mtp_expert_wires": mtp}})
+    assert accepted["encoder_source_proof_mode"] == expected
+    assert accepted["warnings"] == stamps

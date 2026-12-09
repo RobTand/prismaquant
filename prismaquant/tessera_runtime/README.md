@@ -39,9 +39,18 @@ git -C "$TS" cat-file -p "$SHA:src/tessera/serving/runtime_contract.json" | sha2
 The commands name the canonical remote rather than somebody's checkout,
 because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
-## Current v83 pin
+## Current v86 pin
 
-The producer and serving pin is `4313b26ba64b188c0c4d5dd30287507788f64b48`.
+The producer and serving pin is `d4cc54645c7adee5cc89dcb1de49df25101d293f`.
+Contract v86 uses lane schema v12. Its SHA-256 is `04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c`.
+
+- v84 (Tessera #2255): publishes `native_libraries` naming `tessera-wire-rs.so` (`memfd:tessera-wire-rs.so*`, `when_unavailable: {status: "substituted", decoder: "python_reference"}`). Transcribed into `serving_native_libraries` and tracked by `tools/serve_fingerprint.py`.
+- v85 (Tessera #1239/#2371): moves `tessera_routed_fused_{e4m3,mma_e4m3,value}` `when_unavailable` to `refused` (`decoder: null`) and `lane.decoder` to `native_routed_window_classes{,_e4m3mma,_bf16}`.
+- v86 (Tessera #2747): publishes the `Qwen4ExpMTP` draft construction census (`mtp.fc_embedding`, `mtp.fc_hidden`, `mtp.layers.0.*`, excluding router/shared-expert gates and hyper-connection mixers). All 54 cells and serving gates are unchanged.
+
+## Previous v83 pin
+
+The producer and serving pin was `4313b26ba64b188c0c4d5dd30287507788f64b48`.
 Contract v83 uses lane schema v12. Its SHA-256 is `0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06`.
 
 Contract v82 adds 16 resident, eager cells on gfx1201. Eight have full-vocabulary KL evidence in v83.
@@ -621,7 +630,7 @@ stood in for is now carried directly by the digest.
 `TESSERA_SERVING_RUNTIME_PINNED_VERSION` /
 `TESSERA_SERVING_RUNTIME_PINNED_COMMIT` /
 `TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256` in
-`prismaquant/tessera_serving_runtime_pin.py`. The reader requires the file to
+`prismaquant/tessera_serving_pin_core.py`. The reader requires the file to
 equal the constants, so neither half admits anything alone.
 
 **A consequence, by design.** A developer checkout of Tessera that has moved
@@ -663,7 +672,7 @@ The chain is **contract → pin → fingerprint, with a refusal at each link**:
   carries the same rows as a constant;
   `tests/test_tessera_serve_fingerprint.py` refuses any disagreement, and also
   refuses a tool whose PREDICATE stops being the rule the contract names.
-* the member is required, so the JSON and `tessera_serving_runtime_pin.py`'s
+* the member is required, so the JSON and `tessera_serving_pin_core.py`'s
   member set move in one commit, the same rule the release constants carry.
 
 History worth keeping: until 2026-09-03 this field was a hand-written
@@ -801,7 +810,7 @@ EDIT_JSON
 python3 - "$SHA" "$DIGEST" "$VER" <<'EDIT_CONSTS'
 import re, sys, pathlib
 sha, digest, ver = sys.argv[1:4]
-p = pathlib.Path("prismaquant/tessera_serving_runtime_pin.py")
+p = pathlib.Path("prismaquant/tessera_serving_pin_core.py")
 s = p.read_text()
 s = re.sub(r'TESSERA_SERVING_RUNTIME_PINNED_COMMIT = \(\n    "[^"]*"\n\)',
            'TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (\n    "%s"\n)' % sha, s, count=1)

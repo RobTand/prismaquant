@@ -72,18 +72,20 @@ def _anchor(qname, family, rung, dloss, *, bytes_=1000):
     )
 
 
-@lru_cache(maxsize=1)
-def _research_menu_rows(family):
+@lru_cache(maxsize=2)
+def _research_menu_rows(family, step_q256=1):
     from prismaquant.tessera_menu import expand_tessera_menu, MENU_RESEARCH
     from prismaquant.tessera_wire_plan import menu_families
 
     families = tuple(spec for spec in menu_families() if spec.name == family)
     return tuple(expand_tessera_menu((512, 512), mode=MENU_RESEARCH,
-                                     families=families))
+                                     families=families, step_q256=step_q256))
 
 
 def _menu(qname, family, rungs):
-    return {qname: [r for r in _research_menu_rows(family) if r.body_rate_q256 in rungs]}
+    # Every rung kept is 128 + k*128 and each is priced on its own, so step 128
+    # gives the same rows as a step-1 sweep.
+    return {qname: [r for r in _research_menu_rows(family, 128) if r.body_rate_q256 in rungs]}
 
 
 @pytest.mark.parametrize("leaf,contract", [("indexer.weights_proj", "a32"), ("kv_b_proj", "a16")])

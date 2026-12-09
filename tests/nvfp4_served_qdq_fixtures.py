@@ -1,8 +1,7 @@
 """Shared inputs for the served NVFP4 activation leg's tests (RobTand/prismaquant#1211).
 
-A helper module, not a test module: ``tests/test_nvfp4_served_qdq_no_sync.py``,
-``tests/test_nvfp4_served_dequant_kernel.py`` and
-``tests/test_nvfp4_empty_activation_batch.py`` import it.
+A helper module, not a test module: ``tests/test_nvfp4_served_qdq_no_sync.py``
+and ``tests/test_nvfp4_served_dequant_kernel.py`` import it.
 """
 from __future__ import annotations
 

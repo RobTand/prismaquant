@@ -252,7 +252,7 @@ worktree. The interpreter must match `tools/resolve_tessera_dev_pin.py`.
 Submit the gate contracts as admitted Flux jobs (see the flux skill); the file list is:
 
 ```text
-tests/test_gate_actions.py tests/test_gate_budget.py tests/test_gate_partition.py
+tests/test_gate_actions.py tests/test_gate_budget.py
 tests/test_gate_run.py tests/test_gate_select.py tests/test_gate_workflow.py
 tests/test_gate_node_partition.py tests/test_gate_evidence.py
 ```

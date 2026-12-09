@@ -1952,4 +1952,51 @@ def test_the_family_bound_moves_when_the_roster_moves(monkeypatch):
         assert memo.cache_info().maxsize == wide, name
 
 
+def test_column_schedule_rates_matches_column_schedule_values_and_errors():
+    """Fast distinct-rate path agrees with ``column_schedule`` on values and errors."""
+    from tessera.errors import GrammarError
+
+    for family_name, rates in (
+        ("TESSERA_E2M1_K1", (256, 257, 512, 767, 768)),
+        ("TESSERA_E2M1_K2", (128, 129, 512, 895, 896)),
+        ("TESSERA_E4M3_K1", (256, 257, 1024, 1025, 2048)),
+        ("TESSERA_BF16_K1", (256, 1792, 3584, 3585, 3841, 4096)),
+    ):
+        spec = get_tessera_family(family_name)
+        for rate in rates:
+            for n_columns in (256, 1024, 4096):
+                expected = tuple(sorted(set(spec.column_schedule(rate, n_columns))))
+                assert spec.column_schedule_rates(rate, n_columns) == expected
+    # Non-dividing and invalid column counts raise the same GrammarError.
+    e4 = get_tessera_family("TESSERA_E4M3_K1")
+    for bad_cols in (17, 0, -256):
+        with pytest.raises(GrammarError) as expected_exc:
+            e4.column_schedule(257, bad_cols)
+        with pytest.raises(GrammarError) as got_exc:
+            e4.column_schedule_rates(257, bad_cols)
+        assert str(got_exc.value) == str(expected_exc.value)
+
+
+def test_served_route_refusal_template_cache_invalidates_on_contract_change(monkeypatch):
+    """Cached per-family attested templates track the live contract object and clear cleanly."""
+    import copy
+    from prismaquant import tessera_formats as tfm
+
+    spec = get_tessera_family("TESSERA_E4M3_K1")
+    recipe = tfm.tessera_served_wire_recipe(spec, 1024, structure="dense")
+    assert tfm._served_route_refusal(spec, 1024, "dense", recipe) is None
+
+    altered = copy.deepcopy(tfm._packaged_contract())
+    for row in altered["formats"]:
+        if row.get("family") == spec.name:
+            for entry in row["attested_wire"]:
+                entry["span"] = 99
+    monkeypatch.setattr(tfm, "_packaged_contract", lambda: altered)
+    refusal = tfm._served_route_refusal(spec, 1024, "dense", recipe)
+    assert refusal is not None and "is not the wire the pinned contract attests" in refusal
+    monkeypatch.undo()
+    tfm.clear_recipe_cache()
+    assert tfm._served_route_refusal(spec, 1024, "dense", recipe) is None
+
+
 from priced_model_screen import priced_model_screen  # noqa: F401  (module-scoped model screen)

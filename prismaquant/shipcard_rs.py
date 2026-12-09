@@ -33,6 +33,7 @@ from typing import Any, Callable
 from .contract_checks import strict_json_loads
 from .digests import bytes_sha256hex, is_sha256hex
 from .io_buffers import SealedBuffer, open_owned
+from .rust_engines import locate_engine
 
 ENGINE = "PQ_SHIPCARD_RS"
 PIN = "PQ_SHIPCARD_RS_SHA256"
@@ -90,16 +91,14 @@ def _sc_read_executable(path: str) -> bytes:
 
 
 def shipcard_engine() -> SealedBuffer | None:
-    """The configured engine, verified now, in a sealed memfd; ``None`` when none is configured.
+    """The engine that :func:`prismaquant.rust_engines.locate_engine` finds, verified now, in a sealed memfd.
 
     Every call checks the configuration and rereads and rehashes the file, so a
     public entry point calls this before it looks at its own input.
     """
-    path, pin = os.environ.get(ENGINE), os.environ.get(PIN)
     if os.environ.get("PQ_SHIPCARD_RS_MODE", "") not in ("", "compare"):
         raise _sc_fault(f"unknown PQ_SHIPCARD_RS_MODE {os.environ['PQ_SHIPCARD_RS_MODE']!r}")
-    if path is None and pin is None:
-        return None
+    path, pin = locate_engine("pq-shipcard-rs")
     if not path or pin is None or not is_sha256hex(pin):
         raise _sc_fault(f"needs both {ENGINE} and {PIN}, a 64-digit lowercase SHA-256")
     _sc_threads()
