@@ -1160,9 +1160,7 @@ class Evidence:
         self.cache = cache or SourceCache(os.environ.get('GRAPH_IMPACT_CACHE') if gate_select is None else None)
         self.trees, self.syntax = {}, {}
         for path in self.modules + self.scripts:
-            syntax = self.cache.read('evidence', self.root, path,
-                                     lambda path, source: source_facts(path, source, self.gate_paths), errors='replace')
-            self.syntax[path] = syntax
+            syntax = self.syntax[path] = self.source_syntax(path)
             if syntax is None:
                 self.uncertain[path].add(NOT_PARSED)
             elif PurePosixPath(path).name == '__init__.py':
@@ -1381,23 +1379,28 @@ class Evidence:
         modules.discard(path)
         return modules, data
 
+    def source_syntax(self, path):
+        return self.cache.read('evidence', self.root, path,
+                               lambda path, source: source_facts(path, source, self.gate_paths), errors='replace')
+
     def handwritten_needs(self, loaded):
         """Modules that handwritten tools/bazel files, loaded by path, import or load in turn (#5669):
         build_files.py loads tools/ci/gate_select.py, which graph_impact_imports then needs too."""
         found, seen = set(), set()
-        pending = [file for file in loaded if file.startswith(HANDWRITTEN) and file.endswith('.py')]
+        pending = sorted(file for file in loaded if file.startswith(HANDWRITTEN) and file.endswith('.py'))
         while pending:
             path = pending.pop()
             if path in seen:
                 continue
             seen.add(path)
-            tree = ast.parse((self.root / path).read_bytes())
-            imports, loaders, _ = loader_evidence(tree, path, self.gate_paths, tool_walk=True)
-            for name in statement_imports(tree, path) | imports:
+            if (syntax := self.source_syntax(path)) is None:
+                continue
+            names, loaders = syntax['facts'][:2]
+            for name in names:
                 found |= self.imported(name)
             exact, _ = self.referenced({loader for loader in loaders if not wildcard(loader)})
             found |= {file for file in exact if is_module(file) and not is_test_side(file)}
-            pending.extend(file for file in exact if file.startswith(HANDWRITTEN) and file.endswith('.py'))
+            pending.extend(sorted(file for file in exact if file.startswith(HANDWRITTEN) and file.endswith('.py')))
         return found
 
     def named_paths(self, path):
