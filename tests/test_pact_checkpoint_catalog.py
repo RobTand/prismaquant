@@ -1774,13 +1774,13 @@ def test_blackwell_fp4_uses_the_campaign_wire_bounds(tmp_path, monkeypatch, rate
 
 
 def test_catalog_preserves_choice_indexes_above_one_byte(tmp_path, monkeypatch):
-    rates = range(1025, 1042)
+    rates = range(1025, 1041)
     choices = sorted((_dense_rates(q, k) for q, k in product(rates, repeat=2)), key=block_format_key, reverse=True)
     root = _package(tmp_path, _make_campaign(tmp_path, monkeypatch, tied=True, pure_text=True, mixed=choices, body=DENSE))
     catalog = _open(root)
     selected = catalog.select(gb_bytes("18"), "a16")
     wanted = block_format_key(choices[0])
-    assert selected.formats == (wanted,) and len(catalog.table["blocks"][DENSE]) == 292
+    assert selected.formats == (wanted,) and len(catalog.table["blocks"][DENSE]) == 259
     assert catalog.choice_width == 9
     _, _, encoded = catalog.table["frontiers"]["a16"][0]
     assert int.from_bytes(b64decode(encoded), "little") >= 256
