@@ -26682,6 +26682,8 @@ A tapped grouped stack records one zero tap per projection over its sorted rows.
 sequences through each layer call and splits each window back per sequence: a dense tap on its batch dimension or on
 its flattened token rows, a grouped expert tap by the sequence of each row's token. A batched sweep refuses eager
 expert taps, whose rows carry no sequence. `capture_routes(batch=B)` records routes from the same batched forward.
+The output head runs one sequence per call at every B, and the guard charges it for one (`layer_major.call_batch`,
+#6172): it has no routed experts, and a batch only multiplies its vocabulary-wide logit and cotangent rows.
 New plans default to `prismaquant_grouped` at 8 sequences; a plan without the field (and the pinned #5774 Qwen4
 spec) runs eager, one sequence per call. The fit Hessians replay the registered grouped block layer by layer, size
 each forward's token workspaces for its batch, and bind a non-eager-B1 backend and batch into the calibration
