@@ -1,8 +1,10 @@
-"""Six readers parse strict JSON through ``contract_checks.strict_json_loads`` (PQ #3061).
+"""Five engine-reply readers parse strict JSON through ``contract_checks.strict_json_loads`` (PQ #3061).
 
-Each reader refused a repeated key (and, except the staged manifest, a NaN or
-Infinity literal) with its own ``object_pairs_hook``. The cases pin the text
-each reader's refusal carries, so the move to the one owner changes no message.
+Each reader refused a repeated key and a NaN or Infinity literal with its own
+``object_pairs_hook``. The cases pin the text each reader's refusal carries, so
+the move to the one owner changes no message. ``staged_manifest`` keeps its own
+hook: importing ``contract_checks`` there grows the reach of eight host tests,
+which the graph-impact ratchet refuses. Its refusal is pinned here all the same.
 """
 from __future__ import annotations
 
@@ -23,8 +25,7 @@ from prismaquant import (
     tessera_rate_surface,
 )
 
-READERS = (frontier_trace_rs, measured_prices_rs, resource_report_rs, staged_manifest,
-           tessera_allocator, tessera_rate_surface)
+READERS = (frontier_trace_rs, measured_prices_rs, resource_report_rs, tessera_allocator, tessera_rate_surface)
 
 
 @pytest.mark.parametrize("module", READERS, ids=lambda m: m.__name__)
