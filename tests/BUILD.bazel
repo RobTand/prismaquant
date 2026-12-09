@@ -17488,6 +17488,7 @@ pq_py_library(
         "//:prismaquant/joint_aura_retained_budget_transition",
         "//:prismaquant/joint_aura_run_transition",
         "//:prismaquant/joint_aura_source_transition",
+        "//:prismaquant/joint_aura_transition_base",
         ":source_framing_recording",
         ":test_pwc_source_framing_1764_lib",
         "@pq_pip//pytest",
