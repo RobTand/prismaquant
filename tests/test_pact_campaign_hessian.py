@@ -1363,6 +1363,7 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
         with open_hessian_reference(seen["hessian"]) as c_owner: seen["coll_units"] = set(c_owner)
         raise RuntimeError("stop-after-export-cmd")
     monkeypatch.setattr("subprocess.run", _fake_export)
+    monkeypatch.setattr("prismaquant.pact_campaign_io.require_spark_host", lambda: None)  # a cuda export runs on a Spark
     exp_ok = tmp_path / "exp-ok"; exp_ok.mkdir()
     with pytest.raises(RuntimeError, match="stop-after-export-cmd"):
         offload.export_arm(exp_base | dict(mtp_wires=mtp_wire_pin, mtp_hessian_reference=mtp_h_pin, device="cuda"), tmp_path, exp_ok)

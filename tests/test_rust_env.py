@@ -356,3 +356,32 @@ def test_joint_quanta_manifest_accepts_auto_and_the_published_rust_mode(tmp_path
             load_rust_env(manifest)
     else:
         assert load_rust_env(manifest)['PQ_JOINT_QUANTA_RS_MODE'] == mode
+
+
+def test_fleet_root_is_the_private_directory_of_one_architecture(tmp_path: Path, monkeypatch) -> None:
+    from prismaquant import rust_engines
+
+    published = json.loads(rust_engines.DEFAULT_MANIFESTS_PATH.read_text())
+    root = Path(rust_engines.fleet_root("aarch64"))
+    crates = published["architectures"]["aarch64"]["crates"].values()
+    assert root.parts[:4] == ("/", "mnt", "shared", "rust-bins")  # a private directory below the shared pool
+    assert all(Path(crate["path"]).parent.is_relative_to(root) for crate in crates)  # it holds every aarch64 engine
+    index = tmp_path / "rust_bins_manifests.json"
+    monkeypatch.setattr(rust_engines, "DEFAULT_MANIFESTS_PATH", index)
+    crate = {"path": "/mnt/shared/rust-bins/aarch64/abc/pact-solve-rs"}
+    good = {"schema": "prismaquant.rust_bins_manifests.v1", "architectures": {"aarch64": {"crates": {"pact-solve-rs": crate}}}}
+    index.write_text(json.dumps(good))
+    assert rust_engines.fleet_root("aarch64") == "/mnt/shared/rust-bins/aarch64/abc"
+    wide = {"pq-io-rs": {"path": "/mnt/shared/other/pq-io-rs"}, "pact-solve-rs": crate}
+    for raw, reason in [
+        (json.dumps(good | {"schema": "other"}), "publishes no aarch64"),
+        (json.dumps(good).replace('"aarch64"', '"x86_64"'), "publishes no aarch64"),
+        (json.dumps(good)[:-1] + ', "schema": "prismaquant.rust_bins_manifests.v1"}', "duplicate JSON key"),
+        (json.dumps(good).replace("/aarch64/abc/", "/aarch64/abc/../abc/"), "normalized absolute"),
+        (json.dumps(good).replace('{"pact-solve-rs":', '{"pact-solve-rs": null, "x":'), "non-empty string"),
+        (json.dumps(good | {"architectures": {"aarch64": {"crates": wide}}}), "share no private directory"),
+    ]:
+        index.write_text(raw)
+        with pytest.raises(RustEnvError, match=reason):
+            rust_engines.fleet_root("aarch64")
+

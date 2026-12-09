@@ -374,11 +374,15 @@ def export_arm(spec, base, output):
     import tessera
     from .pact_campaign_io import container_stage, require_body_view, wire_roles
     from .tessera_reuse_authority import AUTHORITY_PATH
-    from .pact_campaign_io import measured_environment
+    from .pact_campaign_io import measured_environment, require_spark_host
     from .pact_campaign_io import qualified_image
     from .pact_campaign_plan import output_head_tensor
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
+    device = spec.get("device", "cpu")
+    require(device in ("cpu", "cuda"), "device must be cpu or cuda")
+    if device == "cuda":
+        require_spark_host()  # Only a Spark export holds a GPU.
     plan = read_pin(base,spec["plan_inputs"])
     container = container_stage()
     # A container always names its launcher image, even for a plan with no environment pins.
@@ -478,7 +482,7 @@ def export_arm(spec, base, output):
         manifest = write(directory,"manifest.json",codec.encoded(dict(schema=CACHE_SCHEMA,source=source_id,units=units)))
         destination = directory / "part" if head_image else checkpoint
         cmd = [sys.executable,"-B","-m","tessera.export_serving",str(source),str(destination),"--plan-json",str(plan_path),
-               "--device",spec.get("device", "cpu"),"--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian_arg),
+               "--device",device,"--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian_arg),
                "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path)]
         if head_image:
             cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image,

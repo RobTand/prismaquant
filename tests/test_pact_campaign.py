@@ -23,7 +23,8 @@ from prismaquant.lane_eligibility import ServingContext
 from prismaquant.model_profiles import profile_from_config
 from prismaquant.pact_campaign import main as campaign_main
 from prismaquant.pact_campaign_gold import run_workload, score_window, workload_launches
-from prismaquant.pact_campaign_io import campaign_json, qualified_image, read_pin, require_campaign_runtime, role_digest, write
+from prismaquant.pact_campaign_io import campaign_json, qualified_image, read_pin, require_campaign_runtime, role_digest, wire_roles, write
+from prismaquant.rust_engines import DEFAULT_MANIFESTS_PATH
 from prismaquant.pact_campaign_jobs import jobs
 from prismaquant.pact_campaign_offload import arm_view, bind_export, body_source, body_view
 from prismaquant.pact_campaign_plan import build_campaign_plan, export_plan, shared_files
@@ -1083,7 +1084,9 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     assert mounts[str(src/"config.json")] == (str(src/"config.json"), True)
     assert mounts[str(shared)] == (str(shared), True)
     assert mounts["/run/prismaquant/flux-hostname"] == ("/etc/hostname", True)
-    assert mounts["/mnt/shared/rust-bins"] == ("/mnt/shared/rust-bins", True)
+    assert all(any(Path(crate["path"]).is_relative_to(target) and source == target and readonly
+                   for target, (source, readonly) in mounts.items())  # a Spark container sees every aarch64 engine
+               for crate in campaign_json(DEFAULT_MANIFESTS_PATH.read_bytes())["architectures"]["aarch64"]["crates"].values())
     env = dict(capture=dict(image="capture@sha256:"+"d"*64), serving=dict(image=None))
     hplan = write(tmp_path, "capture-plan.json", codec.encoded(plan | dict(environment=env, architectures=[], topology_sha256=topo["sha256"])))
     digest_cache, work = tmp_path/"digests", tmp_path/"work"
@@ -1095,7 +1098,9 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
     mounts = {m["target"]: (m["source"], m["readonly"]) for m in launch["mounts"]}
     for path in (src, shared, digest_cache, work):
         assert mounts[str(path)] == (str(path), path in (src, shared))
-    assert mounts["/mnt/shared/rust-bins"] == ("/mnt/shared/rust-bins", True)
+    assert all(any(Path(crate["path"]).is_relative_to(target) and source == target and readonly
+                   for target, (source, readonly) in mounts.items())  # a Spark container sees every aarch64 engine
+               for crate in campaign_json(DEFAULT_MANIFESTS_PATH.read_bytes())["architectures"]["aarch64"]["crates"].values())
     env["serving"]["image"] = GLM_IMAGE
     pins = write(tmp_path, "pins.json", codec.encoded(env))
     serving = dict(stage="stage2", plan_inputs=hplan, topology=topo, work_dir=str(work), environment=pins)
@@ -5191,8 +5196,20 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     assert row["argv"] == ["python3", "-I", "-B", str(campaign_checkout[0] / "tools/pact_host_stage.py"), "export-arm",
                            str(dest / "export-arm-sample.json"), str(tmp_path / "jobs" / "export-arm-sample")]
     assert campaign_json((dest / "export-arm-sample.json").read_bytes())["body_source"] == str(body)
-    cuda = request | dict(measurement=request["measurement"] | {"device": "cuda"})
-    jobs(cuda, inputs, tmp_path / "jobs-cuda", tmp_path / "jobs-cuda")
+    stage1 = tmp_path / "stage1" / "bundle-0"  # Stage 1 wires, apart from the joined catalog and every pin
+    catalog = read_pin(inputs, spec["catalog"])
+    for units in catalog["catalog"].values():
+        for record in units.values():
+            for row in wire_roles(record):
+                moved = stage1 / Path(row["rel_path"]).name
+                moved.parent.mkdir(parents=True, exist_ok=True)
+                copyfile(row["rel_path"], moved)
+                row["rel_path"] = str(moved)
+    scales = write(tmp_path / "scales", "input_scales.json", codec.encoded({}))
+    catalog["input_scales"] = file_pin(tmp_path / "scales" / scales["path"])
+    joined = write(tmp_path / "joined", "catalog.json", codec.encoded(catalog))
+    cuda = request | dict(measurement=request["measurement"] | {"device": "cuda", "catalog": file_pin(tmp_path / "joined" / joined["path"])})
+    jobs(cuda, inputs, tmp_path / "jobs-cuda", tmp_path / "jobs-cuda")  # also runs validate_container and validate_pact_mounts
     row, = campaign_json((tmp_path / "jobs-cuda" / "jobs.json").read_bytes())
     assert (row["placement"], row["tensor_parallel"]) == ("aarch64", 1)
     assert row["argv"][:4] == ["python3", "-m", "tools.tessera_campaign_container", "--spec"]
@@ -5200,6 +5217,8 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     for name, entry in table.items():  # In the container, the body view is the pinned mounts at body_source.
         assert mounts[str(body / name)] == (str((prepared / entry["source"]).resolve()), True)
     assert campaign_json((tmp_path / "jobs-cuda" / "export-arm-sample.json").read_bytes())["device"] == "cuda"
+    for directory in (stage1, tmp_path / "scales", tmp_path / "joined"):
+        assert mounts[str(directory)] == (str(directory), True)
     for refused, reason in ((cuda | dict(arms={"sample": {"device": "cpu"}}), "overrides campaign identity"),
                             (request | dict(arms={"sample": {"device": "cuda"}}), "overrides campaign identity"),
                             (request | dict(measurement=request["measurement"] | {"device": "rocm"}), "cpu or cuda")):
@@ -5229,6 +5248,10 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
                  tmp_path / f"jobs-{alias}", tmp_path / f"jobs-{alias}")
     out = tmp_path / "export"
     export_plan(spec, inputs, out)
+    with pytest.raises(ValueError, match="cpu or cuda"):
+        export_arm(spec | {"device": "rocm"}, inputs, out)
+    with pytest.raises(ValueError, match="require a Spark"):
+        export_arm(spec | {"device": "cuda"}, inputs, out)
     for alias, view in views.items():
         with pytest.raises(ValueError, match="not the body-view"):
             export_arm(spec | {"body_source": str(view)}, inputs, out)
@@ -5562,6 +5585,12 @@ def test_wire_layer_bundle_matches_single_jobs(wire_campaign, campaign_checkout,
     for s, out, launch in planned:
         validate_container(launch)
         validate_pact_mounts(launch, "wire-shard", launch["container"]["mounts"], campaign_checkout[0])
+    rust = next(Path(m["target"]) for m in launch["container"]["mounts"] if "rust-bins" in m["target"])
+    validate_pact_mounts(launch, "wire-shard", launch["container"]["mounts"], campaign_checkout[0], rust_root=rust)
+    for writable in (dict(source=str(rust / "x"), target="/scratch"), dict(source=str(tmp), target=str(rust.parent))):
+        with pytest.raises(RuntimeError, match="Rust engines"):  # nothing may write beneath or over the engines
+            validate_pact_mounts(launch, "wire-shard", [*launch["container"]["mounts"], dict(writable, readonly=False)],
+                                 campaign_checkout[0], rust_root=rust)
     for s, out, _ in singles:
         wire.wire_shard(s, tmp, (tmp / "serial-jobs" / out.name) if s["block"] not in plan["stacks"] else out, device="cpu")
     observed = {}
