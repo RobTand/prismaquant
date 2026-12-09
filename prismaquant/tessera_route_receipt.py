@@ -230,13 +230,15 @@ def parse_census_json(text, *, where):
 
 
 def _current_scoped_contract():
-    """Read the packaged contract through its existing dependency-free home."""
+    """Read the packaged contract only when the serving pin binds its exact bytes (#6080)."""
     from importlib.resources import as_file
     from . import tessera_runtime_contract as runtime
     from .lane_eligibility import load_eligibility_table, load_published_formats
+    from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
     with as_file(runtime.contract_path()) as path:
-        return (load_eligibility_table(contract_path=path),
-                load_published_formats(contract_path=path))
+        table = load_eligibility_table(contract_path=path)
+        require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=table.contract_sha256)
+        return table, load_published_formats(contract_path=path)
 
 
 #: The one rule for a flat legacy census on a box with a current runtime,
@@ -255,7 +257,7 @@ def current_table_refuses_flat_census():
 
     ``None`` means either no ``tessera`` is installed (a historical, unscoped
     card does not acquire a runtime dependency) or the installed table is not
-    of the scoped schema.  A contract that is present but unreadable raises
+    of the scoped schema.  A contract that is present but unreadable or unpinned raises
     (``ValueError``/``OSError``) for the caller to report -- it is not a pass.
     """
     from . import lane_eligibility as lane
