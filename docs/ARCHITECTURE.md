@@ -11566,7 +11566,7 @@ refuses unbound. The GLM MTP layer (attention, MoE, norms) reaches none of it.
 It computes the same bytes on either source and runs with no derivative
 identity, which lets the MTP-scoped campaign run in the corrected image. Binding
 is unchanged and still needs an observed KDA module. Gate:
-`tests/test_glm_derivative_reach.py`, which includes two mutations of the real
+`tests/test_glm_mtp_layer.py`, which includes two mutations of the real
 source that refuse again.
 
 Re-stamped (2026-09-25, `claude/glm-mtp-prepare-1338`) for **joint
