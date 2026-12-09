@@ -18,9 +18,13 @@ unless the profile states otherwise:
 - ``DIRECT_ASCII_SPACED_STRICT``: the same direct, ASCII-escaped, default-spaced
   recipe with ``allow_nan=False`` and no fallback serializer. Snapshot readers
   retain their own ``json.loads`` round trip and publication writers their LF.
+- ``DIRECT_ASCII_SPACED_STRICT_DEFAULT_REPR``: the spaced strict encoding with
+  ``default=repr`` for Stage A produced-output records.
 - ``DIRECT_UTF8_INDENT2_STRICT``: two-space indentation, UTF-8 characters,
   strict nonfinite refusal and no fallback serializer. No final LF is added.
 - ``DIRECT_ASCII_INDENT2_STRICT``: the same strict format with ASCII escaping.
+- ``DIRECT_ASCII_INDENT2_STRICT_DEFAULT_STR``: the same, with ``default=str``
+  for failure counters and workspace profiles. Writers retain their final LF.
 - ``DIRECT_ASCII_INDENT1_LAX_DEFAULT_STR``: one-space indentation, ASCII,
   lax nonfinite values and ``default=str`` for reseal reports. Publication
   retains its final LF.
@@ -56,6 +60,7 @@ Byte profiles:
 - ``bytes_sha256hex``: the bytes as given (``bytes``, ``bytearray`` or
   ``memoryview``).
 - ``bytes_sha256digest``: the same input and a 32-byte SHA-256 result.
+- ``blake2b_16_hex``: the same input and a 16-byte BLAKE2b result as hex.
 - ``chunks_sha256hex``: caller-ordered byte chunks as one unframed stream,
   without collecting the chunks in memory.
 - ``IncrementalSha256``: the same unframed stream with caller-controlled updates.
@@ -380,6 +385,12 @@ INSERTION_ASCII_SPACED_LAX_DEFAULT_STR = JsonProfile(
 INSERTION_ASCII_INDENT2_STRICT = JsonProfile(
     "insertion-ascii-indent2-strict", ensure_ascii=True, allow_nan=False,
     separators=(",", ": "), indent=2, sort_keys=False)
+DIRECT_ASCII_INDENT2_STRICT_DEFAULT_STR = JsonProfile(
+    "direct-ascii-indent2-strict-default-str", ensure_ascii=True, allow_nan=False,
+    separators=(",", ": "), indent=2, default=str)
+DIRECT_ASCII_SPACED_STRICT_DEFAULT_REPR = JsonProfile(
+    "direct-ascii-spaced-strict-default-repr", ensure_ascii=True, allow_nan=False,
+    separators=(", ", ": "), default=repr)
 INSERTION_ASCII_INDENT2_LAX_DEFAULT_STR = JsonProfile(
     "insertion-ascii-indent2-lax-default-str", ensure_ascii=True, allow_nan=True,
     separators=(",", ": "), indent=2, sort_keys=False, default=str)
@@ -591,6 +602,10 @@ def bytes_sha256hex(data: bytes | bytearray | memoryview) -> str:
 
 def bytes_sha256digest(data: bytes | bytearray | memoryview) -> bytes:
     return hashlib.sha256(data).digest()
+
+
+def blake2b_16_hex(data: bytes | bytearray | memoryview) -> str:
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
 class IncrementalSha256:
