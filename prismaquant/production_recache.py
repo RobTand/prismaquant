@@ -296,8 +296,8 @@ def apply_activation_max_abs_to_cache(
     runs the base causal-LM ``forward()``, which never executes the MTP head,
     so every ``mtp.*`` Linear is unobserved; deleting its scale makes export
     ship ``UNCALIBRATED_INPUT_GLOBAL_SCALE`` (#6079). Preservation compares
-    recipe owners under ``profile``, so a previous alias of a measured owner
-    is dropped (#6117).
+    recipe owners under ``profile`` (default: the cache's bound profile), so a
+    previous alias of a measured owner is dropped (#6117).
     """
     from prismaquant.production_weight_cache import (
         is_packed_expert_param_qname,
@@ -310,6 +310,8 @@ def apply_activation_max_abs_to_cache(
         for k, v in activation_max_abs.items()
         if _is_positive_finite(v) and not is_packed_expert_param_qname(str(k))
     }
+    if profile is None:
+        profile = getattr(production_weight_cache, "_recipe_cache_profile", None)
     measured_owners = {recipe_owner_name(k, profile) for k in measured}
     values = dict(measured)
     preserved_expert_scales = preserved_unobserved_scales = 0
