@@ -16381,7 +16381,7 @@ rate band; it creates no statistical sample or stack estimate. The checkpoint
 identity and cost provenance name the exact member, and the campaign merger
 and allocator refuse its scalar cost table as a complete group or allocator
 input. The frozen Tessera producer and calibration/H contract are unchanged.
-Gate: `tests/test_tessera_scope_endpoints.py`.
+Gate: `tests/test_tessera_research_exact_member.py`.
 
 Re-stamped (2026-09-13, `codex/sampled-proposal-validation`) for the sampled
 whole-stack proposal comparison contract (#595). It is a CPU-side,
