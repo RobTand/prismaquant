@@ -2,10 +2,10 @@
 
 ``prismaquant.tessera_serving_runtime_pin`` re-exports this module's public
 surface alongside its ``tessera_contract_resource`` adapter. Keeping the pin
-constants and exact three-conjunct gate in this ``digests``-only leaf lets
-standalone witness consumers (``served_task_witness_core`` -> ``task_suite`` /
-``quality_replay``) enforce the identical reviewed constants and contract
-digest check without growing existing module fanout.
+constants and exact three-conjunct gate in this ``contract_checks`` and
+``digests`` leaf lets standalone witness consumers (``served_task_witness_core``
+-> ``task_suite`` / ``quality_replay``) enforce the identical reviewed constants
+and contract digest check without growing existing module fanout.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .contract_checks import unique_json_object
 from .digests import bytes_sha256hex
 
 
@@ -667,17 +668,6 @@ def parse_tessera_serving_runtime_pin(
     )
 
 
-def _reject_duplicate_pin_members(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise TesseraServingRuntimePinError(
-                f"tessera_serving_runtime_pin.json: duplicate member {key!r}"
-            )
-        result[key] = value
-    return result
-
-
 def tessera_serving_runtime_pin_path() -> Path:
     return (
         Path(__file__).resolve().parent
@@ -690,7 +680,8 @@ def _read_pin(location: Path) -> TesseraServingRuntimePin:
     try:
         payload = json.loads(
             location.read_text(encoding="utf-8"),
-            object_pairs_hook=_reject_duplicate_pin_members,
+            object_pairs_hook=unique_json_object(lambda key: TesseraServingRuntimePinError(
+                f"tessera_serving_runtime_pin.json: duplicate member {key!r}")),
         )
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise TesseraServingRuntimePinError(
