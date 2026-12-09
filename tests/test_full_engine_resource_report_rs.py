@@ -96,15 +96,14 @@ def paths(node, path=()):
 
 
 def edit(doc, path, new):
-    """``doc`` with the leaf at ``path`` replaced, or removed when ``new`` is the type ``object``."""
-    doc = copy.deepcopy(doc)
-    parent = doc
-    for key in path[:-1]:
-        parent = parent[key]
-    if new is object:
-        del parent[path[-1]]
+    """``doc`` with the leaf at ``path`` replaced, or removed when ``new`` is the type ``object``; other branches are shared."""
+    doc = copy.copy(doc)
+    if len(path) > 1:
+        doc[path[0]] = edit(doc[path[0]], path[1:], new)
+    elif new is object:
+        del doc[path[0]]
     else:
-        parent[path[-1]] = new
+        doc[path[0]] = new
     return doc
 
 
