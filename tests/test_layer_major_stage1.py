@@ -716,6 +716,22 @@ def test_the_guard_charges_the_head_for_one_sequence_and_a_decoder_layer_for_its
     assert charge(2, 8) == charge(2, 1) > 0 and charge(1, 8) == 8 * charge(1, 1) > 0
 
 
+def test_a_head_only_job_charges_the_forward_sweep_at_its_batch():
+    """The head runs one sequence per call, but the forward sweep below it runs every decoder layer at the batch."""
+    from types import SimpleNamespace
+    from prismaquant.pact_campaign_probe import _stage1_layer_bytes, _stage1_sweep_bytes
+
+    config = SimpleNamespace(num_hidden_layers=2, hidden_size=16, vocab_size=64, num_attention_heads=2, head_dim=8,
+                             layer_types=())
+    tokens, boundary = 2048, 2048 * 16 * 2
+    head = _stage1_layer_bytes(config, 2, tokens, 16, {"lm_head": SimpleNamespace(out_features=64)}, [], {}, PROBES, boundary, 8)
+    forward = _stage1_sweep_bytes(config, tokens, boundary, 1, {2: 0})
+    # 2 heads * 2048 * 2048 scores at 8 bytes in a full-attention layer: more than the head's 64-wide rows.
+    assert forward > 2 * tokens * tokens * 8 and 8 * forward > head
+    assert _stage1_sweep_bytes(config, tokens, boundary, 8, {2: head}) == 8 * forward
+    assert _stage1_sweep_bytes(config, 9, 9 * 16 * 2, 1, {2: head}) == head, "a larger recompute keeps its charge"
+
+
 def test_grouped_expert_taps_split_rows_per_sequence():
     model, fit = grouped("qwen4_exp", 3)
     taps, _ = sweep(model, fit, 3)

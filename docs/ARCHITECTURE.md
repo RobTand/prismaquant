@@ -26684,6 +26684,8 @@ its flattened token rows, a grouped expert tap by the sequence of each row's tok
 expert taps, whose rows carry no sequence. `capture_routes(batch=B)` records routes from the same batched forward.
 The output head runs one sequence per call at every B, and the guard charges it for one (`layer_major.call_batch`,
 #6172): it has no routed experts, and a batch only multiplies its vocabulary-wide logit and cotangent rows.
+The early admission and the scratch placement charge the larger of the reverse recomputes and the forward sweep's
+largest decoder layer call at B (`_stage1_sweep_bytes`), so a head-only job also has room for its forward sweep.
 New plans default to `prismaquant_grouped` at 8 sequences; a plan without the field (and the pinned #5774 Qwen4
 spec) runs eager, one sequence per call. The fit Hessians replay the registered grouped block layer by layer, size
 each forward's token workspaces for its batch, and bind a non-eager-B1 backend and batch into the calibration

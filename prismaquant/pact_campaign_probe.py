@@ -522,6 +522,13 @@ def _stage1_layer_bytes(config, layer, tokens, width, dense, stacks, traces, pro
         4 * tokens * (head + 12 * width + (1 + probes) * tapped + 4) + saved + (4 * probes + 3) * boundary)
 
 
+def _stage1_sweep_bytes(config, tokens, boundary, batch, recompute):
+    """The largest charge of the two sweeps. The forward sweep runs every decoder layer at the batch, also the
+    layers below the first scored one, with no taps and no cotangents."""
+    return max(*recompute.values(), *(_stage1_layer_bytes(config, layer, tokens, 0, {}, [], {}, 0, boundary, batch)
+                                      for layer in range(config.num_hidden_layers)))
+
+
 def _trace_unrouted(stacks, traces):
     absent = set()
     for _, groups, layer in stacks.values():
@@ -659,10 +666,11 @@ def _stage1(spec, base, output, device, lifetime):
             (fixed_work if fixed_block else spaces)[i, fmt] = request
     first = min((layer_of[i] for i, _ in spaces), default=config.num_hidden_layers)
     recompute = {layer: layer_bytes(layer) for layer in range(first, config.num_hidden_layers + 1)}
+    largest = _stage1_sweep_bytes(config, fit.shape[1], boundary, batch, recompute)
     if spaces:
         # No layer is installed yet: charge the teacher's layer window with the recompute.
         reserve_allocation(guard.check, "Stage 1 layer recompute", cpu_bytes=window_host,
-                           device_bytes=max(recompute.values()) + window_device)
+                           device_bytes=largest + window_device)
     for request in fixed_work.values():
         # A fixed wire decodes while its layer window is installed.
         request._replace(host=request.host + window_host, decode=request.decode + window_device).check(guard.check)
@@ -700,7 +708,7 @@ def _stage1(spec, base, output, device, lifetime):
     with ExitStack() as scope:
         if spaces:
             # The reverse sweep always recomputes the head, priced or not.
-            peak = max(*(s.renders + max(s.decode, s.score) for s in spaces.values()), *recompute.values()) + window_device
+            peak = max(*(s.renders + max(s.decode, s.score) for s in spaces.values()), largest) + window_device
             host = max(s.host for s in spaces.values()) + window_host
             reading = guard.check("Stage 1 scratch placement")
             progress(f"scratch placement beside device {peak} host {host} bytes: available "
