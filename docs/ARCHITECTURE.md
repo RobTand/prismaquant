@@ -26048,6 +26048,32 @@ Stage 4 seals the priced role and operative activation scale identities in
 the workload evidence. Stage 5 checks the dispatch and frame evidence for
 each control and PACT point before selection.
 
+Compiled CUDA-graph campaigns (`#5774`) set `execution_mode="compiled"` and
+`graph_mode="full_replay"` in the plan, measurement spec, `ComminglingScope`,
+and `ServingTarget` (omitting `graph_mode` when `"none"` so eager scope digests
+remain byte-identical). `tools/pact_runtime_measure.py` resolves `enforce_eager`
+and `compilation_config` from the execution scope, seals `VLLM_USE_BREAKABLE_CUDAGRAPH`
+in compiled runtime flags, refuses `TESSERA_E4M3_DECODE_ONCE=1`, and requires
+`graph_mode="full_replay"`, `compilation_config["mode"] == "NONE"`, and
+`cudagraph_mode="FULL_DECODE_ONLY"`. Under `FULL_DECODE_ONLY`, prefill
+(`context_length > 1`) stays on the eager `LiveProbe` decomposition while
+single-token decode (`context_length == 1` / `M == batch_size`, including
+batched decode `batch_size > 1`) keeps device-only `isolated` timings and
+measures `whole` via `LiveProbe` `graph_whole` (`max_tokens=2` with paired CUDA
+events around `torch.cuda.CUDAGraph.replay`, bypassing Python hooks during
+replay and failing closed unless `graph_replays == 1`). Stage 2 `join-stage2`
+records the compiled single-token decode `whole_graph - sum(isolated)` residual
+in `checkpoint_rows` without emitting eager host-gap `boundary_rows` for graphed
+decode, and `pact_v2_binder.py` binds compiled `single_token_decode` physical
+trace edges as `equivalent_zero=True` (refusing stray eager boundary rows) while
+pricing the whole-graph checkpoint residual in both Python and Rust exact
+solvers. Stage 4 `served_arm` admits compiled KL-head `compute_logits`
+launches against `(execution_mode, graph_mode)` cells and verifies a live
+`graph_whole` replay (`graph_replays == 1`). `validate_native_export.py` accepts
+optional Qwen4 engine flags (`--engram-config`, `--moe-backend`,
+`--language-model-only`, `--max-num-batched-tokens`, `--no-trust-remote-code`,
+and an identity-pinned `--tokenizer` directory).
+
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins
 for each edition. Stage 3 keeps only the specified choices in each block menu
@@ -26095,6 +26121,27 @@ When the plan binds fixed frames to a topology digest, the price inputs must pin
 If supplied, `allowed_formats` must match those formats and agree across the price inputs, prices, and report.
 The `a16`, `fp8`, and `blackwell` tiers admit one, two, and three precision families.
 The registry maps hardware names to these menus. Serving still requires the pinned runtime evidence.
+
+**Routed mixed-rate fitting & CUDA E2M1 multi-class (`#5774`, Tessera `#2736`).**
+`pact_v2_mixed_domain.py`, `pact_campaign_roles.py`, and `commingling_receipt.py`
+query `activation_operators.e2m1_multiclass_supported()` (pure-Python producer
+capability check on installed Tessera, loading neither `torch` nor
+`tessera.serving`) to fail closed on pre-`#2736` Tessera pins and admit
+multi-class `TESSERA_E2M1_K2` routed MoE stacks on CUDA once the runtime supports
+them (keeping equal-quartile `_strata` unchanged and preserving RDNA W4A4
+single-class refusal). `_routed_total` adds
+the exact `4 * experts` bytes of the `int32` storage inverse tensor
+(`tessera_expert_inverse`) when `len(classes) > 1` (0 B when uniform).
+`pact_campaign_receipt.fit_routed_class_models` (and `join-stage2`'s optional
+`routed_class_fit` input, schema `prismaquant.routed_class_fit.v1`)
+deterministically fits `routed_class_additive_v1` models and companion control /
+held-out evidence from paired Stage 2 measurements (`samples_ab_ms` standalone,
+or exact Stage 2 `runtime`/`native_extensions`/`prime_cycles`/plan/phase/launch/
+rung-verified `{trials, census, module}` rank pins copied into Stage 2 output at
+`join-stage2`), enforcing strict held-out tuple and pin disjointness from
+control arms and recording unmodified `ticks`, `q`, and `projection_delta_ticks`
+on multi-class `class_controls` rows so `verify_controls` recomputes projection
+deltas independently.
 
 **PACT checkpoint catalog (#5869).** Run
 `python -m prismaquant.pact_campaign package SPEC OUT` after the Stage 3 reports.
@@ -26203,6 +26250,22 @@ Every tier and rung that selects the same choice reuses its shard.
 The output head uses an independent `lm-head-<format>.safetensors`
 file. The fixed base, vision and MTP each use dedicated files. The PLE files
 keep their input names and bytes and charge zero GPU resident bytes.
+When `plan_inputs` declares optional `embedding` (`embedding_format`, gated on
+Tessera `#2755` selective ownership and `#2765` `--cached-units`/`--partition`
+export) or `mtp_plan` (`mtp_formats`, gated on Tessera `#2747` PR 3 exporter
+`selected_mtp`/`MTP_DRAFT_ARCHITECTURES` and `#2756` Qwen4 serving lookup),
+`build_campaign_plan` computes exact closed-form `EmbeddingLayout` resident
+bytes per rank into `embedding.resident_bytes_by_rank` (included in Stage 0
+`fixed_resident` and reconciled to `0 B` against Stage 2 live `stock` backings
+at pricing and packaging), `export_plan` emits the nested
+`model.language_model.embed_tokens.weight` (`embedding_gather`) and `mtp.layers.0.*`
+serving-plan entries, and the packager writes `embed-tokens-<format>.safetensors`
+(in `base`) and `mtp-frame-<NNN>.safetensors` (in `mtp`, gated per edition on
+`tier_admits`). When the pinned Tessera runtime supports Qwen4ExpMTP target
+vocabulary sharing (Tessera `#2753`) on untied Qwen4 checkpoints with
+`mtp_use_dedicated_embeddings: false`, `pact_checkpoint_catalog.mtp_head_error`
+admits Tessera `lm_head` and `embed_tokens` wires on `-mtp` tiers, sets
+`components.mtp.shared_vocab: true`, and records zero `mtp_duplicate_bytes`.
 The 70–90% card windows use the approved decimal GB steps. The grid clips
 at the first feasible and first minimum-loss point, deduplicates assignments,
 and prunes gains below epsilon. The card aliases use the best retained
@@ -26492,6 +26555,7 @@ topology, source files, capture image and both token populations before consumin
 the trace. Campaigns without a declared capture environment supply `capture_image`.
 Stage 0 `capture-hessians` runs one resident teacher in the capture image.
 The source recorder hashes the checkpoint shards through the descriptors used by the resident loader; `AutoConfig` bootstrap and `RowEmbedding` lookups rely on `ST_RDONLY` container mounts and stat fences while #2010 remains open (`tessera_campaign.py` keeps its automatic-capture refusal intact).
+Without an external owner, `native_teacher` (covering `capture-routes`, resident reloads via `reload=True` without duplicate `source_digest_receipt.json`, and Stage 1 `streamed_teacher` across sweeps) likewise binds `config.json` and shard reads to a certified descriptor-bound `CaptureSourceAuthentication.recording(..., closed_roster=True)` owner pinned strictly to the verified campaign inventory (including the recorded absence of `model.safetensors.index.json`), builds the streaming skeleton from those authenticated config bytes (refusing `configuration_files`), binds Qwen4 `RowEmbedding` directly to open verified descriptors (replica generation + `content_sha256` via `open_replica_descriptors` with stream attestation when `shared_files` is present, or checkpoint-backed authenticated descriptors via `dup_authenticated_descriptor` when `shared_files` is empty) (#5926).
 The resident loader can prefetch two layers when the capture guard admits both source windows.
 `RowEmbedding` reads independent shards on the shared I/O pool and restores the original row order.
 The stage checks the pinned row replica through the final layer. It checks every routed stack against the fit indices and weights.
@@ -26518,7 +26582,7 @@ It syncs the staged filesystem before publication and the destination parent aft
 Keep the capture directory at its published path. The reference binds its manifest and census by absolute path and digest.
 Stage 1 checks native routing against the fit trace. Stage 2 replays the appropriate split and derives the
 fit histogram from the pinned route IDs. It checks expected scope fields
-against the census. Each worker hashes its mapped Tessera extensions. When every Stage 2 arm reports one digest per extension filename (e.g. from a shared pre-built bank), `join-stage2` records that single digest string and Stage 4 enforces exact byte equality per rank; when ephemeral per-job `nvcc` JIT builds under one bit-identical pinned immutable serving runtime (`image_digest`, `tessera_commit`, `contract_sha256`, `serving_source_sha256`, `packages`, `flags`) produce multiple raw ELF digests, `join-stage2` records the sorted observed digest set per contract-declared extension filename and Stage 4 verifies immutable runtime equality, `kernel_build_sha256`, and that every served extension filename belongs to Stage 2's observed set for its rank (#5973). Qwen4 binds the text-only Triton MoE and lazy safetensors
+against the census. Each worker hashes its mapped Tessera extensions. When every Stage 2 arm reports one digest per extension filename (e.g. from a shared pre-built bank), `join-stage2` records that single digest string and Stage 4 enforces exact byte equality per rank; when ephemeral per-job `nvcc` JIT builds under one bit-identical pinned immutable serving runtime (`image_digest`, `tessera_commit`, `contract_sha256`, `serving_source_sha256`, `packages`, `flags`) produce multiple raw ELF digests, `join-stage2` records the sorted observed digest set per contract-declared extension filename and Stage 4 verifies immutable runtime equality, `kernel_build_sha256`, and that every served extension filename belongs to Stage 2's observed set for its rank (#5973). Serving stages (`stage2`, `stage4`) also accept a pinned read-only pre-built extension bank via `built_extensions: {"path", "build_json_sha256"}` (on the job spec or `environment.serving`; plan-pinned banks cannot be dropped or swapped by job environment overrides), built and self-verified by `tools/build_tessera_extension_bank.py` against the pinned campaign `runtime_contract.json`. Host admission (`pact_built_extensions_mount` / `validate_pact_mounts`) enforces `schema`, `image_digest`, `contract_sha256`, `tessera_commit`, `serving_source_sha256`, `platform_token`, `packages` (`python`, `torch`, `cuda`), the exact full pinned bare module roster (refusing partial or unlisted banks), platform-targeting `cflags`, and single-read `O_NOFOLLOW` verification of `build.json` and every `<name>/<name>.so` (with canonical code/cubin SHA-256 metadata). To eliminate host-to-container TOCTOU, `tools/tessera_campaign_container.py` stages a private `0o700` sibling verified read-only snapshot (`pq-pact-built-*`), bind-mounts that snapshot read-only at `/run/prismaquant/tessera-built` (`TESSERA_LOAD_BUILT`), exports launcher-owned `PRISMAQUANT_TESSERA_BUILT_SHA256` and per-job writable `NATIVE_LIBRARY_RECORD_DIR` (`/run/prismaquant/kernel-cache/native-records`), and `tools/pact_runtime_measure.py` re-verifies `ST_RDONLY`, all digests, and live container `torch`/`cuda`/`python`/`platform_token` identity before `LLM` startup while recording `runtime["built_extensions_sha256"]` and auditing `pid-*.jsonl` records. Stage 2 join (`protocol.json`) and Stage 4 enforce exact single-bank binding and single-digest byte equality for banked runs while preserving multi-digest JIT handling for legacy unbanked receipts (#5973). Qwen4 binds the text-only Triton MoE and lazy safetensors
 options used in the BF16 smoke to the plan and serving receipts. Its research
 menu requests the routed FP8 T2 R1024 and FP4 T2 R896 rungs in the #2405 qualification plan.
 The slowest rank sets the cost of each synchronous span. Each Stage 1 worker
@@ -26541,12 +26605,29 @@ layer charges 20.4 GB above the host floor, and with the 68.7 GB cotangent plane
 that need.) The guard admits the head and two layers, never the whole body, so the teacher does not
 have to fit in memory. The source is read twice, once per sweep; the last forward layer prefetches itself again for the
 reverse sweep. Capture-routes and capture-hessians keep the resident teacher.
+The campaign plan's `experts` field (`{implementation, sequence_batch}`, read by
+`pact_campaign_io.campaign_experts`) names the expert backend and the sequences per forward. Both are campaign
+properties: the grouped and eager expert forwards round differently, and a router GEMM over B sequences may round
+differently from one over one, so the routing traces, the Hessians and Stage 1 must share both (the route check
+compares the teacher with traces of its own backend and batch). `native_teacher` installs
+`prismaquant.grouped_experts` on every expert stack: the SiLU-gated block's forward and backward as grouped GEMMs in
+the eager loop's (expert, slot, token) row order, on CUDA through `prismaquant.kernels.triton_grouped` (tile tables on
+the device, no host synchronization; `torch.nn.functional.grouped_mm` copies its offsets to the host on sm121).
+A tapped grouped stack records one zero tap per projection over its sorted rows. `LayerMajor(batch=B)` runs B
+sequences through each layer call and splits each window back per sequence: a dense tap on its batch dimension or on
+its flattened token rows, a grouped expert tap by the sequence of each row's token. A batched sweep refuses eager
+expert taps, whose rows carry no sequence. `capture_routes(batch=B)` records routes from the same batched forward.
+New plans default to `prismaquant_grouped` at 8 sequences; a plan without the field (and the pinned #5774 Qwen4
+spec) runs eager, one sequence per call. The fit Hessians replay the registered grouped block layer by layer, size
+each forward's token workspaces for its batch, and bind a non-eager-B1 backend and batch into the calibration
+identity (`experts_implementation`, `sequence_batch`); `wire_shard` reads a capture without them as eager B1, so a
+Hessian serves only a plan of its own backend and batch. The kernel addresses experts and rows with int64 offsets.
 Before a layer is installed, the early recompute admission, each fixed-wire decode and the device and pinned scratch
 tiers also charge the teacher's layer window: two layers and their largest decode transients, on the device and the host.
 The device tier also charges the head recompute, which the reverse sweep runs whether the head is priced or not.
 A job with fixed wires only walks every layer, so the initialization audit always covers the whole source. At the end,
 the audit must be complete and no source file may have changed since the teacher opened.
-A priced routed stack whose experts backend does not compute through `F.linear` (grouped or batched) refuses before
+A priced routed stack whose experts backend no tap observes (stock grouped or batched) refuses before
 any sweep.
 A projection belongs to the decoder layer that owns its module. The worker decodes a wire only while its layer is
 installed, because the decode reads the live source weight.

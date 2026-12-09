@@ -1411,6 +1411,20 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/grouped_experts",
+    srcs = [
+        "prismaquant/grouped_experts.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/kernels/__init__",
+        ":prismaquant/kernels/triton_grouped",
+        "@pq_pip//torch",
+        "@pq_pip//transformers",
+    ],
+)
+
+pq_py_library(
     name = "rust/crates/pq-alloc-candidates-rs/bench",
     srcs = [
         "rust/crates/pq-alloc-candidates-rs/bench.py",
@@ -2818,6 +2832,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/autoscale",
+        ":prismaquant/checkpoint_read_scope",
         ":prismaquant/digests",
         ":prismaquant/file_identity",
         ":prismaquant/io_engine",
@@ -4664,6 +4679,7 @@ pq_py_library(
         "prismaquant/__init__.py",
         "prismaquant/campaign_container_spec.py",
         "prismaquant/container_runtime_identity.py",
+        "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
         "tools/__init__.py",
         "tools/tessera_campaign_container.py",
     ],
@@ -5624,6 +5640,16 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/kernels/triton_grouped",
+    srcs = [
+        "prismaquant/kernels/triton_grouped.py",
+    ],
+    deps = [
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "archive/gridbook_lane_2026-09-02/prismaquant/rtx4090_fp8_burn",
     srcs = [
         "archive/gridbook_lane_2026-09-02/prismaquant/rtx4090_fp8_burn.py",
@@ -6242,6 +6268,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/exact_activation_contract",
         ":prismaquant/file_identity",
+        ":prismaquant/grouped_experts",
         ":prismaquant/io_engine",
         ":prismaquant/layer_streaming",
         ":prismaquant/memory_management",
@@ -13135,6 +13162,7 @@ pq_py_library(
     data = [
         "README.md",
         "prismaquant/container_runtime_identity.py",
+        "prismaquant/digests.py",
         "prismaquant/loopback_http.py",
         "prismaquant/measurement_fidelity.py",
         "prismaquant/shipcard.py",
@@ -13156,6 +13184,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/checkpoint_identity",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
         ":prismaquant/io_buffers",
         ":prismaquant/loopback_http",
         ":prismaquant/mount_facts",
@@ -13363,10 +13392,12 @@ pq_py_library(
     ],
     data = [
         "prismaquant/campaign_container_spec.py",
+        "prismaquant/digests.py",
         "prismaquant/tessera_producer_tree.py",
         "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
     ],
     deps = [
+        ":prismaquant/digests",
         ":prismaquant/tessera_producer_tree",
     ],
 )
@@ -13952,6 +13983,23 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "tools/build_tessera_extension_bank",
+    srcs = [
+        "tools/build_tessera_extension_bank.py",
+    ],
+    data = [
+        "tools/build_tessera_extension_bank.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":tools/__init__",
+        "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
+    ],
+)
+
+pq_py_library(
     name = "archive/sample_parallel_probe_2026-10-15/tests/test_sample_parallel_probe_merge",
     srcs = [
         "archive/sample_parallel_probe_2026-10-15/tests/test_sample_parallel_probe_merge.py",
@@ -14180,6 +14228,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/file_identity",
+        ":prismaquant/safetensors_header",
         ":prismaquant/source_read_plan",
     ],
 )
@@ -18172,8 +18221,11 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/checkpoint_read_scope",
+        ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/format_registry",
+        ":prismaquant/grouped_experts",
         ":prismaquant/hardware_tiers",
         ":prismaquant/joint_served_activation",
         ":prismaquant/layer_major",
@@ -18192,6 +18244,7 @@ pq_py_library(
         ":prismaquant/sensitivity_probe",
         ":prismaquant/streaming_model",
         ":prismaquant/tensor_digests",
+        ":prismaquant/tessera_calibration_cache",
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",

@@ -137,6 +137,20 @@ def test_status_follows_complete_uncached_gate_evidence(tmp_path, monkeypatch):
         assert json.loads(exception[1][-1]) == assignment
 
 
+def test_single_shard_prequeue_runs_on_cloud(monkeypatch):
+    from tools.ci import prequeue
+
+    base, head, test = 'b' * 40, 'a' * 40, '//tests:test_a'
+    plan = {'schema': 'prismaquant.bazel-shards.v1', 'mode': 'pr', 'base': base, 'head': head,
+            'selection': 'impacted', 'reason': [], 'hosted': [],
+            'architectures': {'amd64': {'population': [test], 'tests': [test], 'shards': [[test]]}},
+            'hosted_plan': {'schema': 'prismaquant.gate_plan.v1', 'mode': 'full', 'base_sha': base,
+                            'head_sha': head, 'selected': [{'path': 'tests/test_x.py'}], 'deselect': [],
+                            'population': {'version': 'fixture', 'size': 1}}}
+    jobs = prequeue.plan_jobs(plan, base, head)
+    assert [(job[0], job[-1]) for job in jobs] == [('shard-1', True), ('hosted', False)]
+
+
 def test_base_is_the_merge_base_with_origin_main(tmp_path, monkeypatch):
     import itertools
     import subprocess
