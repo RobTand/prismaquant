@@ -23,18 +23,15 @@ def test_entry_io_and_identity_reexports():
     from prismaquant import streamed_identity_cache, streamed_model_identity
 
     for name in (
-        "SerializedEntryDigest", "write_activation_cache_entry", "_preflight_torch_zip_directory",
-        "_preflight_pickle_opcodes", "_preflight_torch_pickle_storage", "torch_archive_storage_bytes",
-        "_advise_activation_descriptor", "release_activation_cache_file_pages",
-        "bounded_cpu_float32_isfinite", "_verified_payload_storage", "_acquire_bulk_window",
+        "SerializedEntryDigest", "write_activation_cache_entry", "torch_archive_storage_bytes",
+        "release_activation_cache_file_pages", "bounded_cpu_float32_isfinite", "_acquire_bulk_window",
         "_acquire_open_bulk_window", "_enter_and_open_window", "_record_served_bytes",
         "load_verified_activation_cache_entry",
     ):
         assert getattr(perturbed_x_cache, name) is getattr(activation_cache_io, name)
     for name in (
         "STREAMED_MODEL_IDENTITY_SCHEMA", "STREAMED_MODEL_IDENTITY_CACHE_SCHEMA", "stat_fingerprint",
-        "_local_checkpoint_shards", "_REUSE_FINGERPRINT_FIELDS", "_FINGERPRINT_FIELDS",
-        "_CLIENT_LOCAL_DEVICE_FILESYSTEMS", "_MOUNTINFO", "_mount_filesystem_type",
+        "_local_checkpoint_shards", "_MOUNTINFO", "_mount_filesystem_type",
         "device_number_is_client_local", "_well_formed_fingerprint", "stat_fingerprint_reuse",
         "stat_fingerprint_reusable", "_read_streamed_model_identity_cache", "validate_streamed_model_identity",
     ):

@@ -14,9 +14,7 @@ from prismaquant.dev_mode import dev_mode_enabled, dev_stamp, dev_warning, seal_
 from .digests import DIRECT_ASCII_LAX, DIRECT_UTF8_INDENT2_STRICT, SafetensorsSpanDigests, file_digest_sha256hex, file_sha256hex
 from .streamed_identity_cache import (
     STREAMED_MODEL_IDENTITY_CACHE_SCHEMA, STREAMED_MODEL_IDENTITY_SCHEMA,
-    TENSOR_INDEX_ORIGIN,
-    _CLIENT_LOCAL_DEVICE_FILESYSTEMS, _FINGERPRINT_FIELDS, _MOUNTINFO, _REUSE_FINGERPRINT_FIELDS,
-    _local_checkpoint_shards, indexed_checkpoint_tensors, _mount_filesystem_type, _read_streamed_model_identity_cache,
+    TENSOR_INDEX_ORIGIN, _MOUNTINFO, _local_checkpoint_shards, indexed_checkpoint_tensors, _mount_filesystem_type, _read_streamed_model_identity_cache,
     _well_formed_fingerprint, device_number_is_client_local, stat_fingerprint,
     stat_fingerprint_reuse, stat_fingerprint_reusable, validate_streamed_model_identity,
 )
