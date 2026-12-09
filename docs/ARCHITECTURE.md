@@ -8948,7 +8948,7 @@ away from a producer's. Since PQ #1251 a producer writes its handoff's
 entries during its passes, so its tail holds only the handoff's finish (the
 entries not yet written, the settle and the record group), not the whole
 handoff write.
-Gate: `tests/test_compute_tail_grace_1190.py`, which also drives the real
+Gate: `tests/test_compute_phase_grace_1165.py`, which also drives the real
 quantum and checks that the `payload` span opens with the last declared
 phase in effect and that nothing commits after it. A dispatcher default (the
 last phase's grace) changes; no format, pipeline stage, record identity or
