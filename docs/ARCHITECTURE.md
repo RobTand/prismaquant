@@ -26624,6 +26624,8 @@ identity (`experts_implementation`, `sequence_batch`); `wire_shard` reads a capt
 Hessian serves only a plan of its own backend and batch. The kernel addresses experts and rows with int64 offsets.
 Before a layer is installed, the early recompute admission, each fixed-wire decode and the device and pinned scratch
 tiers also charge the teacher's layer window: two layers and their largest decode transients, on the device and the host.
+A layer with no scale tensor charges R+2X to each side (raw read, cast layer, one destination); a scaled or head window
+keeps 2R+2X+2S host and 2R+5X+2S device (`streaming_model._resident_source_demand`, #5978).
 The device tier also charges the head recompute, which the reverse sweep runs whether the head is priced or not.
 A job with fixed wires only walks every layer, so the initialization audit always covers the whole source. At the end,
 the audit must be complete and no source file may have changed since the teacher opened.

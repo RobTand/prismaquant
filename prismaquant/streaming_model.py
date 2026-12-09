@@ -510,13 +510,12 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
     """Bound final state and one serialized head/layer source window.
 
     R is its raw payload, S its scale payload, and X its logical bytes at
-    the wider of BF16 and installed precision. The existing gather/decode
-    owners can hold raw/stack copies, BF16 code/product/tail-scale planes,
-    and a packed/concat/compaction or final-cast destination. Charge
-    2R+2X+2S to host staging and 2R+5X+2S to device transients. These are
-    conservative allocation bounds, not a measured peak. FP8 tail repeats
-    are capped by logical axes. Overlapping repeated planes use below 4X;
-    scale conversion and other decoded values keep that stage within 5X.
+    the wider of BF16 and installed precision. A head or scaled window can
+    hold raw/stack copies, BF16 code/product/tail-scale planes and a
+    packed/concat/compaction or final-cast destination: charge the
+    conservative bounds 2R+2X+2S to host staging and 2R+5X+2S to device
+    transients. An unscaled layer window never reaches the scale decode: it
+    holds the raw read, the cast layer and one destination, R+2X each (#5978).
     """
     from .source_read_plan import read_safetensors_header, tensor_span
 
@@ -579,8 +578,9 @@ def _resident_source_demand(model, *, dtype, heads, layers_prefix, num_layers,
                     f"{name}: source shape {tuple(tensor.shape)} != configured shape {expected}")
         del geometry
         width = expanded[window]
-        win_cpu = 2 * raw + 2 * width + 2 * scale
-        win_dev = 2 * raw + 5 * width + 2 * scale
+        win_cpu = win_dev = raw + 2 * width
+        if scales or window == "head":
+            win_cpu, win_dev = 2 * raw + 2 * width + 2 * scale, 2 * raw + 5 * width + 2 * scale
         window_cpu[window] = win_cpu
         window_device[window] = win_dev
         cpu_peak = max(cpu_peak, win_cpu)
