@@ -18316,6 +18316,7 @@ pq_py_library(
         ":prismaquant/format_registry",
         ":prismaquant/grouped_experts",
         ":prismaquant/hardware_tiers",
+        ":prismaquant/io_engine",
         ":prismaquant/joint_served_activation",
         ":prismaquant/layer_major",
         ":prismaquant/layer_streaming",

@@ -119,27 +119,25 @@ def probe_draws(logits, probes, seed, row, tokens):
 class _Overlap:
     """Plane reads ahead and writes behind on the IO engine while the layer computes.
 
-    Each plane has one write in flight and each slot at most one read ahead: one
-    sequence of I/O hides behind one sequence of compute. A read of a slot first
-    waits, on this thread, for that slot's write.
+    Each plane has one group of writes in flight, one slot at a time, and each slot at
+    most one read ahead: one group of I/O hides behind one group of compute. A read of
+    a slot first waits, on this thread, for the group that writes it.
     """
 
     def __init__(self, device):
         self.device, self.writes, self.reads = device, {}, {}
 
-    def _pending(self):
-        return [*(write for _, write in self.writes.values()), *self.reads.values()]
-
-    def put(self, plane, key, tensor):
+    def put(self, plane, slots):
         from .io_engine import ENGINE
-        self.reads.pop((id(plane), key), None)
-        if last := self.writes.pop(id(plane), None):
-            last[1].result()
-        self.writes[id(plane)] = key, ENGINE.submit(plane.__setitem__, key, tensor)
+        self._settle(plane)
+        for key in slots:
+            self.reads.pop((id(plane), key), None)
+        # The key set, not a view of ``slots``: a view would hold the group's tensors until the next write.
+        self.writes[id(plane)] = frozenset(slots), ENGINE.submit(lambda: [plane.__setitem__(*slot) for slot in slots.items()])
 
-    def _settle(self, plane, key):
-        if self.writes.get(id(plane), (None,))[0] == key:
-            self.writes.pop(id(plane))[1].result()
+    def _settle(self, plane, key=None):
+        if (key is None or key in self.writes.get(id(plane), ((),))[0]) and (last := self.writes.pop(id(plane), None)):
+            last[1].result()
 
     def ahead(self, plane, key):
         from .io_engine import ENGINE
@@ -156,7 +154,7 @@ class _Overlap:
         """Join every read and write, so none outlives the planes; the caller's error stays primary."""
         from concurrent.futures import wait
         writes = [write for _, write in self.writes.values()]
-        wait(self._pending())
+        wait([*writes, *self.reads.values()])
         self.writes.clear()
         self.reads.clear()
         return writes
@@ -188,9 +186,9 @@ class LayerMajor:
         verify_boundary(model, fit[0])
         h0, _ = layer_call(model, fit[0], 0)
         rows = range(len(fit))
-        self.io = _Overlap(fit.device)
-        # The hot cotangent planes take the fastest tier first.
-        self.grads = place("cotangent", (probes, *h0.shape), h0.dtype, [(p, s) for p in (0, 1) for s in rows])
+        self.io, self.holds = _Overlap(fit.device), None
+        # The hot cotangent plane takes the fastest tier first. One slot per sequence serves every layer (``windows``).
+        self.grads = place("cotangent", (probes, *h0.shape), h0.dtype, [(0, s) for s in rows])
         # Layer 0 takes its input from the model's own embedding, which is cheaper than a plane.
         slots = sorted({self._slot(layer) for layer in range(1, self.count + 1)})
         self.hidden = place("boundary", tuple(h0.shape), h0.dtype, [(i, s) for i in slots for s in rows])
@@ -223,16 +221,15 @@ class LayerMajor:
                         out = self.layers[layer](h, *args, **kwargs)
                         if not (isinstance(out, torch.Tensor) and out.shape == h.shape and out.dtype == h.dtype):
                             raise ValueError("a decoder layer output differs from its input boundary")
-                        for b, s in enumerate(group):
-                            self.io.put(self.hidden, (self._slot(layer + 1), s), out[b:b + 1])
+                        self.io.put(self.hidden, {(self._slot(layer + 1), s): out[b:b + 1] for b, s in enumerate(group)})
             finally:
                 self.release(layer)
         self.io.drain()
 
     def _gather(self, plane, slot, group, dim=0):
         import torch
-        parts = [self.io.get(plane, (slot, s)) for s in group]
-        return parts[0] if len(parts) == 1 else torch.cat(parts, dim)
+        # Always a copy: a device slot is never the tensor that a pass reads while a later write replaces it.
+        return torch.cat([self.io.get(plane, (slot, s)) for s in group], dim)
 
     def reverse(self):
         """The output head, then each layer from the last down to the first scored one."""
@@ -250,23 +247,27 @@ class LayerMajor:
         """Yield one scoring window per sequence.
 
         ``taps(sequences, observe)`` observes the priced projections of ``layer`` for one group of sequences.
-        With ``propagate``, the pass also writes the cotangents of the layer input.
+        With ``propagate``, the last pass over ``layer`` also writes its input cotangents over its output cotangents.
         """
         import torch
         head = layer == self.count
         tokens = self.fit.shape[1]
+        if not head and self.holds != layer + 1:
+            raise RuntimeError(f"the cotangent plane holds the input cotangents of layer {self.holds}, not of layer {layer + 1}")
+        if propagate:
+            self.holds = None  # until the pass completes, the plane holds a mix that no layer can read
         for i, group in enumerate(self.groups):
             ids = self.fit[group.start:group.stop]
             h0, call = (None, None) if head else layer_call(self.model, ids, layer)
             h = (h0 if layer == 0 else self._gather(self.hidden, self._slot(layer), group)).detach().requires_grad_(True)
             if not head:
-                incoming = self._gather(self.grads, (layer + 1) % 2, group, dim=1)
+                incoming = self._gather(self.grads, 0, group, dim=1)
             if i + 1 < len(self.groups):
                 for s in self.groups[i + 1]:
                     if layer:
                         self.io.ahead(self.hidden, (self._slot(layer), s))
                     if not head:
-                        self.io.ahead(self.grads, ((layer + 1) % 2, s))
+                        self.io.ahead(self.grads, (0, s))
             captured = []
 
             def observe(names, x, weights, out, rows=None, tokens=None):
@@ -293,10 +294,9 @@ class LayerMajor:
                 pulled.append(dict(zip(outputs, grads)))
                 below.append(g)
             below = torch.stack(below)
-            if propagate:
-                for b, s in enumerate(group):
-                    self.io.put(self.grads, (layer % 2, s), below[:, b:b + 1])
             cotangents = {o: torch.stack([probe[o] for probe in pulled]) for o in outputs}
+            if propagate:
+                self.io.put(self.grads, {(0, s): below[:, b:b + 1] for b, s in enumerate(group)})
             # Release this group's graph before scoring its windows.
             windows = self._split(captured, cotangents, len(group), tokens, expected)
             del captured, outputs, pulled, below, grads, g, out, h0, h, call, draws, cotangents
@@ -305,6 +305,8 @@ class LayerMajor:
                 yield window
                 del window
             del windows
+        if propagate:
+            self.holds = layer
 
     def _split(self, captured, cotangents, batch, tokens, dense):
         """One window per sequence of the group.
