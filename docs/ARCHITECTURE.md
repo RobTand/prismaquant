@@ -26250,6 +26250,22 @@ Every tier and rung that selects the same choice reuses its shard.
 The output head uses an independent `lm-head-<format>.safetensors`
 file. The fixed base, vision and MTP each use dedicated files. The PLE files
 keep their input names and bytes and charge zero GPU resident bytes.
+When `plan_inputs` declares optional `embedding` (`embedding_format`, gated on
+Tessera `#2755` selective ownership and `#2765` `--cached-units`/`--partition`
+export) or `mtp_plan` (`mtp_formats`, gated on Tessera `#2747` PR 3 exporter
+`selected_mtp`/`MTP_DRAFT_ARCHITECTURES` and `#2756` Qwen4 serving lookup),
+`build_campaign_plan` computes exact closed-form `EmbeddingLayout` resident
+bytes per rank into `embedding.resident_bytes_by_rank` (included in Stage 0
+`fixed_resident` and reconciled to `0 B` against Stage 2 live `stock` backings
+at pricing and packaging), `export_plan` emits the nested
+`model.language_model.embed_tokens.weight` (`embedding_gather`) and `mtp.layers.0.*`
+serving-plan entries, and the packager writes `embed-tokens-<format>.safetensors`
+(in `base`) and `mtp-frame-<NNN>.safetensors` (in `mtp`, gated per edition on
+`tier_admits`). When the pinned Tessera runtime supports Qwen4ExpMTP target
+vocabulary sharing (Tessera `#2753`) on untied Qwen4 checkpoints with
+`mtp_use_dedicated_embeddings: false`, `pact_checkpoint_catalog.mtp_head_error`
+admits Tessera `lm_head` and `embed_tokens` wires on `-mtp` tiers, sets
+`components.mtp.shared_vocab: true`, and records zero `mtp_duplicate_bytes`.
 The 70–90% card windows use the approved decimal GB steps. The grid clips
 at the first feasible and first minimum-loss point, deduplicates assignments,
 and prunes gains below epsilon. The card aliases use the best retained
