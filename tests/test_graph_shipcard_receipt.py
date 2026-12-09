@@ -75,7 +75,7 @@ def test_producer_record_reaches_lane_verifier(graph_card, boundary_verifier):
     "observation", "model_before", "model_after", "receipt_link",
     "resolved", "compilation", "rank_missing", "rank_duplicate",
     "rank_transport", "rank_image", "generation", "action", "arm",
-    "commit", "tool", "speculation", "config_bytes",
+    "commit", "tool", "speculation", "config_bytes", "engine_overrides",
 ])
 def test_producer_binding_refuses_before_numerical_rule(graph_card, boundary_verifier, damage):
     model, card, record, receipt = graph_card
@@ -119,6 +119,8 @@ def test_producer_binding_refuses_before_numerical_rule(graph_card, boundary_ver
         record["spec_decode_detected"] = None
     elif damage == "config_bytes":
         (model / "config.json").write_text('{"model_type":"changed"}')
+    elif damage == "engine_overrides":
+        metrics["serve_scope"]["engine_overrides"] = {"moe_backend": "triton"}
     problems = verify(card, model_dir=model, required=["native_export.graph"])
     assert any(problem.startswith("native_export.graph:") for problem in problems), problems
     assert boundary_verifier == []
