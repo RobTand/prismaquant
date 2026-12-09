@@ -137985,18 +137985,19 @@
   }
  },
   "reconciliation_2627": {
+    "layout": "The gold serving checkout includes the tracked digest owner. The tool loads it by source path with no package import. The loader refuses a missing owner and has no fallback. Eligibility decision: the gold serving layout is eligible. prismaquant/digests.py is not added to _GOLD_PRODUCER_COMMON_FILES, the default that tools/measure_vllm_wikitext_ppl.py follows.",
+    "verification": "tests/test_stdlib_tools_no_package_1605.py::test_serve_fingerprint_refuses_a_missing_digest_owner",
+    "completed_calls": {
+      "hashlib:tools/serve_fingerprint.py::_canonical_sha256@767:11": "prismaquant.digests.bytes_sha256hex",
+      "hashlib:tools/serve_fingerprint.py::artifact_binding@1720:37": "prismaquant.digests.bytes_sha256hex",
+      "hashlib:tools/serve_fingerprint.py::fingerprint@2317:11": "prismaquant.digests.bytes_sha256hex",
+      "hashlib:tools/serve_fingerprint.py::host_identity@876:12": "prismaquant.digests.bytes_sha256hex",
+      "hashlib:tools/serve_fingerprint.py::models_endpoint_binding_from_bytes@2003:27": "prismaquant.digests.bytes_sha256hex"
+    },
     "retained_calls": {
       "hashlib:tools/serve_fingerprint.py::_file_identity@1473:13": "Read in 1 MiB blocks and return the byte count and digest from one pass.",
       "hashlib:tools/serve_fingerprint.py::_decode_record_sha256@1500:19": "Check the decoded digest width against SHA-256 metadata."
-    },
-    "deferred_calls": [
-      "hashlib:tools/serve_fingerprint.py::_canonical_sha256@767:11",
-      "hashlib:tools/serve_fingerprint.py::artifact_binding@1720:37",
-      "hashlib:tools/serve_fingerprint.py::fingerprint@2317:11",
-      "hashlib:tools/serve_fingerprint.py::host_identity@876:12",
-      "hashlib:tools/serve_fingerprint.py::models_endpoint_binding_from_bytes@2003:27"
-    ],
-    "reason": "Gold producer identities bind the exact tool bytes. Defer the routes so the existing PPL and full-KL source bindings keep their original digest."
+    }
   },
   "reconciliation_2628": {
     "layout": "The tracked digest owner travels in git archive runtime snapshots. The tool loads it by source path with no package import.",

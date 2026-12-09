@@ -50,7 +50,7 @@ from contextlib import contextmanager, nullcontext
 import csv
 import fcntl
 import fnmatch
-from functools import partial
+from functools import cache, partial
 import hashlib
 import importlib
 import importlib.metadata as importlib_metadata
@@ -58,6 +58,7 @@ import ipaddress
 import json
 import os
 import re
+import runpy
 import shutil
 import socket
 import stat
@@ -960,11 +961,16 @@ def argv_identifies_vllm_engine(argv: Sequence[str]) -> bool:
     return has_vllm and has_engine
 
 
+@cache
+def _digest_owner():
+    return runpy.run_path(str(Path(__file__).resolve().parents[1] / "prismaquant/digests.py"))
+
+
 def _canonical_sha256(payload: object) -> str:
     canonical = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+    return _digest_owner()["bytes_sha256hex"](canonical)
 
 
 def _read_process_environment(pid: str | int) -> dict[str, str] | None:
@@ -1078,7 +1084,7 @@ def host_identity(*, self_pid_fd=None, open_entry=_opened_proc_entry) -> dict[st
         "hostname": socket.gethostname(),
         "boot_id": _host_boot_id(),
         "machine_id_sha256": (
-            hashlib.sha256(machine_id.encode("ascii")).hexdigest()
+            _digest_owner()["bytes_sha256hex"](machine_id.encode("ascii"))
             if machine_id
             else None
         ),
@@ -2007,7 +2013,7 @@ def artifact_binding(
         "resolved_path": str(resolved_root),
         "launch_model": str(launch_model) if launch_model is not None else None,
         "model_sha": compute_model_sha(resolved_root),
-        "artifact_inventory_sha256": hashlib.sha256(canonical).hexdigest(),
+        "artifact_inventory_sha256": _digest_owner()["bytes_sha256hex"](canonical),
         "artifact_bytes": sum(observed.values()),
     }
 
@@ -2437,7 +2443,7 @@ def models_endpoint_binding_from_bytes(
     return {
         "schema": MODELS_ENDPOINT_BINDING_SCHEMA,
         "request_url": _models_endpoint_url(request_url),
-        "response_sha256": hashlib.sha256(raw).hexdigest(),
+        "response_sha256": _digest_owner()["bytes_sha256hex"](raw),
         "response_bytes": len(raw),
         "canonical_identity_sha256": _canonical_sha256(canonical_identity),
         **canonical_identity,
@@ -3204,7 +3210,7 @@ def fingerprint(manifest: Mapping[str, Any]) -> str:
     payload = fingerprint_payload(manifest)
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"),
                            default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return _digest_owner()["bytes_sha256hex"](canonical.encode("utf-8"))
 
 
 def manifest_differences(
