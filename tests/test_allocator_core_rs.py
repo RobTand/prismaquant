@@ -399,6 +399,20 @@ def test_an_inf_baseline_takes_the_fallback_backtrack():
     assert list(assignment.items()) == [("u1", "F1"), ("u0", "F0")]
 
 
+@pytest.mark.parametrize("engine", ["rust", "python"])
+def test_a_target_inside_the_floor_tolerance_solves_at_the_floor(monkeypatch, engine):
+    """#6093: the floor check admits ``min_bits - 1e-6``, so the bin count must not go below 2."""
+    _use(monkeypatch, engine)
+    stats, candidates = _toy()  # the floor is exactly 4.5 bits
+    for below, unclamped_bins in ((9e-7, -1), (6e-7, 0)):
+        assert int(round((4.5 - below - 4.5) / 3e-7)) + 2 == unclamped_bins
+        before = rs.calls["dp"]
+        assignment, _ = solve_allocation(stats, candidates, 4.5 - below, 3e-7)
+        assert set(assignment.values()) == {"NVFP4"}
+        assert rs.calls["dp"] - before == (engine == "rust"), "a decline is not a Rust answer"
+    assert solve_allocation(stats, candidates, 4.5 - 2e-6, 3e-7) is None
+
+
 def _large_case(seed, units):
     rng = random.Random(seed)
     stats = {f"u{i}": {"n_params": rng.choice([2**20, 5120 * 1024, 5120 * 5120])} for i in range(units)}

@@ -418,7 +418,8 @@ def solve_runtime_frontier(
     because a unit folded in later can add an identity one prefix already holds.
     The per-rank budget check includes that rank's workspace bytes, so a fast
     option whose workspace does not fit is rejected in the fold rather than
-    pruning the slower option that does.
+    pruning the slower option that does. It adds a row's activation only when
+    the boundary charges it (``row_activation_charged``), as the scalar check does.
 
     ``max_states`` bounds each fold frontier (including that tie coordinate);
     ``max_transitions`` bounds the total attempted cross-product pairs before
@@ -626,8 +627,8 @@ def solve_runtime_frontier(
                 if rank_charge is not None:
                     over = [rank for rank in range(ranked_world)
                             if (totals[4 + 3 * rank] + totals[5 + 3 * rank]
-                                + totals[6 + 3 * rank] + _workspace_bytes(workspace, rank)
-                                + rank_charge[rank]
+                                + (totals[6 + 3 * rank] if charge_activation else 0)
+                                + _workspace_bytes(workspace, rank) + rank_charge[rank]
                                 > rank_devices.budgets_per_rank[rank])]
                     if over:
                         # Each rank is checked against its own budget here, in
@@ -1565,7 +1566,7 @@ def solve_allocation(stats: dict, candidates: dict[str, list[Candidate]],
     if target_bits < min_bits - 1e-6:
         return None
 
-    excess = target_bits - min_bits
+    excess = max(target_bits - min_bits, 0.0)
     n_bins = int(round(excess / bit_precision)) + 2
     if lib is not None:
         picks = _solve_dp_rs(lib, stats, candidates, baselines, total_params, n_bins, bit_precision, np.geterr())
