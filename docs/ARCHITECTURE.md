@@ -34045,7 +34045,8 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
   `require_canonical_subfamily` and `format_subfamily` (a serving profile's
   `allow_tessera_families`). **Run-level hooks:** the pinned serving runtime's
   `serving_runtime_pin_path`, `load_serving_runtime_pin`,
-  `ServingRuntimePinError` and `serving_runtime_contract_path`, which
+  `ServingRuntimePinError`, `serving_runtime_contract_path` and
+  `require_exact_serving_runtime_pin`, which
   `serving_profiles._load_pinned_lane_tables` reads.
 - **What the DP receives (PQ #1552).** A family's name grammar is answered
   by its plugin through `format_registry`: `promotion_class_for` (what a
