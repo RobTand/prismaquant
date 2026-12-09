@@ -741,6 +741,7 @@ class TesseraContract:
 
     def native_cells(self, family: str, rate_q256: int, *,
                      serving_context: ServingContext | None = None,
+                     _serving_source_cache: list[str | None] | None = None,
                      ) -> tuple[EligibilityCell, ...]:
         """V5 admits every required regime only under one explicit context.
 
@@ -749,7 +750,8 @@ class TesseraContract:
         the first matching cell to infer an image, execution mode or structure.
         """
         return native_rung_cells(
-            self, family, rate_q256, serving_context=serving_context)
+            self, family, rate_q256, serving_context=serving_context,
+            _serving_source_cache=_serving_source_cache)
 
     @property
     def lanes(self) -> tuple[LaneClaim, ...]:
@@ -3165,13 +3167,17 @@ class RuntimeContractSnapshot(LaneContractSnapshot):
         """A query's own validated world-size and loader-axis maps."""
         return deepcopy(self._tensor_parallel)
 
-    def native_rung_verdict(self, name: str, *, serving_context=None):
+    def native_rung_verdict(
+        self, name: str, *, serving_context=None,
+        _serving_source_cache: list[str | None] | None = None,
+    ):
         """Query the captured facts without exposing cached mutable collections."""
         from .lane_eligibility import native_rung_verdict
 
         verdict = native_rung_verdict(
             name, self._eligibility, self._format_rows,
-            serving_context=serving_context)
+            serving_context=serving_context,
+            _serving_source_cache=_serving_source_cache)
         return _copy_lane_view(verdict, verdict.cells)
 
     @property

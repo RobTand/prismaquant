@@ -145,7 +145,7 @@ import json
 import re
 from copy import deepcopy
 from functools import cached_property, lru_cache
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Mapping, Protocol, Sequence
 
@@ -601,12 +601,19 @@ class ServingContext:
                 "serving_context.runtime_image must be an exact repository@sha256:<64 lowercase hex> reference")
 
     def as_dict(self) -> dict[str, str]:
-        values = asdict(self)
-        for name in ("kernel_build", "activation_contract"):
-            if values[name] is None:
-                values.pop(name)
-        if self.graph_mode == "none":
-            values.pop("graph_mode")
+        values = {
+            "platform": self.platform,
+            "structure": self.structure,
+            "residency": self.residency,
+            "runtime_image": self.runtime_image,
+            "execution_mode": self.execution_mode,
+        }
+        if self.kernel_build is not None:
+            values["kernel_build"] = self.kernel_build
+        if self.activation_contract is not None:
+            values["activation_contract"] = self.activation_contract
+        if self.graph_mode != "none":
+            values["graph_mode"] = self.graph_mode
         return values
 
     def key(self) -> tuple[tuple[str, str], ...]:
@@ -666,11 +673,25 @@ def cell_serving_code_admits(
     return True, ""
 
 
+def _resolve_serving_source(
+    value: Any = PINNED_SERVING_SOURCE,
+    cache: list[str | None] | None = None,
+) -> str | None:
+    if value is not PINNED_SERVING_SOURCE:
+        return resolve_serving_source_sha256(value)
+    if cache is not None:
+        if not cache:
+            cache.append(resolve_serving_source_sha256())
+        return cache[0]
+    return resolve_serving_source_sha256()
+
+
 def cell_matches_serving_context(
     cell: Any,
     context: ServingContext,
     *,
     serving_source_sha256: Any = PINNED_SERVING_SOURCE,
+    _serving_source_cache: list[str | None] | None = None,
 ) -> bool:
     """Match a parsed v5 cell's whole scope, shared by every admission path.
 
@@ -692,7 +713,9 @@ def cell_matches_serving_context(
         and context.execution_mode in cell.execution_modes
         and cell_matches_activation_scope(
             cell, activation_contract=context.activation_contract, graph_mode=context.graph_mode)
-        and cell_serving_code_admits(cell, serving_source_sha256)[0]
+        and cell_serving_code_admits(
+            cell, _resolve_serving_source(serving_source_sha256, _serving_source_cache)
+        )[0]
     )
 
 
@@ -2568,6 +2591,32 @@ class EligibilityCell:
                     record_fields.MUST_UNDERSTAND: list(self.runtime_must_understand)}
         return {}
 
+    @cached_property
+    def _covered_rates_set(self) -> frozenset[int]:
+        if not self.covered_rungs_q256:
+            return frozenset(self.rungs_q256)
+        if not self.rungs_q256:
+            return frozenset(self.covered_rungs_q256)
+        return frozenset(self.rungs_q256) | frozenset(self.covered_rungs_q256)
+
+    @cached_property
+    def _launch_covered_sets(self) -> tuple[frozenset[int] | None, ...]:
+        scopes = tuple(getattr(self, "launch_rungs_q256", ()) or ())
+        if not scopes:
+            return ()
+        covered = tuple(getattr(self, "launch_covered_rungs_q256", ()) or ())
+        out: list[frozenset[int] | None] = []
+        for idx, scope in enumerate(scopes):
+            if scope is None:
+                out.append(None)
+                continue
+            scope_covered = covered[idx] if idx < len(covered) else None
+            if scope_covered:
+                out.append(frozenset(scope) | frozenset(scope_covered))
+            else:
+                out.append(frozenset(scope))
+        return tuple(out)
+
     def launch_covers_rate(self, index: int, rate_q256: int) -> bool:
         """Whether the launch at ``executes[index]`` covers ``rate_q256``.
 
@@ -2576,22 +2625,18 @@ class EligibilityCell:
         run-table rungs those rungs derive, evaluated once at parse beside
         the cell's own coverage, so both halves narrow together.
         """
-        scopes = tuple(getattr(self, "launch_rungs_q256", ()) or ())
-        scope = scopes[index] if index < len(scopes) else None
+        sets = self._launch_covered_sets
+        scope = sets[index] if index < len(sets) else None
         if scope is None:
             return self.covers_rate(rate_q256)
-        if rate_q256 in scope:
-            return True
-        covered = tuple(getattr(self, "launch_covered_rungs_q256", ()) or ())
-        scope_covered = covered[index] if index < len(covered) else None
-        return scope_covered is not None and rate_q256 in scope_covered
+        return rate_q256 in scope
 
     def covers_rate(self, rate_q256: int) -> bool:
-        return rate_q256 in self.rungs_q256 or rate_q256 in self.covered_rungs_q256
+        return rate_q256 in self._covered_rates_set
 
-    @property
+    @cached_property
     def covered_rates(self) -> tuple[int, ...]:
-        return tuple(sorted(set(self.rungs_q256) | set(self.covered_rungs_q256)))
+        return tuple(sorted(self._covered_rates_set))
 
     def covers_rung(self, facts: UnitStructuralFacts) -> bool:
         """Whether this cell's published rung list names the unit's rung.
@@ -2905,6 +2950,14 @@ class EligibilityTable:
     #: its bytes must satisfy. Read by :func:`cell_lane_admits` at every
     #: admission leg; ``()`` for a v3 table, whose only launches are torch's.
     lanes: tuple[LaneClaim, ...] = ()
+
+    @cached_property
+    def _trellis_native_cells_by_family(self) -> dict[str, tuple[EligibilityCell, ...]]:
+        grouped: dict[str, list[EligibilityCell]] = {}
+        for cell in self.cells:
+            if cell.is_trellis and cell.native:
+                grouped.setdefault(cell.family, []).append(cell)
+        return {fam: tuple(items) for fam, items in grouped.items()}
 
     @property
     def requires_serving_context(self) -> bool:
@@ -3447,6 +3500,14 @@ class NativeCellPopulation(Protocol):
     @property
     def lanes(self) -> tuple[LaneClaim, ...]: ...
 
+    @cached_property
+    def _trellis_native_cells_by_family(self) -> dict[str, tuple[EligibilityCell, ...]]:
+        grouped: dict[str, list[EligibilityCell]] = {}
+        for cell in self.cells:
+            if cell.is_trellis and cell.native:
+                grouped.setdefault(cell.family, []).append(cell)
+        return {fam: tuple(items) for fam, items in grouped.items()}
+
     @property
     def requires_serving_context(self) -> bool: ...
 
@@ -3455,6 +3516,7 @@ def native_rung_cells(
     population: NativeCellPopulation, family: str, rate_q256: int, *,
     serving_context: ServingContext | None = None,
     ignore_evidence: bool = False,
+    _serving_source_cache: list[str | None] | None = None,
 ) -> tuple[EligibilityCell, ...]:
     """Select native cells only when every required regime shares one target.
 
@@ -3464,19 +3526,44 @@ def native_rung_cells(
     scoped = population.requires_serving_context
     if scoped != (serving_context is not None):
         return ()
-    matched = tuple(
-        cell for cell in population.cells
-        if cell.is_trellis
-        and cell.family == str(family)
-        and cell.covers_rate(int(rate_q256))
-        and cell.native
-        and (ignore_evidence or cell_evidence_admits(cell)[0])
-        and (ignore_evidence or cell_lane_admits(cell, int(rate_q256), population.lanes)[0])
-        and (cell_matches_serving_context(cell, serving_context)
-             if scoped else (
-                 not cell.runtime_exact_image_only
-                 and cell_matches_activation_scope(cell)))
-    )
+    fam = str(family)
+    rate = int(rate_q256)
+    source_cache = [] if _serving_source_cache is None else _serving_source_cache
+    by_family = getattr(population, "_trellis_native_cells_by_family", None)
+    if by_family is not None:
+        candidates = by_family.get(fam, ())
+    else:
+        candidates = tuple(
+            cell for cell in population.cells
+            if cell.is_trellis and cell.family == fam and cell.native
+        )
+    if not candidates:
+        return ()
+    if scoped:
+        context_matched = tuple(
+            cell for cell in candidates
+            if cell.covers_rate(rate)
+            and cell_matches_serving_context(
+                cell, serving_context, _serving_source_cache=source_cache)
+        )
+    else:
+        context_matched = tuple(
+            cell for cell in candidates
+            if cell.covers_rate(rate)
+            and not cell.runtime_exact_image_only
+            and cell_matches_activation_scope(cell)
+        )
+    if not context_matched:
+        return ()
+    if ignore_evidence:
+        matched = context_matched
+    else:
+        lanes = population.lanes
+        matched = tuple(
+            cell for cell in context_matched
+            if cell_evidence_admits(cell)[0]
+            and cell_lane_admits(cell, rate, lanes)[0]
+        )
     if scoped and {cell.regime for cell in matched} != set(population.regimes):
         return ()
     return matched
@@ -3547,6 +3634,7 @@ def native_rung_verdict(
     name: str, table: EligibilityTable,
     formats: Mapping[str, Mapping[str, Any]], *,
     serving_context: ServingContext | None = None,
+    _serving_source_cache: list[str | None] | None = None,
 ) -> NativeRungVerdict:
     """Decide the shape-free native rung policy before its independent pin."""
     from .tessera_serving_runtime_pin import TESSERA_SERVING_PLUGIN_NAME
@@ -3570,18 +3658,27 @@ def native_rung_verdict(
         return NativeRungVerdict('legacy_scope', legacy_runtime_scope_refusal(table.schema))
     if scoped and serving_context is None:
         return NativeRungVerdict('context_missing', f'{name}: the packaged Tessera {table.schema} contract requires an explicit serving context (platform, structure, residency, runtime image and execution mode)')
-    matched = native_rung_cells(table, family, rate, serving_context=serving_context)
-    if not matched:
-        evidence_refused: list[str] = []
-        lane_refused: list[str] = []
-        for cell in native_rung_cells(table, family, rate, serving_context=serving_context, ignore_evidence=True):
+    context_matched = native_rung_cells(
+        table, family, rate, serving_context=serving_context,
+        ignore_evidence=True, _serving_source_cache=_serving_source_cache,
+    )
+    evidence_refused: list[str] = []
+    lane_refused: list[str] = []
+    admitted_cells: list[EligibilityCell] = []
+    if context_matched:
+        lanes = table.lanes
+        for cell in context_matched:
             admits, why = cell_evidence_admits(cell)
             if not admits:
                 evidence_refused.append(why)
                 continue
-            admits, why = cell_lane_admits(cell, rate, table.lanes)
+            admits, why = cell_lane_admits(cell, rate, lanes)
             if not admits:
                 lane_refused.append(why)
+                continue
+            admitted_cells.append(cell)
+    matched = tuple(admitted_cells)
+    if not matched or (scoped and {cell.regime for cell in matched} != set(table.regimes)):
         if evidence_refused:
             return NativeRungVerdict('evidence', f"{name}: the packaged Tessera contract's own evidence refuses this route. " + ' '.join(sorted(set(evidence_refused))))
         if lane_refused:
@@ -3623,12 +3720,19 @@ def eligibility_table_from_contract(
         contract_version=contract_version, tensor_parallel=contract.get("tensor_parallel"))
 
 
+def _copy_cell(cell: EligibilityCell) -> EligibilityCell:
+    # Every field of EligibilityCell except mutable predicate values is deeply immutable.
+    if not cell.predicates:
+        return cell
+    return replace(cell, predicates=deepcopy(cell.predicates))
+
+
 def _copy_lane_view(value, cells):
-    # Parsed rate tuples contain only integers, tuples and None.
-    memo = {id(rates): rates for cell in cells for rates in (
-        cell.rungs, cell.rungs_q256, cell.covered_rungs_q256,
-        cell.run_tables, cell.launch_rungs_q256, cell.launch_covered_rungs_q256,
-    )}
+    if isinstance(value, NativeRungVerdict):
+        if not value.cells or not any(cell.predicates for cell in value.cells):
+            return value
+        return replace(value, cells=tuple(_copy_cell(cell) for cell in value.cells))
+    memo = {id(cell): _copy_cell(cell) for cell in cells}
     return deepcopy(value, memo)
 
 
