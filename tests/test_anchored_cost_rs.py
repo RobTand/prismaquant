@@ -29,9 +29,7 @@ def test_engine_selection_never_falls_back_silently(monkeypatch):
     monkeypatch.setattr(rust_engines, "_engines", {})
     monkeypatch.delenv(rs.LIB_ENV, raising=False)
     monkeypatch.delenv(rs.SHA_ENV, raising=False)
-    monkeypatch.setenv(rs.ENGINE_ENV, "python")
-    assert rs.engine() is None
-    for mode in (None, "auto", "rust"):
+    for mode in (None, "rust"):
         monkeypatch.setenv(rs.ENGINE_ENV, mode) if mode else monkeypatch.delenv(rs.ENGINE_ENV)
         with pytest.raises(rust_engines.RustEnvError, match=f"no pq-anchored-cost-rs engine: set {rs.LIB_ENV}"):
             rs.engine()
@@ -39,9 +37,10 @@ def test_engine_selection_never_falls_back_silently(monkeypatch):
     monkeypatch.setenv(rs.LIB_ENV, "/nonexistent/libpq.so")
     with pytest.raises(RuntimeError, match=rs.SHA_ENV):
         rs.engine()
-    monkeypatch.setenv(rs.ENGINE_ENV, "fast")
-    with pytest.raises(RuntimeError, match=rs.ENGINE_ENV):
-        rs.engine()
+    for mode in ("fast", "auto", "python"):
+        monkeypatch.setenv(rs.ENGINE_ENV, mode)
+        with pytest.raises(RuntimeError, match=f"{rs.ENGINE_ENV} must be rust"):
+            rs.engine()
 
 
 @pytest.fixture
