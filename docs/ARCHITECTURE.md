@@ -19240,7 +19240,7 @@ Re-stamped (2026-09-07, `fix/glm-streaming-campaign`) for **GLM live KDA
 pin aliases**. Checkpoint conversion puts `f_a_proj` and `f_b_proj` under
 `self_attn.forget_gate`. The profile accepts both spellings. The current
 profile stores the recipe spelling and maps the live spelling before matching.
-Gate: `tests/test_glm5_next_pinned_names.py`.
+Gate: `tests/test_glm5_next_attention_fused_groups.py`.
 
 Re-stamped (2026-09-07, `perf/joint-prepare-single-read`) for **verified
 single-read PWC preparation**. Joint-anchor preparation performs complete
