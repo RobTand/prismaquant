@@ -116,6 +116,11 @@ def probe_draws(logits, probes, seed, row, tokens):
                                         distribution="rademacher", global_row_offset=row, token_count_override=tokens)
 
 
+def call_batch(layer, count, batch):
+    """The sequences in one call of ``layer``. The head takes one: a batch only adds its vocabulary-wide rows."""
+    return 1 if layer == count else batch
+
+
 class _Overlap:
     """Plane reads ahead and writes behind on the IO engine while the layer computes.
 
@@ -168,7 +173,7 @@ class _Overlap:
 class LayerMajor:
     """Layer inputs and probe cotangents for one exact reverse sweep.
 
-    ``batch`` sequences run through each layer call; scoring still receives one window per sequence.
+    ``call_batch`` sequences run through each layer call; scoring still receives one window per sequence.
     The batch is a campaign property (the route traces must come from forwards of the same batch).
 
     ``place(name, shape, dtype, keys)`` returns a plane with those slots.
@@ -179,13 +184,13 @@ class LayerMajor:
 
     def __init__(self, model, fit, first, probes, seed, place, *, install=None, release=None, batch=1):
         self.model, self.fit, self.first, self.probes, self.seed = model, fit, first, probes, seed
-        self.groups = [range(s, min(s + batch, len(fit))) for s in range(0, len(fit), batch)]
         self.layers = _layers(model)
         self.count = len(self.layers)
+        rows = range(len(fit))
+        self.groups = lambda layer: [rows[s:s + n] for n in (call_batch(layer, self.count, batch),) for s in rows[::n]]
         self.install, self.release = install or (lambda layer, ahead: None), release or (lambda _: None)
         verify_boundary(model, fit[0])
         h0, _ = layer_call(model, fit[0], 0)
-        rows = range(len(fit))
         self.io, self.holds = _Overlap(fit.device), None
         # The hot cotangent plane takes the fastest tier first. One slot per sequence serves every layer (``windows``).
         self.grads = place("cotangent", (probes, *h0.shape), h0.dtype, [(0, s) for s in rows])
@@ -212,11 +217,11 @@ class LayerMajor:
             self.install(layer, layer + 1 if layer + 1 < self.count else turn)
             try:
                 with torch.no_grad():
-                    for i, group in enumerate(self.groups):
+                    for i, group in enumerate(groups := self.groups(layer)):
                         h0, (args, kwargs) = layer_call(self.model, self.fit[group.start:group.stop], layer)
                         h = h0 if layer == 0 else self._gather(self.hidden, self._slot(layer), group)
-                        if layer and i + 1 < len(self.groups):
-                            for s in self.groups[i + 1]:
+                        if layer and i + 1 < len(groups):
+                            for s in groups[i + 1]:
                                 self.io.ahead(self.hidden, (self._slot(layer), s))
                         out = self.layers[layer](h, *args, **kwargs)
                         if not (isinstance(out, torch.Tensor) and out.shape == h.shape and out.dtype == h.dtype):
@@ -251,19 +256,18 @@ class LayerMajor:
         """
         import torch
         head = layer == self.count
-        tokens = self.fit.shape[1]
         if not head and self.holds != layer + 1:
             raise RuntimeError(f"the cotangent plane holds the input cotangents of layer {self.holds}, not of layer {layer + 1}")
         if propagate:
             self.holds = None  # until the pass completes, the plane holds a mix that no layer can read
-        for i, group in enumerate(self.groups):
+        for i, group in enumerate(groups := self.groups(layer)):
             ids = self.fit[group.start:group.stop]
             h0, call = (None, None) if head else layer_call(self.model, ids, layer)
             h = (h0 if layer == 0 else self._gather(self.hidden, self._slot(layer), group)).detach().requires_grad_(True)
             if not head:
                 incoming = self._gather(self.grads, 0, group, dim=1)
-            if i + 1 < len(self.groups):
-                for s in self.groups[i + 1]:
+            if i + 1 < len(groups):
+                for s in groups[i + 1]:
                     if layer:
                         self.io.ahead(self.hidden, (self._slot(layer), s))
                     if not head:
@@ -278,14 +282,12 @@ class LayerMajor:
             names = [name for _, group_names, *_ in captured for name in group_names]
             if not (len(names) == len(set(names)) and expected <= set(names)):
                 raise ValueError("incomplete or repeated taps")
-            # The head draws one logit cotangent per sequence at a time, never all probes at once.
-            draws = ([probe_draws(out[b:b + 1], self.probes, self.seed, s, self.fit.numel()) for b, s in enumerate(group)]
-                     if head else None)
+            # The head draws one logit cotangent at a time, never all probes at once.
+            draws = probe_draws(out, self.probes, self.seed, group.start, self.fit.numel()) if head else None
             outputs = list(dict.fromkeys(o for o, *_ in captured))
             pulled, below = [], []
             for p in range(self.probes):
-                # Each sequence's closed-form logit cotangent, stacked on the batch dimension.
-                cotangent = (torch.cat([next(d) for d in draws]) if len(draws) > 1 else next(draws[0])) if head else incoming[p]
+                cotangent = next(draws) if head else incoming[p]
                 *grads, g = torch.autograd.grad(out, [*outputs, h], cotangent, retain_graph=p + 1 < self.probes,
                                                 allow_unused=True)
                 del cotangent
@@ -298,7 +300,7 @@ class LayerMajor:
             if propagate:
                 self.io.put(self.grads, {(0, s): below[:, b:b + 1] for b, s in enumerate(group)})
             # Release this group's graph before scoring its windows.
-            windows = self._split(captured, cotangents, len(group), tokens, expected)
+            windows = self._split(captured, cotangents, len(group), self.fit.shape[1], expected)
             del captured, outputs, pulled, below, grads, g, out, h0, h, call, draws, cotangents
             incoming = None
             for window in windows:
