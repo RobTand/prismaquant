@@ -53,24 +53,7 @@ REFUSED_ROUTED_FP8 = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "nat
 EMB, EMB_RT, MTP = "model.language_model.embed_tokens", "language_model.model.embed_tokens", "mtp.layers.0.self_attn.o_proj"
 SIDECAR_FORMATS = {EMB: STATIC_NVFP4, MTP: FP8 + "_R1024"}
 EMB_SHAPE, EMB_ENTRY = (96, 64), {"grid": "E2M1x2", "q256": 896}
-# #6184: the plan's serving image with a later Tessera installed, and the code that its cells name.
-QWEN4_UPGRADE = QWEN4_IMAGE.rpartition("@")[0] + "@sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d"
-QWEN4_UPGRADE_CODE = dict(tessera_commit="16ac8ab3fa37432ceb1ef8036ac04f2f72f33b55", serving_source_sha256="6" * 64)
-
-
-def upgraded_contract(*, census=True):
-    """Contract v86 with a copy of each Qwen4 cell on the upgraded image, and by default its construction census."""
-    doc = campaign_json(installed_runtime_snapshot().raw)
-    cells = doc["lane_eligibility"]["cells"]
-    for cell in deepcopy([cell for cell in cells if cell["runtime"]["image"] == QWEN4_IMAGE]):
-        cell["runtime"].update(QWEN4_UPGRADE_CODE, image=QWEN4_UPGRADE)
-        scope = dict(image=QWEN4_UPGRADE, execution_modes=cell["runtime"]["execution_modes"])
-        cell["id"] = cell["id"].rpartition("_runtime_")[0] + "_runtime_" + canonical_json_sha256(scope, where="cell")
-        cells.append(cell)
-    if census:
-        entry, = [row for row in doc["construction"]["architectures"] if row["architecture"] == QWEN4_ARCH]
-        entry["runtime"] = entry["runtime"] | dict(image=QWEN4_UPGRADE, image_id="b" * 64)
-    return doc
+QWEN4_PLAN_IMAGE = QWEN4_IMAGE.rpartition("@")[0] + "@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799"
 
 
 def pin_contract(monkeypatch, raw, **split):
@@ -83,15 +66,6 @@ def pin_contract(monkeypatch, raw, **split):
         monkeypatch.setattr(pins, f"TESSERA_SERVING_RUNTIME_PINNED_{name.upper()}", getattr(pin, name))
     monkeypatch.setattr(pins, "load_tessera_serving_runtime_pin", lambda path=None: pin)
     return pin
-
-
-def install_upgraded_contract(tmp_path, monkeypatch):
-    """Pin the upgraded contract, and make it the contract of the installed Tessera. Return its bytes."""
-    installed = tmp_path / "upgraded-contract.json"
-    installed.write_bytes(codec.encoded(upgraded_contract()))
-    pin_contract(monkeypatch, installed.read_bytes())
-    monkeypatch.setattr("prismaquant.tessera_contract_resource.contract_resource_path", lambda: installed)
-    return installed.read_bytes()
 
 
 @cache
@@ -169,11 +143,12 @@ def qkvz_roles():
             )]
 
 
-def test_qwen4_plan_serves_all_candidates_only_on_its_pinned_image():
+def test_qwen4_plan_serves_all_candidates_on_its_qualified_upgrade():
     path = Path(__file__).resolve().parents[1] / "configs/pact/qwen4-35b-a3b.json"
     plan = campaign_json(path.read_bytes())
-    image = plan["environment"]["serving"]["image"]
-    assert image.endswith("@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799")
+    pinned = plan["environment"]["serving"]["image"]
+    assert pinned == QWEN4_PLAN_IMAGE
+    image = QWEN4_IMAGE
     capture = plan["environment"]["capture"]["image"]
     assert capture.endswith("@sha256:9ac6aa7cf7b7e49de82b1f36ab5e432cdc084b6f2625fc01c449bbeaab29eab7")
     assert plan["tensor_parallel"] == 1
@@ -187,7 +162,9 @@ def test_qwen4_plan_serves_all_candidates_only_on_its_pinned_image():
     qwen4 = {"architectures": [QWEN4_ARCH]}
     glm = "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a"
     unknown_image = image.split("@")[0] + "@sha256:" + "0" * 64
-    qualified_image(qwen4, image)
+    assert len(qualified_image(qwen4, image, pinned=pinned)) == 12
+    with pytest.raises(ValueError, match="serving image differs from the construction census"):
+        qualified_image(qwen4, pinned, pinned=pinned)
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
         qualified_image(qwen4, glm)
     with pytest.raises(ValueError, match="serving image has no qualified Tessera cell"):
@@ -216,10 +193,11 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
     lane = contract["lane_eligibility"]
     qwen4 = {"architectures": [QWEN4_ARCH]}
     qwen4_cells = [c for c in lane["cells"] if c["runtime"]["image"] == QWEN4_IMAGE]
-    refused = [c for c in qwen4_cells if c["evidence"]["smoke"]["status"] == "repetitive"]
+    refused = [c for c in lane["cells"] if c["runtime"]["image"] == QWEN4_PLAN_IMAGE
+               and c["evidence"]["smoke"]["status"] == "repetitive"]
     assert len(refused) == 4
     with pytest.raises(ValueError, match="no qualified Tessera cell"):
-        qualified_image(qwen4, QWEN4_IMAGE, contract=contract | {"lane_eligibility": lane | {"cells": refused}})
+        qualified_image(qwen4, QWEN4_PLAN_IMAGE, contract=contract | {"lane_eligibility": lane | {"cells": refused}})
     mirror = "registry.example/unrelated-model@sha256:" + "5"*64
     duplicates = []
     for cell in qwen4_cells:
@@ -228,7 +206,7 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
         cell_id = cell["id"].split("_runtime_")[0] + "_runtime_" + canonical_json_sha256(scope, where="runtime")
         duplicates.append(cell | {"id": cell_id, "runtime": runtime})
     variant = contract | {"lane_eligibility": lane | {"cells": lane["cells"] + duplicates}}
-    assert len(variant["lane_eligibility"]["cells"]) == 74
+    assert len(variant["lane_eligibility"]["cells"]) == 78
     with pytest.raises(ValueError, match="differs from the construction census"):
         qualified_image(qwen4, mirror, contract=variant)
 
@@ -236,9 +214,9 @@ def test_qwen4_image_binds_admitted_cells_and_construction_census():
     cell = next(c for c in admitted if c["structure"] == "dense"
                 and c["activation_contract"] == "e4m3_per_row_unfloored_t2")
     cell["runtime"]["kernel_build"] = "different-toolchain"
-    assert len(lane["cells"]) == 54
-    with pytest.raises(ValueError, match="differs from the construction census"):
-        qualified_image(qwen4, QWEN4_IMAGE, contract=contract)
+    assert len(lane["cells"]) == 66
+    with pytest.raises(ValueError, match="differs from the campaign plan"):
+        qualified_image(qwen4, QWEN4_IMAGE, contract=contract, pinned=QWEN4_PLAN_IMAGE)
 
 
 def test_construction_census_requires_one_entry_and_accepts_aliases():
@@ -272,14 +250,14 @@ def test_strict_price_match_checks_parsed_residency(flags, expected):
 def test_saved_qwen4_launch_needs_admitted_smoke_evidence(structure, phase):
     snapshot = installed_runtime_snapshot()
     scope = SimpleNamespace(execution_mode="eager", tessera_serve_mode="resident",
-                            serving_source_sha256=QWEN4_CODE["serving_source_sha256"],
+                            serving_source_sha256="b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
                             phases={phase: SimpleNamespace(M=1 if phase == "decode" else 16)})
     checks = {"q": {phase: dict(agreement={"agrees": True}, problems=[], platform="sm_121")}}
     pair = REFUSED_DENSE_FP8 if structure == "dense" else REFUSED_ROUTED_FP8
     scope.operators = {"q": SimpleNamespace(family=FP8, modules=("q",), structure=structure,
         reference_rungs=(1024,), activation_contract="fp8_per_token_dynamic", launches={phase: pair})}
     with pytest.raises(ValueError, match=f"unqualified workload launch for q/{phase}"):
-        workload_launches(scope, checks, snapshot.eligibility, QWEN4_IMAGE, head=None)
+        workload_launches(scope, checks, snapshot.eligibility, QWEN4_PLAN_IMAGE, head=None)
 
 
 def test_workload_launch_accepts_only_the_modular_moe_backend_alias():
@@ -374,7 +352,7 @@ def test_legacy_construction_census_requires_one_kernel_build(absent):
     contract = campaign_json(installed_runtime_snapshot().raw)
     plan = {"architectures": ["Lfm2MoeForCausalLM"]}
     cells = qualified_image(plan, LFM_IMAGE, contract=contract)
-    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 54
+    assert len(cells) == 8 and len(contract["lane_eligibility"]["cells"]) == 66
     if absent:
         for cell in cells:
             del cell["runtime"]["kernel_build"]
@@ -393,37 +371,40 @@ def test_legacy_construction_census_requires_one_kernel_build(absent):
 def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(change, refusal):
     from prismaquant.pact_campaign_io import require_plan_serving_image, serving_cell_code
 
-    contract = upgraded_contract(census=not change.startswith("old_census"))
+    contract = campaign_json(installed_runtime_snapshot().raw)
+    if change.startswith("old_census"):
+        census = next(row for row in contract["construction"]["architectures"] if row["architecture"] == QWEN4_ARCH)
+        census["runtime"].update(image="localhost/prismaquant/spark-vllm-nccl230@sha256:9034d06dee1e809df19df88bfaa1ade5442bde01dbeb87907aa10e7fc9aae52d",
+                                 image_id="94c90f57a60dd5070c728a0ceaec5ee69cb327a375abb3a06e9415064b585f33")
     cells = contract["lane_eligibility"]["cells"]
-    new = [cell for cell in cells if cell["runtime"]["image"] == QWEN4_UPGRADE]
-    assert len(new) == 20 and len(cells) == 74
+    new = [cell for cell in cells if cell["runtime"]["image"] == QWEN4_IMAGE]
+    assert len(new) == 12 and len(cells) == 66
     if change in ("vllm", "torch", "kernel_build"):  # one cell of the upgraded image was measured on another base
         new[0]["runtime"][change] += ".post1"
     elif change == "no_code":
-        for key in QWEN4_UPGRADE_CODE:
+        for key in QWEN4_CODE:
             del new[0]["runtime"][key]
     elif change == "no_plan_cells":
-        cells[:] = [cell for cell in cells if cell["runtime"]["image"] != QWEN4_IMAGE]
+        cells[:] = [cell for cell in cells if cell["runtime"]["image"] != QWEN4_PLAN_IMAGE]
     elif change == "census_vllm":  # the construction census of the new image was made on another vLLM
         next(row for row in contract["construction"]["architectures"] if row["architecture"] == QWEN4_ARCH)["runtime"]["vllm"] += ".post1"
-    plan = {"architectures": [QWEN4_ARCH], "environment": {"serving": {"image": QWEN4_IMAGE}}}
-    image = QWEN4_UPGRADE
+    plan = {"architectures": [QWEN4_ARCH], "environment": {"serving": {"image": QWEN4_PLAN_IMAGE}}}
+    image = QWEN4_IMAGE
     if change == "other_image":
         image = image[:-64] + "0" * 64
     if change == "old_census_no_plan_image":  # two images have the build of the census, so the plan image is refused also
         del plan["environment"]
-        image = QWEN4_IMAGE
+        image = QWEN4_PLAN_IMAGE
     if refusal:
         with pytest.raises(ValueError, match=refusal):
             require_plan_serving_image(plan, image, contract=contract)
         return
     admitted = require_plan_serving_image(plan, image, contract=contract)
-    # Evidence admits 16 of the 20 Qwen4 cells, on the plan image and on its copy.
-    assert len(admitted) == len(qualified_image({"architectures": [QWEN4_ARCH]}, QWEN4_IMAGE)) == 16
-    assert {cell["runtime"]["image"] for cell in admitted} == {QWEN4_UPGRADE}
-    assert serving_cell_code(admitted) == tuple(QWEN4_UPGRADE_CODE.values())
+    assert len(admitted) == 12
+    assert {cell["runtime"]["image"] for cell in admitted} == {QWEN4_IMAGE}
+    assert serving_cell_code(admitted) == tuple(QWEN4_CODE.values())
     with pytest.raises(ValueError, match="construction census"):  # the census moved, so the plan image is not served again
-        require_plan_serving_image(plan, QWEN4_IMAGE, contract=contract)
+        require_plan_serving_image(plan, QWEN4_PLAN_IMAGE, contract=contract)
 
 
 @pytest.mark.parametrize("split", [False, True])
@@ -433,23 +414,21 @@ def test_jobs_serve_an_audited_upgrade_of_the_plan_serving_image(tmp_path, monke
     from prismaquant.pact_campaign_offload import export_arm
     from prismaquant.tessera_producer_tree import write_source_manifest
 
-    raw, code = codec.encoded(upgraded_contract()), QWEN4_UPGRADE_CODE
+    raw, code = installed_runtime_snapshot().raw, QWEN4_CODE
     producer = pins.load_tessera_serving_runtime_pin().producer_commit
     pin = pin_contract(monkeypatch, raw, **(dict(schema=pins.TESSERA_SERVING_RUNTIME_PIN_SCHEMA_V3, commit=code["tessera_commit"],
                                                  serving_source_sha256=code["serving_source_sha256"]) if split else {}))
     assert (pin.producer_commit, pin.serving_commit != producer) == (producer, split)
-    installed = tmp_path / "installed.json"
-    installed.write_bytes(raw)
     # jobs audits the upgrade against the provisioned tree. The Tessera that this process installs is not read.
     monkeypatch.setattr("prismaquant.tessera_contract_resource.contract_resource_path", Mock(side_effect=ModuleNotFoundError("tessera")))
     model, fmt = tmp_path / "model", BF + "_R1024"
     config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
     topo = put("topo", {"blocks": [{"module": "q", "members": ["q"], "candidate_formats": [[fmt, fmt]]}]})
     planned = {"capture": {"image": GLM_IMAGE, "packages": {"torch": "2.14.0+cu130"}},
-               "serving": {"image": QWEN4_IMAGE, "packages": {}}}
+               "serving": {"image": QWEN4_PLAN_IMAGE, "packages": {}}}
     plan = put("plan", dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1, stacks={}, fixed_members={},
                             shared_files={}, architectures=[QWEN4_ARCH], config_sha256=config["sha256"], environment=planned))
-    upgrade = {"serving": {"image": QWEN4_UPGRADE}}
+    upgrade = {"serving": {"image": QWEN4_IMAGE}}
 
     def environment(lanes):
         return {lane: planned[lane] | lanes.get(lane, {}) for lane in planned}
@@ -464,42 +443,44 @@ def test_jobs_serve_an_audited_upgrade_of_the_plan_serving_image(tmp_path, monke
              tmp_path, out, out)
         return out
 
-    # The pinned contract is the one that the producer tree packages. A pin of other contract bytes is refused.
+    tree = campaign_container_spec.TESSERA_PINS_ROOT / producer
+    contract_file = tree / "src/tessera/serving/runtime_contract.json"
+    contract_file.write_bytes(raw + b"\n")
+    write_source_manifest(tree, producer)
     with pytest.raises(ValueError, match="not the pinned Tessera contract"):
         run("stage2", "old-tree", upgrade)
-    tree = campaign_container_spec.TESSERA_PINS_ROOT / producer
-    (tree / "src/tessera/serving/runtime_contract.json").write_bytes(raw)
+    contract_file.write_bytes(raw)
     write_source_manifest(tree, producer)
     for stage in ("stage2", "stage4", "export-arm"):
         out = run(stage, stage, upgrade)
         row, = campaign_json((out / "jobs.json").read_bytes())
         job = campaign_json((out / f"{stage}-arm.json").read_bytes())
-        assert job["image"] == QWEN4_UPGRADE and job["environment"] == environment(upgrade)
+        assert job["image"] == QWEN4_IMAGE and job["environment"] == environment(upgrade)
         # A host export-arm row has no container. A Stage 2 or Stage 4 row launches the upgraded image.
-        assert stage == "export-arm" or campaign_json(row["argv"][4].encode())["container"]["image"] == QWEN4_UPGRADE
+        assert stage == "export-arm" or campaign_json(row["argv"][4].encode())["container"]["image"] == QWEN4_IMAGE
     for stage, name, lanes, refusal in (
             ("wire-shard", "wire", upgrade, "different campaign environment"),  # an earlier stage keeps the plan image
             ("stage1", "stage1", upgrade, "different campaign environment"),
-            ("stage2", "capture-image", {"capture": {"image": QWEN4_UPGRADE}}, "different campaign environment"),
+            ("stage2", "capture-image", {"capture": {"image": QWEN4_IMAGE}}, "different campaign environment"),
             ("stage2", "capture-packages", upgrade | {"capture": {"packages": {"torch": "2.15.0"}}}, "different campaign environment"),
-            ("stage4", "serving-packages", {"serving": {"image": QWEN4_UPGRADE, "packages": {"vllm": "1"}}}, "different campaign environment"),
+            ("stage4", "serving-packages", {"serving": {"image": QWEN4_IMAGE, "packages": {"vllm": "1"}}}, "different campaign environment"),
             # An upgrade changes the image only. It cannot add a bank that the plan does not name.
-            ("stage4", "serving-bank", {"serving": {"image": QWEN4_UPGRADE, "built_extensions": {"path": "/bank", "build_json_sha256": "0" * 64}}},
+            ("stage4", "serving-bank", {"serving": {"image": QWEN4_IMAGE, "built_extensions": {"path": "/bank", "build_json_sha256": "0" * 64}}},
              "different campaign environment"),
             ("stage4", "other-runtime", {"serving": {"image": LFM_IMAGE}}, "serving image differs from the campaign plan")):
         with pytest.raises(ValueError, match=refusal):
             run(stage, name, lanes)
-    for key, value in (("image", QWEN4_IMAGE), ("environment", planned), ("built_extensions", {}), ("cached_producer_commit", "1" * 40)):
+    for key, value in (("image", QWEN4_PLAN_IMAGE), ("environment", planned), ("built_extensions", {}), ("cached_producer_commit", "1" * 40)):
         with pytest.raises(ValueError, match="measurement overrides campaign or topology pins"):
             run("export-arm", f"measurement-{key}", upgrade, {key: value})
-    monkeypatch.setattr("prismaquant.tessera_contract_resource.contract_resource_path", lambda: installed)
+    monkeypatch.setattr("prismaquant.tessera_contract_resource.contract_resource_path", lambda: contract_file)
     plan_doc, contract = read_pin(tmp_path, plan), campaign_json(raw)
-    spec = dict(image=QWEN4_UPGRADE, environment=environment(upgrade))
+    spec = dict(image=QWEN4_IMAGE, environment=environment(upgrade))
     measured_environment(plan_doc, spec, "serving", launcher=False, upgrade=True, contract=contract)
     assert at_plan_serving_image(plan_doc, spec["environment"]) == planned  # what the wires of an earlier stage record
     with pytest.raises(ValueError, match="unbound serving environment"):  # wire-shard, wire-mtp and Stage 1
         measured_environment(plan_doc, spec, "serving", launcher=False)
-    moved = dict(spec, environment=environment(upgrade | {"capture": {"image": QWEN4_UPGRADE}}))
+    moved = dict(spec, environment=environment(upgrade | {"capture": {"image": QWEN4_IMAGE}}))
     with pytest.raises(ValueError, match="unbound capture environment"):
         measured_environment(plan_doc, moved, "serving", launcher=False, upgrade=True, contract=contract)
     assert at_plan_serving_image(plan_doc, moved["environment"]) != planned
@@ -513,12 +494,12 @@ def test_jobs_serve_an_audited_upgrade_of_the_plan_serving_image(tmp_path, monke
         with pytest.raises(ValueError, match=refusal):
             export_arm(changed, tmp_path, tmp_path / "export")
     # No stage compares the producer commit with the serving commit: the cells of the image name the serving code.
-    digest = QWEN4_UPGRADE.rpartition("@")[2]
+    digest = QWEN4_IMAGE.rpartition("@")[2]
     assert require_campaign_runtime(code["tessera_commit"], pin.contract_sha256, code["serving_source_sha256"], digest,
-                                    image=QWEN4_UPGRADE, contract_raw=raw)[3] == QWEN4_UPGRADE
+                                    image=QWEN4_IMAGE, contract_raw=raw)[3] == QWEN4_IMAGE
     with pytest.raises(ValueError, match="serving code differs"):
         require_campaign_runtime(producer, pin.contract_sha256, code["serving_source_sha256"], digest,
-                                 image=QWEN4_UPGRADE, contract_raw=raw)
+                                 image=QWEN4_IMAGE, contract_raw=raw)
 
 
 @pytest.mark.parametrize("architectures", [None, [], "Qwen3ForCausalLM", [" "], [False]])
@@ -549,7 +530,7 @@ def test_matched_cells_must_agree_on_code_and_resident_mode(change, refusal):
     from prismaquant.pact_campaign_io import serving_cell_code
 
     cells = qualified_image({"architectures": ["Qwen4MoeForConditionalGeneration"]}, QWEN4_IMAGE)
-    assert len(cells) == 16
+    assert len(cells) == 12
     assert serving_cell_code(cells) == tuple(QWEN4_CODE.values())
     with pytest.raises(ValueError, match=refusal):
         serving_cell_code([cells[0] | change, *cells[1:]])
@@ -773,7 +754,7 @@ def cached_head_input(root, monkeypatch, *, arch, image, model_type, formats, le
                 stacks={}, expert_units={}, shared_files={}, passthrough={}, fixed_members={}, fixed_entries={},
                 fixed_source_bytes={}, rank_shapes={}, config_sha256=config["sha256"], index_sha256=None,
                 topology_sha256=topology["sha256"], format_entries={fmt: format_entry(fmt) for fmt in formats},
-                producer_modules={unit: unit}, runtime_modules={unit: "language_model.lm_head"})
+                producer_modules={unit: unit}, runtime_modules={unit: unit if image == LFM_IMAGE else "language_model.lm_head"})
     if not legacy:
         plan["output_head_tensor"] = head
     fit = root / "fit.pt"
@@ -974,13 +955,14 @@ def test_qwen4_public_head_menu_checks_producer_shape(tmp_path, put, rows, cols,
     context = ServingContext("sm_121", "dense", "resident", QWEN4_IMAGE, "eager")
     menu = tessera_output_head_formats(tmp_path, detect_profile(str(tmp_path), config=config), context)
     assert "TESSERA_BF16_K1_R1024" in menu
-    assert (STATIC_NVFP4 in menu) is nvfp4
+    assert STATIC_NVFP4 not in menu
     assert ("TESSERA_E2M1_K2_R896@e2m1_group16_ue4m3_dynamic_t2" in menu) is nvfp4
     assert ("TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2" in menu) is fp8
     assert "TESSERA_E4M3_K1_R1024" not in menu
 
 
 @pytest.mark.parametrize(("model_type", "architectures", "image", "admitted"), [
+    pytest.param("qwen4_moe", [QWEN4_ARCH], QWEN4_PLAN_IMAGE, (), id="qwen4-on-old-image"),
     pytest.param("qwen4_moe", [QWEN4_ARCH], GLM_IMAGE, (), id="qwen4-on-glm"),
     pytest.param("qwen4_moe", [QWEN4_ARCH], QWEN4_IMAGE, (
         "TESSERA_E4M3_K1_R1024@e4m3_per_row_unfloored_t2",
@@ -1059,11 +1041,9 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
 
     original = contract_resource_path()
     upgrade = change.startswith("upgrade")  # #6184: the plan pins one image, and the job serves its audited upgrade
-    code = QWEN4_UPGRADE_CODE if upgrade else QWEN4_CODE
+    code = QWEN4_CODE
     mounted = tmp_path / "mounted.json"
-    mounted.write_bytes(codec.encoded(upgraded_contract()) if upgrade else original.read_bytes() if change != "contract" else b"{}")
-    if upgrade:
-        pin_contract(monkeypatch, mounted.read_bytes())
+    mounted.write_bytes(original.read_bytes() if change != "contract" else b"{}")
     baked = tmp_path / "baked.json"
     baked.write_bytes(mounted.read_bytes() if change == "legacy commit" else codec.encoded({"contract_version": 80}))
     monkeypatch.setattr("prismaquant.tessera_contract_resource.contract_resource_path", lambda: baked)
@@ -1084,7 +1064,7 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
     monkeypatch.setenv("TESSERA_SERVE_MODE", "streamed" if change == "mode" else "resident")
     legacy = change.startswith("legacy")
-    image = GLM_IMAGE if legacy else QWEN4_UPGRADE if upgrade else QWEN4_IMAGE
+    image = GLM_IMAGE if legacy else QWEN4_IMAGE
     digest = image.split("@")[1]
     if change == "missing image":
         monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
@@ -1110,7 +1090,7 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     if change == "sidecars":
         plan.update(sidecar_plan(monkeypatch))
     if upgrade:
-        plan["environment"] = {"capture": {"image": GLM_IMAGE}, "serving": {"image": QWEN4_IMAGE}}
+        plan["environment"] = {"capture": {"image": GLM_IMAGE}, "serving": {"image": QWEN4_PLAN_IMAGE}}
     plan_pin = put("plan", plan)
     source = put("source", {"model.safetensors": shard["sha256"]})
     ids = write(tmp_path, "ids", save({"input_ids": torch.tensor([[1, 2], [3, 4]])}))
@@ -1339,11 +1319,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     launch_test = bool(batch)
     # #6077: an input embedding and one MTP module at TP2, beside a pinned frame that has fixed_wire > 0.
     sidecars = change.startswith("singleton_sidecars")
-    stamped = change.startswith("stamped") or change == "upgraded" or case == "unplanned" or sliced or static or sidecars
+    stamped = change.startswith("stamped") or change == "upgraded" or case == "unplanned" or sliced or sidecars
     code = QWEN4_CODE
-    if change == "upgraded":  # #6184: the plan pins one image; the two ranks and the prices use its audited upgrade
-        code = QWEN4_UPGRADE_CODE
-        install_upgraded_contract(tmp_path, monkeypatch)
     batch, width = (int(batch), 16) if launch_test else (1, 1)
     family, route, activation, launch = (
         (FP8, "TESSERA_FP8", "fp8_per_token_dynamic", ["tessera::window_gemm_dense", "native_window_gemm"])
@@ -1356,8 +1333,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     if static:
         family, route, activation = FP4, "TESSERA_NVFP4", "e2m1_group16_ue4m3_static"
         launch = ["tessera.routed_fused_e2m1.dense_forward_quantized", "native_fused_window_dense_e2m1"]
-    image = QWEN3_IMAGE if unplanned_fault or rank_geometry else QWEN4_IMAGE if stamped else GLM_IMAGE
-    image = QWEN4_UPGRADE if change == "upgraded" else image
+    image = QWEN3_IMAGE if unplanned_fault or rank_geometry else LFM_IMAGE if static else QWEN4_IMAGE if stamped else GLM_IMAGE
     rung = 896 if static else 1024
     fmt = f"{family}_R{rung}" + ("@" + activation if sliced else "")
     sampled_head = launch_test and image == GLM_IMAGE
@@ -1375,7 +1351,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         fixed_wire_manifest=fixed, fixed_wire={"singleton": 81, "singleton_omitted": None}.get(change, 81 if sidecars else 0)))
     routed = change.endswith("_capture")
     stacks = {"experts": {"layer": 0, "experts": 2}} if routed else {}
-    plan_image = {"foreign_plan_image": QWEN4_IMAGE, "explicit_plan_image": QWEN4_IMAGE, "upgraded": QWEN4_IMAGE,
+    plan_image = {"foreign_plan_image": QWEN4_IMAGE, "explicit_plan_image": QWEN4_IMAGE, "upgraded": QWEN4_PLAN_IMAGE,
                   "matching_plan_image": GLM_IMAGE}.get(change)
     rank_shapes = {unit: [1024, 1024] for unit in source_keys}
     if sliced:
@@ -1405,7 +1381,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
         rank_shapes[MTP] = [16, 256]
     if change != "absent_architecture":
         plan_doc["architectures"] = [{QWEN3_IMAGE: "Qwen3ForCausalLM",
-            GLM_IMAGE: "Glm5NextForConditionalGeneration", QWEN4_IMAGE: QWEN4_ARCH, QWEN4_UPGRADE: QWEN4_ARCH}[
+            GLM_IMAGE: GLM_ARCH, LFM_IMAGE: "Lfm2MoeForCausalLM", QWEN4_IMAGE: QWEN4_ARCH}[
                 QWEN4_IMAGE if change == "foreign_architecture" else image]]
     if change == "mixed_architecture":
         plan_doc["architectures"].insert(0, QWEN4_ARCH)
@@ -1570,7 +1546,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
             if case == "later_bad":
                 census["launch_records"]["decode"]["qkv"]["platform"] = "sm_90"
             if change == "arm_image":  # #6184: one arm on the plan image and one arm on its upgrade
-                census["runtime"]["image_digest"] = QWEN4_UPGRADE.split("@")[1]
+                census["runtime"]["image_digest"] = QWEN4_PLAN_IMAGE.split("@")[1]
             ref = other["census"][r] = put(f"d{r}", census)
             if change in ("coordinates", "arm_image") or case == "later_bad":
                 trial = campaign_json((tmp_path/f"t{r}").read_bytes())
@@ -3502,7 +3478,7 @@ def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, m
 
 @pytest.mark.parametrize(("historical", "stamped", "scenario"), [
     (False, False, "body"), (True, False, "body"), (False, True, "body"), (False, False, "head"),
-    (False, True, "dense"), (False, True, "routed_moe"), (False, True, "static_head"),
+    (False, True, "dense"), (False, True, "routed_moe"), (False, False, "static_head"),
     (False, False, "pinned_plan"), (False, False, "unpinned_plan"), (False, False, "absent_architecture"),
     (False, False, "price_image"), (False, True, "upgraded"),
     (False, False, "mixed_architecture"), (False, False, "partial_architecture"),
@@ -3541,8 +3517,8 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
         from prismaquant.pact_campaign_offload import export_arm
 
         root = tmp_path / "physical"
-        inputs = cached_head_input(root, monkeypatch, arch=QWEN4_ARCH, model_type="qwen4_moe",
-                                   image=QWEN4_IMAGE, formats=(STATIC_NVFP4,))
+        inputs = cached_head_input(root, monkeypatch, arch="Lfm2MoeForCausalLM", model_type="lfm2_moe",
+                                   image=LFM_IMAGE, formats=(STATIC_NVFP4,))
         inputs["assignment"] = write(root, "assignment.json", codec.encoded({"lm_head": STATIC_NVFP4}))
         export_plan(inputs, root, root)
         export_arm(inputs, root, root)
@@ -3582,23 +3558,20 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     tensor = "lm_head.weight" if head else "q.weight"
     native = tensor.removesuffix(".weight")
     plan_doc = {"topology_sha256": topology["sha256"], "source_keys": {"q": tensor},
-                "producer_modules": {"q": native}, "runtime_modules": {"q": "language_model.lm_head" if head else native},
+                "producer_modules": {"q": native}, "runtime_modules": {"q": "language_model.lm_head" if head and not static else native},
                 "fixed_members": {}, "expert_units": {}, "rank_shapes": {},
                 "output_head_tensor": tensor if head else None,
                 "tensor_parallel": 2 if scenario == "different_tp" else 1}
     foreign_plan = scenario in ("pinned_plan", "unpinned_plan", "absent_architecture")
     if scenario != "absent_architecture":
-        plan_doc["architectures"] = [QWEN4_ARCH if foreign_plan or stamped else GLM_ARCH]
+        plan_doc["architectures"] = ["Lfm2MoeForCausalLM" if static else QWEN4_ARCH if foreign_plan or stamped else GLM_ARCH]
     if scenario == "mixed_architecture":
         plan_doc["architectures"].insert(0, QWEN4_ARCH)
     if scenario == "partial_architecture":
         plan_doc["architectures"].insert(0, "Qwen3_5ForConditionalGeneration")
     if scenario in ("pinned_plan", "upgraded"):
-        plan_doc["environment"] = {"serving": {"image": QWEN4_IMAGE}}
+        plan_doc["environment"] = {"serving": {"image": QWEN4_PLAN_IMAGE}}
     code = QWEN4_CODE
-    if scenario == "upgraded":  # #6184: selection and the quantized Stage 4 arms use the audited upgrade of the plan image
-        code = QWEN4_UPGRADE_CODE
-        install_upgraded_contract(tmp_path, monkeypatch)
     side = NO_SIDECARS
     if scenario == "sidecars":
         plan_doc.update(sidecar_plan(monkeypatch))
@@ -3609,7 +3582,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
     scope.update(profile_sha256=plan["sha256"], protocol_sha256=protocol["sha256"])
     snapshot = installed_runtime_snapshot()
     legacy_commit = snapshot.require_exact_pin().commit
-    image = QWEN4_UPGRADE if scenario == "upgraded" else QWEN4_IMAGE if stamped else GLM_IMAGE
+    image = LFM_IMAGE if static else QWEN4_IMAGE if stamped else GLM_IMAGE
     contract = write(tmp_path/legacy_commit/"src/tessera/serving", "runtime_contract.json", snapshot.raw)
     contract["path"] = f"{legacy_commit}/src/tessera/serving/runtime_contract.json"
     scope.update(runtime_image_digest=image.split("@")[1], contract_sha256=snapshot.sha256, tessera_commit=legacy_commit)
@@ -3689,7 +3662,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                "mislabeled_rung": "workload candidate differs"}.get(scenario)
     if refusal or stale or wrong_structure:
         refusal = refusal or ("workload structure differs" if wrong_structure else "unqualified workload launch")
-        gold_spec = dict(kind="uniform", image=QWEN4_UPGRADE if scenario == "price_image" else image, prices=prices,
+        gold_spec = dict(kind="uniform", image=QWEN4_PLAN_IMAGE if scenario == "price_image" else image, prices=prices,
                          gate_ids=gate, receipt=receipt_ref,
                          source_files=put("source_files", {"model.safetensors": scope["checkpoint_sha256"]}),
                          teacher_logits=put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
@@ -5589,36 +5562,36 @@ def test_an_export_serves_on_the_image_of_its_export_arm_only(tmp_path, put):
     from prismaquant.pact_campaign_io import priced_serving_image, require_export_image
     from prismaquant.pact_campaign_offload import require_mtp_wire_image
 
-    plan, head = {"environment": {"serving": {"image": QWEN4_IMAGE}}}, {"export_identity": {"runtime_image": QWEN4_IMAGE}}
-    new = {"image": QWEN4_UPGRADE}
+    plan, head = {"environment": {"serving": {"image": QWEN4_PLAN_IMAGE}}}, {"export_identity": {"runtime_image": QWEN4_PLAN_IMAGE}}
+    new = {"image": QWEN4_IMAGE}
     for binding, planned, manifest, image, served in (
-            (new, plan, {}, QWEN4_UPGRADE, True), ({}, plan, head, QWEN4_IMAGE, True),
-            ({}, {}, {}, QWEN4_UPGRADE, True),  # a body export of a plan with no pin: nothing names an image
-            ({"image": None}, {}, {}, QWEN4_UPGRADE, False),  # an explicit null is not an older binding
-            (new, plan, head, QWEN4_UPGRADE, False),  # the binding and the hashed manifest disagree
-            ({}, {}, head, QWEN4_UPGRADE, False),  # an older binding, no plan pin: the manifest names the image
-            ({}, plan, {}, QWEN4_UPGRADE, False), (new, plan, {}, QWEN4_IMAGE, False)):
+            (new, plan, {}, QWEN4_IMAGE, True), ({}, plan, head, QWEN4_PLAN_IMAGE, True),
+            ({}, {}, {}, QWEN4_IMAGE, True),  # a body export of a plan with no pin: nothing names an image
+            ({"image": None}, {}, {}, QWEN4_IMAGE, False),  # an explicit null is not an older binding
+            (new, plan, head, QWEN4_IMAGE, False),  # the binding and the hashed manifest disagree
+            ({}, {}, head, QWEN4_IMAGE, False),  # an older binding, no plan pin: the manifest names the image
+            ({}, plan, {}, QWEN4_IMAGE, False), (new, plan, {}, QWEN4_PLAN_IMAGE, False)):
         with nullcontext() if served else pytest.raises(ValueError, match="export-arm used a different serving image"):
             require_export_image(binding, planned, image, manifest)
     # Prices that name no image used the one qualified image of the Stage 2 digest. package resolves that image.
-    def priced(image, digest=QWEN4_IMAGE.split("@")[1]):
+    def priced(image, digest=QWEN4_PLAN_IMAGE.split("@")[1]):
         return dict(input_directory=str(tmp_path), inputs=dict(image=image, runtime_contract=contract,
                                                                scope=put(f"scope-{digest[-4:]}", {"runtime_image_digest": digest})))
     contract = write(tmp_path, "contract", installed_runtime_snapshot().raw)
     resolved = priced_serving_image(priced(None))
-    assert resolved == QWEN4_IMAGE and priced_serving_image(priced(QWEN4_UPGRADE, "x")) == QWEN4_UPGRADE
+    assert resolved == QWEN4_PLAN_IMAGE and priced_serving_image(priced(QWEN4_IMAGE, "x")) == QWEN4_IMAGE
     with pytest.raises(ValueError, match="does not identify one qualified Tessera image"):
         priced_serving_image(priced(None, "sha256:" + "0" * 64))
-    require_export_image({"image": QWEN4_IMAGE}, {}, resolved, {})
-    for binding, image in (({"image": None}, QWEN4_IMAGE), (new, QWEN4_IMAGE), ({"image": None}, None), ({}, None)):
+    require_export_image({"image": QWEN4_PLAN_IMAGE}, {}, resolved, {})
+    for binding, image in (({"image": None}, QWEN4_PLAN_IMAGE), (new, QWEN4_PLAN_IMAGE), ({"image": None}, None), ({}, None)):
         with pytest.raises(ValueError, match="export-arm used a different serving image"):
             require_export_image(binding, {}, image, {})
     # wire-mtp stays on the plan image, so its receipt names that image in the two places.
-    old, upgraded = ({"capture": {"image": GLM_IMAGE}, "serving": {"image": image}} for image in (QWEN4_IMAGE, QWEN4_UPGRADE))
-    plan, spec = {"environment": old}, {"image": QWEN4_UPGRADE, "environment": upgraded}
-    require_mtp_wire_image(plan, spec, {"image": QWEN4_IMAGE, "environment": old})
-    require_mtp_wire_image({}, {"image": QWEN4_IMAGE}, {"image": QWEN4_IMAGE})
-    for wired in ({"image": QWEN4_UPGRADE, "environment": old}, {"image": QWEN4_IMAGE, "environment": upgraded}, {"environment": old}):
+    old, upgraded = ({"capture": {"image": GLM_IMAGE}, "serving": {"image": image}} for image in (QWEN4_PLAN_IMAGE, QWEN4_IMAGE))
+    plan, spec = {"environment": old}, {"image": QWEN4_IMAGE, "environment": upgraded}
+    require_mtp_wire_image(plan, spec, {"image": QWEN4_PLAN_IMAGE, "environment": old})
+    require_mtp_wire_image({}, {"image": QWEN4_PLAN_IMAGE}, {"image": QWEN4_PLAN_IMAGE})
+    for wired in ({"image": QWEN4_IMAGE, "environment": old}, {"image": QWEN4_PLAN_IMAGE, "environment": upgraded}, {"environment": old}):
         with pytest.raises(ValueError, match="MTP wires and export-arm differ on environment"):
             require_mtp_wire_image(plan, spec, wired)
     with pytest.raises(ValueError, match="MTP wires and export-arm differ on environment"):

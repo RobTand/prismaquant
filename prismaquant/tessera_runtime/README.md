@@ -39,9 +39,16 @@ git -C "$TS" cat-file -p "$SHA:src/tessera/serving/runtime_contract.json" | sha2
 The commands name the canonical remote rather than somebody's checkout,
 because a digest bound from a working tree records what that tree happened to
 contain, which nobody else can re-derive.
-## Current v86 pin
+## Current v87 pin
 
-The producer and serving pin is `d4cc54645c7adee5cc89dcb1de49df25101d293f`.
+The v2 producer and serving pin is `e9e959e00ca3f80669c2bf38c7fc62ceedeb6378`.
+The contract SHA-256 is `2941fc6c4d8fc8e73840fcd11fe1eb6388292f995cc9aedaf0b5423f62e0658c`.
+Contract v87 retains the 54 prior cells and adds 12 Qwen4 cells on `sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d`.
+The Qwen4 model and draft construction rows now name this image.
+
+## Previous v86 pin
+
+The producer and serving pin was `d4cc54645c7adee5cc89dcb1de49df25101d293f`.
 Contract v86 uses lane schema v12. Its SHA-256 is `04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c`.
 
 - v84 (Tessera #2255): publishes `native_libraries` naming `tessera-wire-rs.so` (`memfd:tessera-wire-rs.so*`, `when_unavailable: {status: "substituted", decoder: "python_reference"}`). Transcribed into `serving_native_libraries` and tracked by `tools/serve_fingerprint.py`.
