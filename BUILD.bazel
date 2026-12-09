@@ -587,6 +587,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/cost_streaming",
+        ":prismaquant/digests",
         ":prismaquant/glm_source_derivative",
         ":prismaquant/gpu_guard",
         ":prismaquant/joint_aura",
@@ -11641,6 +11642,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/model_runtime",
         ":tools/__init__",
         ":tools/dsv4_wikitext_inputs",
@@ -12858,6 +12860,8 @@ pq_py_library(
         "tools/gold_engine_options.py",
     ],
     deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":tools/__init__",
         ":tools/serve_fingerprint",
     ],

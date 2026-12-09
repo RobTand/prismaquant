@@ -164,14 +164,8 @@ def _closure_digest_owner():
 
 
 def _closure_sha256(entries: Sequence[Mapping[str, Any]]) -> str:
-    encoded = json.dumps(
-        list(entries),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    ).encode("utf-8")
-    return _closure_digest_owner()["bytes_sha256hex"](encoded)
+    owner = _closure_digest_owner()
+    return owner["bytes_sha256hex"](owner["DIRECT_ASCII_STRICT"].encoded(list(entries)))
 
 
 def _validate_manifest_shape(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -331,7 +325,7 @@ def materialize_snapshot(
                 "entries": entries,
             }
             (temporary / MANIFEST).write_text(
-                json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n",
+                _closure_digest_owner()["DIRECT_ASCII_INDENT2_STRICT"].text(payload) + "\n",
                 encoding="utf-8",
             )
             verify_snapshot(
@@ -474,10 +468,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_tree=args.expected_tree,
                 expected_closure_sha256=args.expected_closure_sha256,
             )
+        line = _closure_digest_owner()["DIRECT_ASCII_SPACED_STRICT"].text(payload)
     except (OSError, SnapshotError) as exc:
         print(f"runtime-snapshot: ERROR: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(payload, sort_keys=True, allow_nan=False))
+    print(line)
     return 0
 
 

@@ -15,6 +15,8 @@ import json
 import os
 from typing import Any, Mapping
 
+from prismaquant.digests import DIRECT_ASCII_LAX
+
 try:  # package mode (`python -m tools.measure_vllm_full_kl`)
     from .serve_fingerprint import NCCL_FABRIC_ENV
 except ImportError:  # script mode (`python /repo/tools/measure_vllm_full_kl.py`)
@@ -280,8 +282,7 @@ def headless_peer_argv(
         if name in _PEER_JSON_SPELLING:
             if not isinstance(value, dict):
                 raise ValueError(f"{name} must be a JSON object (dict), got {value!r}")
-            argv.extend([_PEER_JSON_SPELLING[name],
-                         json.dumps(value, separators=(",", ":"), sort_keys=True)])
+            argv.extend([_PEER_JSON_SPELLING[name], DIRECT_ASCII_LAX.text(value)])
             continue
         flag = _PEER_FLAG_SPELLING.get(name)
         if flag is None:
