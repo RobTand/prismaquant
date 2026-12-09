@@ -109,7 +109,7 @@ def edit(doc, path, new):
 
 
 def mutations(doc, rng, limit):
-    """Single-leaf edits that pass or fail the reader at every depth."""
+    """``(path, new)`` single-leaf edits that pass or fail the reader at every depth."""
     every = [p for p in paths(doc) if p]
     for path in rng.sample(every, min(limit, len(every))):
         old, parent = doc, doc
@@ -117,7 +117,7 @@ def mutations(doc, rng, limit):
             parent, old = old, old[key]
         for new in (None, True, False, -1, 0, 1, old + 1 if type(old) is int else 2, "", " x", "x", 1.5, [], {}, ["x"], "0:9:9",
                     *([object] if isinstance(parent, dict) else [])):
-            yield edit(doc, path, new)
+            yield path, new
 
 
 def fixtures():
@@ -182,9 +182,10 @@ def test_every_fixture_reads_and_consumes_identically(parity, name):
 def test_single_leaf_mutations_agree_with_the_oracle(parity, name, part):
     # Each fixture's edits in four consecutive nodes, which the round-robin Bazel shards divide evenly.
     rng = random.Random(f"5648:{name}")
-    edits = enumerate(mutations(fixtures()[name], rng, 40 if name.startswith("rank") else 150))
-    for number, edited in itertools.islice(edits, part, None, 4):
-        parity(name, edited, "consume" if number % 3 else "read")
+    doc = fixtures()[name]
+    edits = enumerate(mutations(doc, rng, 40 if name.startswith("rank") else 150))
+    for number, (path, new) in itertools.islice(edits, part, None, 4):
+        parity(name, edit(doc, path, new), "consume" if number % 3 else "read")
     parity.settle()
 
 
