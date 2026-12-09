@@ -4755,6 +4755,48 @@ def test_legacy_case_named_balanced_selection(tmp_path, put, monkeypatch):
     assert ordinary == (output/"balanced_selection/frontier.json").read_bytes()
 
 
+def test_per_case_solve_jobs_join_to_the_serial_summary(tmp_path, put, monkeypatch):
+    """One CPU solve job per case, joined in the declared order, writes the serial solve's bytes (#5819)."""
+    from prismaquant import pact_campaign
+    from tests.pact_v2_fixtures import historical_frontier_inputs
+
+    monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+    inputs = historical_frontier_inputs(tmp_path)
+    pins = {key: file_pin(inputs[key].path) for key in ("schedule", "receipt")}
+    case = dict(objective="decode_ms", caps=dict(wire=1, latency_ms=0.3, placement=None, resident=None),
+                workload=dict(unit="step", denominator=1, phases=[[1, 1]]))
+    solve = pins | dict(scope=put("scope.json", inputs["expected_scope"]), limits={}, goal="frontier",
+                        cases={"ordinary": case, "second": case})
+    put("jobspec.json", dict(stage="solve", work_dir=str(tmp_path / "work"), measurement=solve))
+    published = tmp_path / "jobs"
+    campaign_main(["jobs", str(tmp_path / "jobspec.json"), str(published)])
+    rows = campaign_json((published / "jobs.json").read_bytes())
+    assert [(row["name"], row["gpus"]) for row in rows] == [("solve-ordinary", 0), ("solve-second", 0)]
+    for row in reversed(rows):  # the case jobs may finish in any order
+        campaign_main(row["argv"][3:])
+    campaign_main(["solve", str(published / "solve.json"), str(tmp_path / "serial")])
+    campaign_main(["join-solve", str(published / "join-solve.json"), str(tmp_path / "joined")])
+
+    def tree(root):
+        return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    assert tree(tmp_path / "joined") == tree(tmp_path / "serial")
+    join = campaign_json((published / "join-solve.json").read_bytes())
+    roots = join["case_results"]
+    for index, (damaged, message) in enumerate((
+        (dict(join, case_results=dict(reversed(roots.items()))), "in the declared order"),
+        (dict(join, case_results={"ordinary": roots["ordinary"]}), "one case result per declared case"),
+        (dict(join, case_results={"ordinary": str(tmp_path / "serial"), "second": roots["second"]}),
+         "belongs to another solve"),
+    )):
+        with pytest.raises(ValueError, match=message):
+            pact_campaign.join_solve(damaged, published, tmp_path / f"join-{index}")
+    frontier = Path(roots["second"]) / "second" / "frontier.json"
+    frontier.write_bytes(frontier.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        pact_campaign.join_solve(join, published, tmp_path / "join-tampered")
+
+
 @pytest.mark.parametrize("stage,section", [("solve", None), ("jobs", "measurement"), ("replay", "solve"), ("solved", "inputs")])
 def test_campaign_decimal_policy_slot(stage, section):
     from prismaquant.pact_campaign_io import campaign_solve_json
