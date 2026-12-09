@@ -9616,6 +9616,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_platform_tiers",
+        ":prismaquant/rust_engines",
         ":prismaquant/tessera_serving_runtime_pin",
     ],
 )
