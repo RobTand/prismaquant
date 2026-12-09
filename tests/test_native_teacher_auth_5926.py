@@ -272,6 +272,24 @@ def test_native_teacher_binds_replica_binding_with_recording_owner(tmp_path, mon
     assert isinstance(model.model.layers[0].ple.ple_embedding.ngram_embedding, RowEmbedding)
 
 
+def test_cuda_campaign_teacher_reads_row_shards_on_the_shared_io_pool(tmp_path, monkeypatch):
+    """Routes, Hessians and Stage 1 share this teacher: none of them reads its row shards one after the other."""
+    from prismaquant.io_engine import ENGINE
+    from prismaquant.row_embedding import RowEmbedding
+
+    env = _qwen4_campaign(tmp_path, monkeypatch, with_replica=False)
+    monkeypatch.setattr(ENGINE, "width", max(2, ENGINE.width))
+    real_load = streaming_model.load_resident_source_model
+    model, _, _ = native_teacher(env.plan, env.spec, env.base, tmp_path / "out", device="cuda",
+                                 resource_check=env.guard.check,
+                                 load=lambda path, **load: real_load(path, **load | dict(device=torch.device("cpu"))))
+    table = model.model.layers[0].ple.ple_embedding.ngram_embedding
+    assert isinstance(table, RowEmbedding) and table.forward.keywords == {"submit_read": ENGINE.submit}
+    ids = torch.tensor([[0, 5, 2]])
+    assert torch.equal(table(ids), env.ple_weight[ids])
+    table.close()
+
+
 @pytest.mark.parametrize("stage", ["clean", "after-digest", "before-weight-map"])
 def test_unindexed_campaign_refuses_newly_visible_index_and_extra_shard(tmp_path, monkeypatch, stage):
     env = _single_shard_campaign(tmp_path, monkeypatch)

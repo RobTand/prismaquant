@@ -107,10 +107,13 @@ def run_layer_major(model, fit, dense, stacks, traces, place, waves=1, attest=No
             return projection_taps(dense_at, [(m, g, partial(_stage1_route_at, traces[at], s)) for m, g, at in stacks_at],
                                    observe)
         for wave in range(waves):
-            windows = []
-            for window in sweep.windows(layer, tap, expected=dense_at.keys(), propagate=wave == 0):
+            windows, wave_taps = [], {}
+            for window in sweep.windows(layer, tap, expected=dense_at.keys(), propagate=wave == waves - 1):
                 windows.append(window)
-                taps.update(((len(windows) - 1, n), (x, g)) for n, x, _, g in window)
+                wave_taps.update(((len(windows) - 1, n), (x, g)) for n, x, _, g in window)
+            # Each wave reads the same output cotangents: only the last wave writes over them.
+            assert all(torch.equal(g, taps[key][1]) for key, (_, g) in wave_taps.items() if key in taps)
+            taps.update(wave_taps)
             scores, counts = measure_b2(fit, dense_at, {(n, FP8): w * 0.875 for n, w in weights.items()},
                                         dict.fromkeys(weights, (FP8,)), {}, PROBES,
                                         _trace_unrouted({at: s for at, s in stacks.items() if at == layer}, traces),
@@ -282,8 +285,9 @@ def test_layer_major_refuses_state_carried_across_layers():
         layer_call(Model(), torch.tensor([1, 2]), 1)
 
 
-def test_plane_writes_and_reads_overlap_the_neighbouring_sequence():
-    """A write of sequence 0 finishes after sequence 1 starts; a read of sequence 1 starts before sequence 0."""
+@pytest.mark.parametrize("batch", [1, 2])
+def test_plane_writes_and_reads_overlap_the_neighbouring_group(batch):
+    """Every write of group 0 finishes after group 1 starts; a read of group 1 starts before group 0."""
     from collections import Counter
     from threading import Event
 
@@ -293,12 +297,12 @@ def test_plane_writes_and_reads_overlap_the_neighbouring_sequence():
 
     class Boundary(dict):
         def __setitem__(self, key, value):
-            if key == (3, 0):  # layer 0 output of sequence 0
+            if key[0] == 3 and key[1] < batch:  # layer 0 outputs of group 0: none of them holds the layer's thread
                 observed.append(("write of 0 waited for 1", second.wait(60)))
             super().__setitem__(key, value)
 
         def __getitem__(self, key):
-            if key == (3, 1):
+            if key == (3, batch):
                 ahead.set()
             return super().__getitem__(key)
 
@@ -311,8 +315,9 @@ def test_plane_writes_and_reads_overlap_the_neighbouring_sequence():
 
     for i in (0, 1):
         layers[i].mlp.register_forward_pre_hook(partial(count, i))
-    LayerMajor(model, fit, 0, PROBES, SEED, lambda name, *_: Boundary() if name == "boundary" else {}).forward()
-    assert observed == [("write of 0 waited for 1", True), ("read of 1 ran ahead of 0", True)]
+    LayerMajor(model, fit, 0, PROBES, SEED, lambda name, *_: Boundary() if name == "boundary" else {},
+               batch=batch).forward()
+    assert observed == [("write of 0 waited for 1", True)] * batch + [("read of 1 ran ahead of 0", True)]
 
 
 def test_reverse_sweep_reads_ahead_and_writes_behind():
@@ -324,17 +329,17 @@ def test_reverse_sweep_reads_ahead_and_writes_behind():
     model, fit = tiny("qwen3_moe")
     layers = _get_layer_list(model)[1]
     last = len(layers) - 1
-    below, above = last % 2, (last + 1) % 2
     second, ahead, observed, calls = Event(), Event(), [], Counter()
 
     class Cotangent(dict):
         def __setitem__(self, key, value):
-            if key == (below, 0):
+            calls[key] += 1
+            if key == (0, 0) and calls[key] == 2:  # the head wrote this slot first; the layer writes over it
                 observed.append(("write of 0 waited for 1", second.wait(60)))
             super().__setitem__(key, value)
 
         def __getitem__(self, key):
-            if key == (above, 1):
+            if key == (0, 1):
                 ahead.set()
             return super().__getitem__(key)
 
@@ -556,6 +561,63 @@ def test_boundary_perturbation_moves_every_bf16_value():
 
     with pytest.raises(ValueError, match="value that an earlier layer computes"):
         verify_boundary(Model(), torch.tensor([1, 2]))
+
+
+def test_one_cotangent_slot_per_sequence_and_the_propagating_pass_is_the_last():
+    from contextlib import nullcontext
+
+    model, fit = tiny("qwen3_moe")
+    placed = {}
+    sweep = LayerMajor(model, fit, 0, PROBES, SEED, lambda name, shape, dtype, keys: placed.setdefault(name, keys) and {})
+    assert placed["cotangent"] == [(0, s) for s in range(len(fit))]
+    sweep.forward()
+
+    def run(layer, propagate):
+        for _ in sweep.windows(layer, lambda s, observe: nullcontext(), propagate=propagate):
+            pass
+    refusal = pytest.raises(RuntimeError, match=f"not of layer {sweep.count}")
+    with refusal:
+        run(sweep.count - 1, False)  # the head did not write its input cotangents yet
+    layers = sweep.reverse()
+    run(next(layers), True)
+    layer = next(layers)
+    run(layer, False)  # an earlier wave reads the layer's output cotangents and leaves them
+    run(layer, True)
+    with refusal:
+        run(layer, False)
+    layer = next(layers)
+    torn = sweep.windows(layer, lambda s, observe: nullcontext(), propagate=True)
+    next(torn)
+    torn.close()  # a propagating pass that stops after one group leaves a plane that no layer can read
+    for reader in (layer, layer - 1):
+        with pytest.raises(RuntimeError, match="input cotangents of layer None"):
+            run(reader, False)
+
+
+def test_a_written_group_is_free_when_its_write_ends():
+    """The write-behind record keeps the keys of a group, not its tensors: 1 GB of cotangents for each Qwen4 group."""
+    import gc
+    from threading import Event
+    from time import monotonic
+    from weakref import ref
+    from prismaquant.layer_major import _Overlap
+
+    written = Event()
+
+    class Plane(dict):
+        def __setitem__(self, key, tensor):
+            super().__setitem__(key, tensor.clone())
+            written.set()
+
+    io, plane, tensor = _Overlap(torch.device("cpu")), Plane(), torch.ones(4)
+    held = ref(tensor)
+    io.put(plane, {(0, 0): tensor})
+    del tensor
+    assert written.wait(60)
+    limit = monotonic() + 60  # the pool thread drops its work item just after the write returns
+    while held() is not None and monotonic() < limit:
+        gc.collect()
+    assert held() is None and torch.equal(io.get(plane, (0, 0)), torch.ones(4))
 
 
 def test_a_yielded_window_is_free_before_the_next_forward():

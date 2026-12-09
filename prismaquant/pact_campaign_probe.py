@@ -345,11 +345,17 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
                 attn_implementation="eager").eval().requires_grad_(False)
         # The expert backend is a campaign property: routes, Hessians and Stage 1 run the same forward.
         from . import grouped_experts
+        from .io_engine import ENGINE
         from .pact_campaign_io import campaign_experts
+        from .row_embedding import RowEmbedding
         if campaign_experts(plan)[0] == grouped_experts.IMPLEMENTATION:
             grouped_experts.use(model)
+        if target.type == "cuda" and ENGINE.width > 1:
+            # A row lookup reads its shards at the same time on the shared I/O pool; the rows do not change.
+            for table in model.modules():
+                if isinstance(table, RowEmbedding):
+                    table.forward = partial(table.forward, submit_read=ENGINE.submit)
         if shared:
-            from .row_embedding import RowEmbedding
             table, = [m for name, m in model.named_modules() if name.endswith(profile.file_backed_embedding)]
             require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
                     and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
@@ -722,13 +728,13 @@ def _stage1(spec, base, output, device, lifetime):
                 layer_spaces = {key: item._replace(decode=item.decode + pending, score=item.score + pending)
                                 for key, item in spaces.items() if layer_of[key[0]] == layer}
                 waves = stage1_waves(layer_spaces, guard) if layer_spaces else [[]]
-                counts_at, propagate = None, True
+                counts_at = None
                 while waves:
                     if layer_spaces and not reserve_stage1_wave(guard.reservation_probe(), waves[0], layer_spaces):
                         waves = stage1_waves({key: layer_spaces[key] for wave in waves for key in wave}, guard)
                     wave = waves.pop(0)
-                    windows = sweep.windows(layer, taps, expected=dense_at.keys(), propagate=propagate)
-                    propagate = False
+                    # The input cotangents replace the output cotangents that each wave reads; no layer reads the first's.
+                    windows = sweep.windows(layer, taps, expected=dense_at.keys(), propagate=not waves and layer > first)
                     if not wave:
                         for _ in windows:
                             pass
