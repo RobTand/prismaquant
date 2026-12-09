@@ -10105,8 +10105,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/aura_checkpoint_journal",
-        ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/joint_aura_transition_base",
     ],
@@ -11132,8 +11130,6 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/aura_checkpoint_journal",
-        ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/dev_mode",
         ":prismaquant/digests",
         ":prismaquant/joint_aura_transition_base",
@@ -14443,7 +14439,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/aura_checkpoint_journal",
         ":prismaquant/aura_provenance",
+        ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
     ],
 )

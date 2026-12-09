@@ -37,7 +37,11 @@ The campaign-specific bindings remain unchanged.
 ## What remains shared
 
 `prismaquant/joint_aura_transition_base.py` owns the identical refusal, bound-file,
-byte-identity, checkout-identity, and committed-package helpers. Its
+byte-identity, checkout-identity, committed-package, source-reconstruction,
+receipt write, issued-capability, and (for the run and retained-budget
+transitions) receipt-read, prepared-record and unit-provenance helpers
+(PQ #3061). Each caller passes its own rewrite table, new-file set, contract,
+receipt fields and capability type at call time. Its
 `actual_execution(source_proof, repo_root)` helper takes the caller's proof and
 repository root; the run and retained-budget transitions use that helper.
 The older checkpoint-resume transition keeps its different execution check.

@@ -436,10 +436,6 @@
    "prismaquant/stage_a_chain_resume.py",
    "prismaquant/stage_a_retirement.py"
   ],
-  "_read_receipt": [
-   "prismaquant/joint_aura_retained_budget_transition.py",
-   "prismaquant/joint_aura_run_transition.py"
-  ],
   "_reject_duplicate_members": [
    "prismaquant/container_runtime_identity.py",
    "tools/prismaquant_runtime_snapshot.py"
@@ -647,8 +643,7 @@
   "require_verified_transition": [
    "prismaquant/joint_aura_retained_budget_transition.py",
    "prismaquant/joint_aura_run_transition.py",
-   "prismaquant/joint_aura_source_transition.py",
-   "prismaquant/joint_aura_transitions.py"
+   "prismaquant/joint_aura_source_transition.py"
   ],
   "roster_sha256": [
    "prismaquant/joint_replay_frontier.py",
