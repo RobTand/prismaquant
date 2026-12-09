@@ -200,7 +200,8 @@ class _WrapperConfig:
 
 
 def test_wrapper_config_vocabulary_comes_from_its_text_config(monkeypatch, tmp_path):
-    tool, _, argv, model, inputs = _main_fixture(monkeypatch, tmp_path, priced=True)
+    # Capture runs with an empty menu; pricing is covered by the exact-draw resume test.
+    tool, _, argv, model, inputs = _main_fixture(monkeypatch, tmp_path)
     model.config = _WrapperConfig(32)
     ids, *_, options = _saved_draw(tmp_path)
     _forbid_sampler(monkeypatch)
