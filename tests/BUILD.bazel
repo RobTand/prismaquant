@@ -17173,6 +17173,7 @@ pq_py_library(
         "test_tensor_digest_owner_recipes_2638.py",
     ],
     data = [
+        "//:docs/audits/digest_closure_audit_2544.json",
         "//:prismaquant/allocator.py",
         "//:prismaquant/io_engine.py",
         "//:prismaquant/joint_forward_resume.py",
@@ -27220,6 +27221,7 @@ pq_py_library(
         "test_duplication_baseline.py",
     ],
     data = [
+        "//:docs/audits/digest_closure_audit_2544.json",
         "//:prismaquant/contract_checks.py",
         "//:prismaquant/digests.py",
         "//:prismaquant/joint_prewarm_phases.py",
