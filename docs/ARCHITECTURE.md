@@ -19733,7 +19733,7 @@ through allocation's population member map and inherits each packed owner's
 serving context for its source members before the existing whole-stack geometry
 and wire checks. The serialized allocation remains packed. Contradictory source
 assignments or contexts, missing source ownership, wires or scales still refuse.
-Gates: `tests/test_tessera_merge_sampling.py`,
+Gates: `tests/test_tessera_campaign_merge_declared_coverage.py`,
 `tests/test_tessera_packed_export_scope.py`.
 
 Re-stamped (2026-09-06, `codex/campaign-review-20260906`) for **campaign
