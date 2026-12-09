@@ -897,18 +897,22 @@ def test_routed_projection_anchors_bind_and_replay(tmp_path, family):
     assert len(replay_pareto_v2(doc, raw, bytes_sha256hex(raw), point_id=None, **inputs)) == 1
 
 
-@pytest.mark.parametrize(("family", "contract", "rungs"), [
-    (BF, "bf16_unquantized", (3072, 3584)), (FP8, FP8_T2, (768, 1088)),
-    (FP4, NVFP4_T2, (896, 1024)), (FP4, "e2m1_group16_ue4m3_static", (640, 832)),
+@pytest.mark.parametrize(("family", "contract", "rungs", "decoder"), [
+    (BF, "bf16_unquantized", (3072, 3584), None),
+    *((FP8, FP8_T2, (768, 1088), decoder) for decoder in (
+        "native_fused_window_dense", "native_fused_window_dense_t2",
+        "native_fused_window_dense_e4m3mma", "native_fused_window_dense_e4m3mma_t2")),
+    (FP4, NVFP4_T2, (896, 1024), None), (FP4, "e2m1_group16_ue4m3_static", (640, 832), None),
 ])
-def test_dense_bracket_residency_matches_exporter(family, contract, rungs):
+def test_dense_bracket_residency_matches_exporter(family, contract, rungs, decoder):
     from types import SimpleNamespace
     from tessera.metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
     from tessera.serving_parts import dense_resident_bytes_resident_mode
     from prismaquant.pact_v2_mixed_domain import _dense_window_bytes
 
     rows = (544, 96)
-    op = SimpleNamespace(family=family, activation_contract=contract, structure="dense", role_rows=rows, columns=256)
+    op = SimpleNamespace(family=family, activation_contract=contract, structure="dense", role_rows=rows, columns=256,
+                         launches={D: ["symbol", decoder]} if decoder else {})
     native = {BF: TESSERA_BF16, FP8: TESSERA_FP8, FP4: TESSERA_NVFP4}[family]
     arity = 2 if family == FP4 else 1
     roles = []
@@ -916,7 +920,23 @@ def test_dense_bracket_residency_matches_exporter(family, contract, rungs):
         rate, extra = divmod(q * arity, 256)
         roles.append(dict(rows=count, cols=256, rates=[rate]*(256-extra)+[rate+1]*extra,
                           window_bits=14, tile_rows=512, arity=arity, half=16))
-    native_library = {BF: "value", FP8: "e4m3mma", FP4: None}[family]
+    # Each FP8 dense decoder prices its own table library: e4m3 holds 2-byte entries, e4m3mma 1-byte (#6024).
+    native_library = ("e4m3mma" if "e4m3mma" in decoder else "e4m3") if family == FP8 else {BF: "value", FP4: None}[family]
     expected = dense_resident_bytes_resident_mode(
         native, sum(rows), 256, native_roles=roles, activation_contract=contract, native_library=native_library)
     assert _dense_window_bytes(op, rungs) == expected
+    if family == FP8:
+        for launches in ({}, {D: ["symbol", "triton_dense"]}, {D: ["symbol", decoder], "prefill": ["symbol", "unknown"]},
+                         {D: ["symbol", "native_fused_window_dense"], "prefill": ["symbol", "native_fused_window_dense_e4m3mma"]},
+                         {D: ["symbol", []]}, [["symbol", decoder]], ["symbol", decoder]):
+            with pytest.raises(ValueError, match="no single known native decoder"):
+                _dense_window_bytes(SimpleNamespace(**{**vars(op), "launches": launches}), rungs)
+        # OperatorScope.parse keeps launches in a read-only MappingProxyType: priced like the dict (#6024).
+        from types import MappingProxyType
+        proxied = SimpleNamespace(**{**vars(op), "launches": MappingProxyType(dict(op.launches))})
+        assert _dense_window_bytes(proxied, rungs) == expected
+        # One-term FP8 on a 513-row role: LANE_FUSED refuses that geometry, so the price refuses too
+        # instead of falling back to the Triton lane's bytes (#6024).
+        odd = SimpleNamespace(**{**vars(op), "activation_contract": "fp8_per_token_dynamic", "role_rows": (513,)})
+        with pytest.raises(ValueError, match="LANE_FUSED"):
+            _dense_window_bytes(odd, rungs[:1])
