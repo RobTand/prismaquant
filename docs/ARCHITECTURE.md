@@ -9448,7 +9448,7 @@ A staged-range reader waits on PrismaBuild's landing record, not a constant
   message and docstring say the landing record bounds every other wait.
 
 The landing wait above followed PrismaBuild's landing record. For immutable inputs,
-`tests/test_native_strict_ownership.py` checks that a missing or changed shard
+`tests/test_native_staged_readers.py` checks that a missing or changed shard
 refuses without a landing wait. `tests/test_stagea_startup_hygiene.py` checks checkpoint conflicts before GPU work.
 
 The Stage A chain reads nothing below its walk, a Stage A row reserves its
@@ -12823,7 +12823,7 @@ for a declared span and `RANGE_UNDECLARED` for an undeclared span. Only a staged
 under one deadline and refused the read at expiry without reading pool bytes.
 An invalid extent, type or size still caused an immediate integrity refusal, as did any other errno including permission.
 The PB regression rewrote the map mid-wait. Immutable inputs now precede the reader.
-`tests/test_native_strict_ownership.py` checks that a missing, truncated or corrupt staged shard
+`tests/test_native_staged_readers.py` checks that a missing, truncated or corrupt staged shard
 exposes no partial tensor, attempts no landing wait and reads zero pool bytes.
 
 Re-stamped (2026-09-21, `muse/stager904-reconciled-20260921`) for
@@ -19470,7 +19470,7 @@ separate producer owns native preparation/execution. PQ consumes exact
 panel/runtime/route/tensor and resource-trace identities while retaining
 unknown fixed/full-model resources. Operator observations alone cannot become
 a measured-runtime table, and no pin, format default or serving gate changes.
-Gates: `tests/test_native_operator_panel.py`, `tests/test_native_dense_tp_freeze.py`.
+Gates: `tests/test_native_operator_panel.py`.
 The TP2 freezer accepts Tessera #639's explicit execution schema, while keeping
 the original wire whole and panel identities rank-local; joint and execution
 freezers use the same input-bound validation described in the current provenance
@@ -19561,7 +19561,7 @@ carrying a table generated in `vllm/vllm-openai@sha256:61fc8a89…`, vLLM
 until the scope holds.
 
 Gates: `tests/test_activation_quantizer_attestation.py`,
-`tests/test_native_qdq_exact_gate.py`,
+`tests/test_native_operator_panel.py`,
 `tests/test_native_panel_execution_scope.py`.
 
 That boundary has now been exercised on a receipt a producer actually wrote on
@@ -35165,7 +35165,7 @@ payload passes `routed_boundary_inputs` (including `_calibration_and_capture`)
 before publication. Only a complete 42-entry pass publishes `receipt.json`.
 No runtime world equality, served-route-family, fixed-resource observation,
 shape-only refusal, placement claim, or emitter exit-code gate changes.
-Gates: `tests/test_native_prefix_intake.py`, `tests/test_glm_routing_capture.py`.
+Gates: `tests/test_native_moe_panel.py`, `tests/test_glm_routing_capture.py`.
 The real GLM pass and its GPU/profile evidence remain separate acceptance.
 
 The acquisition adapter transports leased source spans, wire bytes and PWC renders

@@ -8,6 +8,9 @@ from prismaquant import priced_cell
 from prismaquant import allocator_candidates as ac
 from prismaquant.model_profiles import DefaultProfile
 from test_joint_aura_assignment_diagnostics import _row, _rebuild
+import json
+from prismaquant.digests import DIRECT_UTF8_STRICT
+from prismaquant.joint_aura_rows import paired_squared_probe_summary
 
 LOW = "FP8_E4M3"
 HIGH = "FP8_E5M2"
@@ -455,7 +458,6 @@ def test_real_cli_refuses_dominant_packed_layer_trade_before_selection(tmp_path,
     assert row["experts"]["1"] == {
         "members": sorted(n for n in names if ".experts.1." in n),
         "mean_difference": 0, "paired_standard_error": 0, "fraction_of_layer_change": 0}
-    from test_paired_rate_trade_retention import _find_full_arrays
     assert list(_find_full_arrays(printed)) == []
 
 
@@ -473,7 +475,6 @@ def _assert_complete_cli_trade(actual, costs, selected, baseline, z):
 
 def _assert_cli_summary(summary, full):
     from prismaquant.digests import DIRECT_UTF8_STRICT
-    from test_paired_rate_trade_retention import _find_full_arrays
     assert list(_find_full_arrays(summary)) == []
     assert summary["full_trade_sha256"] == DIRECT_UTF8_STRICT.sha256(full)
     assert summary["assignment_a_sha256"] == full["assignment_a"]["assignment_identity_sha256"]
@@ -848,3 +849,123 @@ def test_real_cli_baseline_only_run_still_runs_census_loo_guard(tmp_path, monkey
     assert len(guard_calls) == 1
     assert guard_calls[0]["preserve_runtime_frontier"] is True
     assert reduce_calls[0]["preserve_runtime_frontier"] is True
+
+
+# --- Moved from tests/test_paired_rate_trade_retention.py (#6031). ---
+# Bounded paired-trade diagnostic retention (#2286).
+#
+# Menu, applicability and stdout records keep bounded summaries of priced
+# paired-rate trades; only the emitted assignment carries the complete paired
+# arrays and per-expert breakdown. These tests read stored records, never
+# source text: they fail on the pre-fix retention (every menu option storing
+# its full trade) and preserve the priced math and refusal verdicts.
+
+_FULL_ARRAY_KEYS = (
+    "difference_per_probe",
+    "group_differences",
+    "assignment_a",
+    "assignment_b",
+    "probe_ids",
+)
+
+
+def _price_menu(group, *, dominant, ucb_z):
+    from prismaquant.allocator_solver import Candidate
+
+    costs = {}
+    for expert in (0, 1):
+        high = 1 if dominant and expert == 1 else 3
+        for role in ("gate", "up", "down"):
+            name = f"model.layers.5.mlp.experts.{expert}.{role}_proj"
+            costs[name] = {LOW: _row(name, [1, 1], fmt=LOW), HIGH: _row(name, [high, high], fmt=HIGH)}
+    baseline = dict.fromkeys(costs, HIGH)
+    stats = {group: {"_packed_group_members": sorted(costs)}}
+    candidates = {group: [Candidate(LOW, 1, 10, 3.0), Candidate(HIGH, 2, 20, 15.0)]}
+    report = {}
+    repriced = ac.reprice_paired_candidates(stats, costs, candidates, baseline,
+                                            profile=DefaultProfile(), ucb_z=ucb_z, report=report)
+    return costs, baseline, report, repriced
+
+
+def _find_full_arrays(node, path=""):
+    """Yield paths where a stored record still carries a full diagnostic."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in _FULL_ARRAY_KEYS:
+                yield f"{path}.{key}" if path else key
+            yield from _find_full_arrays(value, f"{path}.{key}" if path else key)
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from _find_full_arrays(value, f"{path}[{i}]")
+
+
+def test_menu_report_stores_summaries_not_full_trades():
+    group = "actual-layer::__packed__"
+    costs, baseline, report, repriced = _price_menu(group, dominant=False, ucb_z=1)
+    assert [c.fmt for c in repriced[group]] == [LOW, HIGH]
+    leaked = [leak for option in report[group].values()
+              for leak in _find_full_arrays(option)]
+    assert leaked == [], f"menu report retains full diagnostics: {leaked[:5]}"
+    # The priced math survives the bound: summaries match a fresh full price.
+    for fmt in (LOW, HIGH):
+        full = ac.price_paired_rate_trade(
+            costs, dict.fromkeys(sorted(costs), fmt), baseline,
+            profile=DefaultProfile(), ucb_z=1)
+        summary = report[group][fmt]
+        for key in ("mean_difference", "paired_standard_error", "hedged_difference",
+                    "candidate_point_cost", "predicted_dloss", "ucb_z", "refused",
+                    "probe_identity_sha256"):
+            assert summary[key] == full[key]
+        assert summary["full_trade_sha256"] == DIRECT_UTF8_STRICT.sha256(full)
+        assert summary["n_probes"] == len(full["probe_ids"])
+        assert summary["refused"] is False
+    # The record stays JSON-serializable for the applicability payload.
+    json.dumps(report)
+
+
+def test_menu_summary_preserves_refusal_and_dominance_diagnostics():
+    group = "actual-layer::__packed__"
+    _, _, report, repriced = _price_menu(group, dominant=True, ucb_z=0)
+    assert [c.fmt for c in repriced[group]] == [HIGH]
+    refused = report[group][LOW]
+    assert refused["refused"] is True
+    layer = refused["routed_layers"]["model.layers.5.mlp.experts"]
+    assert layer["refused"] is True
+    assert layer["refusal_reason"] == "expert_dominance"
+    assert layer["experts"]["0"]["fraction_of_layer_change"] == 1.0
+    assert layer["experts"]["0"]["mean_difference"] == -12
+    assert report[group][HIGH]["refused"] is False
+    leaked = [leak for option in report[group].values()
+              for leak in _find_full_arrays(option)]
+    assert leaked == []
+
+
+# --- Moved from tests/test_paired_squared_probe_summary.py (#6031). ---
+# CPU scalar controls for covariance; no source or model-price admission.
+
+def test_pair_retains_covariance_that_independent_standard_errors_lose():
+    result = paired_squared_probe_summary([25., 16., 25., 16.], [9., 0., 9., 0.])
+    assert result == dict(mean_difference=8., paired_standard_error=0.,
+                          difference_per_probe=[8.] * 4)
+    assert not any('identity' in key or 'currency' in key for key in result)
+
+
+@pytest.mark.parametrize('a,b', [([], []), ([1.], [1.]), ([1., 2.], [1.]),
+    ([1., 2.], [1., 2., 3.]), ([float('nan'), 2.], [1., 2.]),
+    ([float('inf'), 2.], [1., 2.]), ([-1., 2.], [1., 2.]),
+    ([True, 2.], [1., 2.]), ([1e308, 0.], [0., 0.])])
+def test_raw_pair_refuses_missing_nonfinite_or_invalid_samples(a, b):
+    with pytest.raises(ValueError):
+        paired_squared_probe_summary(a, b)
+
+
+@pytest.mark.parametrize('a,b', [([1., 4., 9., 16.], [0., 1., 4., 9.]),
+    ([1e-200, 1e-100, 1., 1e100], [0., 1e-100, .5, 1e100]),
+    ([.1, .2, .3, .4], [.3, .2, .1, .05])])
+def test_extracted_owner_keeps_original_operation_order_exact(a, b):
+    values = [.5 * (left - right) for left, right in zip(a, b)]
+    mean = sum(values) / len(values)
+    variance = sum((value - mean)**2 for value in values) / (len(values) - 1)
+    old = dict(mean_difference=mean, paired_standard_error=math.sqrt(variance / len(values)),
+               difference_per_probe=values)
+    assert paired_squared_probe_summary(a, b) == old
