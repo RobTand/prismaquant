@@ -1615,20 +1615,15 @@ def _unit_state(value):
 
 
 def test_comparison_tool_on_a_synthetic_pair(tmp_path):
-    import subprocess
-    import sys
+    from tools.compare_joint_layer_gate import main
 
     rows = {"model.layers.13.proj": _unit_state(0.5),
             "model.layers.13.mlp.gate_proj": _unit_state(0.25)}
     left = _journal(tmp_path / "left", dict(rows), {"side": "single"})
     right = _journal(tmp_path / "right", dict(rows), {"side": "quantum"})
-    tool = Path(__file__).resolve().parents[1] / "tools" / "compare_joint_layer_gate.py"
     verdict_path = tmp_path / "verdict.json"
-    code = subprocess.run(
-        [sys.executable, '-s', '-B', str(tool), "--single-run", str(left),
-         "--quantum", str(right), "--layers", "13", "--json", str(verdict_path)],
-        capture_output=True, text=True, check=False).returncode
-    assert code == 0
+    assert main(["--single-run", str(left), "--quantum", str(right),
+                 "--layers", "13", "--json", str(verdict_path)]) == 0
     verdict = json.loads(verdict_path.read_text())
     assert verdict["all_match"] is True
     assert verdict["layers"][0]["verdict"] == "match"
@@ -1636,11 +1631,7 @@ def test_comparison_tool_on_a_synthetic_pair(tmp_path):
     tampered = dict(rows)
     tampered["model.layers.13.proj"] = _unit_state(0.75)
     wrong = _journal(tmp_path / "wrong", tampered, {"side": "quantum"})
-    code = subprocess.run(
-        [sys.executable, '-s', '-B', str(tool), "--single-run", str(left),
-         "--quantum", str(wrong), "--layers", "13"],
-        capture_output=True, text=True, check=False).returncode
-    assert code == 1
+    assert main(["--single-run", str(left), "--quantum", str(wrong), "--layers", "13"]) == 1
 
 
 def test_quantum_requires_dev_mode(identity_files, monkeypatch):
