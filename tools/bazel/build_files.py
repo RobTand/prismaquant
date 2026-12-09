@@ -1367,7 +1367,7 @@ class Evidence:
             # Exact loader paths only: a loader's argument is bound module-wide,
             # so its patterns would make every sibling an edge.
             exact, _ = self.referenced({loader for loader in facts.loaders if not wildcard(loader)})
-            modules |= {file for file in exact if is_module(file) and not is_test_side(file)}
+            modules |= {file for file in exact if is_module(file) and not is_test_side(file)} | self.handwritten_needs(exact)
             data = self.production_reads(path, facts.references, facts.siblings)
             if DYNAMIC_IMPORT_NOT_FOLLOWED in self.uncertain.get(path, ()):
                 # A module that imports a name it computes may take it from the
@@ -1380,6 +1380,25 @@ class Evidence:
                                                    serving_profile_loaders=syntax['serving_profile_loaders'])
         modules.discard(path)
         return modules, data
+
+    def handwritten_needs(self, loaded):
+        """Modules that handwritten tools/bazel files, loaded by path, import or load in turn (#5669):
+        build_files.py loads tools/ci/gate_select.py, which graph_impact_imports then needs too."""
+        found, seen = set(), set()
+        pending = [file for file in loaded if file.startswith(HANDWRITTEN) and file.endswith('.py')]
+        while pending:
+            path = pending.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            tree = ast.parse((self.root / path).read_bytes())
+            imports, loaders, _ = loader_evidence(tree, path, self.gate_paths, tool_walk=True)
+            for name in statement_imports(tree, path) | imports:
+                found |= self.imported(name)
+            exact, _ = self.referenced({loader for loader in loaders if not wildcard(loader)})
+            found |= {file for file in exact if is_module(file) and not is_test_side(file)}
+            pending.extend(file for file in exact if file.startswith(HANDWRITTEN) and file.endswith('.py'))
+        return found
 
     def named_paths(self, path):
         """Repository .py paths a test writes inside a longer string, such as

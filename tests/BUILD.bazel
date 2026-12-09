@@ -15721,6 +15721,12 @@ pq_py_test(
     path = "tests/test_graph_impact_imports_library.py",
     library = ":test_graph_impact_imports_library_lib",
     deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:prismaquant/tessera_runtime_contract",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/resolve_tessera_dev_pin",
+        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
