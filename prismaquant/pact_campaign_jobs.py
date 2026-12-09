@@ -250,12 +250,15 @@ def jobs(spec, base, output, published):
         # One CPU job per case, each solving the spec narrowed to that case; join-solve then writes the
         # summary in the declared case order (#5819).
         require(isinstance(pinned.get("cases"), dict) and pinned["cases"], "specify solve cases")
+        # Case specs and case results live in separate directories, so no two case labels collide
+        # even when work_dir is this jobs directory (``alpha`` against ``alpha.json``).
+        results = root / "solve-results"
         names = [campaign_label(name) for name in pinned["cases"]]
         write(output, "join-solve.json", codec.encoded(
-            {"solve": job, "case_results": {name: str(root / f"solve-{name}") for name in names}}))
+            {"solve": job, "case_results": {name: str(results / f"solve-{name}") for name in names}}))
         write(output, "jobs.json", codec.encoded([
-            job_row(f"solve-{name}", write(output, f"solve-{name}.json", codec.encoded(pinned | {"cases": {name: case}})),
-                    gpus=0) for name, case in pinned["cases"].items()]))
+            job_row(f"solve-{name}", write(output, f"solve-specs/{name}.json", codec.encoded(pinned | {"cases": {name: case}})),
+                    results=results, gpus=0) for name, case in pinned["cases"].items()]))
         return
     require(capture or serving or stage in PACT_PRODUCER_STAGES, f"unknown measurement stage {stage}")
     from .flux_jobs import _source_identity

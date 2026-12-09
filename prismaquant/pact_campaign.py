@@ -137,6 +137,14 @@ def _case_files(name, result):
     return files
 
 
+def _require_frontier_points(name, frontier, points):
+    """The summary lists exactly the points its frontier holds, so no point's files are left behind."""
+    rows = frontier.get("points") if isinstance(frontier, dict) else None
+    ids = [row.get("point_id") for row in rows] if isinstance(rows, list) and all(isinstance(row, dict) for row in rows) else None
+    require(ids is not None and len(ids) == len(set(ids)) == len(points) and set(ids) == points.keys(),
+            f"{name}: case result points differ from its frontier")
+
+
 def join_solve(spec, base, output):
     """Write the Stage 3 summary from one ``solve`` job per case, in the declared case order (#5819).
 
@@ -165,7 +173,10 @@ def join_solve(spec, base, output):
                     f"{name}: case result belongs to another solve")
             result = summary["cases"][name]
             for path, ref in _case_files(name, result).items():
-                require(write(output, path, _read_under(root_fd, path)) == ref, f"{name}: {path} differs from its pin")
+                raw = _read_under(root_fd, path)
+                require(write(output, path, raw) == ref, f"{name}: {path} differs from its pin")
+                if path == f"{name}/frontier.json":
+                    _require_frontier_points(name, campaign_json(raw), result["points"])
         finally:
             os.close(root_fd)
         results[name] = result
