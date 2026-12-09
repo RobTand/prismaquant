@@ -48,6 +48,7 @@ from collections import Counter
 import pytest
 
 from tests.boundary_gate import assert_equal, code_strings, escape, python_files
+from prismaquant import tessera_campaign_table as table
 
 CORE = (
     "allocator*", "aura_cost", "cost_*", "prepriced_cost", "pipeline",
@@ -185,3 +186,24 @@ def test_private_lane_imports_equal_the_frozen_allowlist(scan):
     assert_equal(Counter(private), "tessera_private.txt",
                  "a helper other modules need is not private to the lane: give "
                  "it a public name in a neutral module")
+
+
+# --- moved from test_tessera_campaign_layout_names.py ---------------------------------------
+# The campaign table's stage and checkpoint layout names have one owner.
+#
+# ``tessera_campaign_table`` names the stage its journals carry and the files a
+# campaign row publishes. A package module that spells one of them again can be
+# left behind by a rename and silently read or reseal a different layout.
+
+OWNER = "prismaquant/tessera_campaign_table.py"
+#: ``COST_NAME`` (``cost.pkl``) is also the pipeline's cost table, so only the
+#: names no other artifact shares are held here.
+NAMES = {table.STAGE, table.MANIFEST_NAME, table.PARTS_NAME}
+
+
+def test_only_the_campaign_table_spells_its_layout_names():
+    found = sorted(
+        f"{rel}: {text!r}"
+        for rel, source in python_files("prismaquant") if rel != OWNER
+        for _node, text in code_strings(ast.parse(source)) if text in NAMES)
+    assert found == [], "import the name from tessera_campaign_table"
