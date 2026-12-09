@@ -180,12 +180,11 @@ def test_window_replays_raw_full_config_trace(tmp_path, contract, damage):
     before = card.read_bytes()
     result = ingest.ingest_receipts(card, window=window)
     assert card.read_bytes() == before
+    assert "route.trace" not in result["prepared_slots"]
     if damage is None:
-        assert result["prepared_slots"] == ["route.trace"]
-        assert not result["input_problems"]
-        assert not any(p.startswith("route.trace:") for p in result["problems"])
+        # A U4 window names its traces but not the weights its serve loaded (#5826).
+        assert any("no engine-load checkpoint identity" in p for p in result["input_problems"]), result
     else:
-        assert "route.trace" not in result["prepared_slots"]
         assert result["problems"]
 
 

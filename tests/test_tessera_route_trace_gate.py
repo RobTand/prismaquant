@@ -269,9 +269,20 @@ def _trace_files(tmp_path, traces=None):
     return paths
 
 
-def _fill(path, model_dir, paths, *extra):
+def _fill(path, model_dir, paths, *extra, serve_pids=None, identity=None):
+    """Fill against a serve manifest that lists the traces' own pids and the artifact's identity.
+
+    ``serve_pids`` and ``identity`` replace either; ``identity={}`` writes a manifest without one.
+    """
+    if serve_pids is None:
+        serve_pids = [json.loads(pathlib.Path(p).read_text())["pid"] for p in paths if pathlib.Path(p).exists()]
+    manifest = pathlib.Path(model_dir).parent / "serve-manifest.json"
+    manifest.write_text(json.dumps({
+        "schema": shipcard.SERVE_MANIFEST_SCHEMA, "processes": [{"pid": pid} for pid in serve_pids],
+        **({"checkpoint_identity": _artifact_identity(model_dir) if identity is None else identity}
+           if identity != {} else {})}))
     args = ["fill-route-trace", str(path), "--model-dir", str(model_dir),
-            "--expected-ranks", "2", "--platform", "sm_121"]
+            "--expected-ranks", "2", "--platform", "sm_121", "--serve-manifest", str(manifest)]
     for trace in paths:
         args += ["--trace", trace]
     return shipcard_cli(args + list(extra))
@@ -874,3 +885,80 @@ def test_trace_requires_platform_evidence_for_activation_v1(monkeypatch):
     quant["quant_method"] = "tessera"
     with pytest.raises(gate.TesseraRouteTraceError, match="quant_method differs"):
         compare(published)
+
+
+# ---------------------------------------------------------------------------
+# #5826: route.trace carries the engine-load checkpoint identity of its serve
+# ---------------------------------------------------------------------------
+_IDENTITY = ("model_sha", "weight_content_sha256", "tessera_serving_manifest_sha256")
+
+
+def _producer_record(model_dir, path, identity):
+    """An agreeing route.trace record as fill writes it, carrying ``identity`` as its identity fields."""
+    from prismaquant.shipcard_slots import make_record
+
+    executes, formats = gate.load_trace_contract()
+    config_json = (model_dir / "config.json").read_text(encoding="utf-8")
+    traces = _fixture_traces()
+    verdict = gate.compare_route_traces(
+        traces, expected_ranks=2, config=json.loads(config_json), platform="sm_121",
+        executes_by_platform=executes, formats=formats)
+    assert verdict["status"] == gate.AGREE
+    return make_record(
+        slot="route.trace", tool="test", passed=True, model_sha=shipcard.load_shipcard(path)["model_sha"],
+        metrics={"n_ranks": 2}, detail=verdict["detail"],
+        extra={**identity, "route_traces": [{"rank": label, "trace": trace} for label, trace in traces],
+               "expected_ranks": 2, "platform": "sm_121", "config_json": config_json, "trace_verdict": verdict})
+
+
+def _artifact_identity(model_dir):
+    from prismaquant.checkpoint_identity import checkpoint_identity_from_snapshot
+
+    return checkpoint_identity_from_snapshot(shipcard.snapshot_checkpoint_identity(model_dir))
+
+
+def test_a_trace_record_bound_to_the_artifact_verifies(tmp_path, contract):
+    model_dir, path = _artifact(tmp_path)
+    shipcard.fill_slot(path, "route.trace", _producer_record(model_dir, path, _artifact_identity(model_dir)))
+    assert _trace_problems(path, model_dir) == []
+
+
+def test_a_trace_record_without_an_engine_load_identity_is_refused(tmp_path, contract):
+    model_dir, path = _artifact(tmp_path)
+    shipcard.fill_slot(path, "route.trace", _producer_record(model_dir, path, {}))
+    problems = _trace_problems(path, model_dir)
+    assert any("no engine-load checkpoint identity" in p for p in problems), problems
+
+
+def test_a_trace_record_bound_to_other_weights_is_refused(tmp_path, contract):
+    model_dir, path = _artifact(tmp_path)
+    other = {**_artifact_identity(model_dir), "weight_content_sha256": "f" * 64}
+    shipcard.fill_slot(path, "route.trace", _producer_record(model_dir, path, other))
+    problems = _trace_problems(path, model_dir)
+    assert any("differs from the artifact in weight_content_sha256" in p for p in problems), problems
+
+
+def test_fill_takes_the_identity_from_the_serve_manifest(tmp_path, contract):
+    model_dir, path = _artifact(tmp_path)
+    assert _fill(path, model_dir, _trace_files(tmp_path, _fixture_traces())) == 0
+    record = shipcard.load_shipcard(path)["slots"]["route.trace"]
+    assert {key: record.get(key) for key in _IDENTITY if key in record} == _artifact_identity(model_dir)
+    assert _trace_problems(path, model_dir) == []
+
+
+@pytest.mark.parametrize("manifest", ["no-identity", "other-weights"])
+def test_fill_refuses_a_serve_manifest_not_bound_to_the_artifact(tmp_path, contract, capsys, manifest):
+    model_dir, path = _artifact(tmp_path)
+    identity = {} if manifest == "no-identity" else {
+        **_artifact_identity(model_dir), "weight_content_sha256": "f" * 64}
+    assert _fill(path, model_dir, _trace_files(tmp_path, _fixture_traces()), identity=identity) == 2
+    reason = "missing checkpoint_identity" if manifest == "no-identity" else "identity differs from the artifact"
+    assert reason in capsys.readouterr().err
+    assert shipcard.load_shipcard(path)["slots"]["route.trace"] is None
+
+
+def test_fill_refuses_a_trace_from_another_serve_process(tmp_path, contract, capsys):
+    model_dir, path = _artifact(tmp_path)
+    assert _fill(path, model_dir, _trace_files(tmp_path, _fixture_traces()), serve_pids=[1]) == 1
+    assert "is not a process of the verified serve" in capsys.readouterr().err
+    assert shipcard.load_shipcard(path)["slots"]["route.trace"] is None

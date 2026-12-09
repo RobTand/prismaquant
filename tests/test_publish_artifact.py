@@ -972,6 +972,7 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
         make_route_census_record,
         make_route_trace_record,
     )
+    from tests.scoped_census_fixtures import SERVE_PID, checkpoint_identity
 
     monkeypatch.setattr(
         receipt,
@@ -1157,7 +1158,7 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
         substitute_decoders=receipt.substitute_decoders_from_contract_answer(TESSERA_DEV_PIN_ANSWER),
     )
     trace = {
-        "schema": "tessera.route_trace/1", "identity_version": 1,
+        "schema": "tessera.route_trace/1", "identity_version": 1, "pid": SERVE_PID,
         "rank": 0, "world_size": 1, "rank_source": "torch.distributed",
         "rank_conflict": None, "platform": "sm_121",
         "entries": [{
@@ -1170,7 +1171,7 @@ def test_frozen_large_tessera_manifest_sidecar_and_gguf_verify_via_held_fds(
     }
     card["slots"][ROUTE_TRACE_SLOT] = make_route_trace_record(
         make_record=make_record,
-        tool="test", model_sha=card["model_sha"],
+        tool="test", checkpoint_identity=checkpoint_identity(model_dir), serve_pids=[SERVE_PID],
         traces=[("rank0", trace)], expected_ranks=1,
         config_json=(model_dir / "config.json").read_text(),
         build=card.get("build"), platform="sm_121",

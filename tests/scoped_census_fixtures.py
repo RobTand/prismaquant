@@ -152,6 +152,10 @@ def fixture(tmp_path, monkeypatch, *, structure="routed_moe", image=IMAGE, owner
     return census, binding, build, model_dir, units
 
 
+#: The pid of the fixture serve process that writes route traces.
+SERVE_PID = 4242
+
+
 def checkpoint_identity(model_dir):
     from prismaquant.checkpoint_identity import checkpoint_identity_from_snapshot
 
@@ -253,7 +257,7 @@ def _fill_scoped_card_slots(path, data, owners, observed, *, route_census=None):
     thresholds = {name: getattr(slots, f"DEFAULT_{name.upper()}") for name in (
         "max_ppl", "max_mean_nll", "max_p99_nll", "min_gen_len", "min_mtp_accept_p0",
         "max_boundary_defects", "boundary_temperature", "boundary_max_tokens", "boundary_reps")}
-    trace = {"schema": "tessera.route_trace/1", "identity_version": 1, "rank": 0, "world_size": 1,
+    trace = {"schema": "tessera.route_trace/1", "identity_version": 1, "rank": 0, "world_size": 1, "pid": SERVE_PID,
              "rank_source": "torch.distributed", "rank_conflict": None, "platform": "sm_121",
              "entries": [{**observed, "shape": "M1:N128:K128", "launches": len(owners),
                           "modules": len(owners), "module_names": sorted(owners), "unnamed_modules": 0,
@@ -269,7 +273,8 @@ def _fill_scoped_card_slots(path, data, owners, observed, *, route_census=None):
             "model_sha_source": str(root), "thresholds": thresholds}),
         "route.census": make(data) if route_census is None else route_census,
         "route.trace": tessera_shipcard.make_route_trace_record(
-            make_record=slots.make_record, tool="fixture", model_sha=sha, traces=[("rank0", trace)], expected_ranks=1,
+            make_record=slots.make_record, tool="fixture", checkpoint_identity=checkpoint_identity(root),
+            serve_pids=[SERVE_PID], traces=[("rank0", trace)], expected_ranks=1,
             config_json=binding["config_json"], build=build),
         "uniform_control": slots.make_uniform_control_record(
             tool="fixture", model_sha=sha, control_arm=control, gold_metric_key="kl_mean",

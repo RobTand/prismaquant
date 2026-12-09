@@ -561,10 +561,11 @@ def _fill_trace(path, model_dir):
     the latched platform) and not the pre-#509 histogram-only document.
     """
     from prismaquant.tessera_shipcard import ROUTE_TRACE_SLOT, make_route_trace_record
+    from tests.scoped_census_fixtures import SERVE_PID, checkpoint_identity
 
     target = "model.layers.0.mlp.down_proj"
     trace = {
-        "schema": "tessera.route_trace/1", "identity_version": 1,
+        "schema": "tessera.route_trace/1", "identity_version": 1, "pid": SERVE_PID,
         "rank": 0, "world_size": 1, "rank_source": "torch.distributed",
         "rank_conflict": None, "platform": "sm_121",
         "entries": [{
@@ -575,7 +576,7 @@ def _fill_trace(path, model_dir):
             "unnamed_modules": 0, "dispatches_without_prefix": 0}]}
     record = make_route_trace_record(
         make_record=make_record,
-        tool="test", model_sha=compute_model_sha(model_dir),
+        tool="test", checkpoint_identity=checkpoint_identity(model_dir), serve_pids=[SERVE_PID],
         traces=[("rank0", trace)], expected_ranks=1,
         config_json=(model_dir / "config.json").read_bytes().decode("utf-8"),
         build=load_shipcard(path).get("build"), platform="sm_121")
