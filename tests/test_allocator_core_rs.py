@@ -25,8 +25,23 @@ import pytest
 from prismaquant import allocator_core_rs as rs, rust_engines
 from prismaquant.allocator_solver import Candidate, _dp_options, solve_allocation
 
-CONFIGURED = bool(os.environ.get(rs.LIB_ENV))
+
+def _configured():
+    """True when an engine resolves: from its variables, this checkout's build or the fleet build."""
+    try:
+        return bool(rust_engines.locate_engine("pq-allocator-core-rs"))
+    except rust_engines.RustEnvError:
+        return False
+
+
+CONFIGURED = _configured()
 GOOD_PIN = "0" * 64
+_RUST_ENGINE = rs.allocator_core_engine
+
+
+def _use(monkeypatch, engine):
+    """Select the Python reference (``python``) or the configured Rust engine."""
+    monkeypatch.setattr(rs, "allocator_core_engine", (lambda: None) if engine == "python" else _RUST_ENGINE)
 
 
 @pytest.fixture
@@ -45,9 +60,10 @@ def _refusal(match):
 
 
 @pytest.mark.parametrize("env, match", [
-    ({rs.ENGINE_ENV: "fast"}, "auto, python or rust"),
+    ({rs.ENGINE_ENV: "fast"}, "must be rust, not 'fast'"),
+    ({rs.ENGINE_ENV: "auto"}, "must be rust, not 'auto'"),
+    ({rs.ENGINE_ENV: "python"}, "must be rust, not 'python'"),
     ({}, "no pq-allocator-core-rs engine: set PQ_ALLOCATOR_CORE_RS_LIB"),
-    ({rs.ENGINE_ENV: "auto"}, "no pq-allocator-core-rs engine"),
     ({rs.ENGINE_ENV: "rust"}, "no pq-allocator-core-rs engine"),
     ({rs.SHA_ENV: GOOD_PIN}, "set without"),
     ({rs.LIB_ENV: "/x.so"}, "SHA-256"),
@@ -82,19 +98,10 @@ def test_symlink_fifo_directory_and_wrong_bytes_are_refused(clean_env, tmp_path)
 
 
 @pytest.mark.parametrize("path", ["/a/../x.so", "//x.so", "/x.so ", " /x.so", "/a//x.so", "/a/./x.so"])
-def test_python_engine_refuses_a_path_that_is_not_normalized(clean_env, path):
-    clean_env.setenv(rs.ENGINE_ENV, "python")
+def test_a_path_that_is_not_normalized_is_refused(clean_env, path):
     clean_env.setenv(rs.SHA_ENV, GOOD_PIN)
     clean_env.setenv(rs.LIB_ENV, path)
     _refusal("normalized absolute path")
-
-
-def test_python_engine_checks_the_config_but_never_loads_the_library(clean_env):
-    clean_env.setenv(rs.ENGINE_ENV, "python")
-    clean_env.setenv(rs.LIB_ENV, "/nonexistent/libpq.so")
-    _refusal("SHA-256")
-    clean_env.setenv(rs.SHA_ENV, GOOD_PIN)
-    assert rs.allocator_core_engine() is None
 
 
 class _Stub:
@@ -123,7 +130,7 @@ def test_internal_errors_and_invalid_replies_raise(monkeypatch, code, value):
 
 
 def test_answers_and_declines_are_taken_as_given(clean_env):
-    clean_env.setenv(rs.ENGINE_ENV, "python")  # the reference answers until a stub stands in for the kernel
+    _use(clean_env, "python")  # the reference answers until a stub stands in for the kernel
     want = solve_allocation(*_toy(), 6.0)
     clean_env.setattr(rs, "allocator_core_engine", lambda: _Stub(2))
     before = dict(rs.declines)
@@ -136,7 +143,7 @@ def test_answers_and_declines_are_taken_as_given(clean_env):
 
 
 def test_float_subclasses_decline_and_numpy_traps_reach_the_kernel(clean_env):
-    clean_env.setenv(rs.ENGINE_ENV, "python")  # the reference answers until a stub stands in for the kernel
+    _use(clean_env, "python")  # the reference answers until a stub stands in for the kernel
     class Loss(float):  # its own arithmetic: the gain it yields is a Loss, not a float
         def __rsub__(self, other):
             return Loss(float(other) - float(self))
@@ -164,8 +171,8 @@ def _overflow_case():
 @pytest.mark.parametrize("over", ["raise", "warn", "ignore"])
 def test_numpy_overflow_reporting_matches_the_reference(monkeypatch, over):
     outcomes, before, case = [], rs.calls["dp"], _overflow_case()
-    for engine in ("auto", "python"):
-        monkeypatch.setenv(rs.ENGINE_ENV, engine)
+    for engine in ("rust", "python"):
+        _use(monkeypatch, engine)
         with np.errstate(over=over), pytest.warns(RuntimeWarning) if over == "warn" else contextlib.nullcontext():
             outcomes.append(_outcome(solve_allocation, *case))
     assert _same(*outcomes)
@@ -244,7 +251,7 @@ def test_a_numpy_scalar_operand_warns_once(clean_env):
 
 
 def test_a_rate_type_that_compares_equal_to_float_declines(clean_env):
-    clean_env.setenv(rs.ENGINE_ENV, "python")  # the reference answers until a stub stands in for the kernel
+    _use(clean_env, "python")  # the reference answers until a stub stands in for the kernel
     class Lying(type):
         __hash__ = type.__hash__
 
@@ -409,10 +416,10 @@ def test_engine_parity_differential(monkeypatch):
         before = rs.calls["dp"]
         got = _outcome(solve_allocation, stats, candidates, target, precision)
         answered += rs.calls["dp"] - before
-        monkeypatch.setenv(rs.ENGINE_ENV, "python")
+        _use(monkeypatch, "python")
         want = _outcome(solve_allocation, stats, candidates, target, precision)
         in_domain += _dp_in_domain(stats, candidates, target, precision)
-        monkeypatch.delenv(rs.ENGINE_ENV)
+        _use(monkeypatch, "rust")
         assert _same(got, want), (stats, candidates, target, precision)
         cases += 1
     print("allocator-core-rs differential", {"cases": cases, "answered": answered, "in_domain": in_domain})

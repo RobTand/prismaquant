@@ -895,13 +895,15 @@ def test_a4_scale_keys_and_weight_spans_match_the_pinned_serving_writer(tmp_path
     solve = encode.viterbi_window
     windows = {}
 
-    def reuse_window(targets, vectors, window_bits, rate, *, weights=None, **options):
+    def reuse_window(targets, vectors, window_bits, rate, *, weights=None, nonfinite, **options):
         inputs = tuple(tensor_identity(t)["sha256"] if t is not None else None
                        for t in (targets, vectors, weights))
         key = (window_bits, rate, inputs, tuple(sorted(options.items())))
         if key not in windows:
-            windows[key] = solve(targets, vectors, window_bits, rate, weights=weights, **options)
-        states, error = windows[key]
+            flag = nonfinite.new_zeros(())
+            windows[key] = (*solve(targets, vectors, window_bits, rate, weights=weights, nonfinite=flag, **options), flag)
+        states, error, flag = windows[key]
+        nonfinite.logical_or_(flag)
         return states.clone(), error
 
     monkeypatch.setattr(encode, "viterbi_window", reuse_window)

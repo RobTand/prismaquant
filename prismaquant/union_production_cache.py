@@ -86,6 +86,7 @@ from .digests import (
     DIRECT_ASCII_SPACED_LAX,
     DIRECT_UTF8_INDENT2_STRICT,
     file_sha256hex,
+    is_sha256hex,
 )
 
 
@@ -122,7 +123,6 @@ MTP_RENDER_METADATA_SCHEMA = (
 
 _HEX_32_TO_64 = re.compile(r"[0-9a-f]{32,64}")
 _FULL_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
-_SHA256 = re.compile(r"[0-9a-f]{64}")
 _SHARD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 _REQUIRED_SHARED_METADATA_KEYS = (
@@ -155,7 +155,7 @@ _file_sha256 = file_sha256hex
 
 def _require_sha256(value: object, *, where: str) -> str:
     digest = str(value or "").strip().lower()
-    if _SHA256.fullmatch(digest) is None:
+    if not is_sha256hex(digest):
         raise ValueError(f"{where} must be a lowercase SHA-256 digest")
     return digest
 

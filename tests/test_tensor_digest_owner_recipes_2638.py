@@ -30,7 +30,8 @@ TOKEN_SCOPE = "hashlib:prismaquant/tessera_hessian.py::token_ids_sha256"
 # buffer digest consolidation. Retained byte-contract goldens stay fixed.
 # #3457 drops three same-name helper entries of its deleted modules.
 # #5467 consolidates _optional_str into contract_checks.py; primitive_digest_sites unchanged.
-TOKEN_ONLY_BASELINE_SHA256 = "67ca585c114ded8bf1ee8502b08b2f42bcd860d88fb33f16c0fc9433dee8b9a2"
+# #3061 (#6076) drops _integer and two _reject_duplicate_members owners; primitive_digest_sites unchanged.
+TOKEN_ONLY_BASELINE_SHA256 = "32f1da0e07de6cd23985bdf119f813b93dd050acf5bfe465ea8497f5a849662a"
 # Supplied main 6d8288ad had 277 primitive scopes. The migration removed
 # retired PB tooling in 8c336f2e3, 728a6e8fd, a4cf01ccc, adaf3d9f6,
 # 989eaa5fc and cb07374d5. 3ffa08ae7 consolidated SealedBuffer.seal;

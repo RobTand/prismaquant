@@ -307,11 +307,6 @@
    "prismaquant/tessera_hessian.py",
    "prismaquant/tessera_route_trace_gate.py"
   ],
-  "_integer": [
-   "prismaquant/artifact_collection_legacy.py",
-   "prismaquant/joint_retained_window_plan.py",
-   "prismaquant/measured_runtime_prices.py"
-  ],
   "_io_counters": [
    "prismaquant/joint_cost_quantum.py",
    "prismaquant/joint_cost_stage_a.py",
@@ -443,8 +438,6 @@
   ],
   "_reject_duplicate_members": [
    "prismaquant/container_runtime_identity.py",
-   "prismaquant/dsv4_campaign_completion.py",
-   "prismaquant/tessera_serving_runtime_pin.py",
    "tools/prismaquant_runtime_snapshot.py"
   ],
   "_require": [

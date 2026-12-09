@@ -171,6 +171,11 @@ def _validated_attestation(
         return None, None, manifest, (
             f"{label} {status_problem}"
         )
+    if manifest.get("residency_readable") is not True:
+        return None, None, manifest, (
+            f"{label} serve_manifest residency_readable is not true; the server's "
+            "resident extensions were not observed"
+        )
     if root_performance is not None and root_performance != recorded_performance:
         return None, None, manifest, (
             f"{label} top-level performance_stack_fingerprint differs from "

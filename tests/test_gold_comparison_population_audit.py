@@ -16,7 +16,7 @@ def _manifest(**identity):
         image="vllm-node:latest", gpu_name="NVIDIA GB10", driver_version="595.42",
         enforce_eager=True, quantization="compressed-tensors",
         package_versions={"vllm": "0.21.0", "torch": "2.11.0"},
-        resident_extensions=["prismaquant/kernels/nvfp4_fused.so"],
+        resident_extensions=["prismaquant/kernels/nvfp4_fused.so"], residency_readable=True,
         launch_flags=["vllm", "serve", "<path>", "--enforce-eager"],
         created="2026-07-30T10:00:00", model="/dqruns/a/exported",
         launch_argv=["vllm", "serve", "/dqruns/a/exported", "--enforce-eager"],
