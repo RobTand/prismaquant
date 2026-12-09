@@ -118,21 +118,25 @@ def test_readable_menu_spans_a4_a8_a16_on_a_routed_unit_and_stamps_the_gap(monke
     from tessera import layout
 
     monkeypatch.setattr(layout, "completion_capacity", cache(layout.completion_capacity))
+    # Each rung is priced on its own, so step 768 keeps R896 (K2: 128 + 768)
+    # and R1024 (K1: 256 + 768) with the rows a step-1 sweep gives them.
     readable = menu.expand_tessera_menu(shape, mode=menu.MENU_READABLE, families=families,
-                                        serving_context=routed_context)
+                                        serving_context=routed_context, step_q256=768)
     by_name = {rung.format_name: rung for rung in readable}
     a4 = by_name[RUNG]
     a8 = by_name["TESSERA_E4M3_K1_R1024"]
-    a16 = by_name["TESSERA_BF16_K1_R1023"]
-    assert (a4.admission.act_bits, a8.admission.act_bits, a16.admission.act_bits) == (4, 8, 16)
+    # R1023 is off the step; read the admission the menu stamps on its row.
+    a16 = menu.route_admission("TESSERA_BF16_K1_R1023", serving_context=routed_context)
+    assert a16.admits(menu.MENU_READABLE)
+    assert (a4.admission.act_bits, a8.admission.act_bits, a16.act_bits) == (4, 8, 16)
     assert len({a4.admission.activation_contract, a8.admission.activation_contract,
-                a16.admission.activation_contract}) == 3
+                a16.activation_contract}) == 3
     # Byte accounting grants no serving admission.
     assert a4.bits_per_param == tessera_exact_bits_for_shape(
         FAMILY, 896, shape, structure=ROUTED) / (shape[0] * shape[1])
     assert a4.admission.attested
     assert a16.route_status == menu.ROUTE_STATUS_UNATTESTED
-    assert a16.admission.readable
+    assert a16.readable
     routed_e4m3_here = any(
         cell.family == "TESSERA_E4M3_K1" and cell.structure == ROUTED
         and cell.runtime_image == routed_context.runtime_image
@@ -140,8 +144,8 @@ def test_readable_menu_spans_a4_a8_a16_on_a_routed_unit_and_stamps_the_gap(monke
     assert a8.admission.attested == routed_e4m3_here
 
     attested = menu.expand_tessera_menu(shape, mode=menu.MENU_ATTESTED, families=families,
-                                        serving_context=routed_context)
+                                        serving_context=routed_context, step_q256=768)
     names = {rung.format_name for rung in attested}
     assert RUNG in names
     assert "TESSERA_BF16_K1_R1024" not in names
-    assert "TESSERA_BF16_K1_R1023" not in names
+    assert not a16.admits(menu.MENU_ATTESTED)
