@@ -13489,6 +13489,7 @@ pq_py_library(
     data = [
         "prismaquant/campaign_container_spec.py",
         "prismaquant/digests.py",
+        "prismaquant/rust_bins_manifests.json",
         "prismaquant/tessera_producer_tree.py",
         "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
     ],

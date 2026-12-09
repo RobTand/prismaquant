@@ -1,3 +1,4 @@
+import json
 import os
 import struct
 import subprocess
@@ -7,6 +8,7 @@ from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from functools import cache
+from os.path import commonpath
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -435,6 +437,7 @@ def campaign_checkout(tmp_path, monkeypatch):
     write_source_manifest(pins/pin.producer_commit, pin.producer_commit)
     pin_path = tessera_serving_runtime_pin_path()
     write(checkout/"prismaquant/tessera_runtime", pin_path.name, pin_path.read_bytes())
+    write(checkout/"prismaquant", DEFAULT_MANIFESTS_PATH.name, DEFAULT_MANIFESTS_PATH.read_bytes())
     def git(*args):
         return subprocess.check_output(["git", "-C", str(checkout), *args], text=True).strip()
     git("init", "-q")
@@ -5208,7 +5211,8 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     scales = write(tmp_path / "scales", "input_scales.json", codec.encoded({}))
     catalog["input_scales"] = file_pin(tmp_path / "scales" / scales["path"])
     joined = write(tmp_path / "joined", "catalog.json", codec.encoded(catalog))
-    cuda = request | dict(measurement=request["measurement"] | {"device": "cuda", "catalog": file_pin(tmp_path / "joined" / joined["path"])})
+    cuda = request | dict(measurement=request["measurement"] | {"device": "cuda"},
+                          arms={"sample": {"catalog": file_pin(tmp_path / "joined" / joined["path"])}})  # an arm's own catalog
     jobs(cuda, inputs, tmp_path / "jobs-cuda", tmp_path / "jobs-cuda")  # also runs validate_container and validate_pact_mounts
     row, = campaign_json((tmp_path / "jobs-cuda" / "jobs.json").read_bytes())
     assert (row["placement"], row["tensor_parallel"]) == ("aarch64", 1)
@@ -5585,12 +5589,21 @@ def test_wire_layer_bundle_matches_single_jobs(wire_campaign, campaign_checkout,
     for s, out, launch in planned:
         validate_container(launch)
         validate_pact_mounts(launch, "wire-shard", launch["container"]["mounts"], campaign_checkout[0])
-    rust = next(Path(m["target"]) for m in launch["container"]["mounts"] if "rust-bins" in m["target"])
-    validate_pact_mounts(launch, "wire-shard", launch["container"]["mounts"], campaign_checkout[0], rust_root=rust)
-    for writable in (dict(source=str(rust / "x"), target="/scratch"), dict(source=str(tmp), target=str(rust.parent))):
-        with pytest.raises(RuntimeError, match="Rust engines"):  # nothing may write beneath or over the engines
-            validate_pact_mounts(launch, "wire-shard", [*launch["container"]["mounts"], dict(writable, readonly=False)],
-                                 campaign_checkout[0], rust_root=rust)
+    published = campaign_json(DEFAULT_MANIFESTS_PATH.read_bytes())["architectures"]
+    for arch in ("aarch64", "x86_64"):  # nothing may write beneath or over the engine root of any architecture
+        root = Path(commonpath([str(Path(c["path"]).parent) for c in published[arch]["crates"].values()]))
+        for writable in (dict(source=str(root / "x"), target="/scratch"), dict(source=str(tmp), target=str(root / "x")),
+                         dict(source=str(tmp), target=str(root.parent))):
+            with pytest.raises(RuntimeError, match="Rust engines"):
+                validate_pact_mounts(launch, "wire-shard", [*launch["container"]["mounts"], dict(writable, readonly=False)],
+                                     campaign_checkout[0])
+        for doubled in (dict(source=str(tmp), target="/" + str(root / "x")), dict(source="/" + str(root / "x"), target="/scratch")):
+            with pytest.raises(RuntimeError, match="canonical"):  # Linux reads //mnt as /mnt
+                validate_pact_mounts(launch, "wire-shard", [*launch["container"]["mounts"], dict(doubled, readonly=False)],
+                                     campaign_checkout[0])
+            with pytest.raises(RuntimeError, match="canonical"):
+                validate_container(launch | dict(container=launch["container"] | dict(
+                    mounts=[*launch["container"]["mounts"], dict(doubled, readonly=True)])))
     for s, out, _ in singles:
         wire.wire_shard(s, tmp, (tmp / "serial-jobs" / out.name) if s["block"] not in plan["stacks"] else out, device="cpu")
     observed = {}
@@ -6926,3 +6939,31 @@ def test_solve_case_replays_only_a_document_without_the_python_proof(tmp_path, m
     assert (name, result["frontier"]["sha256"]) == ("case", digest) and replays == ([] if verified else [digest])
     assert (tmp_path / "case" / "p1" / "replay_proposal.json").read_bytes() == digest.encode()
     assert campaign_json((tmp_path / "case" / "p1" / "assignment.json").read_bytes()) == {"q": BF}
+
+
+def test_published_engine_roots_fail_closed(tmp_path):
+    from prismaquant.campaign_container_spec import published_engine_roots
+
+    good = dict(schema="prismaquant.rust_bins_manifests.v1", architectures=dict(
+        aarch64=dict(crates={"a": dict(path="/mnt/shared/rust-bins/aarch64/1/a"), "b": dict(path="/mnt/shared/rust-bins/aarch64/2/b")})))
+    manifest = tmp_path / "prismaquant" / "rust_bins_manifests.json"
+    manifest.parent.mkdir()
+    manifest.write_text(json.dumps(good))
+    assert published_engine_roots(tmp_path) == {Path("/mnt/shared/rust-bins/aarch64")}
+    crates = good["architectures"]["aarch64"]["crates"]
+    refused = [json.dumps(good | dict(schema="other")), json.dumps(good | dict(architectures={})),
+               json.dumps(good)[:-1] + ', "schema": "prismaquant.rust_bins_manifests.v1"}',
+               json.dumps(good | dict(architectures=dict(aarch64=dict(crates={})))),
+               json.dumps(good | dict(architectures=dict(aarch64=dict(crates=crates | {"c": dict(path="/mnt/shared/other/c")}))))]
+    for path in ("//mnt/shared/rust-bins/aarch64/1/a", "mnt/a", "/mnt/shared/rust-bins/../a", " /mnt/a", "/mnt/a\x00", "/"):
+        refused.append(json.dumps(good | dict(architectures=dict(aarch64=dict(crates={"a": dict(path=path)})))))
+    for raw in refused:
+        manifest.write_text(raw)
+        with pytest.raises(RuntimeError):
+            published_engine_roots(tmp_path)
+    manifest.unlink()
+    (tmp_path / "real.json").write_text(json.dumps(good))
+    manifest.symlink_to(tmp_path / "real.json")
+    with pytest.raises(ValueError, match="non-symlink"):
+        published_engine_roots(tmp_path)
+
