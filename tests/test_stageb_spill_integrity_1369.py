@@ -150,23 +150,56 @@ def test_verification_runs_in_engine_reader_not_consumer(tmp_path, monkeypatch):
     import xxhash
 
     with _captured(tmp_path, monkeypatch) as session:
-        consumer = threading.get_ident()
+        consumer = threading.current_thread()
         observed = []
+        observed_lock = threading.Lock()
+        reading = threading.local()
         real_hash = xxhash.xxh3_64_intdigest
+        real_fill = spill.StageBReplaySpill._fill
+
+        def traced_fill(target_session, window, probe, item, view):
+            if target_session is not session:
+                return real_fill(target_session, window, probe, item, view)
+            previous = getattr(reading, "active", False)
+            reading.active = True
+            try:
+                return real_fill(target_session, window, probe, item, view)
+            finally:
+                reading.active = previous
 
         def traced_hash(payload):
-            observed.append(threading.get_ident())
-            return real_hash(payload)
+            checksum = real_hash(payload)
+            if getattr(reading, "active", False):
+                with observed_lock:
+                    observed.append((threading.current_thread(), len(payload), checksum))
+            return checksum
 
+        monkeypatch.setattr(spill.StageBReplaySpill, "_fill", traced_fill)
         monkeypatch.setattr(xxhash, "xxh3_64_intdigest", traced_hash)
         stream = session._open_replay_stream()
         assert stream is not None
+        assert xxhash.xxh3_64_intdigest(b"unrelated checksum") == real_hash(
+            b"unrelated checksum")
         for probe in range(2):
             for chunk in range(len(session._windows[0].plan)):
                 stream.take((0, probe, chunk))
                 stream.release()
-        assert observed, "spill chunks were delivered without verifying their checksums"
-        assert all(thread != consumer for thread in observed)
+        session.close_replay_stream()
+        assert len(observed) == 8, (
+            "spill chunks were delivered without verifying all expected checksums"
+        )
+        assert all(
+            thread is not consumer and thread.name.startswith("pq-io")
+            for thread, _, _ in observed
+        )
+        assert [size for _, size, _ in observed] == [64] * 8
+        window = session._windows[0]
+        expected = [entry.checksum for entry in window.entries["a"]] * 2
+        expected.extend(
+            checksum for probe_checksums in window.g_checksums.values()
+            for checksum in probe_checksums
+        )
+        assert sorted(checksum for _, _, checksum in observed) == sorted(expected)
         telemetry = session.telemetry
         assert telemetry["checksum_algorithm"] == "xxh3_64"
         # Two X slots written once; four G slots across two probes.
@@ -176,6 +209,56 @@ def test_verification_runs_in_engine_reader_not_consumer(tmp_path, monkeypatch):
         assert telemetry["checksums_verified"] == 8
         assert telemetry["checksum_write_cpu_s"] >= 0
         assert telemetry["checksum_read_cpu_s"] >= 0
+
+
+def test_reader_verification_with_reproduced_order(tmp_path, monkeypatch):
+    import xxhash
+    from prismaquant import io_engine
+
+    real_hash = xxhash.xxh3_64_intdigest
+    real_fill = spill.StageBReplaySpill._fill
+    real_take = io_engine.ReadStream.take
+    reader_in_fill = threading.Event()
+    consumer_hashed = threading.Event()
+    gate_lock = threading.Lock()
+    intercepted_reader = False
+    consumer_hashes = []
+
+    def ordered_fill(session, window, probe, item, view):
+        nonlocal intercepted_reader
+        should_pause = False
+        if probe == 0:
+            with gate_lock:
+                if not intercepted_reader:
+                    intercepted_reader = True
+                    should_pause = True
+        if should_pause:
+            reader_in_fill.set()
+            if not consumer_hashed.wait(timeout=10.0):
+                raise RuntimeError("timed out waiting for reproduced consumer hash")
+        return real_fill(session, window, probe, item, view)
+
+    def ordered_take(stream, group):
+        if group == (0, 0, 0):
+            if not reader_in_fill.wait(timeout=10.0):
+                raise RuntimeError("timed out waiting for engine reader in _fill")
+            try:
+                consumer_hashes.append(
+                    xxhash.xxh3_64_intdigest(b"unrelated consumer checksum")
+                )
+            finally:
+                consumer_hashed.set()
+        return real_take(stream, group)
+
+    monkeypatch.setattr(spill.StageBReplaySpill, "_fill", ordered_fill)
+    monkeypatch.setattr(io_engine.ReadStream, "take", ordered_take)
+    try:
+        test_verification_runs_in_engine_reader_not_consumer(tmp_path, monkeypatch)
+    finally:
+        consumer_hashed.set()
+    assert reader_in_fill.is_set()
+    assert consumer_hashed.is_set()
+    assert consumer_hashes == [real_hash(b"unrelated consumer checksum")]
 
 
 @pytest.mark.parametrize("threads", [False, True])
