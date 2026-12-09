@@ -132,24 +132,26 @@ def fixtures():
 @pytest.fixture
 def parity(monkeypatch, tmp_path, request):
     """``same(label, doc, mode, **kwargs)``: engine and oracle must agree. Counts are this test's own."""
-    tally, found = collections.Counter(), []
+    tally, found, asked, decide = collections.Counter(), [], [], bridge.decide
+    monkeypatch.setattr(bridge, "decide", lambda *args, **kw: asked.append(decide(*args, **kw)) or asked[-1])
 
-    def run(doc, engine, mode, kwargs):
+    def run(reference, engine, mode, kwargs):
+        asked.clear()
         for name, value in ((bridge.ENV, ENGINE), (PIN_ENV, PIN)):
             monkeypatch.setenv(name, value) if engine else monkeypatch.delenv(name, raising=False)
         monkeypatch.setattr(bridge, "_rr_engine", _RR_ENGINE if engine else lambda: None)
         call = consumer.consume_full_engine_resource_report if mode == "consume" else consumer.read_full_engine_resource_report
         try:
-            return "ok", call(written(tmp_path, doc), root=tmp_path, **kwargs)
+            return "ok", call(reference, root=tmp_path, **kwargs)
         except RuntimePriceError as refusal:
             return "raise", str(refusal)
 
     def same(label, doc, mode="consume", **kwargs):
-        python, rust = run(doc, False, mode, kwargs), run(doc, True, mode, kwargs)
+        python, rust = run(reference := written(tmp_path, doc), False, mode, kwargs), run(reference, True, mode, kwargs)
         if rust != python:
             found.append((label, mode, kwargs, python, rust))
-        raw = Path(written(tmp_path, doc)["path"]).read_bytes()
-        answered = bridge.decide(mode, raw, kwargs.get("expected_run_identity")) is not None
+        # The engine run already asked the engine about these bytes; ask again only if the reader refused before it.
+        answered = (asked or [decide(mode, Path(reference["path"]).read_bytes(), kwargs.get("expected_run_identity"))])[-1] is not None
         tally[f"{label}/{mode}/{'decided' if answered else 'deferred'}/{python[0]}"] += 1
         return python
 
