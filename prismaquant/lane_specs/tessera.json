@@ -60,9 +60,9 @@
     },
     {
       "id": "route.trace",
-      "runner": "TESSERA_ROUTE_TRACE=<routes-rank<N>.json> on every rank of an eager serve, then python -m prismaquant.shipcard_cli fill-route-trace <shipcard.json> --trace <routes-rank0.json> [--trace <routes-rank1.json> ...] --expected-ranks <world-size>",
+      "runner": "TESSERA_ROUTE_TRACE=<routes-rank<N>.json> on every rank of an eager serve started through prismaquant.serve_checkpoint, write its manifest while it serves (run tools.serve_fingerprint write --out <serve_manifest.json> --source-checkpoint <artifact> --base-url <url> inside the serving container), then python -m prismaquant.shipcard_cli fill-route-trace <shipcard.json> --trace <routes-rank0.json> [--trace <routes-rank1.json> ...] --expected-ranks <world-size> --serve-manifest <serve_manifest.json>",
       "shipcard_slot": "route.trace",
-      "description": "Principle 14's serve-side leg (PrismaQuant #575). Every rank of a serve started with TESSERA_ROUTE_TRACE writes tessera.route_trace/1 counters. Fill and replay compare the served counts for each route family, kind, and activation contract with the counts priced by the artifact. The slot stays open if a rank trace is missing, unreadable, empty, or compiled (M*). RobTand/prismaquant#5826 tracks binding route.trace to the weights loaded by the engine."
+      "description": "Principle 14's serve-side leg (PrismaQuant #575). Every rank of a serve started with TESSERA_ROUTE_TRACE writes tessera.route_trace/1 counters. Fill and replay compare the served counts for each route family, kind, and activation contract with the counts priced by the artifact. The slot stays open if a rank trace is missing, unreadable, empty, or compiled (M*). The record carries the engine-load checkpoint identity the serve manifest read from the live serve, and every rank trace must come from a process of that manifest (#5826)."
     },
     {
       "id": "ship_gate.ppl_p99nll",

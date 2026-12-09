@@ -26092,6 +26092,12 @@ resident, placement and latency caps. Set each unconstrained cap to null.
 For a weighted decode workload, use `workload_ms` with `decode_only: true`
 and `[M, count]` phases. A case can set `max_loss_rel` to select a latency
 proposal within a relative loss tolerance. The report still includes every Pareto point.
+The `jobs` stage for `solve` writes one CPU job per case, each running `solve` on the spec
+narrowed to that case, and a `join-solve.json` spec. After every case job succeeds, run
+`python -m prismaquant.pact_campaign join-solve <jobs>/join-solve.json <out>`. It checks that
+each declared case has exactly one result solved from that narrowed spec, copies the pinned
+case files, and writes `stage3_frontier_summary.json` in the declared case order, byte for
+byte what one serial `solve` of the full spec writes (#5819).
 
 Each fresh `stage3_frontier_summary.json` lists a `pareto_curve` per case.
 `payload_bpp` uses only quantizable parameters. Whole-model disk bytes
@@ -31506,8 +31512,22 @@ that differs from the shard bytes. At the pinned Tessera commit `d4cc54645`,
 `tools/tessera_route_census.py` emits `checkpoint_identity` after the
 checkpoint snapshot check from RobTand/tessera#2440.
 Open the shipcard before the census run so both snapshots include its weight
-content manifest. RobTand/prismaquant#5826 tracks engine-load binding for
-the separate `route.trace` slot.
+content manifest. `route.trace` binds the same identity from the live serve
+(#5826): the traced serve's manifest is written while it serves by
+`tools.serve_fingerprint write --out <serve_manifest.json> --source-checkpoint <artifact>`,
+which reads the engine-load binding live (`verify_live_checkpoint_load`, the
+`ship_gate` check) into its `checkpoint_identity` and stamps
+`checkpoint_identity_source: engine_load_binding` (excluded from the stack
+fingerprint). The fill reads the manifest without following a link, refuses
+duplicate keys, and refuses any manifest without that stamp (the disk-hashed
+`--artifact-dir` and bare `write` paths), without `source: server`, listener and
+`/v1/models` bindings and a `serve_session_id`, or with a malformed process list. `fill-route-trace --serve-manifest` requires that
+identity to equal the open artifact snapshot (it never re-hashes the artifact as
+the identity), requires every rank trace's header `pid` to be a process of that manifest,
+and records `model_sha`, `weight_content_sha256` and
+`tessera_serving_manifest_sha256`; the replay refuses a record whose identity is
+absent or differs from the open artifact snapshot. A U4 window carries no such
+identity, so `release_receipts` refuses to build `route.trace` from it.
 A fill preserves earlier evidence for other cards. The publisher includes
 only the census named by the canonical card and refuses an incomplete census
 stage.

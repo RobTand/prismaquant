@@ -5067,6 +5067,7 @@ pq_py_library(
         ":graph_lane_fixtures",
         ":graph_receipt_fixtures",
         ":publish_license_fixtures",
+        ":scoped_census_fixtures",
         "@pq_pip//huggingface_hub",
         "@pq_pip//pytest",
     ],
@@ -18445,6 +18446,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 4,
     timeout = "moderate",
 )
 
@@ -25688,10 +25690,12 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/activation_operators",
+        "//:prismaquant/checkpoint_identity",
         "//:prismaquant/lane_declarations",
         "//:prismaquant/lane_shipcard",
         "//:prismaquant/shipcard",
         "//:prismaquant/shipcard_cli",
+        "//:prismaquant/shipcard_slots",
         "//:prismaquant/tessera_route_receipt",
         "//:prismaquant/tessera_route_trace_gate",
         "@pq_pip//pytest",
@@ -43968,6 +43972,7 @@ pq_py_library(
         "//:tools/publish_artifact",
         ":graph_lane_fixtures",
         ":graph_receipt_fixtures",
+        ":scoped_census_fixtures",
         "@pq_pip//pytest",
     ],
 )

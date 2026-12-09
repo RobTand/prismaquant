@@ -17,11 +17,12 @@ collecting evidence.
    filenames, duplicate/nonfinite JSON and mismatched identities refuse.
    Do not hand-author passed flags or change a measurement's identity.
 3. Optional `--window`: U4's `prismaquant.pact_u4.arm/1` receipt for that exact
-   artifact. The explicit `route_trace_full_config.source_phase` selects its
-   matching phase verdict and two distinct raw rank paths. Both raw traces
-   are replayed against the artifact's **full** config and installed pinned
-   runtime contract. The carried AGREE flag and body-only diagnostic are
-   never authority. Both rank paths must be absolute, as U4 emits them.
+   artifact. A window that names a full-config route trace is refused for
+   `route.trace`: it names the trace files but not the engine-load checkpoint
+   identity of the serve that wrote them (#5826). Fill `route.trace` with
+   `fill-route-trace --serve-manifest`, with the manifest written by
+   `tools.serve_fingerprint write --out <serve_manifest.json> --source-checkpoint` while a serve started through
+   `prismaquant.serve_checkpoint` runs.
 
 Example worker command, after the coordinator supplies the finished window
 and producer records:
