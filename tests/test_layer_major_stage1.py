@@ -177,6 +177,88 @@ def test_layer_major_keeps_one_decoder_layer_resident():
     assert b2 == full_b2
 
 
+def image_indexer(tokens):
+    """The model's own per-query loop (transformers 5.16.1 has it in ``forward``) behind the method of the campaign
+    image's build, and the inputs that the model gives it for ``tokens`` keys, one of them padded."""
+    model, _ = tiny("qwen4_exp")
+    indexer = model.model.layers[1].self_attn.indexer
+    seen = []
+    indexer.register_forward_hook(lambda _m, args, out: seen.append((args, out)))
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        torch.manual_seed(tokens)
+        ids = torch.randint(3, 64, (2, tokens))
+        model(input_ids=ids, attention_mask=torch.ones_like(ids).index_fill_(1, torch.tensor([0]), 0), use_cache=False)
+    (hidden, (cos, sin), mask, cache), stock = seen[-1]
+
+    class TextQSAIndexer(torch.nn.Module):
+        token_budget, compress_ratio, block_topk = indexer.token_budget, indexer.compress_ratio, indexer.block_topk
+        loops, real = 0, True
+
+        def _select_tokens(self, hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, **kwargs):
+            self.loops += 1
+            if not self.real:
+                return "loop"
+            selected = indexer(hidden_states, (full_cos, full_sin), attention_mask, cache)
+            return selected if selected.dtype == torch.bool else selected == 0
+
+    return model, indexer, TextQSAIndexer, (hidden, None, None, cos, sin), mask, stock == 0
+
+
+@pytest.mark.parametrize("tokens", [3, 4, 5, 9])
+def test_key_selection_without_the_loop_equals_the_models_own_loop(tokens):
+    """Up to the token budget (4 here), the indexer's per-query loop selects the visible mask; past it, the loop runs."""
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    model, indexer, Image, args, mask, stock = image_indexer(tokens)
+    image, past = Image(), tokens > indexer.token_budget
+    select_visible_keys(image)
+    assert stock.any() and not stock.all()
+    selected = image._select_tokens(*args, mask)
+    assert selected.dtype == torch.bool and torch.equal(selected, stock) and image.loops == past
+    # By keyword, and with a keyword that the loop ignores: no caller can move the budget.
+    assert torch.equal(image._select_tokens(*args, attention_mask=mask, budget=1 << 20), stock) and image.loops == 2 * past
+    # A boolean mask with more than one channel: the loop reads channel 0, and the result is not a view of the mask.
+    visible = (mask == 0).expand(-1, 3, -1, -1).contiguous()
+    selected = image._select_tokens(*args, visible)
+    assert torch.equal(selected, stock) and selected.data_ptr() != visible.data_ptr() and image.loops == 3 * past
+    select_visible_keys(model)  # this build has its loop in forward: nothing to replace
+    assert "_select_tokens" not in vars(indexer)
+
+
+def test_key_selection_keeps_the_loop_for_every_call_it_cannot_prove():
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    _, indexer, Image, args, mask, _ = image_indexer(4)
+    first, second = Image(), Image()
+    both = torch.nn.ModuleList([first, second])
+    select_visible_keys(both)
+    replaced = first._select_tokens
+    select_visible_keys(both)  # a second call changes nothing, and each indexer keeps its own loop
+    assert first._select_tokens is replaced is not second._select_tokens
+    first.real = False
+    torch.set_default_dtype(torch.float16)  # the loop joins its key indices through the default float dtype
+    try:
+        assert first._select_tokens(*args, mask) == "loop"
+    finally:
+        torch.set_default_dtype(torch.float32)
+    for other in (None, mask[0, 0], mask[:1], mask[:, :, :-1], mask[:, :0]):  # no mask, 2D, other batch, other queries
+        assert first._select_tokens(*args, other) == "loop"
+    assert (first.loops, second.loops) == (6, 0)
+
+    class OtherTextQSAIndexer(Image):
+        def _select_tokens(self, hidden_states, q, raw_keys, full_cos, full_sin, mask, **kwargs):
+            return "loop"
+
+    refused = [OtherTextQSAIndexer(), Image(), Image(), Image(), Image()]
+    refused[1].block_topk += 1
+    refused[2].compress_ratio = 0
+    refused[3].token_budget = True
+    refused[4]._select_tokens = None
+    for image in refused:
+        select_visible_keys(image)
+    assert not any(callable(getattr(vars(image).get("_select_tokens"), "loop", None)) for image in refused)
+
+
 def test_layer_major_refuses_state_carried_across_layers():
     from prismaquant.layer_major import layer_call
 

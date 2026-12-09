@@ -354,6 +354,8 @@ def native_teacher(plan, spec, base, output, *, device="cuda", source_authentica
             require(isinstance(table, RowEmbedding) and table.weight.untyped_storage().nbytes() == 0
                     and model._prismaquant_ngram_source["content_sha256"] == shared["row_binding"]["content_sha256"],
                     "native teacher did not load the pinned file-backed table")
+        from .model_profiles.qwen4_exp import select_visible_keys
+        select_visible_keys(model)
         return model, profile, source_files
 
 

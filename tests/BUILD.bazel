@@ -30672,6 +30672,7 @@ pq_py_library(
         "//:prismaquant/layer_major",
         "//:prismaquant/layer_streaming",
         "//:prismaquant/model_profiles/__init__",
+        "//:prismaquant/model_profiles/qwen4_exp",
         "//:prismaquant/model_profiles/registry",
         "//:prismaquant/model_runtime",
         "//:prismaquant/pact_campaign_io",
