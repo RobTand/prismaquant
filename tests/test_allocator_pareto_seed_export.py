@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import pickle
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -286,21 +287,24 @@ def test_allocator_selects_fp8_head_with_fixed_nvfp4_mtp(tmp_path, missing):
     cost_path.write_bytes(pickle.dumps({
         "costs": costs, "formats": ["FP8_E4M3", "BF16", "NVFP4"]}))
     layer_config_path = tmp_path / "layer_config.json"
-    result = subprocess.run([
-        sys.executable, "-m", "prismaquant.allocator",
-        "--probe", str(probe_path), "--costs", str(cost_path),
-        "--formats", "FP8_E4M3,BF16", "--mtp-format", "NVFP4",
-        "--target-bits", "9.0", "--pareto-targets", "9.0",
-        "--layer-config", str(layer_config_path), "--pareto-csv", str(tmp_path / "pareto.csv"),
-    ], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
+    from prismaquant import allocator
+
+    def run():
+        allocator.main([
+            "--probe", str(probe_path), "--costs", str(cost_path),
+            "--formats", "FP8_E4M3,BF16", "--mtp-format", "NVFP4",
+            "--target-bits", "9.0", "--pareto-targets", "9.0",
+            "--layer-config", str(layer_config_path), "--pareto-csv", str(tmp_path / "pareto.csv"),
+        ])
 
     if missing:
-        assert result.returncode != 0
-        assert "eligible output head 'lm_head' requires probe and cost rows" in result.stderr
+        with pytest.raises(ValueError, match=re.escape(
+                "eligible output head 'lm_head' requires probe and cost rows")):
+            run()
         assert not layer_config_path.exists()
         return
 
-    assert result.returncode == 0, result.stdout + result.stderr
+    run()
     config = json.loads(layer_config_path.read_text())
     assert config[head]["bits"] == 8
     assert config[mtp]["bits"] == 4
