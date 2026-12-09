@@ -6,6 +6,7 @@ verdict or refusal text; the sweep also counts what Rust decided, since a count 
 """
 import collections
 import copy
+import itertools
 import json
 import os
 import random
@@ -176,11 +177,13 @@ def test_every_fixture_reads_and_consumes_identically(parity, name):
 
 
 @needs_engine
+@pytest.mark.parametrize("part", range(4))  # the top decorator varies fastest
 @pytest.mark.parametrize("name", sorted(fixtures()))
-def test_single_leaf_mutations_agree_with_the_oracle(parity, name):
-    # One node for each fixture, so the Bazel shards divide the work.
+def test_single_leaf_mutations_agree_with_the_oracle(parity, name, part):
+    # Each fixture's edits in four consecutive nodes, which the round-robin Bazel shards divide evenly.
     rng = random.Random(f"5648:{name}")
-    for number, edited in enumerate(mutations(fixtures()[name], rng, 40 if name.startswith("rank") else 150)):
+    edits = enumerate(mutations(fixtures()[name], rng, 40 if name.startswith("rank") else 150))
+    for number, edited in itertools.islice(edits, part, None, 4):
         parity(name, edited, "consume" if number % 3 else "read")
     parity.settle()
 
