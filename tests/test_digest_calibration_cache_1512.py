@@ -31,6 +31,7 @@ from prismaquant.tessera_calibration_cache import (
     merge_load_execution,
     sha256,
 )
+import base64
 
 FIXTURE = Path(__file__).parent / "fixtures" / "digest_calibration_cache_1512.json"
 
@@ -301,3 +302,65 @@ def test_held_hash_uses_short_positional_reads_and_preserves_offset(tmp_path, mo
         assert held.tell() == 37
         assert [at for at, _ in reads] == [*range(0, len(raw), page - 1), len(raw)]
         assert advice == [(fd, at, page, os.POSIX_FADV_DONTNEED) for at in range(0, len(raw), page)]
+
+
+# --- moved from test_digest_export_lane_1599.py ---------------------------------------
+# Golden byte-identity for the tessera_export_lane digest delegations (#1599).
+#
+# `prismaquant/tessera_export_lane.py` delegated seven primitive digest sites to
+# the named ``prismaquant/digests.py`` owners.  Every fixture row was computed
+# from the pre-change spelling verbatim; this file re-derives each expectation
+# from that old spelling *and* asserts the owner reproduces it byte for byte.
+
+EXPORT_LANE_FIXTURE = Path(__file__).parent / "fixtures" / "digest_export_lane_1599.json"
+EXPORT_LANE_DATA = json.loads(EXPORT_LANE_FIXTURE.read_text(encoding="utf-8"))
+assert EXPORT_LANE_DATA["fixture_schema"] == "prismaquant.digest_golden.v1"
+assert EXPORT_LANE_DATA["issue"] == 1599
+EXPORT_LANE_ROWS = tuple(EXPORT_LANE_DATA["rows"])
+
+
+def _old_indent2_bytes(value: object) -> bytes:
+    # Pre-change spelling, verbatim (write_cached_expert_units :1040).
+    return (json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+
+
+def _old_indent2_bytes_assignment(value: object) -> bytes:
+    # Pre-change spelling, verbatim (_write_plan_assignment :2315).
+    return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+
+
+def test_fixture_rows_load_and_cover_every_family():
+    families = {row["family"].split(":")[0] for row in EXPORT_LANE_ROWS}
+    assert families == {
+        "indent2_json_file_bytes", "bytes_sha256hex", "text_sha256hex"}
+    # every delegated family has at least one row
+    assert len([r for r in EXPORT_LANE_ROWS if r["family"].startswith("indent2")]) == 2
+    assert len([r for r in EXPORT_LANE_ROWS if r["family"].startswith("bytes_sha256hex")]) == 3
+
+
+@pytest.mark.parametrize("row_index", range(2))
+def test_indent2_rows_are_byte_identical(row_index):
+    row = [r for r in EXPORT_LANE_ROWS if r["family"].startswith("indent2")][row_index]
+    value = next(iter(row["input"].values())) if row["family"].endswith(
+        "_write_plan_assignment") else row["input"]
+    old = (_old_indent2_bytes if row_index == 0 else _old_indent2_bytes_assignment)(value)
+    assert hashlib.sha256(old).hexdigest() == row["expected_digest_hex"]
+    new = indent2_json_file_bytes(value)
+    assert isinstance(new, bytes)
+    assert new == old
+    assert bytes_sha256hex(new) == row["expected_digest_hex"]
+
+
+@pytest.mark.parametrize("row", [row for row in EXPORT_LANE_ROWS if not row["family"].startswith("indent2")])
+def test_bytes_and_text_rows_are_byte_identical(row):
+    family = row["family"]
+    if family.startswith("bytes_sha256hex"):
+        raw = base64.b64decode(row["input_bytes_b64"])
+        # Pre-change spelling, verbatim: hashlib.sha256(raw).hexdigest()
+        assert hashlib.sha256(raw).hexdigest() == row["expected_hex"]
+        assert bytes_sha256hex(raw) == row["expected_hex"]
+    elif family.startswith("text_sha256hex"):
+        text = row["input_text"]
+        # Pre-change spelling, verbatim: hashlib.sha256(str(x).encode()).hexdigest()
+        assert hashlib.sha256(text.encode()).hexdigest() == row["expected_hex"]
+        assert text_sha256hex(text) == row["expected_hex"]
