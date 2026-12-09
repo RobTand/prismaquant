@@ -17,7 +17,7 @@ from prismaquant.campaign_container_spec import (
     TESSERA_LOAD_BUILT_TARGET,
     verify_built_extensions_bank,
 )
-from prismaquant.pact_campaign_io import captured_trace, pinned_campaign_contract, qualified_image, readonly_files
+from prismaquant.pact_campaign_io import captured_trace, pinned_campaign_contract, readonly_files, require_export_image, require_plan_serving_image
 from prismaquant.pact_campaign_io import require_spark_host, runtime_result, serve_runtime_request, serving_cell_code
 from prismaquant.digests import DIRECT_ASCII_STRICT as codec
 from prismaquant.pact_campaign_io import measured_environment, campaign_label, pin, read_pin, require, source_model_config, write
@@ -192,7 +192,7 @@ def serving_identity(plan, image):
     readonly_files([TESSERA_CONTRACT_TARGET])
     raw = TESSERA_CONTRACT_TARGET.read_bytes()
     contract = pinned_campaign_contract(raw)
-    commit, source = serving_cell_code(qualified_image(plan, image, contract=contract))
+    commit, source = serving_cell_code(require_plan_serving_image(plan, image, contract=contract))
     pin = load_tessera_serving_runtime_pin()
     identity = dict(image_digest=digest, contract_sha256=pin.contract_sha256, tessera_commit=commit or pin.commit)
     if source:
@@ -306,8 +306,8 @@ def _verify_loaded_bank_records(bank_sha256, expected_so, extensions_by_rank):
 def _measure_arm(stage, spec, base, output):
     require_spark_host()
     plan = read_pin(base, spec["plan_inputs"])
-    measured_environment(plan, spec, "serving")
     identity, contract, contract_raw = serving_identity(plan, spec["image"])
+    measured_environment(plan, spec, "serving", upgrade=True, contract=contract)
     from prismaquant.pact_campaign_probe import read_tensors
     import torch
 
@@ -375,6 +375,7 @@ def _measure_arm(stage, spec, base, output):
         readonly_files([manifest_path])
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
+        require_export_image(binding, plan, spec["image"], manifest)
         config = read_pin(checkpoint, dict(path="config.json", sha256=binding["config_sha256"]))
         quantization = config.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),

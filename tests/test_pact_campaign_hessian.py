@@ -1132,7 +1132,7 @@ def test_mtp_jobs_require_mtp_plan_and_emit_container_rows(tmp_path, monkeypatch
     pin_doc = load_tessera_serving_runtime_pin()
     fake_mount = dict(source=str(tmp_path / "tessera"), target="/tessera-producer", readonly=True)
     monkeypatch.setattr(pact_campaign_jobs, "pact_tessera_mount", lambda *a, **k: fake_mount)
-    monkeypatch.setattr(pact_campaign_jobs, "qualified_image", lambda *a, **k: None)
+    monkeypatch.setattr(pact_campaign_jobs, "require_plan_serving_image", lambda *a, **k: None)
     monkeypatch.setattr("prismaquant.flux_jobs._source_identity", lambda r: dict(checkout=str(r), commit="b" * 40, tree="c" * 40))
     monkeypatch.setattr("prismaquant.tessera_serving_runtime_pin.require_exact_tessera_runtime_pin", lambda *a, **k: pin_doc)
     plan_no_mtp = write(tmp_path, "plan_no_mtp.json", codec.encoded(base_plan))

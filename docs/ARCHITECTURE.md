@@ -26000,6 +26000,43 @@ Without a code stamp, they require the installed contract and `TESSERA_GIT` to m
 Stage 2 checks the runtime identity and admits the measured image for the architecture in the pinned plan before it publishes the receipt pin.
 Current pricing, Gold and Stage 5 repeat the plan image check. All declared architecture names must resolve to the same construction census entry.
 The construction census fallback requires one declared kernel build across the matched cells.
+
+**Serving-image upgrade (PQ #6184).** A campaign can change its serving image after Stage 1 and keep its artifacts.
+`export-arm`, Stage 2, `join-stage2`, pricing, Stage 4 and selection accept a serving image that is not the plan image
+only when `require_plan_serving_image` audits it against the pinned contract:
+
+- Only `serving.image` is different. Each other field of the serving lane is the plan's, and the upgraded environment
+  cannot add `built_extensions`. The capture lane is the plan's.
+- `jobs` reads the pinned contract from the provisioned Tessera tree for this audit, and not from the installed Tessera.
+- The new image passes `qualified_image`, without a change to that function's construction census rule.
+- The plan image has admitted cells in the same contract. The admitted cells of the two images have one
+  `(platform, vllm, torch, kernel_build)` value, and the value is the same for the two images. The construction
+  census has that vLLM, and that kernel build when it records one.
+- Each cell of the new image names its `tessera_commit` and `serving_source_sha256`. Stage 2 and Stage 4 compare
+  the code in the container with those fields.
+
+`wire-shard`, `wire-mtp`, Stage 1 and each capture stage keep the exact comparison with the plan.
+A campaign uses one serving image for its later stages. `export_binding.json` records the image of `export-arm`.
+An older binding records none, and the plan image then stands for it. The Tessera manifest of an export with an output
+head records the image in `export_identity.runtime_image`. Stage 2 and Stage 4 require each of these names to be their
+image, and `package` requires each to be the image of the prices. A null image in a binding is refused.
+Prices that name no image used the one qualified image of the Stage 2 digest, and `package` resolves that image
+from the contract that the prices pin.
+`join-stage2` refuses arms with different runtime records. Stage 4 uses the image of the prices, and selection reads it from them.
+`wire-mtp` runs on the plan image only. `export-arm` requires the MTP wire receipt to name the plan image in `inputs.image`,
+and an environment that is its own with the plan's serving image.
+The `measurement` of a `jobs` request cannot set `image`, `environment`, `built_extensions` or `cached_producer_commit`.
+
+**Cached producer (PQ #6184).** An `export-arm` request can declare `cached_producer_commit`, the Tessera commit that
+wrote the cached units, when that commit is not the pinned producer. `jobs` and the launcher check the provisioned tree
+of that commit against its manifest, with the check of the pinned producer tree. A container job mounts it read-only at
+`/tessera-cached-producer`, and a host job reads it in place. `export-arm` requires one `encoder_source_sha256` across
+the cached units. It gives that seal and the tree's `tessera` package to `tessera.export_serving`
+(`--cached-producer-package`, `--cached-producer-source-sha256`). Tessera hashes the package again and refuses a different one.
+The pinned Tessera exports, and the earlier Tessera only verifies its units. No other stage accepts the field.
+The launcher gives its checked commit to the container in `PACT_CACHED_PRODUCER_COMMIT`. The stage requires the job file
+to name that commit, or to name none when the launcher names none.
+
 Both current pricing modes group producer slices by source role and use recipe names for producer modules.
 They check the served activation scales against the manifest and bind static B2 costs to those scales.
 TP1 uses source geometry. A multi-rank plan must supply a rank shape for each member.

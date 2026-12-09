@@ -1761,7 +1761,7 @@ def test_round7_snapshot_drift_covers_every_accepted_identity_input(tmp_path, na
     target.write_text('{"revision": 1}')
     with open_checkpoint_snapshot(tmp_path, compute_legacy_scopes=legacy) as snap:
         assert snap["check_unchanged"]() == []
-        target.write_text('{"revision": 2}')
+        target.write_text('{"revision": 22}')  # a new size: a rewrite of equal size in one timestamp tick has the same stat
         assert any(name in problem for problem in snap["check_unchanged"]())
 
 
