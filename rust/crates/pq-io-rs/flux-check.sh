@@ -22,7 +22,7 @@ suites=(tests/test_io_rs.py tests/test_io_engine.py tests/test_io_engine_sealed_
         tests/test_no_new_seals.py tests/test_pact_checkpoint_catalog.py tests/test_pact_campaign.py
         tests/test_pact_campaign_mixed.py tests/test_staged_whole_entry_transaction.py tests/test_native_staged_readers.py
         tests/test_pwc_file_load_receipts.py tests/test_pwc_window_load_1210.py
-        tests/test_safetensors_reader_owner.py tests/test_safetensors_prefix_owner_1800.py
+        tests/test_safetensors_reader_owner.py
         tests/test_alloc_candidates_rs.py tests/test_capture_original_material.py)
 mode=${1:-full}
 [[ $mode == quick ]] && suites=(tests/test_io_rs.py "${@:2}")

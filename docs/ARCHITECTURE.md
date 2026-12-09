@@ -552,7 +552,7 @@ No GPU, scientific measurement or production qualification follows from this
 document boundary.
 
 As of: 2026-11-08, remaining native scientific fixture consumers.
-Source: `tests/{test_fleet_acceptance_level1,test_quantum_executable_readset,test_stage_minimal_covers,test_stage_cover_mid_copy_mover}.py`,
+Source: `tests/{test_fleet_acceptance_level1,test_quantum_executable_readset,test_stage_cover_mid_copy_mover}.py`,
 based on `ee4a13ae6`.
 Scientific producer, tensor, stream, source-cleanliness, phase-order and recovery
 checks use existing application and immutable staged-input owners. PB-only fleet,
@@ -5235,7 +5235,7 @@ parent-directory components and symlinks. Existing literal-path refusals remain
 conservative when an alias points outside the namespace; unrelated sibling
 paths and nonpath strings remain legal. Document traversal, digest checks,
 retirement records, deletion targets and public PB reclaim behavior are
-unchanged. CPU regression gate: `tests/test_stage_a_retirement_path_aliases.py`.
+unchanged. CPU regression gate: `tests/test_stage_a_retirement_binding_scan_1088.py`.
 No live retirement, GPU, model, serving or export qualification is implied.
 
 Re-stamped 2026-10-01 (PQ #1864): the Tessera lane's `load_generate.graph`
@@ -5307,7 +5307,7 @@ tensors, synthesize a checkpoint index or introduce a rendered-weight cache.
 Checkpoint payload bytes, defaults, runtime pins, allocation and export/serving
 gates are unchanged. This CPU source-integrity prerequisite is not a model,
 census, capture or native-serving qualification. Gate:
-`tests/test_single_file_streamed_source_proof.py`.
+`tests/test_source_identity_portable_device.py`.
 
 Re-stamped 2026-09-30 (Refs PQ #1295): the retained-render qualifier requests
 the existing sealed `io_engine.read_file` buffer and reuses the PWC private-mmap
@@ -6856,7 +6856,7 @@ A plan without a proof printed a warning until PQ #1654; it is now refused,
 as is a proof that adoption would refuse, and `check`/`submit` refuse a
 manifest row that carries none (see the #1654 stamp). Producing a proof for a
 source that has none is not automated here. Tests:
-`tests/test_stage_a_identity_proof_adoption.py`,
+`tests/test_selected_source_authentication.py`,
 `tests/test_row_startup_1654.py`.
 
 SHA-256 lexical validation (2026-09-27, `astra/dedup-hex-1457`, PQ #1457):
@@ -8241,7 +8241,7 @@ unit counts are as before.
   floats and lists. Holding the job's memory cgroup at `memory.max` on page
   cache did not change it, and a blocking py-spy at 50 Hz added about 30%.
 
-Gates: `tests/test_stage_b_window_spans_1207.py`. No format, pipeline
+Gates: `tests/test_stage_b_tail_1187.py`. No format, pipeline
 default, stage or ship gate changes.
 
 The strict exact-entry reader waited for a declared entry's landing (2026-09-24,
@@ -8740,7 +8740,7 @@ reserve, which the plan cannot see (since PQ #1157 its pinned host arenas,
 `StageBReplaySpill.capture_reserve_host_bytes`, and its held target inputs,
 `capture_reserve_device_bytes`), the capture pass's plane staging buffer
 (PQ #1246, admitted at `before_stage_b_plane_staging`), and the spill window
-replay, which still charges the operator windows' declared reserve. Gates: `tests/test_stage_b_capture_pricing.py`,
+replay, which still charges the operator windows' declared reserve. Gates: `tests/test_stage_b_chain_pricing.py`,
 `tests/test_stageb_one_pass_spill.py`
 (`test_capture_pass_charges_the_planned_workspace_per_stored_batch`),
 `tests/test_joint_stageb_resources.py`,
@@ -9449,7 +9449,7 @@ A staged-range reader waits on PrismaBuild's landing record, not a constant
 
 The landing wait above followed PrismaBuild's landing record. For immutable inputs,
 `tests/test_native_staged_readers.py` checks that a missing or changed shard
-refuses without a landing wait. `tests/test_stagea_startup_hygiene.py` checks checkpoint conflicts before GPU work.
+refuses without a landing wait. `tests/test_stage_a_readback_budget_1120.py` checks checkpoint conflicts before GPU work.
 
 The Stage A chain reads nothing below its walk, a Stage A row reserves its
 plan's memory bound, and the Stage B preparation declares its read phases as
@@ -10505,7 +10505,7 @@ below the smallest `--progress-phase` grace the row declares, which is
 row. Without that bound, a staging stall ends as PrismaBuild's no-progress
 kill, which names no range, and not as the reader's staging refusal. The
 default wait of 300 s is unchanged. Gate:
-`tests/test_stagea_startup_hygiene.py`.
+`tests/test_stage_a_readback_budget_1120.py`.
 
 Declared-output client (2026-09-22, PQ #870): the precommit local output
 spool is one generic client, `prismaquant/produced_output_spool.py`
@@ -11015,7 +11015,7 @@ check reads.
   the `ab3` plan keep their charge. Authentication itself is unchanged: every
   file that a row reads is still hashed in full, once per row.
 
-Gates: `tests/test_selected_source_validation_charge.py`,
+Gates: `tests/test_selected_source_authentication.py`,
 `tests/test_selected_snapshot_scope.py` and the existing selected-anchor,
 row-stream, publication and verified-capture admission tests.
 
@@ -12870,7 +12870,7 @@ adds the same bounded recovery before capture, and
 `source_residency_snapshot` describes a
 pending future as pending without waiting, touching, or loading it. No
 format, lane, pin, kernel order or ship gate changes. Gates:
-`tests/test_stagea_speculative_availability_retry.py` (8 tests: speculation
+`tests/test_streamed_prefetch_scheduling.py` (8 tests: speculation
 lands-then-serves, integrity preserved, incidental wording refused,
 single-retry-then-propagates, success costs one read, cancelled demand reads
 nothing, settle fails closed, snapshot never waits).
@@ -12898,7 +12898,7 @@ opt-in documented above permits bounded availability recovery at settlement
 before capture; it still never claims a delivery future or cold-reads. No
 format, lane, pin,
 kernel order or ship gate changes. Gates:
-`tests/test_stagea_prefetch_review_tranche1.py`.
+`tests/test_streamed_prefetch_scheduling.py`.
 
 Re-stamped (2026-09-21, `feat/stagea-background-stager-895`) for **the Stage A
 owner's background stager** (PQ #895). No format, lane, pin, ship-gate verdict
@@ -13508,7 +13508,7 @@ declared `head` phase before the storage watcher is wired: the head base is
 the head walk's committed total, the initial durable boundary entries count
 cumulatively under `head`, and the forward source observer owns the
 transition to `forward-000`. The generic `layer-*` phase contract for other
-callers is unchanged. Gate: `tests/test_stage_a_head_progress.py`. (Since
+callers is unchanged. Gate: `tests/test_stage_a_head_skip.py`. (Since
 #1051, the head base is the prepared completion's unit count, committed once
 under `head`; see "Stage A takes its head from the prepared completion
 (#1051)".)
@@ -13589,7 +13589,7 @@ ownership-lock acquire remains the authority, movers are never invented
 from paths, and missing, contradictory or stale actual coverage refuses
 fail-closed with zero pool bytes. `covers_for_leads` remains as a legacy
 helper for callers naming one mover deliberately. The native SSD tests check
-that a missing unrelated object cannot block the requested read (`tests/test_stage_minimal_covers.py`)
+that a missing unrelated object cannot block the requested read (`tests/test_stage_cover_mid_copy_mover.py`)
 and that each window releases its own descriptors (`tests/test_native_strict_windows.py`).
 
 Re-stamped (2026-09-20, `flash/source-identity-portable-dev-20260920`) for

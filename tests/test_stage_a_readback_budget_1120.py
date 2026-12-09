@@ -3,6 +3,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from prismaquant import joint_cost_stage_a as stage_a
+from prismaquant.joint_adjoint_checkpoints import adjoint_space
+import hashlib
+import json
+from prismaquant.digests import bytes_sha256hex, indent2_json_file_bytes
+from prismaquant.stage_a_chain_split import PREP_RECEIPT_SCHEMA
+from tests.delegation_recording import record_unary_calls
+
 
 N_PROBES, STRIDE = 2, 8
 
@@ -104,3 +112,121 @@ def test_a_partial_last_batch_is_charged_at_the_full_bound(
     assert str(charged) in str(refused.value), str(refused.value)
     assert _preflight(tmp_path, charged,
                       probe_microbatch=4)["declared_bytes"] == charged
+
+
+# Moved from test_stagea_startup_hygiene (PQ #6031).
+# Stage A refuses occupied checkpoint paths before GPU work.
+#
+# R10 left checkpoints/boundary-045. R11 would have failed with FileExistsError
+# during capture. These tests check the startup refusal and its boundary.
+class _GpuWorkStarted(AssertionError):
+    pass
+
+
+class _PastStartupCheck(AssertionError):
+    pass
+
+
+def _start_stage_a(tmp_path, monkeypatch):
+    """Run ``run_adjoint_capture`` up to its first input read.
+
+    The CUDA guard is a no-op, and every GPU entry the startup could reach
+    raises ``_GpuWorkStarted``. The prepared-anchor read (``stage_inputs.bound``, the
+    first step after the startup checks) raises ``_PastStartupCheck``, so a
+    run that passes the occupancy check stops there, before any GPU work.
+    """
+    from prismaquant import gpu_guard, joint_projection_backend, stage_inputs, tessera_joint_aura
+    monkeypatch.setattr(gpu_guard, "require_cuda_hot_path", lambda *a, **kw: None)
+
+    def gpu_work(*_args, **_kwargs):
+        raise _GpuWorkStarted("GPU work started")
+
+    monkeypatch.setattr(joint_projection_backend, "prewarm_projection_backend", gpu_work)
+    monkeypatch.setattr(stage_a, "GpuPowerSampler", gpu_work)
+
+    def past_check(*_args, **_kwargs):
+        raise _PastStartupCheck("startup checks passed")
+
+    monkeypatch.setattr(stage_inputs, "bound", past_check)
+    # run_adjoint_capture sets this process-wide; register it for restore.
+    monkeypatch.setenv(tessera_joint_aura.ACTIVATION_SCALE_ENV, "0")
+    root = tmp_path / "campaign"
+    config = {"execution": {"production_act_scales": "0"}, "output_root": str(root)}
+    return lambda: stage_a.run_adjoint_capture(
+        config, plan_sha256="a" * 64,
+        prepared={"path": str(tmp_path / "prepared.json"), "sha256": "b" * 64},
+        output_root=root, stride=8)
+
+
+def test_an_occupied_checkpoint_refuses_before_gpu_work(tmp_path, monkeypatch):
+    run = _start_stage_a(tmp_path, monkeypatch)
+    occupied = adjoint_space(tmp_path / "campaign") / "checkpoints" / "boundary-045"
+    occupied.mkdir(parents=True)
+    with pytest.raises(stage_a.AdjointIdentityRefused, match="boundary-045"):
+        run()
+
+
+def test_a_renamed_checkpoint_does_not_block_startup(tmp_path, monkeypatch):
+    run = _start_stage_a(tmp_path, monkeypatch)
+    checkpoints = adjoint_space(tmp_path / "campaign") / "checkpoints"
+    (checkpoints / "boundary-045.r10-superseded-20260922").mkdir(parents=True)
+    (checkpoints / "boundary-45").mkdir()
+    with pytest.raises(_PastStartupCheck):
+        run()
+
+
+def test_an_empty_space_passes_the_check(tmp_path, monkeypatch):
+    run = _start_stage_a(tmp_path, monkeypatch)
+    with pytest.raises(_PastStartupCheck):
+        run()
+
+
+# Moved from test_stage_a_routing_1731 (PQ #6031).
+# PQ #1731: stage-A capture hashes delegate to digests owners.
+#
+# Routing: load_prefetch_override must call bytes_sha256hex;
+# _write_split_receipt must call indent2_json_file_bytes + bytes_sha256hex.
+# run_adjoint_capture_core + run_adjoint_capture share the same one-line
+# recipes but are full campaign runners; their rows are pinned by the
+# baseline tripwire. Values: byte-identical to the verbatim old spellings.
+def _override():
+    return {
+        "schema": stage_a.PREFETCH_OVERRIDE_INPUT_SCHEMA,
+        "reason": "test override",
+        "source_prefetch": {
+            "max_cache_slots": 8, "prefetch_workers": 2,
+            "prefetch_lookahead": 4, "cache_headroom_gb": 1.0,
+            "prefetch_min_available_gb": 0.5,
+            "require_prefetched_residency": True,
+        },
+    }
+
+
+def test_stage_a_hashes_route_to_owners(monkeypatch, tmp_path):
+    calls = {
+        "dumps": record_unary_calls(monkeypatch, stage_a, "indent2_json_file_bytes"),
+        "hash": record_unary_calls(monkeypatch, stage_a, "bytes_sha256hex"),
+    }
+    override_path = tmp_path / "override.json"
+    override_path.write_bytes(json.dumps(_override()).encode())
+    loaded = stage_a.load_prefetch_override(override_path)
+    assert loaded["reason"] == "test override"
+    assert loaded["sha256"] == hashlib.sha256(override_path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError):
+        stage_a.load_prefetch_override(tmp_path / "missing.json")
+    receipt = {"schema": PREP_RECEIPT_SCHEMA, "resume": {"index": 0}}
+    out = stage_a._write_split_receipt(tmp_path / "space", receipt)
+    from pathlib import Path
+    assert out["receipt"]["sha256"] == hashlib.sha256(
+        Path(out["receipt"]["path"]).read_bytes()).hexdigest()
+    assert len(calls["hash"]) == 2
+    assert len(calls["dumps"]) == 1
+
+
+def test_stage_a_values_match_verbatim_spellings():
+    raw = b"\x00\x01stage-a"
+    assert bytes_sha256hex(raw) == hashlib.sha256(raw).hexdigest()
+    document = {"b": [1, 2], "a": "x"}
+    assert indent2_json_file_bytes(document) == (
+        json.dumps(document, sort_keys=True, indent=2,
+                   allow_nan=False) + "\n").encode()

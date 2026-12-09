@@ -12244,7 +12244,6 @@ pq_py_library(
         "//tests:test_joint_aura_streamed.py",
         "//tests:test_layer_major_boundary_capture.py",
         "//tests:test_original_source_identity.py",
-        "//tests:test_source_checkpoint_identity_parallel_hash.py",
         "//tests:test_source_identity_portable_device.py",
         "//tests:test_source_identity_validate_derivation.py",
         "//tests:test_streamed_boundary_artifacts.py",

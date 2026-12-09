@@ -47,7 +47,7 @@ read-error causes and strict UTF-8 name refusal.
 
 ## Verification
 
-`tests/test_source_framing_1752.py` contains a frozen GoldenTable generated from
+`tests/test_source_framing_recording.py` contains a frozen GoldenTable generated from
 an independent literal legacy recipe through PrismaBuild. It covers empty
 streams/fields, ambiguous unframed pairs, caller order, duplicate names,
 non-ASCII names and binary/CRLF payloads. Caller spies prove exact current and
