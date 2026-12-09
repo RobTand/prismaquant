@@ -34035,7 +34035,7 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
   `write_allocation_selection_request`, `allocation_expert_projection`).
   The allocator passes the registry predicate as `is_producer_eligible`.
   `allocator._StockAllocationLane` holds the stock answer to each and is the
-  protocol's written statement; `tests/test_lane_format_families.py`
+  protocol's written statement; `tests/test_lane_allocation_protocol.py`
   holds the Tessera plugin to all of it. Importing the allocator imports no
   lane module (27 on the parent commit).
 - **Ship-record slots (PQ #1553).** A lane that declares an evidence slot in
