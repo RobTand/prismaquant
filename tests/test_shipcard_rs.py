@@ -1,8 +1,7 @@
 """The optional shipcard engine (PQ #5649): bridge contract and differential parity.
 
-The contract tests run everywhere. The differential test runs only where
-``PQ_SHIPCARD_RS`` names a built engine (the crate's Flux check job): it
-builds random artifact trees and requires every public result and every
+The differential test runs the engine that ``rust_engines.locate_engine`` finds:
+it builds random artifact trees and requires every public result and every
 refusal to be identical with the engine on and off.
 """
 from __future__ import annotations
@@ -25,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 from prismaquant import shipcard, shipcard_rs
-from prismaquant.rust_engines import RustEnvError
+from prismaquant.rust_engines import RustEnvError, locate_engine
 
 _SHIPCARD_ENGINE = shipcard_rs.shipcard_engine
 
@@ -379,14 +378,13 @@ def _calls(root):
     return calls
 
 
-needs_engine = pytest.mark.skipif(not os.environ.get(shipcard_rs.ENGINE), reason="needs a built pq-shipcard-rs")
+REAL = dict(zip((shipcard_rs.ENGINE, shipcard_rs.PIN), locate_engine("pq-shipcard-rs")))
 
 
-@needs_engine
 def test_hidden_checkpoint_files_bind_load_snapshot_and_rust_identity(tmp_path, monkeypatch):
     import tempfile
 
-    engine = os.environ[shipcard_rs.ENGINE]
+    engine = REAL[shipcard_rs.ENGINE]
     monkeypatch.setattr(shipcard_rs, "shipcard_engine", lambda: None)  # the Python reference
     try:
         shipcard._require_protected_path_chain(tmp_path)
@@ -446,10 +444,9 @@ def _run_hidden_checkpoint_files_parity(tmp_path, engine):
     }
 
 
-@needs_engine
 @pytest.mark.parametrize("ext", ["safetensors", "pqcb", "gguf"])
 def test_python_and_rust_refuse_nested_weight_containers(tmp_path, monkeypatch, ext):
-    engine = os.environ[shipcard_rs.ENGINE]
+    engine = REAL[shipcard_rs.ENGINE]
     monkeypatch.setattr(shipcard_rs, "shipcard_engine", lambda: None)  # the Python reference
     (tmp_path / "model.safetensors").write_bytes(b"fixture weights")
     nested = tmp_path / "subdir"
@@ -473,7 +470,6 @@ def test_python_and_rust_refuse_nested_weight_containers(tmp_path, monkeypatch, 
     assert rust_identity() == {"status": "ok", "result": [shipcard.compute_model_sha(tmp_path)]}
 
 
-@needs_engine
 def test_engine_matches_interpreter_digit_limit_and_symlinked_roots(tmp_path, monkeypatch):
     real = tmp_path / "real"
     real.mkdir()
@@ -492,9 +488,8 @@ def test_engine_matches_interpreter_digit_limit_and_symlinked_roots(tmp_path, mo
         sys.set_int_max_str_digits(limit)
 
 
-@needs_engine
 def test_engine_cli_refuses_arguments_full_stdout_wide_limits_and_trailing_slash(tmp_path):
-    engine = os.environ[shipcard_rs.ENGINE]
+    engine = REAL[shipcard_rs.ENGINE]
     request = lambda **kw: json.dumps({"op": "identity", "root": str(tmp_path), "threads": 1,
                                        "int_max_str_digits": 0, "scopes": [[False] * 3], **kw}).encode()
     run = lambda *args, data=None: subprocess.run([engine, *args], input=data or request(), capture_output=True)
@@ -506,9 +501,8 @@ def test_engine_cli_refuses_arguments_full_stdout_wide_limits_and_trailing_slash
     assert json.loads(run(data=request(root=f"{tmp_path}/")).stdout)["status"] == "declined"
 
 
-@needs_engine
 def test_randomized_differential_parity(tmp_path, monkeypatch):
-    pinned, run, replies = {n: os.environ[n] for n in (shipcard_rs.ENGINE, shipcard_rs.PIN)}, subprocess.run, []
+    pinned, run, replies = REAL, subprocess.run, []
 
     def recording_run(*args, **kwargs):
         child = run(*args, **kwargs)
