@@ -4766,10 +4766,14 @@ def test_per_case_solve_jobs_join_to_the_serial_summary(tmp_path, put, monkeypat
     pins = {key: file_pin(inputs[key].path) for key in ("schedule", "receipt")}
     case = dict(objective="decode_ms", caps=dict(wire=1, latency_ms=0.3, placement=None, resident=None),
                 workload=dict(unit="step", denominator=1, phases=[[1, 1]]))
-    # Declared out of alphabetical order: the join keeps the declared order, not a sorted one.
+    # The operator declares zeta before alpha (a hand-written spec), so the case jobs follow that order.
+    # The pinned solve.json, join-solve.json and every summary are canonical JSON, whose keys are sorted:
+    # the serial solve and the join both write the cases in that one canonical order.
+    import json
     solve = pins | dict(scope=put("scope.json", inputs["expected_scope"]), limits={}, goal="frontier",
                         cases={"zeta": case, "alpha": case})
-    put("jobspec.json", dict(stage="solve", work_dir=str(tmp_path / "work"), measurement=solve))
+    (tmp_path / "jobspec.json").write_text(json.dumps(
+        dict(stage="solve", work_dir=str(tmp_path / "work"), measurement=solve)))
     published = tmp_path / "jobs"
     campaign_main(["jobs", str(tmp_path / "jobspec.json"), str(published)])
     rows = campaign_json((published / "jobs.json").read_bytes())
@@ -4783,7 +4787,8 @@ def test_per_case_solve_jobs_join_to_the_serial_summary(tmp_path, put, monkeypat
         return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
     assert tree(tmp_path / "joined") == tree(tmp_path / "serial")
-    assert list(campaign_json((tmp_path / "joined/stage3_frontier_summary.json").read_bytes())["cases"]) == ["zeta", "alpha"]
+    assert list(campaign_json((tmp_path / "joined/stage3_frontier_summary.json").read_bytes())["cases"]) == list(
+        campaign_json((published / "solve.json").read_bytes())["cases"]) == ["alpha", "zeta"]
     join = campaign_json((published / "join-solve.json").read_bytes())
     roots = join["case_results"]
     empty = put("jobs/empty-solve.json", campaign_json((published / "solve.json").read_bytes()) | {"cases": {}})
