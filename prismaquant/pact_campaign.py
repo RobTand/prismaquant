@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -104,28 +105,69 @@ def _write_frontier_summary(output, spec, results):
 FRONTIER_SUMMARY_SCHEMA = "prismaquant.pact_campaign.frontier.v1"
 
 
+def _read_under(root_fd, relative):
+    """Read ``relative`` (``/``-separated) below ``root_fd``, following no link in any component."""
+    *directories, leaf = relative.split("/")
+    fd = os.dup(root_fd)
+    try:
+        for part in directories:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        file_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    with os.fdopen(file_fd, "rb") as handle:
+        require(stat.S_ISREG(os.fstat(handle.fileno()).st_mode), f"{relative} is not a regular file")
+        return handle.read()
+
+
+def _case_files(name, result):
+    """The exact files ``solve_case`` writes for one case: ``{relative path: pin}``."""
+    require(isinstance(result, dict) and set(result) == {"status", "frontier", "points"}
+            and isinstance(result["status"], str) and isinstance(result["points"], dict), f"{name}: malformed case result")
+    files = {f"{name}/frontier.json": result["frontier"]}
+    for point_id, point in result["points"].items():
+        campaign_label(point_id)
+        require(isinstance(point, dict) and set(point) == {"assignment", "proposal"}, f"{name}: malformed point {point_id}")
+        files[f"{name}/{point_id}/assignment.json"] = point["assignment"]
+        files[f"{name}/{point_id}/replay_proposal.json"] = point["proposal"]
+    for path, ref in files.items():
+        require(isinstance(ref, dict) and ref.get("path") == path, f"{name}: case result names {path} at another path")
+    return files
+
+
 def join_solve(spec, base, output):
     """Write the Stage 3 summary from one ``solve`` job per case, in the declared case order (#5819).
 
     Each case job solved the full spec narrowed to its one case. The join checks that every declared
-    case has exactly that result, copies each case's pinned files, and writes the summary that
-    ``solve_campaign`` writes for the full spec.
+    case has exactly that result, copies the files ``solve_case`` wrote for it -- each read below its
+    case root without following a link -- and writes the summary ``solve_campaign`` writes for the
+    full spec.
     """
+    require(isinstance(spec, dict) and set(spec) == {"solve", "case_results"}, "invalid join-solve spec")
     full = campaign_solve_json(pinned_bytes(base, spec["solve"]))
-    roots = spec["case_results"]
-    require(isinstance(roots, dict) and list(roots) == list(full["cases"]),
+    cases, roots = full.get("cases"), spec["case_results"]
+    require(isinstance(cases, dict) and cases and isinstance(roots, dict) and list(roots) == list(cases),
             "join-solve needs one case result per declared case, in the declared order")
     results = {}
-    for name, case in full["cases"].items():
-        root = Path(roots[name])
-        summary = campaign_solve_json((root / "stage3_frontier_summary.json").read_bytes(), stage="solved")
-        require(summary.get("schema") == FRONTIER_SUMMARY_SCHEMA and summary.get("inputs") == full | {"cases": {name: case}}
-                and list(summary.get("cases", {})) == [name], f"{name}: case result belongs to another solve")
-        result = summary["cases"][name]
-        for ref in [result["frontier"], *(ref for point in result["points"].values() for ref in point.values())]:
-            parts = Path(ref["path"]).parts
-            require(parts[0] == name and ".." not in parts, f"{name}: case result names a file outside its case")
-            require(write(output, ref["path"], pinned_bytes(root, ref)) == ref, f"{name}: case result file differs from its pin")
+    for name, case in cases.items():
+        campaign_label(name)
+        root = roots[name]
+        require(isinstance(root, str) and os.path.isabs(root) and os.path.normpath(root) == root,
+                f"{name}: case result must be a normalized absolute directory")
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            summary = campaign_solve_json(_read_under(root_fd, "stage3_frontier_summary.json"), stage="solved")
+            require(set(summary) == {"schema", "inputs", "cases"} and summary["schema"] == FRONTIER_SUMMARY_SCHEMA
+                    and codec.encoded(summary["inputs"]) == codec.encoded(full | {"cases": {name: case}})
+                    and isinstance(summary["cases"], dict) and list(summary["cases"]) == [name],
+                    f"{name}: case result belongs to another solve")
+            result = summary["cases"][name]
+            for path, ref in _case_files(name, result).items():
+                require(write(output, path, _read_under(root_fd, path)) == ref, f"{name}: {path} differs from its pin")
+        finally:
+            os.close(root_fd)
         results[name] = result
     _write_frontier_summary(output, full, results)
 

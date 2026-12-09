@@ -73,16 +73,20 @@ def campaign_json(raw):
 def campaign_solve_json(raw, *, stage="solve"):
     """Retain decimal tokens only in the balanced policy of each solve case."""
     doc = campaign_json(raw)
+    require(isinstance(doc, dict), "campaign spec must be a JSON object")
     if stage == "jobs" and doc["stage"] != "solve":
         return doc
     section = {"jobs": "measurement", "replay": "solve", "solved": "inputs", "solve": None}[stage]
 
     def cases(document):
-        return (document[section] if section else document).get("cases", {})
+        container = document[section] if section else document
+        require(isinstance(container, dict) and isinstance(container.get("cases", {}), dict),
+                f"{section or 'solve spec'} must be an object whose cases are an object")
+        return container.get("cases", {})
 
     rows = cases(doc)
     fields = [(name, key) for name, case in rows.items()
-              if isinstance(policy := case.get("balanced_selection"), dict)
+              if isinstance(case, dict) and isinstance(policy := case.get("balanced_selection"), dict)
               for key, value in policy.items() if isinstance(value, float)]
     if fields:
         exact = cases(exact_receipt_json(raw))

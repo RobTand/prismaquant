@@ -249,8 +249,8 @@ def jobs(spec, base, output, published):
             return
         # One CPU job per case, each solving the spec narrowed to that case; join-solve then writes the
         # summary in the declared case order (#5819).
+        require(isinstance(pinned.get("cases"), dict) and pinned["cases"], "specify solve cases")
         names = [campaign_label(name) for name in pinned["cases"]]
-        require(names, "specify solve cases")
         write(output, "join-solve.json", codec.encoded(
             {"solve": job, "case_results": {name: str(root / f"solve-{name}") for name in names}}))
         write(output, "jobs.json", codec.encoded([
