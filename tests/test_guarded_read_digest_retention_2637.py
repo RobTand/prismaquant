@@ -238,7 +238,7 @@ def test_manifest_records_no_exact_owner(retained_rows):
 
 
 def test_manifest_keeps_gap_dispositions(census_refresh, retained_rows):
-    """All six no-owner decisions are evidenced retentions, not eligible gaps."""
+    """The #2540 snapshot records all six no-owner decisions as retentions, not gaps."""
     indexed = json.loads(retained_rows)
     for call_id in IDS:
         _assert_retention(indexed[call_id])

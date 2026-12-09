@@ -7714,14 +7714,8 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
-        "//:prismaquant/cost_currency",
-        "//:prismaquant/lane_eligibility",
-        "//:prismaquant/tessera_campaign_table",
         "//:prismaquant/tessera_expert_projection",
         "//:prismaquant/tessera_formats",
-        "//:prismaquant/tessera_menu",
-        "//:prismaquant/tessera_runtime_contract",
-        ":lane_table_fixtures",
         "@pq_pip//pytest",
     ],
 )
