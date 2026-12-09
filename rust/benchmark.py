@@ -33,7 +33,7 @@ def measure(name, inputs, backend, out, witness=None):
             stacks[frame.f_code.co_name] += 1
 
     def timed(*args, **kwargs):
-        backends.append(kwargs.get("backend", "python"))
+        backends.append(kwargs.get("backend", "rust"))
         start = time.perf_counter()
         try:
             if witness is not None:
@@ -47,8 +47,7 @@ def measure(name, inputs, backend, out, witness=None):
     signal.signal(signal.SIGPROF, sample)
     signal.setitimer(signal.ITIMER_PROF, .01, .01)
     try:
-        if backend == "rust":
-            inputs = dict(inputs, backend=backend)
+        inputs = dict(inputs, backend=backend)
         doc = binder.solve_and_publish_v2(**inputs)
         raw = codec.encoded(doc)
         # The Rust publication path already replays all points in one fresh solve.

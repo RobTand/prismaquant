@@ -824,6 +824,9 @@ PROFILE_DECOYS = 'description detail schema exporter display other'
 RETURN_IMPORT = '    return getattr(import_module(module_name), attr)\n'
 TRY_IMPORT = '    try:\n    ' + RETURN_IMPORT + '    except{} ImportError:\n        raise\n'
 SHAPE_SOURCES = '_declared_formats((), payload.get("formats_from", ()))'
+VALIDATOR_DEF = 'def _runtime_shape_validator_accepts(validator_id, *, callable_path=None):\n'
+VALIDATOR_ASSIGN = '    path = callable_path or _LEGACY_RUNTIME_VALIDATORS.get(validator_id)\n'
+VALIDATOR_RETURN = '    return _load_runtime_validator(path)\n'
 PROVED_PROFILE_LOADERS = [
     PROFILE_LOADER,
     PROFILE_LOADER + 'async def _declared_formats(literal, sources): pass\n',
@@ -833,6 +836,7 @@ PROVED_PROFILE_LOADERS = [
     PROFILE_LOADER.replace(SHAPE_SOURCES, '_declared_formats((), sources=payload["formats_from"])'),
     PROFILE_LOADER.replace('_LEGACY_RUNTIME_VALIDATORS = {', '_LEGACY_RUNTIME_VALIDATORS: dict = {'),
     PROFILE_LOADER.replace(RETURN_IMPORT, TRY_IMPORT.format('')),
+    PROFILE_LOADER.replace(VALIDATOR_DEF, 'def _runtime_shape_validator_accepts(validator_id, callable_path=None):\n'),
 ]
 UNPROVEN_PROFILE_LOADERS = [
     PROFILE_LOADER + 'def other(module_name): return import_module(module_name)',
@@ -878,6 +882,67 @@ UNPROVEN_PROFILE_LOADERS = [
     PROFILE_LOADER + 'RULE = ShapeRule.from_dict({})\n',
     PROFILE_LOADER.replace('payload["export_lane"]', 'payload["other_lane"]'),
     PROFILE_LOADER.replace('payload.get("codec_formats_from", ()))', 'payload.get("codec_formats_from", ()) if v)'),
+    # Validator path rebinding outside the single allowed single-target Assign (#5889).
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    path: str = "pkg.other:f"\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    path: str\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    path += "x"\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    path = other = "pkg.other:f"\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    path, _ = ("pkg.other:f", None)\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    if (path := "pkg.other:f"):\n        pass\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    for path in ("pkg.other:f",):\n        pass\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    async def _loop(xs):\n        async for path in xs:\n            pass\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    _ = [path for path in ("pkg.other:f",)]\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    with ctx() as path:\n        pass\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    async def _ctx(cm):\n        async with cm() as path:\n            pass\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    del path\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    type path = str\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    try:\n        pass\n    except Exception as path:\n        pass\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    match validator_id:\n        case path:\n            pass\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    match (validator_id,):\n        case [*path]:\n            pass\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    match {}:\n        case {**path}:\n            pass\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    def path():\n        return "pkg.other:f"\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    async def path():\n        return "pkg.other:f"\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    class path:\n        pass\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    import other as path\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    import path.sub\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    from .other import VALUE as path\n' + VALIDATOR_RETURN),
+    PROFILE_LOADER.replace(VALIDATOR_DEF, 'def _runtime_shape_validator_accepts(validator_id, path=None, *, callable_path=None):\n'),
+    PROFILE_LOADER.replace(VALIDATOR_DEF, 'def _runtime_shape_validator_accepts[path](validator_id, *, callable_path=None):\n'),
+    PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    global path\n' + VALIDATOR_ASSIGN),
+    PROFILE_LOADER.replace(VALIDATOR_RETURN, '    def _rebind():\n        nonlocal path\n' + VALIDATOR_RETURN),
+    # Legacy validator table rebinding outside ast.Name (#5889).
+    PROFILE_LOADER + 'from .other import TABLE as _LEGACY_RUNTIME_VALIDATORS\n',
+    PROFILE_LOADER + 'from .other import _LEGACY_RUNTIME_VALIDATORS\n',
+    PROFILE_LOADER + 'import other as _LEGACY_RUNTIME_VALIDATORS\n',
+    PROFILE_LOADER + 'import _LEGACY_RUNTIME_VALIDATORS.sub\n',
+    PROFILE_LOADER + 'from .other import *\n',
+    PROFILE_LOADER + 'def _LEGACY_RUNTIME_VALIDATORS():\n    return {}\n',
+    PROFILE_LOADER + 'async def _LEGACY_RUNTIME_VALIDATORS():\n    return {}\n',
+    PROFILE_LOADER + 'class _LEGACY_RUNTIME_VALIDATORS:\n    pass\n',
+    PROFILE_LOADER + 'try:\n    pass\nexcept Exception as _LEGACY_RUNTIME_VALIDATORS:\n    pass\n',
+    PROFILE_LOADER + 'def _shadow(_LEGACY_RUNTIME_VALIDATORS):\n    return _LEGACY_RUNTIME_VALIDATORS.get("old")\n',
+    PROFILE_LOADER + 'match 1:\n    case _LEGACY_RUNTIME_VALIDATORS:\n        pass\n',
+    PROFILE_LOADER + 'match [1]:\n    case [*_LEGACY_RUNTIME_VALIDATORS]:\n        pass\n',
+    PROFILE_LOADER + 'match {}:\n    case {**_LEGACY_RUNTIME_VALIDATORS}:\n        pass\n',
+    PROFILE_LOADER + 'type _LEGACY_RUNTIME_VALIDATORS = dict\n',
+    PROFILE_LOADER + 'def _typed[_LEGACY_RUNTIME_VALIDATORS]():\n    pass\n',
+    PROFILE_LOADER + 'def _typed[*_LEGACY_RUNTIME_VALIDATORS]():\n    pass\n',
+    PROFILE_LOADER + 'def _typed[**_LEGACY_RUNTIME_VALIDATORS]():\n    pass\n',
+    PROFILE_LOADER + 'def _mut():\n    global _LEGACY_RUNTIME_VALIDATORS\n',
+    # Non-direct validator path assign, callable_path rebinding/missing param, and .get.__self__ bypass (#5889).
+    'path = "pkg.other:f"\n' + PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    def _g():\n    ' + VALIDATOR_ASSIGN),
+    'path = "pkg.other:f"\n' + PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    class _C:\n    ' + VALIDATOR_ASSIGN),
+    'path = "pkg.other:f"\n' + PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    if False:\n    ' + VALIDATOR_ASSIGN),
+    PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    callable_path = "pkg.other:f"\n' + VALIDATOR_ASSIGN),
+    PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    callable_path: str = "pkg.other:f"\n' + VALIDATOR_ASSIGN),
+    PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    if (callable_path := "pkg.other:f"):\n        pass\n' + VALIDATOR_ASSIGN),
+    'callable_path = "pkg.other:f"\n' + PROFILE_LOADER.replace(VALIDATOR_DEF, 'def _runtime_shape_validator_accepts(validator_id, **kw):\n'),
+    PROFILE_LOADER.replace(VALIDATOR_DEF, 'def _runtime_shape_validator_accepts(validator_id, callable_path=None, /, **kw):\n'),
+    PROFILE_LOADER.replace(VALIDATOR_DEF, 'def _runtime_shape_validator_accepts(validator_id, **callable_path):\n'),
+    PROFILE_LOADER.replace(VALIDATOR_ASSIGN, '    def _h(callable_path="pkg.other:f"):\n        return callable_path\n' + VALIDATOR_ASSIGN),
+    PROFILE_LOADER + '_LEGACY_RUNTIME_VALIDATORS.get.__self__["old"] = "pkg.other:f"\n',
+    PROFILE_LOADER + '_getter = _LEGACY_RUNTIME_VALIDATORS.get\n',
+    PROFILE_LOADER + 'getattr(_LEGACY_RUNTIME_VALIDATORS.get, "__self__")["old"] = "pkg.other:f"\n',
 ]
 MALFORMED_PROFILE_SPECS = [
     '["pkg.display"]', '{"detail":"pkg.display",',

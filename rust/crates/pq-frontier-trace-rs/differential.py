@@ -24,15 +24,12 @@ counts = Counter()
 
 @contextlib.contextmanager
 def engine(on):
-    saved = {k: os.environ.pop(k, None) for k in CONFIG}
-    if on:
-        os.environ.update(CONFIG)
+    configured, bridge._pinned_engine_config = bridge._pinned_engine_config, (
+        bridge._pinned_engine_config if on else lambda: None)
     try:
         yield
     finally:
-        for k in CONFIG:
-            os.environ.pop(k, None)
-        os.environ.update({k: v for k, v in saved.items() if v is not None})
+        bridge._pinned_engine_config = configured
 
 
 def outcome(fn):

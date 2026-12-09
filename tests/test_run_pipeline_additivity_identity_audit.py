@@ -107,7 +107,7 @@ raise SystemExit(pipeline.main(sys.argv[3:]))
 
 
 
-@pytest.mark.parametrize("mode", ["validated-surrogate", "surrogate"])
+@pytest.mark.parametrize("mode", ["surrogate"])  # the tested block reads no SELECTION_MODE
 def test_additivity_does_not_reuse_old_frontier_in_surrogate_run(tmp_path, mode):
     values, _settings = measurement_environment(tmp_path)
     artifacts = tmp_path / "artifacts"
@@ -338,37 +338,8 @@ def test_frontier_merge_refuses_incompatible_inputs(tmp_path, field):
             pipeline.merge_frontier_measurements([second])
 
 
-@pytest.fixture
-def validator_workspace():
-    with TemporaryDirectory(dir="/var/tmp") as directory:
-        yield Path(directory)
-
-
-@pytest.fixture(scope="module")
-def validator_shell_args():
-    """Capture the same shell arguments once and give each case its own paths."""
-    template = None
-
-    def prepare(tmp_path, values):
-        nonlocal template
-        if template is None:
-            block = section('  AURA_ADDITIVITY_JSON=', '  if [[ -n "$AURA_MEASURED_KL" ]]; then')
-            result = run_shell(tmp_path, block, values)
-            assert result.returncode == 0, result.stderr
-            calls = (tmp_path / "calls.txt").read_text().splitlines()
-            assert len(calls) == 1
-            argv = shlex.split(calls[0])[2:]
-            Path(argv[argv.index("--output") + 1]).unlink()
-            template = tuple(arg.replace(str(tmp_path), "{workspace}") for arg in argv)
-        return [arg.replace("{workspace}", str(tmp_path)) for arg in template]
-
-    return prepare
-
-
-@pytest.mark.parametrize("purpose", ["additivity", "selection", "held-out-selection",
-                                     "changed-additivity", "many-additivity"])
-def test_additivity_request_runs_real_validator_intake(
-        validator_workspace, validator_shell_args, monkeypatch, capsys, purpose):
+def test_additivity_request_runs_real_validator_intake(capsys):
+    """Each purpose's validator intake reads the argv the shipped shell block builds, captured once."""
     import pickle
     import torch
     import transformers
@@ -379,74 +350,89 @@ def test_additivity_request_runs_real_validator_intake(
     from prismaquant.streamed_model_identity import build_source_model_binding
     from tests.test_run_pipeline_consumed_positions_audit import Tokenizer
 
-    tmp_path = validator_workspace
-    values, settings = measurement_environment(tmp_path)
-    model_path = tmp_path / "model"
-    model_path.mkdir()
-    (model_path / "config.json").write_text('{"model_type": "test"}')
-    save_file({"q.weight": torch.ones(32, 32)}, str(model_path / "model.safetensors"))
-    values.update(MODEL_PATH=str(model_path), FORMATS="BF16",
-                  PROBE_PATH=str(tmp_path / "probe.pkl"), COST_PATH=str(tmp_path / "cost.pkl"))
-    settings.update(MODEL_PATH=values["MODEL_PATH"], FORMATS=values["FORMATS"])
-    Path(values["STAGE_SETTINGS_PATH"]).write_text(json.dumps(stage_settings_document(settings)))
-    assignment = tmp_path / "artifacts/layer_config.json"
-    assignment.write_text('{"q": "BF16"}')
-    Path(values["PROBE_PATH"]).write_bytes(pickle.dumps({"stats": {
-        "q": {"shape": (32, 32), "n_params": 1024}}}))
-    Path(values["COST_PATH"]).write_bytes(pickle.dumps({
-        "costs": {"q": {"BF16": {"weight_mse": 0.0}}},
-        "provenance": {"calib_hash": values["AUDIT_DRAW_HASH"]}}))
-    cache = ProductionWeightCache(weights={}, levers={}, metadata={
-        "source_binding": build_source_model_binding(model_path, dtype=torch.bfloat16)})
-    Path(values["PRODUCTION_RENDER_COST_CACHE_PATH"]).write_bytes(pickle.dumps(cache))
-    argv = validator_shell_args(tmp_path, values)
-    if purpose in {"selection", "held-out-selection"} and "--measurement-purpose" in argv:
-        index = argv.index("--measurement-purpose")
-        del argv[index:index + 2]
-    if purpose == "held-out-selection":
-        argv.extend(["--calib-skip-first", "8"])
-    if purpose == "changed-additivity":
-        candidate = tmp_path / "candidate.json"
-        candidate.write_text('{"q": "FP8_DYNAMIC"}')
-        argv[argv.index("--assignment") + 1] = f"selected={candidate}"
-    elif purpose == "many-additivity":
-        argv.extend(["--assignment", f"duplicate={assignment}"])
-    output = Path(argv[argv.index("--output") + 1])
-    monkeypatch.setattr(model_runtime, "initialize_model_runtime", lambda: None)
-    monkeypatch.setattr(validator, "require_cuda_hot_path", lambda *a: torch.device("cpu"))
-    monkeypatch.setattr(validator, "detect_profile_with_warning", lambda *a, **k: None)
-    monkeypatch.setattr(validator, "stage_multimodal", lambda path: (path, None))
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: Tokenizer())
-    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **k: None)
-    monkeypatch.setattr(validator, "load_bound_causal_lm",
-                        lambda *a, **k: (torch.nn.Linear(32, 32, bias=False),
-                                         {"missing_keys": [], "mismatched_keys": [], "error_msgs": []}))
-    monkeypatch.setattr(validator, "prefetch_safetensors_checkpoint", lambda *a, **k: {})
-    monkeypatch.setattr(validator, "cache_reference_log_probs", lambda *a, **k: None)
-    monkeypatch.setattr(validator, "_measure_inplace_assignment_kl",
-                        lambda *a, **k: (0.125, [0.125] * 8, {}))
-    monkeypatch.setattr(validator.read_traffic, "assignment_read_traffic_claim", lambda *a, **k: {})
-    if purpose in {"changed-additivity", "many-additivity"}:
-        with pytest.raises(SystemExit) as error:
-            validator.main(argv)
-        assert error.value.code == 2
-        assert "one current base assignment" in capsys.readouterr().err
-        assert not output.exists()
-    elif purpose == "selection":
-        with pytest.raises(ValueError, match="held-out violation"):
-            validator.main(argv)
-        assert not output.exists()
-    else:
-        assert validator.main(argv) == 0
-        measured = json.loads(output.read_text())
-        assert measured["results"][0]["kl_mean"] == 0.125
-        if purpose == "additivity":
-            assert measured["calibration"]["measurement_purpose"] == "additivity"
-            assert measured["calibration"]["in_sample"] is True
-            assert measured["calibration"]["held_out_check"]["cost"]["overlap"] == [values["AUDIT_DRAW_HASH"]]
-            assert assignment_kl_measurement(output, assignment, stage_settings_document(settings),
-                draw_digest=values["AUDIT_DRAW_HASH"], cache_path=values["PRODUCTION_RENDER_COST_CACHE_PATH"],
-                record=True) == (0.125, 0.0)
-        else:
-            assert measured["calibration"]["in_sample"] is False
-            assert measured["calibration"]["held_out_check"]["cost"]["overlap"] == []
+    template = None
+    for purpose in ("additivity", "selection", "held-out-selection", "changed-additivity", "many-additivity"):
+        with TemporaryDirectory(dir="/var/tmp") as directory:
+            tmp_path = Path(directory)
+            values, settings = measurement_environment(tmp_path)
+            model_path = tmp_path / "model"
+            model_path.mkdir()
+            (model_path / "config.json").write_text('{"model_type": "test"}')
+            save_file({"q.weight": torch.ones(32, 32)}, str(model_path / "model.safetensors"))
+            values.update(MODEL_PATH=str(model_path), FORMATS="BF16",
+                          PROBE_PATH=str(tmp_path / "probe.pkl"), COST_PATH=str(tmp_path / "cost.pkl"))
+            settings.update(MODEL_PATH=values["MODEL_PATH"], FORMATS=values["FORMATS"])
+            Path(values["STAGE_SETTINGS_PATH"]).write_text(json.dumps(stage_settings_document(settings)))
+            assignment = tmp_path / "artifacts/layer_config.json"
+            assignment.write_text('{"q": "BF16"}')
+            Path(values["PROBE_PATH"]).write_bytes(pickle.dumps({"stats": {
+                "q": {"shape": (32, 32), "n_params": 1024}}}))
+            Path(values["COST_PATH"]).write_bytes(pickle.dumps({
+                "costs": {"q": {"BF16": {"weight_mse": 0.0}}},
+                "provenance": {"calib_hash": values["AUDIT_DRAW_HASH"]}}))
+            cache = ProductionWeightCache(weights={}, levers={}, metadata={
+                "source_binding": build_source_model_binding(model_path, dtype=torch.bfloat16)})
+            Path(values["PRODUCTION_RENDER_COST_CACHE_PATH"]).write_bytes(pickle.dumps(cache))
+            if template is None:
+                # A failing stub records the argv and returns before it measures anything.
+                block = section('  AURA_ADDITIVITY_JSON=', '  if [[ -n "$AURA_MEASURED_KL" ]]; then')
+                result = run_shell(tmp_path, block, dict(values, AUDIT_VALIDATE_FAIL=1))
+                assert result.returncode == 0, result.stderr
+                calls = (tmp_path / "calls.txt").read_text().splitlines()
+                assert len(calls) == 1
+                template = tuple(arg.replace(str(tmp_path), "{workspace}") for arg in shlex.split(calls[0])[2:])
+            argv = [arg.replace("{workspace}", str(tmp_path)) for arg in template]
+            if purpose in {"selection", "held-out-selection"} and "--measurement-purpose" in argv:
+                index = argv.index("--measurement-purpose")
+                del argv[index:index + 2]
+            if purpose == "held-out-selection":
+                argv.extend(["--calib-skip-first", "8"])
+            if purpose == "changed-additivity":
+                candidate = tmp_path / "candidate.json"
+                candidate.write_text('{"q": "FP8_DYNAMIC"}')
+                argv[argv.index("--assignment") + 1] = f"selected={candidate}"
+            elif purpose == "many-additivity":
+                argv.extend(["--assignment", f"duplicate={assignment}"])
+            output = Path(argv[argv.index("--output") + 1])
+            assert not output.exists(), purpose
+            capsys.readouterr()
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(model_runtime, "initialize_model_runtime", lambda: None)
+                patch.setattr(validator, "require_cuda_hot_path", lambda *a: torch.device("cpu"))
+                patch.setattr(validator, "detect_profile_with_warning", lambda *a, **k: None)
+                patch.setattr(validator, "stage_multimodal", lambda path: (path, None))
+                patch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: Tokenizer())
+                patch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **k: None)
+                patch.setattr(validator, "load_bound_causal_lm",
+                              lambda *a, **k: (torch.nn.Linear(32, 32, bias=False),
+                                               {"missing_keys": [], "mismatched_keys": [], "error_msgs": []}))
+                patch.setattr(validator, "prefetch_safetensors_checkpoint", lambda *a, **k: {})
+                patch.setattr(validator, "cache_reference_log_probs", lambda *a, **k: None)
+                patch.setattr(validator, "_measure_inplace_assignment_kl",
+                              lambda *a, **k: (0.125, [0.125] * 8, {}))
+                patch.setattr(validator.read_traffic, "assignment_read_traffic_claim", lambda *a, **k: {})
+                if purpose in {"changed-additivity", "many-additivity"}:
+                    with pytest.raises(SystemExit) as error:
+                        validator.main(argv)
+                    assert error.value.code == 2, purpose
+                    assert "one current base assignment" in capsys.readouterr().err, purpose
+                    assert not output.exists(), purpose
+                    continue
+                if purpose == "selection":
+                    with pytest.raises(ValueError, match="held-out violation"):
+                        validator.main(argv)
+                    assert not output.exists(), purpose
+                    continue
+                assert validator.main(argv) == 0, purpose
+            measured = json.loads(output.read_text())
+            assert measured["results"][0]["kl_mean"] == 0.125, purpose
+            if purpose == "additivity":
+                assert measured["calibration"]["measurement_purpose"] == "additivity"
+                assert measured["calibration"]["in_sample"] is True
+                assert measured["calibration"]["held_out_check"]["cost"]["overlap"] == [values["AUDIT_DRAW_HASH"]]
+                assert assignment_kl_measurement(output, assignment, stage_settings_document(settings),
+                    draw_digest=values["AUDIT_DRAW_HASH"], cache_path=values["PRODUCTION_RENDER_COST_CACHE_PATH"],
+                    record=True) == (0.125, 0.0)
+            else:
+                assert measured["calibration"]["in_sample"] is False, purpose
+                assert measured["calibration"]["held_out_check"]["cost"]["overlap"] == [], purpose

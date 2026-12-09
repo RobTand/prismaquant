@@ -54,12 +54,13 @@ def cpu():
     return me.ru_utime + me.ru_stime + kids.ru_utime + kids.ru_stime
 
 
+_CONFIGURED = bridge._pinned_engine_config
+
+
 def set_engine(on):
-    for key in CONFIG:
-        os.environ.pop(key, None)
     os.environ.pop(bridge.ALWAYS_ENV, None)
+    bridge._pinned_engine_config = _CONFIGURED if on else lambda: None
     if on:
-        os.environ.update(CONFIG)
         os.environ[bridge.ALWAYS_ENV] = "1"
 
 

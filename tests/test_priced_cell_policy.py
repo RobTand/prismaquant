@@ -43,3 +43,18 @@ def test_priced_cell_ignores_malformed_activation_loss():
     row['act_dloss'] = 'invalid'
     proposal = price_cell(stats, row, format_name='BF16', policy=policy)
     assert proposal.predicted_dloss == 3.0
+
+
+# --- Moved from tests/test_priced_cell_basis.py (#6031). ---
+
+def test_aggregated_anchored_zero_keeps_its_measured_provenance():
+    cell = price_cell({}, {
+        'cost_source': 'production_arm_render',
+        'cost_currency': 'aura_predicted_dloss',
+        'fisher_application_count': 1,
+        'activation_pricing_applied': True,
+        'predicted_dloss': 0.0,
+    }, format_name='NVFP4', policy=CostPricingPolicy(0.0))
+    assert cell.predicted_dloss == 0.0
+    assert cell.activation_branch == 'weight_only_activation_calibrated'
+    assert not cell.unmeasured_activation_at_zero

@@ -44,7 +44,11 @@ def test_current_pin_retains_arithmetic_identities_and_publishes_rdna_extensions
     require_pinned_tessera_runtime()
     payload = _installed_payload()
     contract, table, pin = _parse_contract(payload), _parse_table(payload), load_tessera_serving_runtime_pin()
-    assert contract.contract_version == 83 and len(contract.cells) == 54 and len(contract.native_extensions) == 11
+    assert contract.contract_version == 86 and len(contract.cells) == 54 and len(contract.native_extensions) == 11
+    assert [lib["name"] for lib in contract.native_libraries] == ["tessera-wire-rs.so"]
+    assert {row["architecture"] for row in payload["construction"]["architectures"]} >= {
+        "Qwen4MoeForConditionalGeneration", "Qwen4ExpMTP",
+    }
     runtime.require_pin_native_extensions_match_contract(contract, pin)
     assert {
         "tessera_regdirect_routed", "tessera_two_term_fp8_quant",
