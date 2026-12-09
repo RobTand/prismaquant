@@ -369,8 +369,7 @@ def allocation_scope_meta(serving_target, context_by_unit, *, tp_degree=1) -> di
 def allocation_rung_allowability(args):
     """Load all explicitly supplied D41 builds once, through producer admission."""
     from .rung_allowability import load_rung_allowability, read_allowability_json
-    from .lane_eligibility import load_published_formats
-    from .tessera_runtime_contract import contract_path
+    from .tessera_runtime_contract import installed_runtime_snapshot
 
     root = args.tessera_rung_allowability_root
     builds_path = args.tessera_rung_kernel_builds
@@ -378,7 +377,9 @@ def allocation_rung_allowability(args):
         return None
     if root is None or builds_path is None:
         raise ValueError("D41 allowability root and independent kernel builds are required together")
-    formats = load_published_formats(contract_path=contract_path())
+    snapshot = installed_runtime_snapshot()
+    snapshot.require_exact_pin()
+    formats = snapshot.published_formats
     return {family: load_rung_allowability(root, format_entry=formats[family],
                                          expected_kernel_build=build)
             for family, build in read_allowability_json(builds_path).items()}
@@ -1042,6 +1043,18 @@ def load_serving_runtime_pin():
 
     try:
         return load_tessera_serving_runtime_pin()
+    except TesseraServingRuntimePinError as exc:
+        raise ServingRuntimePinError(str(exc)) from exc
+
+
+def require_exact_serving_runtime_pin(pin, *, installed_contract_sha256: str) -> None:
+    """:class:`ServingRuntimePinError` unless ``pin`` is the exact reviewed pin of these bytes."""
+    from .tessera_serving_runtime_pin import (
+        TesseraServingRuntimePinError, require_exact_tessera_runtime_pin,
+    )
+
+    try:
+        require_exact_tessera_runtime_pin(pin, installed_contract_sha256=installed_contract_sha256)
     except TesseraServingRuntimePinError as exc:
         raise ServingRuntimePinError(str(exc)) from exc
 

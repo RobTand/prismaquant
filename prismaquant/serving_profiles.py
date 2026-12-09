@@ -74,10 +74,11 @@ def _load_pinned_lane_tables() -> tuple[Any, Any, str]:
       ``:runtime_not_importable``, not ``absent``: "the pin names a runtime
       that is not installed here" and "no runtime is pinned" are different
       facts and must not share a token.
-    * The pin's ``contract_sha256`` against the loaded contract's digest. A
-      different table is not the pinned table, and reading route status off it
-      would make the field attest a runtime nobody pinned
-      (``:installed_contract_not_pinned``).
+    * The exact pin check (#6108): the pin must be resolved, equal the
+      reviewed constants, and bind the loaded contract's digest. A pending or
+      unreviewed pin, or a different table, is not the pinned table, and
+      reading route status off it would make the field attest a runtime
+      nobody pinned (``:installed_contract_not_pinned``).
 
     Both loaders come off the SAME file. Handing over only the eligibility
     table would leave ``resolve_payload_rung`` with no published formats, so
@@ -124,8 +125,10 @@ def _load_pinned_lane_tables() -> tuple[Any, Any, str]:
     if not table.present:
         return None, None, (
             f"serving_runtime_contract:{version}:contract_publishes_no_table")
-    if (pin.contract_sha256_is_resolved
-            and table.contract_sha256 != pin.contract_sha256):
+    try:
+        lane.require_exact_serving_runtime_pin(
+            pin, installed_contract_sha256=table.contract_sha256)
+    except lane.ServingRuntimePinError:
         return None, None, (
             f"serving_runtime_contract:{version}:installed_contract_not_pinned")
     return table, formats, ""

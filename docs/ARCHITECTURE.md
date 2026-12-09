@@ -3710,7 +3710,11 @@ must not admit unbound flat rows or reject a valid scoped census. #214
 fill/verify refusal assertions remain exact, and the installed-v11
 regression exercises actual table loading, scoped fill and replay. Both route.census and route.trace read
 the installed table only when the serving pin binds its exact bytes
-(`tessera_route_receipt._current_scoped_contract`, #6080).
+(`tessera_route_receipt._current_scoped_contract`, #6080). The lane
+resolver (`serving_profiles._load_pinned_lane_tables`, through the lane hook
+`tessera_lane.require_exact_serving_runtime_pin`) and the D41 allocation
+reader (`tessera_lane.allocation_rung_allowability`) apply the same exact pin
+check (#6108).
 
 
 An isolated PB install at this exact commit imports root
@@ -16939,8 +16943,8 @@ when the pin file itself is missing, and says so
 (`serving_profiles.ROUTE_STATUS_SOURCE_NO_PIN`); each other miss carries its
 own token — `:runtime_not_importable` (the pin names a runtime this checkout
 cannot import), `:pin_unreadable`, `:contract_publishes_no_table`,
-`:installed_contract_not_pinned` (the installed contract's digest is not the
-pin's) — so an `unattested` verdict always names WHICH fact was absent. The
+`:installed_contract_not_pinned` (the pin is pending, differs from the
+reviewed constants, or does not bind the installed contract's digest, #6108) — so an `unattested` verdict always names WHICH fact was absent. The
 resolver stays narrower than admission on purpose: it answers what the pinned
 table says about a lane's route, while `tessera_menu.route_admission` /
 `tessera_render.tessera_lane_admission` add the cell-evidence, lane-predicate
