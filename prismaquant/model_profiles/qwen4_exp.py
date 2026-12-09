@@ -112,12 +112,22 @@ class Qwen4MoeMtp(nn.Module):
         self.hyper_connection_mixer = qwen.Qwen4MoeTextGatedResidual(config, use_combine=False)
 
     def forward(self, inputs_embeds, body_hidden_states, position_ids, **kwargs):
-        from transformers.masking_utils import create_compression_mask
+        import inspect
+        from transformers.masking_utils import create_causal_mask
 
         embed = self.fc_embedding(self.pre_fc_norm_embedding(inputs_embeds))
         branches = self.pre_fc_norm_hidden(body_hidden_states).unflatten(-1, (self.config.hc_count, -1))
         hidden = (self.fc_hidden(branches) + embed.unsqueeze(-2)).flatten(-2)
         positions = position_ids.unsqueeze(0).expand(3, -1, -1)
+        cache_key = "cache" if "cache" in inspect.signature(create_causal_mask).parameters else "past_key_values"
+        mask = create_causal_mask(
+            config=self.config,
+            inputs_embeds=embed,
+            attention_mask=None,
+            position_ids=position_ids,
+            allow_is_causal_skip=False,
+            **{cache_key: None},
+        )
         hidden = self.layers[0](hidden, position_embeddings=self.rotary_emb(embed, positions),
-                                attention_mask=create_compression_mask(self.config, embed, None))
+                                attention_mask=mask)
         return self.hyper_connection_mixer(hidden)

@@ -827,13 +827,25 @@ def _mtp_capture_roster(plan, mtp_modules):
     return dense, packed, keys, shapes
 
 
-def _capture_mtp_packed(experts, groups, grams, max_rows, hidden_states, top_k_index, top_k_weights):
+def _capture_mtp_packed(experts, groups, grams, max_rows, hidden_states, top_k_index, top_k_weights, *, grouped=False):
     require(top_k_index.ndim == 2 and top_k_index.shape[0] == hidden_states.shape[0]
             and top_k_weights.shape == top_k_index.shape, "unexpected MTP expert routing tensor shape")
     flat_ids = top_k_index.reshape(-1)
     require(flat_ids.numel() == 0
             or (int(flat_ids.min()) >= 0 and int(flat_ids.max()) < experts.num_experts),
             "MTP expert routing ids out of bounds")
+    if grouped:
+        record = {}
+        out = grouped_experts.experts(experts, hidden_states, top_k_index, top_k_weights, record)
+        starts = [0, *record["ends"].tolist()]
+        require(starts[-1] == top_k_index.numel(), "MTP expert stack received sentinel expert ids")
+        for parent in ("gate_up_proj", "down_proj"):
+            rows = record[parent]
+            for expert, names in sorted(groups.get(parent, {}).items()):
+                start, end = starts[expert], starts[expert + 1]
+                if end > start:
+                    grams[names].accumulate(rows[start:end], max_rows)
+        return out
     slots = top_k_index.T.flatten()
     counts = slots.bincount(minlength=experts.num_experts + 1).tolist()
     order = slots.argsort(stable=True)
@@ -856,6 +868,16 @@ def _capture_mtp_packed(experts, groups, grams, max_rows, hidden_states, top_k_i
                 grams[names].accumulate(rows, max_rows)
         start = end
     return result
+
+
+def _route_checks_for(traces, batches, sequence, seen):
+    def route_check(module):
+        require(module not in seen, "native forward repeated a routed stack")
+        seen.add(module)
+        ids, weights = traces[module]
+        rows = slice(batches[sequence].start, batches[sequence].stop)
+        return ids[rows].reshape(-1, ids.shape[-1]), weights[rows].reshape(-1, weights.shape[-1])
+    return [(m, {}, partial(route_check, m)) for m in traces]
 
 
 def _collect_mtp_body_hidden(model, profile, fit, traces, guard, batches):
@@ -900,19 +922,11 @@ def _collect_mtp_body_hidden(model, profile, fit, traces, guard, batches):
                 "native forward did not visit every decoder layer once")
         for i, layer in enumerate(layers):
             layer_routes = routes[i]
-            with torch.no_grad(), ExitStack() as stack:
+            with torch.no_grad():
                 for sequence, (args, kwargs) in enumerate(arguments[i]):
                     seen = set()
-
-                    def route_check(module, _seq=sequence):
-                        require(module not in seen, "native forward repeated a routed stack")
-                        seen.add(module)
-                        ids, weights = layer_routes[module]
-                        rows = slice(batches[_seq].start, batches[_seq].stop)
-                        return ids[rows].reshape(-1, ids.shape[-1]), weights[rows].reshape(-1, weights.shape[-1])
-
-                    packed_checks = [(m, {}, partial(route_check, m)) for m in layer_routes]
-                    with projection_taps({}, packed_checks, lambda *a, **k: None):
+                    with projection_taps({}, _route_checks_for(layer_routes, batches, sequence, seen),
+                                         lambda *a, **k: None):
                         out = layer(hidden[sequence], *args, **kwargs)
                     require(seen == layer_routes.keys(), "native forward missed a routed stack")
                     hidden[sequence] = out[0] if isinstance(out, tuple) else out
@@ -929,7 +943,7 @@ def _collect_mtp_body_hidden(model, profile, fit, traces, guard, batches):
                 ]
         return body, residuals, head_inputs
 
-    # Fallback path for synthetic or non-replay models.
+    # Fallback path for synthetic or non-replay models: enforce pinned traces before publishing.
     residuals, head_inputs = [], []
     head = getattr(model, "lm_head", None)
     with torch.no_grad(), ExitStack() as stack:
@@ -943,16 +957,21 @@ def _collect_mtp_body_hidden(model, profile, fit, traces, guard, batches):
         stack.enter_context(layers[-1].register_forward_hook(cap_last))
         if head is not None:
             stack.enter_context(head.register_forward_pre_hook(cap_head, with_kwargs=True))
-        for b in batches:
-            model(input_ids=fit[b.start:b.stop], use_cache=False)
+        for sequence, b in enumerate(batches):
+            seen = set()
+            with projection_taps({}, _route_checks_for(traces, batches, sequence, seen), lambda *a, **k: None):
+                model(input_ids=fit[b.start:b.stop], use_cache=False)
+            require(seen == traces.keys(), "native forward missed a routed stack")
     require(len(residuals) == len(batches), "native forward did not produce final body residuals for every batch")
     return body, residuals, (head_inputs if len(head_inputs) == len(batches) else None)
 
 
-def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_rows, guard, *, batch=1):
+def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_rows, guard, *,
+                   batch=1, experts_impl="eager"):
     import inspect
 
     require(fit.shape[1] >= 2, "MTP Hessian capture requires sequence length >= 2")
+    use_grouped = experts_impl == grouped_experts.IMPLEMENTATION
     batches = [range(s, min(s + batch, fit.shape[0])) for s in range(0, fit.shape[0], batch)]
     body, residuals, head_inputs = _collect_mtp_body_hidden(model, profile, fit, traces, guard, batches)
     widths = {(name,): mod.weight.shape[1] for name, mod in dense.items()}
@@ -970,7 +989,8 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
             scope.enter_context(mod.register_forward_pre_hook(observe_linear, with_kwargs=True))
         for experts, groups in packed.items():
             scope.enter_context(patch.object(
-                experts, "forward", partial(_capture_mtp_packed, experts, groups, grams, max_rows)))
+                experts, "forward",
+                partial(_capture_mtp_packed, experts, groups, grams, max_rows, grouped=use_grouped)))
         for sequence, b in enumerate(batches):
             body_h = profile.mtp_body_hidden(
                 residuals[sequence], None if head_inputs is None else head_inputs[sequence])
@@ -982,12 +1002,13 @@ def _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_
             if needs_pos_mask:
                 from transformers.masking_utils import create_causal_mask
                 bsz, seqlen = h_in.shape[:2]
+                cache_key = "cache" if "cache" in inspect.signature(create_causal_mask).parameters else "past_key_values"
                 mtp_wrapper.mtp(
                     inputs_embeds=embeds, body_hidden_states=h_in,
                     position_embeddings=body.rotary_emb(embeds, pos.view(1, bsz, seqlen).expand(3, bsz, seqlen)),
                     causal_mask=create_causal_mask(
                         config=model.config, inputs_embeds=embeds, attention_mask=None,
-                        past_key_values=None, position_ids=pos),
+                        position_ids=pos, **{cache_key: None}),
                     position_ids=pos)
             else:
                 mtp_wrapper.mtp(embeds, h_in, pos)
@@ -1043,19 +1064,30 @@ def capture_mtp_hessians(spec, base, output, *, final_output, device="cuda"):
         require(mtp is not None, f"profile {profile.name} returned no MTP module")
         raw_mtp = profile.read_mtp_source_state_dict(str(source))
         load_complete_mtp_state_dict(profile, mtp, raw_mtp, where="pact capture-mtp-hessians", assign=True)
+        del raw_mtp
         head_dtype = next(model.parameters()).dtype
         mtp_wrapper = torch.nn.Module()
         mtp_wrapper.add_module("mtp", mtp)
-        mtp_wrapper.to(device=fit.device, dtype=head_dtype).eval()
+        # Move to device without casting FP32 buffers (e.g. rotary_emb.inv_freq); cast floating params only.
+        mtp_wrapper.to(device=fit.device).eval().requires_grad_(False)
+        for param in mtp_wrapper.parameters():
+            if param.is_floating_point() and param.dtype != head_dtype:
+                param.data = param.data.to(dtype=head_dtype)
         mtp_modules = dict(mtp_wrapper.named_modules())
         dense, packed, keys, shapes = _mtp_capture_roster(plan, mtp_modules)
+        experts_impl, batch = campaign_experts(plan)
+        if experts_impl == grouped_experts.IMPLEMENTATION and packed:
+            for experts in packed:
+                require(grouped_experts.supports(experts),
+                        f"MTP expert stack {type(experts).__name__} does not support {grouped_experts.IMPLEMENTATION}")
+            grouped_experts.use(mtp_wrapper)
         sizes = [_fit_entry_bytes(cols, max_rows) for _, cols in shapes.values()]
         required = sum(sizes) + max(sizes) + (64 << 20)
         require(disk_usage(output).free >= required, f"insufficient disk space for MTP fit Hessians: need {required} bytes")
         modules = {profile.live_to_recipe_name(k): v for k, v in model.named_modules()}
         traces = _fit_route_tensors(plan, spec, base, output, fit, modules)
         passes = _fit_mtp_layer(model, profile, mtp_wrapper, fit, dense, packed, traces, max_rows, guard,
-                                batch=campaign_experts(plan)[1])
+                                batch=batch, experts_impl=experts_impl)
         entries, counts, maxima, identities, max_file = _write_fit_layers(
             output, passes, keys, guard, lease, cuda=fit.is_cuda)
         lease.require_unchanged()
