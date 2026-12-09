@@ -1,218 +1,37 @@
 # PrismaQuant
 
-**Mixed-precision LLM quantization that chooses the right format for every weight matrix, selected on real end-to-end KL — shipped as artifacts that stock inference engines serve on an unforked runtime.**
+**Mixed-precision LLM quantization with PACT v2 rate-distortion allocation across NVFP4, FP8, and BF16 — shipping artifacts served on unforked vLLM via `compressed-tensors` or [Tessera](https://github.com/RobTand/tessera).**
 
-PrismaQuant's allocator is **AURA** (*Production-Faithful KL–Fisher Allocation*): a per-Linear cost model built from KL-Fisher probes of the full model multiplied against the *production-rendered* weight error — the exact bytes that ship — solved as a multi-choice knapsack, and gated by real KL measured on a held-out split before anything is published. Three output containers:
+PrismaQuant replaces hand-tuned per-layer precision heuristics with exact physical measurement and optimization. **PACT v2** combines **Joint AURA / B2** production-faithful sensitivity with exact integer wire bytes, live GPU resident-memory censuses, and A/A-qualified kernel commingling receipts — solved as an exact multi-constraint frontier by `pact-solve-rs` and gated on held-out full-vocabulary vLLM KL before publication.
 
-- **`compressed-tensors`** — vanilla vLLM serves it natively (`vllm serve $WORK_DIR/exported`), no custom kernels. NVFP4 / FP8 / BF16 per Linear, CUTLASS kernels on Blackwell.
-- **GGUF, deprecated** — retained for existing use, with no further fixes or enhancements. See the [GGUF lane's historical reference](docs/lanes/gguf.md).
-- **Tessera** — the Tessera trellis wire, served by **Tessera's own** out-of-tree vLLM plugin (`tessera.serving`, `quant_method = "tessera"`), using native kernels only. Still an unforked vLLM: install the exact commit in `prismaquant/tessera_runtime/tessera_serving_runtime_pin.json`, no core patches; a route the pinned contract does not device-qualify fails closed. The lane is declared and fail-closed unless the installed Tessera IS that commit and its packaged `runtime_contract.json` hashes to the pinned digest.
+[Production Campaigns & Results](#production-campaigns--results) · [How PACT v2 Works](#how-pact-v2-works) · [Containers & Hardware Tiers](#containers--hardware-tiers) · [Architectures](#architectures) · [Quick Start](#quick-start) · [Rust Engines & Layout](#rust-engines--layout) · [Build, CI & Method Discipline](#build-ci--method-discipline) · [License](#license)
 
 ---
 
-## Headlines
+## Production Campaigns & Results
 
-All quality numbers below are **served-artifact measurements** (exact vLLM KL-vs-BF16 on held-out text, or deterministic benchmark runs on the served endpoint) — never local screens.
+All headline quality numbers below are **served-artifact measurements** (exact full-vocabulary vLLM KL-vs-BF16, direct perplexity, tail metrics, or deterministic served benchmarks) — never local proxy screens.
 
-**Qwen3.6-27B PrismaAURA 5.5 bpp — tool-use fidelity above full precision.**
+### PACT v2 + Tessera Validation & Production Campaigns
 
-| Artifact | ToolEvalBench (hardmode, temp 0, same seed) |
-|---|---:|
-| **Qwen3.6-27B PrismaAURA 5.5 (23 GB)** | **91 / 100** |
-| Qwen3.6-27B BF16 (full precision) | 86 / 100 |
-| Qwen3.6-27B prior flagship (5.31 bpp) | 85 / 100 |
+- **LFM2.5-8B-A1B Hybrid Dense+MoE (`T=2` multi-term, GB10, `2,142` quantizable Linears):** Zero-heuristic 3-family allocation (`wave2b-wire-match`, `4.06 bpp`, `5.55 GB` resident) beats uniform `BF16 R1024` on **8/8 held-out windows** (`KL 0.1928` vs `0.2124`, `PPL 49.54` vs `49.67` BF16 teacher). The Kneedle knee (`compact-3774`, `3.77 bpp`) cuts KL **−30.4%** vs uniform `E2M1@T2` (`0.1989` vs `0.2860`) and **−43.8%** vs `T=1`. Under stock vLLM `FULL_DECODE_ONLY` CUDA graphs, frontier PACT checkpoints decode **1.22–1.73× faster** than the BF16 teacher (`65.1 / 185.5 / 300.6 tok/s` at B=1/4/8 vs `53.2 / 115.5 / 173.7 tok/s`). ([Full GB10 report](docs/measurements/2026-12-03-pact-v2-lfm25-8b-a1b-t2-gb10.md))
+- **Qwen3-0.6B Full-28-Layer Crossover (GB10, `196` Linears):** Under tight-RAM decode (`3.81 bpp`), PACT v2 selects W4A16+W4A8 (`0` W4A4), cutting full-vocab KL **4.46×** vs uniform W4A4 (`0.1391` vs `0.6208`, 8/8 windows) and trimming live GPU RAM **−44.8%** vs unconstrained decode. Under a prefill latency SLO with headroom, the same solver shifts to W4A8 (`2.57×` faster M512 prefill). ([Full GB10 report](docs/measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md))
+- **Qwen4-35B-A3B MoE (active flagship campaign `#5774`):** Native `qwen4_exp` profile with decoupled NVMe-tap Stage 1 B2 scoring (**4.33× faster**, **4.96× more work/J**, and `63.5 GB` vs `87.1 GB` peak cgroup memory on GB10 at `2.34e-6` max relative diff), paired with multi-rung Tessera bitrate ladders and untied `lm_head`/MTP support. ([Stage 1 report](docs/measurements/2026-12-07-qwen4-stage1-b2-gb10.md))
 
-Served KL-vs-BF16 0.0342 — a −40.9% reduction over the prior AURA build at the same bpp, from adding the FP8 middle rung to the menu plus render/export fidelity fixes. [`rdtand/Qwen3.6-27B-PrismaAURA-5.5bit-vllm`](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaAURA-5.5bit-vllm)
+### Published Hugging Face Artifacts
 
-**Ornith-1.0-35B-A3B PrismaAURA 4.75 bpp — 70 GB → 23 GB, KL 0.0143.**
+The artifact family is at **~400k+ downloads** on Hugging Face ([`rdtand`](https://huggingface.co/rdtand)):
 
-Served confident KL-vs-BF16 **0.0143** (top-1 agreement 98.6%), with a grafted MTP head for speculative decoding (91.3% acceptance at position 0). [`rdtand/Ornith-1.0-35B-PrismaAURA-4.75bit-vllm-MTP`](https://huggingface.co/rdtand/Ornith-1.0-35B-PrismaAURA-4.75bit-vllm-MTP)
+- **Qwen3.6-27B PrismaAURA 5.5 bpp (23 GB):** ToolEvalBench **91 / 100** vs BF16 **86 / 100** (hardmode, temp 0, same seed); served KL-vs-BF16 **0.0342** (−40.9% over prior 5.31 bpp flagship).
+- **Ornith-1.0-35B-A3B PrismaAURA 4.75 bpp + MTP (70 GB → 23 GB):** Served confident KL-vs-BF16 **0.0143** (98.6% top-1 agreement, 91.3% MTP position-0 acceptance).
+- **Qwen3.6-35B-A3B 4.75 bpp:** Wins **8 of 9** zero-shot metrics vs uniform NVFP4 while shipping **2 GB smaller** with ~90 fewer Linears in BF16 (mean zero-shot delta −0.56 pp vs −2.21 pp).
 
-**Qwen3.6-35B-A3B 4.75 bpp — wins 8 of 9 zero-shot metrics vs uniform NVFP4.**
-
-Against RedHatAI's uniform NVFP4 quantization (342 hand-picked BF16 ignores), the measured allocation ships **2 GB smaller with ~90 fewer Linears in BF16** and lands ~4× closer to BF16 on mean zero-shot delta (−0.56 pp vs −2.21 pp). Uniform precision collapses the ~5% of genuinely sensitive Linears; measurement finds them. [`rdtand/Qwen3.6-35B-A3B-PrismaQuant-4.75bit-vllm`](https://huggingface.co/rdtand/Qwen3.6-35B-A3B-PrismaQuant-4.75bit-vllm)
-
-**Tencent Hy3 295B-A21B → 103.7 GB GGUF — serves on a single DGX Spark.**
-
-A 295B/21B-active MoE quantized from the BF16 source to 2.80 bpp by measured allocation over the GGUF k-quant + IQ menu (streaming probe — the model never fits in memory; byte-budget selection targets the box, not a curve heuristic). **No quality claims** — models at this scale can't be KL-validated against their BF16 teacher on the target hardware; validation is load + coherent-generation smokes and bit-exact packing. [`rdtand/Hy3-295B-A21B-PrismaQuant-2.8bit-gguf-vllm`](https://huggingface.co/rdtand/Hy3-295B-A21B-PrismaQuant-2.8bit-gguf-vllm), plus a [5.3-bit `compressed-tensors` variant with MTP for two Sparks](https://huggingface.co/rdtand/Hy3-295B-A21B-PrismaQuant-5.3bit-2xSpark-vllm).
-
-The artifact family is at **~400k downloads** on Hugging Face ([`rdtand`](https://huggingface.co/rdtand)).
-
----
-
-## Quick start
-
-**compressed-tensors lane (vLLM):**
-
-```bash
-export MODEL_PATH=/path/to/model
-export WORK_DIR=./dq-runs/mymodel
-export FORMATS=NVFP4,FP8_DYNAMIC,BF16   # the production menu — FP8 belongs in every recipe
-export TARGET_BITS=4.75
-# COST_MODE=aura (KL-Fisher x production-rendered dW) is the only cost mode since #3448.
-export SELECTION_MODE=validated-surrogate  # real-KL frontier selection (default: surrogate)
-
-./prismaquant/run-pipeline.sh
-vllm serve $WORK_DIR/exported --quantization compressed-tensors
-```
-
-**GGUF lane, deprecated (historical command):**
-
-```bash
-export EXPORT_CONTAINER=gguf TARGET_PROFILE=gguf COST_MODE=local
-export PRODUCTION_CACHE=0 PRODUCTION_RECACHE=0
-export FORMATS=IQ2_XS,IQ3_XXS,IQ4_XS,Q4_K,Q5_K,Q6_K,Q8_0
-export TARGET_BITS=2.9
-
-./prismaquant/run-pipeline.sh
-```
-
-Every stage is also runnable on its own; the allocator takes the same menu as a
-flag, so a re-solve against existing probe/cost artifacts needs no re-measurement:
-
-```bash
-python -m prismaquant.allocator --formats NVFP4,FP8_DYNAMIC,BF16 \
-  --probe      $WORK_DIR/artifacts/probe.pkl \
-  --costs      $WORK_DIR/artifacts/cost.pkl \
-  --layer-config $WORK_DIR/artifacts/layer_config.json \
-  --pareto-csv $WORK_DIR/artifacts/pareto.csv \
-  --target-bits 4.75
-```
-
-The native pipeline runs probe → cost → allocator → export with fail-fast
-configuration gates. It prints the open shipcard slots after export; the serving
-lane must complete the serving and quality gates separately before shipping.
-Models too large for memory (200B+ MoE) run the streaming layer-by-layer path — peak memory is bounded by ~1 layer + a tunable cache.
-
----
-
-## How AURA works
-
-Mixed-precision quantization splits into two orthogonal questions:
-
-- **Local (well-studied):** given a fixed format, how do you round this one Linear best? GPTQ, scale search, activation ordering — the per-tensor toolkit runs *under* whatever format is chosen.
-- **Global (PrismaQuant's contribution):** how many bits should each Linear get, and in which hardware format? A per-Linear allocation of a total bit budget across the format menu.
-
-AURA answers the global question with three commitments:
-
-**1. A KL-faithful per-Linear cost.** The classical additive cost is `½ · H_trace · MSE_W` — a Fisher-diagonal trace times weight round-trip error. AURA replaces both halves: the sensitivity comes from KL-Fisher probes of the full model (the adjoint of the end-to-end KL objective, not a layer-local proxy), and the error term is measured on the **production-rendered** weights — GPTQ, joint scale optimization, activation ordering, the exact render that ships — not a raw round-trip. On served A/Bs at matched bpp this cost beats the strong `h_trace × output_mse` baseline by **−38% KL on a 4B model and −17.9% on 27B** (replicated across two calibration corpora).
-
-**2. Production-faithfulness as an invariant.** The cost the allocator measures, the KL the validator measures, and the bytes the exporter ships all come from **one weight cache** — no rendering confound anywhere in the loop. On the GGUF lane the same contract holds through the imatrix: the calibration weighting used to measure a format's cost is byte-identical to the weighting used to pack it (enforced bit-exact against gguf-py, the llama.cpp reference decoder).
-
-**3. Surrogates generate, real KL selects.** The additive surrogate is a candidate generator, never the ship decision. The allocator renders a Pareto sweep of candidates, each is measured with **real end-to-end KL on a held-out split** (disjoint from everything the cost stage saw), and the shipping point is picked on the measured `(bpp, KL)` frontier. Outside the surrogate's trust region, bpp order ≠ KL order: on the 27B, the surrogate's own knee picks 5.86 bpp / KL 0.056 while validated selection picks 5.31 bpp / KL 0.015 — smaller *and* 3.7× better, which is what end-to-end measurement buys over trusting the model of the cost.
-
-**MoE hybrid.** Smooth per-Linear costs are structurally blind to router flips: quantizing a routed expert can change *which* experts fire, and no local error term sees that. AURA therefore allocates non-expert weights from the smooth cost and packed routed experts from **measured empirical unit-KL** (each expert-tier choice scored end-to-end), merged into one knapsack.
-
-**What we measured and dropped.** The cross-layer-interaction literature (CLADO's pairwise IQP, HAWQ-V3's second-order ILP, cooperative-game formulations) models the coupling between Linears. We built the full L2 perturbed-activation cascade and ran the head-to-head on the served metric: cross-layer modeling bought **−1.5%**; AURA's better per-Linear cost bought **−38.5%** on the same A/B. Per-Linear cost fidelity was the lever; interaction modeling was not. That experiment — and the rest of the rejected-methods catalog (pairwise QUBO, Lagrangian λ-bisection as a selector, top-K Hessian covering, polish DPs that regress under the real-KL gate) — is documented in the paper. Negative results are recorded with their durable lesson; we don't re-litigate them silently.
-
-Full derivations, the additivity/cancellation analysis, and the served evidence: [`paper/main.pdf`](paper/main.pdf).
-
-**Independent-context research pricing.** Joint-AURA plans may bind an explicit
-`joint_eval_draw` training-token artifact separately from the immutable encoding/H
-calibration. The original candidate bytes, activation scales and their calibration
-receipts remain unchanged; Stage A/B, band headers and read manifests bind the new
-Fisher draw, actual sequence shape and explicit probe count (at least two). The
-existing subset-only `joint_eval` and independent draw are mutually exclusive.
-Signed paired samples and actual expert token/call counts retain their exact draw
-identities. These outputs are diagnostic research, refused by shipping allocation;
-they do not turn an old capture into a new context or establish held-out quality.
-Probe-count forecasts from a small retained pilot are conditional planning numbers,
-not population-variance or served-KL precision guarantees. CPU/GPU execution and
-staged NVMe/RAM consumption use Flux admission and byte-integrity checks.
-In default dev mode, recorded-versus-running identity or provenance differences
-are stamped and continue under `dev_mode.seal_check`; no re-seal or cache adoption
-is required. Certified mode remains explicit.
-
----
-
-## Pipeline
-
-```
-incremental_probe ──────► probe.pkl        (KL-Fisher sensitivity per Linear; streaming for 200B+)
-        │
-cost stage ─────────────► cost.pkl         (COST_MODE=aura: KL-Fisher × production-rendered dW;
-        │                                   MoE hybrid merges measured expert unit-KL)
-allocator ──────────────► layer_config.json + Pareto candidates
-        │                                  (multi-choice knapsack; fused-sibling & packed-MoE
-        │                                   format coherence via union-find promotion)
-validate_assignments_kl ► held-out real-KL per candidate
-select_validated_frontier► the shipping point, picked on measured (bpp, KL)
-        │
-export ─────────────────► exported/        (compressed-tensors  OR  GGUF via export_gguf)
-        │
-validate_native_export ─► engine load + greedy-decode smoke (eager and graph mode)
-validate_quantized_model► PPL / p99 per-prompt NLL / MTP-acceptance ship gate
-```
-
-Every hot path is GPU-bound by design; the pipeline refuses to run on CPU.
-
----
-
-## Formats
-
-**compressed-tensors container (vLLM-native):**
-
-| Format | Role |
-|---|---|
-| NVFP4 | W4A4, group-16 FP8 block scales; CUTLASS on Blackwell — the 4-bit workhorse |
-| FP8_DYNAMIC / FP8_E4M3 | the 8-bit rung — on the menu in every production recipe; it's what bends the rate-distortion curve into a knee |
-| BF16 | passthrough only (never synthesized from a quantized source) |
-| FP8_SOURCE | byte-exact passthrough of natively-FP8 checkpoints (lossless at ~8 bpp) |
-| MXFP4/6/8, INT4/INT8, NVFP4A16 | registry-supported research rungs, excluded from defaults where a served kernel or a Pareto case is missing |
-
-**GGUF container (llama.cpp + vLLM GGUF plugin):**
-
-| Format | bpw |
-|---|---|
-| Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_0 | 2.625 / 3.44 / 4.5 / 5.5 / 6.56 / 8.5 |
-| IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS / IQ4_NL | 2.06 – 4.5 (E8-lattice codebooks; the sub-Q2_K regime) |
-
-GGUF quantizers are PrismaQuant's own GPU implementations (imatrix-weighted grid/least-squares search, exhaustive codeword search for IQ), validated bit-exact against gguf-py. GPTQ-under-frozen-scales is available for the k-quants as a research lever. The allocator is serving-profile-aware in both containers: it never picks a format the target engine can't serve at that tensor's shape.
-
----
-
-## Codebook lane (gridbook) — RETIRED 2026-09-02
-
-PrismaQuant carried a fourth container for most of 2026: the **NVFP4-CB /
-FP8-CB** product-codebook formats, served by the separately released
-[`gridbook`](https://github.com/RobTand/gridbook) out-of-tree vLLM plugin. It
-worked — it put a 295B/21B-active model on **one** DGX Spark at 2.9 bpw with
-prefill 89 tok/s against the same model's GGUF IQ artifact at 42 tok/s
-([`rdtand/Hy3-295B-A21B-gridbook-2.9bit-vllm`](https://huggingface.co/rdtand/Hy3-295B-A21B-gridbook-2.9bit-vllm),
-which is **not** withdrawn) — and it is retired anyway, because PrismaQuant
-carries **one** non-vLLM-native wire and that wire is now Tessera's.
-
-`EXPORT_CONTAINER=nvfp4_cb` fails with `exit 2`. The producer-side lane — pins,
-exporter, serving profiles, ship gates, tests, and the lane's 27 documents
-including every served measurement — is archived at
-[`archive/gridbook_lane_2026-09-02/`](archive/gridbook_lane_2026-09-02/).
-
----
-
-## Architectures
-
-First-class profiles in-tree:
-
-- **Qwen3 / 3.5 / 3.6** — original Qwen3 dense + 30B-A3B routed MoE; 3.5/3.6 packed-3D MoE + MTP heads and Gated-DeltaNet hybrids
-- **Tencent Hy3** (`hy_v3`) — 295B/21B-active, 192-expert MoE + MTP sidecar
-- **DeepSeek-V4-Flash** (vendored transformer + profile) — ~285B total by checkpoint arithmetic, 281,263,734,784 probe-measured quantizable parameters (166.9 GB on disk), per-expert-Linear MoE. The 671B headline belongs to the DeepSeek-V3 family and does not describe Flash; size claims here are per-checkpoint from the probe inventory, never the family headline.
-- **MiniMax M2 / M2.7** — nested per-expert MoE, native-FP8 source
-- **Gemma4** — multi-layer-type rope, KV sharing, visual/text profiles
-- **LFM2.5** — per-expert MoE + short-conv layers
-- **poolside Laguna** (`laguna`) — 117B/256-expert sparse MoE, separate DFlash drafter as the MTP-analog
-
-A new architecture is a `model_profiles/` registration (structure spec JSON + a small profile class); most of the fused-group and naming plumbing is auto-derived from the vLLM model class, so ports land in ~30–200 LoC.
-
----
-
-## Published artifacts
-
-| Model | Artifact |
+| Model | Published Artifacts |
 |---|---|
 | Qwen3.6-27B | [PrismaAURA 5.5 bpp](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaAURA-5.5bit-vllm) · [5.31 bpp prior flagship](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm) (DOI 10.57967/hf/8656) · [v1 5.5 bpp](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaQuant-5.5bit-vllm) |
 | Qwen3.6-35B-A3B | [4.75 bpp](https://huggingface.co/rdtand/Qwen3.6-35B-A3B-PrismaQuant-4.75bit-vllm) |
 | Ornith-1.0-35B | [PrismaAURA 4.75 bpp + MTP](https://huggingface.co/rdtand/Ornith-1.0-35B-PrismaAURA-4.75bit-vllm-MTP) |
-| Tencent Hy3 295B-A21B | [2.8 bpp GGUF, single Spark](https://huggingface.co/rdtand/Hy3-295B-A21B-PrismaQuant-2.8bit-gguf-vllm) · [5.3 bpp CT + MTP, 2× Spark](https://huggingface.co/rdtand/Hy3-295B-A21B-PrismaQuant-5.3bit-2xSpark-vllm) |
+| Tencent Hy3 295B-A21B | [5.3 bpp CT + MTP, 2× Spark](https://huggingface.co/rdtand/Hy3-295B-A21B-PrismaQuant-5.3bit-2xSpark-vllm) · [2.8 bpp GGUF, single Spark](https://huggingface.co/rdtand/Hy3-295B-A21B-PrismaQuant-2.8bit-gguf-vllm) *(no KL claims: BF16 teacher does not fit on target hardware; load, smoke & bit-exact checks only)* |
 | Qwen3.5-122B-A10B | [4.75 bpp](https://huggingface.co/rdtand/Qwen3.5-122B-A10B-PrismaQuant-4.75bit-vllm) |
 | Mistral-Medium-3.5-128B | [4.75 bpp](https://huggingface.co/rdtand/Mistral-Medium-3.5-128B-PrismaQuant-4.75-vllm) |
 | MiniMax-M2.7 | [3.20 bpp](https://huggingface.co/rdtand/MiniMax-M2.7-PrismaQuant-3.20bit-vllm) |
@@ -221,24 +40,131 @@ A new architecture is a `model_profiles/` registration (structure spec JSON + a 
 
 ---
 
-## Method discipline
+## How PACT v2 Works
 
-The rules this project holds itself to, because low-bit quantization results are unusually easy to overstate:
+Mixed-precision quantization has two orthogonal parts: **local rounding** (given a fixed format, how to encode one weight matrix via GPTQ, scale optimization, or trellis coding) and **global allocation** (which format, bitrate, and activation contract each weight matrix or MoE stack should receive under real wire, VRAM, and latency limits). PrismaQuant solves the global problem in five fail-closed stages:
 
-- **Promote on the serving metric, not the screen.** A win counts only when it holds on exact full-vocab vLLM KL-vs-BF16 and direct perplexity *on the served artifact* at matched bpp. We have watched local-PPL "wins" invert on the served A/B more than once; those methods are archived with the lesson, not quietly dropped.
-- **KL screens, it doesn't ship alone.** Lower mean KL can hide a heavier tail; candidates also clear direct PPL, p99 per-prompt NLL, and tool-use benchmarks before publication.
-- **Held-out means held-out.** Selection KL uses text the cost stage never saw.
-- **No hand-tuned bans.** If the allocator picks something that breaks, the cost model is wrong — fix the measurement, don't constrain the optimizer. The only constants allowed are ones derived from a dtype's numerical precision.
-- **No quality claims we can't back.** The 295B artifact ships with an explicit "no quality claims" section because its teacher can't be measured on the target hardware. Provenance (git commit, calibration hash, assignment hash) is baked into every artifact's metadata.
+```text
+Stage 1: Probe / Joint AURA (B2) ──► production-rendered ΔKL sensitivity per Linear & routed MoE stack
+            │                        (streaming / NVMe-tap decoupled passes bound RAM for 35B–295B+)
+Stage 2: Physical Pricing        ──► exact wire bytes + live resident VRAM census
+            │                        + A/A-qualified kernel commingling latency (commingling_penalties.v1)
+Stage 3: PACT v2 Exact Solver    ──► pact-solve-rs integer frontier search under wire, VRAM & SLO caps
+            │                        (independently repriced & verified against canonical optima)
+Stage 4: Container Export        ──► exported/ (compressed-tensors OR Tessera serving checkpoint)
+            │                        (one canonical weight cache — priced bytes == shipped bytes)
+Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tail (p99/kl_max),
+                                     uniform-control dominance, route census & tamper-evident shipcard
+```
+
+- **Production-faithful sensitivity (Joint AURA / B2):** Replaces layer-local proxy costs with full-model KL-Fisher probes multiplied against the **exact production-rendered weight error** that ships — eliminating rendering confounds between costing, validation, and export. On served A/Bs, per-Linear cost fidelity delivered **−38.5% KL** whereas pairwise cross-layer interaction modeling delivered only **−1.5%**; full derivations and rejected-methods records live in [`paper/main.pdf`](paper/main.pdf).
+- **Exact multi-constraint search (`pact-solve-rs`):** Instead of heuristic bans or unconstrained bit budgets, PACT v2 optimizes over exact integer wire bytes, per-rank live resident VRAM, and measured cross-family kernel commingling deltas (`26×`+ faster than the Python reference with zero replay discrepancies; [benchmark](docs/measurements/2026-12-02-pact-solve-rs-benchmark.md)).
+- **Surrogates generate, real KL selects:** The solver generates Pareto proposals; the shipping checkpoint is selected on held-out **real end-to-end served KL**, checked against a byte-matched uniform control, and sealed into a digest-verified shipcard (`pq-shipcard-rs`).
+
+---
+
+## Containers & Hardware Tiers
+
+### Active Output Containers
+
+| Container | Runtime | Formats & Role |
+|---|---|---|
+| **`compressed-tensors`** | Stock unforked vLLM (`--quantization compressed-tensors`) | Native `NVFP4` (W4A4), `FP8_DYNAMIC` / `FP8_E4M3` (W8A8), `BF16` passthrough, and lossless `FP8_SOURCE` passthrough; CUTLASS kernels on Blackwell. |
+| **[Tessera](https://github.com/RobTand/tessera)** | Unforked vLLM + out-of-tree `tessera.serving` plugin (`tessera` / `tessera_activation_v1`) | Continuous-rate trellis wire (`q256` grid) across `TESSERA_E2M1_K2` (W4A4), `TESSERA_E4M3_K1` (W8A8), and `TESSERA_BF16_K1` (W16A16) with `T=1` and two-term `T=2` activation contracts. Fail-closed against the commit and `runtime_contract.json` digest pinned in [`tessera_serving_runtime_pin.json`](prismaquant/tessera_runtime/tessera_serving_runtime_pin.json). |
+
+*Retired / deprecated containers:* **GGUF** is deprecated with no further enhancements ([historical reference](docs/lanes/gguf.md)). The **Gridbook** codebook lane (`EXPORT_CONTAINER=nvfp4_cb`) was retired 2026-09-02 ([archive](archive/gridbook_lane_2026-09-02/)).
+
+### Platform & Memory Tiering
+
+- **PACT platform tiers ([`pact_platform_tiers.py`](prismaquant/pact_platform_tiers.py)):**
+  - `blackwell` (`sm_100`, `sm_120`, `sm_121` GB10): `W4A4 + W8A8 + W16A16`
+  - `fp8` (`sm_89`, `sm_90`, RDNA4 `gfx1201`, CDNA3 `gfx942`, Apple M5): `W8A8 + W16A16`
+  - `a16` (Ampere `sm_80`/`sm_86`, RDNA3/3.5 `gfx1100`/`gfx1151`, Apple M1–M4): `W16A16`
+- **Topology-aware scratch tiering ([`hardware_tiers.py`](prismaquant/hardware_tiers.py)):** Queries device capabilities directly (`is_integrated`) rather than hardcoding host names. On unified memory (DGX Spark, Apple Silicon), Host RAM shares the physical pool and is never treated as a spill tier; on discrete GPUs, pinned Host RAM is Tier 1 before bandwidth-ordered local NVMe or RDMA-backed scratch tiers.
+
+---
+
+## Architectures
+
+First-class profiles in `prismaquant/model_profiles/`:
+
+- **Qwen4 MoE (`qwen4_exp`)** — sparse MoE decoder + PLE n-gram embeddings + untied `lm_head` & MTP draft support
+- **Qwen3 / 3.5 / 3.6 (`qwen3`, `qwen3_5`, `qwen3_5_dense`)** — dense, routed MoE, packed-3D MoE, Gated-DeltaNet hybrids, and MTP heads
+- **LFM2.5 MoE (`lfm2_moe`)** — hybrid ShortConv + routed MoE with tied vocabulary support
+- **GLM-5.3-Flash (`glm5_next`)** — hybrid linear attention + sparse attention + routed MoE + MTP
+- **Tencent Hy3 (`hy_v3`)** — 295B/21B-active 192-expert MoE + MTP sidecar
+- **DeepSeek-V4-Flash (`deepseek_v4`)** — ~285B total (281,263,734,784 probe-measured quantizable parameters), per-expert-Linear MoE
+- **Gemma4 (`gemma4`)** — multi-layer-type RoPE, KV sharing, visual/text profiles
+- **MiniMax M2 / M2.7 (`minimax_m2`)** — nested per-expert MoE, native-FP8 source
+- **poolside Laguna (`laguna`)** — 117B/256-expert sparse MoE with DFlash drafter
+
+Adding a new architecture requires a `model_profiles/` registration (structure spec + small profile class); fused-group and module-naming plumbing is largely auto-derived from the vLLM model class.
+
+---
+
+## Quick Start
+
+Requires **Python >= 3.12**. Optional extras: `pip install -e '.[serve]'` (vLLM), `'.[task-suite]'` (`lm-eval`), `'.[test]'`.
+
+**1. `compressed-tensors` pipeline (vLLM-native):**
+
+```bash
+export MODEL_PATH=/path/to/model
+export WORK_DIR=./dq-runs/mymodel
+export FORMATS=NVFP4,FP8_DYNAMIC,BF16
+export TARGET_BITS=4.75
+export SELECTION_MODE=validated-surrogate
+
+./prismaquant/run-pipeline.sh
+vllm serve "$WORK_DIR/exported" --quantization compressed-tensors
+```
+
+**2. PACT v2 exact solver & replay (pure CPU, backed by `pact-solve-rs`):**
+
+```bash
+python -m prismaquant.pact_v2_cli --help
+```
+
+**3. Standalone re-allocation against existing probe/cost artifacts:**
+
+```bash
+python -m prismaquant.allocator --formats NVFP4,FP8_DYNAMIC,BF16 \
+  --probe "$WORK_DIR/artifacts/probe.pkl" \
+  --costs "$WORK_DIR/artifacts/cost.pkl" \
+  --layer-config "$WORK_DIR/artifacts/layer_config.json" \
+  --pareto-csv "$WORK_DIR/artifacts/pareto.csv" \
+  --target-bits 4.75
+```
+
+---
+
+## Rust Engines & Layout
+
+CPU hot paths (exact search, DP allocation, cryptographic I/O, catalog & shipcard verification) are implemented as **14 Rust crates** under `rust/crates/` (Rust edition 2024, built via Bazel `rules_rust`, with `#![forbid(unsafe_code)]` on `pact-solve-rs`):
+
+- **Search & allocation:** [`pact-solve-rs`](rust/crates/pact-solve-rs), [`pq-allocator-core-rs`](rust/crates/pq-allocator-core-rs), `pq-alloc-candidates-rs`, `pq-tessera-allocator-rs`, `pq-frontier-trace-rs`
+- **Pricing & cost kernels:** `pq-anchored-cost-rs`, `pq-measured-prices-rs`, `pq-rate-surface-rs`, `pq-joint-quanta-rs`
+- **I/O, integrity & tooling:** [`pq-io-rs`](rust/crates/pq-io-rs) (fused `pread`/copy + OpenSSL EVP SHA-256, safetensors streaming, async spill ring), [`pq-catalog-rs`](rust/crates/pq-catalog-rs), [`pq-shipcard-rs`](rust/crates/pq-shipcard-rs), `pq-resource-report-rs`, `pq-graph-rs`
+
+---
+
+## Build, CI & Method Discipline
+
+- **Bazel + BuildBuddy & Mergify:** CPU unit/integration suites and Rust crates build and test hermetically via Bazel on BuildBuddy Remote Execution ([`docs/bazel.md`](docs/bazel.md)), scoped by AST graph-impact selection (`tools/ci/graph_impact.py`, [`docs/ci_gate.md`](docs/ci_gate.md)) and merged through a serial batch **Mergify** queue ([`docs/merge_queue.md`](docs/merge_queue.md)). GPU campaigns and served-KL gates run on admitted fleet hardware via PrismaBuild/Flux.
+- **Promote on the served metric, not proxies:** Every promotion requires exact full-vocab vLLM KL-vs-BF16 and direct PPL on the served artifact at matched budget.
+- **KL screens, tails & benchmarks ship:** Mean KL can hide tail regressions; candidates also clear direct PPL, `p99`/`kl_max` tail checks, and deterministic benchmarks.
+- **Held-out means held-out:** Selection and evaluation corpora are strictly disjoint from probe/Hessian calibration data.
+- **Zero hand-tuned bans:** When an allocation regresses, fix the cost model or physical receipt — never hardcode layer or family bans.
+- **No unsupported claims:** Provenance (git commits, contract digests, calibration and assignment hashes) is baked into every shipcard; scale-limited artifacts state their verification limits explicitly.
 
 ---
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the system map: stages, contracts, containers, where each decision is actually made.
-- [`docs/README.md`](docs/README.md) — index of the rest: normative design rules and runtime flags (`docs/design/`), per-container lane records (`docs/lanes/`), dated results and audits, and the archive.
-
----
+- [`docs/README.md`](docs/README.md) — index of normative design docs, runtime flags, lane records, measurements, and archives
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — full system contract map
+- [`docs/bazel.md`](docs/bazel.md) · [`docs/ci_gate.md`](docs/ci_gate.md) · [`docs/merge_queue.md`](docs/merge_queue.md) — Bazel/BuildBuddy CI and Mergify merge queue
+- [`paper/main.pdf`](paper/main.pdf) (source: [`paper/main.tex`](paper/main.tex)) — *AURA: Production-Faithful KL–Fisher Allocation*
 
 ## Citation
 
@@ -251,11 +177,11 @@ The rules this project holds itself to, because low-bit quantization results are
 }
 ```
 
-The AURA paper (*AURA: Production-Faithful KL–Fisher Allocation*) is at [`paper/main.pdf`](paper/main.pdf) (source: [`paper/main.tex`](paper/main.tex)). Contact: robert.tand@icloud.com.
+Contact: robert.tand@icloud.com.
 
 ## Acknowledgements
 
-PrismaQuant is assembled on top of a decade of quantization research. Key influences: CLADO (Deng et al. 2023) for the cross-layer decision-unit framing (whose interaction-modeling half our head-to-head then retired); HAWQ-V1–V3 (Dong et al. 2019–2021), CoopQ, and AMQ on mixed-precision allocation; GPTQ (Frantar et al. 2022) and its Babai-nearest-plane interpretation (Chen et al. 2026) for rounding; the llama.cpp/ggml project for the GGUF formats and reference implementations; Kneedle (Satopää et al. 2011); and Cover & Thomas ch. 13 on rate-distortion bit allocation. Full bibliography in [`paper/main.tex`](paper/main.tex).
+PrismaQuant builds on a decade of quantization research, including CLADO (Deng et al. 2023), HAWQ-V1–V3 (Dong et al. 2019–2021), CoopQ, AMQ, GPTQ (Frantar et al. 2022) and its Babai-nearest-plane interpretation (Chen et al. 2026), llama.cpp/ggml, Kneedle (Satopää et al. 2011), and Cover & Thomas ch. 13. Full bibliography in [`paper/main.tex`](paper/main.tex).
 
 ## License
 
