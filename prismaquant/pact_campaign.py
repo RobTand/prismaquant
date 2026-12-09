@@ -6,12 +6,13 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 
 from .pact_campaign_io import (
-    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, read_pin, require, require_spark_host,
-    runtime_command, write,
+    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    require_spark_host, runtime_command, write,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 
@@ -93,8 +94,93 @@ def solve_campaign(spec, base, output, *, schedule_base=None):
     results = dict(solve_case(name, root=output,
                    inputs=campaign_case_inputs(spec, case, receipt=receipt, schedule=schedule, scope=scope))
                    for name, case in cases.items())
+    _write_frontier_summary(output, spec, results)
+
+
+def _write_frontier_summary(output, spec, results):
     write(output, "stage3_frontier_summary.json", codec.encoded({
-        "schema": "prismaquant.pact_campaign.frontier.v1", "inputs": spec, "cases": results}))
+        "schema": FRONTIER_SUMMARY_SCHEMA, "inputs": spec, "cases": results}))
+
+
+FRONTIER_SUMMARY_SCHEMA = "prismaquant.pact_campaign.frontier.v1"
+
+
+def _read_under(root_fd, relative):
+    """Read ``relative`` (``/``-separated) below ``root_fd``, following no link in any component."""
+    *directories, leaf = relative.split("/")
+    fd = os.dup(root_fd)
+    try:
+        for part in directories:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        file_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    with os.fdopen(file_fd, "rb") as handle:
+        require(stat.S_ISREG(os.fstat(handle.fileno()).st_mode), f"{relative} is not a regular file")
+        return handle.read()
+
+
+def _case_files(name, result):
+    """The exact files ``solve_case`` writes for one case: ``{relative path: pin}``."""
+    require(isinstance(result, dict) and set(result) == {"status", "frontier", "points"}
+            and isinstance(result["status"], str) and isinstance(result["points"], dict), f"{name}: malformed case result")
+    files = {f"{name}/frontier.json": result["frontier"]}
+    for point_id, point in result["points"].items():
+        campaign_label(point_id)
+        require(isinstance(point, dict) and set(point) == {"assignment", "proposal"}, f"{name}: malformed point {point_id}")
+        files[f"{name}/{point_id}/assignment.json"] = point["assignment"]
+        files[f"{name}/{point_id}/replay_proposal.json"] = point["proposal"]
+    for path, ref in files.items():
+        require(isinstance(ref, dict) and ref.get("path") == path, f"{name}: case result names {path} at another path")
+    return files
+
+
+def _require_frontier_points(name, frontier, points):
+    """The summary lists exactly the points its frontier holds, so no point's files are left behind."""
+    rows = frontier.get("points") if isinstance(frontier, dict) else None
+    ids = [row.get("point_id") for row in rows] if isinstance(rows, list) and all(isinstance(row, dict) for row in rows) else None
+    require(ids is not None and len(ids) == len(set(ids)) == len(points) and set(ids) == points.keys(),
+            f"{name}: case result points differ from its frontier")
+
+
+def join_solve(spec, base, output):
+    """Write the Stage 3 summary from one ``solve`` job per case, in the declared case order (#5819).
+
+    Each case job solved the full spec narrowed to its one case. The join checks that every declared
+    case has exactly that result, copies the files ``solve_case`` wrote for it -- each read below its
+    case root without following a link -- and writes the summary ``solve_campaign`` writes for the
+    full spec.
+    """
+    require(isinstance(spec, dict) and set(spec) == {"solve", "case_results"}, "invalid join-solve spec")
+    full = campaign_solve_json(pinned_bytes(base, spec["solve"]))
+    cases, roots = full.get("cases"), spec["case_results"]
+    require(isinstance(cases, dict) and cases and isinstance(roots, dict) and list(roots) == list(cases),
+            "join-solve needs one case result per declared case, in the declared order")
+    results = {}
+    for name, case in cases.items():
+        campaign_label(name)
+        root = roots[name]
+        require(isinstance(root, str) and os.path.isabs(root) and os.path.normpath(root) == root,
+                f"{name}: case result must be a normalized absolute directory")
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            summary = campaign_solve_json(_read_under(root_fd, "stage3_frontier_summary.json"), stage="solved")
+            require(set(summary) == {"schema", "inputs", "cases"} and summary["schema"] == FRONTIER_SUMMARY_SCHEMA
+                    and codec.encoded(summary["inputs"]) == codec.encoded(full | {"cases": {name: case}})
+                    and isinstance(summary["cases"], dict) and list(summary["cases"]) == [name],
+                    f"{name}: case result belongs to another solve")
+            result = summary["cases"][name]
+            for path, ref in _case_files(name, result).items():
+                raw = _read_under(root_fd, path)
+                require(write(output, path, raw) == ref, f"{name}: {path} differs from its pin")
+                if path == f"{name}/frontier.json":
+                    _require_frontier_points(name, campaign_json(raw), result["points"])
+        finally:
+            os.close(root_fd)
+        results[name] = result
+    _write_frontier_summary(output, full, results)
 
 
 def price(spec, base, output, *, replay_recipe=None):
@@ -241,7 +327,7 @@ def main(argv=None):
                                           "capture-mtp-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
                                           "export-plan", "export-arm", "body-source", "body-view", "arm-view", "price", "report",
-                                          "solve", "select", "replay", "compare-variants", "package"))
+                                          "solve", "join-solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
@@ -297,6 +383,8 @@ def main(argv=None):
                 replay_campaign(spec, base, staged)
             elif args.stage == "solve":
                 solve_campaign(spec, base, staged)
+            elif args.stage == "join-solve":
+                join_solve(spec, base, staged)
             elif args.stage == "report":
                 _stage_attr("report_campaign")(spec, base, staged)
             elif args.stage == "compare-variants":

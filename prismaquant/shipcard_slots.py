@@ -161,6 +161,23 @@ def _no_spec_decode_problems(slot, record):
     ]
 
 
+def _engine_override_problems(where: str, overrides: Any) -> list[str]:
+    """A recorded ``engine_overrides`` is a JSON object; a tokenizer entry names its path and tree digest."""
+    from .digests import canonical_json, is_sha256hex
+
+    if not isinstance(overrides, Mapping):
+        return [f"{where}.engine_overrides is not an object"]
+    try:
+        canonical_json(overrides, where=where)
+    except ValueError as exc:
+        return [f"{where}.engine_overrides is not canonical JSON: {exc}"]
+    tokenizer = overrides.get("tokenizer", {"path": "-", "tree_sha256": "0" * 64})
+    if (not isinstance(tokenizer, Mapping) or set(tokenizer) != {"path", "tree_sha256"}
+            or not isinstance(tokenizer["path"], str) or not tokenizer["path"] or not is_sha256hex(tokenizer["tree_sha256"])):
+        return [f"{where}.engine_overrides.tokenizer must name a path and a tree_sha256"]
+    return []
+
+
 def _verify_native_export_record(
     slot: str,
     record: Mapping[str, Any],
@@ -228,6 +245,8 @@ def _verify_native_export_record(
             f"{slot}: max_new_tokens={max_new_tokens!r} is not a positive "
             "integer"
         )
+    if "engine_overrides" in metrics:
+        problems.extend(_engine_override_problems(f"{slot}: metrics", metrics["engine_overrides"]))
     if arm == "graph":
         problems.extend(
             _verify_graph_receipt(
@@ -329,6 +348,15 @@ def _verify_graph_receipt(
                 problems.append(f"{slot}: serve_scope.model_config_sha256 differs from the artifact config.json bytes")
         except OSError as exc:
             problems.append(f"{slot}: cannot read artifact config.json: {exc}")
+    if ("engine_overrides" in scope) != ("engine_overrides" in metrics):
+        problems.append(f"{slot}: serve_scope and metrics disagree on whether engine overrides were recorded")
+    elif "engine_overrides" in scope:
+        problems.extend(_engine_override_problems(f"{slot}: serve_scope", scope["engine_overrides"]))
+        try:
+            if canonical_json_bytes(scope["engine_overrides"], where=slot) != canonical_json_bytes(metrics["engine_overrides"], where=slot):
+                problems.append(f"{slot}: serve_scope.engine_overrides differs from the recorded engine overrides")
+        except ValueError as exc:
+            problems.append(f"{slot}: engine_overrides is not canonical JSON: {exc}")
     observed = metrics.get("graph_observation")
     if not isinstance(observed, Mapping) or observed.get("schema") != GRAPH_OBSERVATION_SCHEMA:
         return problems + [f"{slot}: missing producer graph_observation linkage"]

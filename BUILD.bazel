@@ -16476,8 +16476,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/shipcard",
-        ":prismaquant/shipcard_slots",
-        ":prismaquant/tessera_shipcard",
     ],
 )
 

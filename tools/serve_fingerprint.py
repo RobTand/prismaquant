@@ -808,6 +808,8 @@ _FINGERPRINT_EXCLUDED = frozenset({
     # Live PIDs define a session, not a numeric serving stack. Their stable
     # identities remain represented by ``processes``/``serve_session_id``.
     "measurement_parent_pid", "engine_descendant_pids",
+    # Where ``checkpoint_identity`` came from (#5826); the identity itself is fingerprinted.
+    "checkpoint_identity_source",
     # Expected-vs-found per pinned native-extension row (PrismaQuant #142).
     # Excluded deliberately: it is a deterministic projection of
     # ``resident_extensions`` -- which IS fingerprinted -- through the
@@ -3211,11 +3213,14 @@ def collect_manifest(
     if source_checkpoint is not None:
         from prismaquant.shipcard import open_checkpoint_snapshot
 
+        from prismaquant.checkpoint_identity import ENGINE_LOAD_BINDING
+
         with open_checkpoint_snapshot(source_checkpoint, verify_weight_content=True) as snapshot:
             manifest["checkpoint_identity"] = verify_live_checkpoint_load(
                 manifest, base_url=base_url, model_name=expected_served,
                 model_dir=source_checkpoint, checkpoint_snapshot=snapshot,
             )
+        manifest["checkpoint_identity_source"] = ENGINE_LOAD_BINDING
     elif artifact_dir is not None:
         if source == "server" and base_url is not None:
             require_process_filesystem_view(pids)

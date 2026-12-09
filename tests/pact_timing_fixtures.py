@@ -22,7 +22,7 @@ def held_out_capture(model):
 
 def routed_control_capture(operator, phase, lane, ref, ticks, observations):
     return dict(operator=operator, phase=phase, lane=lane, reference_q256=ref, reference_ticks=ticks,
-                observations=[dict(group=g, coordinate=q, ticks=n) for g,q,n in observations])
+                observations=[dict(group=g, coordinate=q, ticks=n, **(extra[0] if extra else {})) for g,q,n,*extra in observations])
 
 
 def pin_timing_capture(root, receipt, label, capture):
