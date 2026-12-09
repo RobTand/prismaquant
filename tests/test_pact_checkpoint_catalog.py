@@ -2533,7 +2533,21 @@ def test_package_embedding_gather_and_quantized_mtp_exact_resident_budget(tmp_pa
     ok_dir.mkdir()
     spec = _make_campaign(ok_dir, monkeypatch, fixed_head=True, mtp_residency=True,
                           embed_format=f"{FP4}_R896", mtp_wire_format=FORMATS[1])
+    import threading
+    from pathlib import Path
+    from prismaquant import pact_campaign_package as package
+    audited, froze = [], []
+    audit, freeze = package.audit_wires, package.freeze_file
+    monkeypatch.setattr(package, "audit_wires", lambda d, m, **kw: audited.append((d, set(m))) or audit(d, m, **kw))
+    monkeypatch.setattr(package, "freeze_file",
+                        lambda *a: froze.append((Path(a[1]).parent.name, threading.current_thread().name)) or freeze(*a))
     root = _package(ok_dir, spec)
+    # The sidecars are audited in the frozen copies, not the live export (no window between audit and freeze).
+    sidecars = {"model.language_model.embed_tokens", "mtp.layers.0.self_attn.o_proj"}
+    assert audited and all(d.name.startswith(".arm-") and m <= sidecars for d, m in audited)
+    assert sidecars <= set().union(*(m for _, m in audited))
+    arm_freezes = [thread for parent, thread in froze if parent.startswith(".arm-")]
+    assert arm_freezes and all(thread.startswith("pq-io") for thread in arm_freezes)  # export shards freeze on the IO pool
     verify_revision_trees(root)
     opened, serving = _open(root), _json(root / "catalog" / SERVING)
     assert opened.components["base"]["resident_bytes"] == gb_bytes("19") + emb_res

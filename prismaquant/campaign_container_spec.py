@@ -336,7 +336,17 @@ def mount_paths_overlap(left, right):
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None, rust_root=None):
+def require_unwritable_rust_engines(mounts, checkout):
+    """Refuse a writable bind beneath or over the engine directories that the checkout's manifest publishes."""
+    published = json.loads((Path(checkout) / "prismaquant/rust_bins_manifests.json").read_bytes())
+    engines = {Path(crate["path"]).parent for arch in published["architectures"].values() for crate in arch["crates"].values()}
+    for mount in mounts:
+        paths = (Path(mount["source"]).resolve(), Path(mount["target"]))
+        if not mount.get("readonly") and any(mount_paths_overlap(path, root) for path in paths for root in engines):
+            raise RuntimeError(f"writable PACT mount {mount['target']} overlaps the Rust engines")
+
+
+def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None):
     image = spec["container"]["image"]
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
         raise RuntimeError("PACT container image must have a digest")
@@ -382,6 +392,7 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
     if expected_built is not None:
         if expected_built not in spec["container"].get("mounts", []) or mounts.count(expected_built) != 1:
             raise RuntimeError("missing read-only pinned Tessera built extension bank mount")
+    require_unwritable_rust_engines(mounts, checkout)
     for mount in mounts:
         if mount == expected or mount == expected_built:
             continue
@@ -389,9 +400,8 @@ def validate_pact_mounts(spec, stage, mounts, checkout, *, staged_built_dir=None
         source = Path(mount["source"]).resolve()
         if (any(mount_paths_overlap(target, path) for path in PACT_PROTECTED_TARGETS)
                 or not mount.get("readonly") and mount_paths_overlap(source, TESSERA_PINS_ROOT)
-                or not mount.get("readonly") and any(mount_paths_overlap(source, root) for root in bank_roots)
-                or not mount.get("readonly") and rust_root and any(mount_paths_overlap(path, rust_root) for path in (source, target))):
-            raise RuntimeError("PACT mount overlaps the Tessera source, contract, built bank, Rust engines or image runtime")
+                or not mount.get("readonly") and any(mount_paths_overlap(source, root) for root in bank_roots)):
+            raise RuntimeError("PACT mount overlaps the Tessera source, contract, built bank, or image runtime")
 
 
 #: The native staged-input names the launcher alone supplies (``staged_launch.launch`` exports
