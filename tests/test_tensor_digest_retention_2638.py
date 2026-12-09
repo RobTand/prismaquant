@@ -250,11 +250,10 @@ SLICE1_MODULES = ("anchored_cost", "glm53_stock_reprice", "kl_fisher", "model_wa
 
 def test_slice1_modules_keep_only_the_export_capture_site():
     """#1301 slice 1 moved each other raw JSON or hashlib call in these modules onto a digests profile."""
-    def raw(node):
-        callee = ast.unparse(node.func) if isinstance(node, ast.Call) else ""
-        sorted_json = callee == "json.dumps" and any(k.arg == "sort_keys" for k in node.keywords)
-        return callee.startswith("hashlib.") or sorted_json
-    kept = {name: {scope.name for scope in ast.walk(ast.parse(_read_source(f"prismaquant/{name}.py")))
-                   if isinstance(scope, ast.FunctionDef) and any(map(raw, ast.walk(scope)))} for name in SLICE1_MODULES}
+    from tools import duplication_inventory as inventory
+
+    kept = {name: {site.rsplit("::", 1)[1] for site in inventory._digest_sites(
+                f"prismaquant/{name}.py", ast.parse(_read_source(f"prismaquant/{name}.py")))}
+            for name in SLICE1_MODULES}
     assert kept == {name: {"hessian_capture_sha256"} if name == "tessera_export_lane" else set()
                     for name in SLICE1_MODULES}

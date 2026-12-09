@@ -22644,7 +22644,6 @@ pq_py_test(
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
-        "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -37798,6 +37797,8 @@ pq_py_library(
         "//:prismaquant/tensor_digests",
         "//:prismaquant/tessera_export_lane",
         "//:prismaquant/tessera_hessian",
+        "//:tools/__init__",
+        "//:tools/duplication_inventory",
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
