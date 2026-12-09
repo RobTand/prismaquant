@@ -378,6 +378,7 @@ def test_legacy_construction_census_requires_one_kernel_build(absent):
 @pytest.mark.parametrize(("change", "refusal"), [
     ("none", None), ("vllm", "campaign plan"), ("torch", "campaign plan"), ("kernel_build", "campaign plan"),
     ("no_code", "campaign plan"), ("no_plan_cells", "campaign plan"), ("other_image", "no qualified Tessera cell"),
+    ("census_vllm", "campaign plan"),
     ("old_census", "construction census"), ("old_census_no_plan_image", "construction census"),
 ])
 def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(change, refusal):
@@ -394,6 +395,8 @@ def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(chang
             del new[0]["runtime"][key]
     elif change == "no_plan_cells":
         cells[:] = [cell for cell in cells if cell["runtime"]["image"] != QWEN4_IMAGE]
+    elif change == "census_vllm":  # the construction census of the new image was made on another vLLM
+        next(row for row in contract["construction"]["architectures"] if row["architecture"] == QWEN4_ARCH)["runtime"]["vllm"] += ".post1"
     plan = {"architectures": [QWEN4_ARCH], "environment": {"serving": {"image": QWEN4_IMAGE}}}
     image = QWEN4_UPGRADE
     if change == "other_image":
@@ -418,6 +421,7 @@ def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(chang
 def test_jobs_serve_an_audited_upgrade_of_the_plan_serving_image(tmp_path, monkeypatch, campaign_checkout, put, split):
     from prismaquant import campaign_container_spec, tessera_serving_runtime_pin as pins
     from prismaquant.pact_campaign_io import at_plan_serving_image, measured_environment
+    from prismaquant.pact_campaign_offload import export_arm
     from prismaquant.tessera_producer_tree import write_source_manifest
 
     raw, code = codec.encoded(upgraded_contract()), QWEN4_UPGRADE_CODE
@@ -427,7 +431,7 @@ def test_jobs_serve_an_audited_upgrade_of_the_plan_serving_image(tmp_path, monke
     assert (pin.producer_commit, pin.serving_commit != producer) == (producer, split)
     installed = tmp_path / "installed.json"
     installed.write_bytes(raw)
-    monkeypatch.setattr("prismaquant.tessera_runtime_contract.contract_path", lambda: installed)
+    monkeypatch.setattr("prismaquant.tessera_contract_resource.contract_resource_path", lambda: installed)
     model, fmt = tmp_path / "model", BF + "_R1024"
     config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
     topo = put("topo", {"blocks": [{"module": "q", "members": ["q"], "candidate_formats": [[fmt, fmt]]}]})
@@ -456,12 +460,13 @@ def test_jobs_serve_an_audited_upgrade_of_the_plan_serving_image(tmp_path, monke
     tree = campaign_container_spec.TESSERA_PINS_ROOT / producer
     (tree / "src/tessera/serving/runtime_contract.json").write_bytes(raw)
     write_source_manifest(tree, producer)
-    for stage in ("stage2", "stage4"):
+    for stage in ("stage2", "stage4", "export-arm"):
         out = run(stage, stage, upgrade)
         row, = campaign_json((out / "jobs.json").read_bytes())
         job = campaign_json((out / f"{stage}-arm.json").read_bytes())
-        assert campaign_json(row["argv"][4].encode())["container"]["image"] == job["image"] == QWEN4_UPGRADE
-        assert job["environment"] == environment(upgrade)
+        assert job["image"] == QWEN4_UPGRADE and job["environment"] == environment(upgrade)
+        # A host export-arm row has no container. A Stage 2 or Stage 4 row launches the upgraded image.
+        assert stage == "export-arm" or campaign_json(row["argv"][4].encode())["container"]["image"] == QWEN4_UPGRADE
     for stage, name, lanes, refusal in (
             ("wire-shard", "wire", upgrade, "different campaign environment"),  # an earlier stage keeps the plan image
             ("stage1", "stage1", upgrade, "different campaign environment"),
@@ -481,6 +486,15 @@ def test_jobs_serve_an_audited_upgrade_of_the_plan_serving_image(tmp_path, monke
     with pytest.raises(ValueError, match="unbound capture environment"):
         measured_environment(plan_doc, moved, "serving", launcher=False, upgrade=True, contract=contract)
     assert at_plan_serving_image(plan_doc, moved["environment"]) != planned
+    # export-arm passes the same gate, then refuses at its first check after it: the catalog of a different plan.
+    monkeypatch.setattr("prismaquant.pact_campaign_io.CONTAINER_MARKERS", ())
+    monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
+    export = dict(spec, plan_inputs=plan, catalog=put("catalog", {"plan_inputs": {"sha256": "0" * 64}}))
+    other = dict(image=LFM_IMAGE, environment=environment({"serving": {"image": LFM_IMAGE}}))
+    for changed, refusal in ((export, "different shared wire catalog"), (export | moved, "unbound capture environment"),
+                             (export | other, "serving image differs from the campaign plan")):
+        with pytest.raises(ValueError, match=refusal):
+            export_arm(changed, tmp_path, tmp_path / "export")
     # No stage compares the producer commit with the serving commit: the cells of the image name the serving code.
     digest = QWEN4_UPGRADE.rpartition("@")[2]
     assert require_campaign_runtime(code["tessera_commit"], pin.contract_sha256, code["serving_source_sha256"], digest,
@@ -5334,7 +5348,7 @@ def test_campaign_decimal_policy_slot(stage, section):
 
 @pytest.mark.parametrize("mapped_ignore", [False, True])
 def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campaign_checkout, mapped_ignore):
-    from shutil import copyfile
+    from shutil import copyfile, copytree
     from tessera import serving_parts
     from prismaquant.pact_campaign_offload import export_arm
 
@@ -5426,6 +5440,19 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     for forged, reason in ((unmounted, "missing read-only cached Tessera producer mount"), (undeclared, "overlaps the Tessera source")):
         with pytest.raises(RuntimeError, match=reason):
             container_spec.validate_pact_mounts(forged, "export-arm", forged["container"]["mounts"], campaign_checkout[0])
+    from prismaquant import pact_campaign
+    from tests.container_admission import ADMISSION
+    from tools.tessera_campaign_container import podman_command
+    checkout, commit = campaign_checkout
+    argv = podman_command(launch, row["argv"][6:], cwd=str(checkout), image_id="sha256:" + "a" * 64, cidfile=tmp_path / "cid-cached",
+                          admission=ADMISSION | {"source": {"checkout": str(checkout), "commit": commit}})
+    assert f"type=bind,src={cached_mount['source']},dst=/tessera-cached-producer,readonly" in argv
+    # The stage reads the checked tree on a host, and the mount of the launcher in a container.
+    assert pact_campaign._cached_producer_tree({}) is None
+    assert pact_campaign._cached_producer_tree({"cached_producer_commit": old}) == Path(cached_mount["source"])
+    monkeypatch.setenv("PACT_IMAGE_DIGEST", "sha256:" + "0" * 64)
+    assert pact_campaign._cached_producer_tree({"cached_producer_commit": old}) == container_spec.TESSERA_CACHED_PRODUCER_TARGET
+    monkeypatch.delenv("PACT_IMAGE_DIGEST")
     for refused, reason in ((cuda | dict(arms={"sample": {"device": "cpu"}}), "overrides campaign identity"),
                             (cuda | dict(arms={"sample": {"cached_producer_commit": old}}), "overrides campaign identity"),
                             (cuda | {"cached_producer_commit": load_tessera_serving_runtime_pin().producer_commit}, "other than the pinned producer"),
@@ -5495,21 +5522,18 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     else:
         import tessera
         exporter, run = [], subprocess.run
-        monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: exporter.append((cmd, kw["env"])) or 1 / 0)
+        monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: exporter.append((cmd, kw["env"])) or run(cmd, **kw))
         with pytest.raises(ValueError, match="needs the checked tree of its cached producer"):
             export_arm(spec | {"cached_producer_commit": old}, inputs, out)
-        with pytest.raises(ZeroDivisionError):  # the exporter gets the package of the old tree and the seal of the units
-            export_arm(spec | {"cached_producer_commit": old}, inputs, out, cached_producer=tmp_path / "old-tree")
-        (cmd, _), = exporter
+        # #6184: a real export. A copy of the Tessera that wrote the units is their cached producer, and Tessera
+        # hashes its package against the one seal of the units before it verifies them.
+        copytree(Path(tessera.__file__).resolve().parent, tmp_path / "old-tree/tessera")
+        export_arm(spec | {"cached_producer_commit": old}, inputs, out, cached_producer=tmp_path / "old-tree")
+        (cmd, env), = exporter
         seal, = {row["identity"]["encoder_source_sha256"] for units in catalog["catalog"].values()
                  for record in units.values() for row in wire_roles(record)}
         at = cmd.index("--cached-producer-package")
         assert cmd[at:at + 4] == [cmd[at], str(tmp_path / "old-tree/tessera"), "--cached-producer-source-sha256", seal]
-        exporter.clear()
-        monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: exporter.append((cmd, kw["env"])) or run(cmd, **kw))
-        export_arm(spec, inputs, out)
-        (cmd, env), = exporter
-        assert "--cached-producer-package" not in cmd
         assert cmd[:4] == [sys.executable, "-B", "-m", "tessera.export_serving"] and env["PYTHONDONTWRITEBYTECODE"] == "1"
         assert cmd[cmd.index("--device") + 1] == "cpu"
         assert env["PYTHONPATH"].split(os.pathsep) == [str(Path(m.__file__).resolve().parents[1])
