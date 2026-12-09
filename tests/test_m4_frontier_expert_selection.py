@@ -32,7 +32,10 @@ from prismaquant.perturbed_x_cache import (
     _ParamPlan,
     _module_input_member_name,
 )
-from prismaquant.production_recache import apply_activation_max_abs_to_cache
+from prismaquant.production_recache import (
+    activation_max_abs_delta_summary,
+    apply_activation_max_abs_to_cache,
+)
 from prismaquant.production_weight_cache import (
     ProductionWeightCache,
     fill_packed_expert_cache_entries,
@@ -349,6 +352,55 @@ def test_recache_preserves_scales_the_replay_does_not_observe():
     delta = meta["activation_max_abs_delta"]
     assert delta["n_common"] == 1
     assert delta["ratio_min"] == delta["ratio_max"] == 5.0 / 2.0
+
+
+INVALID_SCALES = [0.0, -1.0, float("nan"), float("inf"), -float("inf")]
+
+
+@pytest.mark.parametrize("bad", INVALID_SCALES, ids=repr)
+def test_recache_drops_invalid_previous_scales(bad):
+    # Export derives input_global_scale from each kept value and refuses a
+    # value that is not finite and positive: keep none of them.
+    cache = _empty_cache()
+    cache.activation_max_abs = {
+        "mtp.fc": bad,
+        "model.layers.0.mlp.experts.down_proj": bad,
+        "model.layers.0.self_attn.q_proj": 2.0,
+    }
+    apply_activation_max_abs_to_cache(cache, {})
+    assert cache.activation_max_abs == {"model.layers.0.self_attn.q_proj": 2.0}
+    meta = cache.metadata["activation_recache"]
+    assert meta["n_unobserved_scales_preserved"] == 1
+    assert "n_packed_expert_scales_preserved" not in meta
+    assert "activation_max_abs_delta" not in meta
+
+
+@pytest.mark.parametrize("bad", INVALID_SCALES, ids=repr)
+def test_recache_invalid_replay_value_keeps_calibrated_scale(bad):
+    # The replay capture does not filter inf: an invalid replay value is not
+    # a measurement, so it neither replaces nor adds a scale.
+    cache = _empty_cache()
+    cache.activation_max_abs = {"model.layers.0.self_attn.q_proj": 2.0}
+    apply_activation_max_abs_to_cache(
+        cache,
+        {
+            "model.layers.0.self_attn.q_proj": bad,
+            "model.layers.0.self_attn.k_proj": bad,
+        },
+    )
+    assert cache.activation_max_abs == {"model.layers.0.self_attn.q_proj": 2.0}
+    meta = cache.metadata["activation_recache"]
+    assert meta["n_unobserved_scales_preserved"] == 1
+    assert "activation_max_abs_delta" not in meta
+
+
+def test_activation_max_abs_delta_summary_ignores_invalid_scales():
+    delta = activation_max_abs_delta_summary(
+        {"a": float("inf"), "b": 2.0, "c": float("nan"), "d": 0.0, "e": 1.0},
+        {"a": 4.0, "b": 4.0, "c": 1.0, "d": 1.0, "e": float("inf")},
+    )
+    assert delta["n_common"] == 1
+    assert delta["ratio_min"] == delta["ratio_max"] == 2.0
 
 
 def test_lazy_fp8_fill_does_not_clobber_eager_scales_or_sidecar(tmp_path):
