@@ -13,7 +13,7 @@ import pytest
 from experiments import glm_tr3_full_vocab as domain
 from experiments import measure_glm_tr3_vllm as served
 from prismaquant import release_receipts, shipcard, shipcard_cli, shipcard_slots
-from tools.gold_measurement_fidelity import tr3_kl_fidelity
+from prismaquant.measurement_fidelity import tr3_kl_fidelity
 
 BASE_ARGS = ("--model", "m", "--candidate-digest-cache", "c", "--panel", "p", "--teacher", "t",
              "--teacher-sha256", "a" * 64, "--serve-image", "img@sha256:" + "b" * 64,

@@ -49,7 +49,7 @@ from experiments.glm_tr3_full_vocab import (
 from experiments.build_glm_tr3_teacher import producer_identity
 from tools.full_kl_teacher_payload import atomic_json_write, canonical_sha256, tokenizer_identity
 from tools.gold_engine_options import add_gold_engine_arguments, gold_engine_kwargs
-from tools.gold_measurement_fidelity import tr3_kl_fidelity
+from prismaquant.measurement_fidelity import tr3_kl_fidelity
 from tools.serve_fingerprint import (
     checkpoint_guard,
     checkpoint_identity,

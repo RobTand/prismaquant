@@ -15761,8 +15761,8 @@ is full-vocabulary at the window-final position under its default
 `--score-positions final` but **top-K (default 1024) plus one tail bucket** at
 every position under `all` — "full" in that file's name means all-POSITIONS —
 and `kl_tool.py` is top-20 on a different corpus. The block is derived from the
-run's own arguments (`tools/gold_measurement_fidelity.py`), so it cannot
-describe a different run than the one it travels with. **(2) Fabric.** The
+run's own arguments (`prismaquant/measurement_fidelity.py`; `measure_vllm_*` via
+`tools/gold_measurement_fidelity.py`), so it cannot describe another run. **(2) Fabric.** The
 three NCCL selectors (`NCCL_IB_DISABLE`, `NCCL_SOCKET_IFNAME`, `NCCL_IB_HCA`)
 joined `SERVER_ENV_ALLOWLIST`, so a sockets arm and a RoCE arm no longer share
 a `performance_stack_fingerprint` — until now `tools/kl_ab.py` called them
@@ -23464,7 +23464,7 @@ Highest first. A claim is worth exactly the rung it was measured on.
 
 | # | Metric | Contract | Where |
 |---|---|---|---|
-| 1 | Served-artifact vLLM KL-vs-BF16 at matched bpp: exact full vocabulary where feasible; DSv4Flash all-position top-8192 support plus one tail bucket | n=8 × seqlen=512 | `tools/measure_vllm_full_kl.py`; DSv4 source builder `tools/build_streamed_full_kl_teacher.py` with the offline input from `tools/prepare_dsv4_wikitext_inputs.py` — invoked **manually**, never by the pipeline. Which estimator a given result used is not inferred from this row: every result carries its own `measurement_fidelity` block (`tools/gold_measurement_fidelity.py`) |
+| 1 | Served-artifact vLLM KL-vs-BF16 at matched bpp: exact full vocabulary where feasible; DSv4Flash all-position top-8192 support plus one tail bucket | n=8 × seqlen=512 | `tools/measure_vllm_full_kl.py`; DSv4 source builder `tools/build_streamed_full_kl_teacher.py` with the offline input from `tools/prepare_dsv4_wikitext_inputs.py` — invoked **manually**, never by the pipeline. Which estimator a given result used is not inferred from this row: every result carries its own `measurement_fidelity` block (`tools/gold_measurement_fidelity.py` for these tools, on the `prismaquant/measurement_fidelity.py` schema) |
 | 2 | Direct WikiText PPL on the served artifact | pinned WikiText test revision; 8,192-token prefix in 16 non-overlapping 512-token windows; 8,176 scored positions | `tools/measure_vllm_wikitext_ppl.py` with that same offline input, contract `prismaquant.wikitext_ppl_calibration/1` — manual; the same `measurement_fidelity` block records the window geometry |
 | 3 | Mean NLL alongside PPL; KL-vs-BF16 (`/home/rob/dq-runs/kl_tool.py`) for IT/BOS-sensitive models where raw PPL is meaningless | — | §7.5 |
 | 4 | Downstream suite on materialized artifacts: GSM8K, IFEval, MMLU, **ToolEvalBench** (`--no-think --hardmode --parallel 1`) | — | tool-use fidelity is the deep reason KL matters: a small probability shift at a decision point flips a tool call |
