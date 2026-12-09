@@ -1,0 +1,496 @@
+{
+  "schema": "prismaquant.digest-closure-audit.v1",
+  "issue": "RobTand/prismaquant#2544",
+  "parent_issue": "RobTand/prismaquant#1301",
+  "closed_issues": [
+    "#1301",
+    "#2541",
+    "#2542",
+    "#2543",
+    "#2544",
+    "#2646"
+  ],
+  "audited_main_commit": "fe10ddd128fed31f35771e8d87721d09ee64565b",
+  "audit_date": "2026-12-09",
+  "digest_owners": [
+    "prismaquant/digests.py",
+    "prismaquant/tensor_digests.py"
+  ],
+  "duplication_baseline_sha256": "a76fbd521ceaf6a91e82fb680a81a1e623540b9b90868292b63d4f0ebdbb4b87",
+  "summary": {
+    "historical_baseline_ceiling_scopes": 199,
+    "final_live_primitive_digest_scopes": 38,
+    "final_live_primitive_digest_calls": 42,
+    "final_live_retained_files": 18,
+    "scopes_eliminated_from_baseline": 161,
+    "supplemental_json_dump_sort_keys_calls": 0,
+    "unresolved_eligible_scopes": 0,
+    "by_category": {
+      "standalone_2543": {
+        "files": 11,
+        "scopes": 28,
+        "calls": 29
+      },
+      "guarded_or_tensor_2542": {
+        "files": 5,
+        "scopes": 8,
+        "calls": 10
+      },
+      "deprecated_gguf_2541": {
+        "files": 1,
+        "scopes": 1,
+        "calls": 2
+      },
+      "graph_impact_blocked": {
+        "files": 1,
+        "scopes": 1,
+        "calls": 1
+      }
+    }
+  },
+  "completed_wave_prs": [
+    {
+      "slice": "Slice 2",
+      "pr": 6131,
+      "merge_commit": "eaac754d99aa126325f53404fe28eac981901ea0",
+      "issues": ["#2541", "#1301"],
+      "description": "Migrated 14 tools/ files (23 sorted-json calls) onto prismaquant.digests profiles; measure_wire_rehash_readers._hash retained under #2543.",
+      "parity_tests": ["tests/test_digest_slice2_tool_json_1301.py"]
+    },
+    {
+      "slice": "Slice 1",
+      "pr": 6136,
+      "merge_commit": "196edf4deb609bccbb153b2b65aa10c3fd3d4a5d",
+      "issues": ["#2646", "#2541", "#1301"],
+      "description": "Migrated 9 prismaquant/ files (14 value-identity/JSON calls), added reconciliation_2646_closure, and closed #2646.",
+      "parity_tests": ["tests/test_digest_slice1_value_json_1301.py"]
+    },
+    {
+      "slice": "Slice 3",
+      "pr": 6141,
+      "merge_commit": "935977377ba875952a477869746a87b014c24d01",
+      "issues": ["#2542", "#1301"],
+      "description": "Migrated 5 prismaquant/ files (12 raw hashlib calls) onto prismaquant.digests byte/framing/file owners.",
+      "parity_tests": ["tests/test_digest_slice3_pkg_hash_2542.py"]
+    },
+    {
+      "slice": "Slice 4",
+      "pr": 6144,
+      "merge_commit": "4059e8fbf9bfc08a1115557db2d3b07fa58332bc",
+      "issues": ["#2542", "#1301"],
+      "description": "Migrated 14 tools/ files (42 raw hashlib/sorted-json calls) onto prismaquant.digests; classified tools/tessera_fleet/model_worker.py as #2543 standalone retain.",
+      "parity_tests": [
+        "tests/test_digest_slice4_tool_hash_2542.py",
+        "tests/test_digest_slice4_tool_consumers_2542.py"
+      ]
+    },
+    {
+      "slice": "Slice 5",
+      "pr": 6145,
+      "merge_commit": "fd21ce7a2d5598c90d9562151fb40864f2390b8e",
+      "issues": ["#2542", "#1301"],
+      "description": "Migrated 9 tools/ bench and replay files (24 raw hashlib/sorted-json calls); retained bench_fence_rehash raw I/O loops under #2543.",
+      "parity_tests": ["tests/test_digest_slice5_tool_bench_2542.py"]
+    },
+    {
+      "slice": "Slice 6",
+      "pr": 6153,
+      "merge_commit": "514d3abf0d42812b6fea405283a0b2cddb80baa3",
+      "issues": ["#2543", "#1301"],
+      "description": "Migrated 6 standalone and gold-pipeline tool files (18 calls) through _digest_owner / _closure_digest_owner / digests while retaining protected #2627/#2628 file-identity helpers.",
+      "parity_tests": ["tests/test_digest_slice6_standalone_gold_2543.py"]
+    },
+    {
+      "slice": "Slice 7A",
+      "pr": 6159,
+      "merge_commit": "fe10ddd128fed31f35771e8d87721d09ee64565b",
+      "issues": ["#2541", "#1301"],
+      "description": "Added final two strict JSON profiles and blake2b_16_hex to prismaquant/digests.py, refreshed all three digests.py pins, migrated the last 4 eligible package files (8 calls), and confirmed prismaquant/io_spans.py is a #2543 standalone stdlib observer.",
+      "parity_tests": ["tests/test_digest_slice7a_final_profiles_2541.py"]
+    }
+  ],
+  "supplemental_json_dump_sort_keys_calls": [],
+  "unresolved_eligible_scopes": [],
+  "retained_scopes": [
+    {
+      "scope": "hashlib:prismaquant/container_runtime_identity.py::_receipt_sha256",
+      "family": "hashlib",
+      "file": "prismaquant/container_runtime_identity.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Protected single-file container identity module executed inside containers without the prismaquant package.",
+      "verification_ref": "tests/test_container_runtime_identity.py"
+    },
+    {
+      "scope": "hashlib:prismaquant/container_runtime_identity.py::image_content_sha256",
+      "family": "hashlib",
+      "file": "prismaquant/container_runtime_identity.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Protected single-file container identity module executed inside containers without the prismaquant package.",
+      "verification_ref": "tests/test_container_runtime_identity.py"
+    },
+    {
+      "scope": "hashlib:prismaquant/container_runtime_identity.py::prismaquant_source_sha256",
+      "family": "hashlib",
+      "file": "prismaquant/container_runtime_identity.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Protected single-file container identity module executed inside containers without the prismaquant package.",
+      "verification_ref": "tests/test_container_runtime_identity.py"
+    },
+    {
+      "scope": "sorted-json:prismaquant/container_runtime_identity.py::image_content_sha256",
+      "family": "sorted-json",
+      "file": "prismaquant/container_runtime_identity.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Protected single-file container identity module executed inside containers without the prismaquant package.",
+      "verification_ref": "tests/test_container_runtime_identity.py"
+    },
+    {
+      "scope": "sorted-json:prismaquant/container_runtime_identity.py::main",
+      "family": "sorted-json",
+      "file": "prismaquant/container_runtime_identity.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Protected single-file container identity module executed inside containers without the prismaquant package.",
+      "verification_ref": "tests/test_container_runtime_identity.py"
+    },
+    {
+      "scope": "sorted-json:prismaquant/container_runtime_identity.py::write_or_verify_identity",
+      "family": "sorted-json",
+      "file": "prismaquant/container_runtime_identity.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Protected single-file container identity module executed inside containers without the prismaquant package.",
+      "verification_ref": "tests/test_container_runtime_identity.py"
+    },
+    {
+      "scope": "hashlib:prismaquant/export_gguf.py::export_gguf",
+      "family": "hashlib",
+      "file": "prismaquant/export_gguf.py",
+      "call_count": 2,
+      "category": "deprecated_gguf_2541",
+      "issue": "#2541",
+      "reason": "Deprecated GGUF export path explicitly retained untouched under gguf_assignment_retention_2541.",
+      "verification_ref": "docs/audits/digest_site_census_pq1301_2026-10-04.json"
+    },
+    {
+      "scope": "sorted-json:prismaquant/io_spans.py::IoSpanLog.close",
+      "family": "sorted-json",
+      "file": "prismaquant/io_spans.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone stdlib-only sampler/observer module loaded via spec_from_file_location under python -S with prismaquant forbidden in sys.modules.",
+      "verification_ref": "tests/test_profile_observer_bootstrap_1942.py"
+    },
+    {
+      "scope": "sorted-json:prismaquant/io_spans.py::ReadRateReporter._emit",
+      "family": "sorted-json",
+      "file": "prismaquant/io_spans.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone stdlib-only sampler/observer module loaded via spec_from_file_location under python -S with prismaquant forbidden in sys.modules.",
+      "verification_ref": "tests/test_profile_observer_bootstrap_1942.py"
+    },
+    {
+      "scope": "hashlib:prismaquant/kernels/joint_projection_reduce.py::_source_digest",
+      "family": "hashlib",
+      "file": "prismaquant/kernels/joint_projection_reduce.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone CUDA/Triton kernel source-cache digest with zero package imports.",
+      "verification_ref": "docs/results/joint_projection_fused_reduction_2026-09-07.md"
+    },
+    {
+      "scope": "hashlib:prismaquant/kernels/kda_chunk.py::_code_sha256",
+      "family": "hashlib",
+      "file": "prismaquant/kernels/kda_chunk.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone CUDA/Triton kernel build-cache digest with zero package imports.",
+      "verification_ref": "docs/audits/digest_site_census_pq1301_2026-10-04.json"
+    },
+    {
+      "scope": "hashlib:prismaquant/kernels/kda_chunk.py::probe_digest",
+      "family": "hashlib",
+      "file": "prismaquant/kernels/kda_chunk.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone CUDA/Triton kernel probe-cache digest with zero package imports.",
+      "verification_ref": "docs/audits/digest_site_census_pq1301_2026-10-04.json"
+    },
+    {
+      "scope": "hashlib:prismaquant/kernels/kda_chunk.py::source_sha256",
+      "family": "hashlib",
+      "file": "prismaquant/kernels/kda_chunk.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone CUDA/Triton kernel source-cache digest with zero package imports.",
+      "verification_ref": "docs/audits/digest_site_census_pq1301_2026-10-04.json"
+    },
+    {
+      "scope": "hashlib:prismaquant/perturbed_x_cache.py::_read_exact_entry",
+      "family": "hashlib",
+      "file": "prismaquant/perturbed_x_cache.py",
+      "call_count": 1,
+      "category": "guarded_or_tensor_2542",
+      "issue": "#2542",
+      "reason": "Guarded direct-IO exact entry verification explicitly retained under #2637.",
+      "verification_ref": "tests/test_guarded_read_digest_retention_2637.py"
+    },
+    {
+      "scope": "hashlib:prismaquant/perturbed_x_cache.py::_seed_from",
+      "family": "hashlib",
+      "file": "prismaquant/perturbed_x_cache.py",
+      "call_count": 1,
+      "category": "guarded_or_tensor_2542",
+      "issue": "#2542",
+      "reason": "Scientific BLAKE2b seed derivation explicitly retained under #2637.",
+      "verification_ref": "tests/test_guarded_read_digest_retention_2637.py"
+    },
+    {
+      "scope": "hashlib:prismaquant/perturbed_x_cache.py::calibration_data_hash",
+      "family": "hashlib",
+      "file": "prismaquant/perturbed_x_cache.py",
+      "call_count": 1,
+      "category": "guarded_or_tensor_2542",
+      "issue": "#2542",
+      "reason": "Guarded calibration BLAKE2b identity explicitly retained under #2637.",
+      "verification_ref": "tests/test_guarded_read_digest_retention_2637.py"
+    },
+    {
+      "scope": "hashlib:prismaquant/production_weight_cache.py::_cb_cache_tensor_identity",
+      "family": "hashlib",
+      "file": "prismaquant/production_weight_cache.py",
+      "call_count": 1,
+      "category": "guarded_or_tensor_2542",
+      "issue": "#2542",
+      "reason": "Chunked tensor view stream identity explicitly retained under #2638.",
+      "verification_ref": "tests/test_tensor_digest_retention_2638.py"
+    },
+    {
+      "scope": "hashlib:prismaquant/production_weight_cache.py::_source_weight_value_identity",
+      "family": "hashlib",
+      "file": "prismaquant/production_weight_cache.py",
+      "call_count": 1,
+      "category": "guarded_or_tensor_2542",
+      "issue": "#2542",
+      "reason": "Chunked FP32 tensor value stream identity explicitly retained under #2638.",
+      "verification_ref": "tests/test_tensor_digest_retention_2638.py"
+    },
+    {
+      "scope": "hashlib:prismaquant/shipcard.py::_verify_open_safetensors_fd",
+      "family": "hashlib",
+      "file": "prismaquant/shipcard.py",
+      "call_count": 2,
+      "category": "guarded_or_tensor_2542",
+      "issue": "#2542",
+      "reason": "Stat-fenced open file-descriptor safetensors verification explicitly retained under #2635.",
+      "verification_ref": "tests/test_shipcard_digest_routing_2635.py"
+    },
+    {
+      "scope": "sorted-json:prismaquant/stage_b_pass_profile.py::PassProfileSession.__exit__",
+      "family": "sorted-json",
+      "file": "prismaquant/stage_b_pass_profile.py",
+      "call_count": 1,
+      "category": "graph_impact_blocked",
+      "issue": "#2541",
+      "reason": "Dev-only torch.profiler timing JSON log; test_stage_b_pass_profile does not reach prismaquant/digests.py so adding an import violates CI graph_impact edge_tolerance=0.",
+      "verification_ref": "tests/test_stage_b_pass_profile.py"
+    },
+    {
+      "scope": "hashlib:prismaquant/tessera_calibration_cache.py::sha256",
+      "family": "hashlib",
+      "file": "prismaquant/tessera_calibration_cache.py",
+      "call_count": 1,
+      "category": "guarded_or_tensor_2542",
+      "issue": "#2542",
+      "reason": "Guarded stat-fenced source-file SHA-256 with page-cache eviction (release_read_pages) at SOURCE_HASH_BLOCK_BYTES.",
+      "verification_ref": "tests/test_digest_calibration_cache_1512.py"
+    },
+    {
+      "scope": "sorted-json:prismaquant/tessera_export_lane.py::hessian_capture_sha256",
+      "family": "sorted-json",
+      "file": "prismaquant/tessera_export_lane.py",
+      "call_count": 2,
+      "category": "guarded_or_tensor_2542",
+      "issue": "#2542",
+      "reason": "AST-pinned tensor-capture digest explicitly retained under #2638.",
+      "verification_ref": "tests/test_tensor_digest_retention_2638.py"
+    },
+    {
+      "scope": "hashlib:tools/bench_fence_rehash.py::_busy_consumer",
+      "family": "hashlib",
+      "file": "tools/bench_fence_rehash.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Raw CPU-consumer hashlib microbenchmark loop measuring fence-rehash throughput.",
+      "verification_ref": "tests/test_digest_slice5_tool_bench_2542.py"
+    },
+    {
+      "scope": "hashlib:tools/bench_fence_rehash.py::_read_digest",
+      "family": "hashlib",
+      "file": "tools/bench_fence_rehash.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Raw hashlib.file_digest microbenchmark measuring stat-fenced read throughput.",
+      "verification_ref": "tests/test_digest_slice5_tool_bench_2542.py"
+    },
+    {
+      "scope": "hashlib:tools/build_diverse_calibration.py::_json_digest",
+      "family": "hashlib",
+      "file": "tools/build_diverse_calibration.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone stdlib-only calibration builder retained under reconciliation_2646_closure.",
+      "verification_ref": "tests/test_stdlib_tools_no_package_1605.py"
+    },
+    {
+      "scope": "hashlib:tools/build_diverse_calibration.py::_sha256_text",
+      "family": "hashlib",
+      "file": "tools/build_diverse_calibration.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone stdlib-only calibration builder retained under reconciliation_2646_closure.",
+      "verification_ref": "tests/test_stdlib_tools_no_package_1605.py"
+    },
+    {
+      "scope": "sorted-json:tools/build_diverse_calibration.py::_json_digest",
+      "family": "sorted-json",
+      "file": "tools/build_diverse_calibration.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone stdlib-only calibration builder retained under reconciliation_2646_closure.",
+      "verification_ref": "tests/test_stdlib_tools_no_package_1605.py"
+    },
+    {
+      "scope": "hashlib:tools/duplication_inventory.py::_shingles",
+      "family": "hashlib",
+      "file": "tools/duplication_inventory.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone stdlib inventory scanner's own 8-byte BLAKE2b MinHash shingle helper, pinned by test_duplication_inventory_retains_its_own_shingles_digest_site.",
+      "verification_ref": "tests/test_duplication_baseline.py"
+    },
+    {
+      "scope": "sorted-json:tools/duplication_inventory.py::main",
+      "family": "sorted-json",
+      "file": "tools/duplication_inventory.py",
+      "call_count": 2,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone stdlib inventory scanner's own baseline/coverage report writer.",
+      "verification_ref": "tests/test_duplication_baseline.py"
+    },
+    {
+      "scope": "hashlib:tools/measure_wire_rehash_readers.py::_hash",
+      "family": "hashlib",
+      "file": "tools/measure_wire_rehash_readers.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Raw unbuffered readinto() wire-rehash microbenchmark loop.",
+      "verification_ref": "tests/test_digest_slice2_tool_json_1301.py"
+    },
+    {
+      "scope": "hashlib:tools/prismaquant_runtime_snapshot.py::_file_sha256",
+      "family": "hashlib",
+      "file": "tools/prismaquant_runtime_snapshot.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone runtime snapshot file-hash helper retained under reconciliation_2628.",
+      "verification_ref": "tests/test_prismaquant_runtime_snapshot.py"
+    },
+    {
+      "scope": "hashlib:tools/serve_fingerprint.py::_decode_record_sha256",
+      "family": "hashlib",
+      "file": "tools/serve_fingerprint.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone serve fingerprint record-hash helper retained under reconciliation_2627.",
+      "verification_ref": "tests/test_tessera_serve_fingerprint.py"
+    },
+    {
+      "scope": "hashlib:tools/serve_fingerprint.py::_file_identity",
+      "family": "hashlib",
+      "file": "tools/serve_fingerprint.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Standalone serve fingerprint file-identity helper retained under reconciliation_2627.",
+      "verification_ref": "tests/test_tessera_serve_fingerprint.py"
+    },
+    {
+      "scope": "hashlib:tools/tessera_fleet/model_worker.py::digest_file",
+      "family": "hashlib",
+      "file": "tools/tessera_fleet/model_worker.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Single-file fleet worker staged alone as worker.py by dispatch_model.stage_checkout without the prismaquant package.",
+      "verification_ref": "docs/design/digest_spaced_json_1884.md"
+    },
+    {
+      "scope": "hashlib:tools/tessera_fleet/model_worker.py::digest_json",
+      "family": "hashlib",
+      "file": "tools/tessera_fleet/model_worker.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Single-file fleet worker staged alone as worker.py by dispatch_model.stage_checkout without the prismaquant package.",
+      "verification_ref": "docs/design/digest_spaced_json_1884.md"
+    },
+    {
+      "scope": "sorted-json:tools/tessera_fleet/model_worker.py::atomic_json",
+      "family": "sorted-json",
+      "file": "tools/tessera_fleet/model_worker.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Single-file fleet worker staged alone as worker.py by dispatch_model.stage_checkout without the prismaquant package.",
+      "verification_ref": "docs/design/digest_spaced_json_1884.md"
+    },
+    {
+      "scope": "sorted-json:tools/tessera_fleet/model_worker.py::digest_json",
+      "family": "sorted-json",
+      "file": "tools/tessera_fleet/model_worker.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Single-file fleet worker staged alone as worker.py by dispatch_model.stage_checkout without the prismaquant package.",
+      "verification_ref": "docs/design/digest_spaced_json_1884.md"
+    },
+    {
+      "scope": "sorted-json:tools/tessera_fleet/model_worker.py::main",
+      "family": "sorted-json",
+      "file": "tools/tessera_fleet/model_worker.py",
+      "call_count": 1,
+      "category": "standalone_2543",
+      "issue": "#2543",
+      "reason": "Single-file fleet worker staged alone as worker.py by dispatch_model.stage_checkout without the prismaquant package.",
+      "verification_ref": "docs/design/digest_spaced_json_1884.md"
+    }
+  ]
+}
