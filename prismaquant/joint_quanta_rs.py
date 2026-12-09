@@ -3,14 +3,13 @@
 ``PQ_JOINT_QUANTA_RS`` names an absolute, normalized path to
 ``libpq_joint_quanta_rs.so`` (built from ``rust/crates/pq-joint-quanta-rs``) and
 ``PQ_JOINT_QUANTA_RS_SHA256`` pins its bytes; the two are set together.
-``PQ_JOINT_QUANTA_RS_MODE`` is ``python`` (reference only), ``auto`` (the default when
-the library is configured) or ``rust``.
+``PQ_JOINT_QUANTA_RS_MODE`` is ``auto`` (the default) or ``rust``; the ``python`` mode
+was removed (#6074).
 
 The configuration is parsed and its syntax checked before any input is looked at, in
 every mode: an unknown mode, one variable without the other, a path that is relative,
 empty, padded, holds a NUL byte or is unnormalized (``//``, ``.``, ``..``, a trailing
-``/``), and a malformed pin all raise. ``python`` checks nothing more and never opens
-the file, so it works with no library built. ``auto`` and ``rust`` load the library on
+``/``), and a malformed pin all raise. Both modes load the library on
 the first call that names a ``(path, pin)`` pair, under a lock: the path is walked
 through directory descriptors without following a symlink, the leaf must be a regular
 file, the bytes are hashed once against the pin, written into a sealed ``memfd`` and
@@ -51,7 +50,7 @@ from .rust_engines import locate_engine
 ENGINE = "PQ_JOINT_QUANTA_RS"
 PIN = f"{ENGINE}_SHA256"
 MODE = f"{ENGINE}_MODE"
-_MODES = ("auto", "rust", "python")
+_MODES = ("auto", "rust")
 _ABI_VERSION = 2
 _MAX_BYTES = 256 << 20
 _OK, _DECLINED = 0, 1
@@ -70,29 +69,24 @@ def _jq_address(buffer: array) -> int:
 
 
 def _jq_configuration():
-    """``None`` for the Python reference, else ``(mode, path, pin)``. Raises on any bad setting."""
-    mode = os.environ.get(MODE)
-    if mode is not None and mode not in _MODES:
+    """``(mode, path, pin)``. Raises on any bad setting."""
+    mode = os.environ.get(MODE, "auto")
+    if mode not in _MODES:
         raise RuntimeError(f"{MODE} must be one of {', '.join(_MODES)}")
-    unset = mode == "python" and ENGINE not in os.environ and PIN not in os.environ
-    raw = (mode, *((None, None) if unset else locate_engine("pq-joint-quanta-rs")))
+    raw = (mode, *locate_engine("pq-joint-quanta-rs"))
     if raw in _parsed:
         return _parsed[raw]
     path, pin = raw[1:]
-    if unset:
-        result = None
-    elif path is None or pin is None:
+    if path is None or pin is None:
         raise RuntimeError(f"{ENGINE} and {PIN} must be set together")
-    else:
-        parts = path.split("/")
-        if (not path.startswith("/") or path != path.strip() or "\0" in path
-                or any(part in ("", ".", "..") for part in parts[1:]) or len(parts) < 2):
-            raise RuntimeError(f"{ENGINE} must be an absolute normalized path to the library")
-        if len(pin) != 64 or not _HEX.issuperset(pin):
-            raise RuntimeError(f"{PIN} must be 64 lowercase hex digits")
-        result = None if mode == "python" else (mode or "auto", path, pin)
-    _parsed[raw] = result
-    return result
+    parts = path.split("/")
+    if (not path.startswith("/") or path != path.strip() or "\0" in path
+            or any(part in ("", ".", "..") for part in parts[1:]) or len(parts) < 2):
+        raise RuntimeError(f"{ENGINE} must be an absolute normalized path to the library")
+    if len(pin) != 64 or not _HEX.issuperset(pin):
+        raise RuntimeError(f"{PIN} must be 64 lowercase hex digits")
+    _parsed[raw] = raw
+    return raw
 
 
 def _jq_open_owned(stack: ExitStack, opener, *args, **kwargs) -> int:
@@ -309,12 +303,9 @@ class _Native:
         return list(pi), certainty, permutation, (start[0] if has_start else None), remaining, drawn
 
 
-def joint_quanta_engine() -> _Native | None:
-    """The configured engine; ``None`` for the Python reference; raises when misconfigured."""
-    configuration = _jq_configuration()
-    if configuration is None:
-        return None
-    mode, path, pin = configuration
+def joint_quanta_engine() -> _Native:
+    """The configured engine; raises when misconfigured."""
+    mode, path, pin = _jq_configuration()
     with _lock:  # append-only: a loaded handle is never evicted or closed
         if (path, pin) not in _libraries:
             _libraries[path, pin] = _jq_load_library(path, pin)

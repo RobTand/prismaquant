@@ -66,10 +66,10 @@ def real(clean):
     return clean
 
 
-def test_python_mode_runs_the_reference(clean):
+def test_the_python_mode_is_refused(clean):  # #6074
     clean.setenv(MODE, "python")
-    _require(bridge.joint_quanta_engine() is None)
-    _require(tct.draw_stack_sample(dict.fromkeys("abcd", 1.0), 2, seed=1, stack="s")["method"])
+    with pytest.raises(RuntimeError, match=f"{MODE} must be one of auto, rust"):
+        bridge.joint_quanta_engine()
 
 
 def _config(tmp_path, make):
@@ -98,15 +98,15 @@ def _config(tmp_path, make):
         env[MODE] = "turbo"
     elif make in ("rust_alone", "auto_alone"):
         env = {MODE: make.split("_")[0]}
-    elif make == "python_bad_path":
-        env = {MODE: "python", ENGINE: "engine.so", PIN: pin}
+    elif make == "python_mode":
+        env[MODE] = "python"
     return env
 
 
 @pytest.mark.parametrize("make", [
     "relative", "empty", "padded", "double_slash", "dot", "dotdot", "trailing_slash", "missing", "symlink_leaf",
     "symlink_parent", "fifo", "directory", "path_only", "pin_only", "short_pin", "upper_pin", "wrong_digest",
-    "not_a_library", "bad_mode", "rust_alone", "auto_alone", "python_bad_path"])
+    "not_a_library", "bad_mode", "rust_alone", "auto_alone", "python_mode"])
 def test_a_misconfigured_engine_raises_before_any_input(clean, tmp_path, make):
     for name, value in _config(tmp_path, make).items():
         clean.setenv(name, value)
@@ -117,14 +117,6 @@ def test_a_misconfigured_engine_raises_before_any_input(clean, tmp_path, make):
         tct.draw_stack_sample({}, 1, seed=1, stack="s")  # the reference would raise "no unit"
     with pytest.raises(refused, match=ENGINE):
         tct.draw_stack_sample({"a": 1.0}, 1, seed=1, stack="s")  # a census: no engine call is made
-
-
-def test_python_mode_checks_syntax_but_loads_nothing(clean, tmp_path):
-    for name, value in {MODE: "python", ENGINE: f"{tmp_path}/absent.so", PIN: "0" * 64}.items():
-        clean.setenv(name, value)
-    with mock.patch.object(bridge, "_jq_load_library", side_effect=AssertionError("loaded in python mode")):
-        _require(bridge.joint_quanta_engine() is None)
-        _require(tct.draw_stack_sample(dict.fromkeys("abcd", 1.0), 2, seed=1, stack="s")["method"])
 
 
 class _Lib:

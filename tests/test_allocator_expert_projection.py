@@ -8,33 +8,22 @@ receipt of exactly the rung it selected for every projected unit -- so the
 export lane can hand the exporter the priced bytes and nothing else.  A
 selected rung with no receipt, or a projected unit the allocation does not
 place, is refused by name before the layer config is written.
-
-The real ``allocator.main()`` is driven here (the block is main()'s wiring,
-not a helper); Tessera admission uses the same v5 contract fixture as
-``test_tessera_scope_endpoints.py``.
 """
 from __future__ import annotations
 
 import hashlib
-import json
-import pickle
 
 import pytest
 
 from prismaquant import tessera_expert_projection as tep
 from prismaquant.tessera_expert_projection import (
-    EXPERT_WIRES_KEY,
     POPULATION_KEY,
     POPULATION_SCHEMA,
-    PROJECTION_KEY,
     ExpertProjectionError,
     allocation_expert_projection_block,
     bind_expert_projection,
-    carried_projection,
-    stack_plan_request,
 )
 
-IMAGE = "example/runtime@sha256:" + "a" * 64
 STACK = "model.layers.2.feed_forward.experts"
 ROUTER = "model.layers.2.feed_forward.gate"
 DENSE = "model.layers.0.self_attn.out_proj"
@@ -71,13 +60,6 @@ def _producer_projection() -> dict:
     }
 
 
-def _carried() -> dict:
-    producer = _producer_projection()
-    declared = {STACK: {name: (N, N) for name in _units()}}
-    return carried_projection(producer, bind_expert_projection(producer, declared=declared),
-                              request=stack_plan_request({STACK: ("E4M3", 1024)}), tool="t")
-
-
 def _receipt(name: str, unit: dict, fmt: str = FMT) -> dict:
     """A producer ``make_unit_record`` receipt for ``name`` at ``fmt``."""
     from prismaquant.tessera_formats import parse_tessera_format_name
@@ -108,99 +90,6 @@ def _population() -> dict:
         "counts": {"dense_priced": 1, "routed_experts_priced": 6, "dense_omitted": 0,
                    "packed_omitted": 0, "pinned": 1},
     }
-
-
-def _cost_payload(tmp_path, *, formats=(FMT,)) -> dict:
-    from prismaquant.cost_currency import RENDER_SCORE_COST_MODE
-    from prismaquant.tessera_campaign_table import CURRENCY
-
-    carried = _carried()
-    units = carried["stacks"][STACK]
-    row = {"weight_mse": 1e-4, "output_mse": 4e-4, "output_mse_measured": True,
-           "currency": CURRENCY}
-    return {
-        "costs": {name: {fmt: dict(row) for fmt in formats} for name in (DENSE, *_units())},
-        "formats": list(formats),
-        "provenance": {"cost_mode": RENDER_SCORE_COST_MODE, "wire_dir": str(tmp_path / "wire"),
-                       POPULATION_KEY: _population(), PROJECTION_KEY: carried},
-        EXPERT_WIRES_KEY: {name: {fmt: _receipt(name, units[name], fmt) for fmt in formats}
-                           for name in _units()},
-    }
-
-
-def _v5_contract(monkeypatch):
-    from prismaquant import tessera_menu as menu
-    from prismaquant import tessera_runtime_contract as contract
-    from lane_table_fixtures import (
-        down_convert_lane_table, lane_cells_on_one_image,
-        project_lane_cells_onto_structures)
-    from prismaquant.lane_eligibility import LANE_ELIGIBILITY_SCHEMAS
-    payload = json.loads(contract.contract_path().read_text())
-    block = payload["lane_eligibility"]
-    if block.get("schema") not in LANE_ELIGIBILITY_SCHEMAS:
-        # The importable producer publishes a lane table this checkout's
-        # reader does not accept yet (the re-pin is PrismaQuant #192); the
-        # allocator cannot admit any Tessera rung here, so main()'s wiring
-        # is exercised at the pinned producer and the block-level tests
-        # below carry the refusals on every checkout.
-        pytest.skip(f"packaged lane table {block.get('schema')!r} is not readable by this "
-                    "checkout's lane_eligibility (PrismaQuant #192)")
-    # This fixture builds its OWN routed-MoE population from the packaged
-    # cells. It used to relabel the dense cells, which was unambiguous when
-    # the packaged contract carried no routed_moe cell at all; since
-    # Tessera's contract v23 (lane schema v10) family coverage is
-    # structure-specific -- the dense cells publish TESSERA_E2M1_K2 only and
-    # TESSERA_E4M3_K1, the rung this module prices, only as routed_moe --
-    # so the relabel left the population with no E4M3 cell in either
-    # structure and admission (correctly) refused the selected rung. The
-    # population is now the packaged scopes re-addressed onto both
-    # structures (``project_lane_cells_onto_structures``): each (platform,
-    # family, regime) scope keeps its own cell per structure, cloned from
-    # that scope's cell so the rung/activation facts are the family's, and
-    # only the structure key -- a lookup discriminator, never an admission
-    # input -- is synthesized.
-    # One real image's roster first: every cell is flattened onto IMAGE
-    # below, and since contract v38 two images publish the same dense E4M3
-    # scopes (``lane_cells_on_one_image``).
-    payload = project_lane_cells_onto_structures(
-        lane_cells_on_one_image(payload), ("dense", "routed_moe"))
-    # Down-convert through the one helper that owns this, rather than by
-    # rewriting the schema string in place: the packaged table is v10 now, and
-    # setting the string to v5 while leaving v6+'s `evidence` block behind
-    # builds a table the reader refuses ("unknown field(s) ['evidence']").
-    # The helper drops what each older grammar did not publish; the image is
-    # then this fixture's, which is what the allocator is asked for.
-    payload = down_convert_lane_table(payload, "tessera.lane-eligibility.v5")
-    for cell in payload["lane_eligibility"]["cells"]:
-        cell["runtime"] = {"image": IMAGE, "execution_modes": ["eager"]}
-    parsed = contract._parse(payload, commit="fixture", sha="fixture", path="fixture")
-    monkeypatch.setattr(menu, "tessera_runtime_contract", lambda: parsed)
-    monkeypatch.setenv("PRISMAQUANT_TESSERA_MENU", "attested")
-
-
-def _allocator_argv(tmp_path, payload, *, drop_probe_unit=None):
-    model_dir = tmp_path / "model"
-    model_dir.mkdir()
-    (model_dir / "config.json").write_text(json.dumps({
-        "model_type": "lfm2_moe", "architectures": ["Lfm2MoeForCausalLM"]}))
-    stats = {DENSE: dict(router_path=None, expert_id=None)}
-    for name in _units():
-        stats[name] = dict(router_path=ROUTER, expert_id=name.split(".")[-2])
-    for row in stats.values():
-        row.update(n_params=N * N, in_features=N, out_features=N)
-    if drop_probe_unit is not None:
-        del stats[drop_probe_unit]
-    probe = tmp_path / "probe.pkl"
-    costs = tmp_path / "cost.pkl"
-    probe.write_bytes(pickle.dumps({"stats": stats, "meta": {"model": str(model_dir)}}))
-    costs.write_bytes(pickle.dumps(payload))
-    return ["allocator", "--probe", str(probe), "--costs", str(costs), "--formats", FMT,
-            "--target-profile", "tessera_research_sm121", "--target-bits", "16",
-            "--pareto-targets", "16", "--bit-precision", "0.1",
-            "--layer-config", str(tmp_path / "layer.json"),
-            "--pareto-csv", str(tmp_path / "pareto.csv"),
-            "--tessera-runtime-image", IMAGE, "--tessera-execution-mode", "eager",
-            "--tessera-residency", "resident", "--tessera-platform", "sm_121"]
 
 
 # ---------------------------------------------------------------------------
@@ -278,10 +167,6 @@ def test_allocation_refuses_v2_without_unpriced_disposition():
 # ---------------------------------------------------------------------------
 # The block itself: the refusals main() cannot reach through the real solver
 # ---------------------------------------------------------------------------
-def _assignment(fmt=FMT):
-    return {DENSE: fmt, **{name: fmt for name in _units()}}
-
-
 def test_block_is_empty_for_a_stock_table(tmp_path):
     assert allocation_expert_projection_block({"costs": {}, "formats": []}, {}) == {}
     assert allocation_expert_projection_block(

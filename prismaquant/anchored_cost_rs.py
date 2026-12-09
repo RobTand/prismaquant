@@ -2,8 +2,8 @@
 
 Every call returns ``None`` when the Rust kernel refuses.  The caller then re-runs
 its Python reference, which raises the native error; Rust never words an error.
-``PQ_ANCHORED_COST_ENGINE``: ``python`` never loads the library, ``rust``
-(default, and its old spelling ``auto``) loads the engine that :func:`prismaquant.rust_engines.locate_engine` finds and refuses when there is none.
+The library is the engine that :func:`prismaquant.rust_engines.locate_engine` finds; with none it
+refuses. ``PQ_ANCHORED_COST_ENGINE``, when set, must be ``rust`` (#6074).
 The library is a trusted binary: ``PQ_ANCHORED_COST_RS_SHA256`` pins its digest. The loader opens an
 explicit regular file without following a link, hashes the bytes it read, and ``dlopen``s a private
 ``0o700`` copy of exactly those bytes (under ``TMPDIR``), so neither a swapped file nor a library already
@@ -67,13 +67,10 @@ def _open_library(path: str, sha: str) -> ctypes.CDLL:
     return lib
 
 
-def engine() -> ctypes.CDLL | None:
-    """The loaded library, or None when the Python reference is selected."""
-    mode = os.environ.get(ENGINE_ENV, "rust")
-    if mode not in {"auto", "python", "rust"}:
-        raise RuntimeError(f"{ENGINE_ENV} must be auto, python or rust")
-    if mode == "python":
-        return None
+def engine() -> ctypes.CDLL:
+    """The loaded library."""
+    if os.environ.get(ENGINE_ENV, "rust") != "rust":
+        raise RuntimeError(f"{ENGINE_ENV} must be rust")
     path, pin = locate_engine("pq-anchored-cost-rs")
     key = (path, pin or "")
     if key not in _loaded:
