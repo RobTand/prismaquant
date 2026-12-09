@@ -77,6 +77,7 @@ from typing import Any, Mapping, Sequence, TYPE_CHECKING
 from tessera.errors import GrammarError
 from tessera.manifest import BodyKind
 
+from .contract_checks import strict_json_loads
 from .tessera_formats import (
     SUPERBLOCK_WEIGHTS,
     TesseraFamily,
@@ -207,16 +208,6 @@ def _rs_engine(data: bytes | None):
         os.close(fd)
 
 
-def _rs_no_duplicates(pairs):
-    if len({key for key, _ in pairs}) != len(pairs):
-        raise ValueError("duplicate key")
-    return dict(pairs)
-
-
-def _rs_no_constant(name):
-    raise ValueError(f"{name} is not JSON")
-
-
 def _rs_call(op: str, build, keys: set, data: bytes | None) -> dict | None:
     """Run one request on the engine whose verified bytes are ``data`` (None: no engine configured)."""
     with _rs_engine(data) as engine:
@@ -233,7 +224,8 @@ def _rs_call(op: str, build, keys: set, data: bytes | None) -> dict | None:
     if done.returncode:
         raise RuntimeError(f"pq-rate-surface-rs exit {done.returncode}: {done.stderr.decode(errors='replace').strip()}")
     try:
-        out = json.loads(done.stdout.decode("utf-8"), object_pairs_hook=_rs_no_duplicates, parse_constant=_rs_no_constant)
+        out = strict_json_loads(done.stdout.decode("utf-8"), duplicate=lambda _: ValueError("duplicate key"),
+                                constant=lambda name: ValueError(f"{name} is not JSON"))
     except ValueError as exc:  # includes UnicodeDecodeError
         raise RuntimeError("pq-rate-surface-rs reply is not strict JSON") from exc
     if not isinstance(out, dict) or out.keys() != keys:

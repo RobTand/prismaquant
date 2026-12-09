@@ -7340,6 +7340,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/allocator_solver",
+        ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
         ":prismaquant/rung_allowability",
@@ -8459,6 +8460,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/rust_engines",
     ],
@@ -9048,6 +9050,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/rust_engines",
     ],
@@ -11683,6 +11686,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/joint_aura_rows",
         ":prismaquant/rung_allowability",
@@ -17220,6 +17224,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/rust_engines",
     ],
@@ -18533,6 +18538,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/file_identity",
         ":prismaquant/io_buffers",

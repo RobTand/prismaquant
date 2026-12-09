@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import re
@@ -10,6 +9,7 @@ import stat
 import tempfile
 from types import MappingProxyType
 
+from .contract_checks import strict_json_loads
 from .file_identity import file_stat_signature as signature
 from .io_buffers import open_nofollow_directory as _open_directory
 from .digests import bytes_sha256hex, file_digest_sha256hex, DIRECT_ASCII_LAX
@@ -26,14 +26,7 @@ class ManifestRefused(ValueError):
 
 
 def decode_document(raw):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ManifestRefused('duplicate document fields')
-            result[key] = value
-        return result
-    return json.loads(raw, object_pairs_hook=unique)
+    return strict_json_loads(raw, duplicate=lambda _: ManifestRefused('duplicate document fields'))
 
 
 def digest(value):
