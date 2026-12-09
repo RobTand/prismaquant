@@ -47,10 +47,11 @@ FIXED = "model.language_model.embed_tokens.weight"
 VISION = "model.visual.proj.weight"
 MTP = "mtp.proj.weight"
 PLE = "model.language_model.layers.0.ple.ngram_embedding.shard_0.weight"
-# Solved optimum cases for each edition. A catalog needs the first row of names; each other case breaks one rule.
+# Solved optimum cases for each edition. A catalog uses max, mid and min; each case of the second row breaks one rule.
 OPTIMUM = dict(
-    blackwell=dict(max={}, mid=dict(resident=[19_000_000_000]), min=dict(resident=[18_000_000_000]), wire=dict(wire=10**9),
-                   placement=dict(placement=[99_000_000_000]), latency=dict(latency_ms=1000), none=dict(resident=[1])),
+    blackwell=dict(max={}, mid=dict(resident=[19_000_000_000]), min=dict(resident=[18_000_000_000]),
+                   sat=dict(resident=[19_500_000_000]), wire=dict(wire=10**9), placement=dict(placement=[99_000_000_000]),
+                   latency=dict(latency_ms=1000), none=dict(resident=[1])),
     fp8=dict(max={}, min=dict(resident=[18_800_000_000])), a16=dict(max={}))
 
 
@@ -202,6 +203,9 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
                               for i, (unit, value) in enumerate(assignment.items())]
             _, resident, loss = (_prices(BODY if module == body else module, fmt) if fmt in FORMATS
                                  else (wire, 900_000_000, sum(components) if components is not None else 4))
+            if optimum == "tie" and module == HEAD and fmt in FORMATS[1:]:
+                # Two formats tie at loss 0. The format with fewer wire bytes has more resident bytes.
+                resident, loss = (2_000_000_000, 800_000_000)[FORMATS.index(fmt) - 1], 0
             use, time_source = key, "isolated"
             if fmt in mixed_prices:
                 resident, use, time_source = mixed_prices[fmt]
@@ -2150,6 +2154,8 @@ def test_optimum_cases_package_one_exact_point_for_each_cap(packaged, capsys):
             assert (picked.loss_ticks, picked.resident_bytes) == min(feasible)
     # No case has a cap between 19 GB and the maximum. The exact frontier has loss 8 at 19.5 GB.
     assert catalog.select(gb_bytes("19.6"), "blackwell").loss_ticks == 16
+    # The point of the 19 GB cap has 18.8 GB, so a budget below that cap can get it.
+    assert catalog.select(gb_bytes("18.9"), "blackwell").loss_ticks == 16
     assert exact.select(gb_bytes("19.6"), "blackwell").loss_ticks == 8
     with pytest.raises(ValueError, match="blackwell requires at least 18000000000 resident bytes"):
         catalog.select(gb_bytes("18") - 1, "blackwell")
@@ -2163,7 +2169,7 @@ def test_optimum_cases_package_one_exact_point_for_each_cap(packaged, capsys):
 
 @pytest.mark.parametrize("optimum, change, error", [
     (True, dict(cases=["max", "mid"]), "must reach the minimum resident bytes"),
-    (True, dict(cases=["mid", "min"]), "must include an uncapped solve"),
+    (True, dict(cases=["mid", "min"]), "must reach the minimum loss at its smallest resident bytes"),
     *((True, dict(cases=["max", "min", cap]), "only a resident cap") for cap in ("wire", "placement", "latency")),
     (True, dict(cases=["max", "min", "none"]), "complete optimum solves with one point"),
     (True, dict(cases=["max", "min", "max"]), "unique names"),
@@ -2178,6 +2184,32 @@ def test_catalog_refuses_cases_without_exact_optimum_endpoints(packaged, optimum
     refs = _json(work / "hf.json")["variants"]["blackwell"] | change
     with pytest.raises(ValueError, match=error):
         catalog_frontier(work, {key: value for key, value in refs.items() if value is not None})
+
+
+def test_optimum_cases_need_the_smallest_point_of_the_minimum_loss(tmp_path, monkeypatch):
+    refs = _make_campaign(tmp_path, monkeypatch, optimum="tie")["variants"]["blackwell"]
+    solved = _json(tmp_path / refs["summary"]["path"])["tracks"]["blackwell"]["cases"]
+    # The uncapped solve takes the loss tie on wire bytes. It is 1.2 GB above the cap that gives the same loss.
+    assert {name: [(p["total_resident_bytes"], p["loss_ticks"]) for p in solved[name]["pareto_curve"]]
+            for name in ("max", "sat")} == dict(max=[(gb_bytes("20.7"), 0)], sat=[(gb_bytes("19.5"), 0)])
+    with pytest.raises(ValueError, match="must reach the minimum loss at its smallest resident bytes"):
+        catalog_frontier(tmp_path, refs | {"cases": ["max", "min"]})
+    frontier = catalog_frontier(tmp_path, refs | {"cases": ["sat", "min"]})[2]
+    assert [(p["resident_by_rank"], p["loss"]) for p in frontier["points"]] == [
+        ([gb_bytes("18")], 38), ([gb_bytes("19.5")], 0)]
+
+
+def test_verify_refuses_a_catalog_from_other_cases_than_the_spec(packaged):
+    root = packaged(optimum=True)
+    work = root.parent
+    spec = _json(work / "hf.json")
+    spec["variants"]["blackwell"]["cases"] = ["max", "min"]
+    sparse = _package(work, spec, "sparse")
+    verify_revision_trees(sparse, spec=work / "sparse.json")
+    assert [row[:2] for row in _open(sparse).table["frontiers"]["blackwell"]] == [[gb_bytes("18"), 38], [gb_bytes("20.7"), 0]]
+    for catalog, other in ((sparse, "hf.json"), (root, "sparse.json")):
+        with pytest.raises(ValueError, match="blackwell frontier differs from the spec"):
+            verify_revision_trees(catalog, spec=work / other)
 
 
 def test_optimum_curve_requires_complete_cases_and_block_local_backings(packaged):

@@ -26174,10 +26174,15 @@ the pinned `prices` and `summary` files and either `case` or `cases`.
 `case` names a complete, unconstrained `frontier` case.
 `cases` lists complete `optimum` cases (#6179). Use it when the `frontier` search cannot complete.
 Each listed case must hold one point and can cap only `resident`.
-The list must include an uncapped case and a point at the minimum resident bytes.
+The list must give a point at the minimum resident bytes and a point at the saturation bytes.
 The minimum is the fixed floor plus the smallest choice of each block.
-This sum is exact only when each census backing of a block has no owner in a second module. The catalog refuses any other census.
-The catalog then holds one exact optimum for each cap. A budget between two caps selects the point of the lower cap.
+The saturation bytes are the fixed floor plus, for each block, the smallest choice that has the lowest loss of the block.
+The saturation point must have the lowest loss. A case with a resident cap at the saturation bytes gives this point.
+An uncapped case can be above it, because the solver breaks a loss tie on wire bytes before resident bytes.
+These sums are exact only when each census backing of a block has no owner in a second module. The catalog refuses any other census.
+The catalog then holds one exact optimum for each cap. `select` gives the published point with the lowest loss that fits the budget.
+That is the exact optimum at each cap. Between two caps, the loss is not above the optimum of the lower cap.
+`verify --spec` replays the cases of the spec and refuses a catalog whose frontier rows differ from that replay.
 The reports must use the same text-only TP1 census
 and Stage 0–2 inputs. Blackwell must cover every block's candidate formats
 in the pinned topology. Each lower tier must keep all choices it admits

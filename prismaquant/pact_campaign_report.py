@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from fractions import Fraction
 from itertools import groupby
+from math import lcm
 from pathlib import Path
 
 from .activation_operators import candidate_format
@@ -607,12 +608,18 @@ def _optimum_curve(solved, schedule, receipt, modules):
     # The solver prices a backing with owners in two modules once. The block minimums then do not sum to the model minimum.
     require(all(len(owners := {owner["module"] for owner in row["owners"]}) == 1 or owners.isdisjoint(modules)
                 for row in receipt["resident_inventory"]), "catalog cases require each resident backing in one block")
-    floor = schedule["fixed_resident"][0] + sum(min(row["resident_bytes"][0] for row in block) for block in schedule["blocks"])
+    blocks = [[(Fraction(row["loss"]), row["resident_bytes"][0]) for row in block] for block in schedule["blocks"]]
+    fixed, = schedule["fixed_resident"]
+    floor = fixed + sum(min(resident for _, resident in block) for block in blocks)
+    # The solver breaks a loss tie on wire bytes before resident bytes, so an uncapped solve can be above this point.
+    loss, saturation = map(sum, zip(*map(min, blocks)))
     points = sorted({p["point_id"]: p for f in solved for p in f["points"]}.values(),
                     key=lambda p: (p["resident_by_rank"], p["loss"]))
-    require(any(f["caps"]["resident"] is None for f in solved), "catalog cases must include an uncapped solve")
     require(points[0]["resident_by_rank"] == [floor], "catalog cases must reach the minimum resident bytes")
-    return dict(loss_scale=scales.pop(), points=points)
+    scale = scales.pop()
+    require(any(p["resident_by_rank"] == [fixed + saturation] and Fraction(p["loss"], scale) == loss for p in points),
+            "catalog cases must reach the minimum loss at its smallest resident bytes")
+    return dict(loss_scale=scale, points=points)
 
 
 def catalog_frontier(base, refs):
@@ -680,6 +687,34 @@ def _edition_prices(prices, schedule, edition):
             menus[module][fmt] = row["wire_bytes"], resident, Fraction(row["loss"]), formats
     require(menus.keys() == prices["members"].keys(), "catalog block prices have incomplete coverage")
     return menus
+
+
+def _catalog_curves(priced, variants, menus):
+    """Return the loss scale and, for each edition, the monotone (resident bytes, loss ticks, block formats) rows."""
+    members = dict(sorted(priced["members"].items()))
+    full = menus["blackwell"]
+    scale = lcm(*(row[2].denominator for menu in full.values() for row in menu.values()))
+    units = {unit for row in members.values() for unit in row}
+    curves = {}
+    for edition, (_, _, frontier, _) in variants.items():
+        candidates = []
+        for point in frontier["points"]:
+            assignment = point["assignment"]
+            require(assignment.keys() == units, "frontier point has an incomplete block assignment")
+            formats = tuple(block_format_key({unit: assignment[unit] for unit in row}) for row in members.values())
+            require(all(fmt in menus[edition][block] for block, fmt in zip(members, formats)),
+                    "frontier format is outside its edition menu")
+            wire, loss = (sum(full[block][fmt][i] for block, fmt in zip(members, formats)) for i in (0, 2))
+            require(wire + sum(priced["fixed_frames"].values()) == point["wire_bytes"]
+                    and loss == Fraction(point["loss"], frontier["loss_scale"]),
+                    "catalog prices differ from replayed frontier point")
+            resident, = point["resident_by_rank"]
+            candidates.append((resident, int(loss * scale), formats))
+        curves[edition] = rows = []
+        for row in sorted(candidates):
+            if not rows or row[1] < rows[-1][1]:
+                rows.append(row)
+    return scale, curves
 
 
 def _campaign_prices(spec, base):
@@ -781,8 +816,14 @@ def authenticate_catalog_recipe(spec_path, catalog, recipe):
     path = Path(spec_path).resolve(strict=True)
     base = path.parent
     spec = campaign_json(path.read_bytes())
-    priced, variants, _, provenance, _ = _campaign_prices(spec, base)
+    priced, variants, menus, provenance, _ = _campaign_prices(spec, base)
     require(catalog.index["stage0_2"] == provenance, "Stage 0–2 provenance differs from the spec")
+    scale, curves = _catalog_curves(priced, variants, menus)
+    for edition, rows in curves.items():
+        published = [catalog.select(resident, edition) for resident in catalog.resident[edition]]
+        require(catalog.table["loss_scale"] == scale
+                and [(choice.resident_bytes, choice.loss_ticks, choice.formats) for choice in published] == rows,
+                f"{edition} frontier differs from the spec")
     _, config, fixed = _catalog_source(spec, base, priced)
     require(codec.encoded(recipe["fixed_source"]) == codec.encoded(fixed),
             "fixed source inventory differs from the spec")
