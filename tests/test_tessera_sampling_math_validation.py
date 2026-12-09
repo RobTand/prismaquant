@@ -4,6 +4,13 @@ import math
 import pytest
 
 from prismaquant.tessera_campaign_table import StackExpertSample, StackSampleError, validate_stack_sample, draw_stack_sample
+import hashlib
+from prismaquant.digests import DIRECT_ASCII_SPACED_LAX_DEFAULT_STR
+from prismaquant.tessera_campaign_table import MergeRefused, _keystream, require_equal
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from prismaquant.tessera_campaign_table import _horvitz_thompson_stack
 
 
 def sample(**overrides):
@@ -64,3 +71,82 @@ def test_stack_draw_sizes_require_complete_census_counts():
                    {"sizes": {"source": "counts", "values": {"0": 2, "1": 3}}}):
         with pytest.raises(StackSampleError, match="census counts|one value per expert"):
             _stack_draw_sizes(record, sample())
+
+
+# --- moved from test_tessera_table_digest_profiles.py ---------------------------------------
+# Campaign metadata keeps its inherited comparison and sampling byte recipes.
+
+def test_comparison_profile_keeps_spaces_unicode_nonfinite_and_fallback():
+    class Label:
+        def __str__(self):
+            return 'héllo'
+
+    value = {'z': float('nan'), 'a': Label(), 'n': {10: 1, 2: 3}}
+    assert DIRECT_ASCII_SPACED_LAX_DEFAULT_STR.text(value) == (
+        '{"a": "h\\u00e9llo", "n": {"2": 3, "10": 1}, "z": NaN}')
+    assert require_equal('metadata', {'a': value, 'b': value}) is value
+    with pytest.raises(MergeRefused, match=r'rows disagree on metadata: a=.*b='):
+        require_equal('metadata', {'a': value, 'b': {'z': 0}})
+
+
+@pytest.mark.parametrize("seed,label", [(42, "audit:stack"), (-17, "café😀")])
+def test_sampling_stream_keeps_sha256_counter_word_order(seed, label):
+    stream = _keystream(seed, label)
+    for counter in range(3):
+        expected = hashlib.sha256(f'{seed}:{label}:{counter}'.encode()).digest()
+        for offset in range(0, 32, 8):
+            assert next(stream) == int.from_bytes(expected[offset:offset + 8], 'big') / (1 << 64)
+
+
+def test_sampling_stream_refuses_a_surrogate():
+    with pytest.raises(UnicodeEncodeError) as error:
+        next(_keystream(0, "\ud800"))
+    assert (error.value.encoding, error.value.object, error.value.start) == ("utf-8", "0:\ud800:0", 2)
+
+
+# --- moved from test_tessera_sampling_design_validation.py ----------------------------------
+# Cross-check the production randomized systematic draw on measured anchors.
+
+def test_real_stack_fixed_size_pps_point_estimate_and_paired_rungs():
+    data = json.loads((Path(__file__).parent / 'fixtures/tessera_stack_lfm_layer18.json').read_text())
+    stem = 'model.layers.18.feed_forward.experts'
+    stack = stem + '.down_proj'
+    h = data['packed_probe_rows'][stack]['h_trace_per_expert']
+    index = {str(e): e for e in range(len(h))}
+    weights = {unit: h[e] for unit, e in index.items()}
+    formats = ('TESSERA_BF16_K1_R256', 'TESSERA_BF16_K1_R1142')
+    y = [{e: h[e] * next(a['dloss'] for a in data['member_anchors'][f'{stem}.{e}.w2']
+                        if a['format_name'] == fmt) for e in range(len(h))} for fmt in formats]
+    y.append({e: y[0][e] - y[1][e] for e in range(len(h))})
+    trials = 4000
+    for n in (8, 16):
+        estimates = [[], [], []]
+        variances = [[], [], []]
+        counts = [0] * len(h)
+        for seed in range(trials):
+            draw = draw_stack_sample(weights, n, seed=seed, stack=stack)
+            pi = {index[unit]: p for unit, p in draw['inclusion_probability'].items()}
+            ids = tuple(index[unit] for unit in draw['units'])
+            assert len(ids) == len(set(ids)) == n
+            sample = SimpleNamespace(sampled_experts=ids, inclusion_prob=pi, packed_qname=stack)
+            for e in ids:
+                counts[e] += 1
+            for k, contributions in enumerate(y):
+                estimate, se, _ = _horvitz_thompson_stack(sample, contributions)
+                estimates[k].append(estimate)
+                variances[k].append(se * se)
+            assert math.isclose(estimates[2][-1], estimates[0][-1] - estimates[1][-1], rel_tol=1e-12)
+        for e, p in pi.items():
+            assert abs(counts[e] / trials - p) <= 6 * math.sqrt(p * (1-p) / trials) + 1/trials
+        metrics = []
+        for vals, v, population in zip(estimates, variances, y):
+            mean = math.fsum(vals) / trials
+            true_total = math.fsum(population.values())
+            empirical = math.fsum((value - mean)**2 for value in vals) / (trials - 1)
+            mean_reported = math.fsum(v) / trials
+            assert abs(mean - true_total) < 6 * math.sqrt(empirical / trials)
+            metrics.append({'relative_bias': mean / true_total - 1,
+                            'empirical_variance': empirical,
+                            'mean_reported_variance': mean_reported,
+                            'variance_ratio': mean_reported / empirical})
+        print(json.dumps({'sample_size': n, 'trials': trials, 'rungs_and_difference': metrics}))
