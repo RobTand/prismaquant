@@ -15,12 +15,17 @@ from pathlib import Path
 import pickle
 import re
 import subprocess
-import weakref
 
-from .digests import (
-    DIRECT_UTF8_STRICT, LengthFramedSourceSha256, bytes_sha256hex, file_sha256hex,
+from .digests import DIRECT_UTF8_STRICT, bytes_sha256hex, file_sha256hex
+from .joint_aura_transition_base import (
+    VERIFIERS,
+    _bound,
+    _require,
+    issue_transition,
+    reconstruct_source,
+    require_issued_transition,
+    write_receipt,
 )
-from .joint_aura_transition_base import VERIFIERS, _bound, _require
 
 VERSION = "empty_joint_lease_v1"
 SCHEMA = "prismaquant.joint_aura.source_transition.v1"
@@ -137,27 +142,8 @@ _SOURCE_REWRITES = {'aura_cost.py': [('            joint_lease = None\n         
 def source_proof(package_root=None):
     """Reconstruct old bytes; any additional source change fails closed."""
     root = Path(package_root) if package_root is not None else Path(__file__).resolve().parent
-    current, original = LengthFramedSourceSha256(), LengthFramedSourceSha256()
-    seen = set()
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or "__pycache__" in path.relative_to(root).parts or path.suffix in {".pyc", ".pyo"}:
-            continue
-        name = path.relative_to(root).as_posix()
-        payload = path.read_bytes()
-        current.update(name, payload)
-        if name == "joint_aura_source_transition.py":
-            seen.add(name)
-            continue
-        for old, new in reversed(_SOURCE_REWRITES.get(name, ())):
-            _require(payload.count(new.encode()) == 1, f"unapproved or missing source hunk in {name}")
-            payload = payload.replace(new.encode(), old.encode(), 1)
-            seen.add(name)
-        original.update(name, payload)
-    _require(seen == set(_SOURCE_REWRITES) | {"joint_aura_source_transition.py"}, "incomplete source proof")
-    _require(original.hexdigest() == _CONTRACT["source_sha256"], "unapproved producer package change")
-    return {"producer_source_sha256": current.hexdigest(),
-            "reconstructed_source_sha256": original.hexdigest(),
-            "transition_module_sha256": file_sha256hex(root / "joint_aura_source_transition.py")}
+    return reconstruct_source(root, new_files={"joint_aura_source_transition.py"}, rewrites=_SOURCE_REWRITES,
+                              contract=_CONTRACT, module="joint_aura_source_transition.py")
 
 
 def _actual_execution():
@@ -313,18 +299,9 @@ def create_transition(*, bindings, checkpoint_dir, output, predecessor=None):
         _require(prior["preserved_units"] == preserved, "predecessor original roster changed")
         adopted = _unit_roster(checkpoint_dir, manifest, preserved,
                                _execution_provenance(prior, predecessor["sha256"]), prior["adopted_units"])
-    receipt = {"schema": SCHEMA, "version": VERSION, "execution": execution,
-               "original": dict(_CONTRACT), "inputs": bindings, "preserved_units": preserved,
-               "predecessor": predecessor, "adopted_units": adopted}
-    raw = DIRECT_UTF8_STRICT.encoded(receipt) + b"\n"
-    with Path(output).open("xb") as handle:
-        handle.write(raw)
-        handle.flush()
-        os.fsync(handle.fileno())
-    return {"path": str(output), "sha256": bytes_sha256hex(raw)}
-
-
-_ISSUED = weakref.WeakSet()
+    return write_receipt({"schema": SCHEMA, "version": VERSION, "execution": execution,
+                          "original": dict(_CONTRACT), "inputs": bindings, "preserved_units": preserved,
+                          "predecessor": predecessor, "adopted_units": adopted}, output)
 
 
 @dataclass(frozen=True, eq=False)
@@ -350,9 +327,8 @@ class VerifiedTransition:
         _require(actual["git_commit"] == receipt["execution"]["git_commit"] and
                  actual["producer_source_sha256"] == receipt["execution"]["producer_source_sha256"],
                  "actual checkpoint source does not match admitted execution")
-        identity = dict(actual)
-        identity["git_commit"] = receipt["original"]["git_commit"]
-        identity["producer_source_sha256"] = receipt["original"]["source_sha256"]
+        identity = {**actual, "git_commit": receipt["original"]["git_commit"],
+                    "producer_source_sha256": receipt["original"]["source_sha256"]}
         expected = json.loads(self._manifest_bytes)["identity"]
         _require(identity == expected, "non-source checkpoint identity changed")
         return identity
@@ -380,17 +356,13 @@ def load_transition(bound_receipt, *, config, plan_sha256, prepared, checkpoint_
                                   str(Path(checkpoint_dir).resolve()), DIRECT_UTF8_STRICT.encoded(manifest))
     _unit_roster(checkpoint_dir, manifest, receipt["preserved_units"], verified.execution_provenance,
                  receipt["adopted_units"])
-    _ISSUED.add(verified)
-    return verified
+    return issue_transition(verified)
 
 
 def require_verified_transition(value, *, checkpoint_dir, resume, joint_activation):
-    _require(type(value) is VerifiedTransition and value in _ISSUED,
-             "transition must be issued by the verified receipt loader")
-    _require(resume is True and joint_activation is True and checkpoint_dir is not None and
-             Path(checkpoint_dir).resolve() == Path(value._checkpoint_dir), "transition is restricted to bound joint resume")
+    require_issued_transition(value, VerifiedTransition, checkpoint_dir=checkpoint_dir, resume=resume,
+                              joint_activation=joint_activation)
     receipt = json.loads(value._receipt_bytes)
-    _require(file_sha256hex(value._receipt_path) == value._receipt_sha256, "admitted receipt bytes changed")
     execution = _actual_execution()
     _require(receipt["execution"] == execution, "producer source changed after admission")
     _read_chain({"path": value._receipt_path, "sha256": value._receipt_sha256}, execution=execution)
