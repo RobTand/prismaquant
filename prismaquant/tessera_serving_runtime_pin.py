@@ -126,7 +126,7 @@ only once that cell was censused with the code fields stamped at
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fnmatch
 from functools import lru_cache
 import json
@@ -508,11 +508,8 @@ def _split_fnmatch_atoms(pattern: str) -> tuple[str, ...]:
     return tuple(atoms)
 
 
-def library_matchers_overlap(
-    prefix_a: str, glob_a: str, prefix_b: str, glob_b: str,
-) -> bool:
-    """Exact decidable check: True iff any basename matches both fnmatch globs."""
-    del prefix_a, prefix_b
+@lru_cache(maxsize=4096)
+def _globs_overlap(glob_a: str, glob_b: str) -> bool:
     atoms_a = _split_fnmatch_atoms(glob_a)
     atoms_b = _split_fnmatch_atoms(glob_b)
     # Endpoint-closure alphabet over Linux basename codepoints U = [1..0x10FFFF] \ {'/'}:
@@ -563,6 +560,18 @@ def library_matchers_overlap(
                 visited.add(nxt)
                 frontier.append(nxt)
     return False
+
+
+def library_matchers_overlap(
+    prefix_a: str, glob_a: str, prefix_b: str, glob_b: str,
+) -> bool:
+    """Exact decidable check: True iff any basename matches both fnmatch globs."""
+    del prefix_a, prefix_b
+    return (
+        _globs_overlap(glob_a, glob_b)
+        if glob_a <= glob_b
+        else _globs_overlap(glob_b, glob_a)
+    )
 _FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"[0-9]+(?:[.][0-9]+)*(?:[A-Za-z0-9.+-]*)?")
@@ -1182,6 +1191,23 @@ def _load_tracked_pin() -> TesseraServingRuntimePin:
     return _read_pin(tessera_serving_runtime_pin_path())
 
 
+def _clone_pin(pin: TesseraServingRuntimePin) -> TesseraServingRuntimePin:
+    """Return a caller-owned copy isolating the nested ``when_unavailable`` dicts."""
+    return replace(
+        pin,
+        serving_native_extensions=tuple(
+            replace(
+                ext,
+                when_unavailable={
+                    mode: dict(behaviour)
+                    for mode, behaviour in ext.when_unavailable.items()
+                },
+            )
+            for ext in pin.serving_native_extensions
+        ),
+    )
+
+
 def load_tessera_serving_runtime_pin(
     path: Path | str | None = None,
 ) -> TesseraServingRuntimePin:
@@ -1192,10 +1218,11 @@ def load_tessera_serving_runtime_pin(
     immutable within a process.
     """
     if path is None:
-        from copy import deepcopy
-
-        return deepcopy(_load_tracked_pin())
+        return _clone_pin(_load_tracked_pin())
     return _read_pin(Path(path))
+
+
+_DEFAULT_LOAD_PIN = load_tessera_serving_runtime_pin
 
 
 def installed_tessera_contract_sha256() -> str:
@@ -1347,6 +1374,8 @@ def pinned_serving_source_sha256() -> str | None:
     to be the pinned one; :func:`require_pinned_tessera_runtime` does that,
     and an unreadable pin raises here, which no caller reads as a pass.
     """
+    if load_tessera_serving_runtime_pin is _DEFAULT_LOAD_PIN:
+        return _load_tracked_pin().serving_source_sha256
     return load_tessera_serving_runtime_pin().serving_source_sha256
 
 

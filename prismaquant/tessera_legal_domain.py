@@ -44,6 +44,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
+import json
 from typing import Mapping, Sequence
 
 from .quality_prefill_population import RateDomain as _RateDomain
@@ -886,17 +888,12 @@ def _residencies_from_flags(flags: Sequence[str]) -> tuple[str, ...]:
     return ()
 
 
-def attested_cells(payload: "Mapping[str, object] | None" = None
-                   ) -> tuple[AttestedCell, ...]:
-    """Every native-qualification cell the pinned contract publishes.
+_DEFAULT_PACKAGED_CONTRACT_PAYLOAD = packaged_contract_payload
 
-    One row per ``(cell, rate, residency)`` the cell names, because a cell that
-    serves under two residency modes is two distinct serving scopes and
-    flattening them would lose the serve flag one of them needs.
-    """
+
+def _parse_attested_cells(data: Mapping[str, object]) -> tuple[AttestedCell, ...]:
     from .lane_eligibility import eligibility_table_from_contract
 
-    data = packaged_contract_payload() if payload is None else payload
     table = eligibility_table_from_contract(
         data, version="", commit="", sha256="", path="runtime_contract")
     covered = {c.id: c.covered_rates for c in table.cells}
@@ -907,33 +904,71 @@ def attested_cells(payload: "Mapping[str, object] | None" = None
         if not image:
             continue
         flags = tuple(cell.get("requires_serve_flags") or ())
+        residencies = _residencies_from_flags(flags)
+        modes = tuple(str(mode) for mode in (runtime.get("execution_modes") or ()))
+        if not residencies or not modes:
+            continue
+        cell_id = str(cell.get("id"))
+        family = str(cell.get("family"))
+        structure = str(cell.get("structure"))
+        platform = str(cell.get("platform"))
+        regime = str(cell.get("regime"))
+        runtime_image = str(image)
+        route_status = str(cell.get("route_status"))
+        activation_contract = str(cell.get("activation_contract"))
         evidence = cell.get("evidence") or {}
+        evidence_grade = str(evidence.get("grade"))
         artifact = evidence.get("artifact")
-        smoke = evidence.get("smoke") or {}
+        evidence_artifact_id = (
+            None if not isinstance(artifact, Mapping) else str(artifact.get("id"))
+        )
+        smoke_status = str((evidence.get("smoke") or {}).get("status"))
         for rate in covered[str(cell["id"])]:
-            for residency in _residencies_from_flags(flags):
-                for mode in runtime.get("execution_modes") or ():
+            rate_q256 = int(rate)
+            for residency in residencies:
+                for mode in modes:
                     rows.append(AttestedCell(
-                        cell_id=str(cell.get("id")),
-                        family=str(cell.get("family")),
-                        rate_q256=int(rate),
-                        structure=str(cell.get("structure")),
-                        platform=str(cell.get("platform")),
-                        regime=str(cell.get("regime")),
-                        residency=str(residency),
-                        runtime_image=str(image),
-                        execution_mode=str(mode),
-                        route_status=str(cell.get("route_status")),
+                        cell_id=cell_id,
+                        family=family,
+                        rate_q256=rate_q256,
+                        structure=structure,
+                        platform=platform,
+                        regime=regime,
+                        residency=residency,
+                        runtime_image=runtime_image,
+                        execution_mode=mode,
+                        route_status=route_status,
                         requires_serve_flags=flags,
-                        activation_contract=str(cell.get("activation_contract")),
-                        evidence_grade=str(evidence.get("grade")),
-                        evidence_artifact_id=(
-                            None if not isinstance(artifact, Mapping)
-                            else str(artifact.get("id"))
-                        ),
-                        smoke_status=str(smoke.get("status")),
+                        activation_contract=activation_contract,
+                        evidence_grade=evidence_grade,
+                        evidence_artifact_id=evidence_artifact_id,
+                        smoke_status=smoke_status,
                     ))
     return tuple(rows)
+
+
+@lru_cache(maxsize=4)
+def _attested_cells_for_raw(raw: bytes) -> tuple[AttestedCell, ...]:
+    return _parse_attested_cells(json.loads(raw.decode("utf-8")))
+
+
+def attested_cells(payload: "Mapping[str, object] | None" = None
+                   ) -> tuple[AttestedCell, ...]:
+    """Every native-qualification cell the pinned contract publishes.
+
+    One row per ``(cell, rate, residency)`` the cell names, because a cell that
+    serves under two residency modes is two distinct serving scopes and
+    flattening them would lose the serve flag one of them needs.
+    """
+    if payload is None and packaged_contract_payload is _DEFAULT_PACKAGED_CONTRACT_PAYLOAD:
+        from importlib.resources import as_file
+        from . import tessera_runtime_contract as _runtime_contract
+
+        with as_file(_runtime_contract.contract_path()) as path:
+            raw = path.read_bytes()
+        return _attested_cells_for_raw(raw)
+    data = packaged_contract_payload() if payload is None else payload
+    return _parse_attested_cells(data)
 
 
 def native_qualification_set(payload: "Mapping[str, object] | None" = None
@@ -961,14 +996,31 @@ def _native_qualification_set(cells: Sequence[AttestedCell]) -> frozenset[tuple[
         return frozenset()
 
     triples: set[tuple[str, int, str]] = set()
+    seen: set[tuple[str, object]] = set()
+    contexts: dict[tuple[str, str, str, str, str], object] = {}
+    source_cache: list[str | None] = []
+    pin_ok: list[bool] = []
     for cell in cells:
         key = (cell.family, cell.rate_q256, cell.structure)
         if key in triples:
             continue
         try:
             name = candidate_format(f"{cell.family}_R{cell.rate_q256}", cell.activation_contract)
+            ctx_key = (
+                cell.platform, cell.structure, cell.residency,
+                cell.runtime_image, cell.execution_mode,
+            )
+            context = contexts.get(ctx_key)
+            if context is None:
+                context = cell.serving_context()
+                contexts[ctx_key] = context
+            query = (name, context)
+            if query in seen:
+                continue
+            seen.add(query)
             admission = _route_admission(
-                name, runtime, serving_context=cell.serving_context())
+                name, runtime, serving_context=context,
+                _serving_source_cache=source_cache, _pin_ok=pin_ok)
         except Exception:
             continue
         if admission.attested:
@@ -1244,7 +1296,7 @@ def schedule_signature(
         columns = int(shape[1])
         per_shape.append((
             columns,
-            tuple(sorted(set(spec.column_schedule(rate, columns, recipe=recipe)))),
+            spec.column_schedule_rates(rate, columns, recipe=recipe),
         ))
     return (
         _body_kind_name(recipe), int(recipe.span),
@@ -1627,7 +1679,11 @@ def build_inventory(
     drift = pin_drift(live=pins)
     payload = packaged_contract_payload()
     structures = tuple(structures or contract_structures(payload))
-    cells = attested_cells(payload)
+    cells = (
+        attested_cells()
+        if packaged_contract_payload is _DEFAULT_PACKAGED_CONTRACT_PAYLOAD
+        else attested_cells(payload)
+    )
     native_set = _native_qualification_set(cells)
     cells_by_rate = {}
     for cell in cells:
