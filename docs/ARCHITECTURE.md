@@ -26124,6 +26124,8 @@ frontier and the same solve policy in every edition. The goal can be
 `frontier` or `optimum` (#6179). The policy includes the goal, the caps,
 the selection rule and relative loss tolerance. A null tolerance
 and a zero tolerance are different policies.
+A case with a cap that only one edition uses, such as its minimum resident bytes, makes the policies differ.
+For the comparison, use `join-solve` to join only the shared cases into a second solve summary, and report that summary.
 `variant_frontier_comparison.json` pairs each point with the lowest-loss point
 in each other edition that fits its resident byte budget on every rank.
 Ties favor lower workload latency, then point ID. The exact deltas are target
