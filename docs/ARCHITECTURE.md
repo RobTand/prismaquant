@@ -26075,7 +26075,10 @@ launches against `(execution_mode, graph_mode)` cells and verifies a live
 `graph_whole` replay (`graph_replays == 1`). `validate_native_export.py` accepts
 optional Qwen4 engine flags (`--engram-config`, `--moe-backend`,
 `--language-model-only`, `--max-num-batched-tokens`, `--no-trust-remote-code`,
-and an identity-pinned `--tokenizer` directory).
+and an identity-pinned `--tokenizer` directory). Each arm records every non-default
+one in `metrics.engine_overrides` (an overridden tokenizer as its path and file-tree
+SHA-256, re-read after generation); the graph arm copies it into `serve_scope`, and
+the `native_export.graph` verifier refuses a scope that differs from it (#6007).
 
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins
