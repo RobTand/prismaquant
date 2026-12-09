@@ -390,6 +390,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "prismaquant/served_task_witness_core",
+    srcs = [
+        "prismaquant/served_task_witness_core.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/contract_checks",
+        ":prismaquant/digests",
+        ":prismaquant/staged_manifest",
+        ":prismaquant/tessera_serving_pin_core",
+        "@pq_pip//tessera_quant",
+    ],
+)
+
+pq_py_library(
     name = "tools/joint_prepare_startup_probe",
     srcs = [
         "tools/joint_prepare_startup_probe.py",
@@ -1008,11 +1023,9 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/contract_checks",
         ":prismaquant/digests",
-        ":prismaquant/staged_manifest",
+        ":prismaquant/served_task_witness_core",
         ":prismaquant/tessera_serving_runtime_pin",
-        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -1078,6 +1091,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -1154,6 +1168,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -1607,6 +1622,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -2663,9 +2679,7 @@ pq_py_library(
         "//tests:test_docs_staleness.py",
         "//tests:test_joint_aura_allocator_currency.py",
         "//tests:test_joint_aura_assignment_diagnostics.py",
-        "//tests:test_joint_aura_lease_lifetime.py",
         "//tests:test_joint_aura_microbatch.py",
-        "//tests:test_joint_aura_one_squaring.py",
         "//tests:test_joint_aura_packed.py",
         "//tests:test_joint_aura_projection.py",
         "//tests:test_joint_aura_streamed.py",
@@ -3331,6 +3345,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -3700,6 +3715,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/measured_prices_rs",
         ":prismaquant/measured_runtime_prices",
     ],
 )
@@ -4400,6 +4416,7 @@ pq_py_library(
         ":prismaquant/contract_checks",
         ":prismaquant/digests",
         ":prismaquant/io_buffers",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -5440,13 +5457,9 @@ pq_py_library(
     srcs = [
         "prismaquant/rust_env.py",
     ],
-    data = [
-        "prismaquant/rust_bins_manifests.json",
-        "prismaquant/rust_env.py",
-    ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -5469,6 +5482,23 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/rust_engines",
+    srcs = [
+        "prismaquant/rust_engines.py",
+    ],
+    data = [
+        "prismaquant/rust_bins_manifests.json",
+        "prismaquant/rust_engines.py",
+        "rust/Cargo.lock",
+        "rust/Cargo.toml",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
     ],
 )
 
@@ -6272,6 +6302,8 @@ pq_py_library(
         ":prismaquant/io_engine",
         ":prismaquant/layer_streaming",
         ":prismaquant/memory_management",
+        ":prismaquant/model_profiles/__init__",
+        ":prismaquant/model_profiles/base",
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_probe",
@@ -6438,6 +6470,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -6713,6 +6746,11 @@ pq_py_library(
         ":prismaquant/lane_spec",
         ":prismaquant/model_profiles/__init__",
     ],
+)
+
+filegroup(
+    name = "files/rust/crates",
+    srcs = glob(["rust/crates/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
@@ -7304,6 +7342,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/lane_eligibility",
         ":prismaquant/rung_allowability",
+        ":prismaquant/rust_engines",
         ":prismaquant/serving_profiles",
         ":prismaquant/tessera_footprint",
         ":prismaquant/tessera_formats",
@@ -8023,6 +8062,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/quality_replay",
         ":prismaquant/quality_stage",
+        "@pq_pip//lm_eval",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -8074,9 +8114,11 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
+        ":prismaquant/quality_replay",
         ":prismaquant/quality_stage",
         ":prismaquant/shipcard",
         ":prismaquant/shipcard_slots",
+        ":prismaquant/tessera_serving_runtime_pin",
         ":tools/__init__",
         ":tools/gold_engine_options",
         "@pq_pip//torch",
@@ -8417,6 +8459,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -8958,6 +9001,21 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "tools/build_rust_engines",
+    srcs = [
+        "tools/build_rust_engines.py",
+    ],
+    data = [
+        "tools/build_rust_engines.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
+        ":prismaquant/rust_engines",
+    ],
+)
+
+pq_py_library(
     name = "experiments/glm_native_wire_screen_plan",
     srcs = [
         "experiments/glm_native_wire_screen_plan.py",
@@ -8990,6 +9048,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -9965,6 +10024,21 @@ pq_py_library(
         ":prismaquant/cost_stage_checkpoint",
         ":prismaquant/digests",
         ":prismaquant/schemas",
+    ],
+)
+
+pq_py_library(
+    name = "prismaquant/tessera_serving_pin_core",
+    srcs = [
+        "prismaquant/tessera_serving_pin_core.py",
+    ],
+    data = [
+        ":files/prismaquant/tessera_runtime",
+        "prismaquant/tessera_serving_pin_core.py",
+    ],
+    deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
     ],
 )
 
@@ -11619,6 +11693,7 @@ pq_py_library(
         ":prismaquant/digests",
         ":prismaquant/joint_aura_rows",
         ":prismaquant/rung_allowability",
+        ":prismaquant/rust_engines",
         ":prismaquant/tessera_allocator",
         ":prismaquant/tessera_formats",
         "@pq_pip//tessera_quant",
@@ -11708,6 +11783,7 @@ pq_py_library(
         ":prismaquant/measurement_fidelity",
         ":prismaquant/model_runtime",
         ":prismaquant/schemas",
+        ":prismaquant/served_task_witness_core",
         ":prismaquant/stage_inputs",
         ":prismaquant/streamed_model_identity",
         ":prismaquant/tokenizer_identity",
@@ -13580,6 +13656,7 @@ pq_py_library(
         ":prismaquant/format_registry",
         ":prismaquant/schemas",
         "@pq_pip//numpy",
+        "@pq_pip//scipy",
         "@pq_pip//torch",
         "@pq_pip//transformers",
     ],
@@ -14070,6 +14147,7 @@ pq_py_library(
         "prismaquant/tessera_legal_domain.py",
         "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json",
         "prismaquant/tessera_runtime_contract.py",
+        "prismaquant/tessera_serving_pin_core.py",
         "prismaquant/tessera_serving_runtime_pin.py",
         "tools/ci/bazel_artifacts.py",
         "tools/ci/bazel_gate.py",
@@ -15344,11 +15422,6 @@ pq_py_library(
     ],
 )
 
-filegroup(
-    name = "files/examples",
-    srcs = glob(["examples/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "experiments/pq323_provenance_artifact_checks",
     srcs = [
@@ -15383,14 +15456,10 @@ pq_py_library(
     srcs = [
         "prismaquant/tessera_serving_runtime_pin.py",
     ],
-    data = [
-        ":files/prismaquant/tessera_runtime",
-        "prismaquant/tessera_serving_runtime_pin.py",
-    ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/digests",
         ":prismaquant/tessera_contract_resource",
+        ":prismaquant/tessera_serving_pin_core",
     ],
 )
 
@@ -16064,6 +16133,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/schemas",
+        "@pq_pip//scipy",
     ],
 )
 
@@ -16473,8 +16543,6 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/digests",
         ":prismaquant/shipcard",
-        ":prismaquant/shipcard_slots",
-        ":prismaquant/tessera_shipcard",
     ],
 )
 
@@ -16689,11 +16757,6 @@ pq_py_library(
     ],
 )
 
-filegroup(
-    name = "files/docs/archive",
-    srcs = glob(["docs/archive/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "tools/pq_block_price_solver",
     srcs = [
@@ -16841,6 +16904,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -17161,6 +17225,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -17547,14 +17612,11 @@ pq_py_library(
     srcs = [
         "prismaquant/catalog_rs.py",
     ],
-    data = [
-        "prismaquant/catalog_rs.py",
-        "prismaquant/rust_bins_manifests.json",
-    ],
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/allocator_core_rs",
         ":prismaquant/digests",
+        ":prismaquant/rust_engines",
     ],
 )
 
@@ -19323,10 +19385,6 @@ pq_py_library(
     name = "prismaquant/io_buffers",
     srcs = [
         "prismaquant/io_buffers.py",
-    ],
-    data = [
-        "prismaquant/io_buffers.py",
-        "prismaquant/rust_bins_manifests.json",
     ],
     deps = [
         ":prismaquant/__init__",

@@ -28,6 +28,7 @@ import pytest
 from prismaquant.model_profiles.minimax_m2 import MiniMaxM2Profile
 from prismaquant.model_profiles.spec_profile import SpecMatchProfile
 from prismaquant.model_profiles.structure import load_structure_spec
+from prismaquant.model_profiles.base import ModelProfile
 
 VLLM_NAMES = [
     "model.layers.0.self_attn.q_proj",
@@ -309,3 +310,18 @@ def test_minimax_spec_instance_claims_without_a_class_match(spec_only):
     architectures = ["MiniMaxM2ForCausalLM"]
     assert spec_only.claims(model_type, architectures)
     assert SpecMatchProfile.matches(model_type, architectures) is False
+
+
+# Pluggable per-expert projection names on the model profile.
+def test_base_profile_default_unpacked_names():
+    # The base ModelProfile (no override) defaults to the Qwen standard.
+    class _Bare(ModelProfile):
+        name = "bare"
+
+        def matches(self, *a, **k):
+            return False
+
+        def structure_spec(self):
+            return None
+
+    assert _Bare().unpacked_expert_projection_names() == ("w1", "w2", "w3")

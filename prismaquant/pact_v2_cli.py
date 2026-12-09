@@ -163,8 +163,7 @@ def build_parser(*, replay: bool) -> argparse.ArgumentParser:
         parser.add_argument(f"--pact-{name}", dest=dest, type=Path, required=True, metavar="PATH")
         parser.add_argument(f"--pact-{name}-sha256", dest=dest + "_sha256", type=sha256_pin, required=True, metavar="SHA256")
     parser.add_argument("--pact-objective", choices=("decode_ms", "prefill_ms", "workload_ms"), required=True)
-    from .pact_exact_v2 import default_pact_backend
-    parser.add_argument("--pact-backend", choices=("python", "rust"), default=None if replay else default_pact_backend())
+    parser.add_argument("--pact-backend", choices=("python", "rust"), default=None if replay else "rust")
     parser.add_argument("--pact-goal", choices=("optimum", "frontier"), default="optimum")
     parser.add_argument("--pact-latency-cap-ms", type=_nonnegative_fraction, required=True)
     parser.add_argument("--pact-max-loss-rel", type=_nonnegative_fraction,

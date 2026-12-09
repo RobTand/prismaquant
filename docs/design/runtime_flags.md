@@ -361,6 +361,23 @@ A coupling worth knowing: several `run-pipeline.sh` variables are read straight
 out of `os.environ` by library code, so they act on library defaults even when
 the corresponding CLI flag is absent.
 
+The Rust engine variables (`PQ_*_RS*`, `PACT_SOLVE_RS*`,
+`PRISMAQUANT_MEASURED_PRICES_RS*`) are not optional (#5975). Each bridge asks
+`prismaquant/rust_engines.py` `locate_engine` for its engine. The crate's own
+variables win. When they are unset, the engines built from this checkout
+(`rust/target/engines.json`, written by `python tools/build_rust_engines.py`; an
+entry counts only while the crate's sources still hash to its `source_sha256`) or
+the published fleet build (`prismaquant/rust_bins_manifests.json`, when that
+crate's directory is on the host) give the engine, after an `O_NOFOLLOW` SHA-256
+check. A binary bridge runs a sealed copy of the bytes it verified. The
+`pq-tessera-allocator-rs` manifest contract has no pin variable, so
+`rust_env.load_rust_env` exports its manifest SHA-256 as
+`PQ_TESSERA_ALLOCATOR_RS_SHA256`. With that pin, the bridge runs the sealed bytes;
+a bare `PQ_TESSERA_ALLOCATOR_RS` still runs the named file. With none
+of these, the call refuses with `no <crate> engine: set <VAR>, or build the
+engines with python tools/build_rust_engines.py`. A Python reference still
+answers the inputs an engine declines.
+
 | env var | default | read at |
 |---|---|---|
 | `NSAMPLES` | `32` | `autoscale.py:403`, `streaming_model.py:881` |
@@ -371,17 +388,17 @@ the corresponding CLI flag is absent.
 | `PREFETCH_MIN_AVAILABLE_GB` | `auto` | `incremental_probe.py:2963`, `streaming_model.py:301` |
 | `PREFETCH_LOOKAHEAD` | `auto` | `incremental_probe.py:2954` |
 | `ACTIVATION_ROWS_LIMIT` | `256` | `incremental_probe.py:2979` |
-| `PQ_ALLOCATOR_CORE_ENGINE`, `PQ_ALLOCATOR_CORE_RS_LIB`, `PQ_ALLOCATOR_CORE_RS_SHA256` | `auto`, unset (Python DP) | `allocator_core_rs.py`: engine mode, cdylib path and the pin of its bytes for the `solve_allocation` DP kernel |
-| `PQ_IO_RS`, `PQ_IO_RS_SHA256` | unset (the `io_rs.PINS` build for this architecture; Python where its file is absent) | `io_rs.py`: cdylib path and the pin of its bytes for the fused read/copy/shard SHA-256 primitives and the spill ring. Bazel builds it, and `tools/bazel/runtime.py` sets both variables for every test that imports this module. |
-| `PRISMAQUANT_MEASURED_PRICES_RS`, `PRISMAQUANT_MEASURED_PRICES_RS_SHA256` | unset (Python loop) | `measured_prices_rs.py`: binary path and the pin of its bytes for the `bootstrap_sum` kernel |
+| `PQ_ALLOCATOR_CORE_ENGINE`, `PQ_ALLOCATOR_CORE_RS_LIB`, `PQ_ALLOCATOR_CORE_RS_SHA256` | `rust` (`auto` is its old spelling); unset: `rust_engines.locate_engine` (#5975) | `allocator_core_rs.py`: engine mode, cdylib path and the pin of its bytes for the `solve_allocation` DP kernel |
+| `PQ_IO_RS`, `PQ_IO_RS_SHA256` | unset: `rust_engines.locate_engine` (#5975) | `io_rs.py`: cdylib path and the pin of its bytes for the fused read/copy/shard SHA-256 primitives and the spill ring. Bazel builds it, and `tools/bazel/runtime.py` sets both variables for every test that imports this module. |
+| `PRISMAQUANT_MEASURED_PRICES_RS`, `PRISMAQUANT_MEASURED_PRICES_RS_SHA256` | unset: `rust_engines.locate_engine` (#5975) | `measured_prices_rs.py`: binary path and the pin of its bytes for the `bootstrap_sum` kernel |
 | `TMPDIR` | — | `sensitivity_probe.py:89`, `validate_assignments_kl.py:963` |
 | `VLLM_URL` | `http://localhost:8000` | `validate_quantized_model.py:507` |
 | `OMP_NUM_THREADS` / `MKL_NUM_THREADS` | set by the allocator | `allocator.py:1215-1216` |
 | `CUBLAS_WORKSPACE_CONFIG` | set under `PRISMAQUANT_DETERMINISTIC` | `build_production_cache.py:519` |
 | `PQ_SERVE_IMAGE` | none — **fails closed** | `tools/measure_vllm_full_kl.py`, `tools/measure_vllm_wikitext_ppl.py` |
-| `PQ_JOINT_QUANTA_RS` / `PQ_JOINT_QUANTA_RS_SHA256` / `PQ_JOINT_QUANTA_RS_MODE` | unset — Python decides | `joint_quanta_rs.py`; absolute normalized path of `libpq_joint_quanta_rs.so` (`rust/crates/pq-joint-quanta-rs`), its SHA-256 (set together), and `python`, `auto` (default once configured) or `rust`. **Fails closed**: in every mode a bad setting (unknown mode, one variable alone, a padded, relative, NUL-holding or unnormalized path, a malformed pin) raises before the input is looked at. `python` then loads nothing and never opens the file. `auto` and `rust` verify the file on the first call that names the pair (symlink on the path, non-regular file, pin mismatch, load or ABI failure raise), load it from a sealed memfd (kept open with the handle) and cache the handle for the process. In `auto` the engine declines where Python must decide; in `rust` a decline raises. A fault or a malformed reply raises in both. Bazel builds it, and `tools/bazel/runtime.py` sets the variables for every test that imports this module. |
-| `PQ_RESOURCE_REPORT_RS` / `PQ_RESOURCE_REPORT_RS_SHA256` | unset — Python decides | `resource_report_rs.py`; absolute path of the `pq-resource-report-rs` binary (`rust/crates/pq-resource-report-rs`) and its SHA-256. **Fails closed**: when the path is set, a blank or relative path, a symlink, a non-regular file, a missing or malformed pin, or bytes that do not hash to the pin raise before the input is looked at. The verified bytes run from a sealed memfd. The engine answers `defer` where Python must decide; a crash or a malformed reply raises. The pin alone (no path) also raises. Bazel builds it, and `tools/bazel/runtime.py` sets the variables for every test that imports this module. |
-| `PQ_SHIPCARD_RS` | unset: the Python shipcard reference | `prismaquant/shipcard_rs.py`: absolute path of the optional `pq-shipcard-rs` engine (#5649) |
+| `PQ_JOINT_QUANTA_RS` / `PQ_JOINT_QUANTA_RS_SHA256` / `PQ_JOINT_QUANTA_RS_MODE` | unset: `rust_engines.locate_engine` (#5975); mode `auto` | `joint_quanta_rs.py`; absolute normalized path of `libpq_joint_quanta_rs.so` (`rust/crates/pq-joint-quanta-rs`), its SHA-256 (set together), and `python`, `auto` (default once configured) or `rust`. **Fails closed**: in every mode a bad setting (unknown mode, one variable alone, a padded, relative, NUL-holding or unnormalized path, a malformed pin) raises before the input is looked at. `python` then loads nothing and never opens the file. `auto` and `rust` verify the file on the first call that names the pair (symlink on the path, non-regular file, pin mismatch, load or ABI failure raise), load it from a sealed memfd (kept open with the handle) and cache the handle for the process. In `auto` the engine declines where Python must decide; in `rust` a decline raises. A fault or a malformed reply raises in both. Bazel builds it, and `tools/bazel/runtime.py` sets the variables for every test that imports this module. |
+| `PQ_RESOURCE_REPORT_RS` / `PQ_RESOURCE_REPORT_RS_SHA256` | unset: `rust_engines.locate_engine` (#5975) | `resource_report_rs.py`; absolute path of the `pq-resource-report-rs` binary (`rust/crates/pq-resource-report-rs`) and its SHA-256. **Fails closed**: when the path is set, a blank or relative path, a symlink, a non-regular file, a missing or malformed pin, or bytes that do not hash to the pin raise before the input is looked at. The verified bytes run from a sealed memfd. The engine answers `defer` where Python must decide; a crash or a malformed reply raises. The pin alone (no path) also raises. Bazel builds it, and `tools/bazel/runtime.py` sets the variables for every test that imports this module. |
+| `PQ_SHIPCARD_RS` | unset: `rust_engines.locate_engine` (#5975) | `prismaquant/shipcard_rs.py`: absolute path of the `pq-shipcard-rs` engine (#5649) |
 | `PQ_SHIPCARD_RS_SHA256` | none — required with `PQ_SHIPCARD_RS`, **fails closed** | `prismaquant/shipcard_rs.py`: the engine's lowercase SHA-256 |
 | `PQ_SHIPCARD_RS_MODE` | empty | `prismaquant/shipcard_rs.py`: `compare` runs the engine and the reference and raises on a difference; any other value fails closed |
 | `PQ_SHIPCARD_RS_THREADS` | the CPU affinity | `prismaquant/shipcard_rs.py`: the engine's worker budget, capped at 256 and at the engine's own affinity |
@@ -425,7 +442,7 @@ Producer-side only; none of these reach a serving runtime. See
 | `PRISMAQUANT_TESSERA_DEV_PIN` | unset | The development override for Tessera admission, which is otherwise fail-closed until a Tessera RELEASE tag exists. Any non-empty value opts in and is recorded verbatim; the gate is the installed `tessera/serving/runtime_contract.json`'s **answer** — every value the *admission* gate reads, canonicalised by `tessera_runtime_contract.contract_answer()` — which must equal `TESSERA_DEV_PIN_ANSWER` or the read **raises** with a field-level diff. Prose, `contract_version` and `plugin_version` are not in the answer, so a Tessera commit that moves none of the values the admission gate reads does not re-stale the pin (issue #38); adding a family or a cell does. Scope is admission: `lane_eligibility.structures`/`platforms`/`regimes` are read by the export lane's own reader and gated by the RELEASE pin, not by this one. Unset means no Tessera contract is read at all and every rung stays `unattested`; there is no third state, so a stale pin can never degrade into a silently empty menu. Stamped into provenance as `tessera_dev_pin`, with the reviewed commit and sha alongside the bytes actually read. |
 | `SELECTION_MODE` (pipeline, not a `PRISMAQUANT_*` flag) | `surrogate` | **Required to be `validated-surrogate` for any Tessera menu run that is promoted.** Measured 2026-09-02: this menu's own allocations, served against a byte-matched uniform arm, lose 2.00x in KL at 4.0 bpp (2.33x / 2.88x at 3.0 / 5.0) with bytes exact to the bit (`docs/measurements/tessera-allocated-served-2026-09-02.md`). The allocator prints a warning and stamps `tessera_menu.selection_caveat` on every surrogate-selected Tessera run. Validated selection is necessary and not sufficient -- it re-scores only the allocator's own Pareto points -- so the recipe also requires a byte-matched uniform arm served beside the candidate. |
 | `PRISMAQUANT_TESSERA_GROUP_KNAPSACK` | `1` | Debug/ablation only. `0` disables the fused-group Minkowski fold, so a fused group carries one candidate per format NAME and every member of the group must take the **same rung**. That is the constraint the allocator used to impose by accident; the lever exists so its cost can be measured on the same cost table rather than across two campaigns. A run with it off logs no `tessera group knapsack` line and stamps `__ablation__` into the group report. Never set it for a shipping build. |
-| `PQ_ALLOC_CANDIDATES_RS` | unset | Absolute path of a built `rust/crates/pq-alloc-candidates-rs` binary. Set, the unbounded fused-group fold (`allocator_candidates._legacy_fused_frontier`, not the bounded-quality `compose_tuples` path) runs in Rust and must return the rows of the Python fold in the same order (PQ #5644, `tests/test_alloc_candidates_rs.py`). Requires `PQ_ALLOC_CANDIDATES_RS_SHA256`. Inputs outside the binary's domain (bytes outside `i64`, non-`float` or non-finite costs, non-ASCII formats, totals that overflow) run the Python fold. Any other refusal or a malformed reply raises; there is no fallback. Unset, the Python fold runs. |
+| `PQ_ALLOC_CANDIDATES_RS` | unset: `rust_engines.locate_engine` (#5975) | Absolute path of a built `rust/crates/pq-alloc-candidates-rs` binary. Set, the unbounded fused-group fold (`allocator_candidates._legacy_fused_frontier`, not the bounded-quality `compose_tuples` path) runs in Rust and must return the rows of the Python fold in the same order (PQ #5644, `tests/test_alloc_candidates_rs.py`). Requires `PQ_ALLOC_CANDIDATES_RS_SHA256`. Inputs outside the binary's domain (bytes outside `i64`, non-`float` or non-finite costs, non-ASCII formats, totals that overflow) run the Python fold. Any other refusal or a malformed reply raises; there is no fallback. |
 | `PQ_ALLOC_CANDIDATES_RS_SHA256` | unset | The SHA-256 (64 lowercase hex digits) of the `PQ_ALLOC_CANDIDATES_RS` binary. Each fold reads the file once without following a symlink in any path component, refuses a non-regular file, hashes the bytes, and executes those sealed bytes from a memfd. Setting only one of the two variables, an empty value, a relative, non-normalized or `//` path, or a mismatched digest refuses before any input is checked. |
 
 ## 8a. Tessera lane (`EXPORT_CONTAINER=tessera`, ARCHITECTURE.md §9.4)
@@ -515,7 +532,7 @@ rg -o 'PRISMAQUANT_[A-Z0-9_]+' prismaquant scripts tools \
 That inventory is diagnostic rather than a stability promise: a token may be a
 compatibility check, refusal, or research switch rather than a supported knob.
 Serving-runtime flags are defined and documented only by the exact pinned
-commit (§7). `PQ_EXPORT_VECTOR_CHUNK` and the optional native-engine flags of
+commit (§7). `PQ_EXPORT_VECTOR_CHUNK` and the native-engine flags of
 §6 (`PQ_*_RS*`) are the live producer flags outside the `PRISMAQUANT_`
 namespace.
 

@@ -449,14 +449,18 @@ TESSERA_DEV_PIN_ENV = "PRISMAQUANT_TESSERA_DEV_PIN"
 #: and bare-metal ROCm gfx1151/gfx1201 row_terms_v1 vectors (v72-v75), and marks
 #: fused_module activation_contract shared (v74).
 #: Contract v83 extends the Qwen4 rung ladders and records gfx1201 KL evidence.
-TESSERA_DEV_PIN_COMMIT = "4313b26ba64b188c0c4d5dd30287507788f64b48"
+#: Re-pinned 2026-12-09 to d4cc54645c (contract v86, PQ #5774): publishes
+#: native_libraries (tessera-wire-rs.so; v84), moves routed fused window
+#: extensions to refused/class-launch decoders (v85), and adds the Qwen4ExpMTP
+#: draft construction census (v86).
+TESSERA_DEV_PIN_COMMIT = "d4cc54645c7adee5cc89dcb1de49df25101d293f"
 
 #: sha256 of ``tessera/serving/runtime_contract.json`` at that commit -- the
 #: bytes a human read when the answer below was accepted.  Recorded, and
 #: compared into provenance against the bytes this run read, so prose-only
 #: drift is visible; it is not the refusal.
 TESSERA_DEV_PIN_CONTRACT_SHA256 = (
-    "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06"
+    "04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c"
 )
 
 #: Reviewed admission values, separate from the installed runtime's identity.
@@ -725,6 +729,7 @@ class TesseraContract:
     supported_quant_methods: tuple[str, ...] = ()
     stock_kernel_overrides: tuple[Mapping[str, Any], ...] = ()
     stock_activation_overrides: tuple[Mapping[str, Any], ...] = ()
+    native_libraries: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def requires_serving_context(self) -> bool:
@@ -736,6 +741,7 @@ class TesseraContract:
 
     def native_cells(self, family: str, rate_q256: int, *,
                      serving_context: ServingContext | None = None,
+                     _serving_source_cache: list[str | None] | None = None,
                      ) -> tuple[EligibilityCell, ...]:
         """V5 admits every required regime only under one explicit context.
 
@@ -744,7 +750,8 @@ class TesseraContract:
         the first matching cell to infer an image, execution mode or structure.
         """
         return native_rung_cells(
-            self, family, rate_q256, serving_context=serving_context)
+            self, family, rate_q256, serving_context=serving_context,
+            _serving_source_cache=_serving_source_cache)
 
     @property
     def lanes(self) -> tuple[LaneClaim, ...]:
@@ -907,6 +914,19 @@ def contract_answer(contract: "TesseraContract") -> dict:
             for ext in sorted(contract.native_extensions,
                               key=lambda e: e.module_name_prefix)
         ],
+        **({"native_libraries": [
+            {
+                "name": str(lib["name"]),
+                "filename_glob": str(lib["filename_glob"]),
+                "match": str(lib["match"]),
+                "when_unavailable": {
+                    "status": str(lib["when_unavailable"]["status"]),
+                    "decoder": (None if lib["when_unavailable"]["decoder"] is None
+                                else str(lib["when_unavailable"]["decoder"])),
+                },
+            }
+            for lib in sorted(contract.native_libraries, key=lambda item: str(item["name"]))
+        ]} if contract.native_libraries else {}),
         "activation_quantizers": [
             contract.activation_quantizers[platform][image][name].answer()
             for platform in sorted(contract.activation_quantizers)
@@ -1045,6 +1065,18 @@ def _answer_drift(reviewed: Mapping[str, Any], installed: Mapping[str, Any]
                         f"  native_extensions[{prefix}].{key}: reviewed "
                         f"{r_ext[prefix].get(key)!r}, installed "
                         f"{i_ext[prefix].get(key)!r}")
+    r_lib = {row["name"]: row for row in reviewed.get("native_libraries", ())}
+    i_lib = {row["name"]: row for row in installed.get("native_libraries", ())}
+    for name in sorted(set(r_lib) | set(i_lib)):
+        if name not in r_lib:
+            lines.append(
+                f"  native_libraries[{name}]: NEW, not in the reviewed answer -- "
+                "a pinned native library a serve can map that no fingerprint was reviewed against")
+        elif name not in i_lib:
+            lines.append(f"  native_libraries[{name}]: GONE from the installed contract")
+        elif r_lib[name] != i_lib[name]:
+            lines.append(
+                f"  native_libraries[{name}]: reviewed {r_lib[name]!r}, installed {i_lib[name]!r}")
     # Keyed by (platform, contract name, generated image): a platform may
     # publish one table per serving image since Tessera contract v33, and a
     # two-field key would fold them onto each other -- the second image's
@@ -1182,9 +1214,9 @@ def _admit(block: Any, where: str, *, required: Sequence[str] = (),
 #: one here, so a producer that marks either ``must_understand`` is refused.
 _CONTRACT_MEMBERS_READ = (
     "schema", "contract_version", "quant_method", "versions", "native_extensions",
-    "formats", "lane_eligibility", "tensor_parallel", "expert_parallel",
-    "fused_module", "activation_quantizers", "producer_interface",
-    "activation_operators", "supported_quant_methods",
+    "native_libraries", "formats", "lane_eligibility", "tensor_parallel",
+    "expert_parallel", "fused_module", "activation_quantizers",
+    "producer_interface", "activation_operators", "supported_quant_methods",
     "stock_kernel_overrides", "stock_activation_overrides",
 )
 
@@ -1453,21 +1485,70 @@ def require_pin_native_extensions_match_contract(
             )
         else:
             pin_overrides[prefix] = row
+    pub_libs: dict[str, dict[str, Any]] = {}
+    pub_lib_rows: list[dict[str, Any]] = []
+    for idx, lib in enumerate(contract.native_libraries):
+        if not isinstance(lib, Mapping):
+            lines.append(f"  native_libraries[{idx}]: entry must be an object")
+            continue
+        name = lib.get("name")
+        row = {
+            "name": name,
+            "filename_glob": lib.get("filename_glob"),
+            "match": lib.get("match"),
+            "when_unavailable": (
+                {"status": lib["when_unavailable"].get("status"),
+                 "decoder": lib["when_unavailable"].get("decoder")}
+                if isinstance(lib.get("when_unavailable"), Mapping) else None
+            ),
+        }
+        pub_lib_rows.append(row)
+        if name in published or name in pub_overrides or name in pub_libs:
+            lines.append(f"  native_libraries[{name!r}]: duplicate library identifier")
+        else:
+            pub_libs[name] = row
+    pin_libs: dict[str, dict[str, Any]] = {}
+    pin_lib_rows: list[dict[str, Any]] = []
+    for row in pin.native_library_rows():
+        name = row["name"]
+        pin_lib_rows.append(row)
+        if name in pinned or name in pin_overrides or name in pin_libs:
+            lines.append(f"  pin.serving_native_libraries[{name!r}]: duplicate library identifier")
+        else:
+            pin_libs[name] = row
     for label, items in (
-        ("contract", [*published_rows, *pub_override_rows]),
-        ("pin", [*pinned_rows, *pin_override_rows]),
+        ("contract", [
+            *((r["module_name_prefix"], r["filename_glob"]) for r in (*published_rows, *pub_override_rows)),
+            *((r["name"], r["filename_glob"]) for r in pub_lib_rows if isinstance(r.get("filename_glob"), str)),
+        ]),
+        ("pin", [
+            *((r["module_name_prefix"], r["filename_glob"]) for r in (*pinned_rows, *pin_override_rows)),
+            *((r["name"], r["filename_glob"]) for r in pin_lib_rows),
+        ]),
     ):
-        for i, row_a in enumerate(items):
-            for row_b in items[i + 1:]:
-                if library_matchers_overlap(
-                    row_a["module_name_prefix"], row_a["filename_glob"],
-                    row_b["module_name_prefix"], row_b["filename_glob"],
-                ):
+        for i, (id_a, glob_a) in enumerate(items):
+            for id_b, glob_b in items[i + 1:]:
+                if library_matchers_overlap(id_a, glob_a, id_b, glob_b):
                     lines.append(
-                        f"  {label}: library matchers {row_a['module_name_prefix']!r} "
-                        f"({row_a['filename_glob']!r}) and {row_b['module_name_prefix']!r} "
-                        f"({row_b['filename_glob']!r}) overlap on loadable basenames"
+                        f"  {label}: library matchers {id_a!r} "
+                        f"({glob_a!r}) and {id_b!r} "
+                        f"({glob_b!r}) overlap on loadable basenames"
                     )
+    for name in sorted(set(pub_libs) | set(pin_libs)):
+        if name not in pin_libs:
+            lines.append(
+                f"  native_libraries[{name!r}]: the contract publishes it "
+                "and the pin omits it -- a serve loading it would fingerprint identically to fallback")
+        elif name not in pub_libs:
+            lines.append(
+                f"  native_libraries[{name!r}]: the pin declares it and "
+                "the contract publishes no such native library")
+        elif pub_libs[name] != pin_libs[name]:
+            for key in sorted(set(pub_libs[name]) | set(pin_libs[name])):
+                if pub_libs[name].get(key) != pin_libs[name].get(key):
+                    lines.append(
+                        f"  native_libraries[{name!r}].{key}: contract "
+                        f"{pub_libs[name].get(key)!r}, pin {pin_libs[name].get(key)!r}")
     for prefix in sorted(set(pub_overrides) | set(pin_overrides)):
         if prefix not in pin_overrides:
             lines.append(
@@ -2986,6 +3067,21 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
     )
     kernel_overrides = payload.get("stock_kernel_overrides", [])
     _validate_stock_kernel_overrides(kernel_overrides, payload, path)
+    raw_native_libs = payload.get("native_libraries", [])
+    if not isinstance(raw_native_libs, Sequence) or isinstance(raw_native_libs, (str, bytes)):
+        raise TesseraContractError(f"{path}.native_libraries must be a list")
+    for idx, entry in enumerate(raw_native_libs):
+        at = f"{path}.native_libraries[{idx}]"
+        if not isinstance(entry, Mapping):
+            raise TesseraContractError(f"{at} must be an object")
+        _admit(entry, at, required=("name", "filename_glob", "match", "when_unavailable"),
+               optional=("source", "loaded_by", "abi_version", "sha256"))
+        if entry["match"] != MATCH_BASENAME_FNMATCH:
+            raise TesseraContractError(f"{at}.match is {entry['match']!r}; expected {MATCH_BASENAME_FNMATCH!r}")
+        when = entry["when_unavailable"]
+        if not isinstance(when, Mapping):
+            raise TesseraContractError(f"{at}.when_unavailable must be an object")
+        _admit(when, f"{at}.when_unavailable", required=("status", "decoder"))
     activation_metadata = _parse_activation_metadata(payload, path, contract_version)
 
     world, loader_axes = _parse_tensor_parallel(payload, path)
@@ -3048,6 +3144,7 @@ def _parse(payload: Mapping[str, Any], *, commit: str, sha: str, path: str,
         if table.schema in ("tessera.lane-eligibility.v11",
                             "tessera.lane-eligibility.v12") else {},
         stock_kernel_overrides=tuple(deepcopy(kernel_overrides)),
+        native_libraries=tuple(deepcopy(raw_native_libs)),
         **activation_metadata,
     )
 
@@ -3070,13 +3167,17 @@ class RuntimeContractSnapshot(LaneContractSnapshot):
         """A query's own validated world-size and loader-axis maps."""
         return deepcopy(self._tensor_parallel)
 
-    def native_rung_verdict(self, name: str, *, serving_context=None):
+    def native_rung_verdict(
+        self, name: str, *, serving_context=None,
+        _serving_source_cache: list[str | None] | None = None,
+    ):
         """Query the captured facts without exposing cached mutable collections."""
         from .lane_eligibility import native_rung_verdict
 
         verdict = native_rung_verdict(
             name, self._eligibility, self._format_rows,
-            serving_context=serving_context)
+            serving_context=serving_context,
+            _serving_source_cache=_serving_source_cache)
         return _copy_lane_view(verdict, verdict.cells)
 
     @property

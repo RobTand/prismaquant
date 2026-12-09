@@ -22,6 +22,7 @@ from tests.full_engine_report_fixtures import CLOSED_STEPS, NON_STEP_ROWS, close
 
 PIN_ENV = "PQ_RESOURCE_REPORT_RS_SHA256"
 ENGINE, PIN = os.environ.get(bridge.ENV), os.environ.get(PIN_ENV)
+_RR_ENGINE = bridge._rr_engine
 needs_engine = pytest.mark.skipif(not (ENGINE and PIN), reason=f"{bridge.ENV} and {PIN_ENV} name no built engine")
 
 
@@ -108,7 +109,7 @@ def edit(doc, path, new):
 
 
 def mutations(doc, rng, limit):
-    """Single-leaf edits that pass or fail the reader at every depth."""
+    """``(path, new)`` single-leaf edits that pass or fail the reader at every depth."""
     every = [p for p in paths(doc) if p]
     for path in rng.sample(every, min(limit, len(every))):
         old, parent = doc, doc
@@ -116,7 +117,7 @@ def mutations(doc, rng, limit):
             parent, old = old, old[key]
         for new in (None, True, False, -1, 0, 1, old + 1 if type(old) is int else 2, "", " x", "x", 1.5, [], {}, ["x"], "0:9:9",
                     *([object] if isinstance(parent, dict) else [])):
-            yield edit(doc, path, new)
+            yield path, new
 
 
 def fixtures():
@@ -136,6 +137,7 @@ def parity(monkeypatch, tmp_path, request):
     def run(doc, engine, mode, kwargs):
         for name, value in ((bridge.ENV, ENGINE), (PIN_ENV, PIN)):
             monkeypatch.setenv(name, value) if engine else monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(bridge, "_rr_engine", _RR_ENGINE if engine else lambda: None)
         call = consumer.consume_full_engine_resource_report if mode == "consume" else consumer.read_full_engine_resource_report
         try:
             return "ok", call(written(tmp_path, doc), root=tmp_path, **kwargs)
@@ -176,11 +178,14 @@ def test_every_fixture_reads_and_consumes_identically(parity, name):
 
 
 @needs_engine
-def test_single_leaf_mutations_agree_with_the_oracle(parity):
-    rng = random.Random(5648)
-    for name, doc in fixtures().items():
-        for number, edited in enumerate(mutations(doc, rng, 40 if name.startswith("rank") else 150)):
-            parity(name, edited, "consume" if number % 3 else "read")
+@pytest.mark.parametrize("part", range(4))
+@pytest.mark.parametrize("name", sorted(fixtures()))
+def test_single_leaf_mutations_agree_with_the_oracle(parity, name, part):
+    # A quarter of each fixture's sampled paths in each node, so the round-robin Bazel shards divide the work.
+    rng, doc, quarters = random.Random(f"5648:{name}"), fixtures()[name], {}
+    for number, (path, new) in enumerate(mutations(doc, rng, 40 if name.startswith("rank") else 150)):
+        if quarters.setdefault(path, len(quarters)) % 4 == part:
+            parity(name, edit(doc, path, new), "consume" if number % 3 else "read")
     parity.settle()
 
 

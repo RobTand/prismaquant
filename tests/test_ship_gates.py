@@ -442,3 +442,217 @@ def test_task_replay_consumer_refuses_declared_tessera_bytes(tmp_path, monkeypat
     assert task["status"] == "failed"
     assert "tessera" in task["error"]
     assert "cannot read declared quant_method" in task["error"]
+
+
+def _serving_task_replay_job(root: Path, *, tessera_quant: bool = True):
+    from served_task_fixtures import (
+        make_serving_artifact_and_witness,
+        make_serving_task_config,
+        make_serving_task_result,
+    )
+
+    job_path = job_config(root / "job")
+    job = json.loads(job_path.read_text())
+    model = Path(job["artifact"])
+    if tessera_quant:
+        model_config = json.loads((model / "config.json").read_text())
+        model_config["quantization_config"] = {"quant_method": "tessera"}
+        (model / "config.json").write_text(json.dumps(model_config))
+        configured = {stage["id"] for stage in job["stages"]}
+        required = shipcard.required_slots(shipcard.load_shipcard(model / "shipcard.json"), model_dir=model)
+        for slot in required:
+            if slot not in configured:
+                job["stages"].append({
+                    "id": slot,
+                    "argv": [sys.executable, "-m", "prismaquant.shipcard_cli", "verify",
+                             "{shipcard}", "--model-dir", "{artifact}"],
+                    "record": "{shipcard}",
+                    "output": str(root / (slot + ".json")),
+                })
+    bundle = make_serving_artifact_and_witness(
+        root / "serving", model_dir=model, tokenizer_dir=model, tessera_quant=tessera_quant,
+    )
+    config = make_serving_task_config(bundle)
+    config_path = root / "serving-task.config.json"
+    config_path.write_text(json.dumps(config))
+    config_sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    result, raw = make_serving_task_result(root / "serving", config, config_sha256=config_sha)
+    result["configuration"]["path"] = str(config_path)
+    stage = next(stage for stage in job["stages"] if stage["id"] == "task_suite")
+    stage.update(config=str(config_path), output=str(root / "serving-task-result.json"))
+    Path(stage["output"]).write_text(json.dumps(result))
+    job["inputs"].extend((
+        str(config_path),
+        str(raw),
+        bundle["publication"]["path"],
+        bundle["expected_binding"]["path"],
+    ))
+    job_path.write_text(json.dumps(job))
+    return job_path, config, result, raw, Path(stage["output"]), bundle
+
+
+def test_serving_task_consumer_accepts_witnessed_tessera_artifact_while_g3_still_refuses(tmp_path, monkeypatch):
+    from prismaquant import quality_replay
+
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
+    job, _, _, _, _, _ = _serving_task_replay_job(tmp_path, tessera_quant=True)
+    monkeypatch.setattr(
+        quality_replay,
+        "require_hf_reader",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("serving task replay must not call HF reader")),
+    )
+    report, task = _verify_replay_stage(job, tmp_path, "task_suite")
+    assert task["status"] == "passed"
+    assert task["result"]["identity"]["backend_name"] == "local-completions"
+    assert task["result"]["identity"]["serving_witness"]["current_endpoint_verified"] is False
+    g3 = next(stage for stage in report["stages"] if stage["id"] == "offline.g3")
+    assert g3["status"] == "failed"
+    assert report["runtime_qualification"] == "refused"
+
+
+@pytest.mark.parametrize("mode", ["other_pretrained_path", "other_artifact_witness_same_alias"])
+def test_serving_task_consumer_refuses_alias_alone_for_different_artifact(tmp_path, monkeypatch, mode):
+    from served_task_fixtures import make_serving_artifact_and_witness, make_serving_task_config, make_serving_task_result
+
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
+    job, config, result, _, output, bundle = _serving_task_replay_job(tmp_path, tessera_quant=True)
+    other = make_serving_artifact_and_witness(
+        tmp_path / "other",
+        endpoint=bundle["expected"]["endpoint"],
+        served_alias=bundle["expected"]["served_alias"],
+        tessera_quant=True,
+        weight_bytes=b"DIFFERENT_BYTES",
+    )
+    other_config = make_serving_task_config(other)
+    config_path = Path(result["configuration"]["path"])
+    if mode == "other_pretrained_path":
+        config_path.write_text(json.dumps(other_config))
+        other_sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
+        other_result, _ = make_serving_task_result(tmp_path / "other", other_config, config_sha256=other_sha)
+        other_result["configuration"]["path"] = str(config_path)
+        output.write_text(json.dumps(other_result))
+        _, task = _verify_replay_stage(job, tmp_path, "task_suite")
+        assert task["status"] == "failed"
+        assert "configured current artifact" in task["error"]
+    else:
+        config["backend"]["witness"] = other_config["backend"]["witness"]
+        config_path.write_text(json.dumps(config))
+        new_sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
+        result["configuration"]["sha256"] = new_sha
+        result["artifacts"][1] = dict(other["publication"])
+        output.write_text(json.dumps(result))
+        _, task = _verify_replay_stage(job, tmp_path, "task_suite")
+        assert task["status"] == "failed"
+
+
+@pytest.mark.parametrize("dev", [False, True])
+@pytest.mark.parametrize("damage", [
+    "corrupt_raw",
+    "altered_metrics",
+    "altered_seed",
+    "missing_witness",
+    "corrupt_witness",
+    "attempt_mismatch",
+    "rank_mismatch",
+    "alias_mismatch",
+])
+def test_serving_task_consumer_refuses_corrupt_math_and_witness_in_both_modes(
+    tmp_path, monkeypatch, dev, damage,
+):
+    from prismaquant.quality_stage import artifact
+    from served_task_fixtures import write_witness_files
+
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
+    job, config, result, raw_path, output, bundle = _serving_task_replay_job(tmp_path, tessera_quant=True)
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "1" if dev else "0")
+    config_path = Path(result["configuration"]["path"])
+
+    if damage == "corrupt_raw":
+        raw_path.write_bytes(b"corrupt")
+    elif damage == "altered_metrics":
+        raw = json.loads(raw_path.read_text())
+        raw["results"]["facts"]["acc,none"] = 0.0
+        raw_path.write_text(json.dumps(raw))
+        result["artifacts"][0] = artifact(raw_path)
+    elif damage == "altered_seed":
+        raw = json.loads(raw_path.read_text())
+        raw["config"]["torch_seed"] = 7
+        raw_path.write_text(json.dumps(raw))
+        result["artifacts"][0] = artifact(raw_path)
+    elif damage == "missing_witness":
+        result["artifacts"] = [result["artifacts"][0]]
+    elif damage == "corrupt_witness":
+        Path(bundle["publication"]["path"]).write_bytes(b'{"bad":true}\n')
+    elif damage == "attempt_mismatch":
+        expected = copy.deepcopy(bundle["expected"])
+        expected["attempt_id"] = "listener/boot/99/100"
+        _, exp = write_witness_files(bundle["witness_root"], bundle["witness"], expected)
+        config["backend"]["witness"]["expected"] = exp
+        config_path.write_text(json.dumps(config))
+        result["configuration"]["sha256"] = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    elif damage == "rank_mismatch":
+        expected = copy.deepcopy(bundle["expected"])
+        expected["ranks"] = [0]
+        _, exp = write_witness_files(bundle["witness_root"], bundle["witness"], expected)
+        config["backend"]["witness"]["expected"] = exp
+        config_path.write_text(json.dumps(config))
+        result["configuration"]["sha256"] = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    elif damage == "alias_mismatch":
+        config["backend"]["served_alias"] = "wrong-alias"
+        config_path.write_text(json.dumps(config))
+        result["configuration"]["sha256"] = hashlib.sha256(config_path.read_bytes()).hexdigest()
+
+    output.write_text(json.dumps(result))
+    _, task = _verify_replay_stage(job, tmp_path, "task_suite")
+    assert task["status"] == "failed"
+
+
+@pytest.mark.parametrize("kind", ["config", "weight", "tokenizer"])
+def test_serving_task_consumer_certified_replacement_refuses_and_dev_stamps(tmp_path, monkeypatch, kind):
+    from safetensors.torch import save_file
+
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
+    job, config, result, _, _, _ = _serving_task_replay_job(tmp_path, tessera_quant=True)
+    model = Path(config["backend"]["pretrained"])
+    if kind == "config":
+        doc = json.loads((model / "config.json").read_text())
+        doc["vocab_size"] = 16
+        (model / "config.json").write_text(json.dumps(doc))
+    elif kind == "weight":
+        save_file({"model.embed_tokens.weight": torch.ones((8, 4), dtype=torch.bfloat16)},
+                  str(model / "model.safetensors"))
+    else:
+        tok_path = model / "tokenizer.json"
+        tok_doc = json.loads(tok_path.read_text())
+        tok_doc["model"]["vocab"]["replacement"] = 99
+        tok_path.write_text(json.dumps(tok_doc))
+
+    _, task = _verify_replay_stage(job, tmp_path, "task_suite")
+    assert task["status"] == "failed"
+
+    if kind == "weight":
+        stored = copy.deepcopy(result["measurement"])
+        monkeypatch.delenv("PRISMAQUANT_DEV_MODE")
+        dev_dir = tmp_path / "dev-run"
+        dev_dir.mkdir()
+        report, dev_task = _verify_replay_stage(job, dev_dir, "task_suite")
+        assert dev_task["status"] == "passed"
+        assert dev_task["result"]["measurement"] == stored
+        assert dev_task["result"].get("dev_uncertified") is True
+        assert report.get("dev_uncertified") is True
+
+
+def test_serving_task_preflight_binding_requires_accepted_witness(tmp_path, monkeypatch):
+    from prismaquant.ship_gates import _require_quality_artifact_binding
+
+    monkeypatch.setenv("PRISMAQUANT_DEV_MODE", "0")
+    _, config, result, _, _, _ = _serving_task_replay_job(tmp_path, tessera_quant=True)
+    artifact_path = config["backend"]["pretrained"]
+    _require_quality_artifact_binding("task_suite", config, artifact_path, preflight=True, result=result)
+
+    alias_only_result = copy.deepcopy(result)
+    del alias_only_result["identity"]["serving_witness"]
+    with pytest.raises(ValueError, match="accepted offline runtime witness"):
+        _require_quality_artifact_binding(
+            "task_suite", config, artifact_path, preflight=True, result=alias_only_result,
+        )

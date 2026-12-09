@@ -21,8 +21,8 @@ def main():
     import pytest
     files = ['tests/test_joint_projection_backend.py', 'tests/test_joint_aura_projection.py',
              'tests/test_joint_aura_streamed.py', 'tests/test_joint_aura_packed.py',
-             'tests/test_joint_aura_microbatch.py', 'tests/test_joint_aura_lease_lifetime.py',
-             'tests/test_joint_aura_one_squaring.py', 'tests/test_joint_aura_assignment_diagnostics.py',
+             'tests/test_joint_aura_microbatch.py',
+             'tests/test_joint_aura_assignment_diagnostics.py',
              'tests/test_joint_aura_allocator_currency.py', 'tests/test_tessera_joint_aura.py',
              'tests/test_native_operator_panel.py', 'tests/test_native_moe_panel.py',
              'tests/test_allocator_measured_runtime_cli.py', 'tests/test_architecture_doc.py',

@@ -330,6 +330,37 @@ fn imports_ok(all: &[Node<'_>]) -> bool {
     })
 }
 
+/// Every node in `nodes` that binds or declares `target` (`_profile_binding_sites`).
+fn binding_sites<'a>(nodes: &[Node<'a>], target: &str) -> Vec<Node<'a>> {
+    nodes
+        .iter()
+        .copied()
+        .filter(|node| match node {
+            Node::ExprName(n) => n.id.as_str() == target && n.ctx != ExprContext::Load,
+            Node::StmtFunctionDef(n) => n.name.as_str() == target,
+            Node::StmtClassDef(n) => n.name.as_str() == target,
+            Node::ExceptHandlerExceptHandler(n) => n.name.as_deref() == Some(target),
+            Node::PatternMatchAs(n) => n.name.as_deref() == Some(target),
+            Node::PatternMatchStar(n) => n.name.as_deref() == Some(target),
+            Node::PatternMatchMapping(n) => n.rest.as_deref() == Some(target),
+            Node::Parameter(n) => n.name.as_str() == target,
+            Node::TypeParamTypeVar(n) => n.name.as_str() == target,
+            Node::TypeParamTypeVarTuple(n) => n.name.as_str() == target,
+            Node::TypeParamParamSpec(n) => n.name.as_str() == target,
+            Node::StmtGlobal(n) => n.names.iter().any(|id| id.as_str() == target),
+            Node::StmtNonlocal(n) => n.names.iter().any(|id| id.as_str() == target),
+            Node::Alias(n) => {
+                n.name.as_str() == "*"
+                    || n.asname
+                        .as_deref()
+                        .unwrap_or_else(|| n.name.as_str().split('.').next().unwrap_or(""))
+                        == target
+            }
+            _ => false,
+        })
+        .collect()
+}
+
 /// `_serving_profile_call_chain_ok`: in-module wrappers and spec parsers read only `SPEC_FIELDS`.
 fn call_chain_ok(
     body: &[Stmt],
@@ -416,16 +447,35 @@ fn call_chain_ok(
                     )?;
                     ensure(call.arguments.keywords.is_empty())?;
                     let var = name(&args[0])?;
-                    let assigns = subtree(accepts).into_iter().filter_map(|node| {
-                        let Node::StmtAssign(n) = node else {
+                    let fn_nodes = subtree(accepts);
+                    let assigns = accepts.body.iter().filter_map(|stmt| {
+                        let Stmt::Assign(n) = stmt else {
                             return None;
                         };
-                        let [target] = &*n.targets else {
+                        let [Expr::Name(target)] = &*n.targets else {
                             return None;
                         };
-                        (name(target) == Some(var)).then_some(&*n.value)
+                        (target.id.as_str() == var).then_some((target, &*n.value))
                     });
-                    let Expr::BoolOp(value) = single(assigns)? else {
+                    let (target, value) = single(assigns)?;
+                    let callable_param = single(
+                        accepts
+                            .parameters
+                            .args
+                            .iter()
+                            .chain(&accepts.parameters.kwonlyargs)
+                            .map(|arg| &arg.parameter)
+                            .filter(|param| param.name.as_str() == "callable_path"),
+                    )?;
+                    ensure(matches!(
+                        binding_sites(&fn_nodes, var).as_slice(),
+                        [site] if site.ptr_eq(target.into())
+                    ))?;
+                    ensure(matches!(
+                        binding_sites(&fn_nodes, "callable_path").as_slice(),
+                        [site] if site.ptr_eq(callable_param.into())
+                    ))?;
+                    let Expr::BoolOp(value) = value else {
                         return None;
                     };
                     ensure(value.op == BoolOp::Or)?;
@@ -613,16 +663,20 @@ pub fn modules(
     }
     call_chain_ok(body, all, calls, &loaders)?;
 
+    ensure(
+        binding_sites(all, TABLE)
+            .iter()
+            .all(|site| matches!(site, Node::ExprName(_))),
+    )?;
     let mut uses: BTreeSet<_> = all
         .iter()
         .filter(|node| matches!(node, Node::ExprName(n) if n.id.as_str() == TABLE))
         .map(|node| node.as_ptr())
         .collect();
-    for node in all {
-        if let Node::ExprAttribute(n) = node
-            && n.attr.as_str() == "get"
-            && n.ctx == ExprContext::Load
-            && let Expr::Name(value) = &*n.value
+    for &call in calls {
+        if let Expr::Attribute(attr) = &*call.func
+            && attr.attr.as_str() == "get"
+            && let Expr::Name(value) = &*attr.value
         {
             uses.remove(&ptr(value));
         }
@@ -651,4 +705,557 @@ pub fn modules(
         }
     }
     (uses.is_empty() && defs == 1).then(|| modules.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::scan::scan;
+
+    const PROFILE_LOADER: &str = r#"from importlib import import_module
+from pathlib import Path
+specs = list((Path(__file__).parent / "serving_profile_specs").glob("*.json"))
+_LEGACY_RUNTIME_VALIDATORS = {"old": "pkg.legacy.check"}
+
+class ServingFormatRule:
+    @classmethod
+    def from_dict(cls, payload):
+        return (_declared_formats((), payload.get("allow_formats_from", ())),
+                _declared_formats((), payload.get("deny_formats_from", ())))
+
+class ShapeRule:
+    @classmethod
+    def from_dict(cls, payload):
+        return _declared_formats((), payload.get("formats_from", ()))
+
+class RuntimeShapeValidatorRule:
+    @classmethod
+    def from_dict(cls, payload):
+        return cls(callable_path=(payload.get("callable") or payload.get("callable_path")))
+    def check(self):
+        return _runtime_shape_validator_accepts(self.id, callable_path=self.callable_path)
+
+class ExportLaneSpec:
+    @classmethod
+    def from_dict(cls, payload):
+        return cls(codec_formats_from=tuple(str(v) for v in payload.get("codec_formats_from", ())))
+    def emittable_formats(self):
+        return [x for path in self.codec_formats_from for x in _declared_exporter_formats(path, self.id)]
+
+class ServingLaneSpec:
+    @classmethod
+    def from_dict(cls, payload):
+        return _declared_formats((), payload.get("formats_from", ()))
+
+class ServingProfile:
+    @classmethod
+    def _from_spec(cls, payload):
+        return (tuple(ServingFormatRule.from_dict(e) for e in payload.get("format_rules", ())),
+                tuple(ShapeRule.from_dict(e) for e in payload.get("shape_rules", ())),
+                tuple(RuntimeShapeValidatorRule.from_dict(e) for e in payload.get("runtime_shape_validators", ())),
+                tuple(ServingLaneSpec.from_dict(e) for e in payload.get("serving_lanes", ())),
+                ExportLaneSpec.from_dict(payload["export_lane"]) if payload.get("export_lane") else None)
+
+def _declared_format_source(path):
+    if ":" in path:
+        module_name, attr = path.split(":", 1)
+    else:
+        module_name, attr = path.rsplit(".", 1)
+    return getattr(import_module(module_name), attr)
+
+def _declared_formats(literal, sources):
+    return [x for source in sources for x in _declared_format_source(str(source))]
+
+def _declared_exporter_formats(path, lane_id):
+    return _declared_format_source(path)
+
+def _runtime_shape_validator_accepts(validator_id, *, callable_path=None):
+    path = callable_path or _LEGACY_RUNTIME_VALIDATORS.get(validator_id)
+    return _load_runtime_validator(path)
+
+def _load_runtime_validator(callable_path):
+    module_name, attr = callable_path.split(":", 1)
+    return getattr(import_module(module_name), attr)
+"#;
+
+    const VALIDATOR_DEF: &str =
+        "def _runtime_shape_validator_accepts(validator_id, *, callable_path=None):\n";
+    const VALIDATOR_ASSIGN: &str =
+        "    path = callable_path or _LEGACY_RUNTIME_VALIDATORS.get(validator_id)\n";
+    const VALIDATOR_RETURN: &str = "    return _load_runtime_validator(path)\n";
+
+    #[test]
+    fn baseline_profile_loader_is_proved() {
+        let facts = scan("prismaquant/serving_profiles.py", PROFILE_LOADER).unwrap();
+        assert!(facts.dynamic);
+        assert_eq!(
+            facts.serving_profile_modules.as_deref(),
+            Some(&["pkg.legacy".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn validator_path_rebindings_reject_call_chain_proof() {
+        let cases: [(&str, String); 27] = [
+            (
+                "ann_assign_valued",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    path: str = \"pkg.other:f\"\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "ann_assign_bare",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    path: str\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "aug_assign",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    path += \"x\"\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "multi_target_assign",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    path = other = \"pkg.other:f\"\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "unpack_assign",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    path, _ = (\"pkg.other:f\", None)\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "named_expr",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    if (path := \"pkg.other:f\"):\n        pass\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "for_target",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    for path in (\"pkg.other:f\",):\n        pass\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "async_for_target",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!(
+                        "    async def _loop(xs):\n        async for path in xs:\n            pass\n{VALIDATOR_RETURN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "comprehension_target",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    _ = [path for path in (\"pkg.other:f\",)]\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "with_target",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    with ctx() as path:\n        pass\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "async_with_target",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!(
+                        "    async def _ctx(cm):\n        async with cm() as path:\n            pass\n{VALIDATOR_RETURN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "delete_target",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    del path\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "type_alias",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    type path = str\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "except_handler",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!(
+                        "    try:\n        pass\n    except Exception as path:\n        pass\n{VALIDATOR_RETURN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "match_as",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!(
+                        "    match validator_id:\n        case path:\n            pass\n{VALIDATOR_RETURN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "match_star",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!(
+                        "    match (validator_id,):\n        case [*path]:\n            pass\n{VALIDATOR_RETURN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "match_mapping_rest",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!(
+                        "    match {{}}:\n        case {{**path}}:\n            pass\n{VALIDATOR_RETURN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "function_def",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    def path():\n        return \"pkg.other:f\"\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "async_function_def",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!(
+                        "    async def path():\n        return \"pkg.other:f\"\n{VALIDATOR_RETURN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "class_def",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    class path:\n        pass\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "import_alias",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    import other as path\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "import_root",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    import path.sub\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "import_from_alias",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    from .other import VALUE as path\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+            (
+                "parameter",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_DEF,
+                    "def _runtime_shape_validator_accepts(validator_id, path=None, *, callable_path=None):\n",
+                    1,
+                ),
+            ),
+            (
+                "type_param",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_DEF,
+                    "def _runtime_shape_validator_accepts[path](validator_id, *, callable_path=None):\n",
+                    1,
+                ),
+            ),
+            (
+                "global_decl",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_ASSIGN,
+                    &format!("    global path\n{VALIDATOR_ASSIGN}"),
+                    1,
+                ),
+            ),
+            (
+                "nonlocal_decl",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_RETURN,
+                    &format!("    def _rebind():\n        nonlocal path\n{VALIDATOR_RETURN}"),
+                    1,
+                ),
+            ),
+        ];
+        for (label, source) in cases {
+            assert_ne!(source, PROFILE_LOADER, "{label}: fixture did not mutate");
+            let facts = scan("prismaquant/serving_profiles.py", &source)
+                .unwrap_or_else(|| panic!("{label}: failed to parse"));
+            assert!(facts.dynamic, "{label}: lost dynamic import");
+            assert!(
+                facts.serving_profile_modules.is_none(),
+                "{label}: call-chain proof unexpectedly succeeded"
+            );
+        }
+    }
+
+    #[test]
+    fn table_non_name_rebindings_reject_call_chain_proof() {
+        let cases = [
+            (
+                "import_from_alias",
+                "from .other import TABLE as _LEGACY_RUNTIME_VALIDATORS\n",
+            ),
+            (
+                "import_from_direct",
+                "from .other import _LEGACY_RUNTIME_VALIDATORS\n",
+            ),
+            (
+                "import_alias",
+                "import other as _LEGACY_RUNTIME_VALIDATORS\n",
+            ),
+            ("import_root", "import _LEGACY_RUNTIME_VALIDATORS.sub\n"),
+            ("import_from_star", "from .other import *\n"),
+            (
+                "function_def",
+                "def _LEGACY_RUNTIME_VALIDATORS():\n    return {}\n",
+            ),
+            (
+                "async_function_def",
+                "async def _LEGACY_RUNTIME_VALIDATORS():\n    return {}\n",
+            ),
+            ("class_def", "class _LEGACY_RUNTIME_VALIDATORS:\n    pass\n"),
+            (
+                "except_handler",
+                "try:\n    pass\nexcept Exception as _LEGACY_RUNTIME_VALIDATORS:\n    pass\n",
+            ),
+            (
+                "parameter",
+                "def _shadow(_LEGACY_RUNTIME_VALIDATORS):\n    return _LEGACY_RUNTIME_VALIDATORS.get(\"old\")\n",
+            ),
+            (
+                "match_as",
+                "match 1:\n    case _LEGACY_RUNTIME_VALIDATORS:\n        pass\n",
+            ),
+            (
+                "match_star",
+                "match [1]:\n    case [*_LEGACY_RUNTIME_VALIDATORS]:\n        pass\n",
+            ),
+            (
+                "match_mapping_rest",
+                "match {}:\n    case {**_LEGACY_RUNTIME_VALIDATORS}:\n        pass\n",
+            ),
+            ("type_alias", "type _LEGACY_RUNTIME_VALIDATORS = dict\n"),
+            (
+                "type_var",
+                "def _typed[_LEGACY_RUNTIME_VALIDATORS]():\n    pass\n",
+            ),
+            (
+                "type_var_tuple",
+                "def _typed[*_LEGACY_RUNTIME_VALIDATORS]():\n    pass\n",
+            ),
+            (
+                "param_spec",
+                "def _typed[**_LEGACY_RUNTIME_VALIDATORS]():\n    pass\n",
+            ),
+            (
+                "global_decl",
+                "def _mut():\n    global _LEGACY_RUNTIME_VALIDATORS\n",
+            ),
+        ];
+        for (label, suffix) in cases {
+            let source = format!("{PROFILE_LOADER}{suffix}");
+            let facts = scan("prismaquant/serving_profiles.py", &source)
+                .unwrap_or_else(|| panic!("{label}: failed to parse"));
+            assert!(facts.dynamic, "{label}: lost dynamic import");
+            assert!(
+                facts.serving_profile_modules.is_none(),
+                "{label}: call-chain proof unexpectedly succeeded"
+            );
+        }
+    }
+
+    #[test]
+    fn positional_or_keyword_callable_path_is_proved() {
+        let source = PROFILE_LOADER.replacen(
+            VALIDATOR_DEF,
+            "def _runtime_shape_validator_accepts(validator_id, callable_path=None):\n",
+            1,
+        );
+        assert_ne!(source, PROFILE_LOADER);
+        let facts = scan("prismaquant/serving_profiles.py", &source).unwrap();
+        assert!(facts.dynamic);
+        assert_eq!(
+            facts.serving_profile_modules.as_deref(),
+            Some(&["pkg.legacy".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn validator_scope_callable_path_and_table_get_bypasses_reject_proof() {
+        let cases = [
+            (
+                "nested_def_path_assign",
+                format!(
+                    "path = \"pkg.other:f\"\n{}",
+                    PROFILE_LOADER.replacen(
+                        VALIDATOR_ASSIGN,
+                        &format!("    def _g():\n    {VALIDATOR_ASSIGN}"),
+                        1,
+                    )
+                ),
+            ),
+            (
+                "nested_class_path_assign",
+                format!(
+                    "path = \"pkg.other:f\"\n{}",
+                    PROFILE_LOADER.replacen(
+                        VALIDATOR_ASSIGN,
+                        &format!("    class _C:\n    {VALIDATOR_ASSIGN}"),
+                        1,
+                    )
+                ),
+            ),
+            (
+                "conditional_path_assign",
+                format!(
+                    "path = \"pkg.other:f\"\n{}",
+                    PROFILE_LOADER.replacen(
+                        VALIDATOR_ASSIGN,
+                        &format!("    if False:\n    {VALIDATOR_ASSIGN}"),
+                        1,
+                    )
+                ),
+            ),
+            (
+                "callable_path_rebind_assign",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_ASSIGN,
+                    &format!("    callable_path = \"pkg.other:f\"\n{VALIDATOR_ASSIGN}"),
+                    1,
+                ),
+            ),
+            (
+                "callable_path_rebind_ann_assign",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_ASSIGN,
+                    &format!("    callable_path: str = \"pkg.other:f\"\n{VALIDATOR_ASSIGN}"),
+                    1,
+                ),
+            ),
+            (
+                "callable_path_rebind_named_expr",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_ASSIGN,
+                    &format!(
+                        "    if (callable_path := \"pkg.other:f\"):\n        pass\n{VALIDATOR_ASSIGN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "callable_path_kwargs_global",
+                format!(
+                    "callable_path = \"pkg.other:f\"\n{}",
+                    PROFILE_LOADER.replacen(
+                        VALIDATOR_DEF,
+                        "def _runtime_shape_validator_accepts(validator_id, **kw):\n",
+                        1,
+                    )
+                ),
+            ),
+            (
+                "callable_path_posonly_param",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_DEF,
+                    "def _runtime_shape_validator_accepts(validator_id, callable_path=None, /, **kw):\n",
+                    1,
+                ),
+            ),
+            (
+                "callable_path_kwarg_param",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_DEF,
+                    "def _runtime_shape_validator_accepts(validator_id, **callable_path):\n",
+                    1,
+                ),
+            ),
+            (
+                "callable_path_shadow_nested_param",
+                PROFILE_LOADER.replacen(
+                    VALIDATOR_ASSIGN,
+                    &format!(
+                        "    def _h(callable_path=\"pkg.other:f\"):\n        return callable_path\n{VALIDATOR_ASSIGN}"
+                    ),
+                    1,
+                ),
+            ),
+            (
+                "table_get_dunder_self_mutate",
+                format!(
+                    "{PROFILE_LOADER}_LEGACY_RUNTIME_VALIDATORS.get.__self__[\"old\"] = \"pkg.other:f\"\n"
+                ),
+            ),
+            (
+                "table_get_alias",
+                format!("{PROFILE_LOADER}_getter = _LEGACY_RUNTIME_VALIDATORS.get\n"),
+            ),
+            (
+                "table_get_passed_as_arg",
+                format!(
+                    "{PROFILE_LOADER}getattr(_LEGACY_RUNTIME_VALIDATORS.get, \"__self__\")[\"old\"] = \"pkg.other:f\"\n"
+                ),
+            ),
+        ];
+        for (label, source) in cases {
+            assert_ne!(source, PROFILE_LOADER, "{label}: fixture did not mutate");
+            let facts = scan("prismaquant/serving_profiles.py", &source)
+                .unwrap_or_else(|| panic!("{label}: failed to parse"));
+            assert!(facts.dynamic, "{label}: lost dynamic import");
+            assert!(
+                facts.serving_profile_modules.is_none(),
+                "{label}: call-chain proof unexpectedly succeeded"
+            );
+        }
+    }
 }

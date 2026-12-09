@@ -123,6 +123,7 @@ try:  # pragma: no cover - exercised by the import-failure path
         Q256_UNIT,
         bresenham_rate_schedule,
         forest_plane_bytes,
+        rate_set,
         root_from_q256,
         superblock_quota_ok,
     )
@@ -337,7 +338,15 @@ def recipe_cache_bound() -> int:
     second pass** -- every hit intra-rung, five lookups of one key while that
     rung is priced, and not one hit across rungs.
     """
-    return grid_space_rung_keys() + sum(1 for _ in enumerate_grid_space())
+    specs = tuple(enumerate_grid_space())
+    total = 0
+    for spec in specs:
+        lo, rem = divmod(Q256_UNIT, spec.arity)
+        if rem:
+            continue
+        hi = spec.payload_bits * Q256_UNIT // spec.arity
+        total += hi - lo + 1
+    return total + len(specs)
 
 
 def family_cache_bound() -> int:
@@ -397,6 +406,9 @@ def clear_recipe_cache() -> None:
     _tcq_body_is_reachable.cache_clear()
     _served_recipe_for.cache_clear()
     _packaged_contract.cache_clear()
+    with _ATTESTED_TEMPLATE_LOCK:
+        _ATTESTED_TEMPLATE_CACHE[0] = None
+        _ATTESTED_TEMPLATE_CACHE[1] = {}
 
 
 def tessera_wire_recipe(
@@ -499,6 +511,32 @@ def _packaged_contract() -> dict:
     return json.loads(tessera_contract_resource.contract_resource_path().read_text(encoding="utf-8"))
 
 
+_ATTESTED_TEMPLATE_LOCK = threading.Lock()
+_ATTESTED_TEMPLATE_CACHE: list = [None, {}]
+
+
+def _family_attested_template_cached(contract: dict, family: str):
+    """Cache the rung-invariant attested wire template per ``(contract, family)``."""
+    cached_contract, table = _ATTESTED_TEMPLATE_CACHE
+    if cached_contract is contract and family in table:
+        return table[family]
+    from .joint_catalog_schema import _family_attested_template
+
+    try:
+        pattern, low, high, step, _grid, template = _family_attested_template(contract, family)
+    except ValueError:
+        entry = None
+    else:
+        attested = {k: v for k, v in template.items() if k not in ("grid", "q256")}
+        entry = (pattern, low, high, step, attested)
+    with _ATTESTED_TEMPLATE_LOCK:
+        if _ATTESTED_TEMPLATE_CACHE[0] is not contract:
+            _ATTESTED_TEMPLATE_CACHE[0] = contract
+            _ATTESTED_TEMPLATE_CACHE[1] = {}
+        _ATTESTED_TEMPLATE_CACHE[1][family] = entry
+    return entry
+
+
 def _served_route_refusal(spec, rung: int, structure: str, recipe) -> "str | None":
     """Why the pinned contract attests no served wire here, or ``None``.
 
@@ -507,27 +545,30 @@ def _served_route_refusal(spec, rung: int, structure: str, recipe) -> "str | Non
     structure and rung from the same contract. The export route gate checks
     the reader range when the family has no template for the rung.
     """
-    from .joint_catalog_schema import added_format_recipe
-
     contract = _packaged_contract()
-    fmt = f"{spec.name}_R{int(rung)}"
-    try:
-        attested = dict(added_format_recipe(_packaged_contract, fmt, contract=contract))
-    except ValueError:
+    entry = _family_attested_template_cached(contract, spec.name)
+    if entry is None:
         return None
-    attested.pop("grid")
-    attested.pop("q256")
+    pattern, low, high, step, attested = entry
+    q256 = int(rung)
+    fmt = f"{spec.name}_R{q256}"
+    if (
+        (pattern is not None and pattern.format(k=q256) != fmt)
+        or not (low <= q256 <= high)
+        or (q256 - low) % step != 0
+    ):
+        return None
     served = recipe.to_config()
     if served == attested:
         return None
     cells = sorted(
         cell.get("id") for cell in (contract.get("lane_eligibility") or {}).get("cells", ())
         if cell.get("family") == spec.name and cell.get("structure") == structure
-        and int(rung) in (cell.get("rungs_q256") or ()))
+        and q256 in (cell.get("rungs_q256") or ()))
     return (f"{fmt} served as {structure}: the served wire {served} is not the wire the "
             f"pinned contract attests for {spec.name} ({attested}), and "
             + (f"the {structure} cells {cells} disagree with it" if cells else
-               f"no {structure} lane_eligibility cell attests q256={int(rung)}")
+               f"no {structure} lane_eligibility cell attests q256={q256}")
             + ". The rung stays in the menu; this structure cannot serve it on this pin.")
 
 
@@ -1116,6 +1157,18 @@ class TesseraFamily:
         if type(n_columns) is int and n_columns > period and n_columns % period == 0:
             return bresenham_rate_schedule(root, period, cap) * (n_columns // period)
         return bresenham_rate_schedule(root, n_columns, cap)
+
+    def column_schedule_rates(
+        self, body_rate_q256: int, n_columns: int = SUPERBLOCK_WEIGHTS, *,
+        recipe: "WireRecipe | None" = None,
+    ) -> tuple[int, ...]:
+        """Distinct sorted per-column rates Tessera's schedule emits, validating realisability."""
+        root = self.root_rate(body_rate_q256, recipe=recipe)
+        cap = family_rate_cap(self, recipe)
+        period = root.denominator
+        if type(n_columns) is int and n_columns > 0 and n_columns % period == 0:
+            return rate_set(root, cap)
+        return tuple(sorted(set(bresenham_rate_schedule(root, n_columns, cap))))
 
     def payload_grid(self):
         """The live Tessera grid object -- built by tessera, never by us."""
