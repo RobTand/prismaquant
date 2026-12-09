@@ -82,6 +82,7 @@ from .digests import (
     bytes_sha256hex,
     file_digest_sha256hex,
     file_sha256hex,
+    indent2_json_file_bytes,
 )
 from .pact_baseline import ASSIGNMENT_SCHEMA, PrefillFrontierError, _as_json, load_pact_baseline
 from .layer_config import LAYER_CONFIG_META_KEY
@@ -1279,8 +1280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # by the shared atomic writer rather than write_text: an interrupted sweep
     # otherwise leaves a truncated curve where a complete one was, and every
     # reader of the output path reads the half-file with nothing to tell it so.
-    atomic_write_bytes(
-        output, (json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
+    atomic_write_bytes(output, indent2_json_file_bytes(document))
     if pact:
         if document["candidate_generator"] == CONSTRAINED_GENERATOR:
             print(f"[pact-constrained] selected {document['selected_assignment_sha256']} "

@@ -71,7 +71,7 @@ from prismaquant.anchored_cost import (
     plan_anchor_requests,
     run_scalar_render_campaign,
 )
-from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX
+from prismaquant.digests import DIRECT_ASCII_INDENT1_LAX, DIRECT_ASCII_INDENT2_LAX
 from prismaquant.stock_anchored_cost import (
     DEFAULT_COSTED_FORMAT,
     RENDER_LEVERS,
@@ -1188,7 +1188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.action == "checkpoint-census":
         census = build_checkpoint_census(args.model)
-        Path(args.output).write_text(json.dumps(census, indent=1, sort_keys=True))
+        Path(args.output).write_text(DIRECT_ASCII_INDENT1_LAX.text(census))
         print(
             f"[glm53-stock] checkpoint census -> {args.output} "
             f"({len(census['units'])} units, "

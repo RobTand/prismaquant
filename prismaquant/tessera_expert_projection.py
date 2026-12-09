@@ -52,7 +52,7 @@ from typing import Any, Mapping, Sequence
 from .stage_inputs import (
     SOURCE_IDENTITY_KEYS, ExpertProjectionError, require_source_identity,
 )
-from .digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
+from .digests import DIRECT_ASCII_INDENT1_LAX, DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 
 #: The producer's public projection schema (``tessera.export_serving.project_expert_plan``).
 PROJECTION_SCHEMA = "tessera.expert_projection.v1"
@@ -254,7 +254,7 @@ def request_expert_projection(model_path: str | Path, stacks: Mapping[str, tuple
             remedy=f"pass a {SOURCE_DIGEST_CACHE_OPTION} directory outside the model source")
     out.parent.mkdir(parents=True, exist_ok=True)
     request = out.with_name(out.name + ".request.json")
-    request.write_text(json.dumps(stack_plan_request(stacks), indent=1, sort_keys=True))
+    request.write_text(DIRECT_ASCII_INDENT1_LAX.text(stack_plan_request(stacks)))
     command = [producer_python, "-m", tool, str(model_path),
                "--stack-plan", str(request), "--out", str(out)]
     if carries_cache:
