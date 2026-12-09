@@ -66,6 +66,23 @@ def log_error_values(values: Sequence[float]) -> list[float]:
     return [math.log10(max(float(value), floor)) for value in values]
 
 
+def kneedle_chord_index(xs: Sequence[float], ys: Sequence[float]) -> int | None:
+    """Return the deepest dip below the normalized chord of a convex-decreasing curve.
+
+    Return None for fewer than three points or a flat axis. Each caller owns
+    that fallback: the allocator takes the first point and the validated
+    frontier takes the lowest error.
+    """
+    if len(xs) < 3:
+        return None
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+    if xmax == xmin or ymax == ymin:
+        return None
+    diffs = [(y - ymin) / (ymax - ymin) - (1.0 - (x - xmin) / (xmax - xmin)) for x, y in zip(xs, ys)]
+    return min(range(len(diffs)), key=lambda i: diffs[i])
+
+
 def find_saturation_bpp(
     grid: Sequence[float],
     measure_fn: Callable[[float], tuple[float, float]],

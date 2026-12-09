@@ -3708,7 +3708,9 @@ at both its flat-census refusal and its scoped-v2 replay entry. The legacy
 v10 alias remains a version label, never a scope predicate: pinning v11
 must not admit unbound flat rows or reject a valid scoped census. #214
 fill/verify refusal assertions remain exact, and the installed-v11
-regression exercises actual table loading, scoped fill and replay.
+regression exercises actual table loading, scoped fill and replay. Both route.census and route.trace read
+the installed table only when the serving pin binds its exact bytes
+(`tessera_route_receipt._current_scoped_contract`, #6080).
 
 
 An isolated PB install at this exact commit imports root
@@ -11219,7 +11221,9 @@ Gates: `tests/test_tessera_row_stream.py`:
 Re-stamped (2026-09-26, `claude/numerics-pairs-1303`) for **one owner per
 numeric recipe the duplication baseline still paired** (PQ #1394, #1303 part 1,
 P1, part of epic #1295). The kneedle's log-distortion axis is
-`saturation_select.log_error_values`. MX rounding uses
+`saturation_select.log_error_values`, and since PQ #3061 its normalized-chord
+index is `saturation_select.kneedle_chord_index`; the allocator and the
+validated frontier keep their own fallbacks for short or flat curves. MX rounding uses
 `_mx_rounded_amax_power2` in `format_grids.py:67`. The GGUF imatrix from the
 activation cache uses `moe_imatrix.build_imatrix_from_act_cache`. The probe computes
 per-channel marginals with `sensitivity_probe.dense_marginal_chunk`. The layer-shard
