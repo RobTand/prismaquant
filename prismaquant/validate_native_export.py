@@ -588,12 +588,39 @@ def _verify_loaded_engine_binding(llm, view, spec, backend, tensor_parallel_size
     return config
 
 
-def _tokenizer_tree_sha256(root: Path) -> str:
-    """Content digest of every file under a compatibility tokenizer directory."""
-    from .digests import provisioning_tree_sha256
+def _tokenizer_tree_sha256(root: Path, identity: dict) -> str:
+    """File-tree SHA-256 of the pinned compatibility tokenizer directory.
 
-    files = sorted(path for path in root.rglob("*") if path.is_file())
-    return provisioning_tree_sha256((path.relative_to(root).as_posix(), path.read_bytes()) for path in files)
+    The root must still be the identity-pinned directory. Any link or special
+    entry refuses; each file is streamed through a no-follow descriptor. The
+    records are ``relative POSIX path NUL content-hex LF`` in path-string order
+    (``digests.provisioning_tree_sha256``'s format).
+    """
+    import stat
+    from .digests import chunks_sha256hex, file_digest_sha256hex
+
+    info = os.lstat(root)
+    if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (identity["device"], identity["inode"]):
+        raise ValueError("the compatibility tokenizer directory is not the pinned one")
+
+    def refuse(error):
+        raise error
+
+    records = []
+    for directory, dirs, files in os.walk(root, onerror=refuse, followlinks=False):
+        for name in [*dirs, *files]:
+            path = Path(directory, name)
+            mode = os.lstat(path).st_mode
+            if not (stat.S_ISDIR(mode) if name in dirs else stat.S_ISREG(mode)):
+                raise ValueError(f"compatibility tokenizer holds a link or special entry: {path.relative_to(root)}")
+        for name in files:
+            path = Path(directory, name)
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise ValueError(f"compatibility tokenizer holds a link or special entry: {path.relative_to(root)}")
+                records.append((path.relative_to(root).as_posix(), file_digest_sha256hex(handle)))
+    return chunks_sha256hex(chunk for name, digest in sorted(records)
+                            for chunk in (name.encode("utf-8"), b"\0", digest.encode("ascii"), b"\n"))
 
 
 def _optional_llm_kwargs(args):
@@ -635,7 +662,7 @@ def _optional_llm_kwargs(args):
     if getattr(args, "no_trust_remote_code", False):
         overrides["trust_remote_code"] = False
     if tok_path is not None:
-        overrides["tokenizer"] = {"path": str(tok_path), "tree_sha256": _tokenizer_tree_sha256(tok_path)}
+        overrides["tokenizer"] = {"path": str(tok_path), "tree_sha256": _tokenizer_tree_sha256(tok_path, tok_identity)}
     return extra, tok_path, tok_identity, overrides
 
 
@@ -713,7 +740,8 @@ def _observe_arm(args, model_dir, view, spec, checkpoint_identity, *, backend, e
             print(f"  output: {text!r}", flush=True)
         produced = sum(len(t) for t in texts)
         view.check_unchanged()
-        if tokenizer_path is not None and _tokenizer_tree_sha256(tokenizer_path) != overrides["tokenizer"]["tree_sha256"]:
+        if (tokenizer_path is not None and
+                _tokenizer_tree_sha256(tokenizer_path, tokenizer_identity) != overrides["tokenizer"]["tree_sha256"]):
             raise ValueError("the compatibility tokenizer changed during the smoke")
         if not enforce_eager:
             graph_metrics["graph_smoke_observation"].update(
