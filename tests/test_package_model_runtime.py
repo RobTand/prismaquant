@@ -3,6 +3,7 @@ from pathlib import Path
 import os
 import subprocess
 import sys
+from unicodedata import normalize
 
 import pytest
 
@@ -120,8 +121,9 @@ def test_every_hf_loader_boundary_explicitly_initializes_the_model_runtime():
     root = Path(__file__).resolve().parents[1]
     missing = []
     for path in [*(root / 'prismaquant').rglob('*.py'), *(root / 'tools').rglob('*.py'), *(root / 'experiments').rglob('*.py')]:
-        if 'vendored' in path.parts:
+        source = path.read_text()
+        candidate = normalize('NFKC', source)  # ast stores NFKC-normalized identifiers
+        if 'vendored' in path.parts or ('from_pretrained' not in candidate and 'from_config' not in candidate):
             continue
-        missing.extend(f'{path.relative_to(root)}:{gap}'
-                       for gap in _hf_loader_runtime_gaps(path.read_text()))
+        missing.extend(f'{path.relative_to(root)}:{gap}' for gap in _hf_loader_runtime_gaps(source))
     assert not missing, missing
