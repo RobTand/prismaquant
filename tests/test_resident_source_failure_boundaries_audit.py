@@ -11,6 +11,8 @@ import json
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
 
 from prismaquant import streaming_model as owner
 from tests.test_resident_source_decode_audit import (
@@ -299,3 +301,112 @@ def test_resident_source_layer_admission_excludes_finished_head_transient():
         ("resident_source:before_layer:0", 4_000, 1_800 + 7_000),
         ("resident_source:before_layer:1", 3_200, 800 + 5_600),
     ]
+
+
+class _LiveBytes(TorchDispatchMode):
+    """Peak bytes of the storages that dispatched ops create and their tensors still hold.
+
+    A source mmap is no op output, so it is not counted. Each output tensor holds
+    one reference to its storage until the tensor is collected.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.refs, self.live, self.peak = {}, 0, 0
+
+    def _release(self, key, size):
+        self.refs[key] -= 1
+        if not self.refs[key]:
+            del self.refs[key]
+            self.live -= size
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        import weakref
+
+        result = func(*args, **(kwargs or {}))
+        for value in tree_leaves(result):
+            if isinstance(value, torch.Tensor) and value.untyped_storage().nbytes():
+                key, size = value.untyped_storage().data_ptr(), value.untyped_storage().nbytes()
+                if key not in self.refs:
+                    self.refs[key] = 0
+                    self.live += size
+                    self.peak = max(self.peak, self.live)
+                self.refs[key] += 1
+                weakref.finalize(value, self._release, key, size)
+        return result
+
+
+def _two_layer_source(tmp_path, layers, sources, scales=()):
+    """A meta model with ``layers`` and one safetensors file of ``sources``."""
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList(layers)
+    path = tmp_path / "source.safetensors"
+    save_file(sources, path)
+    shard = dict.fromkeys(sources, str(path))
+    scale_map = {name[:-len("_scale_inv")]: (str(path), name) for name in scales}
+    return model, shard, {name: name for name in sources if name not in scales}, scale_map
+
+
+def test_unscaled_layer_window_charges_no_scale_decode_planes(tmp_path):
+    """A layer with no scale tensor allocates no stack, code, product or tail-scale plane (#5978)."""
+    def layer():
+        module = torch.nn.Module()
+        module.proj = torch.nn.Linear(256, 128, bias=False, device="meta")
+        return module
+
+    sources = {
+        "model.layers.0.proj.weight": torch.ones(128, 256, dtype=torch.bfloat16),
+        "model.layers.1.proj.weight": torch.ones(128, 256).to(torch.float8_e4m3fn),
+        "model.layers.1.proj.weight_scale_inv": torch.ones(1, 2),
+    }
+    model, shard, ckpt, scales = _two_layer_source(
+        tmp_path, [layer(), layer()], sources, scales=("model.layers.1.proj.weight_scale_inv",))
+    demand = owner._resident_source_demand(
+        model, dtype=torch.bfloat16, heads=(), layers_prefix="model.layers.", num_layers=2,
+        weight_shard={name: shard[name] for name in ckpt}, weight_ckpt=ckpt,
+        fp8_scale_inv_map=scales, pack_experts=None, merge_concat=None)
+
+    logical, raw_bf16, raw_fp8, scale = 128 * 256 * 2, 128 * 256 * 2, 128 * 256, 2 * 4
+    assert demand.final_bytes == {"head": 0, "0": logical, "1": logical}
+    assert demand.window_cpu_bytes["0"] == demand.window_device_bytes["0"] == raw_bf16 + 2 * logical
+    assert demand.window_cpu_bytes["1"] == 2 * raw_fp8 + 2 * logical + 2 * scale
+    assert demand.window_device_bytes["1"] == 2 * raw_fp8 + 5 * logical + 2 * scale
+
+
+def test_unscaled_layer_window_charge_covers_its_real_decode_peak(tmp_path, monkeypatch):
+    """The real gather, cast and per-expert pack of an unscaled layer stay inside its charge."""
+    from functools import partial
+
+    from prismaquant.layer_streaming import _pack_per_expert_into_packed, _read_layer_to_device
+
+    experts, inner, hidden = 4, 48, 32
+    layer = torch.nn.Module()
+    layer.experts = torch.nn.Module()
+    layer.experts.gate_up_proj = torch.nn.Parameter(torch.empty(experts, 2 * inner, hidden, device="meta"))
+    layer.experts.down_proj = torch.nn.Parameter(torch.empty(experts, hidden, inner, device="meta"))
+    sources = {}
+    for index in range(experts):
+        for projection, shape in (("gate_proj", (inner, hidden)), ("up_proj", (inner, hidden)),
+                                  ("down_proj", (hidden, inner))):
+            sources[f"model.layers.0.experts.{index}.{projection}.weight"] = torch.randn(shape)
+    model, shard, ckpt, _ = _two_layer_source(tmp_path, [layer], sources)
+    shapes = {name: tuple(value.shape) for name, value in model.named_parameters()}
+    parents = {"gate_proj": "gate_up_proj", "up_proj": "gate_up_proj", "down_proj": "down_proj"}
+    pack = partial(_pack_per_expert_into_packed, is_per_expert=lambda name: ".experts." in name,
+                   parent_for_projection=parents.get,
+                   projection_names_for={"gate_up_proj": ("gate_proj", "up_proj"),
+                                         "down_proj": ("down_proj",)}.__getitem__,
+                   live_param_shape=shapes.get)
+    demand = owner._resident_source_demand(
+        model, dtype=torch.bfloat16, heads=(), layers_prefix="model.layers.", num_layers=1,
+        weight_shard=shard, weight_ckpt=ckpt, fp8_scale_inv_map={}, pack_experts=pack, merge_concat=None)
+
+    monkeypatch.setenv("PRISMAQUANT_LAYER_READ_THREADS", "1")
+    with _LiveBytes() as live:
+        out = _read_layer_to_device("model.layers.0.", shard, ckpt, torch.bfloat16, torch.device("cpu"),
+                                    pack_experts=pack)
+    assert sorted(out) == ["model.layers.0.experts.down_proj", "model.layers.0.experts.gate_up_proj"]
+    final = demand.final_bytes["0"]
+    # The cast layer is held whole before the pack, so the instrument sees at least it.
+    assert final <= live.peak <= final + demand.window_device_bytes["0"], (live.peak, final)
