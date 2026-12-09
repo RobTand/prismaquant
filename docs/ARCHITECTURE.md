@@ -9629,7 +9629,7 @@ path. That is about 10.9 GB, the bulk of the head phase. PQ #1082 routes it.
 Gates:
 - `tests/test_stage_b_prep_staged_reads_1092.py`: a real PrismaBuild lease
   stack in which every generator input opens at its map `stage_path`;
-- `tests/test_stage_b_spill_ceiling_sealed.py`: the spill bound
+- `tests/test_stage_b_spill_bound_strict_reads_1139.py`: the spill bound
   sealed under strict reads over a resolver double (no PrismaBuild), with
   `config.json` read only off the stage; without its header read the run
   refuses;
@@ -9903,7 +9903,7 @@ own pickle plus a digest-checked index. The pack is written with one fsync
 and one directory fsync. v1 and v2 checkpoints still read. See "Packed
 shared states (#1037)". Gates: `tests/test_packed_shared_states.py`,
 `tests/test_referenced_adjoint_checkpoint.py`,
-`tests/test_stage_a_chain_seed.py`. No format, pipeline default, stage or
+`tests/test_stage_a_seed_package.py`. No format, pipeline default, stage or
 ship gate changes. A Stage B band slice built from a v3 checkpoint differs
 from a v2 one in `checkpoint.schema`, `shared_state_entries` and
 `cotangent_sha256`, so its slice digests differ; the loaded states are
@@ -9923,7 +9923,7 @@ run identity; run identities, checkpoints and planes are unchanged. No Stage
 A data manifest declares the walk's reads any more: on R12's manifest the
 head phase falls from 10.97 GB to 2.87 GB. See "Stage A takes its head from
 the prepared completion (#1051)". Gates: `tests/test_stage_a_head_skip.py`,
-`tests/test_stage_a_chain_seed.py`,
+`tests/test_stage_a_seed_package.py`,
 `tests/test_forward_recovery_chain_tools.py`. No format, pipeline default or
 ship gate changes; Stage A no longer runs the head walk.
 
@@ -9940,7 +9940,7 @@ manifest. Every reader parses both schemas through one helper,
 `joint_adjoint_slices.checkpoint_cotangent_plane`, so the v1 checkpoints R12
 sealed still read. See "Referenced checkpoints (#1036)". Gates:
 `tests/test_referenced_adjoint_checkpoint.py`,
-`tests/test_stage_a_chain_seed.py`,
+`tests/test_stage_a_seed_package.py`,
 `tests/test_stage_a_produced_boundary_chain.py`. No format, pipeline
 default, stage or ship gate changes. A Stage B band slice built from a v2 checkpoint names
 other rows than one built from v1, so its slice digests differ. The tensor
@@ -9990,7 +9990,7 @@ sealed plane from another under one bind identity: bitwise equality,
 relative L2 and largest difference. `tools/build_stagea_seed_package.py`
 derives a seed's data manifest from the source run's own and seals the spec
 beside it. See "Stage A seed mode (#1016)". Gates:
-`tests/test_stage_a_chain_seed.py`. No
+`tests/test_stage_a_chain_seed.py`, `tests/test_stage_a_seed_package.py`. No
 format, pipeline default, stage or ship gate changes; a run without
 `--chain-seed` is unchanged.
 
@@ -12799,7 +12799,8 @@ callback enters the render phase and awaits those entries using the existing
 bounded staged-read readiness API before the PWC loading pool starts. Strict
 leases remain authoritative for actual reads. This introduces no dynamic
 rendering, second mover, source fallback, or production metadata regeneration.
-Gate: `test_stageb_prepared_render_inputs.py` (CPU synthetic tensor fixtures).
+Gates: `test_stageb_prepared_inputs_bridge.py` and
+`test_stageb_prepared_render_inputs.py` (CPU synthetic tensor fixtures).
 
 Re-stamped (2026-09-22, `diagnose/r4-retiring-cover-20260922`) for **a retiring
 cover yielding to an independently leased overlap** (PQ #916). A broad head
@@ -35699,7 +35700,7 @@ Tensor shape, dtype, byte count and payload are the same, as
 
 Gates: `tests/test_referenced_adjoint_checkpoint.py` (no copy, pin through
 rollover and close, a control rollover that still unlinks, each identity
-refusal, and v1/v2 payload equality), `tests/test_stage_a_chain_seed.py`
+refusal, and v1/v2 payload equality), `tests/test_stage_a_seed_package.py`
 (the seed stages the owner's plane) and
 `tests/test_stage_a_produced_boundary_chain.py` (the consumed-lifetime
 refusal on a real bound instance). The Stage A chain, resume, seed and
@@ -35786,7 +35787,7 @@ Gates: `tests/test_packed_shared_states.py`:
 - each pack structure fault refuses, forged with a valid whole-file digest;
 - the band reader and band-serial read the pack.
 
-`tests/test_stage_a_chain_seed.py`, `tests/test_stage_a_chain_resume.py` and
+`tests/test_stage_a_seed_package.py`, `tests/test_stage_a_chain_resume.py` and
 `tests/test_quantum_band_serial.py` run on v3 end to end.
 
 ### Stage A chain resume (#1001)
