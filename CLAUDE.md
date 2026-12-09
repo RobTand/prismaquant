@@ -634,7 +634,7 @@ a `TARGET_DISK_GB` card).
 >   `model_profiles` accessors (`base.py`:
 >   `packed_/unpacked_expert_projection_names`,
 >   `vllm_fused_moe_scheme_projection_names`), tested in
->   `tests/test_moe_expert_projection_names.py` (5/5), on HEAD via `fe25ce5`/`396504e`.
+>   `tests/test_minimax_m2_spec.py`, on HEAD via `fe25ce5`/`396504e`.
 > - **The public PrismaSCOUT HF README is partly historical.** Its narrative calls
 >   L2 a "Lagrangian-relaxed QUBO" and lists HALO/AutoRound/SAO/scale_sweep as the
 >   per-layer toolkit. The **shipped code** uses the perturbed-X fixed point for

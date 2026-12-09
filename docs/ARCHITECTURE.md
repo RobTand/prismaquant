@@ -10083,7 +10083,7 @@ encoder seal is not the checkpoint's) this path alone would have refused. It
 now passes the same allowance. The path is kept rather than retired: it is the
 documented behaviour of a record produced without `--head-slices`, and a
 dispatch-time refusal by model scale would need a threshold no objective
-gives. Gate: `tests/test_legacy_head_encoder_reuse_1023.py`. No format,
+gives. Gate: `tests/test_load_plan_readset_1024.py`. No format,
 pipeline default or ship gate changes.
 
 A Stage B quantum reads nothing but its plan before its readset is bound
@@ -14828,7 +14828,7 @@ retained lifetime and is a different contract. No default, stage, format,
 lane, pin, plugin contract, ship gate or published byte changes. Gates:
 `tests/test_pwc_resident_windows.py`,
 `tests/test_joint_qualification_windows.py`,
-`tests/test_joint_retained_window_plan.py`.
+`tests/test_joint_retained_statistics_replay.py`.
 
 Re-stamped (2026-09-17, `flash/478-offstep-owner-mirror-20260917`) for **an
 owner class being required exactly where a composition term reads one**
@@ -14968,7 +14968,7 @@ allowance. An unsealed replay still reports nothing and cannot: a resumed pass
 carrying sealed phases without its sealed frontier is refused, so no phase
 name exists to report under there. No default, stage, format, lane, plugin
 contract, ship gate or published byte changes. Gates:
-`tests/test_joint_head_progress_678.py`,
+`tests/test_joint_head_walk_754.py`,
 `tests/test_joint_qualification_windows.py`,
 `tests/test_tessera_joint_aura.py`.
 
@@ -15049,7 +15049,7 @@ default, stage, format, lane, pin or ship gate changes, and no cache is added.
 - A world of one is unchanged: container and cut are the same tensor, so no
   second preparation is bound and no extra member field is published.
 
-Gates: `tests/test_joint_aura_validation_reuse.py`,
+Gates: `tests/test_joint_aura_assignment_diagnostics.py`,
 `tests/test_native_receipt_table_routed.py`, `tests/test_native_moe_panel.py`.
 CPU regression evidence only -- no GPU, TP2, served, quality or timing claim.
 
@@ -18441,7 +18441,7 @@ into a trace and optional independently owned CPU column vector. It requires
 no parameter-gradient plane, and cancellation occurs before squaring. This
 arithmetic differs from norms of BF16 leaf gradients; a caller must identify
 that difference and admit one matrix scratch separately. This accessor alone
-does not enable streamed replay. Gate: `tests/test_joint_operator_diagnostics.py`.
+does not enable streamed replay. Gate: `tests/test_joint_operator_statistics.py`.
 
 The observation seal and diagnostics each copy a batch of reduced scalars per
 device and dtype. `project` validates each candidate quantum and retains only
@@ -18756,7 +18756,7 @@ checks still run. Mutable values returned from an owned identity are detached
 copies, replacement identities receive full validation, and pickle restores
 ordinary dictionaries requiring fresh admission. No persisted cost schema,
 calibration, numerical objective, format, cache or serving gate changes.
-Gate: `tests/test_joint_aura_validation_reuse.py`.
+Gate: `tests/test_joint_aura_assignment_diagnostics.py`.
 
 Re-stamped (2026-09-07, `fix/glm-streaming-campaign`) for the **opt-in
 completed-current-source release boundary**. The bounded workspace's
@@ -19453,7 +19453,7 @@ per-Linear objective is unchanged. Original decoded `ProductionWeightCache`
 entries are required; the dense-only on-demand renderer refuses before the
 source forward. LFM exposes 96 w1/w3/w2 source rows per 32-expert block, while
 native runtime binding still assigns one whole-block measurement to that roster.
-Gates: `tests/test_joint_aura_packed.py`, `tests/test_joint_aura_lease_lifetime.py`.
+Gate: `tests/test_joint_aura_packed.py`.
 
 Re-stamped (2026-09-07, `integration/native-panel-267`) for **exact calibration
 draw intake** (#267, #237). The shared AURA CLI accepts an independently hashed
@@ -20003,7 +20003,7 @@ arity and body-rate identity; malformed or group-only names, including trailing
 newlines in either representation, refuse. Parsing
 does not import the numerical runtime, establish rung legality, or certify
 target admission: the existing producer and serving gates still own those
-checks. Gate: `tests/test_layer_config_tessera_strings.py`.
+checks. Gate: `tests/test_layer_config.py`.
 
 Re-stamped (2026-09-05, `codex/pq183-router-bias`) for packed LFM routing
 compatibility (#183). Activation capture, packed-cost replay and empirical
@@ -34035,7 +34035,7 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
   `write_allocation_selection_request`, `allocation_expert_projection`).
   The allocator passes the registry predicate as `is_producer_eligible`.
   `allocator._StockAllocationLane` holds the stock answer to each and is the
-  protocol's written statement; `tests/test_lane_allocation_protocol.py`
+  protocol's written statement; `tests/test_lane_format_families.py`
   holds the Tessera plugin to all of it. Importing the allocator imports no
   lane module (27 on the parent commit).
 - **Ship-record slots (PQ #1553).** A lane that declares an evidence slot in

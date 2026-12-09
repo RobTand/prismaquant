@@ -14,7 +14,7 @@ changes. This is metadata, not tensor contents or rendered weights. Other model
 walk algorithms, export gates and cache/residency contracts remain unchanged.
 There is no performance or serving-quality claim.
 
-`tests/test_model_walk_digest_routing_1785.py` independently reconstructs legacy
+`tests/test_model_walk.py` independently reconstructs legacy
 JSON/UTF-8/hashlib outputs and records the exact shared-owner byte input. Cases
 cover empty/Unicode/CRLF rules, NaN/default-str config, identity prefixes, sorted
 and nested inputs, empty descriptions, long Unicode truncation, unpaired-surrogate

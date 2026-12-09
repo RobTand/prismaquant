@@ -14,6 +14,10 @@ from prismaquant import joint_projection_backend as backend
 from prismaquant import format_registry as fr
 from prismaquant.joint_aura import SignedJointProjectionLease, arithmetic_identity
 from prismaquant.joint_aura_rows import joint_identity_sha256
+import hashlib
+from prismaquant import stage_inputs
+from prismaquant.tessera_joint_aura import load_joint_anchor_plan
+from prismaquant.joint_aura import make_joint_probe_identity
 
 
 def selector(path='missing.so'):
@@ -472,3 +476,90 @@ from cpu_staged_fixtures import (  # noqa: E402,F401
     empty_native_staged_inputs, native_staged_state,
 )
 
+
+# The public joint-plan loader parses the exact authenticated JSON bytes.
+def _write_plan(tmp_path):
+    expected = _plan(tmp_path)
+    raw = json.dumps(expected).encode("utf-8")
+    path = tmp_path / "plan.json"
+    path.write_bytes(raw)
+    return path, expected, raw, hashlib.sha256(raw).hexdigest()
+
+
+def test_joint_plan_load_does_not_accept_path_replacement_after_real_hash(tmp_path, monkeypatch):
+    path, expected, original_raw, digest = _write_plan(tmp_path)
+    changed = deepcopy(expected)
+    changed["model"] = "another-source-checkpoint"
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text(json.dumps(changed))
+    swaps = []
+    real_file_hash = stage_inputs.file_sha256hex
+    real_bytes_hash = stage_inputs.bytes_sha256hex
+
+    def replace_once():
+        if not swaps:
+            replacement.replace(path)
+            swaps.append(path)
+
+    def observe_file_hash(value):
+        actual = real_file_hash(value)
+        if Path(value) == path:
+            replace_once()
+        return actual
+
+    def observe_owned_hash(raw):
+        actual = real_bytes_hash(raw)
+        if raw == original_raw:
+            replace_once()
+        return actual
+
+    monkeypatch.setattr(stage_inputs, "file_sha256hex", observe_file_hash)
+    monkeypatch.setattr(stage_inputs, "bytes_sha256hex", observe_owned_hash)
+
+    try:
+        loaded = load_joint_anchor_plan(path, digest, projection_runtime=False)
+    except ValueError as refused:
+        assert any(word in str(refused).lower()
+                   for word in ("checksum", "identity mismatch", "owned bytes", "changed"))
+    else:
+        assert loaded == expected, "joint plan parsed bytes that its supplied digest did not authenticate"
+
+    assert swaps == [path], "the post-digest replacement observer did not run"
+    assert json.loads(path.read_text()) == changed
+
+
+def test_joint_plan_load_keeps_unchanged_public_intake(tmp_path):
+    path, expected, _raw, digest = _write_plan(tmp_path)
+
+    assert load_joint_anchor_plan(path, digest, projection_runtime=False) == expected
+
+
+def test_probe_identity_binds_exact_calibration_bytes_and_explicit_measurement_contract():
+    calibration = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int64)
+    probe = make_joint_probe_identity(
+        calibration_ids=calibration, source_model={"model": "fixture"},
+        n_probes=4, seed_base=237, token_scope="last", temperature=0.75,
+        producer_source_sha256="a" * 64,
+        source_execution={"attention": "eager"}, arithmetic={"projection": "fp32"})
+    assert probe == {
+        "schema": "prismaquant.joint_aura.probes.v2",
+        "source_model": {"model": "fixture"},
+        "calibration_sha256": "f190072c5052f4f440d4a607c25f5bced487c420806c9aab4ca5b0653e72da61",
+        "calibration_shape": [2, 3], "calibration_dtype": "torch.int64",
+        "n_probes": 4, "seed_base": 237,
+        "token_scope": "last", "temperature": 0.75,
+        "distribution": "rademacher", "normalization": "global_kl_fisher",
+        "producer_source_sha256": "a" * 64,
+        "source_execution": {"attention": "eager"}, "arithmetic": {"projection": "fp32"},
+    }
+
+
+def test_probe_identity_hashes_logical_token_order_of_a_noncontiguous_draw():
+    tokens = torch.tensor([[0, 3], [1, 4], [2, 5]], dtype=torch.int64).t()
+    assert not tokens.is_contiguous()
+    probe = make_joint_probe_identity(
+        calibration_ids=tokens, source_model={}, n_probes=4, seed_base=237,
+        token_scope="all", temperature=1.0, producer_source_sha256="a" * 64,
+        source_execution={}, arithmetic={})
+    assert probe["calibration_sha256"] == "f190072c5052f4f440d4a607c25f5bced487c420806c9aab4ca5b0653e72da61"
+    assert probe["calibration_shape"] == [2, 3]

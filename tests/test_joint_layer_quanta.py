@@ -17,6 +17,7 @@ import os
 import pytest
 
 from prismaquant import joint_layer_quanta as jl
+from prismaquant.joint_layer_quanta import _windows_by_layer
 
 
 JOINT_PANEL = "/mnt/shared/tessera-measurements/glm-campaign-takeover-20260913/allocation/joint-panel"
@@ -582,3 +583,40 @@ def test_qname_layer_reads_the_layer_grammar():
     assert jl.qname_layer("model.layers.notanumber.q_proj") is None
     assert jl.qname_layer("no.layers.here") is None
     assert jl.qname_layer(None) is None
+
+
+# The window partition's two sealed sources (derivation v2).
+PARTITION = {
+    "schema": "prismaquant.joint_retained_window_budget_derivation.v1",
+    "windows_by_layer": {"0": 1, "1": 2, "2": 8},
+}
+
+
+PLAN_WITH = {"retained_window_budget_derivation": PARTITION}
+
+
+PLAN_WITHOUT = {"model": "/models/x"}
+
+
+def test_a_plan_without_the_block_and_no_input_refuses():
+    with pytest.raises(ValueError, match="no sealed retained-window partition"):
+        _windows_by_layer(PLAN_WITHOUT)
+
+
+def test_two_sealed_sources_that_disagree_refuse():
+    other = dict(PARTITION, windows_by_layer={"0": 2})
+    with pytest.raises(ValueError, match="disagree"):
+        _windows_by_layer(PLAN_WITH, other)
+
+
+def test_two_sealed_sources_that_agree_are_the_plan_path():
+    assert _windows_by_layer(PLAN_WITH, PARTITION) == {0: 1, 1: 2, 2: 8}
+
+
+def test_an_explicit_input_alone_is_the_explicit_path():
+    assert _windows_by_layer(PLAN_WITHOUT, PARTITION) == {0: 1, 1: 2, 2: 8}
+
+
+def test_a_record_without_windows_by_layer_refuses():
+    with pytest.raises(ValueError, match="windows_by_layer"):
+        _windows_by_layer(PLAN_WITHOUT, {"schema": "not-a-partition"})
