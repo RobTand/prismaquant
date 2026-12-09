@@ -85,6 +85,27 @@ def frame_price_identity(price):
     return {key: price[key] for key in ("roles_sha256", "operative_scales")}
 
 
+def role_wire(module, role):
+    """Return the checkpoint tensor that holds the frame of a role."""
+    return role["wire"] if "source_layout" in module else module["source_module"] + ".wire_bytes"
+
+
+def sidecar_frame_identity(module, digests):
+    """Bind a frame that no operator measures: its roles, its container bytes and the digest of each of its wires."""
+    return dict(frame_identity(module, None), container_bytes=module["container_bytes"],
+                wire_digests={key: digests.get(key) for key in sorted({role_wire(module, role) for role in module["roles"]})})
+
+
+def role_blob_evidence(module):
+    """Return the role field that binds each blob of a module, and the function that reads its value from a blob.
+
+    A cached role records the digest of its blob. The exporter encodes an embedding_gather frame and records its size.
+    """
+    if module.get("structure") == "embedding_gather" and all("cached_blob_sha256" not in role for role in module["roles"]):
+        return "blob_bytes", len
+    return "cached_blob_sha256", bytes_sha256hex
+
+
 def operative_frame_scales(name, info):
     from tessera.metadata import module_activation_contract, requires_input_global_scale
 
@@ -155,12 +176,9 @@ def verified_module_tensors(name, module, group, checkpoint, mapped, remainder, 
             members = parse_fused(data)
         except GrammarError as exc:
             raise ValueError(f"invalid wire frame {wire}: {exc}") from exc
-        if embedding and all("cached_blob_sha256" not in role for role in ordered):
-            observed = [(member.name, member.rows, len(member.blob)) for member in members]
-            expected = [(role["role"], role["rows"], role["blob_bytes"]) for role in ordered]
-        else:
-            observed = [(member.name, member.rows, bytes_sha256hex(member.blob)) for member in members]
-            expected = [(role["role"], role["rows"], role["cached_blob_sha256"]) for role in ordered]
+        field, read = role_blob_evidence(module)
+        observed = [(member.name, member.rows, read(member.blob)) for member in members]
+        expected = [(role["role"], role["rows"], role[field]) for role in ordered]
         require(len(data) == end - start and observed == expected, f"wire frame differs from priced roles at {wire}")
         if routed:
             key = ordered[0]["group"]

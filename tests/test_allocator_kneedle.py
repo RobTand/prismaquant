@@ -26,6 +26,13 @@ def test_allocator_default_kneedle_uses_log_error_on_ordered_curve():
     assert kneedle(achieved, dloss) == log_idx
 
 
+def test_allocator_kneedle_degenerate_curves_return_the_first_point():
+    assert kneedle_raw_linear([4.0, 5.0], [2.0, 1.0]) == 0
+    assert kneedle_raw_linear([4.0, 5.0, 6.0], [1.0, 1.0, 1.0]) == 0
+    assert kneedle_raw_linear([5.0, 5.0, 5.0], [3.0, 2.0, 1.0]) == 0
+    assert kneedle_log_error_global([4.0, 5.0, 6.0], [0.1, 0.1, 0.1]) == 0
+
+
 def test_allocator_pareto_knee_summary_reports_both_modes():
     curve = [
         {"target_bits": x, "achieved_bits": x, "predicted_dloss": y, "feasible": True}

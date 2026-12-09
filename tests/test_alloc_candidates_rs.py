@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import errno
 import json
+import marshal
 import math
 import os
 import random
@@ -162,9 +163,10 @@ def test_an_interrupted_parent_close_leaks_no_descriptor(tmp_path, monkeypatch):
 
 def _outcome(menus, pareto=True):
     try:
-        return repr(ac._legacy_fused_frontier(menus, pareto, "group"))
+        result = ac._legacy_fused_frontier(menus, pareto, "group")
     except Exception as error:
         return f"{type(error).__name__}: {error}"
+    return marshal.dumps(result, 2)  # version 2: no object references, floats as 8 IEEE bytes
 
 
 @pytest.mark.parametrize("menus", [[[(2, 0.25, "b")], member] for member in (
@@ -201,6 +203,6 @@ def test_rust_fold_matches_python_on_random_menus(monkeypatch):
             reference.setattr(ac.alloc_candidates_rs, "program", lambda: None)
             expected = _outcome(menus, pareto)
         assert _outcome(menus, pareto) == expected, (case, menus, pareto)
-        refused += expected.startswith("AssertionError")
+        refused += isinstance(expected, str) and expected.startswith("AssertionError")
     print(f"parity: {cases} random + {len(overflow)} overflow cases, {refused} guard refusals, all identical")
     assert 0 < refused < cases

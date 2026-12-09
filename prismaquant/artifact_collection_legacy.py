@@ -15,6 +15,7 @@ from .artifact_envelope import (
     ArtifactCollectionError,
     LEGACY_AUDIT_SCHEMA,
     _exact_keys,
+    _nonnegative_int as _integer,
     reject_record as _fail,
     record_mapping as _mapping,
     _strict_json,
@@ -42,14 +43,6 @@ _DTYPE_BITS = {
     "I64": 64,
     "F64": 64,
 }
-
-
-def _integer(value: object, *, where: str, nonnegative: bool = True) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        _fail(where, "expected an integer")
-    if nonnegative and value < 0:
-        _fail(where, "expected a non-negative integer")
-    return value
 
 
 def _load_json_source(
@@ -594,11 +587,9 @@ def validate_legacy_audit_payload(payload: Mapping[str, object]) -> None:
         }
         if observed["size_mismatches"] != expected_mismatches:
             _fail("byte_ledger.observed.size_mismatches", "does not match file ledgers")
-        drift = _integer(
-            ledger["recursive_drift_bytes"],
-            where="byte_ledger.recursive_drift_bytes",
-            nonnegative=False,
-        )
+        drift = ledger["recursive_drift_bytes"]
+        if isinstance(drift, bool) or not isinstance(drift, int):
+            _fail("byte_ledger.recursive_drift_bytes", "expected an integer")
         if drift != observed_total - total:
             _fail("byte_ledger.recursive_drift_bytes", "does not match observed minus recorded")
         observed_residual = _integer(

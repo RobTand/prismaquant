@@ -359,7 +359,8 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
                 groups[stack][uname] = prod(source_shapes[uname])
     fused = {g.target_suffix: g.member_suffixes for g in structure.fused_groups}
     entries, members_out, formats_out, stacks_out, keys_out, units_out, runtime_out = {}, {}, {}, {}, {}, {}, {}
-    q_sources = set()
+    q_sources, rank_shapes = set(), {}
+    verdicts = activation_k_verdicts(mtp_entries_by_fmt, dict(spec=spec)) if placement else None
     for group, weights in sorted(groups.items()):
         _, role = group.removeprefix(prefix).split(".", 1)
         category = "routed_moe" if group in layouts else "dense"
@@ -374,7 +375,8 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
         admit_family_rungs(family, category, contract, [q256])
         if placement:
             for unit in members:
-                rank_shape(fmt, source_shapes[unit], degree, placement.kind_for(unit), category)
+                rank_shapes[unit] = rank_shape(fmt, source_shapes[unit], degree, placement.kind_for(unit), category,
+                                               verdicts=verdicts)
         entry = dict(mtp_entries_by_fmt[fmt])
         formats_out[group] = fmt
         members_out[group] = list(members)
@@ -395,7 +397,7 @@ def _plan_mtp_modules(spec, config, profile, structure, surface, header, degree,
     require(entries, "mtp_formats matched no quantizable MTP modules")
     return dict(entries=entries, members=members_out, formats=formats_out, stacks=stacks_out,
                 source_keys=keys_out, expert_units=units_out, runtime_modules=runtime_out,
-                quantized_sources=sorted(q_sources))
+                quantized_sources=sorted(q_sources), rank_shapes=rank_shapes)
 
 
 def build_campaign_plan(spec, base, output):
@@ -642,7 +644,8 @@ def build_campaign_plan(spec, base, output):
     if embedding_plan is not None:
         quantized_sources.add(embedding_plan["tensor"])
     if mtp_plan is not None:
-        quantized_sources.update(mtp_plan["quantized_sources"])
+        quantized_sources.update(mtp_plan.pop("quantized_sources"))
+        rank_shapes.update(mtp_plan.pop("rank_shapes"))  # The rank-frame slicer reads one table for all the units.
     fixed_source = {k: size for k, size in sizes.items() if k not in quantized_sources}
     # Count unique registered model parameters; serialized buffers remain in fixed_source_bytes.
     registered_params, registered_buffers, tied = _registered_model_buffers(model, config)
@@ -668,7 +671,7 @@ def build_campaign_plan(spec, base, output):
     if embedding_plan is not None:
         plan_extra["embedding"] = embedding_plan
     if mtp_plan is not None:
-        plan_extra["mtp_plan"] = {k: v for k, v in mtp_plan.items() if k != "quantized_sources"}
+        plan_extra["mtp_plan"] = mtp_plan
     block_owners(dict(producer_modules=producer_modules, runtime_modules=runtime_modules, stacks=layouts,
                       fixed_members=fixed_members, source_keys=source_keys, output_head_tensor=head_tensor,
                       **plan_extra),
@@ -937,6 +940,22 @@ def block_owners(plan, topology, *, config=None, contract=None):
     return owners
 
 
+def sidecar_formats(plan):
+    """Return the fixed formats of the input embedding and the MTP modules.
+
+    These frames are outside the block roster. No measured forward dispatches them through a block operator:
+    the embedding dispatches its own gather, and a serve without a draft model does not build the MTP modules.
+    """
+    emb, mtp = plan.get("embedding"), plan.get("mtp_plan")
+    return ({emb["owner"]: emb["format"]} if emb else {}) | (mtp["formats"] if mtp else {})
+
+
+def dispatched_modules(plan, modules):
+    """Remove the embedding and MTP sidecars from a mapping that has module names as keys."""
+    sidecars = sidecar_formats(plan)
+    return {name: value for name, value in modules.items() if name not in sidecars}
+
+
 def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
     """Bind producer module and role names to profile units in producer order."""
 
@@ -960,11 +979,7 @@ def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
     expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
     fixed = {m: fmt for m, fmt in topo["fixed_wire_manifest"].items()
              if fmt not in ("BF16", "PASSTHROUGH")} if topo is not None else {}
-    extra_fixed = {}
-    if emb := plan.get("embedding"):
-        extra_fixed[emb["owner"]] = emb["format"]
-    if mtp := plan.get("mtp_plan"):
-        extra_fixed.update(mtp["formats"])
+    extra_fixed = sidecar_formats(plan)
     by_roster = {tuple(members): m for m, members in (
         expected
         | {m: plan["fixed_members"][m] for m in fixed}
