@@ -53,6 +53,36 @@ REFUSED_ROUTED_FP8 = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "nat
 EMB, EMB_RT, MTP = "model.language_model.embed_tokens", "language_model.model.embed_tokens", "mtp.layers.0.self_attn.o_proj"
 SIDECAR_FORMATS = {EMB: STATIC_NVFP4, MTP: FP8 + "_R1024"}
 EMB_SHAPE, EMB_ENTRY = (96, 64), {"grid": "E2M1x2", "q256": 896}
+# #6184: the plan's serving image with a later Tessera installed, and the code that its cells name.
+QWEN4_UPGRADE = QWEN4_IMAGE.rpartition("@")[0] + "@sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d"
+QWEN4_UPGRADE_CODE = dict(tessera_commit="16ac8ab3fa37432ceb1ef8036ac04f2f72f33b55", serving_source_sha256="6" * 64)
+
+
+def upgraded_contract(*, census=True):
+    """Contract v86 with a copy of each Qwen4 cell on the upgraded image, and by default its construction census."""
+    doc = campaign_json(installed_runtime_snapshot().raw)
+    cells = doc["lane_eligibility"]["cells"]
+    for cell in deepcopy([cell for cell in cells if cell["runtime"]["image"] == QWEN4_IMAGE]):
+        cell["runtime"].update(QWEN4_UPGRADE_CODE, image=QWEN4_UPGRADE)
+        scope = dict(image=QWEN4_UPGRADE, execution_modes=cell["runtime"]["execution_modes"])
+        cell["id"] = cell["id"].rpartition("_runtime_")[0] + "_runtime_" + canonical_json_sha256(scope, where="cell")
+        cells.append(cell)
+    if census:
+        entry, = [row for row in doc["construction"]["architectures"] if row["architecture"] == QWEN4_ARCH]
+        entry["runtime"] = entry["runtime"] | dict(image=QWEN4_UPGRADE, image_id="b" * 64)
+    return doc
+
+
+def pin_contract(monkeypatch, raw, **split):
+    """Make ``raw`` the pinned contract. ``split`` gives the fields of a v3 pin whose serving commit is not its producer."""
+    from prismaquant import tessera_serving_runtime_pin as pins
+    from prismaquant.digests import bytes_sha256hex
+
+    pin = replace(pins.load_tessera_serving_runtime_pin(), contract_sha256=bytes_sha256hex(raw), **split)
+    for name in ("commit", "contract_sha256", "serving_source_sha256"):
+        monkeypatch.setattr(pins, f"TESSERA_SERVING_RUNTIME_PINNED_{name.upper()}", getattr(pin, name))
+    monkeypatch.setattr(pins, "load_tessera_serving_runtime_pin", lambda path=None: pin)
+    return pin
 
 
 @cache
@@ -343,6 +373,119 @@ def test_legacy_construction_census_requires_one_kernel_build(absent):
         cells[0]["runtime"]["kernel_build"] = "different-toolchain"
     with pytest.raises(ValueError, match="serving image differs from the construction census"):
         qualified_image(plan, LFM_IMAGE, contract=contract)
+
+
+@pytest.mark.parametrize(("change", "refusal"), [
+    ("none", None), ("vllm", "campaign plan"), ("torch", "campaign plan"), ("kernel_build", "campaign plan"),
+    ("no_code", "campaign plan"), ("no_plan_cells", "campaign plan"), ("other_image", "no qualified Tessera cell"),
+    ("old_census", "construction census"), ("old_census_no_plan_image", "construction census"),
+])
+def test_serving_image_upgrade_is_the_plan_runtime_with_other_tessera_code(change, refusal):
+    from prismaquant.pact_campaign_io import require_plan_serving_image, serving_cell_code
+
+    contract = upgraded_contract(census=not change.startswith("old_census"))
+    cells = contract["lane_eligibility"]["cells"]
+    new = [cell for cell in cells if cell["runtime"]["image"] == QWEN4_UPGRADE]
+    assert len(new) == 20 and len(cells) == 74
+    if change in ("vllm", "torch", "kernel_build"):  # one cell of the upgraded image was measured on another base
+        new[0]["runtime"][change] += ".post1"
+    elif change == "no_code":
+        for key in QWEN4_UPGRADE_CODE:
+            del new[-1]["runtime"][key]
+    elif change == "no_plan_cells":
+        cells[:] = [cell for cell in cells if cell["runtime"]["image"] != QWEN4_IMAGE]
+    plan = {"architectures": [QWEN4_ARCH], "environment": {"serving": {"image": QWEN4_IMAGE}}}
+    image = QWEN4_UPGRADE
+    if change == "other_image":
+        image = image[:-64] + "0" * 64
+    if change == "old_census_no_plan_image":  # two images have the build of the census, so the plan image is refused also
+        del plan["environment"]
+        image = QWEN4_IMAGE
+    if refusal:
+        with pytest.raises(ValueError, match=refusal):
+            require_plan_serving_image(plan, image, contract=contract)
+        return
+    admitted = require_plan_serving_image(plan, image, contract=contract)
+    assert [cell["id"] for cell in admitted] == [cell["id"] for cell in new]
+    assert serving_cell_code(admitted) == tuple(QWEN4_UPGRADE_CODE.values())
+    with pytest.raises(ValueError, match="construction census"):  # the census moved, so the plan image is not served again
+        require_plan_serving_image(plan, QWEN4_IMAGE, contract=contract)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_jobs_serve_an_audited_upgrade_of_the_plan_serving_image(tmp_path, monkeypatch, campaign_checkout, put, split):
+    from prismaquant import campaign_container_spec, tessera_serving_runtime_pin as pins
+    from prismaquant.pact_campaign_io import at_plan_serving_image, measured_environment
+    from prismaquant.tessera_producer_tree import write_source_manifest
+
+    raw, code = codec.encoded(upgraded_contract()), QWEN4_UPGRADE_CODE
+    producer = pins.load_tessera_serving_runtime_pin().producer_commit
+    pin = pin_contract(monkeypatch, raw, **(dict(schema=pins.TESSERA_SERVING_RUNTIME_PIN_SCHEMA_V3, commit=code["tessera_commit"],
+                                                 serving_source_sha256=code["serving_source_sha256"]) if split else {}))
+    assert (pin.producer_commit, pin.serving_commit != producer) == (producer, split)
+    installed = tmp_path / "installed.json"
+    installed.write_bytes(raw)
+    monkeypatch.setattr("prismaquant.tessera_runtime_contract.contract_path", lambda: installed)
+    model, fmt = tmp_path / "model", BF + "_R1024"
+    config = put("model/config.json", dict(architectures=[QWEN4_ARCH]))
+    topo = put("topo", {"blocks": [{"module": "q", "members": ["q"], "candidate_formats": [[fmt, fmt]]}]})
+    planned = {"capture": {"image": GLM_IMAGE, "packages": {"torch": "2.14.0+cu130"}},
+               "serving": {"image": QWEN4_IMAGE, "packages": {}}}
+    plan = put("plan", dict(model=str(model), topology_sha256=topo["sha256"], tensor_parallel=1, stacks={}, fixed_members={},
+                            shared_files={}, architectures=[QWEN4_ARCH], config_sha256=config["sha256"], environment=planned))
+    upgrade = {"serving": {"image": QWEN4_UPGRADE}}
+
+    def environment(lanes):
+        return {lane: planned[lane] | lanes.get(lane, {}) for lane in planned}
+
+    def run(stage, name, lanes):
+        arm = {"checkpoint": str(model)}
+        if stage == "stage2":
+            arm.update(placement={"layout": "uniform"}, assignment=put(f"assignment-{name}", {"q": fmt}))
+        out = tmp_path / f"jobs-{name}"
+        jobs(dict(stage=stage, plan_inputs=plan, topology=topo, environment=put(f"environment-{name}", environment(lanes)),
+                  measurement={}, work_dir=str(tmp_path / f"work-{name}"), experts_per_shard=1, arms={"arm": arm}),
+             tmp_path, out, out)
+        return out
+
+    # The pinned contract is the one that the producer tree packages. A pin of other contract bytes is refused.
+    with pytest.raises(ValueError, match="not the pinned Tessera contract"):
+        run("stage2", "old-tree", upgrade)
+    tree = campaign_container_spec.TESSERA_PINS_ROOT / producer
+    (tree / "src/tessera/serving/runtime_contract.json").write_bytes(raw)
+    write_source_manifest(tree, producer)
+    for stage in ("stage2", "stage4"):
+        out = run(stage, stage, upgrade)
+        row, = campaign_json((out / "jobs.json").read_bytes())
+        job = campaign_json((out / f"{stage}-arm.json").read_bytes())
+        assert campaign_json(row["argv"][4].encode())["container"]["image"] == job["image"] == QWEN4_UPGRADE
+        assert job["environment"] == environment(upgrade)
+    for stage, name, lanes, refusal in (
+            ("wire-shard", "wire", upgrade, "different campaign environment"),  # an earlier stage keeps the plan image
+            ("stage1", "stage1", upgrade, "different campaign environment"),
+            ("stage2", "capture-image", {"capture": {"image": QWEN4_UPGRADE}}, "different campaign environment"),
+            ("stage2", "capture-packages", upgrade | {"capture": {"packages": {"torch": "2.15.0"}}}, "different campaign environment"),
+            ("stage4", "serving-packages", {"serving": {"image": QWEN4_UPGRADE, "packages": {"vllm": "1"}}}, "different campaign environment"),
+            ("stage4", "other-runtime", {"serving": {"image": LFM_IMAGE}}, "serving image differs from the campaign plan")):
+        with pytest.raises(ValueError, match=refusal):
+            run(stage, name, lanes)
+    plan_doc, contract = read_pin(tmp_path, plan), campaign_json(raw)
+    spec = dict(image=QWEN4_UPGRADE, environment=environment(upgrade))
+    measured_environment(plan_doc, spec, "serving", launcher=False, upgrade=True, contract=contract)
+    assert at_plan_serving_image(plan_doc, spec["environment"]) == planned  # what the wires of an earlier stage record
+    with pytest.raises(ValueError, match="unbound serving environment"):  # wire-shard, wire-mtp and Stage 1
+        measured_environment(plan_doc, spec, "serving", launcher=False)
+    moved = dict(spec, environment=environment(upgrade | {"capture": {"image": QWEN4_UPGRADE}}))
+    with pytest.raises(ValueError, match="unbound capture environment"):
+        measured_environment(plan_doc, moved, "serving", launcher=False, upgrade=True, contract=contract)
+    assert at_plan_serving_image(plan_doc, moved["environment"]) != planned
+    # No stage compares the producer commit with the serving commit: the cells of the image name the serving code.
+    digest = QWEN4_UPGRADE.rpartition("@")[2]
+    assert require_campaign_runtime(code["tessera_commit"], pin.contract_sha256, code["serving_source_sha256"], digest,
+                                    image=QWEN4_UPGRADE, contract_raw=raw)[3] == QWEN4_UPGRADE
+    with pytest.raises(ValueError, match="serving code differs"):
+        require_campaign_runtime(producer, pin.contract_sha256, code["serving_source_sha256"], digest,
+                                 image=QWEN4_UPGRADE, contract_raw=raw)
 
 
 @pytest.mark.parametrize("architectures", [None, [], "Qwen3ForCausalLM", [" "], [False]])
@@ -869,6 +1012,7 @@ def test_standalone_head_binds_construction_image(tmp_path, put, model_type, arc
     ("stage2", "mode", "TESSERA_SERVE_MODE"), ("stage4", "missing image", "different serving image"),
     ("stage4", "dangling commit", "serving commit"),
     ("stage2", "legacy contract", "not the pinned Tessera"), ("stage4", "legacy commit", "serving commit"),
+    ("stage2", "upgrade", None), ("stage4", "upgrade", None), ("stage4", "upgrade capture", "unbound capture environment"),
 ])
 def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypatch, put, stage, change, refusal):
     import sys
@@ -881,8 +1025,12 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     from tools import pact_runtime_measure as measure
 
     original = contract_resource_path()
+    upgrade = change.startswith("upgrade")  # #6184: the plan pins one image, and the job serves its audited upgrade
+    code = QWEN4_UPGRADE_CODE if upgrade else QWEN4_CODE
     mounted = tmp_path / "mounted.json"
-    mounted.write_bytes(original.read_bytes() if change != "contract" else b"{}")
+    mounted.write_bytes(codec.encoded(upgraded_contract()) if upgrade else original.read_bytes() if change != "contract" else b"{}")
+    if upgrade:
+        pin_contract(monkeypatch, mounted.read_bytes())
     baked = tmp_path / "baked.json"
     baked.write_bytes(mounted.read_bytes() if change == "legacy commit" else codec.encoded({"contract_version": 80}))
     monkeypatch.setattr("prismaquant.tessera_contract_resource.contract_resource_path", lambda: baked)
@@ -896,14 +1044,14 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     if change == "dangling commit":
         marker.symlink_to(tmp_path / "absent")
     elif change not in ("commit fallback", "missing commit"):
-        marker.write_text(("0"*40 if change == "commit" else QWEN4_CODE["tessera_commit"]) + "\n")
+        marker.write_text(("0"*40 if change == "commit" else code["tessera_commit"]) + "\n")
     monkeypatch.setattr(source_identity, "serving_source_sha256",
-                        lambda: "0"*64 if change == "source" else QWEN4_CODE["serving_source_sha256"])
+                        lambda: "0"*64 if change == "source" else code["serving_source_sha256"])
     monkeypatch.setattr(measure, "require_spark_host", lambda: None)
     monkeypatch.setattr(os, "statvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
     monkeypatch.setenv("TESSERA_SERVE_MODE", "streamed" if change == "mode" else "resident")
     legacy = change.startswith("legacy")
-    image = GLM_IMAGE if legacy else QWEN4_IMAGE
+    image = GLM_IMAGE if legacy else QWEN4_UPGRADE if upgrade else QWEN4_IMAGE
     digest = image.split("@")[1]
     if change == "missing image":
         monkeypatch.delenv("PACT_IMAGE_DIGEST", raising=False)
@@ -928,11 +1076,15 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
                 model=str(original_model), config_sha256=config["sha256"], index_sha256=None)
     if change == "sidecars":
         plan.update(sidecar_plan(monkeypatch))
+    if upgrade:
+        plan["environment"] = {"capture": {"image": GLM_IMAGE}, "serving": {"image": QWEN4_IMAGE}}
     plan_pin = put("plan", plan)
     source = put("source", {"model.safetensors": shard["sha256"]})
     ids = write(tmp_path, "ids", save({"input_ids": torch.tensor([[1, 2], [3, 4]])}))
     spec = dict(plan_inputs=plan_pin, topology=topo, image=image, checkpoint=str(checkpoint), arm="test-arm",
                 source_files=source, fit_ids=ids, gate_ids=ids)
+    if upgrade:
+        spec["environment"] = {"capture": {"image": image if change == "upgrade capture" else GLM_IMAGE}, "serving": {"image": image}}
     if refusal:
         with pytest.raises(ValueError, match=refusal):
             measure.measure_arm(stage, spec, tmp_path, tmp_path/"out")
@@ -973,7 +1125,7 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     out = tmp_path / "out"
     out.mkdir()
-    identity = QWEN4_CODE | {"contract_sha256": file_sha256hex(mounted)}
+    identity = code | {"contract_sha256": file_sha256hex(mounted)}
     if stage == "stage4":
         scope = receipt_fixture(tmp_path)["scope"]
         scope["operators"] = {BF + "_R1024/q": op_row(BF, "q", ["q"], [1024])}
@@ -1003,12 +1155,16 @@ def test_measure_arm_uses_pinned_metadata_with_the_baked_code(tmp_path, monkeypa
                     placement={"layout": "uniform"}, reps=8, isolated_stream_prime_cycles=2000, seed=0,
                     phases={"prefill": {"windows": [0], "context_length": 2}})
         name = "census-rank-0.json"
+        if upgrade:  # an export that names no image was made for the plan image, and the upgrade does not serve it
+            with pytest.raises(ValueError, match="export-arm used a different serving image"):
+                measure.measure_arm(stage, spec, tmp_path, out)
+            spec["export_binding"] = put("upgraded-binding", read_pin(tmp_path, binding) | {"image": image})
     monkeypatch.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION", raising=False)
     measure.measure_arm(stage, spec, tmp_path, out)
     assert "VLLM_ALLOW_INSECURE_SERIALIZATION" not in os.environ
     census = campaign_json((out/name).read_bytes())
     runtime = census["runtime"]
-    assert {key: runtime[key] for key in identity} == identity
+    assert {key: runtime[key] for key in identity} == identity and runtime["image_digest"] == digest
     # The embedding and MTP sidecars have no block operator. The probe gets the censused embedding owner (#6077).
     assert opened["names"] == dict.fromkeys(assignment, "q") and opened["manifests"].keys() == assignment.keys()
     assert opened["embedding"] == (EMB_RT if change == "sidecars" else None)
@@ -1128,7 +1284,8 @@ def test_offload_split_source_and_arm_view(tmp_path, campaign_checkout):
                                     "singleton_sidecars", "singleton_sidecars_producer", "singleton_sidecars_fit1",
                                     "singleton_sidecars_unfitted",
                                     "stamped_missing", "stamped_source", "stamped_commit", "stamped_contract",
-                                    "foreign_plan_image", "explicit_plan_image", "matching_plan_image", "foreign_architecture",
+                                    "arm_image", "foreign_plan_image", "explicit_plan_image", "matching_plan_image",
+                                    "foreign_architecture",
                                     "absent_architecture", "mixed_architecture", "rank_valid-1", "rank_rows-1",
                                     "rank_columns-1", "rank_missing-1", "slices-1",
                                     "static-1", "static_b2-1", "static_census-1",
@@ -1364,7 +1521,7 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
     out = tmp_path/"result"
     if change == "rank":
         refs["trials"][0] = refs["trials"][1]
-    if change in ("arm", "coordinates") or case == "later_bad":
+    if change in ("arm", "arm_image", "coordinates") or case == "later_bad":
         other = deepcopy(refs)
         second = "z-second" if case == "later_bad" else "second"
         for r in range(2):
@@ -1374,8 +1531,10 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                 census["measurement"]["phases"]["decode"]["windows"] = [1]
             if case == "later_bad":
                 census["launch_records"]["decode"]["qkv"]["platform"] = "sm_90"
+            if change == "arm_image":  # #6184: one arm on the plan image and one arm on its upgrade
+                census["runtime"]["image_digest"] = QWEN4_UPGRADE.split("@")[1]
             ref = other["census"][r] = put(f"d{r}", census)
-            if change == "coordinates" or case == "later_bad":
+            if change in ("coordinates", "arm_image") or case == "later_bad":
                 trial = campaign_json((tmp_path/f"t{r}").read_bytes())
                 if case == "later_bad":
                     for row in trial["rows"]:
@@ -1384,7 +1543,8 @@ def test_two_rank_campaign_receipt_uses_measured_backings_and_pairs(tmp_path, ch
                             row[side]["whole"] += 8
                 other["trials"][r] = put(f"u{r}", trial | dict(census_sha256=ref["sha256"], measurement=census["measurement"]))
         spec["arms"][second] = other
-    refusal = {"rank":"trial census", "arm":"trial census", "overlap":"overlap", "coordinates":"coordinates",
+    refusal = {"rank":"trial census", "arm":"trial census", "arm_image":"different arm runtime",
+               "overlap":"overlap", "coordinates":"coordinates",
                "wire":"rank wire", "span_overlap":"source token spans overlap", "span_missing":"missing source token spans",
                "foreign_capture":"capture.*topology",
                "foreign_plan_image":"image differs from the campaign plan",
@@ -3305,6 +3465,7 @@ def test_restricted_entry_points_require_spark_even_with_private_uts(tmp_path, m
     (False, False, "body"), (True, False, "body"), (False, True, "body"), (False, False, "head"),
     (False, True, "dense"), (False, True, "routed_moe"), (False, True, "static_head"),
     (False, False, "pinned_plan"), (False, False, "unpinned_plan"), (False, False, "absent_architecture"),
+    (False, False, "price_image"),
     (False, False, "mixed_architecture"), (False, False, "partial_architecture"),
     (False, True, "streamed_scope"), (False, True, "different_tp"),
     (False, True, "dense_structure"), (False, True, "routed_structure"), (False, True, "rung_structure"),
@@ -3475,6 +3636,7 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                 frontier_summary=put("solved", dict(inputs={"schedule":schedule})), mode="best-kl")
     output = tmp_path / "selection"
     refusal = {"pinned_plan": "serving image differs from the campaign plan",
+               "price_image": "serving image differs from prices",
                "absent_architecture": "requires a non-empty architectures list",
                "unpinned_plan": "serving image differs from the construction census",
                "mixed_architecture": "serving image differs from the construction census",
@@ -3484,7 +3646,8 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                "mislabeled_rung": "workload candidate differs"}.get(scenario)
     if refusal or stale or wrong_structure:
         refusal = refusal or ("workload structure differs" if wrong_structure else "unqualified workload launch")
-        gold_spec = dict(kind="uniform", image=image, prices=prices, gate_ids=gate, receipt=receipt_ref,
+        gold_spec = dict(kind="uniform", image=QWEN4_UPGRADE if scenario == "price_image" else image, prices=prices,
+                         gate_ids=gate, receipt=receipt_ref,
                          source_files=put("source_files", {"model.safetensors": scope["checkpoint_sha256"]}),
                          teacher_logits=put("teacher_logits", dict(scope_digest=digest, gate_ids_sha256=gate["sha256"],
                              model_sha256=scope["checkpoint_sha256"], windows=[{}, {}])))
@@ -3494,6 +3657,8 @@ def test_campaign_uniform_control_binds_its_measured_population(tmp_path, monkey
                        {"q": info | {"source_roles": info["roles"], "format": assignment["q"], "contract": activation}},
                        assignment, runtime, None, None, [{"q": operator}], manifest, ComminglingScope.parse(scope),
                        {}, contract_raw=snapshot.raw)
+        if scenario == "price_image":  # select reads its image from the prices, so only Stage 4 can name another one
+            return
         bound = put("stale-control", control | {"workload_dispatch_sha256": codec.sha256(dispatch)})
         with pytest.raises(ValueError, match=refusal):
             selection.select(spec | {"arms": [bound]}, tmp_path, output)
@@ -5238,7 +5403,31 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     assert campaign_json((tmp_path / "jobs-cuda" / "export-arm-sample.json").read_bytes())["device"] == "cuda"
     for directory in (stage1, tmp_path / "scales", tmp_path / "joined"):
         assert mounts[str(directory)] == (str(directory), True)
+    # #6184: the Tessera that wrote the cached units is a declared, provisioned tree beside the pinned producer.
+    from prismaquant import campaign_container_spec as container_spec
+    from prismaquant.tessera_producer_tree import write_source_manifest
+    from prismaquant.tessera_serving_runtime_pin import load_tessera_serving_runtime_pin
+    old = "1" * 40
+    write(container_spec.TESSERA_PINS_ROOT / old / "src/tessera", "__init__.py", b"")
+    cached = cuda | {"cached_producer_commit": old}
+    with pytest.raises(ValueError, match="differs from its provisioned manifest"):
+        jobs(cached, inputs, tmp_path / "jobs-unsealed", tmp_path / "jobs-unsealed")
+    write_source_manifest(container_spec.TESSERA_PINS_ROOT / old, old)
+    jobs(cached, inputs, tmp_path / "jobs-cached", tmp_path / "jobs-cached")
+    assert campaign_json((tmp_path / "jobs-cached" / "export-arm-sample.json").read_bytes())["cached_producer_commit"] == old
+    row, = campaign_json((tmp_path / "jobs-cached" / "jobs.json").read_bytes())
+    launch = campaign_json(row["argv"][4].encode())
+    cached_mount = dict(source=str(container_spec.TESSERA_PINS_ROOT / old / "src"), target="/tessera-cached-producer", readonly=True)
+    assert launch["tessera_cached_producer"] == old and launch["container"]["mounts"].count(cached_mount) == 1
+    unmounted = launch | {"container": launch["container"] | {"mounts": [m for m in launch["container"]["mounts"] if m != cached_mount]}}
+    undeclared = {key: value for key, value in launch.items() if key != "tessera_cached_producer"}
+    for forged, reason in ((unmounted, "missing read-only cached Tessera producer mount"), (undeclared, "overlaps the Tessera source")):
+        with pytest.raises(RuntimeError, match=reason):
+            container_spec.validate_pact_mounts(forged, "export-arm", forged["container"]["mounts"], campaign_checkout[0])
     for refused, reason in ((cuda | dict(arms={"sample": {"device": "cpu"}}), "overrides campaign identity"),
+                            (cuda | dict(arms={"sample": {"cached_producer_commit": old}}), "overrides campaign identity"),
+                            (cuda | {"cached_producer_commit": load_tessera_serving_runtime_pin().producer_commit}, "other than the pinned producer"),
+                            (cached | {"stage": "stage4"}, "only supported for export-arm"),
                             (request | dict(arms={"sample": {"device": "cuda"}}), "overrides campaign identity"),
                             (request | dict(measurement=request["measurement"] | {"device": "rocm"}), "cpu or cuda")):
         with pytest.raises(ValueError, match=reason):
@@ -5304,16 +5493,40 @@ def test_ple_export_arm_uses_mounted_source_config(tmp_path, monkeypatch, campai
     else:
         import tessera
         exporter, run = [], subprocess.run
+        monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: exporter.append((cmd, kw["env"])) or 1 / 0)
+        with pytest.raises(ValueError, match="needs the checked tree of its cached producer"):
+            export_arm(spec | {"cached_producer_commit": old}, inputs, out)
+        with pytest.raises(ZeroDivisionError):  # the exporter gets the package of the old tree and the seal of the units
+            export_arm(spec | {"cached_producer_commit": old}, inputs, out, cached_producer=tmp_path / "old-tree")
+        (cmd, _), = exporter
+        seal, = {row["identity"]["encoder_source_sha256"] for units in catalog["catalog"].values()
+                 for record in units.values() for row in wire_roles(record)}
+        at = cmd.index("--cached-producer-package")
+        assert cmd[at:at + 4] == [cmd[at], str(tmp_path / "old-tree/tessera"), "--cached-producer-source-sha256", seal]
+        exporter.clear()
         monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: exporter.append((cmd, kw["env"])) or run(cmd, **kw))
         export_arm(spec, inputs, out)
         (cmd, env), = exporter
+        assert "--cached-producer-package" not in cmd
         assert cmd[:4] == [sys.executable, "-B", "-m", "tessera.export_serving"] and env["PYTHONDONTWRITEBYTECODE"] == "1"
         assert cmd[cmd.index("--device") + 1] == "cpu"
         assert env["PYTHONPATH"].split(os.pathsep) == [str(Path(m.__file__).resolve().parents[1])
                                                        for m in (sys.modules["prismaquant"], tessera)]
         binding = campaign_json((out / "export_binding.json").read_bytes())
+        assert binding["image"] == QWEN4_IMAGE  # Stage 2 and Stage 4 serve this export on this image only (#6184)
         assert binding["manifest_sha256"] == file_sha256hex(out / "checkpoint" / "tessera_serving_manifest.json")
         assert binding["config_sha256"] == file_sha256hex(out / "checkpoint" / "config.json")
+
+
+def test_cached_producer_flags_need_one_source_seal(tmp_path):
+    from prismaquant.pact_campaign_offload import cached_producer_flags
+
+    units = {name: {"identity": {"encoder_source_sha256": seal * 64}} for name, seal in (("q", "a"), ("k", "a"))}
+    assert cached_producer_flags(units, tmp_path) == (
+        "--cached-producer-package", str(tmp_path / "tessera"), "--cached-producer-source-sha256", "a" * 64)
+    units["k"]["identity"]["encoder_source_sha256"] = "b" * 64  # a unit that a different Tessera wrote
+    with pytest.raises(ValueError, match="more than one producer source seal"):
+        cached_producer_flags(units, tmp_path)
 
 
 @pytest.fixture

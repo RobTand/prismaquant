@@ -6,13 +6,13 @@ from pathlib import Path
 import re
 
 from .campaign_container_spec import PACT_CAPTURE_STAGES, PACT_MODULE, PACT_PRODUCER_STAGES, PACT_PROTECTED_TARGETS, PACT_SERVING_STAGES
-from .campaign_container_spec import mount_paths_overlap, pact_built_extensions_mount, pact_container_environment, pact_tessera_mount
+from .campaign_container_spec import mount_paths_overlap, pact_built_extensions_mount, pact_cached_producer_mount, pact_container_environment, pact_tessera_mount
 from .campaign_container_spec import require_unwritable_rust_engines, validate_container, validate_pact_mounts
 from .digests import DIRECT_ASCII_STRICT as codec
 from .io_engine import DigestVerifyPool
 from .rust_engines import fleet_root
 from .pact_campaign_plan import candidate_format, output_head_tensor, producer_blocks
-from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, lane_bound, placement_feasible, placement_layout, qualified_image, wire_roles
+from .pact_campaign_io import SPARK_HOST_FILE, SPARK_PLACEMENT, X86_PLACEMENT, lane_bound, placement_feasible, placement_layout, require_plan_serving_image, wire_roles
 from .pact_campaign_io import campaign_json, campaign_label, pin, pinned_campaign_contract, read_pin, require, require_body_view, serving_cell_code, shard_suffix, write
 
 
@@ -273,14 +273,15 @@ def jobs(spec, base, output, published):
     if environment is not None:
         pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
         for lane in (("capture",) if capture_only else ("capture", "serving")):
-            require(lane_bound(plan, pins, lane), "different campaign environment")
+            # Only export-arm, Stage 2 and Stage 4 can serve an audited upgrade of the plan image (#6184).
+            require(lane_bound(plan, pins, lane, upgrade=serving or stage == "export-arm"), "different campaign environment")
             if lane == "capture":
                 require(pins[lane].get("built_extensions") is None,
                         "built_extensions is only supported for serving stages (stage2, stage4)")
             require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[lane]["image"] or ""),
                     f"missing {lane} image digest")
         if not (capture_only or serving):
-            qualified_image(plan, pins["serving"]["image"])
+            require_plan_serving_image(plan, pins["serving"]["image"])
         image = pins["capture" if capture else "serving"]["image"]
         require(spec.get("image", image) == image, "job override differs from campaign image")
     else:
@@ -288,6 +289,8 @@ def jobs(spec, base, output, published):
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
     tessera_mount = None
     built_mount = None
+    cached_producer = spec.get("cached_producer_commit")
+    require(cached_producer is None or stage == "export-arm", "cached_producer_commit is only supported for export-arm")
     built_extensions = spec.get("built_extensions")
     env_built = pins["serving"].get("built_extensions") if environment is not None and serving else None
     if built_extensions is not None and env_built is not None:
@@ -301,9 +304,11 @@ def jobs(spec, base, output, published):
         tessera_pin = load_tessera_serving_runtime_pin()
         require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
         tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
+    # The Tessera that wrote the cached units verifies them, and the pinned Tessera exports them (#6184).
+    cached_mount = None if cached_producer is None else pact_cached_producer_mount(cached_producer, tessera_pin.producer_commit)
     if serving:
         contract = pinned_campaign_contract(Path(tessera_mount["source"]).read_bytes())
-        cells = qualified_image(plan, image, contract=contract)
+        cells = require_plan_serving_image(plan, image, contract=contract)
         cell_commit, cell_source = serving_cell_code(cells)
         if built_extensions is not None:
             required_names = frozenset(
@@ -335,12 +340,14 @@ def jobs(spec, base, output, published):
         common["environment"] = pins
     if built_extensions is not None:
         common["built_extensions"] = built_extensions
+    if cached_producer is not None:
+        common["cached_producer_commit"] = cached_producer
     rows = []
     require(common.get("device", "cpu") in ("cpu", "cuda"), "device must be cpu or cuda")
     if stage == "export-arm" and common.get("device", "cpu") == "cpu":
         # A host process: tools.pact_host_stage checks the producer tree before anything imports Tessera.
         for name, arm in spec["arms"].items():
-            require(not arm.keys() & {"image", "environment", "plan_inputs", "topology", "device"}, "arm overrides campaign identity")
+            require(not arm.keys() & {"image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
             fields = common | dict(arm=name, **arm)
             if plan["shared_files"]:
                 require_body_view(fields, base)
@@ -368,7 +375,7 @@ def jobs(spec, base, output, published):
         return catalogs[ref["sha256"]]
 
     def add(name, inputs, ranks):
-        require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology", "device"}, "arm overrides campaign identity")
+        require(not inputs.keys() & {"image", "environment", "plan_inputs", "topology", "device", "cached_producer_commit"}, "arm overrides campaign identity")
         directories = {published.resolve()}
         fields = common | inputs
         wires = set()
@@ -445,12 +452,9 @@ def jobs(spec, base, output, published):
                     "writable campaign directory overlaps an input or checkout")
             path.mkdir(parents=True, exist_ok=True)
             mount(path, path, readonly=False)
-        if tessera_mount:
-            require(tessera_mount["target"] not in mounts, "campaign data overlaps the Tessera mount")
-            mounts[tessera_mount["target"]] = tessera_mount
-        if built_mount:
-            require(built_mount["target"] not in mounts, "campaign data overlaps the Tessera built extension bank")
-            mounts[built_mount["target"]] = built_mount
+        for checked in filter(None, (tessera_mount, built_mount, cached_mount)):
+            require(checked["target"] not in mounts, "campaign data overlaps a Tessera mount")
+            mounts[checked["target"]] = checked
         launch = dict(
             pact_stage=stage,
             container=dict(image=image, mounts=list(mounts.values())),
@@ -458,6 +462,8 @@ def jobs(spec, base, output, published):
             env=pact_container_environment(stage, image, tiers and codec.text(tiers),
                                            built_extensions=built_mount is not None),
         )
+        if cached_mount:
+            launch["tessera_cached_producer"] = cached_producer
         if built_mount:
             launch["tessera_built"] = dict(
                 path=built_mount["source"],

@@ -423,16 +423,23 @@ def verify_served_native_extensions(loaded_by_rank, binaries, runtime, scope, *,
     require_contract_native_extensions(binaries, contract)
 
 
-def lane_bound(plan, pins, lane):
-    """Whether a job's pins for one lane are the plan's: the image, the packages and the built extensions."""
+def lane_bound(plan, pins, lane, *, upgrade=False, contract=None):
+    """Whether a job's pins for one lane are the plan's: the image, the packages and the built extensions.
+
+    Only the serving image of an ``upgrade`` stage can differ, and ``require_plan_serving_image`` then audits it.
+    """
     expected, actual = plan["environment"][lane], pins[lane]
-    return (expected.get("image") in (None, actual["image"])
-            and expected.get("packages", {}) == actual.get("packages", {})
-            and (expected.get("built_extensions") is None or expected["built_extensions"] == actual.get("built_extensions")))
+    return (expected.get("packages", {}) == actual.get("packages", {})
+            and (expected.get("built_extensions") is None or expected["built_extensions"] == actual.get("built_extensions"))
+            and (expected.get("image") in (None, actual["image"]) or upgrade and lane == "serving"
+                 and bool(require_plan_serving_image(plan, actual["image"], contract=contract))))
 
 
-def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True):
-    """Bind the job's image pins to the plan; a launcher image must also be the running one."""
+def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True, upgrade=False, contract=None):
+    """Bind the job's image pins to the plan; a launcher image must also be the running one.
+
+    ``upgrade`` is for export-arm, Stage 2 and Stage 4, with the pinned ``contract`` that audits the image.
+    """
     import os
     from importlib.metadata import version
 
@@ -440,8 +447,8 @@ def measured_environment(plan, spec, lane, *, capture_only=False, launcher=True)
         return
     pins = spec["environment"]
     for key in (("capture",) if capture_only else plan["environment"]):
-        require(lane_bound(plan, pins, key) and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or ""),
-                f"unbound {key} environment")
+        require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[key]["image"] or "")
+                and lane_bound(plan, pins, key, upgrade=upgrade, contract=contract), f"unbound {key} environment")
     active = pins[lane]
     require(spec["image"] == active["image"]
             and (not launcher or spec["image"].endswith("@" + os.environ.get("PACT_IMAGE_DIGEST", ""))),
@@ -535,10 +542,19 @@ def require_campaign_runtime(commit, digest, source, image_digest, *, image=None
     return table, cells, contract, image
 
 
+def plan_serving_image(plan):
+    return ((plan.get("environment") or {}).get("serving") or {}).get("image")
+
+
+def at_plan_serving_image(plan, environment):
+    """A job's environment pins with the serving image that the plan names. The artifacts of earlier stages record it."""
+    pinned = plan_serving_image(plan)
+    return environment | {"serving": environment["serving"] | {"image": pinned}} if pinned and environment else environment
+
+
 def require_plan_serving_image(plan, image, *, contract=None):
-    pinned = ((plan.get("environment") or {}).get("serving") or {}).get("image")
-    require(pinned in (None, image), "serving image differs from the campaign plan")
-    qualified_image(plan, image, contract=contract)
+    """The qualified cells of a serving image that is the plan's, or the plan's runtime with other Tessera code."""
+    return qualified_image(plan, image, contract=contract, pinned=plan_serving_image(plan))
 
 
 def wire_roles(record):

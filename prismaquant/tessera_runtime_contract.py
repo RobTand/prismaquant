@@ -3233,8 +3233,12 @@ def evidence_admitted_cells(contract, *, table=None):
     return [cell for cell in contract.get("lane_eligibility", {}).get("cells", []) if cell["id"] in admitted]
 
 
-def qualified_image(plan, image, *, contract=None):
-    """Bind an unambiguous model architecture to qualified cells on the requested image."""
+def qualified_image(plan, image, *, contract=None, pinned=None):
+    """Bind an unambiguous model architecture to qualified cells on the requested image.
+
+    ``pinned`` is the serving image of the campaign plan. A different ``image`` must be that runtime with other
+    Tessera code: the cells of the two images have one vLLM, torch and kernel build, and name their code (#6184).
+    """
     architectures = plan.get("architectures")
     if not (isinstance(architectures, list) and architectures
             and all(isinstance(name, str) and name.strip() for name in architectures)):
@@ -3259,6 +3263,13 @@ def qualified_image(plan, image, *, contract=None):
     cells = [cell for cell in admitted if cell["runtime"]["image"] == image]
     if not cells:
         raise ValueError("serving image has no qualified Tessera cell")
+    if pinned not in (None, image):
+        bases = [{tuple(cell["runtime"].get(key) for key in ("vllm", "torch", "kernel_build"))
+                  for cell in admitted if cell["runtime"]["image"] == name} for name in (pinned, image)]
+        if not (len(bases[0]) == 1 and bases[0] == bases[1]
+                and all(isinstance(value, str) and value.strip() for base in bases[0] for value in base)
+                and all(cell["runtime"].get(key) for cell in cells for key in ("tessera_commit", "serving_source_sha256"))):
+            raise ValueError("serving image differs from the campaign plan")
     source = census["runtime"]
     image_id = source.get("image_id")
     if source["image"] == image or (image_id and image.endswith("@" + image_id)):

@@ -356,7 +356,17 @@ def _write_hessian_collection(directory: Path, references: list[tuple[Path, str]
     return dest
 
 
-def export_arm(spec, base, output):
+def cached_producer_flags(units, tree):
+    """Exporter flags for cached units that an earlier Tessera wrote (#6184).
+
+    Tessera hashes the package of that Tessera again, and refuses one that is not the one source seal of the units.
+    """
+    seals = {unit["identity"]["encoder_source_sha256"] for unit in units.values()}
+    require(len(seals) == 1, "cached units have more than one producer source seal")
+    return "--cached-producer-package", str(tree / "tessera"), "--cached-producer-source-sha256", seals.pop()
+
+
+def export_arm(spec, base, output, *, cached_producer=None):
     """Adopt the exact scored wires in a normal Tessera checkpoint export.
 
     In a container the body is a read-only mount. On a host it is the
@@ -374,13 +384,13 @@ def export_arm(spec, base, output):
     import tessera
     from .pact_campaign_io import container_stage, require_body_view, wire_roles
     from .tessera_reuse_authority import AUTHORITY_PATH
-    from .pact_campaign_io import measured_environment, require_spark_host
-    from .pact_campaign_io import qualified_image
+    from .pact_campaign_io import at_plan_serving_image, measured_environment, require_plan_serving_image, require_spark_host
     from .pact_campaign_plan import output_head_tensor
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_pinned_tessera_runtime
 
     device = spec.get("device", "cpu")
     require(device in ("cpu", "cuda"), "device must be cpu or cuda")
+    require((cached_producer is None) == ("cached_producer_commit" not in spec), "export-arm needs the checked tree of its cached producer")
     if device == "cuda":
         require_spark_host()  # Only a Spark export holds a GPU.
     plan = read_pin(base,spec["plan_inputs"])
@@ -388,12 +398,12 @@ def export_arm(spec, base, output):
     # A container always names its launcher image, even for a plan with no environment pins.
     digest = os.environ.get("PACT_IMAGE_DIGEST")
     require(not container or digest and spec["image"].endswith("@" + digest), "launcher image differs from campaign")
-    measured_environment(plan, spec, "serving", launcher=container)
+    measured_environment(plan, spec, "serving", launcher=container, upgrade=True)
     runtime_pin = load_tessera_serving_runtime_pin()
     require_pinned_tessera_runtime(runtime_pin)
     head = output_head_tensor(plan)
     if head or plan.get("environment"):
-        qualified_image(plan, spec["image"])
+        require_plan_serving_image(plan, spec["image"])
     head_image = spec["image"] if head else None
     table = read_pin(base,spec["catalog"])
     require(table["plan_inputs"]["sha256"] == spec["plan_inputs"]["sha256"], "different shared wire catalog")
@@ -418,7 +428,8 @@ def export_arm(spec, base, output):
             actual_sha = mtp_inputs[key].get("sha256") if isinstance(mtp_inputs.get(key), dict) else None
             require(bool(expected_sha) and expected_sha == actual_sha,
                     f"MTP wires and export-arm differ on {key}")
-        require(spec.get("environment") == mtp_inputs.get("environment"),
+        # The MTP wires name the plan's serving image, also when this export-arm serves its audited upgrade (#6184).
+        require(mtp_inputs.get("environment") in (spec.get("environment"), at_plan_serving_image(plan, spec.get("environment"))),
                 "MTP wires and export-arm differ on environment")
         mtp_hessian = pin(base, spec["mtp_hessian_reference"])
         require(file_sha256hex(mtp_hessian.path) == mtp_hessian.sha256, "MTP fit Hessian reference differs from pin")
@@ -487,6 +498,8 @@ def export_arm(spec, base, output):
         if head_image:
             cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image,
                         "--fit-tp-size", str(plan["tensor_parallel"])))
+        if cached_producer is not None:
+            cmd.extend(cached_producer_flags(units, cached_producer))
         if ref := table["input_scales"]:
             scales = pin(base,ref)
             require(file_sha256hex(scales.path) == scales.sha256,"export input scales differ")
@@ -517,7 +530,7 @@ def export_arm(spec, base, output):
         modules, _ = deployed(plan, topology, manifest, config=config, files=exported["files"])
         rank_frames = read_rank_frame_receipt(plan, modules, checkpoint, spec)
     write(output, "export_binding.json", codec.encoded(dict(plan_inputs_sha256=spec["plan_inputs"]["sha256"],
-          source_files_sha256=table["source_files"]["sha256"], rank_frames=rank_frames, index_sha256=index_sha, body_index_sha256=exported["auxiliary_sha256"].get(INDEX),
+          source_files_sha256=table["source_files"]["sha256"], image=spec.get("image"), rank_frames=rank_frames, index_sha256=index_sha, body_index_sha256=exported["auxiliary_sha256"].get(INDEX),
           manifest_sha256=file_sha256hex(checkpoint/"tessera_serving_manifest.json"),
           **{k:exported[k] for k in ("config_sha256", "files", "tensors")})))
     write(output,"source_digest_receipt.json",codec.encoded(source_cache.receipt()))

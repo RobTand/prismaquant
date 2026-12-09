@@ -322,6 +322,18 @@ def _require_pinned_producer(stage):
             f"{stage} imported Tessera from outside its provisioned producer tree")
 
 
+def _cached_producer_tree(spec):
+    """The tree of the Tessera that wrote the cached units: the launcher's mount in a container, the checked tree on a host."""
+    from .campaign_container_spec import TESSERA_CACHED_PRODUCER_TARGET, pinned_cached_producer_mount
+    from .pact_campaign_io import container_stage
+
+    if "cached_producer_commit" not in spec:
+        return None
+    if container_stage():
+        return TESSERA_CACHED_PRODUCER_TARGET
+    return Path(pinned_cached_producer_mount(Path(__file__).resolve().parents[1], spec["cached_producer_commit"])["source"])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("wire-shard", "wire-mtp", "capture-routes", "capture-hessians",
@@ -402,7 +414,7 @@ def main(argv=None):
                 if not container_stage():
                     _require_pinned_producer(args.stage)
                 _stage_attr("export_plan")(spec, base, staged)
-                export_arm(spec, base, staged)
+                export_arm(spec, base, staged, cached_producer=_cached_producer_tree(spec))
             elif args.stage == "export-plan":
                 _stage_attr("export_plan")(spec, base, staged)
             elif args.stage == "body-source":
