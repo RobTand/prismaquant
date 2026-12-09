@@ -32,6 +32,9 @@ PQ #3720 re-takes the snapshot at e89757b9/v69. Whole TP1 routed E2M1 R896 now a
 PQ #5602 re-takes the snapshot in Flux at ea05d50e/v75 (v70-v75: IMG-N E4M3 class launches, E2M1 allowable_rungs/run_tables, v3 activation quantizers, shared fused activation_contract).
 At 130ae767 the snapshot differs only in the recorded commit.
 PQ #5774 records 11 native extensions and 20 Qwen4 cells on the v81 image.
+At d4cc54645/v86, native_libraries adds tessera-wire-rs.so (v84), routed fused
+window extensions move to refused/class-launch decoders (v85), and construction
+adds Qwen4ExpMTP (v86); all 54 cells and serving admission gates are unchanged.
 The snapshot queries each Qwen4 cell with its declared activation contract.
 This is an admission snapshot, never compiled/model/performance qualification.
 

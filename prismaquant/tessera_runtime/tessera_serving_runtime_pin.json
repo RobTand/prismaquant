@@ -1,10 +1,10 @@
 {
   "schema": "prismaquant.tessera_serving_runtime_pin.v2",
   "repository": "https://github.com/RobTand/tessera.git",
-  "commit": "4313b26ba64b188c0c4d5dd30287507788f64b48",
+  "commit": "d4cc54645c7adee5cc89dcb1de49df25101d293f",
   "version": "0.1.0",
   "version_is_release": false,
-  "contract_sha256": "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06",
+  "contract_sha256": "04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c",
   "runtime_contract_schema": "tessera.runtime-contract.v1",
   "plugin_entry_point": "tessera = tessera.serving:register",
   "serving_residency_env": "TESSERA_SERVE_MODE",
@@ -30,12 +30,12 @@
       "match": "basename_fnmatch",
       "when_unavailable": {
         "resident": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact"
+          "status": "refused",
+          "decoder": null
         },
         "streamed": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact"
+          "status": "refused",
+          "decoder": null
         }
       }
     },
@@ -45,12 +45,12 @@
       "match": "basename_fnmatch",
       "when_unavailable": {
         "resident": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact"
+          "status": "refused",
+          "decoder": null
         },
         "streamed": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact"
+          "status": "refused",
+          "decoder": null
         }
       }
     },
@@ -60,12 +60,12 @@
       "match": "basename_fnmatch",
       "when_unavailable": {
         "resident": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact_bf16"
+          "status": "refused",
+          "decoder": null
         },
         "streamed": {
-          "status": "substituted",
-          "decoder": "native_window_moe_compact_bf16"
+          "status": "refused",
+          "decoder": null
         }
       }
     },
@@ -190,6 +190,17 @@
       "module_name_prefix": "tessera_multi_term_nvfp4",
       "filename_glob": "tessera_multi_term_nvfp4*.so",
       "match": "basename_fnmatch"
+    }
+  ],
+  "serving_native_libraries": [
+    {
+      "name": "tessera-wire-rs.so",
+      "filename_glob": "memfd:tessera-wire-rs.so*",
+      "match": "basename_fnmatch",
+      "when_unavailable": {
+        "status": "substituted",
+        "decoder": "python_reference"
+      }
     }
   ]
 }

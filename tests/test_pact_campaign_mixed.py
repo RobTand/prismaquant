@@ -83,7 +83,7 @@ def codec_json(path):
 
 @pytest.mark.parametrize("family,contract,rates,error", [
     (FP4, NVFP4_T2, (512, 512, 768, 512, 512, 768), None),
-    (FP4, NVFP4_T2, (512, 512, 768, 768, 768, 768), "experts disagree"),
+    (FP4, NVFP4_T2, (512, 512, 768, 768, 768, 768), None),
     (FP4, NVFP4_T2, (512, 768, 768, 512, 768, 768), "gate"),
     (BF, None, (512, 768, 768, 512, 768, 768), "gate"),
     (BF, None, (2048, 2048, 2304, 2048, 2048, 2304), "routed rung"),
@@ -286,7 +286,8 @@ def test_qwen4_campaign_prices_two_anchor_arms_and_replays(tmp_path, monkeypatch
         return dict(modules=result, totals=dict(on_disk_bytes=sum(v["container_bytes"] for v in result.values())))
 
     def head_bytes(q):
-        return 512*256*(q//256)//8 + 32768 + 2*256*4 + 16 + 256*8
+        # CUDA LANE_FUSED BF16 (value): words + module/role wscales + init + has_init + runs + bdesc + table16.
+        return 512*256*(q//256)//8 + 2*256*4 + 256*4 + 4 + 32 + 48*(256//32) + 32768
 
     arms = {}
     for end, arm in ((0, "lo"), (-1, "hi")):
@@ -977,8 +978,11 @@ def test_e2m1_multiclass_routed_pricing_compose_and_rdna_refusal(tmp_path, monke
 
     roles = tuple(f"m.{e}.{p}" for e in range(4) for p in ("gate_proj", "up_proj", "down_proj"))
     rungs = (512, 512, 512, 768, 768, 768, 1024, 1024, 1024, 512, 512, 1024)
-    # 0. On pre-T#2736 pinned Tessera (4313b26), multi-class E2M1 fails closed cleanly without masking refusals.
-    if not e2m1_multiclass_supported():
+    # 0. Pinned v86 Tessera (d4cc54645, T#2736) supports multi-class CUDA E2M1 live; disabling capability fails closed.
+    assert e2m1_multiclass_supported()
+    with monkeypatch.context() as mp:
+        mp.setattr("prismaquant.activation_operators._tessera_e2m1_multiclass_capable", lambda: False)
+        assert not e2m1_multiclass_supported()
         with pytest.raises(ValueError, match="experts disagree"):
             routed_profiles(FP4, roles, 256, rungs)
         with pytest.raises(ValueError, match="one expert class"):
@@ -987,8 +991,7 @@ def test_e2m1_multiclass_routed_pricing_compose_and_rdna_refusal(tmp_path, monke
             validate_role_formats({"a": f"{FP4}_R512@{NVFP4_T2}", "b": f"{FP4}_R1024@{NVFP4_T2}"},
                                   matrix=[(512, 512, 512), (1024, 1024, 512)])
 
-    # 1. With T#2736 capability, routed_profiles & validate_role_formats admit CUDA E2M1 multi-class while refusing gate/up splits.
-    _enable_t2736_multiclass(monkeypatch)
+    # 1. With live T#2736 capability, routed_profiles & validate_role_formats admit CUDA E2M1 multi-class while refusing gate/up splits.
     assert e2m1_multiclass_supported()
     assert routed_profiles(FP4, roles, 256, rungs) == ((512, 512), (768, 768), (1024, 1024), (512, 1024))
     validate_role_formats({"a": f"{FP4}_R512@{NVFP4_T2}", "b": f"{FP4}_R1024@{NVFP4_T2}"},
