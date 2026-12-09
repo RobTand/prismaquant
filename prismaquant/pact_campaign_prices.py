@@ -12,9 +12,12 @@ from .pact_campaign_io import (
 )
 from .pact_campaign_mixed import campaign_mixed_specs, check_anchor_roles, wire_cells, modeled_frame, modeled_roles_digest, frame_key, require_producer_catalog
 from .pact_platform_tiers import allowed_formats_for_tier
-from .pact_checkpoint_files import frame_identity, frame_price_identity
+from .pact_checkpoint_files import frame_identity, frame_price_identity, sidecar_frame_identity
 from .pact_v2_block import BlockOption
-from .pact_campaign_plan import assignment_tag, deployed, format_entry, is_output_head, local_geometry, require_launch_geometry
+from .pact_campaign_plan import (
+    _embedding_resident_bytes, assignment_tag, deployed, format_entry, is_output_head, local_geometry,
+    require_launch_geometry, sidecar_formats,
+)
 from .pact_v2_schedule_builder import BlockTopology, EdgeTopology, ModelTopology, build_physical_schedule
 
 
@@ -28,6 +31,13 @@ def priced_frame_identities(priced, modules):
                     f"served modeled frame differs at {name}")
         identities[name] = frame_price_identity(frame)
     return identities
+
+
+def require_sidecar_frames(priced, sidecars, digests):
+    """Refuse a served sidecar frame whose roles, container bytes or wire content differ from its Stage 2 price."""
+    for name, info in sidecars.items():
+        require(priced["frames"][f"{info['format']}/{name}"] == sidecar_frame_identity(info, digests),
+                f"served sidecar frame differs from priced wires at {name}")
 
 
 def bind_static_costs(info, units, costs, scale_ref, scales, *, assignment=None):
@@ -180,14 +190,11 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
             raise UnrecordedPriceChecks(census_key)
         manifest = evidence(f"manifest/{arm}")
         modules = manifest["modules"] if historical else deployed(inputs, topo_doc, manifest)[0]
-        extra_fixed = (
-            ({inputs["embedding"]["owner"]} if inputs.get("embedding") else set())
-            | (set(inputs["mtp_plan"]["formats"]) if inputs.get("mtp_plan") else set())
-        ) if not historical else set()
+        sidecars = sidecar_formats(inputs)
         head = next((name for name, info in modules.items() if is_output_head(info, head_plan)), None)
         require(census["arm"] == arm and census["checkpoint_manifest_sha256"] == ev[f"manifest/{arm}"].sha256
                 and census["isolated_stream_prime_cycles"] == cycles
-                and set(modules) == set(order) | pinned.keys() | extra_fixed, f"manifest or census differs for {arm}")
+                and set(modules) == set(order) | pinned.keys() | sidecars.keys(), f"manifest or census differs for {arm}")
         if not historical:
             trials_key = f"trials/{arm}" + (f"/rank-{rank}" if degree > 1 else "")
             require(trials_key in ev, f"missing Stage 2 trials evidence for {arm}")
@@ -309,12 +316,26 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         owners = [(k, m) for k, op in census["operators"].items() for m in op["modules"]]
         owners += [(("stock" if not rank else f"rank{rank}/stock"), m) for m in census["fixed_modules"]]
         live = receipt.resident_bytes_by_rank(phase=phases[0], selected=owners)
-        extra_wire = sum(modules[m]["container_bytes"] for m in extra_fixed)
+        extra_wire = 0
+        for module in sidecars:
+            # No operator measures a sidecar. Bind the identity and the bytes of its frame to each later arm.
+            info = modules[module]
+            label, frame = f"{info['format']}/{module}", info["container_bytes"]
+            proof = sidecar_frame_identity(info, census.get("wire_digests", {}))
+            local = frame if degree == 1 else census["rank_wire_bytes"][module]
+            require(frame > 0 and census["wire_container_bytes"][module] == frame and all(proof["wire_digests"].values())
+                    and proofs.setdefault(label, proof) == proof
+                    and local > 0 and rank_wire[label].setdefault(rank, local) == local,
+                    f"sidecar frame differs for {arm}/{module}")
+            extra_wire += frame
         if not historical and (emb := inputs.get("embedding")):
             emb_info = modules[emb["owner"]]
             expected_ranks = emb["resident_bytes_by_rank"]
-            require(emb_info.get("resident_bytes_by_rank") == expected_ranks
-                    and emb_info.get("resident_bytes_resident_mode") == expected_ranks[0],
+            # The manifest prices one rank that holds the whole vocabulary, and each rank of the TP size of its export.
+            whole, = _embedding_resident_bytes(emb["entry"]["grid"], emb["entry"]["q256"], *emb["shape"], 1)
+            fitted = manifest["totals"].get("per_rank", {}).get("tp_size")
+            require(emb_info.get("resident_bytes_resident_mode") == whole and fitted in (1, degree)
+                    and emb_info.get("resident_bytes_by_rank") == (expected_ranks if fitted == degree else [whole]),
                     f"embedding resident bytes differ from plan for {arm}")
             emb_modules = {emb["runtime_module"], emb["runtime_module"] + ".gather"}
             stock_op = "stock" if not rank else f"rank{rank}/stock"
@@ -328,7 +349,8 @@ def assemble_prices(spec, base, output, launch_agreement=None, operative_scales=
         require(total == manifest["totals"]["on_disk_bytes"] and live[rank] == census["resident_cuda_bytes"],
                 f"wire or resident totals differ for {arm}")
         if census["placement"]["layout"] == "uniform":
-            endpoint = endpoints.setdefault(arm, dict(format_by_block=arm_formats, wire_bytes=total,
+            # The endpoint uses the wire basis of the schedule: the block and pinned frames, without the sidecars.
+            endpoint = endpoints.setdefault(arm, dict(format_by_block=arm_formats, wire_bytes=total - extra_wire,
                                                       resident_by_rank=[0] * degree))
             require(endpoint["format_by_block"] == arm_formats, "rank assignments differ")
             endpoint["resident_by_rank"][rank] = live[rank]
