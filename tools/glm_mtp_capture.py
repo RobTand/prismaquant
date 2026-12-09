@@ -42,7 +42,6 @@ Run inside the campaign container (the plan's source derivative needs it)::
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from contextlib import closing
@@ -201,7 +200,7 @@ def _text_config(model_path):
 
 def projection_phase(args):
     from prismaquant import glm_mtp, glm_mtp_capture as cap
-    from prismaquant.digests import bytes_sha256hex
+    from prismaquant.digests import DIRECT_ASCII_INDENT2_STRICT, bytes_sha256hex
     from prismaquant.model_profiles import detect_profile
 
     started = time.monotonic()
@@ -220,7 +219,7 @@ def projection_phase(args):
                                         base_census=base, out_path=out / "producer-answer.json")
     if path.exists():
         raise RuntimeError(f"{path} exists; the projection publishes once")
-    raw = (json.dumps(carried, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+    raw = (DIRECT_ASCII_INDENT2_STRICT.text(carried) + "\n").encode()
     from prismaquant.cost_stage_checkpoint import publish_new_bytes
 
     destination = path.parent.resolve(strict=False) / path.name
@@ -340,10 +339,12 @@ def capture_phase(args):
 
 
 def main(argv=None):
+    from prismaquant.digests import DIRECT_ASCII_INDENT2_STRICT
+
     args = _capture_arguments(sys.argv[1:] if argv is None else argv)
     summary = {"final-hidden": final_hidden_phase, "projection": projection_phase,
                "capture": capture_phase}[args.phase](args)
-    raw = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    raw = DIRECT_ASCII_INDENT2_STRICT.text(summary) + "\n"
     report = Path(args.out) / f"{args.phase}-run.json"
     report.write_text(raw)
     print(raw, flush=True)

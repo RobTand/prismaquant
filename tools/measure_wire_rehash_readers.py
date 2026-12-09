@@ -16,12 +16,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
-
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prismaquant"))  # stdlib-only owner
+from digests import DIRECT_ASCII_INDENT1_LAX, DIRECT_ASCII_SPACED_LAX  # noqa: E402
+sys.path.pop(0)
 
 _BLOCK = 16 << 20
 
@@ -117,11 +120,11 @@ def main(argv=None) -> int:
             arm["nfs_read"] = {"ops": delta[0], "queue_ms_per_op": round(delta[5] / ops, 2),
                                "rtt_ms_per_op": round(delta[6] / ops, 2),
                                "execute_ms_per_op": round(delta[7] / ops, 2)}
-        print(json.dumps(arm, sort_keys=True), flush=True)
+        print(DIRECT_ASCII_SPACED_LAX.text(arm), flush=True)
         arms.append(arm)
     report = {"schema": "prismaquant.wire_rehash_reader_sweep.v1", "host": os.uname().nodename,
               "format": args.format, "block_bytes": _BLOCK, "arms": arms}
-    Path(args.out).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
+    Path(args.out).write_text(DIRECT_ASCII_INDENT1_LAX.text(report) + "\n")
     return 0
 
 

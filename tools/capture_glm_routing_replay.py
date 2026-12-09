@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 from prismaquant.calibration_data import load_calibration_input
 from prismaquant.cost_stage_checkpoint import publish_new_bytes
-from prismaquant.digests import bytes_sha256hex
+from prismaquant.digests import DIRECT_ASCII_SPACED_LAX, bytes_sha256hex
 from prismaquant.streamed_model_identity import build_streamed_model_identity
 from prismaquant.glm_routing_replay import capture_replayed_glm_routes
 
@@ -100,9 +100,9 @@ def main():
                    "metadata": result["metadata"],
                    # Absent at PyTorch's default (PQ #1028).
                    **bf16_reduction_stamp()}
-        if not publish_new_bytes(root / "receipt.json", (json.dumps(receipt, sort_keys=True) + "\n").encode()):
+        if not publish_new_bytes(root / "receipt.json", (DIRECT_ASCII_SPACED_LAX.text(receipt) + "\n").encode()):
             raise ValueError("routing capture receipt already exists")
-        print(json.dumps({"status": "complete", "boundary": receipt["boundary"]}, sort_keys=True))
+        print(DIRECT_ASCII_SPACED_LAX.text({"status": "complete", "boundary": receipt["boundary"]}))
     finally:
         if runner is not None:
             runner.shutdown()

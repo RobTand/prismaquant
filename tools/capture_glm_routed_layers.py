@@ -47,7 +47,7 @@ def main(argv=None):
 
     from prismaquant.calibration_data import load_calibration_input
     from prismaquant.cost_stage_checkpoint import publish_new_bytes
-    from prismaquant.digests import bytes_sha256hex
+    from prismaquant.digests import DIRECT_ASCII_SPACED_STRICT, bytes_sha256hex
     from prismaquant.streamed_model_identity import validate_cached_streamed_model_identity
     from prismaquant.glm_routing_capture import capture_streamed_glm_routes
     from prismaquant.joint_aura import source_execution_identity
@@ -160,7 +160,7 @@ def main(argv=None):
         if runner is not None:
             runner.shutdown()
         owner.close()
-    raw = (json.dumps(receipt, sort_keys=True, allow_nan=False) + "\n").encode()
+    raw = (DIRECT_ASCII_SPACED_STRICT.text(receipt) + "\n").encode()
     if not publish_new_bytes(root / "receipt.json", raw):
         raise ValueError("routed capture receipt already exists")
     print(json.dumps({"status": "complete", "captures": len(entries),
