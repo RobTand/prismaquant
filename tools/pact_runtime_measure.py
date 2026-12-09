@@ -436,7 +436,7 @@ def _measure_arm(stage, spec, base, output):
     ranks = call("open", names=names, manifests=dispatched, expected_rank_count=degree, scratch=str(output),
                  position_channels=channels, embedding=gather)
     require(list(ranks) == list(range(degree)), "incomplete or unordered local vLLM ranks")
-    def forward(prompts, *, mode, routes, stop_after=None):
+    def forward(prompts, *, mode, routes=None, stop_after=None):
         call("begin", mode=mode, prompts=prompts, routes=routes, stop_after=stop_after)
         max_tokens = 2 if mode == "graph_whole" else 1
         generations = llm.generate([dict(prompt_token_ids=p) for p in prompts],
@@ -505,9 +505,9 @@ def _measure_arm(stage, spec, base, output):
                         rng.shuffle(shuffled)
                         rows = call("isolate", order=shuffled, cycles=spec["isolated_stream_prime_cycles"])
                     elif kind == "graph_whole":
-                        rows, _ = forward(prompts, mode="graph_whole", routes={})
+                        rows, _ = forward(prompts, mode="graph_whole")
                     else:
-                        rows, _ = forward(prompts, mode=kind, routes=routes, stop_after=left)
+                        rows, _ = forward(prompts, mode=kind, stop_after=left)
                     for r, row in enumerate(rows):
                         sample = samples[r][side]
                         if kind in ("right", "isolated"):
