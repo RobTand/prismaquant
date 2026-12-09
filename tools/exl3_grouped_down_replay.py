@@ -48,8 +48,7 @@ may exceed the used row count, so the tables can carry unused capacity; byte
 equality of the whole passed tensor is still what is asked for.
 """
 
-import hashlib
-import json
+from prismaquant.digests import DIRECT_ASCII_INDENT2_STRICT, bytes_sha256hex
 
 
 REPLAY_SCHEMA = "prismaquant.exl3_grouped_down_replay/3"
@@ -97,7 +96,7 @@ def _tensor_bytes(tensor):
 
 
 def _hash(tensor):
-    return hashlib.sha256(_tensor_bytes(tensor)).hexdigest()
+    return bytes_sha256hex(_tensor_bytes(tensor))
 
 
 def describe(tensor, *, name):
@@ -447,4 +446,4 @@ def uninstall(model, ext):
 
 
 def result_json(record):
-    return json.dumps(record, sort_keys=True, indent=2, allow_nan=False)
+    return DIRECT_ASCII_INDENT2_STRICT.text(record)

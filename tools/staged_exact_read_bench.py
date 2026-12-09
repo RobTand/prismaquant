@@ -39,7 +39,6 @@ unlinked scratch file under ``--out`` and ``--scratch-root``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import inspect
 import json
 import os
@@ -49,6 +48,10 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "prismaquant"))  # not the arm's TREE
+from digests import DIRECT_ASCII_INDENT1_LAX, bytes_sha256hex  # noqa: E402
+sys.path.pop(0)
 
 MARKER = "STAGED-EXACT-READ-BENCH "
 MOUNTS = ("/mnt/shared", "/stage/staged", "/ram/staged")
@@ -109,7 +112,7 @@ def drop_client_cache(paths) -> int:
 
 def load_slice(path: str, sha256: str) -> dict:
     raw = Path(path).read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
+    digest = bytes_sha256hex(raw)
     if digest != sha256:
         raise SystemExit(f"slice digest {digest} is not --slice-sha256 {sha256}")
     return json.loads(raw)
@@ -970,14 +973,14 @@ def driver_main(args) -> int:
         report["ceiling"] = run_child(
             args, "ceiling", tree=own_tree, sdk_root=None, out=out, label="ceiling",
             profile=False, extra=["--copies", str(out / "copies.json")])["ceiling"]
-        (out / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True))
+        (out / "report.json").write_text(DIRECT_ASCII_INDENT1_LAX.text(report))
     if args.sink_ceiling_bytes:
         started_unix = time.time()
         report["sink_ceiling"] = run_child(
             args, "sink-ceiling", tree=own_tree, sdk_root=None, out=out,
             label="sink-ceiling", profile=False)
         report["sink_ceiling"]["started_unix"] = round(started_unix, 3)
-        (out / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True))
+        (out / "report.json").write_text(DIRECT_ASCII_INDENT1_LAX.text(report))
     for repeat in range(max(arm["repeats"] for arm in arms)):
         for workload in args.workloads:
             order = arms if repeat % 2 == 0 else list(reversed(arms))
@@ -996,7 +999,7 @@ def driver_main(args) -> int:
                 print(json.dumps({k: result.get(k) for k in (
                     "label", "entries", "wall_s", "entries_per_s", "mb_s")}), flush=True)
                 (out / "report.json").write_text(
-                    json.dumps(report, indent=1, sort_keys=True))
+                    DIRECT_ASCII_INDENT1_LAX.text(report))
     return 0
 
 

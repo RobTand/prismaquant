@@ -8056,6 +8056,27 @@ pq_py_library(
 )
 
 pq_py_library(
+    name = "test_digest_slice5_tool_bench_2542_lib",
+    srcs = [
+        "test_digest_slice5_tool_bench_2542.py",
+    ],
+    data = [
+        "//:files/tools",
+        "//tools/bazel:files",
+        "test_digest_slice5_tool_bench_2542.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/digests",
+        "//:tools/__init__",
+        "//:tools/benchmarks/joint_validation_pair",
+        "//:tools/duplication_inventory",
+        "//:tools/exl3_grouped_down_replay",
+        "@pq_pip//pytest",
+    ],
+)
+
+pq_py_library(
     name = "test_stage_a_forward_split_lib",
     srcs = [
         "test_stage_a_forward_split.py",
@@ -43670,6 +43691,16 @@ pq_py_library(
         ":test_footprint_lib",
         "@pq_pip//pytest",
     ],
+)
+
+pq_py_test(
+    name = "test_digest_slice5_tool_bench_2542",
+    path = "tests/test_digest_slice5_tool_bench_2542.py",
+    library = ":test_digest_slice5_tool_bench_2542_lib",
+    deps = [
+        ":conftest",
+    ],
+    timeout = "moderate",
 )
 
 pq_py_library(
