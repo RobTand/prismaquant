@@ -8,6 +8,7 @@ perturbed-X measurement.
 """
 from __future__ import annotations
 
+import math
 import pickle
 import tempfile
 import time
@@ -252,6 +253,17 @@ def measure_production_activation_max_abs(
     return unified
 
 
+def _is_positive_finite(value: object) -> bool:
+    """True for a usable activation range: export derives a scale from it."""
+    if isinstance(value, bool) or value is None:
+        return False
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(numeric) and numeric > 0.0
+
+
 def apply_activation_max_abs_to_cache(
     production_weight_cache,
     activation_max_abs: Mapping[str, float],
@@ -277,10 +289,12 @@ def apply_activation_max_abs_to_cache(
     capture is the correct per-projection tensor and the re-fit is the whole
     point of this stage.
 
-    Calibrated keys the replay does not measure (no positive value) are also
-    PRESERVED. The replay runs the base causal-LM ``forward()``, which never
-    executes the MTP head, so every ``mtp.*`` Linear is unobserved; deleting
-    its scale makes export ship ``UNCALIBRATED_INPUT_GLOBAL_SCALE`` (#6079).
+    Calibrated keys the replay does not measure (no finite positive value)
+    are also PRESERVED. A value that is not finite and positive is never kept:
+    export derives ``input_global_scale`` from each kept value. The replay
+    runs the base causal-LM ``forward()``, which never executes the MTP head,
+    so every ``mtp.*`` Linear is unobserved; deleting its scale makes export
+    ship ``UNCALIBRATED_INPUT_GLOBAL_SCALE`` (#6079).
     """
     from prismaquant.production_weight_cache import (
         is_packed_expert_param_qname,
@@ -290,16 +304,18 @@ def apply_activation_max_abs_to_cache(
     measured = {
         str(k): float(v)
         for k, v in activation_max_abs.items()
-        if v > 0 and not is_packed_expert_param_qname(str(k))
+        if _is_positive_finite(v) and not is_packed_expert_param_qname(str(k))
     }
     values = dict(measured)
     preserved_expert_scales = preserved_unobserved_scales = 0
     for key, prev in previous.items():
         key = str(key)
+        if not _is_positive_finite(prev):
+            continue
         if is_packed_expert_param_qname(key):
             values[key] = float(prev)
             preserved_expert_scales += 1
-        elif key not in measured and float(prev) > 0:
+        elif key not in measured:
             values[key] = float(prev)
             preserved_unobserved_scales += 1
     production_weight_cache.activation_max_abs = values or None
@@ -316,7 +332,11 @@ def apply_activation_max_abs_to_cache(
             "n_unobserved_scales_preserved", preserved_unobserved_scales)
     # Delta over the RE-FITTED subset only: preserved keys are identical by
     # construction and would dilute the summary to ~1.0 ratios.
-    refit_prev = {str(k): float(v) for k, v in previous.items() if str(k) in measured}
+    refit_prev = {
+        str(k): float(v)
+        for k, v in previous.items()
+        if str(k) in measured and _is_positive_finite(v)
+    }
     delta = activation_max_abs_delta_summary(refit_prev, measured)
     if delta:
         recache_meta.setdefault("activation_max_abs_delta", delta)
@@ -347,7 +367,7 @@ def activation_max_abs_delta_summary(
     ratios: list[float] = []
     for qname, old in before.items():
         new = after.get(qname)
-        if old and old > 0 and new and new > 0:
+        if _is_positive_finite(old) and _is_positive_finite(new):
             ratios.append(float(new) / float(old))
     if not ratios:
         return {}
