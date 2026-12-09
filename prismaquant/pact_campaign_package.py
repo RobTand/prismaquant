@@ -10,8 +10,13 @@ from tempfile import TemporaryDirectory
 from . import io_rs
 from .digests import DIRECT_ASCII_STRICT as codec, IncrementalSha256, file_sha256hex
 from .pact_campaign_io import campaign_label, catalog_record, loader_inventory, pin, pinned_bytes, read_pin, role_digest, wire_roles, write
-from .pact_campaign_report import _campaign_prices, _catalog_source, _edition_prices as _edition_prices, _optional_residency, _resident_backings
-from .pact_campaign_roles import block_format_key, optional_component, validate_serving_targets
+from .pact_campaign_report import (
+    _campaign_prices, _catalog_source, _edition_prices as _edition_prices, _measured_embedding_resident_bytes,
+    _optional_residency, _resident_backings,
+)
+from .pact_campaign_roles import (
+    block_format_key, optional_component, qwen4_mtp_shares_vocab, tier_admits, validate_serving_targets,
+)
 from .pact_checkpoint_catalog import (
     CONFIG, EDITIONS, HEADS, INDEX, INDEX_SCHEMA, LOADER_FILES, MANIFEST, REVISION_README, SCHEMA,
     SENSITIVITY, SENSITIVITY_SCHEMA, SERVING,
@@ -29,6 +34,12 @@ from .pact_checkpoint_files import (
 def _head_filename(fmt):
     name = f"lm-head-{fmt.lower()}.safetensors"
     require(flat_filename(name) and len(name) <= 255, f"invalid output head format {fmt}")
+    return name
+
+
+def _embed_filename(fmt):
+    name = f"embed-tokens-{fmt.lower()}.safetensors"
+    require(flat_filename(name) and len(name) <= 255, f"invalid embedding format {fmt}")
     return name
 
 
@@ -156,7 +167,7 @@ def _mtp_source_parts(spec, base, plan, scratch):
     return tensor_parts(scratch, mapping, {name for name in mapping if optional_component(name) == "mtp"}, {})
 
 
-def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fixed, fixed_floor, residency,
+def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fixed, extra_fixed, fixed_floor, residency,
                   fixed_source, config, scratch):
     from .pact_campaign_offload import passthrough_identity
     from .pact_campaign_plan import deployed, is_output_head
@@ -166,7 +177,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
     inputs = priced["inputs"]
     inputs_root = Path(priced["input_directory"])
     catalog = read_pin(inputs_root, inputs["catalog"])
-    shards, components, quantization, manifest, arms = {}, None, None, None, []
+    extra_blocks = {block for block, _ in extra_fixed}
+    shards, components, quantization, manifest, arms, extra_identities = {}, None, None, None, [], {}
     for arm in sorted(spec["exports"], key=lambda item: item["binding"]["sha256"]):
         checkpoint = (base / arm["checkpoint"]).resolve(strict=True)
         binding = read_pin(base, arm["binding"])
@@ -186,6 +198,16 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
         quantization, manifest = quant, common
         for block, info in deployed_modules.items():
             fmt = block_format_key(info["role_formats"])
+            if block in extra_blocks:
+                if (emb := plan.get("embedding")) and block == emb["owner"]:
+                    expected_ranks = emb["resident_bytes_by_rank"]
+                    require(info.get("resident_bytes_by_rank") == expected_ranks
+                            and info.get("resident_bytes_resident_mode") == expected_ranks[0],
+                            f"export embedding resident bytes differ from plan at {block}/{fmt}")
+                ident = codec.encoded(frame_identity(info, operative_frame_scales(block, info)))
+                require(extra_identities.setdefault((block, fmt), ident) == ident,
+                        f"export frame identity differs across arms at {block}/{fmt}")
+                continue
             price = priced["frames"][f"{fmt}/{block}"]
             expected_frame = priced["fixed_frames"].get(block, price["container_bytes"])
             require(info["container_bytes"] == expected_frame, f"export uses a different frame at {block}/{fmt}")
@@ -198,6 +220,8 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                 require(role["cached_blob_sha256"] == role_digest([row["blob_sha256"] for row in wires]),
                         f"export used different cached wires at {unit}/{role_format}")
         arms.append((checkpoint, binding, doc, groups, deployed_modules))
+    embed_shards = {shard for (block, _), shard in extra_fixed.items() if optional_component(block) != "mtp"}
+    mtp_wire_shards = {shard for (block, _), shard in extra_fixed.items() if optional_component(block) == "mtp"}
     for checkpoint, binding, doc, groups, deployed_modules in arms:
         with TemporaryDirectory(prefix=".arm-", dir=root) as scratch:
             frozen = Path(scratch)
@@ -224,7 +248,10 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                     if len(set(info["role_formats"].values())) > 1:
                         role_units = {role["tensor"]: unit for unit, role in
                                       zip(info["member_order"], info["source_roles"], strict=True)}
-                    pending[name] = (parts, {native: original}, {group: scheme}, role_units, plan["runtime_modules"][block])
+                    runtime = (plan["embedding"]["runtime_module"] if plan.get("embedding") and block == plan["embedding"]["owner"]
+                               else plan["mtp_plan"]["runtime_modules"][block] if plan.get("mtp_plan") and block in plan["mtp_plan"]["runtime_modules"]
+                               else plan["runtime_modules"][block])
+                    pending[name] = (parts, {native: original}, {group: scheme}, role_units, runtime)
             require(all(not name.endswith((".wire", ".wire_bytes", ".input_global_scale", ".trellis_input_global_scale"))
                         for name in remainder), "unowned wire or scale in export")
             swapped = remainder & mtp_parts.keys()
@@ -233,18 +260,19 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
             require_fixed_source_bytes({name: fixed_source["bytes"][name] for name in expected_body},
                                        {name: end - begin for name, (_, (_, begin, end)) in parts.items()})
             require_fixed_source_identity(fixed_source["tensors"], passthrough_identity(frozen, mapped, remainder - swapped))
-            if components is None:
-                payloads, components, mtp_duplicate = _components(
-                    fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()), config, residency)
-            for name, (parts, modules, schemes, role_units, runtime) in pending.items():
-                shards[name] = _put_shard(root, recipe, name, parts, modules=modules, groups=schemes, role_units=role_units)
+            for name, (parts_i, modules, schemes, role_units, runtime) in pending.items():
+                shards[name] = _put_shard(root, recipe, name, parts_i, modules=modules, groups=schemes, role_units=role_units)
                 if runtime not in modules:
                     recipe[name]["runtime_module"] = runtime
+            if components is None:
+                payloads, components, mtp_duplicate = _components(
+                    fixed_floor, root, recipe, plan, parts, mapped, set(fixed.values()) | embed_shards,
+                    mtp_wire_shards, config, residency)
     require(shards.keys() == set(expected.values()), "exports do not cover the complete wire inventory")
     return shards | payloads, components, quantization, manifest, mtp_duplicate
 
 
-def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, config, residency):
+def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, mtp_wire_shards, config, residency):
     from tessera.grammar import vocab_parallel_rows
 
     from .pact_campaign_plan import checkpoint_parameter_counts, output_head_tensor
@@ -290,7 +318,9 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, config, 
     components = dict(base=dict(shards=sorted(fixed | {name for name in groups if name.startswith(("base-", "lm-head-"))}),
                                 resident_bytes=fixed_floor),
                       ple=dict(shards=ple_names, resident_bytes=0, params=ple_params))
-    refusal = mtp_head_error(config, mapped) if available_heads(config)[1] else None
+    has_mtp = available_heads(config)[1]
+    shared_vocab = has_mtp and qwen4_mtp_shares_vocab(config)
+    refusal = mtp_head_error(config, mapped) if has_mtp else None
     if refusal and "mtp" in residency:
         raise ValueError(refusal)
     if "lm_head.weight" in shared:
@@ -298,28 +328,32 @@ def _components(fixed_floor, root, recipe, plan, shared, mapped, fixed, config, 
                 "passthrough lm_head.weight needs floating-point weights")
     for key in HEADS:
         name = f"{key}-00001.safetensors"
-        present = name in shards
+        component_shards = sorted(([name] if name in shards else []) + (sorted(mtp_wire_shards) if key == "mtp" else []))
+        present = bool(component_shards)
         headers = {tensor: row for tensor, (row, _) in groups[name].items()}
         measured = residency.get(key)
         enabled = present and not (key == "mtp" and refusal)
         require(bool(measured) == enabled, f"{key} resident receipt and supported shard roster disagree")
         if measured:
-            require(measured["bytes"] >= recipe[name]["payload_bytes"] > 0,
+            payload_total = sum(recipe[s]["payload_bytes"] for s in component_shards)
+            require(measured["bytes"] >= payload_total > 0,
                     f"{key} resident receipt is below its passthrough payload")
         params = plan["optional_params"][key] if "optional_params" in plan else sum(
             checkpoint_parameter_counts(headers).values())
         require(bool(params) == present, f"{key} parameter count and shard roster disagree")
-        components[key] = dict(shards=[name] if present else [], params=params,
+        components[key] = dict(shards=component_shards, params=params,
                                resident_bytes=measured["bytes"] if enabled else None if present else 0)
         if measured:
             components[key]["resident_receipt_sha256"] = measured["sha256"]
     components["mtp"]["refusal"] = refusal
+    if shared_vocab and not refusal:
+        components["mtp"]["shared_vocab"] = True
     components["base"]["params"] = plan["total_unique_params"] - sum(
         components[key]["params"] for key in ("ple", *HEADS))
     require(tuple(bool(components[key]["shards"]) for key in HEADS) == available_heads(config),
             "optional shard inventory disagrees with the source config")
     duplicate = 0
-    if "mtp" in residency:
+    if "mtp" in residency and not shared_vocab:
         vocab = [(rows, cols, (end - begin) // (rows * cols))
                  for key, (record, (_, begin, end)) in shared.items()
                  if key.endswith(".embed_tokens.weight") or key == head_tensor
@@ -399,7 +433,14 @@ def package_campaign(spec, base, output):
     fixed = {(module, fmt): (_head_filename(fmt) if owner(module) == "lm-head" else
                             f"fixed-{i:03d}.safetensors")
              for i, (module, fmt) in enumerate(sorted(fixed_wires.items()))}
-    require(len(set((expected | fixed).values())) == len(expected) + len(fixed), "shard filename collision")
+    extra_fixed = {}
+    if emb := plan.get("embedding"):
+        extra_fixed[emb["owner"], emb["format"]] = _embed_filename(emb["format"])
+    if mtp_plan := plan.get("mtp_plan"):
+        for i, (mod, fmt) in enumerate(sorted(mtp_plan["formats"].items())):
+            extra_fixed[mod, fmt] = f"mtp-frame-{i:03d}.safetensors"
+    all_fixed = fixed | extra_fixed
+    require(len(set((expected | all_fixed).values())) == len(expected) + len(all_fixed), "shard filename collision")
     blocks = {module: {fmt: [expected[module, fmt], wire, resident, int(loss * scale)]
                        for fmt, (wire, resident, loss, _) in sorted(full[module].items())}
               for module in members}
@@ -410,12 +451,17 @@ def package_campaign(spec, base, output):
     fixed_floor, = variants["blackwell"][1]["fixed_resident"]
     require(all([fixed_floor] == schedule["fixed_resident"] for _, schedule, _, _ in variants.values()),
             "fixed resident floors differ")
+    if emb := plan.get("embedding"):
+        expected_emb = emb["resident_bytes_by_rank"][0]
+        measured_emb = _measured_embedding_resident_bytes(priced, emb["runtime_module"])
+        require(measured_emb == expected_emb and fixed_floor >= expected_emb,
+                f"Stage 2 fixed floor embedding resident bytes {measured_emb} differ from EmbeddingShard {expected_emb}")
     recipe = {}
     residency = _optional_residency(spec, base, priced, variants)
     with TemporaryDirectory(prefix=".mtp-", dir=catalog_root) as scratch:
         shards, components, quant, manifest, mtp_duplicate = _arm_variants(
-            spec, base, catalog_root, recipe, priced, plan, topology, expected | fixed, fixed, fixed_floor, residency,
-            fixed_source, config, Path(scratch))
+            spec, base, catalog_root, recipe, priced, plan, topology, expected | all_fixed, fixed, extra_fixed,
+            fixed_floor, residency, fixed_source, config, Path(scratch))
     require(plan["quantizable_params"] == priced["quantizable_params"]
             and config["architectures"] == plan["architectures"], "export and price population differ from the plan")
     text_args = required_engine_args(config, False)
@@ -425,23 +471,28 @@ def package_campaign(spec, base, output):
                 and not name.endswith(".safetensors"), "invalid loader asset name")
         source = pin(base, ref)
         assets[name] = freeze_file(source.path, catalog_root / name, source.sha256, ref.get("byte_count"))
+    fixed_formats = {shard: fmt for (_, fmt), shard in all_fixed.items()}
     sensitivity = codec.encoded(dict(schema=SENSITIVITY_SCHEMA, loss_scale=scale, choice_width=width,
                                      **encode_block_menus(blocks, shards), shards=shards,
                                      mixed_formats=mixed_formats,
-                                     fixed_formats={shard: fmt for (_, fmt), shard in fixed.items()},
+                                     fixed_formats=fixed_formats,
                                      frontiers=frontiers, components=components, assets=assets,
                                      quantizable_params=priced["quantizable_params"], total_unique_params=plan["total_unique_params"]))
     sref = write(catalog_root, SENSITIVITY, sensitivity)
     backings = _resident_backings(priced, pin(base, spec["variants"]["blackwell"]["prices"]).path, expected)
     serving = dict(schema=f"{SCHEMA}.serving.v1", config=config, quantization=quant, manifest=manifest, shards=recipe,
                    mtp_duplicate_bytes=mtp_duplicate, block_owners=owners,
-                   fixed_blocks={shard: block for (block, _), shard in fixed.items()},
+                   fixed_blocks={shard: block for (block, _), shard in all_fixed.items()},
                    fixed_source=fixed_source, resident_backings=backings,
                    config_sha256=codec.sha256(config), optional_residency=residency)
     mref = write(catalog_root, SERVING, codec.encoded(serving))
     priced_frames = {shard: frame_price_identity(priced["frames"][f"{fmt}/{block}"])
                      | frame_module_identity(*owners[block])
                      for (block, fmt), shard in (expected | fixed).items()}
+    for (block, _), shard in extra_fixed.items():
+        native = owners[block][0]
+        mod = recipe[shard]["modules"][native]
+        priced_frames[shard] = frame_identity(mod, operative_frame_scales(native, mod)) | frame_module_identity(*owners[block])
     for (block, fmt), shard in expected.items():
         if "reference_operators" in priced["frames"][f"{fmt}/{block}"]:
             # Intake verified the modeled fields. Bind the full exported roles in the catalog.
@@ -459,8 +510,10 @@ def package_campaign(spec, base, output):
     choices = {}
     epsilon = Fraction(str(spec.get("epsilon", "0.0005")))
     for edition in EDITIONS:
+        mtp_edition_ok = "mtp" in residency and all(
+            tier_admits(edition, fixed_formats[s], fixed=True) for s in components["mtp"]["shards"] if s in fixed_formats)
         for vision in (False, True) if components["vision"]["shards"] else (False,):
-            for mtp in (False, True) if "mtp" in residency else (False,):
+            for mtp in (False, True) if mtp_edition_ok else (False,):
                 for label, (choice, card) in tier_grid(catalog, edition, vision=vision, mtp=mtp, epsilon=epsilon).items():
                     prefix = "" if card and edition == "blackwell" else f"{edition}-"
                     name = campaign_label(prefix + label + ("-vl" if vision else "") + ("-mtp" if mtp else ""))
