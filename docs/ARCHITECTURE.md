@@ -6058,7 +6058,7 @@ instead of restating them. Every priced byte and rate moves by the same term,
 including `_recipe_identity`, which hashes the breakdown; the byte-accounting
 pins in `tests/test_tessera_footprint.py`, `test_tessera_forest_bytes.py` and
 `test_tessera_legal_domain.py` now subtract `container_side_bytes` from the
-plane-only contract. Gate: `tests/test_tessera_side_bytes.py`.
+plane-only contract. Gate: the container side-byte tests in `tests/test_tessera_footprint.py`.
 
 Re-stamped 2026-09-29 (PQ #1392/#1532, `sonnet/1392-refusals-declared-reads`):
 **the #1374 uncovered-source refusal now guards every GPU entry point that
@@ -18683,7 +18683,7 @@ its writer-based byte calculation. Both paths use the same declared geometry,
 recipe, plane counts, alignment and terminal arithmetic; returned footprint
 and recipe identities remain identical. This adds no probe, cache, format,
 serving admission, or pin change. The older producer still incurs placeholder
-payload construction. Gates: `tests/test_tessera_footprint_extents.py` and the
+payload construction. Gates: the producer-extent tests in `tests/test_tessera_footprint.py` and the
 existing footprint/menu tests; the modern producer path additionally requires
 validation against a Tessera revision exposing the extent APIs.
 
