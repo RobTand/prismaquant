@@ -13162,6 +13162,7 @@ pq_py_library(
     data = [
         "README.md",
         "prismaquant/container_runtime_identity.py",
+        "prismaquant/digests.py",
         "prismaquant/loopback_http.py",
         "prismaquant/measurement_fidelity.py",
         "prismaquant/shipcard.py",
@@ -13183,6 +13184,7 @@ pq_py_library(
         ":prismaquant/__init__",
         ":prismaquant/checkpoint_identity",
         ":prismaquant/cost_stage_checkpoint",
+        ":prismaquant/digests",
         ":prismaquant/io_buffers",
         ":prismaquant/loopback_http",
         ":prismaquant/mount_facts",
