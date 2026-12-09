@@ -921,7 +921,7 @@ def test_dense_bracket_residency_matches_exporter(family, contract, rungs, decod
         roles.append(dict(rows=count, cols=256, rates=[rate]*(256-extra)+[rate+1]*extra,
                           window_bits=14, tile_rows=512, arity=arity, half=16))
     # Each FP8 dense decoder prices its own table library: e4m3 holds 2-byte entries, e4m3mma 1-byte (#6024).
-    native_library = {BF: "value", FP4: None}.get(family) or ("e4m3mma" if "e4m3mma" in decoder else "e4m3")
+    native_library = ("e4m3mma" if "e4m3mma" in decoder else "e4m3") if family == FP8 else {BF: "value", FP4: None}[family]
     expected = dense_resident_bytes_resident_mode(
         native, sum(rows), 256, native_roles=roles, activation_contract=contract, native_library=native_library)
     assert _dense_window_bytes(op, rungs) == expected
