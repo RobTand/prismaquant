@@ -525,3 +525,164 @@ def test_unreadable_dispatch_table_exits_on_the_command_line(
         _run(monkeypatch, tmp_path, probe_p, cost_p, out_prefix="g",
              disk_gb=1.0, fmt_for_target=lambda t: "NVFP4",
              extra_argv=["--serve-dispatch-table", str(bad)])
+
+
+# ---------------------------------------------------------------------------
+# 4. Device-memory admission and reserves through the real solver
+#    (moved from test_allocator_memory_budget_admission_audit.py and
+#    test_allocator_negative_memory_reserves_audit.py; regression for the
+#    negative-reserve fix 25b1980fc)
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def allocator_fixture(tmp_path):
+    model, probe, costs, stats = _fixture(
+        tmp_path, nvfp4_dloss=1e-4, fp8_dloss=1e-6,
+    )
+    fp8_bytes, _floor = _artifact_bytes(model, "FP8_E4M3", stats)
+    nvfp4_bytes, _floor = _artifact_bytes(model, "NVFP4", stats)
+    table = _dispatch_table(tmp_path, nvfp4_prefill=1.0, fp8_prefill=1.0)
+    return model, probe, costs, fp8_bytes, nvfp4_bytes, table
+
+
+def _run_allocator(fixture, tmp_path, monkeypatch, extra):
+    """Drive ``allocator.main()`` with the REAL solver (``_run`` stubs it)."""
+    _model, probe, costs, fp8_bytes, _nvfp4_bytes, _table = fixture
+    out = tmp_path / "allocation"
+    out.mkdir()
+    monkeypatch.setattr(sys, "argv", [
+        "allocator", "--probe", str(probe), "--costs", str(costs),
+        "--formats", "NVFP4,FP8_E4M3", "--pareto-targets", "4.6,8.2",
+        "--target-disk-gb", repr((fp8_bytes + 10_000) / fp.GB),
+        "--layer-config", str(out / "layer_config.json"),
+        "--pareto-csv", str(out / "pareto.csv"), "--allow-default-profile",
+        "--artifact-overhead-reserve-bytes", str(_OVERHEAD_RESERVE),
+        "--threads", "1", *extra,
+    ])
+    alloc.main()
+    return (
+        json.loads((out / "selection.json").read_text()),
+        json.loads((out / "layer_config.json").read_text()),
+    )
+
+
+@pytest.mark.parametrize("context", ["neither", "table_only", "mix_only"])
+def test_explicit_unevaluable_device_budget_refuses_public_allocator(
+    allocator_fixture, tmp_path, monkeypatch, context,
+):
+    _module, _probe, _costs, _fp8, _nvfp4, table = allocator_fixture
+    extra = ["--serve-device-budget-bytes", "1"]
+    if context == "table_only":
+        extra += ["--serve-dispatch-table", str(table)]
+    elif context == "mix_only":
+        extra += ["--serve-workload-mix", "prefill:dense=1.0"]
+
+    with pytest.raises(SystemExit) as refused:
+        _run_allocator(allocator_fixture, tmp_path, monkeypatch, extra)
+
+    assert refused.value.code != 0
+    assert not (tmp_path / "allocation" / "layer_config.json").exists()
+
+
+def test_absent_device_budget_keeps_real_unconstrained_selection(
+    allocator_fixture, tmp_path, monkeypatch,
+):
+    selection, config = _run_allocator(allocator_fixture, tmp_path, monkeypatch, [])
+
+    assert selection["serve_constraints"]["active"] is False
+    assert {row["data_type"] for name, row in config.items()
+            if name != "__prismaquant__"} == {"fp8_e4m3"}
+
+
+def test_complete_memory_context_enforces_budget_with_real_solver(
+    allocator_fixture, tmp_path, monkeypatch,
+):
+    _module, _probe, _costs, fp8, nvfp4, table = allocator_fixture
+    kv, scratch = 1000, 2000
+    budget = nvfp4 + kv + scratch + 10
+    assert budget < fp8 + kv + scratch
+    selection, config = _run_allocator(allocator_fixture, tmp_path, monkeypatch, [
+        "--serve-dispatch-table", str(table),
+        "--serve-workload-mix", "prefill:dense=1.0",
+        "--serve-device-budget-bytes", str(budget),
+        "--serve-kv-bytes", str(kv), "--serve-peak-scratch-bytes", str(scratch),
+    ])
+
+    verdict = selection["serve_constraints"]
+    assert verdict["active"] is True and verdict["feasible"] is True
+    assert verdict["predicted"]["device_memory_bytes"] <= budget
+    assert verdict["coverage"]["memory"]["kv_bytes"] == kv
+    assert verdict["coverage"]["memory"]["peak_scratch_bytes"] == scratch
+    assert any(row["binding_constraint"] == "device_memory_bytes"
+               for row in verdict["rejected_assignments"])
+    assert {row["data_type"] for name, row in config.items()
+            if name != "__prismaquant__"} == {"nv_fp"}
+
+
+@pytest.mark.parametrize("reserve", ["--serve-kv-bytes", "--serve-peak-scratch-bytes"])
+def test_negative_reserve_refuses_actual_nonmeasured_allocator(
+    allocator_fixture, tmp_path, monkeypatch, reserve,
+):
+    _module, _probe, _costs, fp8, _nvfp4, table = allocator_fixture
+    with pytest.raises(SystemExit) as refused:
+        _run_allocator(allocator_fixture, tmp_path, monkeypatch, [
+            "--serve-dispatch-table", str(table),
+            "--serve-workload-mix", "prefill:dense=1.0",
+            "--serve-device-budget-bytes", "1", reserve, str(-fp8),
+        ])
+
+    assert refused.value.code != 0
+    assert reserve in str(refused.value)
+    assert not (tmp_path / "allocation" / "layer_config.json").exists()
+
+
+@pytest.mark.parametrize("reserve", ["--serve-kv-bytes", "--serve-peak-scratch-bytes"])
+def test_negative_reserve_refuses_inactive_public_allocator(
+    allocator_fixture, tmp_path, monkeypatch, reserve,
+):
+    with pytest.raises(SystemExit, match=reserve) as refused:
+        _run_allocator(
+            allocator_fixture, tmp_path, monkeypatch, [reserve, "-1"],
+        )
+
+    assert refused.value.code != 0
+    assert not (tmp_path / "allocation" / "layer_config.json").exists()
+
+
+@pytest.mark.parametrize("kv,scratch", [(0, 0), (1000, 2000)])
+def test_nonnegative_reserves_keep_inactive_selection(
+    allocator_fixture, tmp_path, monkeypatch, kv, scratch,
+):
+    selection, config = _run_allocator(
+        allocator_fixture, tmp_path, monkeypatch, [
+            "--serve-kv-bytes", str(kv), "--serve-peak-scratch-bytes", str(scratch),
+        ],
+    )
+
+    verdict = selection["serve_constraints"]
+    assert verdict["active"] is False
+    assert verdict["slos"]["kv_bytes"] == kv
+    assert verdict["slos"]["peak_scratch_bytes"] == scratch
+    assert {row["data_type"] for name, row in config.items()
+            if name != "__prismaquant__"} == {"fp8_e4m3"}
+
+
+def test_nonnegative_reserves_keep_physical_memory_sum(
+    allocator_fixture, tmp_path, monkeypatch,
+):
+    _module, _probe, _costs, fp8, _nvfp4, table = allocator_fixture
+    kv, scratch = 1000, 2000
+    budget = fp8 + kv + scratch + 10
+    selection, config = _run_allocator(
+        allocator_fixture, tmp_path, monkeypatch, [
+            "--serve-dispatch-table", str(table),
+            "--serve-workload-mix", "prefill:dense=1.0",
+            "--serve-device-budget-bytes", str(budget),
+            "--serve-kv-bytes", str(kv), "--serve-peak-scratch-bytes", str(scratch),
+        ],
+    )
+
+    verdict = selection["serve_constraints"]
+    assert verdict["active"] is True and verdict["feasible"] is True
+    assert verdict["predicted"]["device_memory_bytes"] == fp8 + kv + scratch
+    assert {row["data_type"] for name, row in config.items()
+            if name != "__prismaquant__"} == {"fp8_e4m3"}
