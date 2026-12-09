@@ -15,14 +15,14 @@ All headline quality numbers below are **served-artifact measurements** (exact f
 ### PACT v2 + Tessera Validation & Production Campaigns
 
 - **LFM2.5-8B-A1B Hybrid Dense+MoE (`T=2` multi-term, GB10, `2,142` quantizable Linears):** Zero-heuristic 3-family allocation (`wave2b-wire-match`, `4.06 bpp`, `5.55 GB` resident) beats uniform `BF16 R1024` on **8/8 held-out windows** (`KL 0.1928` vs `0.2124`, `PPL 49.54` vs `49.67` BF16 teacher). The Kneedle knee (`compact-3774`, `3.77 bpp`) cuts KL **−30.4%** vs uniform `E2M1@T2` (`0.1989` vs `0.2860`) and **−43.8%** vs `T=1`. Under stock vLLM `FULL_DECODE_ONLY` CUDA graphs, frontier PACT checkpoints decode **1.22–1.73× faster** than the BF16 teacher (`65.1 / 185.5 / 300.6 tok/s` at B=1/4/8 vs `53.2 / 115.5 / 173.7 tok/s`). ([Full GB10 report](docs/measurements/2026-12-03-pact-v2-lfm25-8b-a1b-t2-gb10.md))
-- **Qwen3-0.6B Full-28-Layer Crossover (GB10, `196` Linears):** Under tight-RAM decode (`3.81 bpp`), PACT v2 selects W4A16+W4A8 (`0` W4A4), cutting full-vocab KL **4.46×** vs uniform W4A4 (`0.1391` vs `0.6208`, 8/8 windows) and trimming live GPU RAM **−44.8%** vs unconstrained decode. Under a prefill latency SLO with headroom, the same solver shifts to W4A8 (`2.57×` faster M512 prefill). ([Full GB10 report](docs/measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md))
-- **Qwen4-35B-A3B MoE (active flagship campaign `#5774`):** Native `qwen4_exp` profile with decoupled NVMe-tap Stage 1 B2 scoring (**4.33× faster**, **4.96× more work/J**, and `63.5 GB` vs `87.1 GB` peak cgroup memory on GB10 at `2.34e-6` max relative diff), paired with multi-rung Tessera bitrate ladders and untied `lm_head`/MTP support. ([Stage 1 report](docs/measurements/2026-12-07-qwen4-stage1-b2-gb10.md))
+- **Qwen3-0.6B Full-28-Layer Crossover (GB10, `196` Linears):** Under tight-RAM decode (`3.81 bpp`), PACT v2 selects W4A16+W4A8 (`0` W4A4), cutting full-vocab KL **4.46×** vs uniform W4A4 (`0.1391` vs `0.6208`, 8/8 windows) and trimming live GPU RAM **−44.8%** vs unconstrained decode. Under a prefill latency SLO with headroom, the same solver shifts to W4A8 (`2.57×` faster M512 prefill vs isolated W4A16). ([Full GB10 report](docs/measurements/2026-12-02-pact-v2-full-model-gb10-e2e.md))
+- **Qwen4-35B-A3B MoE (active flagship campaign `#5774`):** Native `qwen4_exp` profile with decoupled NVMe-tap Stage 1 B2 scoring (**4.33× faster**, **4.96× more work/J**, and `63.5 GB` vs `87.1 GB` peak cgroup memory on the 2-sequence GB10 Stage 1 slice at `2.34e-6` max relative diff), paired with multi-rung Tessera bitrate ladders and untied `lm_head`/MTP support. ([Stage 1 report](docs/measurements/2026-12-07-qwen4-stage1-b2-gb10.md))
 
 ### Published Hugging Face Artifacts
 
 The artifact family is at **~400k+ downloads** on Hugging Face ([`rdtand`](https://huggingface.co/rdtand)):
 
-- **Qwen3.6-27B PrismaAURA 5.5 bpp (23 GB):** ToolEvalBench **91 / 100** vs BF16 **86 / 100** (hardmode, temp 0, same seed); served KL-vs-BF16 **0.0342** (−40.9% over prior 5.31 bpp flagship).
+- **Qwen3.6-27B PrismaAURA 5.5 bpp (23 GB):** ToolEvalBench **91 / 100** vs BF16 **86 / 100** (hardmode, temp 0, same seed); served KL-vs-BF16 **0.0342** (−40.9% over the prior AURA build at the same 5.5 bpp).
 - **Ornith-1.0-35B-A3B PrismaAURA 4.75 bpp + MTP (70 GB → 23 GB):** Served confident KL-vs-BF16 **0.0143** (98.6% top-1 agreement, 91.3% MTP position-0 acceptance).
 - **Qwen3.6-35B-A3B 4.75 bpp:** Wins **8 of 9** zero-shot metrics vs uniform NVFP4 while shipping **2 GB smaller** with ~90 fewer Linears in BF16 (mean zero-shot delta −0.56 pp vs −2.21 pp).
 
@@ -58,7 +58,7 @@ Stage 5: Served Frontier & Gate  ──► held-out full-vocab vLLM KL, PPL, tai
 ```
 
 - **Production-faithful sensitivity (Joint AURA / B2):** Replaces layer-local proxy costs with full-model KL-Fisher probes multiplied against the **exact production-rendered weight error** that ships — eliminating rendering confounds between costing, validation, and export. On served A/Bs, per-Linear cost fidelity delivered **−38.5% KL** whereas pairwise cross-layer interaction modeling delivered only **−1.5%**; full derivations and rejected-methods records live in [`paper/main.pdf`](paper/main.pdf).
-- **Exact multi-constraint search (`pact-solve-rs`):** Instead of heuristic bans or unconstrained bit budgets, PACT v2 optimizes over exact integer wire bytes, per-rank live resident VRAM, and measured cross-family kernel commingling deltas (`26×`+ faster than the Python reference with zero replay discrepancies; [benchmark](docs/measurements/2026-12-02-pact-solve-rs-benchmark.md)).
+- **Exact multi-constraint search (`pact-solve-rs`):** Instead of heuristic bans or unconstrained bit budgets, PACT v2 optimizes over exact integer wire bytes, per-rank live resident VRAM, and measured cross-family kernel commingling deltas (`12.5–68.1×` faster than the Python reference on completed full-model Qwen3-0.6B cases, `10.6–10.8×` on synthetic MoE, plus recovering a tight-RAM case where Python hit its 8M dominance-check limit, with zero replay discrepancies; [benchmark](docs/measurements/2026-12-02-pact-solve-rs-benchmark.md)).
 - **Surrogates generate, real KL selects:** The solver generates Pareto proposals; the shipping checkpoint is selected on held-out **real end-to-end served KL**, checked against a byte-matched uniform control, and sealed into a digest-verified shipcard (`pq-shipcard-rs`).
 
 ---
@@ -140,7 +140,7 @@ python -m prismaquant.allocator --formats NVFP4,FP8_DYNAMIC,BF16 \
 
 ## Rust Engines & Layout
 
-CPU hot paths (exact search, DP allocation, cryptographic I/O, catalog & shipcard verification) are implemented as **14 Rust crates** under `rust/crates/` (Rust edition 2024, built via Bazel `rules_rust`, with `#![forbid(unsafe_code)]` on `pact-solve-rs`):
+CPU hot paths (exact search, DP allocation, cryptographic I/O, catalog & shipcard verification) are implemented as **14 Rust crates** under `rust/crates/` (Rust editions 2021/2024, built via Bazel `rules_rust`, with `#![forbid(unsafe_code)]` on `pact-solve-rs`):
 
 - **Search & allocation:** [`pact-solve-rs`](rust/crates/pact-solve-rs), [`pq-allocator-core-rs`](rust/crates/pq-allocator-core-rs), `pq-alloc-candidates-rs`, `pq-tessera-allocator-rs`, `pq-frontier-trace-rs`
 - **Pricing & cost kernels:** `pq-anchored-cost-rs`, `pq-measured-prices-rs`, `pq-rate-surface-rs`, `pq-joint-quanta-rs`
@@ -150,7 +150,7 @@ CPU hot paths (exact search, DP allocation, cryptographic I/O, catalog & shipcar
 
 ## Build, CI & Method Discipline
 
-- **Bazel + BuildBuddy & Mergify:** CPU unit/integration suites and Rust crates build and test hermetically via Bazel on BuildBuddy Remote Execution ([`docs/bazel.md`](docs/bazel.md)), scoped by AST graph-impact selection (`tools/ci/graph_impact.py`, [`docs/ci_gate.md`](docs/ci_gate.md)) and merged through a serial batch **Mergify** queue ([`docs/merge_queue.md`](docs/merge_queue.md)). GPU campaigns and served-KL gates run on admitted fleet hardware via PrismaBuild/Flux.
+- **Bazel + BuildBuddy & Mergify:** CPU unit/integration suites and Rust crates build and test hermetically via Bazel on BuildBuddy Remote Execution ([`docs/bazel.md`](docs/bazel.md)), scoped by AST graph-impact selection (`tools/ci/gate_select.py`, `tools/ci/graph_impact_pq.py`, `tools/ci/bazel_selection.py`, `pq-graph-rs`, and shared core `tools/ci/graph_impact.py`; [`docs/ci_gate.md`](docs/ci_gate.md)) and merged through a serial batch **Mergify** queue ([`docs/merge_queue.md`](docs/merge_queue.md)). GPU campaigns and served-KL gates run on admitted fleet hardware via PrismaBuild/Flux.
 - **Promote on the served metric, not proxies:** Every promotion requires exact full-vocab vLLM KL-vs-BF16 and direct PPL on the served artifact at matched budget.
 - **KL screens, tails & benchmarks ship:** Mean KL can hide tail regressions; candidates also clear direct PPL, `p99`/`kl_max` tail checks, and deterministic benchmarks.
 - **Held-out means held-out:** Selection and evaluation corpora are strictly disjoint from probe/Hessian calibration data.
