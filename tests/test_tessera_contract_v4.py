@@ -122,3 +122,15 @@ def test_development_reader_refuses_overlapping_residency_cells():
     payload["lane_eligibility"]["cells"].append(duplicate)
     with pytest.raises(contract.TesseraContractError, match="residenc|overlap"):
         _parse(payload)
+
+
+# --- moved from test_tessera_dev_predicates.py ----------------------------------------------
+# Shape-free development admission cannot attest a predicated route.
+
+def test_development_reader_refuses_a_cell_it_cannot_evaluate():
+    payload = json.loads(contract.contract_path().read_text(encoding="utf-8"))
+    payload["lane_eligibility"]["cells"][0]["predicates"] = [
+        {"fact": "in_features", "op": "at_least", "value": 2048}
+    ]
+    with pytest.raises(contract.TesseraContractError, match="predicates"):
+        contract._parse(payload, commit="fixture", sha="fixture", path="fixture")

@@ -16381,7 +16381,7 @@ rate band; it creates no statistical sample or stack estimate. The checkpoint
 identity and cost provenance name the exact member, and the campaign merger
 and allocator refuse its scalar cost table as a complete group or allocator
 input. The frozen Tessera producer and calibration/H contract are unchanged.
-Gate: `tests/test_tessera_research_exact_member.py`.
+Gate: `tests/test_tessera_scope_endpoints.py`.
 
 Re-stamped (2026-09-13, `codex/sampled-proposal-validation`) for the sampled
 whole-stack proposal comparison contract (#595). It is a CPU-side,
@@ -19763,7 +19763,7 @@ packed probe. Missing export wires or static scales remain refusals. CPU
 regressions use attributable LFM probe data to exercise the planner and
 supported Tessera shapes to exercise scoped `allocator.main()`; they make
 no served-quality or performance claim. Gate:
-`tests/test_tessera_stack_driver_integration.py`.
+`tests/test_tessera_row_head_parallel.py`.
 
 Re-stamped (2026-09-06, `review/pq-joint-evidence-20260906`) for **expert
 projection retries across different stack menus** (RobTand/prismaquant#295).
@@ -21538,7 +21538,7 @@ predicates, but the shape-free development reader discarded them. It now
 refuses non-empty predicates before constructing an unconditional menu; the
 export resolver continues to evaluate predicates against unit facts. The
 reviewed contract has no predicated cells, so its current menu is unchanged.
-Test: `test_tessera_dev_predicates.py`.
+Test: `test_tessera_contract_v4.py`.
 
 Re-stamped (2026-09-04, `codex/pq-tessera-v4-consumer`) for **Tessera lane
 schema v4 consumption** (§5.7, §9.4). Development and export readers now share
