@@ -552,7 +552,6 @@ def parse_tessera_serving_runtime_pin(
             raise TesseraServingRuntimePinError(
                 f"{where}: serving_stock_override_libraries must be a list"
             )
-        seen_ov: set[str] = set()
         for i, row in enumerate(ov_rows):
             at = f"{where}.serving_stock_override_libraries[{i}]"
             if not isinstance(row, Mapping) or set(row) != _OVERRIDE_LIBRARY_MEMBERS:
@@ -565,11 +564,11 @@ def parse_tessera_serving_runtime_pin(
                 raise TesseraServingRuntimePinError(
                     f"{at}.module_name_prefix must be a lowercase module-name prefix, got {prefix!r}"
                 )
-            if prefix in seen_ov or prefix in seen:
+            if prefix in seen:
                 raise TesseraServingRuntimePinError(
                     f"{at}.module_name_prefix {prefix!r} is declared twice"
                 )
-            seen_ov.add(prefix)
+            seen.add(prefix)
             glob = row["filename_glob"]
             if not isinstance(glob, str) or not glob:
                 raise TesseraServingRuntimePinError(f"{at}.filename_glob must be a non-empty string")
@@ -595,7 +594,6 @@ def parse_tessera_serving_runtime_pin(
             raise TesseraServingRuntimePinError(
                 f"{where}: serving_native_libraries must be a list"
             )
-        seen_libs: set[str] = set()
         for i, row in enumerate(lib_rows):
             at = f"{where}.serving_native_libraries[{i}]"
             if not isinstance(row, Mapping) or set(row) != _NATIVE_LIBRARY_MEMBERS:
@@ -608,9 +606,9 @@ def parse_tessera_serving_runtime_pin(
                 raise TesseraServingRuntimePinError(
                     f"{at}.name must be a lowercase library basename, got {name!r}"
                 )
-            if name in seen_libs or name in seen or name in seen_ov:
+            if name in seen:
                 raise TesseraServingRuntimePinError(f"{at}.name {name!r} is declared twice")
-            seen_libs.add(name)
+            seen.add(name)
             glob = row["filename_glob"]
             if not isinstance(glob, str) or not glob:
                 raise TesseraServingRuntimePinError(f"{at}.filename_glob must be a non-empty string")

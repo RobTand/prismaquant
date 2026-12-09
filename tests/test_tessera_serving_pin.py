@@ -270,6 +270,14 @@ def test_load_pin_isolates_nested_when_unavailable_and_source_sha_respects_monke
     assert pin_module.pinned_serving_source_sha256() == sentinel
 
 
+def test_native_libraries_parse_without_stock_overrides():
+    payload = _pin_payload()
+    del payload["serving_stock_override_libraries"]
+    pin = parse_tessera_serving_runtime_pin(payload)
+    assert pin.native_library_rows() == payload["serving_native_libraries"]
+    assert pin.stock_override_library_rows() == []
+
+
 def test_library_matchers_overlap_is_symmetric_and_consistent():
     assert pin_module.library_matchers_overlap("a_", "tessera_a_*.so", "b_", "tessera_b_*.so") is False
     assert pin_module.library_matchers_overlap("b_", "tessera_b_*.so", "a_", "tessera_a_*.so") is False
