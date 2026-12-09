@@ -573,8 +573,8 @@ def compare_variant_frontiers(variant_reports, base, *, tier_by_variant=None):
             label = f"{name}/{case_name}"
             frontier, policy = _verify_report_case(summary_dir, case, solve, case_name, sources, prices, receipt,
                                                    owner_index)
-            require(frontier["goal"] == "frontier" and frontier["complete"] and frontier["status"] == "complete"
-                    and frontier["points"], f"{label}: requires a complete, nonempty frontier")
+            require(frontier["complete"] and frontier["status"] == "complete" and frontier["points"],
+                    f"{label}: requires a complete, nonempty frontier")
             contracts[case_name] = policy
             curve = [_stage3_curve_point(point, frontier, accounting, fixed_wire) for point in frontier["points"]]
             cases[case_name] = dict(**policy, loss_scale=frontier["loss_scale"], ticks_per_ms=frontier["ticks_per_ms"],
@@ -597,14 +597,34 @@ def format_mixing_tier_breakdown(variant_reports, base, *, tier_by_variant=None)
     return compare_variant_frontiers(variant_reports, base, tier_by_variant=tier_by_variant)["matched_resident_budgets"]
 
 
+def _optimum_curve(solved, schedule, receipt, modules):
+    """Join verified resident-capped optimum cases into one curve that holds both ends of the resident range."""
+    require(all(f["goal"] == "optimum" and f["complete"] is True and f["status"] == "complete" and len(f["points"]) == 1
+                and all(f["caps"][cap] is None for cap in ("wire", "placement", "latency_ms")) for f in solved),
+            "catalog cases require complete optimum solves with one point and only a resident cap")
+    scales = {f["loss_scale"] for f in solved}
+    require(len(scales) == 1, "catalog cases have different loss scales")
+    # The solver prices a backing with owners in two modules once. The block minimums then do not sum to the model minimum.
+    require(all(len(owners := {owner["module"] for owner in row["owners"]}) == 1 or owners.isdisjoint(modules)
+                for row in receipt["resident_inventory"]), "catalog cases require each resident backing in one block")
+    floor = schedule["fixed_resident"][0] + sum(min(row["resident_bytes"][0] for row in block) for block in schedule["blocks"])
+    points = sorted({p["point_id"]: p for f in solved for p in f["points"]}.values(),
+                    key=lambda p: (p["resident_by_rank"], p["loss"]))
+    require(any(f["caps"]["resident"] is None for f in solved), "catalog cases must include an uncapped solve")
+    require(points[0]["resident_by_rank"] == [floor], "catalog cases must reach the minimum resident bytes")
+    return dict(loss_scale=scales.pop(), points=points)
+
+
 def catalog_frontier(base, refs):
-    """Replay a complete single-card frontier and verify its resident census."""
+    """Replay a complete single-card frontier, or resident-capped optimum cases, and verify the resident census."""
     priced = read_pin(base, refs["prices"])
     report = read_pin(base, refs["summary"])
     root = pin(base, refs["summary"]).path.parent
     track, = report["tracks"].values()
-    name = refs["case"]
-    case = track["cases"][name]
+    require(("case" in refs) != ("cases" in refs), "catalog requires either case or cases")
+    names = refs["cases"] if "cases" in refs else [refs["case"]]
+    require(isinstance(names, list) and names and all(isinstance(name, str) for name in names)
+            and len(set(names)) == len(names), "catalog cases must be a non-empty list of unique names")
     schedule = read_pin(root, track["schedule"])
     require(report.get("prices_sha256") == refs["prices"]["sha256"] and report["inputs"] == priced["inputs"]
             and report["scope_digest"] == priced["scope_digest"] == schedule["scope_digest"]
@@ -621,10 +641,15 @@ def catalog_frontier(base, refs):
     allowed = _verified_variant_formats(priced, realized)
     require(track["allowed_formats"] == allowed, "catalog edition formats differ")
     owner_index = _replay_owner_index(receipt, physical)
-    frontier, _ = _verify_report_case(root, case, solve, name, sources, priced, receipt, owner_index)
-    require(frontier["goal"] == "frontier" and frontier["complete"] is True and frontier["status"] == "complete"
-            and frontier["points"] and all(value is None for value in frontier["caps"].values()),
-            "catalog requires a complete, unconstrained Stage 3 frontier")
+    solved = [_verify_report_case(root, track["cases"][name], solve, name, sources, priced, receipt, owner_index)[0]
+              for name in names]
+    if "cases" in refs:
+        frontier = _optimum_curve(solved, schedule, receipt, priced["members"].keys())
+    else:
+        frontier, = solved
+        require(frontier["goal"] == "frontier" and frontier["complete"] is True and frontier["status"] == "complete"
+                and frontier["points"] and all(value is None for value in frontier["caps"].values()),
+                "catalog requires a complete, unconstrained Stage 3 frontier")
     # The catalog indexes frames by named roles. Campaign prices use producer order.
     frames = dict(priced["frames"])
     for menu in physical.blocks:

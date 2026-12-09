@@ -47,6 +47,11 @@ FIXED = "model.language_model.embed_tokens.weight"
 VISION = "model.visual.proj.weight"
 MTP = "mtp.proj.weight"
 PLE = "model.language_model.layers.0.ple.ngram_embedding.shard_0.weight"
+# Solved optimum cases for each edition. A catalog needs the first row of names; each other case breaks one rule.
+OPTIMUM = dict(
+    blackwell=dict(max={}, mid=dict(resident=[19_000_000_000]), min=dict(resident=[18_000_000_000]), wire=dict(wire=10**9),
+                   placement=dict(placement=[99_000_000_000]), latency=dict(latency_ms=1000), none=dict(resident=[1])),
+    fp8=dict(max={}, min=dict(resident=[18_800_000_000])), a16=dict(max={}))
 
 
 def _json(path):
@@ -147,7 +152,7 @@ def _mixed_fixture_census(receipt, module, units, assignments, mixed):
 
 
 def _reports(root, put, plan, topology, source, members, frames, wires, fixed_members, fixed_format, mixed, body, body_formats,
-             *, emb_stock=None):
+             *, emb_stock=None, optimum=False):
     receipt = receipt_fixture(root)
     scope = receipt["scope"]
     scope.update(profile_sha256=plan["sha256"], structure="routed_moe",
@@ -285,16 +290,20 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
             members=members, quantizable_params=quant_params, fixed_frames=fixed_frames, frames=frames,
             stock=stock_owners, shared_bf16_bytes=4, uniform_endpoints={}, cell_launch_agreement={},
             decode_once="0", **allowed)))
-        pact_campaign.solve_campaign(dict(scope=shared["scope"], receipt=shared["receipt"], schedule=schedule_ref,
-                                          cases={"full": case}, goal="frontier", limits={}), root, dest, schedule_base=dest)
+        cases = {"full": case}
+        if optimum:
+            cases = {name: case | {"caps": case["caps"] | caps} for name, caps in OPTIMUM[edition].items()}
+        pact_campaign.solve_campaign(dict(scope=shared["scope"], receipt=shared["receipt"], schedule=schedule_ref, cases=cases,
+                                          goal="optimum" if optimum else "frontier", limits={}), root, dest, schedule_base=dest)
         solved = "stage3_frontier_summary.json"
         report_campaign(dict(prices=prices, solved=dict(path=solved, sha256=file_sha256hex(dest / solved)),
                              track=edition, summary_schema="fixture"), dest, dest / "report")
         summary = dest / "report" / solved
-        editions[edition] = dict(prices=prices | {"path": f"{edition}/prices.json"}, case="full",
-                                 summary=dict(path=str(summary.relative_to(root)), sha256=file_sha256hex(summary)))
+        editions[edition] = dict(prices=prices | {"path": f"{edition}/prices.json"},
+                                 summary=dict(path=str(summary.relative_to(root)), sha256=file_sha256hex(summary)),
+                                 **({"cases": [n for n in cases if n in ("max", "mid", "min")]} if optimum else {"case": "full"}))
         if baseline is None:
-            baseline = _json(dest / "full/frontier.json")["points"][0]
+            baseline = _json(dest / next(iter(cases)) / "frontier.json")["points"][0]
     return editions, baseline, scope_digest
 
 
@@ -332,7 +341,7 @@ def _expert_scheme(roles, rates, scheme, tensors, module):
 def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
                    fixed_body=False, pure_text=False, text_mtp=False, mtp_residency=False, fixed_format=FORMATS[2], mixed=None,
                    body=BODY, planned=None, fixed_text=None, body_formats=None,
-                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None):
+                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None, optimum=False):
     def put(name, value):
         return write(root, name, codec.encoded(value))
 
@@ -522,7 +531,7 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
         arms.append(dict(checkpoint=dest.name, binding=binding))
     emb_stock = (emb_rt + ".gather", emb_res + embed_resident_delta) if embed_format else None
     editions, baseline, scope_digest = _reports(root, put, plan, topology, source, members, frames, wires, fixed_members,
-                                                fixed_format, mixed, body, body_formats, emb_stock=emb_stock)
+                                                fixed_format, mixed, body, body_formats, emb_stock=emb_stock, optimum=optimum)
     resident = baseline["resident_by_rank"][0]
     binding = dict(basis="unique_cuda_resident_tensors", scope_digest=scope_digest,
                    plan_inputs_sha256=plan["sha256"], source_files_sha256=source["sha256"])
@@ -2113,6 +2122,81 @@ def test_catalog_replays_frontier_and_reconstructs_census(tmp_path, monkeypatch,
     error = "fixed frame owners differ" if tamper == "census" else "frontier replay differs|wire or resident proof differs"
     with pytest.raises(ValueError, match=error):
         catalog_frontier(tmp_path, refs)
+
+
+def test_optimum_cases_package_one_exact_point_for_each_cap(packaged, capsys):
+    root = packaged(optimum=True)
+    work = root.parent
+    main([str(root), "verify", "--spec", str(work / "hf.json")])
+    assert "Verified" in capsys.readouterr().out
+    solved = _json(work / "blackwell/report/stage3_frontier_summary.json")["tracks"]["blackwell"]["cases"]
+    assert {name: (case["goal"], case["status"], len(case["points"])) for name, case in solved.items()} == {
+        name: ("optimum", "infeasible" if name == "none" else "complete", name != "none") for name in OPTIMUM["blackwell"]}
+    catalog = _open(root)
+    rows = catalog.table["frontiers"]
+    assert {edition: [row[:2] for row in curve] for edition, curve in rows.items()} == dict(
+        blackwell=[[gb_bytes("18"), 38], [gb_bytes("18.8"), 16], [gb_bytes("20.7"), 0]],
+        fp8=[[gb_bytes("18.8"), 16], [gb_bytes("20.7"), 0]], a16=[[gb_bytes("20.7"), 0]])
+    # The frontier catalog of the same campaign is the oracle: each case row is one of its rows, choices included.
+    exact = _open(packaged())
+    assert all(row in exact.table["frontiers"][edition] for edition, curve in rows.items() for row in curve)
+    assert len(exact.table["frontiers"]["blackwell"]) == 5
+    for edition, caps in dict(blackwell=("18", "19", "21"), fp8=("18.8", "21"), a16=("21",)).items():
+        for cap in map(gb_bytes, caps):
+            feasible = [(body[2] + head[2], gb_bytes("17") + body[1] + head[1])
+                        for body, head in product(*([_prices(module, fmt) for fmt in MENUS[edition]] for module in (BODY, HEAD)))
+                        if gb_bytes("17") + body[1] + head[1] <= cap]
+            picked = catalog.select(cap, edition)
+            assert (picked.loss_ticks, picked.resident_bytes) == min(feasible)
+    # No case has a cap between 19 GB and the maximum. The exact frontier has loss 8 at 19.5 GB.
+    assert catalog.select(gb_bytes("19.6"), "blackwell").loss_ticks == 16
+    assert exact.select(gb_bytes("19.6"), "blackwell").loss_ticks == 8
+    with pytest.raises(ValueError, match="blackwell requires at least 18000000000 resident bytes"):
+        catalog.select(gb_bytes("18") - 1, "blackwell")
+    grid = tier_grid(catalog, "blackwell", epsilon=0)
+    assert [(grid[name][0].resident_bytes, grid[name][0].loss_ticks) for name in ("min", "max")] == [
+        (gb_bytes("18"), 38), (gb_bytes("20.7"), 0)]
+    lone = tier_grid(catalog, "a16")
+    assert "max" not in lone and lone["min"][0].resident_bytes == gb_bytes("20.7")
+    assert catalog.index["tiers"]["blackwell-min"]["resident_bytes"] == gb_bytes("18")
+
+
+@pytest.mark.parametrize("optimum, change, error", [
+    (True, dict(cases=["max", "mid"]), "must reach the minimum resident bytes"),
+    (True, dict(cases=["mid", "min"]), "must include an uncapped solve"),
+    *((True, dict(cases=["max", "min", cap]), "only a resident cap") for cap in ("wire", "placement", "latency")),
+    (True, dict(cases=["max", "min", "none"]), "complete optimum solves with one point"),
+    (True, dict(cases=["max", "min", "max"]), "unique names"),
+    (True, dict(cases=[]), "non-empty list"),
+    (True, dict(case="max"), "either case or cases"),
+    (True, dict(cases=None), "either case or cases"),
+    (True, dict(cases=None, case="max"), "complete, unconstrained Stage 3 frontier"),
+    (False, dict(case=None, cases=["full"]), "complete optimum solves with one point"),
+])
+def test_catalog_refuses_cases_without_exact_optimum_endpoints(packaged, optimum, change, error):
+    work = packaged(optimum=optimum).parent
+    refs = _json(work / "hf.json")["variants"]["blackwell"] | change
+    with pytest.raises(ValueError, match=error):
+        catalog_frontier(work, {key: value for key, value in refs.items() if value is not None})
+
+
+def test_optimum_curve_requires_complete_cases_and_block_local_backings(packaged):
+    from prismaquant.pact_campaign_report import _optimum_curve
+
+    work = packaged(optimum=True).parent
+    solved = [_json(work / "blackwell" / name / "frontier.json") for name in ("max", "min")]
+    schedule, receipt = _json(work / "blackwell/schedule.json"), _json(work / "receipt.json")
+    curve = _optimum_curve(solved, schedule, receipt, {BODY, HEAD})
+    assert [point["resident_by_rank"] for point in curve["points"]] == [[gb_bytes("18")], [gb_bytes("20.7")]]
+    for change, error in (({"complete": False}, "complete optimum solves with one point"), ({"loss_scale": 2}, "different loss scales")):
+        with pytest.raises(ValueError, match=error):
+            _optimum_curve([solved[0] | change, solved[1]], schedule, receipt, {BODY, HEAD})
+    fixed = next(row for row in receipt["resident_inventory"] if row["backing"] == "fixed")
+    fixed["owners"].append(fixed["owners"][0] | {"module": "model.language_model.norm"})
+    assert _optimum_curve(solved, schedule, receipt, {BODY, HEAD}) == curve
+    fixed["owners"].append(fixed["owners"][0] | {"module": BODY})
+    with pytest.raises(ValueError, match="each resident backing in one block"):
+        _optimum_curve(solved, schedule, receipt, {BODY, HEAD})
 
 
 def test_grid_clips_card_aliases_and_keeps_saturation(packaged):
