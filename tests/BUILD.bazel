@@ -5625,6 +5625,22 @@ pq_py_library(
 )
 
 pq_py_test(
+    name = "test_wave3_perf_invariants",
+    path = "tests/test_wave3_perf_invariants.py",
+    library = ":test_wave3_perf_invariants_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/pact_runtime_rank_frames",
+        "//:tools/pact_runtime_scales",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
     name = "test_original_diagnostic_context_2149",
     path = "tests/test_original_diagnostic_context_2149.py",
     library = ":test_original_diagnostic_context_2149_lib",
@@ -8879,6 +8895,22 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
+)
+
+pq_py_library(
+    name = "test_wave3_perf_invariants_lib",
+    srcs = [
+        "test_wave3_perf_invariants.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/io_engine",
+        "//:prismaquant/pact_campaign_offload",
+        "//:tools/__init__",
+        "//:tools/pact_runtime_live",
+        "@pq_pip//pytest",
+        "@pq_pip//torch",
+    ],
 )
 
 pq_py_library(

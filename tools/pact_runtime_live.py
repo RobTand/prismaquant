@@ -139,10 +139,11 @@ class LiveProbe:
             return out
         return run
 
-    def begin(self, mode, prompts, routes, stop_after=None):
+    def begin(self, mode, prompts, routes=None, stop_after=None):
         self.mode, self.prompts, self.stop_after = mode, prompts, stop_after
         self.cut = False
-        self.routes = {k: tuple(self.torch.as_tensor(x, device="cuda") for x in v) for k,v in routes.items()}
+        if routes is not None:  # A phase uploads its static routes once. Later forwards of the phase omit them.
+            self.routes = {k: tuple(self.torch.as_tensor(x, device="cuda") for x in v) for k,v in routes.items()}
         if mode == "capture":
             self.inputs.clear()
             self.outputs.clear()
@@ -211,15 +212,18 @@ class LiveProbe:
 
     def isolate(self, order, cycles):
         self.torch.cuda.synchronize()
-        events = {}
+        events, same = {}, []
         for name in order:
             method, args, kwargs = self.inputs[name]
             self.torch.cuda._sleep(cycles)
             start = self.event()
-            out = method(*args, **kwargs)
+            out, ref = method(*args, **kwargs), self.outputs[name]
             events[name] = start, self.event()
-            require(self.torch.equal(out, self.outputs[name]), f"isolated output differs at {name}")
+            require(out.dtype == ref.dtype and out.shape == ref.shape, f"isolated output differs at {name}")
+            same.append((out == ref).all())  # Value equality on the device: NaN differs and -0.0 equals 0.0.
         self.torch.cuda.synchronize()
+        for name, ok in zip(order, self.torch.stack(same).tolist() if same else ()):
+            require(ok, f"isolated output differs at {name}")
         return {name: a.elapsed_time(b) for name,(a,b) in events.items()}
 
     def extensions(self, patterns):
