@@ -1031,7 +1031,7 @@ version = "1.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mbstrdecoder" },
-    { name = "typepy", extra = ["datetime"], marker = "extra == 'extra-11-prismaquant-serve' or extra == 'extra-11-prismaquant-task-suite' or extra != 'extra-11-prismaquant-test'" },
+    { name = "typepy", extra = ["datetime"] },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f1/6f/a801320bb388d965be9c370ec753cc33120e6cbe0069fa05644f05821975/dataproperty-1.1.1.tar.gz", hash = "sha256:a83af82a234edda5378a36fb092bc90dd554646c5e58202a310acf468ae81bc8", size = 42954, upload-time = "2026-05-09T10:33:42.212Z" }
 wheels = [
@@ -1159,12 +1159,12 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "datasets" },
     { name = "dill" },
-    { name = "fsspec", extra = ["http"], marker = "extra == 'extra-11-prismaquant-serve' or extra == 'extra-11-prismaquant-task-suite' or extra != 'extra-11-prismaquant-test'" },
+    { name = "fsspec", extra = ["http"] },
     { name = "huggingface-hub" },
     { name = "multiprocess" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra != 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-task-suite') or (extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-11-prismaquant-test' or extra != 'extra-11-prismaquant-serve'" },
     { name = "packaging" },
     { name = "pandas" },
     { name = "requests" },
@@ -1968,7 +1968,7 @@ dependencies = [
     { name = "more-itertools" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra != 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-task-suite') or (extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-11-prismaquant-test' or extra != 'extra-11-prismaquant-serve'" },
     { name = "pytablewriter" },
     { name = "rouge-score" },
     { name = "sacrebleu" },
@@ -1984,6 +1984,13 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+api = [
+    { name = "aiohttp" },
+    { name = "requests" },
+    { name = "tenacity" },
+    { name = "tiktoken" },
+    { name = "tqdm" },
+]
 hf = [
     { name = "accelerate" },
     { name = "peft" },
@@ -3320,8 +3327,7 @@ dependencies = [
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-11-prismaquant-test' or extra != 'extra-11-prismaquant-serve'" },
-    { name = "python-dateutil", version = "2.9.0.post0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-11-prismaquant-serve' or extra == 'extra-11-prismaquant-task-suite' or extra != 'extra-11-prismaquant-test'" },
-    { name = "python-dateutil", version = "4.0.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-11-prismaquant-test'" },
+    { name = "python-dateutil" },
     { name = "tzdata", marker = "sys_platform == 'emscripten' or sys_platform == 'win32' or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/55/b1/a10c0d1a7e3ce44eb42635771004aa503e3b9ddde0bd39c524dda65f7eff/pandas-3.1.0.tar.gz", hash = "sha256:ecb9b2d8a817b1e1ba1fdb90c0abe9eab31b4fdf2562b7a56b86ac66ace17e49", size = 5933421, upload-time = "2026-10-22T11:57:03.087Z" }
@@ -3545,9 +3551,10 @@ serve = [
     { name = "vllm" },
 ]
 task-suite = [
-    { name = "lm-eval", extra = ["hf"], marker = "extra == 'extra-11-prismaquant-serve' or extra == 'extra-11-prismaquant-task-suite' or extra != 'extra-11-prismaquant-test'" },
+    { name = "lm-eval", extra = ["api", "hf"], marker = "extra == 'extra-11-prismaquant-serve' or extra == 'extra-11-prismaquant-task-suite' or extra != 'extra-11-prismaquant-test'" },
 ]
 test = [
+    { name = "lm-eval", extra = ["api"], marker = "extra == 'extra-11-prismaquant-test'" },
     { name = "pillow" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -3563,7 +3570,8 @@ requires-dist = [
     { name = "compressed-tensors", specifier = ">=0.15" },
     { name = "datasets", specifier = ">=3.0" },
     { name = "gguf", specifier = ">=0.17" },
-    { name = "lm-eval", extras = ["hf"], marker = "extra == 'task-suite'", specifier = "==0.4.12" },
+    { name = "lm-eval", extras = ["api"], marker = "extra == 'test'", specifier = "==0.4.12" },
+    { name = "lm-eval", extras = ["hf", "api"], marker = "extra == 'task-suite'", specifier = "==0.4.12" },
     { name = "ninja", specifier = ">=1.11" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pillow", specifier = ">=10.0" },
@@ -4147,7 +4155,7 @@ dependencies = [
     { name = "setuptools" },
     { name = "tabledata" },
     { name = "tcolorpy" },
-    { name = "typepy", extra = ["datetime"], marker = "extra == 'extra-11-prismaquant-serve' or extra == 'extra-11-prismaquant-task-suite' or extra != 'extra-11-prismaquant-test'" },
+    { name = "typepy", extra = ["datetime"] },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f6/a1/617730f290f04d347103ab40bf67d317df6691b14746f6e1ea039fb57062/pytablewriter-1.2.1.tar.gz", hash = "sha256:7bd0f4f397e070e3b8a34edcf1b9257ccbb18305493d8350a5dbc9957fced959", size = 619241, upload-time = "2025-01-01T15:37:00.04Z" }
 wheels = [
@@ -4213,68 +4221,12 @@ wheels = [
 name = "python-dateutil"
 version = "2.9.0.post0"
 source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version >= '3.14' and platform_machine == 's390x' and sys_platform == 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and platform_machine == 's390x' and sys_platform == 'emscripten' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and platform_machine == 's390x' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version == '3.13.*' and platform_machine == 's390x' and sys_platform == 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.13' and platform_machine == 's390x' and sys_platform == 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version == '3.13.*' and platform_machine == 's390x' and sys_platform == 'emscripten' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.13' and platform_machine == 's390x' and sys_platform == 'emscripten' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version == '3.13.*' and platform_machine == 's390x' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.13' and platform_machine == 's390x' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and platform_machine != 's390x' and sys_platform == 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and platform_machine != 's390x' and sys_platform == 'emscripten' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and platform_machine != 's390x' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version == '3.13.*' and platform_machine != 's390x' and sys_platform == 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.13' and platform_machine != 's390x' and sys_platform == 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version == '3.13.*' and platform_machine != 's390x' and sys_platform == 'emscripten' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.13' and platform_machine != 's390x' and sys_platform == 'emscripten' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version == '3.13.*' and platform_machine != 's390x' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.13' and platform_machine != 's390x' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and platform_machine == 's390x' and sys_platform == 'darwin' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version == '3.13.*' and platform_machine == 's390x' and sys_platform == 'darwin' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.13' and platform_machine == 's390x' and sys_platform == 'darwin' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and platform_machine != 's390x' and sys_platform == 'darwin' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version == '3.13.*' and platform_machine != 's390x' and sys_platform == 'darwin' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.13' and platform_machine != 's390x' and sys_platform == 'darwin' and extra == 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and sys_platform == 'win32' and extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten' and extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.14' and sys_platform == 'win32' and extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version >= '3.14' and sys_platform == 'darwin' and extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-    "python_full_version < '3.14' and sys_platform == 'darwin' and extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test'",
-]
 dependencies = [
-    { name = "six", marker = "extra == 'extra-11-prismaquant-serve' or extra == 'extra-11-prismaquant-task-suite' or extra != 'extra-11-prismaquant-test'" },
+    { name = "six" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/66/c0/0c8b6ad9f17a802ee498c46e004a0eb49bc148f2fd230864601a86dcf6db/python-dateutil-2.9.0.post0.tar.gz", hash = "sha256:37dd54208da7e1cd875388217d5e00ebd4179249f90fb72437e91a35459a0ad3", size = 342432, upload-time = "2024-03-01T18:36:20.211Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ec/57/56b9bcc3c9c6a792fcbaf139543cee77261f3651ca9da0c93f5c1221264b/python_dateutil-2.9.0.post0-py2.py3-none-any.whl", hash = "sha256:a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427", size = 229892, upload-time = "2024-03-01T18:36:18.57Z" },
-]
-
-[[package]]
-name = "python-dateutil"
-version = "4.0.0"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version >= '3.14' and sys_platform == 'win32'",
-    "python_full_version >= '3.14' and sys_platform == 'emscripten'",
-    "python_full_version >= '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version < '3.14' and sys_platform == 'win32'",
-    "python_full_version < '3.14' and sys_platform == 'emscripten'",
-    "python_full_version < '3.14' and sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32'",
-    "python_full_version >= '3.14' and sys_platform == 'darwin'",
-    "python_full_version < '3.14' and sys_platform == 'darwin'",
-]
-dependencies = [
-    { name = "tzdata", marker = "extra == 'extra-11-prismaquant-test'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/18/39/b3927f3616f6223832f9b760e4208e8a7c7e1dea2b4d9ad7d32a5d214c3a/python_dateutil-4.0.0.tar.gz", hash = "sha256:d7295ff14fdc0f92f662100bfb6c551d160ca090f2939f1ec5b9794265c03f06", size = 250419, upload-time = "2026-11-01T07:02:42.426Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/2f/a9/52b89563d154433d79b51ed1eb4842bf7334cb2696891a7fe135618853d7/python_dateutil-4.0.0-py3-none-any.whl", hash = "sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c", size = 92853, upload-time = "2026-11-01T07:02:40.797Z" },
 ]
 
 [[package]]
@@ -4671,7 +4623,7 @@ dependencies = [
     { name = "nltk" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra != 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-task-suite') or (extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-11-prismaquant-test' or extra != 'extra-11-prismaquant-serve'" },
     { name = "six" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/e2/c5/9136736c37022a6ad27fea38f3111eb8f02fe75d067f9a985cc358653102/rouge_score-0.1.2.tar.gz", hash = "sha256:c7d4da2683e68c9abf0135ef915d63a46643666f848e558a1b9f7ead17ff0f04", size = 17400, upload-time = "2022-07-22T22:46:22.909Z" }
@@ -4766,7 +4718,7 @@ dependencies = [
     { name = "lxml" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra != 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-task-suite') or (extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-11-prismaquant-test' or extra != 'extra-11-prismaquant-serve'" },
     { name = "portalocker" },
     { name = "regex" },
     { name = "tabulate" },
@@ -4809,7 +4761,7 @@ dependencies = [
     { name = "narwhals" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra != 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-task-suite') or (extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-11-prismaquant-test' or extra != 'extra-11-prismaquant-serve'" },
     { name = "scipy" },
     { name = "threadpoolctl" },
 ]
@@ -4860,7 +4812,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.13' and extra == 'extra-11-prismaquant-serve') or (extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra == 'extra-11-prismaquant-task-suite' and extra == 'extra-11-prismaquant-test')" },
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "(extra == 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-test') or (extra != 'extra-11-prismaquant-serve' and extra == 'extra-11-prismaquant-task-suite') or (extra != 'extra-11-prismaquant-serve' and extra != 'extra-11-prismaquant-test')" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-11-prismaquant-test' or extra != 'extra-11-prismaquant-serve'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7e/74/66de6258867beb2ef08f35f9f2ac017a52cacd5081714d239ff1a442d458/scipy-1.18.1.tar.gz", hash = "sha256:52c4b7422442aba924d03ad4019852b08a92e64ea187b933135687bfe2747307", size = 30781235, upload-time = "2026-08-21T23:28:50.599Z" }
 wheels = [
@@ -5163,6 +5115,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/80/cc/44f2d81d8f9093aad81c3467a5bf5718d2b5f786e887b6e4adcfc17ec6b9/tcolorpy-0.1.7.tar.gz", hash = "sha256:0fbf6bf238890bbc2e32662aa25736769a29bf6d880328f310c910a327632614", size = 299437, upload-time = "2024-12-29T15:24:23.847Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/05/a2/ed023f2edd1e011b4d99b6727bce8253842d66c3fbf9ed0a26fc09a92571/tcolorpy-0.1.7-py3-none-any.whl", hash = "sha256:26a59d52027e175a37e0aba72efc99dda43f074db71f55b316d3de37d3251378", size = 8096, upload-time = "2024-12-29T15:24:21.33Z" },
+]
+
+[[package]]
+name = "tenacity"
+version = "9.2.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/82/9e/497c1c8ebe5a5b5d1d4a7511aea22c0bb1a97e3170d98abdef0e1b34265a/tenacity-9.2.1.tar.gz", hash = "sha256:a606b5c808d0cded4a359d5b9932d867ff2a6a6b64d37350260fd01bbdf83839", size = 58261, upload-time = "2026-10-07T12:13:01.633Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d6/26/1ff2b0721ac66a3ec5b1402b333110b352ab0a8724052ac279a7b82d40c4/tenacity-9.2.1-py3-none-any.whl", hash = "sha256:9e56f17539296baab7beabb08b92f6ee3d7be92d8be72d763360677c2ad6580e", size = 32310, upload-time = "2026-10-07T12:13:00.102Z" },
 ]
 
 [[package]]
@@ -5622,7 +5583,7 @@ wheels = [
 [package.optional-dependencies]
 datetime = [
     { name = "packaging" },
-    { name = "python-dateutil", version = "2.9.0.post0", source = { registry = "https://pypi.org/simple" } },
+    { name = "python-dateutil" },
     { name = "pytz" },
 ]
 

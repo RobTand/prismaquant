@@ -256,7 +256,9 @@ def test_load_pin_isolates_nested_when_unavailable_and_source_sha_respects_monke
     original = ext.when_unavailable[mode]["decoder"]
     ext.when_unavailable[mode]["decoder"] = "mutated-in-test"
 
+    first.serving_native_libraries[0].when_unavailable["decoder"] = "mutated-in-test"
     second = load_tessera_serving_runtime_pin()
+    assert second.native_library_rows() == _pin_payload()["serving_native_libraries"]
     assert second.serving_native_extensions[0].when_unavailable[mode]["decoder"] == original
 
     sentinel = "a" * 64
@@ -266,6 +268,14 @@ def test_load_pin_isolates_nested_when_unavailable_and_source_sha_respects_monke
         lambda: type("_StubPin", (), {"serving_source_sha256": sentinel})(),
     )
     assert pin_module.pinned_serving_source_sha256() == sentinel
+
+
+def test_native_libraries_parse_without_stock_overrides():
+    payload = _pin_payload()
+    del payload["serving_stock_override_libraries"]
+    pin = parse_tessera_serving_runtime_pin(payload)
+    assert pin.native_library_rows() == payload["serving_native_libraries"]
+    assert pin.stock_override_library_rows() == []
 
 
 def test_library_matchers_overlap_is_symmetric_and_consistent():

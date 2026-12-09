@@ -14,6 +14,9 @@
  "_yaml": [
   "pyyaml"
  ],
+ "absl": [
+  "absl-py"
+ ],
  "accelerate": [
   "accelerate"
  ],
@@ -44,11 +47,20 @@
  "certifi": [
   "certifi"
  ],
+ "chardet": [
+  "chardet"
+ ],
  "charset_normalizer": [
   "charset-normalizer"
  ],
  "click": [
   "click"
+ ],
+ "cloudpickle": [
+  "cloudpickle"
+ ],
+ "colorama": [
+  "colorama"
  ],
  "compressed_tensors": [
   "compressed-tensors"
@@ -56,14 +68,23 @@
  "coverage": [
   "coverage"
  ],
+ "dataproperty": [
+  "dataproperty"
+ ],
  "datasets": [
   "datasets"
  ],
  "dateutil": [
   "python-dateutil"
  ],
+ "defusedxml": [
+  "defusedxml"
+ ],
  "dill": [
   "dill"
+ ],
+ "evaluate": [
+  "evaluate"
  ],
  "execnet": [
   "execnet"
@@ -110,8 +131,17 @@
  "jinja2": [
   "jinja2"
  ],
+ "joblib": [
+  "joblib"
+ ],
+ "lm_eval": [
+  "lm-eval"
+ ],
  "loguru": [
   "loguru"
+ ],
+ "lxml": [
+  "lxml"
  ],
  "markdown_it": [
   "markdown-it-py"
@@ -119,8 +149,14 @@
  "markupsafe": [
   "markupsafe"
  ],
+ "mbstrdecoder": [
+  "mbstrdecoder"
+ ],
  "mdurl": [
   "mdurl"
+ ],
+ "more_itertools": [
+  "more-itertools"
  ],
  "mpmath": [
   "mpmath"
@@ -131,11 +167,17 @@
  "multiprocess": [
   "multiprocess"
  ],
+ "narwhals": [
+  "narwhals"
+ ],
  "networkx": [
   "networkx"
  ],
  "ninja": [
   "ninja"
+ ],
+ "nltk": [
+  "nltk"
  ],
  "numpy": [
   "numpy"
@@ -146,11 +188,17 @@
  "pandas": [
   "pandas"
  ],
+ "pathvalidate": [
+  "pathvalidate"
+ ],
  "pkg_resources": [
   "setuptools"
  ],
  "pluggy": [
   "pluggy"
+ ],
+ "portalocker": [
+  "portalocker"
  ],
  "propcache": [
   "propcache"
@@ -173,6 +221,9 @@
  "pygments": [
   "pygments"
  ],
+ "pytablewriter": [
+  "pytablewriter"
+ ],
  "pytest": [
   "pytest"
  ],
@@ -181,6 +232,9 @@
  ],
  "pytest_timeout": [
   "pytest-timeout"
+ ],
+ "pytz": [
+  "pytz"
  ],
  "regex": [
   "regex"
@@ -191,8 +245,17 @@
  "rich": [
   "rich"
  ],
+ "rouge_score": [
+  "rouge-score"
+ ],
+ "sacrebleu": [
+  "sacrebleu"
+ ],
  "safetensors": [
   "safetensors"
+ ],
+ "scipy": [
+  "scipy"
  ],
  "setuptools": [
   "setuptools"
@@ -203,11 +266,41 @@
  "shellingham": [
   "shellingham"
  ],
+ "six": [
+  "six"
+ ],
+ "sklearn": [
+  "scikit-learn"
+ ],
+ "sqlitedict": [
+  "sqlitedict"
+ ],
  "sympy": [
   "sympy"
  ],
+ "tabledata": [
+  "tabledata"
+ ],
+ "tabulate": [
+  "tabulate"
+ ],
+ "tcolorpy": [
+  "tcolorpy"
+ ],
+ "tenacity": [
+  "tenacity"
+ ],
  "tessera": [
   "tessera-quant"
+ ],
+ "threadpoolctl": [
+  "threadpoolctl"
+ ],
+ "tiktoken": [
+  "tiktoken"
+ ],
+ "tiktoken_ext": [
+  "tiktoken"
  ],
  "tokenizers": [
   "tokenizers"
@@ -224,6 +317,9 @@
  "transformers": [
   "transformers"
  ],
+ "typepy": [
+  "typepy"
+ ],
  "typer": [
   "typer"
  ],
@@ -233,11 +329,11 @@
  "typing_inspection": [
   "typing-inspection"
  ],
- "tzdata": [
-  "tzdata"
- ],
  "urllib3": [
   "urllib3"
+ ],
+ "word2number": [
+  "word2number"
  ],
  "xdist": [
   "pytest-xdist"
