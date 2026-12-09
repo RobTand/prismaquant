@@ -8,7 +8,6 @@ not produce an exportable cost table or authorize an export.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import pickle
@@ -23,6 +22,7 @@ from .allocator_candidates import (
 )
 from .allocator_solver import solve_with_promotion
 from .cluster_campaign import _atomic_write_new_bytes
+from .digests import DIRECT_ASCII_INDENT2_LAX, bytes_sha256hex
 from .joint_aura_rows import assignment_probe_summary
 from .tessera_formats import (family_q256_bounds, get_tessera_family,
                               parse_tessera_format_name, realisable_rungs)
@@ -334,7 +334,7 @@ def _read_bound(bound, label):
     _require(isinstance(bound, dict) and set(bound) == {'path', 'sha256'},
              f'{label}: path and SHA256 binding required')
     raw = Path(bound['path']).read_bytes()
-    _require(hashlib.sha256(raw).hexdigest() == bound['sha256'],
+    _require(bytes_sha256hex(raw) == bound['sha256'],
              f'{label}: input bytes changed')
     return raw
 
@@ -400,14 +400,14 @@ def propose_from_bound_inputs(*, joint_binding, plan_binding, output_path,
     _require(not target.exists(), 'proposal destination already exists')
     layer_target = target.with_suffix(target.suffix + '.validation-layer-config.json')
     _require(not layer_target.exists(), 'validation layer config destination already exists')
-    raw = (json.dumps(proposal, indent=2, sort_keys=True) + '\n').encode()
+    raw = (DIRECT_ASCII_INDENT2_LAX.text(proposal) + '\n').encode()
     config = validation_layer_config(bound, proposal,
-                                    proposal_sha256=hashlib.sha256(raw).hexdigest(),
+                                    proposal_sha256=bytes_sha256hex(raw),
                                     profile=detect_profile(plan['model']),
                                     serving_target=serving_target)
     _atomic_write_new_bytes(target, raw)
     _atomic_write_new_bytes(layer_target,
-        (json.dumps(config, indent=2, sort_keys=True) + '\n').encode())
+        (DIRECT_ASCII_INDENT2_LAX.text(config) + '\n').encode())
     return proposal
 
 

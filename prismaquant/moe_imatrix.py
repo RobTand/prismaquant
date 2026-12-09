@@ -20,7 +20,6 @@ codebook lane and was archived with it on 2026-09-25, #1304.)
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Mapping
@@ -32,6 +31,8 @@ import torch
 import torch.nn.functional as F
 
 from safetensors import safe_open
+
+from .digests import IncrementalSha256, bytes_sha256digest
 
 
 @dataclass(frozen=True)
@@ -486,7 +487,7 @@ def synthesize_packed_expert_col_weights(
                     # entry selects only slot zero at top-k=2), while an
                     # expert-by-expert cap destroys observed expert frequency.
                     seed = int.from_bytes(
-                        hashlib.sha256(qn.encode("utf-8")).digest()[:8],
+                        bytes_sha256digest(qn.encode("utf-8"))[:8],
                         "little",
                     ) & ((1 << 63) - 1)
                     generator = torch.Generator(device="cpu")
@@ -670,7 +671,7 @@ def synthesize_unrouted_expert_col_weights(
 IMATRIX_VALUE_HASH_SCHEMA = "prismaquant.cb_imatrix_values.v1"
 
 
-def _frame(digest: "hashlib._Hash", payload: bytes) -> None:
+def _frame(digest: IncrementalSha256, payload: bytes) -> None:
     digest.update(len(payload).to_bytes(8, byteorder="little", signed=False))
     digest.update(payload)
 
@@ -682,7 +683,7 @@ def canonical_imatrix_sha256(
 
     if not isinstance(col_weights, Mapping) or not col_weights:
         raise ValueError("imatrix values must be a nonempty mapping")
-    digest = hashlib.sha256()
+    digest = IncrementalSha256()
     digest.update((IMATRIX_VALUE_HASH_SCHEMA + "\0").encode("utf-8"))
     if any(not isinstance(name, str) or not name for name in col_weights):
         raise ValueError("imatrix qnames must be nonempty strings")

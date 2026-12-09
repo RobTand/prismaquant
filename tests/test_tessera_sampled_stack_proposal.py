@@ -1,5 +1,7 @@
 """A pilot zero is observable only inside a complete atomic serving stack."""
 import copy
+import hashlib
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +12,8 @@ from prismaquant import tessera_expert_projection as tep
 from prismaquant.joint_aura_rows import joint_identity_sha256, make_joint_aura_entry
 from prismaquant.production_weight_cache import _cb_cache_tensor_identity
 from prismaquant.tessera_joint_eval_panel import make_panel
-from prismaquant.tessera_sampled_stack_proposal import propose_bound_payload
+from prismaquant import tessera_sampled_stack_proposal as proposal_module
+from prismaquant.tessera_sampled_stack_proposal import _read_bound, propose_bound_payload
 from test_tessera_expert_projection import STACK, _declared, _projection
 from test_tessera_joint_allocation import fixture
 
@@ -406,3 +409,22 @@ def test_followup_requests_the_selected_stack_operator():
     lower, upper = (candidate_format(family.format_name(r), FP8_T2) for r in (1023, 1025))
     costs = {"expert0": {family.format_name(1023): {}, upper: {}}, "expert1": {upper: {}}}
     assert _missing_neighbor_formats(t2, family, 1024, costs, costs) == [lower]
+
+
+def test_read_bound_keeps_the_old_sha256_check_and_refusals(tmp_path):
+    """PQ #2542: the bytes_sha256hex route accepts and refuses as hashlib did."""
+    path = tmp_path / 'bound.json'
+    path.write_bytes(b'{"a": 1}\n\xff')
+    good = {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+    assert _read_bound(good, 'pilot') == path.read_bytes()
+    with pytest.raises(ValueError, match='^pilot: input bytes changed$'):
+        _read_bound({**good, 'sha256': '0' * 64}, 'pilot')
+    with pytest.raises(ValueError, match='^pilot: path and SHA256 binding required$'):
+        _read_bound({'path': str(path)}, 'pilot')
+
+
+def test_proposal_module_routes_every_digest_and_pretty_file_through_its_owner():
+    """PQ #2542: no raw hashlib or sorted json.dumps site is left in the module."""
+    source = inspect.getsource(proposal_module)
+    assert 'hashlib' not in source and 'sort_keys' not in source
+    assert source.count("DIRECT_ASCII_INDENT2_LAX.text(") == 2
