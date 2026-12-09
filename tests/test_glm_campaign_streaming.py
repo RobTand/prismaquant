@@ -634,6 +634,29 @@ def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
     manifest = root / "capture_manifest.json"
     from prismaquant import tessera_calibration_cache as capture
 
+    if admit_head:  # Both snapshot policies encode the same lm_head anchors: reuse only an argument-identical encode.
+        from copy import deepcopy
+        from prismaquant import tessera_render
+        encode, seen = tessera_render.encode_tessera_unit, []
+
+        def same(a, b):
+            if isinstance(a, torch.Tensor):
+                return (isinstance(b, torch.Tensor) and (a.dtype, a.shape, a.device) == (b.dtype, b.shape, b.device)
+                        and torch.equal(a, b))
+            if isinstance(a, dict):
+                return isinstance(b, dict) and a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+            if isinstance(a, (list, tuple)):
+                return type(a) is type(b) and len(a) == len(b) and all(map(same, a, b))
+            return type(a) is type(b) and a == b
+
+        def memo(*args, **kwargs):
+            hit = next((out for call, out in seen if same(call, (args, kwargs))), None)
+            if hit is not None:
+                return hit[0].clone(), hit[1]
+            render, blob = encode(*args, **kwargs)
+            seen.append((deepcopy((args, kwargs)), (render.clone(), blob)))
+            return render, blob
+        monkeypatch.setattr(tessera_render, "encode_tessera_unit", memo)
     for policy in ("whole-layer-v1", "selected-tensors-v1") if admit_head else ("whole-layer-v1",):
         out = tmp_path / f"{policy}.pkl"
         argv = [*common, "--out", str(out), "--cache-dir", str(tmp_path / policy),
