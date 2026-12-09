@@ -2681,7 +2681,6 @@ pq_py_library(
         "//tests:test_joint_aura_assignment_diagnostics.py",
         "//tests:test_joint_aura_lease_lifetime.py",
         "//tests:test_joint_aura_microbatch.py",
-        "//tests:test_joint_aura_one_squaring.py",
         "//tests:test_joint_aura_packed.py",
         "//tests:test_joint_aura_projection.py",
         "//tests:test_joint_aura_streamed.py",

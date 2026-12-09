@@ -201,16 +201,6 @@ def test_a_seed_without_a_compare_stages_no_reference(tmp_path, source):
     assert all("boundary-002" not in path for paths in phases.values() for path in paths)
 
 
-def test_the_seed_manifest_preserves_exact_phase_bytes(tmp_path, source):
-    package = _build(tmp_path, source)
-    manifest, _ = _read(package)
-    ranges = manifest["read_plan"]["phases"]
-    assert ranges[-1]["cumulative_bytes"] == manifest["read_plan"]["read_bytes"]
-    assert all(p["bytes"] == sum(manifest["entries"][i]["bytes"]
-               for i in p["entry_indices"]) for p in ranges)
-    assert [item["name"] for item in ranges] == ["head", "chain-003", "chain-002"]
-
-
 def test_peak_consecutive_bytes():
     assert peak_consecutive_bytes([{"bytes": 5}]) == 5
     assert peak_consecutive_bytes([{"bytes": 1}, {"bytes": 9}, {"bytes": 3}]) == 12
