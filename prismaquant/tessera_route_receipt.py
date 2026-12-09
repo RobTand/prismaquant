@@ -230,15 +230,17 @@ def parse_census_json(text, *, where):
 
 
 def _current_scoped_contract():
-    """Read the packaged contract only when the serving pin binds its exact bytes (#6080)."""
+    """Parse the packaged contract only after the serving pin binds the bytes read (#6080, #6118)."""
+    from dataclasses import replace
     from importlib.resources import as_file
     from . import tessera_runtime_contract as runtime
-    from .lane_eligibility import load_eligibility_table, load_published_formats
+    from .lane_eligibility import LaneContractSnapshot
     from .tessera_serving_runtime_pin import load_tessera_serving_runtime_pin, require_exact_tessera_runtime_pin
     with as_file(runtime.contract_path()) as path:
-        table = load_eligibility_table(contract_path=path)
-        require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=table.contract_sha256)
-        return table, load_published_formats(contract_path=path)
+        raw = path.read_bytes()
+    require_exact_tessera_runtime_pin(load_tessera_serving_runtime_pin(), installed_contract_sha256=bytes_sha256hex(raw))
+    snapshot = LaneContractSnapshot.from_bytes(raw, str(path))
+    return replace(snapshot.eligibility, runtime_version=""), snapshot.published_formats
 
 
 #: The one rule for a flat legacy census on a box with a current runtime,
