@@ -26,6 +26,7 @@ import sys
 from contextlib import contextmanager
 
 from .digests import bytes_sha256hex, is_sha256hex
+from .rust_engines import locate_engine
 
 BINARY_ENV = "PRISMAQUANT_MEASURED_PRICES_RS"
 PIN_ENV = "PRISMAQUANT_MEASURED_PRICES_RS_SHA256"
@@ -72,13 +73,8 @@ def _verified_bytes(path: str, pin: str) -> bytes:
 
 @contextmanager
 def kernel():
-    """A sealed descriptor holding the verified kernel bytes, or None when unconfigured."""
-    path, pin = os.environ.get(BINARY_ENV), os.environ.get(PIN_ENV)
-    if path is None and pin is None:
-        yield None
-        return
-    if path is None:
-        raise ValueError(f"{PIN_ENV} is set without {BINARY_ENV}")
+    """A sealed descriptor holding the verified kernel bytes."""
+    path, pin = locate_engine("pq-measured-prices-rs")
     if not is_sha256hex(pin or ""):
         raise ValueError(f"{BINARY_ENV} requires a trusted binary SHA-256 in {PIN_ENV}")
     data = _verified_bytes(path, pin)

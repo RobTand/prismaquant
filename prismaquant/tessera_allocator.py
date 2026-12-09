@@ -44,7 +44,8 @@ from .tessera_formats import (
     TesseraRateSurface,
     get_tessera_family,
 )
-from .digests import DIRECT_ASCII_STRICT
+from .digests import DIRECT_ASCII_STRICT, bytes_sha256hex
+from .rust_engines import locate_engine, seal_engine
 
 
 TESSERA_ALLOCATOR_CANDIDATE_SCHEMA = (
@@ -178,18 +179,20 @@ def _declined(stderr: bytes) -> bool:
     )
 
 
-def _engine() -> str | None:
-    """The engine path, validated; ``None`` only when ``PQ_TESSERA_ALLOCATOR_RS`` is absent.
+def _engine() -> tuple[str, bytes | None]:
+    """The path of the engine that :func:`prismaquant.rust_engines.locate_engine` finds, and its verified bytes.
 
-    A variable that is present, even empty, must name an absolute, normalized path with no
+    The path must name an absolute, normalized path with no
     symlink in any component, to a regular file the kernel would let the caller execute
-    (``faccessat2`` with effective ids, so execute-only binaries and ACLs count). Every call
-    checks it, before any wire eligibility test, so a broken configuration cannot be bypassed.
+    (``faccessat2`` with effective ids, so execute-only binaries and ACLs count). With a pin
+    (a manifest always gives one), the bytes read through that one descriptor must hash to
+    it, and the caller runs a sealed copy of exactly those bytes. Without one (a binary that
+    ``PQ_TESSERA_ALLOCATOR_RS`` names) there is nothing to verify: the bytes are ``None`` and
+    the caller runs the path. Every call checks it, before any wire eligibility test, so a
+    broken configuration cannot be bypassed.
     """
 
-    path = os.environ.get(TESSERA_ALLOCATOR_RS_ENV)
-    if path is None:
-        return None
+    path, pin = locate_engine("pq-tessera-allocator-rs")
     parts = path.split("/")[1:] if path.startswith("/") else []
     if not parts or any(part in ("", ".", "..") for part in parts):
         raise TesseraEngineError(f"{TESSERA_ALLOCATOR_RS_ENV} must be an absolute normalized path: {path!r}")
@@ -198,10 +201,12 @@ def _engine() -> str | None:
         fds.append(os.open("/", os.O_RDONLY | os.O_DIRECTORY))
         for part in parts[:-1]:
             fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
-        leaf = getattr(os, "O_PATH", os.O_RDONLY | os.O_NONBLOCK) | os.O_NOFOLLOW
-        fds.append(os.open(parts[-1], leaf, dir_fd=fds[-1]))
+        leaf = (getattr(os, "O_PATH", os.O_RDONLY | os.O_NONBLOCK) if pin is None else os.O_RDONLY | os.O_NONBLOCK)
+        fds.append(os.open(parts[-1], leaf | os.O_NOFOLLOW, dir_fd=fds[-1]))
         regular = stat.S_ISREG(os.fstat(fds[-1]).st_mode)
         executable = os.access(parts[-1], os.X_OK, dir_fd=fds[-2], effective_ids=True, follow_symlinks=False)
+        data = (b"".join(iter(lambda: os.read(fds[-1], 1 << 20), b""))
+                if pin is not None and regular and executable else None)
     except (OSError, NotImplementedError) as error:
         raise TesseraEngineError(f"{TESSERA_ALLOCATOR_RS_ENV} {path!r} is unusable: {error}") from error
     finally:
@@ -209,7 +214,9 @@ def _engine() -> str | None:
             os.close(fd)
     if not regular or not executable:
         raise TesseraEngineError(f"{TESSERA_ALLOCATOR_RS_ENV} {path!r} is not an executable regular file")
-    return path
+    if data is not None and bytes_sha256hex(data) != pin:
+        raise TesseraEngineError(f"{TESSERA_ALLOCATOR_RS_ENV} {path!r} does not hash to its pin {pin}")
+    return path, data
 
 
 _REPLY_KEYS = {
@@ -220,28 +227,33 @@ _REPLY_KEYS = {
 
 
 def _rust(op: str, **body: object) -> Mapping[str, object] | None:
-    """Run one op on the opt-in binary named by ``PQ_TESSERA_ALLOCATOR_RS``.
+    """Run one op on a sealed copy of the engine that ``_engine`` verified.
 
-    ``None`` means "run the Python reference". That happens only when the variable is absent,
-    when the request holds an integer beyond Python's decimal-text limit (outside the wire
-    subset), or when the engine declines a well-formed request: exit 2, a ``domain`` diagnostic
-    on stderr and nothing on stdout. Every other outcome with the variable present is an engine
-    failure and raises: an invalid path (see ``_engine``), a missing or unrunnable binary, any
+    ``None`` means "run the Python reference". That happens only when the request holds an
+    integer beyond Python's decimal-text limit (outside the wire subset), or when the engine
+    declines a well-formed request: exit 2, a ``domain`` diagnostic on stderr and nothing on
+    stdout. Every other outcome is an engine failure and raises: an invalid path (see ``_engine``), a missing or unrunnable binary, any
     other exit status, output that is not strict JSON with exactly the op's keys, and a foreign
     schema.
     """
 
-    path = _engine()
-    if path is None:
+    engine = _engine()
+    if engine is None:
         return None
+    path, data = engine
     try:
         request = json.dumps({"schema": _RS_REQUEST, "op": op, **body}).encode()
     except ValueError:
         return None
+    fd = None if data is None else seal_engine(data, "pq-tessera-allocator-rs")
     try:
-        done = subprocess.run([path], input=request, capture_output=True, timeout=600)
+        done = subprocess.run([path] if fd is None else [f"/proc/self/fd/{fd}"], input=request,
+                              capture_output=True, timeout=600, pass_fds=() if fd is None else (fd,))
     except (OSError, subprocess.SubprocessError) as error:
         raise TesseraEngineError(f"cannot run {path!r}: {error}") from error
+    finally:
+        if fd is not None:
+            os.close(fd)
     if done.returncode == 2 and not done.stdout and _declined(done.stderr):
         return None
     if done.returncode != 0:

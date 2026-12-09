@@ -26,7 +26,7 @@ from prismaquant.pact_campaign_package import _stable_shard
 SCRATCH, GIB = Path(sys.argv[1]), float(sys.argv[2]) if len(sys.argv) > 2 else 4.0
 WORKERS = len(os.sched_getaffinity(0))
 RUST = io_rs.library
-assert RUST() is not None, "no pq-io-rs library: set PQ_IO_RS and PQ_IO_RS_SHA256, or run where PINS resolves"
+RUST()  # refuses when rust_engines.locate_engine finds no pq-io-rs
 
 
 def engine(name):

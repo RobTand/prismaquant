@@ -5664,15 +5664,16 @@ def test_campaign_case_inputs_omits_backend_so_replay_honors_frontier_backend(tm
     checks = replay_pareto_v2(doc, raw, digest, point_id=None, **inputs)
     assert checks
 
-    # Also verify _replay_campaign_frontier honors a Rust frontier's recorded backend even on a Python-default host.
+    # Also verify _replay_campaign_frontier honors a Rust frontier's recorded backend on a host with no engine.
     from prismaquant.pact_campaign_report import _replay_campaign_frontier
     monkeypatch.delenv("PACT_SOLVE_RS", raising=False)
     monkeypatch.delenv("PACT_SOLVE_RS_SHA256", raising=False)
     rust_doc = dict(doc, solver_backend="rust", solver_binary_sha256="b" * 64)
     rust_raw = DIRECT_ASCII_STRICT.encoded(rust_doc)
     rust_ref = write(tmp_path, "rust_frontier.json", rust_raw)
-    monkeypatch.setattr("prismaquant.io_buffers.rust_manifest_crate_pin", lambda _crate: None)
-    with pytest.raises(ValueError, match="trusted binary"):
+    monkeypatch.setattr("prismaquant.rust_engines._manifest_docs", lambda: ())
+    monkeypatch.setattr("prismaquant.rust_engines._engines", {})
+    with pytest.raises(ValueError, match="no pact-solve-rs engine"):
         _replay_campaign_frontier(
             tmp_path,
             {"frontier": rust_ref, "points": {p["point_id"]: {} for p in rust_doc["points"]}},

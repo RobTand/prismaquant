@@ -28,7 +28,7 @@ counts = Counter()
 def compare(problem, *, backend="python", **kwargs):
     if backend == "rust":
         return reference(problem, backend=backend, **kwargs)
-    expected = reference(problem, **kwargs)
+    expected = reference(problem, backend="python", **kwargs)
     native = reference(problem, backend="rust", **kwargs)
     assert (native.status, native.complete, native.points) == (expected.status, expected.complete, expected.points)
     if kwargs["goal"] == "frontier":
@@ -104,7 +104,7 @@ def main():
         assert {k: recovered[k] for k in points[-1]["assignment"]} == points[-1]["assignment"]
     with TemporaryDirectory() as tmp:
         inputs = decode_batch_solve_inputs(Path(tmp)) | {"goal": "frontier", "max_loss_rel": "1/199"}
-        python = binder.solve_and_publish_v2(**inputs)
+        python = binder.solve_and_publish_v2(**inputs, backend="python")
         native = binder.solve_and_publish_v2(**inputs, backend="rust")
         assert native["independent_python_verified"] is True
         for key in ("points", "selected_point_id", "latency_selection"):
