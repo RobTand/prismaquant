@@ -367,6 +367,14 @@ def _routed_total_cached(family, contract, library, degree, hidden, intermediate
     return total
 
 
+#: The resident table library each FP8 dense decoder executes (#6024): the plain window decoder keeps a 2-byte
+#: e4m3 table, the MMA decoder a 1-byte one, with or without the T=2 activation leg.
+_FP8_DENSE_LIBRARY = {
+    "native_fused_window_dense": "e4m3", "native_fused_window_dense_t2": "e4m3",
+    "native_fused_window_dense_e4m3mma": "e4m3mma", "native_fused_window_dense_e4m3mma_t2": "e4m3mma",
+}
+
+
 def _dense_native_library(native, op):
     from tessera.metadata import TESSERA_BF16, TESSERA_FP8
     if native == TESSERA_BF16:
@@ -374,12 +382,14 @@ def _dense_native_library(native, op):
     if native != TESSERA_FP8:
         return None
     launches = getattr(op, "launches", None) or {}
-    decoders = {pair[1] for pair in launches.values() if isinstance(pair, (tuple, list)) and len(pair) == 2}
-    if any(dec.startswith("native_fused_window_dense_e4m3mma") for dec in decoders):
-        return "e4m3mma"
-    if any(dec == "native_fused_window_dense" or dec.startswith("native_fused_window_dense_e4m3") for dec in decoders):
-        return "e4m3"
-    return "e4m3mma"
+    # A parsed scope holds launches in a MappingProxyType; anything that is not a phase map refuses.
+    pairs = list(launches.values()) if isinstance(launches, Mapping) else [None]
+    decoders = [pair[1] if isinstance(pair, (tuple, list)) and len(pair) == 2 else None for pair in pairs]
+    libraries = {_FP8_DENSE_LIBRARY.get(decoder) if isinstance(decoder, str) else None for decoder in decoders}
+    coverage.require(decoders and None not in libraries and len(libraries) == 1,
+                     f"FP8 dense census names no single known native decoder: {sorted(map(repr, decoders))}")
+    library, = libraries
+    return library
 
 
 def _dense_window_bytes(op, rungs):
@@ -399,11 +409,14 @@ def _dense_window_bytes(op, rungs):
             native_roles=[dict(role, tile_rows=TILE_ROWS, arity=spec.arity, half=group) for role in roles],
             activation_contract=op.activation_contract,
         )
+    library = _dense_native_library(native, op)
+    # Every mapped FP8 decoder is a fused-window kernel: price LANE_FUSED, so a role that lane refuses
+    # raises instead of silently taking the Triton price (#6024).
     return parts.dense_resident_bytes_resident_mode(
         native, sum(op.role_rows), op.columns,
         native_roles=[dict(role, tile_rows=TILE_ROWS) for role in roles],
         activation_contract=op.activation_contract,
-        native_library=_dense_native_library(native, op),
+        native_library=library, lane="fused" if library in ("e4m3", "e4m3mma") else None,
     )
 
 
