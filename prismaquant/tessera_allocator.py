@@ -25,6 +25,7 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 from .allocator_solver import Candidate
+from .contract_checks import strict_json_loads
 from .serving_profiles import (
     ResolvedServingLane,
     ServingFormatDecision,
@@ -128,17 +129,6 @@ def _bits(value: float) -> int:
     return struct.unpack("<Q", struct.pack("<d", value))[0]
 
 
-def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    keys = [key for key, _ in pairs]
-    if len(set(keys)) != len(keys):
-        raise ValueError("duplicate JSON key")
-    return dict(pairs)
-
-
-def _no_constant(name: str) -> object:
-    raise ValueError(f"non-finite JSON constant {name}")
-
-
 def _no_surrogates(value: object) -> object:
     """Refuse a lone surrogate, which an escaped ``\\ud800`` smuggles past UTF-8 decoding."""
 
@@ -157,9 +147,8 @@ def _no_surrogates(value: object) -> object:
 def _engine_json(data: bytes) -> object:
     """Strict UTF-8 JSON: no duplicate key at any depth, no NaN or Infinity, no lone surrogate."""
 
-    return _no_surrogates(
-        json.loads(data.decode("utf-8"), object_pairs_hook=_unique_pairs, parse_constant=_no_constant)
-    )
+    return _no_surrogates(strict_json_loads(data.decode("utf-8"), duplicate=lambda _: ValueError("duplicate JSON key"),
+                                            constant=lambda name: ValueError(f"non-finite JSON constant {name}")))
 
 
 def _declined(stderr: bytes) -> bool:

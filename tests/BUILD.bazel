@@ -21541,6 +21541,24 @@ pq_py_test(
     timeout = "moderate",
 )
 
+pq_py_library(
+    name = "test_strict_json_owner_3061_lib",
+    srcs = [
+        "test_strict_json_owner_3061.py",
+    ],
+    deps = [
+        "//:prismaquant/__init__",
+        "//:prismaquant/contract_checks",
+        "//:prismaquant/frontier_trace_rs",
+        "//:prismaquant/measured_prices_rs",
+        "//:prismaquant/resource_report_rs",
+        "//:prismaquant/staged_manifest",
+        "//:prismaquant/tessera_allocator",
+        "//:prismaquant/tessera_rate_surface",
+        "@pq_pip//pytest",
+    ],
+)
+
 pq_py_test(
     name = "test_glm_mtp_quantum",
     path = "tests/test_glm_mtp_quantum.py",
@@ -44211,6 +44229,21 @@ pq_py_test(
     name = "test_tessera_scope_endpoints",
     path = "tests/test_tessera_scope_endpoints.py",
     library = ":test_tessera_scope_endpoints_lib",
+    deps = [
+        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
+        "//:pqtel/__init__",
+        "//:tools/__init__",
+        "//:tools/g3job/g3_pq_policy/__init__",
+        "//:tools/tessera_fleet/__init__",
+        ":conftest",
+    ],
+    timeout = "moderate",
+)
+
+pq_py_test(
+    name = "test_strict_json_owner_3061",
+    path = "tests/test_strict_json_owner_3061.py",
+    library = ":test_strict_json_owner_3061_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",

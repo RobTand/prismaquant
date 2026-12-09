@@ -25,6 +25,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 
+from .contract_checks import strict_json_loads
 from .digests import bytes_sha256hex, is_sha256hex
 from .rust_engines import locate_engine
 
@@ -88,22 +89,13 @@ def kernel():
         os.close(memfd)
 
 
-def _reject_constant(name):
-    raise ValueError(f"non-finite JSON constant {name}")
-
-
-def _no_repeated_keys(pairs):
-    if len({key for key, _ in pairs}) != len(pairs):
-        raise ValueError("repeated JSON key")
-    return dict(pairs)
-
-
 def _reply(done) -> dict:
     if done.returncode:
         raise RuntimeError(f"pq-measured-prices-rs exited {done.returncode}: "
                            f"{done.stderr.decode(errors='replace').strip()}")
     try:
-        reply = json.loads(done.stdout, parse_constant=_reject_constant, object_pairs_hook=_no_repeated_keys)
+        reply = strict_json_loads(done.stdout, duplicate=lambda _: ValueError("repeated JSON key"),
+                                  constant=lambda name: ValueError(f"non-finite JSON constant {name}"))
     except ValueError as exc:
         raise RuntimeError(f"pq-measured-prices-rs returned malformed JSON: {exc}") from exc
     if not isinstance(reply, dict) or reply.get("schema") != RESULT:
