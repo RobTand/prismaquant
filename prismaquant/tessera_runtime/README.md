@@ -630,7 +630,7 @@ stood in for is now carried directly by the digest.
 `TESSERA_SERVING_RUNTIME_PINNED_VERSION` /
 `TESSERA_SERVING_RUNTIME_PINNED_COMMIT` /
 `TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256` in
-`prismaquant/tessera_serving_runtime_pin.py`. The reader requires the file to
+`prismaquant/tessera_serving_pin_core.py`. The reader requires the file to
 equal the constants, so neither half admits anything alone.
 
 **A consequence, by design.** A developer checkout of Tessera that has moved
@@ -672,7 +672,7 @@ The chain is **contract → pin → fingerprint, with a refusal at each link**:
   carries the same rows as a constant;
   `tests/test_tessera_serve_fingerprint.py` refuses any disagreement, and also
   refuses a tool whose PREDICATE stops being the rule the contract names.
-* the member is required, so the JSON and `tessera_serving_runtime_pin.py`'s
+* the member is required, so the JSON and `tessera_serving_pin_core.py`'s
   member set move in one commit, the same rule the release constants carry.
 
 History worth keeping: until 2026-09-03 this field was a hand-written
