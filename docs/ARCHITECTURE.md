@@ -32750,9 +32750,9 @@ weight-manifest sidecar is parsed and hashed from that one read); the
 `build_weight_content_manifest` digests; and the read loop of
 `verify_safetensors_content_once` (`_read_safetensors_containers`). Containers
 and files hash in parallel, on at most as many workers as the process's CPU
-affinity allows. The engine is off by default. To use it, set
-`PQ_SHIPCARD_RS` to the binary's absolute path and `PQ_SHIPCARD_RS_SHA256` to
-its SHA-256 (`docs/design/runtime_flags.md` §6). `prismaquant/shipcard_rs.py`
+affinity allows. `rust_engines.locate_engine` finds the engine; `PQ_SHIPCARD_RS`
+(the binary's absolute path) and `PQ_SHIPCARD_RS_SHA256` (its SHA-256) override it
+(`docs/design/runtime_flags.md` §6). `prismaquant/shipcard_rs.py`
 is the bridge; it imports only the standard library, `contract_checks` (the
 strict JSON reader), `digests` and `io_buffers`. Each public entry point calls
 `shipcard_rs.shipcard_engine()` before it looks at its own input. On every call that

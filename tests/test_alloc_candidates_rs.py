@@ -1,8 +1,7 @@
 """The Rust fused-group fold matches the Python reference row for row (PQ #5644).
 
-The differential test needs a built ``rust/crates/pq-alloc-candidates-rs``
-binary in ``PQ_ALLOC_CANDIDATES_RS`` and its pin in
-``PQ_ALLOC_CANDIDATES_RS_SHA256``; the bridge tests pin a stub script.
+The differential test runs the engine that ``rust_engines.locate_engine`` finds;
+the bridge tests pin a stub script.
 """
 from __future__ import annotations
 
@@ -21,7 +20,6 @@ from prismaquant import allocator_candidates as ac
 from prismaquant.digests import bytes_sha256hex
 
 ENV, PIN = "PQ_ALLOC_CANDIDATES_RS", "PQ_ALLOC_CANDIDATES_RS_SHA256"
-NATIVE = (os.environ.get(ENV), os.environ.get(PIN))
 MENUS = [[(1, 0.5, "a"), (2, 0.25, "b")], [(3, 1.0, "c")]]
 ROW = struct.pack("=qdII", 5, 1.25, 1, 0)
 
@@ -188,7 +186,6 @@ def _menu(rng):
             for _ in range(rng.randrange(0, 30))]
 
 
-@pytest.mark.skipif(not all(NATIVE), reason=f"set {ENV} and {PIN} to a built binary")
 def test_rust_fold_matches_python_on_random_menus(monkeypatch):
     rng = random.Random(5644)
     cases = int(os.environ.get("PQ_ALLOC_CANDIDATES_RS_CASES", "3000"))
