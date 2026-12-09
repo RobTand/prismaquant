@@ -5605,10 +5605,11 @@ def test_an_export_serves_on_the_image_of_its_export_arm_only(tmp_path, put):
         return dict(input_directory=str(tmp_path), inputs=dict(image=image, runtime_contract=contract,
                                                                scope=put(f"scope-{digest[-4:]}", {"runtime_image_digest": digest})))
     contract = write(tmp_path, "contract", installed_runtime_snapshot().raw)
-    assert priced_serving_image(priced(None)) == QWEN4_IMAGE and priced_serving_image(priced(QWEN4_UPGRADE, "x")) == QWEN4_UPGRADE
+    resolved = priced_serving_image(priced(None))
+    assert resolved == QWEN4_IMAGE and priced_serving_image(priced(QWEN4_UPGRADE, "x")) == QWEN4_UPGRADE
     with pytest.raises(ValueError, match="does not identify one qualified Tessera image"):
         priced_serving_image(priced(None, "sha256:" + "0" * 64))
-    require_export_image({"image": QWEN4_IMAGE}, {}, priced_serving_image(priced(None)), {})
+    require_export_image({"image": QWEN4_IMAGE}, {}, resolved, {})
     for binding, image in (({"image": None}, QWEN4_IMAGE), (new, QWEN4_IMAGE), ({"image": None}, None), ({}, None)):
         with pytest.raises(ValueError, match="export-arm used a different serving image"):
             require_export_image(binding, {}, image, {})
