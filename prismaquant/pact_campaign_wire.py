@@ -8,7 +8,7 @@ from pathlib import Path
 from .activation_operators import grid_activation_contract, requires_input_global_scale
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 from .io_engine import ENGINE
-from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
+from .pact_campaign_io import bind_source, campaign_fit_draw, campaign_json, require_fit_calibration, shard_suffix, require_hessian_source, measured_environment, pin, read_pin, require, write, require_spark_host
 from .pact_campaign_plan import output_head_tensor, producer_blocks
 from .pact_campaign_io import qualified_image, role_digest, wire_roles
 
@@ -82,8 +82,7 @@ def wire_shard(spec, base, output, *, device="cuda"):
         require(owner.document_sha256 == hessian.sha256, "opened Hessian reference differs from pin")
         require_hessian_source(plan, read_pin(base, spec["source_files"]), owner.canonical_manifest()["identity"]["source_files"])
         _, calibration = campaign_fit_draw(plan, spec, base)
-        require(all(k in activation.provenance and activation.provenance[k] == v for k, v in calibration.items()),
-                "wire capture and native calibration differ")
+        require_fit_calibration(plan, activation.provenance, calibration)
         checkpoint = _wire_checkpoint(plan, spec, base, output)
         refs = []
         for sub, block, members, formats in rosters:

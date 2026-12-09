@@ -47,8 +47,11 @@ class ServingTarget:
     runtime_image: str
     execution_mode: str
     residency: str
+    graph_mode: str = "none"
 
     def __post_init__(self):
+        if self.graph_mode == "cuda_graph":
+            object.__setattr__(self, "graph_mode", "full_replay")
         # Reuse the owner's validation; this does not classify any model unit.
         self.context(STRUCTURE_DENSE)
 
@@ -56,7 +59,10 @@ class ServingTarget:
         return ServingContext(structure=structure, **self.as_dict())
 
     def as_dict(self) -> dict[str, str]:
-        return asdict(self)
+        values = asdict(self)
+        if self.graph_mode == "none":
+            values.pop("graph_mode")
+        return values
 
 
 def add_serving_scope_arguments(parser) -> None:
@@ -69,12 +75,15 @@ def add_serving_scope_arguments(parser) -> None:
                         help="Explicit serving execution mode: eager or compiled")
     parser.add_argument("--tessera-residency", default=None,
                         help="Explicit serving residency: resident or streamed")
+    parser.add_argument("--tessera-graph-mode", default=None,
+                        help="Optional serving graph mode: none or full_replay")
 
 
 def serving_target_from_args(args, *, target_platform: str | None = None) -> ServingTarget | None:
     fields = ("platform", "runtime_image", "execution_mode", "residency")
     values = {field: getattr(args, "tessera_" + field, None) for field in fields}
-    if all(value is None for value in values.values()):
+    graph_mode = getattr(args, "tessera_graph_mode", None)
+    if all(value is None for value in (*values.values(), graph_mode)):
         return None
     explicit_platform = values["platform"]
     if explicit_platform is not None and target_platform and explicit_platform != target_platform:
@@ -87,6 +96,8 @@ def serving_target_from_args(args, *, target_platform: str | None = None) -> Ser
         if value is None:
             raise ValueError(f"tessera serving target requires explicit {field}; "
                              f"supply --tessera-{field.replace('_', '-')}")
+    if graph_mode is not None:
+        values["graph_mode"] = graph_mode
     return ServingTarget(**values)
 
 

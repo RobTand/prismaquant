@@ -157,7 +157,7 @@ to BuildBuddy's hosted arm64 executors, with no fallback. Remote Bazel runners
 keep their existing four-CPU cloud placement. Hosted pytest exception lanes stay
 on GitHub-hosted runners.
 
-An amd64 PR or queue gate with two or more shards also uses BuildBuddy's cloud
+An amd64 PR or queue gate also uses BuildBuddy's cloud
 x64 executors. Post-merge records stay on `selfhosted-amd64`, because they run one
 shard at a time and give the times in `tools/ci/gate_durations.json`.
 The lowest third of the shards, at least one, send the remote execution headers
