@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import itertools
 import json
 import os
 from pathlib import Path
@@ -75,16 +74,15 @@ def plan_jobs(plan, base, head):
             or not set(plan['hosted']) <= {'//' + path[:-3].replace('/', ':', 1) for path in files}):
         raise bbrun.RemoteError('Invalid hosted exception assignment')
     jobs = []
-    # The gate's pool split. Pool headers are not in the action digest, so the split only places work;
-    # pairs of one cloud and one self-hosted shard use both pools at once.
+    # The gate's pool split. Pool headers are not in the action digest, so the split only places work.
     cloud = [bazel_gate.cloud_shard(index, len(shards)) for index in range(len(shards))]
-    first = sum(cloud)  # cloud takes the lowest indexes
-    for index in sorted(range(len(shards)), key=lambda index: (
-            (index, False) if cloud[index] else (index - first, True))):
+    for index in range(len(shards)):
         targets = shards[index]
         selected = sorted(set(tests).intersection(targets))
         mode = 'test' if selected else 'build'
-        command = ['bazel', mode, '--config=remote', '--config=ci', '--jobs=16', '--keep_going',
+        # All shards run at once, so each pool's shards share its task budget.
+        jobs_flag = '--jobs=%d' % bazel_gate.pool_jobs(cloud[index], cloud.count(cloud[index]))
+        command = ['bazel', mode, '--config=remote', '--config=ci', jobs_flag, '--keep_going',
                    '--noremote_accept_cached', '--build_metadata=COMMIT_SHA=' + head]
         if selected:
             # The gate's test flags give the same action digest, so this fresh execution fills the cache the queue reads.
@@ -185,26 +183,25 @@ def prequeue(base, head, output, remote, post):
         jobs = plan_jobs(plan, base, head)
         receipt.update(selection=plan['selection'], reason=plan['reason'],
                        population=plan['architectures']['amd64']['population'])
-        for pair in itertools.batched(jobs, 2):
-            for name, mode, command, filename, selected, cloud in pair:
-                recorded = runs[name] = {'selected': selected, 'passed': False, 'cloud': cloud}
-                try:
-                    recorded['invocation'] = start(mode, command, cloud)
-                except ERRORS as error:
-                    recorded['error'] = str(error)
-            for name, mode, command, filename, selected, _ in pair:
-                recorded = runs[name]
-                if 'invocation' not in recorded:
-                    continue
-                try:
-                    code, evidence = finish(name, recorded['invocation'], filename)
-                    recorded.update(exit_code=code, evidence=evidence,
-                                    passed=code == 0 and bool(prequeue_result_passed(evidence, mode, selected, base, head)))
-                    if mode != 'step':
-                        executed = len(evidence['executed_by_label'])
-                        print(f'{name}: Executed {executed} out of {len(selected)} tests', flush=True)
-                except ERRORS as error:
-                    recorded['error'] = str(error)
+        for name, mode, command, filename, selected, cloud in jobs:
+            recorded = runs[name] = {'selected': selected, 'passed': False, 'cloud': cloud}
+            try:
+                recorded['invocation'] = start(mode, command, cloud)
+            except ERRORS as error:
+                recorded['error'] = str(error)
+        for name, mode, command, filename, selected, _ in jobs:
+            recorded = runs[name]
+            if 'invocation' not in recorded:
+                continue
+            try:
+                code, evidence = finish(name, recorded['invocation'], filename)
+                recorded.update(exit_code=code, evidence=evidence,
+                                passed=code == 0 and bool(prequeue_result_passed(evidence, mode, selected, base, head)))
+                if mode != 'step':
+                    executed = len(evidence['executed_by_label'])
+                    print(f'{name}: Executed {executed} out of {len(selected)} tests', flush=True)
+            except ERRORS as error:
+                recorded['error'] = str(error)
         if all(runs[name]['passed'] for name, *_ in jobs):
             receipt['state'] = 'success'
     except ERRORS as error:
