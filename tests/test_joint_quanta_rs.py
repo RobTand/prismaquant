@@ -1,8 +1,8 @@
 """The optional native PPS draw of ``tessera_campaign_table`` (PQ #5661).
 
-The bridge tests run everywhere: a configured engine fails closed, and the whole
-configuration is read before any input. The differential tests need the real library
-(``PQ_JOINT_QUANTA_RS`` and its pin) and compare it with the Python reference over
+The bridge tests check that a misconfigured engine fails closed, and that the whole
+configuration is read before any input. The differential tests run the engine that
+``rust_engines.locate_engine`` finds and compare it with the Python reference over
 randomized valid and invalid inputs, counting what the engine answered so a silent
 decline cannot pass for parity. Differential checks raise ``AssertionError`` through
 ``_require``, not ``assert``, so ``python -O`` still runs them.
@@ -29,8 +29,7 @@ from prismaquant import tessera_campaign_table as tct
 ENGINE = "PQ_JOINT_QUANTA_RS"
 PIN, MODE = f"{ENGINE}_SHA256", f"{ENGINE}_MODE"
 CASES = int(os.environ.get("PQ_JOINT_QUANTA_RS_CASES", "3000"))
-REAL_ENV = {k: os.environ[k] for k in (ENGINE, PIN) if k in os.environ}
-REAL = pytest.mark.skipif(ENGINE not in REAL_ENV, reason="needs the built engine")
+REAL_ENV = dict(zip((ENGINE, PIN), rust_engines.locate_engine("pq-joint-quanta-rs")))
 
 
 def _require(ok, message="differs from the Python reference"):
@@ -75,7 +74,7 @@ def test_the_python_mode_is_refused(clean):  # #6074
 def _config(tmp_path, make):
     """The environment of one bad configuration, built around a real file with its true pin."""
     # A valid library when there is one, so only the path can make a case refuse.
-    blob = open(REAL_ENV[ENGINE], "rb").read() if ENGINE in REAL_ENV and make != "not_a_library" else b"not an ELF"
+    blob = open(REAL_ENV[ENGINE], "rb").read() if make != "not_a_library" else b"not an ELF"
     (tmp_path / "real").mkdir()
     target = tmp_path / "real" / "engine.so"
     target.write_bytes(blob)
@@ -193,7 +192,6 @@ def _weights(rng):
     return weights
 
 
-@REAL
 def test_draw_matches_the_reference_on_random_stacks(real, monkeypatch):
     rng, answered, refused, census, eligible = random.Random(5661), 0, 0, 0, 0
     real_draw = bridge._Native.draw
@@ -265,7 +263,6 @@ def _ineligible():
             "a dict subclass": with_weights(_OrderedWeights(base))}
 
 
-@REAL
 @pytest.mark.parametrize("name", list(_ineligible()))
 def test_values_that_can_change_between_reads_never_reach_the_engine(real, name):
     expected = _reference(_ineligible()[name])
@@ -275,7 +272,6 @@ def test_values_that_can_change_between_reads_never_reach_the_engine(real, name)
         _ineligible()[name]()
 
 
-@REAL
 def test_rust_mode_raises_on_a_decline_and_answers_what_it_proves(real):
     real.setenv(MODE, "rust")
     with pytest.raises(RuntimeError, match="declined"):
@@ -285,7 +281,6 @@ def test_rust_mode_raises_on_a_decline_and_answers_what_it_proves(real):
         lambda: tct.draw_stack_sample(weights, 3, seed=1, stack="s"))[1])
 
 
-@REAL
 def test_the_library_faults_on_bad_buffers_instead_of_crashing_or_writing(real):
     lib = bridge.joint_quanta_engine()._lib
     _require(lib.pq_draw(None, 4, 2, None, 0, None, None, None, None, None) == -1)
@@ -304,7 +299,6 @@ def test_the_library_faults_on_bad_buffers_instead_of_crashing_or_writing(real):
     _require(call(address(shared), address(flags), address(start)) == 0, "disjoint buffers are answered")
 
 
-@REAL
 def test_the_library_loads_from_a_sealed_memfd_never_a_temp_file(real, monkeypatch):
     monkeypatch.setattr(bridge, "_libraries", {})
     with mock.patch("tempfile.mkdtemp", side_effect=AssertionError("a temp directory was made")):
@@ -461,7 +455,6 @@ def test_the_ownership_flip_reserves_the_slot_at_once():
         _require(bridge._jq_sealed_fds() == ())
 
 
-@REAL
 def test_a_library_never_answers_for_another_and_a_failed_load_gives_its_memfd_back(tmp_path):
     real, foreign = _real_library(tmp_path), _foreign_library(tmp_path)
     for order in ((foreign, real), (real, foreign)):
@@ -492,7 +485,6 @@ def test_a_library_never_answers_for_another_and_a_failed_load_gives_its_memfd_b
     _require(not _is_open(opened[0]) and not _is_mapped(opened[0]))
 
 
-@REAL
 def test_an_interrupt_right_after_dlopen_maps_the_library_keeps_its_memfd_open_and_recorded(tmp_path):
     real, foreign = _real_library(tmp_path), _foreign_library(tmp_path)
     real_cdll, memfds, before = ctypes.CDLL, [], set(bridge._jq_sealed_fds())
@@ -528,7 +520,6 @@ def _is_reserved(descriptor, count):
     return descriptor in bridge._jq_sealed_fds() if hasattr(bridge, "_jq_sealed_fds") else len(bridge._JQ_SEALED) > count
 
 
-@REAL
 @pytest.mark.parametrize("fails", [True, False], ids=["rolled-back", "kept"])
 def test_a_load_interrupted_at_any_line_never_maps_a_library_without_a_reserved_memfd(tmp_path, fails):
     """Every line of the loader and, once the memfd exists, of contextlib's unwinding is interrupted in turn.
