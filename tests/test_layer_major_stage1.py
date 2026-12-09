@@ -107,10 +107,13 @@ def run_layer_major(model, fit, dense, stacks, traces, place, waves=1, attest=No
             return projection_taps(dense_at, [(m, g, partial(_stage1_route_at, traces[at], s)) for m, g, at in stacks_at],
                                    observe)
         for wave in range(waves):
-            windows = []
-            for window in sweep.windows(layer, tap, expected=dense_at.keys(), propagate=wave == 0):
+            windows, wave_taps = [], {}
+            for window in sweep.windows(layer, tap, expected=dense_at.keys(), propagate=wave == waves - 1):
                 windows.append(window)
-                taps.update(((len(windows) - 1, n), (x, g)) for n, x, _, g in window)
+                wave_taps.update(((len(windows) - 1, n), (x, g)) for n, x, _, g in window)
+            # Each wave reads the same output cotangents: only the last wave writes over them.
+            assert all(torch.equal(g, taps[key][1]) for key, (_, g) in wave_taps.items() if key in taps)
+            taps.update(wave_taps)
             scores, counts = measure_b2(fit, dense_at, {(n, FP8): w * 0.875 for n, w in weights.items()},
                                         dict.fromkeys(weights, (FP8,)), {}, PROBES,
                                         _trace_unrouted({at: s for at, s in stacks.items() if at == layer}, traces),
@@ -178,7 +181,7 @@ def test_layer_major_keeps_one_decoder_layer_resident():
 
 
 def test_layer_major_refuses_state_carried_across_layers():
-    from prismaquant.layer_major import layer_call
+    from prismaquant.layer_major import layer_calls
 
     class Layer(torch.nn.Module):
         def forward(self, hidden, shared):
@@ -197,11 +200,12 @@ def test_layer_major_refuses_state_carried_across_layers():
                 hidden = layer(hidden, shared=shared)
 
     with pytest.raises(ValueError, match="state besides its hidden input"):
-        layer_call(Model(), torch.tensor([1, 2]), 1)
+        layer_calls(Model(), torch.tensor([1, 2]))
 
 
-def test_plane_writes_and_reads_overlap_the_neighbouring_sequence():
-    """A write of sequence 0 finishes after sequence 1 starts; a read of sequence 1 starts before sequence 0."""
+@pytest.mark.parametrize("batch", [1, 2])
+def test_plane_writes_and_reads_overlap_the_neighbouring_group(batch):
+    """Every write of group 0 finishes after group 1 starts; a read of group 1 starts before group 0."""
     from collections import Counter
     from threading import Event
 
@@ -211,12 +215,12 @@ def test_plane_writes_and_reads_overlap_the_neighbouring_sequence():
 
     class Boundary(dict):
         def __setitem__(self, key, value):
-            if key == (3, 0):  # layer 0 output of sequence 0
+            if key[0] == 3 and key[1] < batch:  # layer 0 outputs of group 0: none of them holds the layer's thread
                 observed.append(("write of 0 waited for 1", second.wait(60)))
             super().__setitem__(key, value)
 
         def __getitem__(self, key):
-            if key == (3, 1):
+            if key == (3, batch):
                 ahead.set()
             return super().__getitem__(key)
 
@@ -229,8 +233,9 @@ def test_plane_writes_and_reads_overlap_the_neighbouring_sequence():
 
     for i in (0, 1):
         layers[i].mlp.register_forward_pre_hook(partial(count, i))
-    LayerMajor(model, fit, 0, PROBES, SEED, lambda name, *_: Boundary() if name == "boundary" else {}).forward()
-    assert observed == [("write of 0 waited for 1", True), ("read of 1 ran ahead of 0", True)]
+    LayerMajor(model, fit, 0, PROBES, SEED, lambda name, *_: Boundary() if name == "boundary" else {},
+               batch=batch).forward()
+    assert observed == [("write of 0 waited for 1", True)] * batch + [("read of 1 ran ahead of 0", True)]
 
 
 def test_reverse_sweep_reads_ahead_and_writes_behind():
@@ -242,17 +247,17 @@ def test_reverse_sweep_reads_ahead_and_writes_behind():
     model, fit = tiny("qwen3_moe")
     layers = _get_layer_list(model)[1]
     last = len(layers) - 1
-    below, above = last % 2, (last + 1) % 2
     second, ahead, observed, calls = Event(), Event(), [], Counter()
 
     class Cotangent(dict):
         def __setitem__(self, key, value):
-            if key == (below, 0):
+            calls[key] += 1
+            if key == (0, 0) and calls[key] == 2:  # the head wrote this slot first; the layer writes over it
                 observed.append(("write of 0 waited for 1", second.wait(60)))
             super().__setitem__(key, value)
 
         def __getitem__(self, key):
-            if key == (above, 1):
+            if key == (0, 1):
                 ahead.set()
             return super().__getitem__(key)
 
@@ -474,6 +479,44 @@ def test_boundary_perturbation_moves_every_bf16_value():
 
     with pytest.raises(ValueError, match="value that an earlier layer computes"):
         verify_boundary(Model(), torch.tensor([1, 2]))
+
+
+def test_one_cotangent_slot_per_sequence_and_the_propagating_pass_is_the_last():
+    from contextlib import nullcontext
+
+    model, fit = tiny("qwen3_moe")
+    placed = {}
+    sweep = LayerMajor(model, fit, 0, PROBES, SEED, lambda name, shape, dtype, keys: placed.setdefault(name, keys) and {})
+    assert placed["cotangent"] == [(0, s) for s in range(len(fit))]
+    sweep.forward()
+
+    def run(layer, propagate):
+        for _ in sweep.windows(layer, lambda s, observe: nullcontext(), propagate=propagate):
+            pass
+    layers = sweep.reverse()
+    run(next(layers), True)
+    layer = next(layers)
+    run(layer, False)  # an earlier wave reads the layer's output cotangents and leaves them
+    run(layer, True)
+    with pytest.raises(RuntimeError, match="propagated before this pass"):
+        run(layer, False)
+
+
+def test_the_model_prelude_runs_once_per_group_and_not_once_per_layer():
+    """One prelude pass per group gives every layer its arguments; only the head's logits run the prelude again."""
+    from contextlib import nullcontext
+
+    model, fit = tiny("qwen3_moe")
+    preludes = []
+    model.model.embed_tokens.register_forward_hook(lambda *_: preludes.append(1))
+    sweep = LayerMajor(model, fit, 1, PROBES, SEED, lambda *_: {})
+    del preludes[:]
+    sweep.forward()
+    assert sweep.count == 3 and len(preludes) == len(sweep.groups) == 3
+    for layer in sweep.reverse():
+        for _ in sweep.windows(layer, lambda s, observe: nullcontext(), propagate=layer > 1):
+            pass
+    assert len(preludes) == 2 * len(sweep.groups)
 
 
 def test_a_yielded_window_is_free_before_the_next_forward():

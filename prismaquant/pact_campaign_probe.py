@@ -726,13 +726,14 @@ def _stage1(spec, base, output, device, lifetime):
                 layer_spaces = {key: item._replace(decode=item.decode + pending, score=item.score + pending)
                                 for key, item in spaces.items() if layer_of[key[0]] == layer}
                 waves = stage1_waves(layer_spaces, guard) if layer_spaces else [[]]
-                counts_at, propagate = None, True
+                counts_at = None
                 while waves:
                     if layer_spaces and not reserve_stage1_wave(guard.reservation_probe(), waves[0], layer_spaces):
                         waves = stage1_waves({key: layer_spaces[key] for wave in waves for key in wave}, guard)
                     wave = waves.pop(0)
-                    windows = sweep.windows(layer, taps, expected=dense_at.keys(), propagate=propagate)
-                    propagate = False
+                    # Only the last wave writes the input cotangents: they replace the output cotangents, which each
+                    # wave reads. Nothing reads the input cotangents of the first scored layer.
+                    windows = sweep.windows(layer, taps, expected=dense_at.keys(), propagate=not waves and layer > first)
                     if not wave:
                         for _ in windows:
                             pass

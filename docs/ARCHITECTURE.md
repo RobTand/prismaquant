@@ -26694,18 +26694,20 @@ installed, because the decode reads the live source weight.
 The model's own forward supplies every decoder layer argument, so each layer call is the call of the full model.
 A layer that receives state other than its hidden input refuses: two recorder passes, which differ only in what each
 layer returns, must give every other layer argument bitwise equal, so no argument comes from an earlier layer.
+One recorder pass per group of sequences gives the arguments of every layer, and both sweeps use them.
 The forward sweep runs each layer once over every fit sequence and keeps only the layer inputs from the first scored layer on.
 The reverse sweep starts at the output head. It builds each probe's logit cotangent in closed form from the original
 row seeds, bit for bit the autograd gradient of `fisher_probe_scalar`, and starts the backward at the logits.
 It then recomputes one layer at a time, last to first, from its kept input. One backward per probe and sequence gives
 the cotangents of that layer's taps and of its input. The worker scores the taps at once and writes no taps to scratch.
-The layer input cotangents replace the ones above them in a second plane, so each layer reads one plane and writes the other.
-Plane writes and the next sequence's reads run on the IO engine pool while the layer computes: each plane has one
-write in flight, and a read of a slot first waits for that slot's write. The head draws one logit cotangent at a time.
+The layer input cotangents replace the ones above them in the same plane, one group of sequences at a time: the pass
+reads a group's output cotangents before it writes that group's input cotangents, so one slot per sequence serves every layer.
+Plane writes and the next group's reads run on the IO engine pool while the layer computes: each plane has one group of
+writes in flight, and a read of a slot first waits for the group that writes it. The head draws one logit cotangent at a time.
 The sweep's exit joins every read and write before the planes close, and an error of the sweep stays the primary one.
 Reverse wave planning also charges a successor layer whose prefetch has not landed yet.
 Each recompute checks the native route IDs and weights against its fit row.
-`hardware_tiers.planes` puts the two cotangent planes first, then the layer inputs, on the fastest tier that admits them:
+`hardware_tiers.planes` puts the cotangent plane first, then the layer inputs, on the fastest tier that admits them:
 device memory, then pinned host RAM below a discrete device only, then each directory that the host declares in
 `PRISMAQUANT_SCRATCH_TIERS` (a JSON list) in decreasing `bytes_per_second` (default: the job temporary directory).
 A device-tier plane is one allocation made at placement, so its slots never share allocator segments with the recompute
@@ -26729,7 +26731,8 @@ at open or on an aligned read or write, the store keeps its synced, page-droppin
 Before decoding, it checks the largest layer recompute against the guard.
 For each layer it plans the waves of that layer's shard-format pairs against the CPU cap, device envelope and physical host floor.
 It first decodes formats that leave the least room for earlier renders. It verifies fixed wires once and releases their renders before scoring.
-Each later wave of a layer recomputes the layer from its kept input and writes no cotangents.
+Each wave of a layer recomputes the layer from its kept input. Only the last wave writes the input cotangents, because
+they replace the output cotangents that each wave reads; a pass after it refuses. The first scored layer writes none.
 The wire decode reads and hashes the pinned wires on the I/O engine ahead of the serial GPU decode, in catalog order.
 After each wave, it returns retired CUDA allocations to the host. Before each decode wave, it reads the guard again.
 If a wave exceeds the current budget, it replans the remaining shard-format pairs of that layer.
