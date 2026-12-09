@@ -791,6 +791,32 @@ def native_extension_status(
         )
     return status
 
+
+def native_library_status(
+    resident_basenames: Sequence[str] | None,
+) -> list[dict[str, Any]]:
+    """Expected-vs-found per pinned native library row (contract v84, #6050).
+
+    One entry per row of ``TESSERA_NATIVE_LIBRARIES``: the row's ``name``,
+    ``filename_glob`` and ``match``, whether any found basename satisfies the
+    row's rule, and its ``when_unavailable`` status and substitute decoder
+    (for example ``python_reference``) -- what an absent library *means*. Like
+    ``native_extension_status`` it is a projection of ``resident_extensions``,
+    kept under its own key so manifests written before it still replay.
+    """
+    found = [str(name) for name in (resident_basenames or ())]
+    return [
+        {
+            "name": entry["name"],
+            "filename_glob": entry["filename_glob"],
+            "match": entry["match"],
+            "resident": any(extension_predicate(entry)(name, entry) for name in found),
+            "when_unavailable": dict(entry["when_unavailable"]),
+        }
+        for entry in TESSERA_NATIVE_LIBRARIES
+    ]
+
+
 #: Packages whose version pins the numeric stack.
 TRACKED_PACKAGES = (
     "vllm", "torch", "flashinfer-python", "prismaquant",
@@ -820,6 +846,8 @@ _FINGERPRINT_EXCLUDED = frozenset({
     # refuses a manifest whose projection is stale, so the exclusion hides
     # nothing: a tampered block fails validation rather than passing quietly.
     "native_extension_status",
+    # The same projection for the pinned native libraries (#6050), excluded for the same reason.
+    "native_library_status",
     # Session-scoped live `/v1/models` observation (`created` timestamp) and
     # local checkpoint digests identify the served artifact/session rather than
     # the numeric serving stack, matching `model` and `created` above.
@@ -3188,6 +3216,7 @@ def collect_manifest(
         # their deterministic projection and is excluded from it (see
         # `_FINGERPRINT_EXCLUDED`), so old and new manifests stay comparable.
         "native_extension_status": native_extension_status(extensions),
+        "native_library_status": native_library_status(extensions),
         # False whenever any inspected process's address space could not be
         # read (the host-side-of-a-container case): an unverified scan must not
         # fingerprint the same as a verified "nothing resident".
