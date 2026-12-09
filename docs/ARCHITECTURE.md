@@ -25300,7 +25300,8 @@ raises: a charge with no owner map has no composition with the priced rows.
 Under `prismaquant.transient_charge_boundary.v1` the placement is
 `resident + peak_scratch + fixed` per step, `max`-ed with the off-step peak; a
 row's `activation_bytes` stays a frontier axis and a diagnostic
-(`row_activation_charged: false`) and is never added, because the returned
+(`row_activation_charged: false`). Neither the scalar check nor the per-rank
+check (#6093) adds it, because the returned
 output is native-row-owned and already inside `peak_scratch_bytes`. The search
 charges the allocated-block composition; the reserved extent the box holds is
 compared at the ship gate on the exported point, and the reservation slack is
@@ -25401,7 +25402,7 @@ The non-head profile pin lift remains available for scoped campaigns.
 
 `allocator_solver.py`. Multi-choice knapsack DP over average-bits-per-parameter bins,
 numpy-vectorized (`solve_allocation :427-520`); the baseline per Linear is its cheapest
-candidate, bins = `(target − min_bits)/bit_precision + 2`, and backtrack mirrors the forward
+candidate, bins = `max(target − min_bits, 0)/bit_precision + 2`, and backtrack mirrors the forward
 charge exactly. `_charged_bins` (`:409-424`) charges any strictly positive Δbits at least one
 bin, so sub-half-bin upgrades are never free.
 
