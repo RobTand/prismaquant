@@ -242,8 +242,20 @@ def jobs(spec, base, output, published):
         return dict(name=name, spec=job, hosts=1, **placement, **resources,
                     argv=["python3", "-m", PACT_MODULE, stage, str(published/job["path"]), str(results/name)])
     if stage in ("solve", "select"):
-        job = write(output, f"{stage}.json", codec.encoded(job_pins(spec["measurement"], base)))
-        write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
+        pinned = job_pins(spec["measurement"], base)
+        job = write(output, f"{stage}.json", codec.encoded(pinned))
+        if stage == "select":
+            write(output, "jobs.json", codec.encoded([job_row(stage, job, gpus=0)]))
+            return
+        # One CPU job per case, each solving the spec narrowed to that case; join-solve then writes the
+        # summary in the declared case order (#5819).
+        names = [campaign_label(name) for name in pinned["cases"]]
+        require(names, "specify solve cases")
+        write(output, "join-solve.json", codec.encoded(
+            {"solve": job, "case_results": {name: str(root / f"solve-{name}") for name in names}}))
+        write(output, "jobs.json", codec.encoded([
+            job_row(f"solve-{name}", write(output, f"solve-{name}.json", codec.encoded(pinned | {"cases": {name: case}})),
+                    gpus=0) for name, case in pinned["cases"].items()]))
         return
     require(capture or serving or stage in PACT_PRODUCER_STAGES, f"unknown measurement stage {stage}")
     from .flux_jobs import _source_identity

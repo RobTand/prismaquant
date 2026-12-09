@@ -10,8 +10,8 @@ import sys
 import tempfile
 
 from .pact_campaign_io import (
-    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, read_pin, require, require_spark_host,
-    runtime_command, write,
+    SPARK_STAGES, campaign_case_inputs, campaign_label, campaign_json, campaign_solve_json, pin, pinned_bytes, read_pin, require,
+    require_spark_host, runtime_command, write,
 )
 from .digests import DIRECT_ASCII_STRICT as codec, file_sha256hex
 
@@ -93,8 +93,41 @@ def solve_campaign(spec, base, output, *, schedule_base=None):
     results = dict(solve_case(name, root=output,
                    inputs=campaign_case_inputs(spec, case, receipt=receipt, schedule=schedule, scope=scope))
                    for name, case in cases.items())
+    _write_frontier_summary(output, spec, results)
+
+
+def _write_frontier_summary(output, spec, results):
     write(output, "stage3_frontier_summary.json", codec.encoded({
-        "schema": "prismaquant.pact_campaign.frontier.v1", "inputs": spec, "cases": results}))
+        "schema": FRONTIER_SUMMARY_SCHEMA, "inputs": spec, "cases": results}))
+
+
+FRONTIER_SUMMARY_SCHEMA = "prismaquant.pact_campaign.frontier.v1"
+
+
+def join_solve(spec, base, output):
+    """Write the Stage 3 summary from one ``solve`` job per case, in the declared case order (#5819).
+
+    Each case job solved the full spec narrowed to its one case. The join checks that every declared
+    case has exactly that result, copies each case's pinned files, and writes the summary that
+    ``solve_campaign`` writes for the full spec.
+    """
+    full = campaign_solve_json(pinned_bytes(base, spec["solve"]))
+    roots = spec["case_results"]
+    require(isinstance(roots, dict) and list(roots) == list(full["cases"]),
+            "join-solve needs one case result per declared case, in the declared order")
+    results = {}
+    for name, case in full["cases"].items():
+        root = Path(roots[name])
+        summary = campaign_solve_json((root / "stage3_frontier_summary.json").read_bytes(), stage="solved")
+        require(summary.get("schema") == FRONTIER_SUMMARY_SCHEMA and summary.get("inputs") == full | {"cases": {name: case}}
+                and list(summary.get("cases", {})) == [name], f"{name}: case result belongs to another solve")
+        result = summary["cases"][name]
+        for ref in [result["frontier"], *(ref for point in result["points"].values() for ref in point.values())]:
+            parts = Path(ref["path"]).parts
+            require(parts[0] == name and ".." not in parts, f"{name}: case result names a file outside its case")
+            require(write(output, ref["path"], pinned_bytes(root, ref)) == ref, f"{name}: case result file differs from its pin")
+        results[name] = result
+    _write_frontier_summary(output, full, results)
 
 
 def price(spec, base, output, *, replay_recipe=None):
@@ -240,7 +273,7 @@ def main(argv=None):
     parser.add_argument("stage", choices=("wire-shard", "capture-routes", "capture-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
                                           "export-plan", "export-arm", "body-source", "body-view", "arm-view", "price", "report",
-                                          "solve", "select", "replay", "compare-variants", "package"))
+                                          "solve", "join-solve", "select", "replay", "compare-variants", "package"))
     parser.add_argument("spec", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args(argv)
@@ -290,6 +323,8 @@ def main(argv=None):
                 replay_campaign(spec, base, staged)
             elif args.stage == "solve":
                 solve_campaign(spec, base, staged)
+            elif args.stage == "join-solve":
+                join_solve(spec, base, staged)
             elif args.stage == "report":
                 _stage_attr("report_campaign")(spec, base, staged)
             elif args.stage == "compare-variants":
