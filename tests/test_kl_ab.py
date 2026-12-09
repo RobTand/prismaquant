@@ -366,6 +366,55 @@ def test_differing_git_commit_is_noted_but_not_refused():
     assert any("different git_commit" in line for line in lines)
 
 
+_UNOBSERVED = object()
+
+
+def _readability(value):
+    """BASE_MANIFEST with ``residency_readable`` set to ``value`` (omitted for _UNOBSERVED)."""
+    manifest = {k: v for k, v in BASE_MANIFEST.items() if k != "residency_readable"}
+    return manifest if value is _UNOBSERVED else dict(manifest, residency_readable=value)
+
+
+def test_observed_residency_on_both_arms_compares():
+    seen = _readability(True)
+    code, lines = compare(_result(0.0200, manifest=seen), _result(0.0100, manifest=seen),
+                          metric="kl_confident_mean")
+    assert code == 0 and "(matched, validated)" in "\n".join(lines)
+
+
+@pytest.mark.parametrize("entrypoint", ["strict", "cross", "cli"])
+def test_unobserved_residency_on_both_arms_is_refused(tmp_path, capsys, entrypoint):
+    """#6078: two host-side scans of root-owned servers both read ``[]`` and share a stack."""
+    blind = dict(_readability(False), resident_extensions=[])
+    a, b = _result(0.0200, manifest=blind), _result(0.0100, manifest=blind)
+    assert (a["serve_manifest"]["performance_stack_fingerprint"]
+            == b["serve_manifest"]["performance_stack_fingerprint"])
+    if entrypoint == "cli":
+        paths = [tmp_path / "a.json", tmp_path / "b.json"]
+        for path, record in zip(paths, (a, b)):
+            path.write_text(json.dumps(record))
+        code = kl_ab_cli([str(path) for path in paths] + ["--allow-cross-fingerprint"])
+        text = capsys.readouterr().out
+    else:
+        code, lines = compare(a, b, metric="kl_confident_mean",
+                              allow_cross_fingerprint=entrypoint == "cross")
+        text = "\n".join(lines)
+    assert code == 3, text
+    assert "INVALID ATTESTATION" in text and "residency_readable" in text, text
+    assert "(matched, validated)" not in text and "delta (" not in text, text
+
+
+@pytest.mark.parametrize("value", [_UNOBSERVED, None, False, 1, "true"],
+                         ids=["missing", "none", "false", "int", "string"])
+def test_non_true_residency_on_one_arm_is_refused(value):
+    code, lines = compare(_result(0.0200, manifest=_readability(True)),
+                          _result(0.0100, manifest=_readability(value)),
+                          metric="kl_confident_mean")
+    text = "\n".join(lines)
+    assert code == 3, text
+    assert "INVALID ATTESTATION" in text and "residency_readable" in text, text
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
