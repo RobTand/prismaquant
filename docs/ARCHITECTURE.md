@@ -30964,16 +30964,20 @@ The whole configuration SHA and candidate input provenance use the existing `sea
 Default dev mode stamps drift and retains stored data. Schema, paired population,
 owned-byte, numerical and gate checks remain unconditional.
 
-The task backend is HF-only and uses `lm-eval[hf]` 0.4.12.
-It requires a current checkpoint that its Hugging Face model classes can load.
-The shared HF capability guard refuses unsupported declared formats before preflight or measurement.
-The HF backend does not load Tessera serving bytes and cannot prove native task quality.
-Serving-backed Tessera task support with its vLLM plugin remains a production prerequisite.
+The task suite supports two explicit `lm-eval` 0.4.12 backends (`task-suite` extra declares `lm-eval[hf,api]==0.4.12`; `test` extra pins `lm-eval[api]==0.4.12`) and fails closed on unknown backends:
 
-#### Serving runtime witness (#2458)
+- `hf` (`HFLM`): requires a current checkpoint that its Hugging Face model classes can load.
+  The shared HF capability guard (`require_hf_reader`) refuses unsupported declared `quant_method` formats (including `tessera`) before preflight, measurement and replay.
+  The HF backend does not load Tessera serving bytes and cannot prove native task quality.
+- `local-completions` (`LocalCompletionsAPI` / `TemplateAPI`, #2911/#2912): reuses `lm-eval`'s public completions client directly without cloning its request, tokenizer, scoring or retry logic, without importing `tessera.serving`, and without adding rank lifecycle, scheduling or custom HTTP transport.
+  `backend.pretrained` selects the actual local artifact directory; `base_url`, `served_alias`, `tokenizer` (`tokenizer_backend="huggingface"`), explicit boolean `capabilities` (`prompt_echo`, `token_logprobs`, `loglikelihood_rolling`, `generate_until`), and `witness` (`publication` and `expected` `{path, sha256}` bindings) are configured explicitly.
+  `local-completions` never calls `require_hf_reader` or an HF weight loader on Tessera bytes.
+  Required operations (`loglikelihood` for `loglikelihood`/`multiple_choice`, `loglikelihood_rolling`, and `generate_until`) are derived from resolved `lm-eval` tasks and refused before any HTTP request whenever a required capability is unsupported; the response boundary also refuses missing echoed prompt/continuation token logprobs rather than fabricating loglikelihood.
 
-PrismaQuant provides the standalone verifier for #2458.
-The D50 launch witness handoff is tracked in #2458. Task backend integration is tracked in #2911.
+#### Serving runtime witness (#2458, #2911, #2912)
+
+PrismaQuant verifies producer-published witnesses through `prismaquant.served_task_witness` and `tessera.endpoint_witness` at the pinned serving runtime.
+The D50 launch witness handoff is tracked in #2458; the `local-completions` task backend (#2911) and owned-byte replay / ship-gate binding (#2912) consume this contract directly.
 
 The pinned Tessera producer owns the `tessera.endpoint_runtime_witness.v1` receipt.
 Set `TESSERA_ENDPOINT_WITNESS_ROOT` to a directory the serving process can write.
@@ -31002,32 +31006,34 @@ Supply both JSON inputs as regular files with no symbolic links in their paths.
 Use integer token IDs. An unset special token ID is `null`.
 The CLI returns a JSON verdict and exits with status 4 when it refuses evidence.
 
-Task consumers can call `verify_served_task_witness` with the published `path` and `sha256`, the same expectations, and the file roots.
+Task consumers call `verify_served_task_witness` or `inspect_served_task_witness` (with `load_served_task_witness_expected`) using the published `path` and `sha256`, the independent expectations binding, and the artifact/tokenizer roots.
 It checks the raw receipt bytes and delegates the join and file checks to `tessera.endpoint_witness`.
+Absent, alias-only, size-only, launch-argv-only, input-manifest-only, incomplete-rank or mismatched witnesses refuse before `lm-eval` execution.
 A digest calculated from an untrusted copy cannot establish producer provenance.
-A valid offline verdict covers the recorded launch only. The pinned Tessera CLI provides a separate current-listener check.
+A valid offline verdict covers the recorded launch only (`proof_scope: recorded_runtime_byte_binding`, `verification_mode: offline`, `current_endpoint_verified: false`).
+The pinned Tessera CLI provides a separate current-listener check; offline receipt replay never claims proof of a currently loaded endpoint.
 
 Tessera's single-rank Qwen3 smoke records a receipt and its fingerprint.
 Use the intended launch's own witness for task acceptance.
 [Tessera smoke record](https://github.com/RobTand/tessera/blob/e89757b9e39866dd253ca76215c112226724921f/docs/measurements/tessera-endpoint-witness-live-2026-10-09.md).
 
-The four task-suite test modules run in the ordinary gate. They do not import `lm_eval`.
+The task-suite test modules run offline in the ordinary CPU gate using the pinned `lm-eval[api]` package and a local loopback server without external network calls, downloads, GPUs, Docker or vLLM.
 
-Task inputs declare tokenizer, tasks, device, dtype, sample count, few-shot count and all four seeds.
-The receipt keeps task configurations, versions, model identity, samples, raw results and numerical metrics.
+HF task inputs declare tokenizer, tasks, device, dtype, sample count, few-shot count and all four seeds; `local-completions` inputs declare `pretrained`, `base_url`, `served_alias`, `tokenizer`, explicit `capabilities`, `witness` bindings, tasks and sampling.
+The receipt keeps task configurations, versions, model identity, samples, raw results and numerical metrics; serving-backed receipts also retain the bound witness artifact in `artifacts` alongside the owned `.lm_eval.json` and record offline witness metadata in `identity.serving_witness`.
 Fixed task metadata is not a metric. Numerical metrics must stay finite.
 Metadata-only results refuse.
 
-CPU evidence cannot establish GLM quality, served quality or whole-instrument equivalence.
+CPU and loopback protocol tests cannot establish GLM quality, served quality, native Tessera numerical qualification, GPU behavior or multi-host qualification.
 
-The quality owner verifies owned raw-result bytes and reuses `task_metrics` for decision replay.
-Task population, sample policy, seeds, few-shot counts and task definitions remain correctness checks.
-Default dev replay keeps stored measurements and does not rehash checkpoint or tokenizer data solely for provenance.
-The runner retains the owner's `dev_uncertified` stamp and stored metrics.
-Its aggregate result also carries the existing dev stamp. These metrics do not measure replacement bytes.
+The quality owner (`quality_replay.verify_task_result`) verifies owned raw-result bytes (and, for `local-completions`, the owned witness artifact, expected facts, endpoint/alias/attempt/rank join, declared capabilities, and shard/tokenizer witness consistency) completely offline without requiring the serving endpoint to remain reachable, and reuses `task_metrics` for decision replay.
+Task population, sample policy, seeds, few-shot counts, task definitions/versions and owned-byte / witness-join integrity remain unconditional correctness checks in both certified and dev modes.
+Default dev replay keeps stored measurements and does not rehash checkpoint or tokenizer files on disk solely for provenance.
+The runner retains the owner's `dev_uncertified` stamp, offline-witness limitation and stored metrics.
+Its aggregate result also carries the existing dev stamp. Historical dev metrics are never relabeled as measurements of replacement bytes.
 
-Certified fixtures compare the existing model content identity and tokenizer file metadata.
-Same-path config, weight and tokenizer replacements refuse. Fixture evidence does not certify a real artifact.
+Certified replay compares current model content identity, tokenizer file metadata, and (for `local-completions`) disk artifact and tokenizer bytes via `tessera.endpoint_witness` file proof.
+Same-path config, weight and tokenizer replacements refuse. In `ship_gates`, `_require_quality_artifact_binding` requires `backend.pretrained` and the accepted runtime witness to match the configured current artifact (not merely an advertised `served_alias`), while keeping the HF `tessera` refusal and separate `offline.g3` artifact-equivalence refusal intact. Fixture evidence does not certify a real artifact.
 
 The gold stages use `measure_vllm_full_kl` and
 `measure_vllm_wikitext_ppl`. The latter reads the existing generic
@@ -31102,7 +31108,7 @@ and its metadata. Use `--score-positions all`; a final-position screen cannot cl
 | Stage | Existing producer or verifier | Required evidence |
 |---|---|---|
 | `offline.g3` | `python -m prismaquant.g3_v2 --config FILE --output JSON` | Paired teacher panel, bound candidate and explicit criteria |
-| `task_suite` | `python -m prismaquant.task_suite --config FILE --output JSON` | Current HF-loadable artifact, tokenizer, tasks, sampling and explicit criteria |
+| `task_suite` | `python -m prismaquant.task_suite --config FILE --output JSON` | Current HF-loadable artifact or `local-completions` artifact bound by accepted runtime witness (`publication` + `expected`), declared capabilities, tokenizer, tasks, sampling and explicit criteria |
 | `native_export.eager` | Lane eager producer; native compressed-tensors uses `validate_native_export --shipcard` | Actual eager generation record |
 | `native_export.graph` | Original equality producer record via `release_receipts --records-dir`; native load/generate smoke remains diagnostic | Producer-bound equality receipt, actual artifact/config identity, and observed serve scope |
 | `ship_gate` | `python -m tools.serve_fingerprint validate --base-url URL --model-name NAME --artifact-dir DIR --shipcard CARD --serve-manifest FILE` | Numeric and boundary ledger from the bound live endpoint |
@@ -31166,9 +31172,7 @@ A final pass still needs every quality criterion and required card slot, and
 GPU submission accepts declared resources and attaches the admitted device through CDI.
 The G3 GPU smoke and GPU quality-prefill still need measured qualification. CPU preflight does not grant GPU, serving or multi-host
 qualification. The runner refuses multi-host execution without the complete
-rank lifecycle and peer teardown. The HF-only task backend cannot establish
-native Tessera task quality; that requires the serving backend with the pinned
-native plugin. Use `--verify-only` to replay stored evidence without inference.
+rank lifecycle and peer teardown. The HF task backend cannot establish native Tessera task quality; Tessera task measurement uses the `local-completions` backend bound to an accepted runtime witness from the pinned native plugin (with live GPU/served qualification still separate from CPU protocol proof). Use `--verify-only` to replay stored evidence offline without inference or a live endpoint.
 
 
 ### 7.1 What runs where

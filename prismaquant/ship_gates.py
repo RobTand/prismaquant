@@ -172,6 +172,7 @@ def load_config(path: str | Path, *, report_output: Path | None = None,
     ids = [stage.get("id") for stage in stages if isinstance(stage, dict)]
     if len(ids) != len(stages) or len(set(ids)) != len(ids) or set(ids) != owed:
         raise ValueError(f"stage set must close every required slot plus quality: {sorted(owed)}")
+    quality_configs = {}
     for stage in stages:
         identity = stage["id"]
         expected = {"id", "config", "output"} if identity in QUALITY_STAGES else (
@@ -179,7 +180,7 @@ def load_config(path: str | Path, *, report_output: Path | None = None,
         if set(stage) != expected:
             raise ValueError(f"{identity}: stage fields differ from {sorted(expected)}")
         if identity in QUALITY_STAGES:
-            _read_gate_document(Path(stage["config"]).resolve(strict=True))
+            quality_configs[identity] = _read_gate_document(Path(stage["config"]).resolve(strict=True))
         else:
             argv = stage.get("args", stage.get("argv"))
             if not isinstance(argv, list) or not all(isinstance(word, str) for word in argv):
@@ -207,6 +208,14 @@ def load_config(path: str | Path, *, report_output: Path | None = None,
                                "sha256": file_sha256hex(source)})
     protected = {path} | {Path(item).resolve() for item in inputs}
     protected.update(Path(stage["config"]).resolve() for stage in stages if "config" in stage)
+    task_cfg = quality_configs.get("task_suite")
+    task_witness = (task_cfg.get("backend", {}).get("witness")
+                    if isinstance(task_cfg, dict) and isinstance(task_cfg.get("backend"), dict) else None)
+    if isinstance(task_witness, dict):
+        for field in ("publication", "expected"):
+            ref = task_witness.get(field)
+            if isinstance(ref, dict) and isinstance(ref.get("path"), str) and ref["path"]:
+                protected.add((Path.cwd() / ref["path"]).resolve())
     configured_outputs = [Path(stage["output"]).resolve() for stage in stages]
     if preflight and report_output is None:
         raise ValueError("preflight requires a job output path")
@@ -262,12 +271,50 @@ def _command(stage: dict, context: dict, output: Path, image: str,
 
 
 def _require_quality_artifact_binding(identity: str, config: dict, artifact: str,
-                                      *, preflight: bool) -> None:
+                                      *, preflight: bool, result: dict | None = None,
+                                      witness_verified: bool = False) -> None:
     """Own the extra proof needed to use a standalone screen for this artifact."""
     if identity == "task_suite":
-        measured = config.get("backend", {}).get("pretrained")
+        backend = config.get("backend")
+        measured = backend.get("pretrained") if isinstance(backend, dict) else None
         if not isinstance(measured, str) or Path(measured).resolve() != Path(artifact).resolve():
             raise ValueError("task backend must measure the configured current artifact")
+        if isinstance(backend, dict) and backend.get("name") == "local-completions":
+            from prismaquant.dev_mode import dev_mode_enabled
+            from prismaquant.quality_replay import (
+                SERVING_BACKEND_NAME, _verify_serving_identity_matches_witness,
+                validate_config, verify_serving_backend_witness,
+            )
+            from prismaquant.tessera_serving_runtime_pin import require_pinned_tessera_runtime
+            validate_config(config)
+            require_pinned_tessera_runtime()
+            if not isinstance(result, dict):
+                raise ValueError("serving task artifact binding requires the verified task result")
+            res_identity = result.get("identity")
+            if not isinstance(res_identity, dict):
+                raise ValueError("serving task result lacks identity metadata")
+            recorded_model = res_identity.get("model")
+            if not isinstance(recorded_model, str) or Path(recorded_model).resolve() != Path(artifact).resolve():
+                raise ValueError("serving task result model path differs from the configured current artifact")
+            if (res_identity.get("backend_name") != SERVING_BACKEND_NAME
+                    or res_identity.get("served_alias") != backend["served_alias"]):
+                raise ValueError("serving task result backend or alias differs from configuration")
+            witness = res_identity.get("serving_witness")
+            if (not isinstance(witness, dict)
+                    or witness.get("proof_scope") != "recorded_runtime_byte_binding"
+                    or witness.get("current_endpoint_verified") is not False):
+                raise ValueError("serving task result lacks an accepted offline runtime witness")
+            if (witness.get("publication", {}).get("sha256") != backend["witness"]["publication"]["sha256"]
+                    or witness.get("expected", {}).get("sha256") != backend["witness"]["expected"]["sha256"]):
+                raise ValueError("serving task witness binding differs from configuration")
+            if not witness_verified:
+                expected_witness = verify_serving_backend_witness(
+                    backend, prove_files=preflight or not dev_mode_enabled(),
+                    require_runtime=require_pinned_tessera_runtime,
+                )
+                if witness != expected_witness:
+                    raise ValueError("serving task witness differs from the configured current artifact")
+            _verify_serving_identity_matches_witness(res_identity, witness)
     elif identity == "offline.g3" and not preflight:
         raise ValueError(
             "offline G3 cannot qualify the configured current artifact: no independently "
@@ -291,7 +338,10 @@ def _replay_quality(stage: dict, output: Path, *, preflight: bool, artifact: str
         raise ValueError("replayed quality criteria did not pass")
     if result["measurement"]["status"] != expected_measurement or result["gate"]["status"] != expected_gate:
         raise ValueError(f"quality measurement/gate must be {expected_measurement}/{expected_gate}")
-    _require_quality_artifact_binding(stage["id"], config, artifact, preflight=preflight)
+    _require_quality_artifact_binding(
+        stage["id"], config, artifact, preflight=preflight, result=result,
+        witness_verified=not preflight,
+    )
     return result
 
 

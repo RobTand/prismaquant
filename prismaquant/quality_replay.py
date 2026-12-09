@@ -3,10 +3,64 @@ import io
 import json
 import math
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .digests import bytes_sha256hex
 from .measurement_fidelity import tr3_kl_fidelity
 from .tokenizer_identity import build_tokenizer_identity
+
+HF_BACKEND_NAME = "hf"
+SERVING_BACKEND_NAME = "local-completions"
+SERVING_CAPABILITY_KEYS = (
+    "prompt_echo",
+    "token_logprobs",
+    "loglikelihood_rolling",
+    "generate_until",
+)
+TASK_OUTPUT_TYPE_TO_OPERATION = {
+    "loglikelihood": "loglikelihood",
+    "multiple_choice": "loglikelihood",
+    "loglikelihood_rolling": "loglikelihood_rolling",
+    "generate_until": "generate_until",
+}
+OPERATION_REQUIRED_CAPABILITIES = {
+    "loglikelihood": ("prompt_echo", "token_logprobs"),
+    "loglikelihood_rolling": ("prompt_echo", "token_logprobs", "loglikelihood_rolling"),
+    "generate_until": ("generate_until",),
+}
+OFFLINE_WITNESS_LIMITATION = (
+    "Offline witness verification binds the recorded runtime launch and "
+    "artifact/tokenizer bytes only; it does not prove a currently loaded listener."
+)
+_SERVING_REQUIRED_FIELDS = frozenset({
+    "name",
+    "pretrained",
+    "base_url",
+    "served_alias",
+    "tokenizer",
+    "batch_size",
+    "max_length",
+    "trust_remote_code",
+    "capabilities",
+    "witness",
+})
+_SERVING_OPTIONAL_FIELDS = frozenset({
+    "tokenizer_backend",
+    "tokenizer_revision",
+    "tokenized_requests",
+    "num_concurrent",
+    "max_retries",
+    "max_gen_toks",
+    "timeout",
+    "seed",
+    "add_bos_token",
+    "truncate",
+    "verify_certificate",
+    "ca_cert_path",
+    "use_fast_tokenizer",
+    "eos_string",
+})
+_HEX_LOWER = frozenset("0123456789abcdef")
 
 
 def finite_number(value, name):
@@ -154,21 +208,108 @@ def verify_g3_result(result, config):
             raise ValueError("G3 paired teacher numeric data differs")
 
 
-def validate_config(config):
-    backend, sampling, tasks = config.get("backend"), config.get("sampling"), config.get("tasks")
-    required = {"name", "pretrained", "tokenizer", "device", "dtype", "batch_size", "max_length", "trust_remote_code"}
-    if not isinstance(backend, dict) or not required <= backend.keys() or backend["name"] != "hf":
-        raise ValueError("task backend requires explicit hf model, tokenizer, device, dtype and batch settings")
-    for name in ("pretrained", "tokenizer", "device", "dtype"):
+def _parse_direct_http_url(url, *, require_path: bool, label: str):
+    if not isinstance(url, str) or not url:
+        raise ValueError(f"{label} must be a non-empty HTTP URL")
+    parsed = urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{label} has an invalid port") from exc
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or not port
+            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+        raise ValueError(f"{label} must be a direct HTTP(S) address with explicit host and port")
+    if require_path:
+        if not parsed.path.startswith("/") or len(parsed.path) <= 1:
+            raise ValueError(f"{label} must include an explicit completions path")
+    elif parsed.path not in ("", "/"):
+        raise ValueError(f"{label} must name the direct listener origin without a path")
+    return (parsed.scheme, parsed.hostname, port)
+
+
+def _validate_bound_file_ref(value, label: str) -> None:
+    if not isinstance(value, dict) or set(value) != {"path", "sha256"}:
+        raise ValueError(f"{label} requires explicit path and sha256")
+    if not isinstance(value["path"], str) or not value["path"]:
+        raise ValueError(f"{label} path must be non-empty")
+    digest = value["sha256"]
+    if not isinstance(digest, str) or len(digest) != 64 or not set(digest) <= _HEX_LOWER:
+        raise ValueError(f"{label} sha256 must be 64 lowercase hex characters")
+
+
+def _validate_serving_backend(backend):
+    if not _SERVING_REQUIRED_FIELDS <= backend.keys():
+        raise ValueError(
+            "serving task backend requires explicit pretrained, base_url, served_alias, "
+            "tokenizer, batch_size, max_length, trust_remote_code, capabilities and witness"
+        )
+    unknown = sorted(set(backend) - (_SERVING_REQUIRED_FIELDS | _SERVING_OPTIONAL_FIELDS))
+    if unknown:
+        raise ValueError("serving task backend has unknown fields: " + ", ".join(unknown))
+    for name in ("pretrained", "base_url", "served_alias", "tokenizer"):
         if not isinstance(backend[name], str) or not backend[name]:
             raise ValueError(f"task backend requires {name}")
-    if backend["device"] not in ("cpu", "cuda") and not backend["device"].startswith("cuda:"):
-        raise ValueError("task device must be CPU or CUDA")
+    _parse_direct_http_url(backend["base_url"], require_path=True, label="serving backend base_url")
     for name in ("batch_size", "max_length"):
         if type(backend[name]) is not int or backend[name] <= 0:
             raise ValueError(f"task backend {name} must be a positive integer")
     if type(backend["trust_remote_code"]) is not bool:
         raise ValueError("trust_remote_code must be explicit Boolean")
+    capabilities = backend["capabilities"]
+    if (not isinstance(capabilities, dict) or set(capabilities) != set(SERVING_CAPABILITY_KEYS)
+            or any(type(capabilities[key]) is not bool for key in SERVING_CAPABILITY_KEYS)):
+        raise ValueError(
+            "serving task backend capabilities require explicit Booleans for "
+            + ", ".join(SERVING_CAPABILITY_KEYS)
+        )
+    witness = backend["witness"]
+    if not isinstance(witness, dict) or set(witness) != {"publication", "expected"}:
+        raise ValueError(
+            "serving task backend witness requires explicit publication and expected bindings"
+        )
+    _validate_bound_file_ref(witness["publication"], "serving witness publication")
+    _validate_bound_file_ref(witness["expected"], "serving witness expected facts")
+    if "tokenizer_backend" in backend and backend["tokenizer_backend"] != "huggingface":
+        raise ValueError("serving task backend tokenizer_backend must be 'huggingface'")
+    for name in ("tokenizer_revision", "ca_cert_path", "eos_string"):
+        if name in backend and backend[name] is not None and (
+            not isinstance(backend[name], str) or not backend[name]
+        ):
+            raise ValueError(f"task backend {name} must be a non-empty string or null")
+    for name in ("tokenized_requests", "add_bos_token", "truncate", "verify_certificate",
+                 "use_fast_tokenizer"):
+        if name in backend and type(backend[name]) is not bool:
+            raise ValueError(f"task backend {name} must be explicit Boolean")
+    for name in ("num_concurrent", "max_retries", "max_gen_toks", "timeout"):
+        if name in backend and (type(backend[name]) is not int or backend[name] <= 0):
+            raise ValueError(f"task backend {name} must be a positive integer")
+    if "seed" in backend and (type(backend["seed"]) is not int or backend["seed"] < 0):
+        raise ValueError("task backend seed must be a nonnegative integer")
+
+
+def validate_config(config):
+    backend, sampling, tasks = config.get("backend"), config.get("sampling"), config.get("tasks")
+    if not isinstance(backend, dict) or not isinstance(backend.get("name"), str):
+        raise ValueError("task backend requires explicit hf or local-completions configuration")
+    backend_name = backend["name"]
+    if backend_name == HF_BACKEND_NAME:
+        required = {"name", "pretrained", "tokenizer", "device", "dtype", "batch_size", "max_length", "trust_remote_code"}
+        if not required <= backend.keys():
+            raise ValueError("task backend requires explicit hf model, tokenizer, device, dtype and batch settings")
+        for name in ("pretrained", "tokenizer", "device", "dtype"):
+            if not isinstance(backend[name], str) or not backend[name]:
+                raise ValueError(f"task backend requires {name}")
+        if backend["device"] not in ("cpu", "cuda") and not backend["device"].startswith("cuda:"):
+            raise ValueError("task device must be CPU or CUDA")
+        for name in ("batch_size", "max_length"):
+            if type(backend[name]) is not int or backend[name] <= 0:
+                raise ValueError(f"task backend {name} must be a positive integer")
+        if type(backend["trust_remote_code"]) is not bool:
+            raise ValueError("trust_remote_code must be explicit Boolean")
+    elif backend_name == SERVING_BACKEND_NAME:
+        _validate_serving_backend(backend)
+    else:
+        raise ValueError(f"unsupported task backend: {backend_name!r}")
     fields = {"limit", "num_fewshot", "random_seed", "numpy_seed", "torch_seed", "fewshot_seed"}
     if not isinstance(sampling, dict) or set(sampling) != fields:
         raise ValueError("task sampling requires limit, few-shot count and all four seeds")
@@ -184,6 +325,131 @@ def validate_config(config):
     if not all(isinstance(name, str) and name for name in names) or len(set(names)) != len(names):
         raise ValueError("task names must be nonempty and unique")
     return config
+
+
+def require_serving_capabilities(capabilities: dict, task_output_types: dict[str, str]) -> dict[str, object]:
+    """Derive required operations from task output types and refuse unsupported ones."""
+    if not isinstance(task_output_types, dict) or not task_output_types:
+        raise ValueError("serving task backend resolved no tasks")
+    required_ops = set()
+    required_caps = set()
+    by_task = {}
+    for task_name, output_type in sorted(task_output_types.items()):
+        operation = TASK_OUTPUT_TYPE_TO_OPERATION.get(output_type)
+        if operation is None:
+            raise ValueError(
+                f"serving task backend does not support output_type {output_type!r} for task {task_name!r}"
+            )
+        required_ops.add(operation)
+        by_task[task_name] = operation
+        for cap in OPERATION_REQUIRED_CAPABILITIES[operation]:
+            required_caps.add(cap)
+            if capabilities.get(cap) is not True:
+                raise ValueError(
+                    f"serving endpoint lacks required capability {cap!r} "
+                    f"for task {task_name!r} operation {operation!r}"
+                )
+    return {
+        "operations": sorted(required_ops),
+        "capabilities": sorted(required_caps),
+        "by_task": by_task,
+    }
+
+
+def _raw_task_output_types(raw, config) -> dict[str, str]:
+    configs = raw.get("configs")
+    if not isinstance(configs, dict) or not configs:
+        raise ValueError("serving task raw result lacks task configs")
+    expected = {task if isinstance(task, str) else task["task"] for task in config["tasks"]}
+    groups = raw.get("groups")
+    group_names = set(groups) if isinstance(groups, dict) else set()
+    resolved = {}
+    for name, task_cfg in configs.items():
+        if not isinstance(task_cfg, dict):
+            raise ValueError(f"serving task raw config for {name!r} is invalid")
+        output_type = task_cfg.get("output_type")
+        if not isinstance(output_type, str) or not output_type:
+            raise ValueError(f"serving task raw config for {name!r} declares no output_type")
+        resolved[name] = output_type
+    missing = [name for name in sorted(expected) if name not in resolved and name not in group_names]
+    if missing:
+        raise ValueError("serving task raw configs omitted requested tasks: " + ", ".join(missing))
+    return resolved
+
+
+def verify_serving_backend_witness(
+    backend: dict, *, prove_files: bool = True, publication: dict[str, str] | None = None,
+    require_runtime=None,
+) -> dict[str, object]:
+    """Authenticate configured serving witness binding via served_task_witness_core."""
+    from .served_task_witness_core import load_served_task_witness_expected, verify_witness_publication
+
+    witness_cfg = backend["witness"]
+    expected_ref = witness_cfg["expected"]
+    expected = load_served_task_witness_expected(expected_ref)
+    base_origin = _parse_direct_http_url(
+        backend["base_url"], require_path=True, label="serving backend base_url",
+    )
+    witness_origin = _parse_direct_http_url(
+        expected.get("endpoint"), require_path=False, label="serving witness expected endpoint",
+    )
+    if base_origin != witness_origin:
+        raise ValueError("serving backend base_url differs from witness expected endpoint")
+    if backend["served_alias"] != expected.get("served_alias"):
+        raise ValueError("serving backend served_alias differs from witness expected served_alias")
+    served_dir = Path(backend["pretrained"])
+    tokenizer_dir = Path(backend["tokenizer"])
+    if prove_files:
+        if not served_dir.is_dir():
+            raise ValueError("serving task backend pretrained must name an existing artifact directory")
+        if not tokenizer_dir.is_dir():
+            raise ValueError("serving task backend tokenizer must name an existing tokenizer directory")
+    summary = verify_witness_publication(
+        publication if publication is not None else witness_cfg["publication"],
+        expected=expected,
+        served_dir=served_dir if prove_files else None,
+        tokenizer_dir=tokenizer_dir if prove_files else None,
+        prove_files=prove_files,
+        require_runtime=require_runtime,
+    )
+    summary["expected"] = {
+        "path": str((Path.cwd() / expected_ref["path"]).resolve()),
+        "sha256": expected_ref["sha256"],
+    }
+    return summary
+
+
+def _verify_serving_identity_matches_witness(identity: dict, witness_summary: dict) -> None:
+    model_artifact = identity.get("model_artifact")
+    shards = model_artifact.get("shards") if isinstance(model_artifact, dict) else None
+    if not isinstance(shards, list):
+        raise ValueError("serving task model artifact lacks shard identity")
+    shard_facts = {}
+    for row in shards:
+        if (not isinstance(row, dict) or not {"name", "sha256", "size"} <= row.keys()
+                or not isinstance(row["name"], str) or type(row["size"]) is not int):
+            raise ValueError("serving task model artifact shard descriptor is invalid")
+        if row["name"] in shard_facts:
+            raise ValueError("serving task model artifact repeats a shard name")
+        shard_facts[row["name"]] = {"sha256": row["sha256"], "bytes": row["size"]}
+    if shard_facts != witness_summary["artifact_files"]:
+        raise ValueError("serving task model artifact shards differ from runtime witness")
+    tok_path = identity.get("tokenizer")
+    tok_files = identity.get("tokenizer_files")
+    if not isinstance(tok_path, str) or not tok_path or not isinstance(tok_files, list):
+        raise ValueError("serving task tokenizer identity is incomplete")
+    tok_root = Path(tok_path).resolve()
+    recorded_tok = {}
+    for row in tok_files:
+        if (not isinstance(row, dict) or set(row) != {"path", "sha256"}
+                or not isinstance(row["path"], str) or not isinstance(row["sha256"], str)):
+            raise ValueError("serving task tokenizer file descriptor is invalid")
+        entry = Path(row["path"]).resolve()
+        if entry.parent == tok_root:
+            recorded_tok[entry.name] = row["sha256"]
+    if any(recorded_tok.get(name) != fact["sha256"]
+           for name, fact in witness_summary["tokenizer_files"].items()):
+        raise ValueError("serving task tokenizer files differ from runtime witness")
 
 
 def task_metrics(raw):
@@ -208,6 +474,8 @@ def _task_model_artifact(backend, *, model_config=None):
     path = Path(backend["pretrained"])
     if path.is_dir():
         return build_source_checkpoint_identity(path)
+    if backend.get("name") == SERVING_BACKEND_NAME:
+        raise ValueError("serving task backend pretrained must name an existing artifact directory")
     if model_config is None:
         from prismaquant.model_runtime import initialize_model_runtime
         initialize_model_runtime()
@@ -243,7 +511,8 @@ def task_population(raw, config):
     if any(type(raw.get("n-shot", {}).get(name)) is not int
             or raw["n-shot"][name] != sampling["num_fewshot"] for name in expected):
         raise ValueError("task raw sampling differs: num_fewshot")
-    return {"device": config["backend"]["device"], "tasks": sorted(expected),
+    device = "api" if config["backend"]["name"] == SERVING_BACKEND_NAME else config["backend"]["device"]
+    return {"device": device, "tasks": sorted(expected),
             "samples": samples, "sampling": sampling}
 
 
@@ -253,10 +522,17 @@ def verify_task_result(result, config):
     from .schemas import strict_json_loads
     from .stage_inputs import read_bound
     validate_config(config)
-    require_hf_reader(config["backend"])
+    backend = config["backend"]
+    is_serving = backend["name"] == SERVING_BACKEND_NAME
+    if not is_serving:
+        require_hf_reader(backend)
     artifacts = result["artifacts"]
-    if len(artifacts) != 1:
-        raise ValueError("task result requires its raw lm-eval artifact")
+    expected_artifacts = 2 if is_serving else 1
+    if len(artifacts) != expected_artifacts:
+        raise ValueError(
+            "serving task result requires its raw lm-eval and witness artifacts"
+            if is_serving else "task result requires its raw lm-eval artifact"
+        )
     raw = strict_json_loads(read_bound(artifacts[0], "task raw result"),
         duplicate=lambda key: ValueError("duplicate task raw result key: " + key),
         constant=lambda value: ValueError("nonfinite task raw result value: " + value))
@@ -268,17 +544,48 @@ def verify_task_result(result, config):
     identity = result["identity"]
     if identity.get("task_configs") != raw.get("configs") or identity.get("task_versions") != raw.get("versions"):
         raise ValueError("task definitions or versions differ from the owned raw result")
-    backend = config["backend"]
+    dev = dev_mode_enabled()
+    if is_serving:
+        if identity.get("backend_name") != SERVING_BACKEND_NAME:
+            raise ValueError("serving task result must declare local-completions backend identity")
+        if (identity.get("base_url") != backend["base_url"]
+                or identity.get("served_alias") != backend["served_alias"]):
+            raise ValueError("serving task endpoint or alias differs from configuration")
+        raw_output_types = _raw_task_output_types(raw, config)
+        required = require_serving_capabilities(backend["capabilities"], raw_output_types)
+        if identity.get("capabilities") != backend["capabilities"]:
+            raise ValueError("serving task declared capabilities differ from configuration")
+        if identity.get("required_operations") != required:
+            raise ValueError("serving task required operations differ from owned raw task definitions")
+        witness_artifact = artifacts[1]
+        _validate_bound_file_ref(witness_artifact, "serving task witness artifact")
+        configured_pub = backend["witness"]["publication"]
+        if witness_artifact["sha256"] != configured_pub["sha256"]:
+            raise ValueError("serving task witness artifact digest differs from configuration")
+        witness_summary = verify_serving_backend_witness(
+            backend, prove_files=not dev, publication=witness_artifact,
+        )
+        if witness_artifact["path"] != configured_pub["path"]:
+            from .served_task_witness_core import read_witness_evidence_file
+            read_witness_evidence_file(configured_pub["path"])
+            if str((Path.cwd() / configured_pub["path"]).resolve()) != witness_summary["publication"]["path"]:
+                raise ValueError("serving task witness artifact path differs from configuration")
+        if identity.get("serving_witness") != witness_summary:
+            raise ValueError("serving task recorded witness metadata differs from verified witness")
+        _verify_serving_identity_matches_witness(identity, witness_summary)
+        if OFFLINE_WITNESS_LIMITATION not in result["limitations"]:
+            result["limitations"].append(OFFLINE_WITNESS_LIMITATION)
+    elif "backend_name" in identity and identity["backend_name"] != HF_BACKEND_NAME:
+        raise ValueError("HF task replay cannot accept a non-HF result")
     model = {"path": identity.get("model"), "artifact": identity.get("model_artifact")}
     tokenizer = {"path": identity.get("tokenizer"), "files": identity.get("tokenizer_files"),
                  "commit": identity.get("tokenizer_commit")}
-    dev = dev_mode_enabled()
     if dev:
         current_model = current_tokenizer = NOT_COMPUTED
     else:
         current_model = {"path": backend["pretrained"], "artifact": _task_model_artifact(backend)}
         commit = None
-        if not Path(backend["tokenizer"]).is_dir():
+        if not is_serving and not Path(backend["tokenizer"]).is_dir():
             from transformers import AutoTokenizer
             current = AutoTokenizer.from_pretrained(backend["tokenizer"],
                 revision=backend.get("tokenizer_revision"), trust_remote_code=backend["trust_remote_code"])
