@@ -221,9 +221,15 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
         if models:
             captures = []
             for model in models:
-                observations = [(group, row["rung"], ticks) for group, field in (
-                    ("w13", "w13_deltas"), ("w2", "w2_deltas"), ("class_count", "class_overhead_ticks"))
-                    for row in model[field]]
+                # A k > 1 control names k distinct covered expert profiles; zero deltas give it zero projection.
+                profiles = list(product(*([row["rung"] for row in model[f]] for f in ("w13_deltas", "w2_deltas"))))
+                def expert_tuple(k):
+                    pairs = profiles[:k] + profiles[:1] * (len(model["routing_histogram"]) - k)
+                    return [dict(q=[q for pair in pairs for q in pair])] if k > 1 else []
+                observations = [(group, row["rung"], ticks, *(expert_tuple(row["rung"]) if group == "class_count" else []))
+                                for group, field in (("w13", "w13_deltas"), ("w2", "w2_deltas"),
+                                                     ("class_count", "class_overhead_ticks"))
+                                for row in model[field]]
                 captures.append(routed_control_capture(model["operator"], model["phase"], model["lane"],
                                                        model["reference_q256"], ticks, observations))
             pin_timing_capture(root, receipt, "trials", dict(routed_controls=captures,
