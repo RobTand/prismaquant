@@ -78,8 +78,8 @@ _BASE_FILES = {
             "sha256": "c94302e61534b9afecf099f4e85c388f3eaf9c34bc2f70a26454f658134bb865",
         },
         "gold_engine_options.py": {
-            "bytes": 18196,
-            "sha256": "22a7584f07cbcf2490bd0a437a11acbc4c20d6b6258d58b080a63a3d0bc3a2dd",
+            "bytes": 18871,
+            "sha256": "5d9f01103465e683b818a9fc494dce89d5bd346c9029a09cc717a3cd468d5660",
         },
         "gold_measurement_fidelity.py": {
             "bytes": 5216,

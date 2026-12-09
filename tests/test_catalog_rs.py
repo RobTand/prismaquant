@@ -27,12 +27,6 @@ from prismaquant.digests import (
 )
 
 
-def _require_rs():
-    if os.environ.get("PQ_CATALOG_RS") is None:
-        pytest.skip("PQ_CATALOG_RS not set")
-    assert catalog_rs_engine() is not None
-
-
 def _py_encode_choices(indices, width: int) -> str:
     """Independent pure-Python oracle for bit-packed choice encoding."""
     size = (len(indices) * width + 7) // 8
@@ -41,7 +35,6 @@ def _py_encode_choices(indices, width: int) -> str:
 
 
 def test_duplicate_keys_constants_and_json_edge_cases():
-    _require_rs()
     for raw in (b'{"a": 1, "a": 2}', b'{"x": [{"k": 1, "m": {"z": 1, "z": 2}}]}'):
         with pytest.raises(DuplicateJsonKeyError):
             rs_strict_json_validate_and_hash(raw, reject_constants=True)
@@ -63,7 +56,6 @@ def test_duplicate_keys_constants_and_json_edge_cases():
 
 
 def test_canonical_encode_and_hash_parity():
-    _require_rs()
     cases = [
         {"z": -0.0, "a": 0.0, "big": 10**40, "neg_big": -(10**40), "u": "hello\u0001\t\n😀é\x7f"},
         {"f1": 1e-5, "f2": 1e20, "f3": -1.5, "f4": 100.0, "nested": [{"b": True, "a": None}]},
@@ -79,7 +71,6 @@ def test_canonical_encode_and_hash_parity():
 
 
 def test_encode_decode_choices_parity_and_p1_regressions():
-    _require_rs()
     for width in (1, 2, 5, 8, 9, 12, 16):
         max_val = (1 << width) - 1
         indices = [0, 1, max_val // 2, max_val, 0, max_val - 1]
@@ -101,7 +92,6 @@ def test_encode_decode_choices_parity_and_p1_regressions():
 
 
 def test_parallel_file_hashing_inode_binding_and_bytes_subclass(tmp_path):
-    _require_rs()
 
     # P1 #4: bytes subclass with spoofed __len__ must not spoof FFI length
     class SpoofBytes(bytes):

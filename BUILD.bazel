@@ -10978,13 +10978,8 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
-        ":prismaquant/aura_cost",
         ":prismaquant/calibration_data",
         ":prismaquant/format_registry",
-        ":prismaquant/joint_aura_rows",
-        ":prismaquant/model_profiles/__init__",
-        ":prismaquant/model_profiles/registry",
-        ":prismaquant/model_runtime",
         ":prismaquant/native_operator_panel",
         ":prismaquant/production_weight_cache",
         ":prismaquant/tessera_calibration_cache",
@@ -10994,7 +10989,6 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
         "@pq_pip//torch",
-        "@pq_pip//transformers",
     ],
 )
 
@@ -18927,7 +18921,6 @@ pq_py_library(
         ":prismaquant/joint_catalog_schema",
         ":prismaquant/joint_served_activation",
         ":prismaquant/lane_declarations",
-        ":prismaquant/lane_eligibility",
         ":prismaquant/layer_config",
         ":prismaquant/output_head",
         ":prismaquant/pact_quality_types",

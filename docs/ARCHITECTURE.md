@@ -2735,9 +2735,9 @@ of `tessera_campaign_table`: the SHA-256 counter-mode draw of `draw_stack_sample
 (take-all fixed point, Fisher-Yates order, systematic pass).
 `prismaquant/joint_quanta_rs.py` is the bridge, a leaf module that imports only the
 standard library and `digests` (itself stdlib-only), so the import graph gains no
-cycle. The engine is off by default. `PQ_JOINT_QUANTA_RS` names the library by an
-absolute, normalized path and `PQ_JOINT_QUANTA_RS_SHA256` pins its bytes; they are set
-together. `PQ_JOINT_QUANTA_RS_MODE` is `auto` (the default) or `rust`; the `python`
+cycle. The engine is required: `rust_engines.locate_engine` finds it. `PQ_JOINT_QUANTA_RS`
+names the library by an absolute, normalized path and `PQ_JOINT_QUANTA_RS_SHA256` pins its
+bytes; they are set together. `PQ_JOINT_QUANTA_RS_MODE` is `auto` (the default) or `rust`; the `python`
 mode was removed in #6074.
 
 The configuration contract has two halves. Syntax is checked in every mode, before any
@@ -3710,7 +3710,11 @@ must not admit unbound flat rows or reject a valid scoped census. #214
 fill/verify refusal assertions remain exact, and the installed-v11
 regression exercises actual table loading, scoped fill and replay. Both route.census and route.trace read
 the installed table only when the serving pin binds its exact bytes
-(`tessera_route_receipt._current_scoped_contract`, #6080).
+(`tessera_route_receipt._current_scoped_contract`, #6080). The lane
+resolver (`serving_profiles._load_pinned_lane_tables`, through the lane hook
+`tessera_lane.require_exact_serving_runtime_pin`) and the D41 allocation
+reader (`tessera_lane.allocation_rung_allowability`) apply the same exact pin
+check (#6108).
 
 
 An isolated PB install at this exact commit imports root
@@ -16939,8 +16943,8 @@ when the pin file itself is missing, and says so
 (`serving_profiles.ROUTE_STATUS_SOURCE_NO_PIN`); each other miss carries its
 own token — `:runtime_not_importable` (the pin names a runtime this checkout
 cannot import), `:pin_unreadable`, `:contract_publishes_no_table`,
-`:installed_contract_not_pinned` (the installed contract's digest is not the
-pin's) — so an `unattested` verdict always names WHICH fact was absent. The
+`:installed_contract_not_pinned` (the pin is pending, differs from the
+reviewed constants, or does not bind the installed contract's digest, #6108) — so an `unattested` verdict always names WHICH fact was absent. The
 resolver stays narrower than admission on purpose: it answers what the pinned
 table says about a lane's route, while `tessera_menu.route_admission` /
 `tessera_render.tessera_lane_admission` add the cell-evidence, lane-predicate
@@ -25304,7 +25308,8 @@ raises: a charge with no owner map has no composition with the priced rows.
 Under `prismaquant.transient_charge_boundary.v1` the placement is
 `resident + peak_scratch + fixed` per step, `max`-ed with the off-step peak; a
 row's `activation_bytes` stays a frontier axis and a diagnostic
-(`row_activation_charged: false`) and is never added, because the returned
+(`row_activation_charged: false`). Neither the scalar check nor the per-rank
+check (#6093) adds it, because the returned
 output is native-row-owned and already inside `peak_scratch_bytes`. The search
 charges the allocated-block composition; the reserved extent the box holds is
 compared at the ship gate on the exported point, and the reservation slack is
@@ -25405,7 +25410,7 @@ The non-head profile pin lift remains available for scoped campaigns.
 
 `allocator_solver.py`. Multi-choice knapsack DP over average-bits-per-parameter bins,
 numpy-vectorized (`solve_allocation :427-520`); the baseline per Linear is its cheapest
-candidate, bins = `(target − min_bits)/bit_precision + 2`, and backtrack mirrors the forward
+candidate, bins = `max(target − min_bits, 0)/bit_precision + 2`, and backtrack mirrors the forward
 charge exactly. `_charged_bins` (`:409-424`) charges any strictly positive Δbits at least one
 bin, so sub-half-bin upgrades are never free.
 
@@ -32780,9 +32785,9 @@ weight-manifest sidecar is parsed and hashed from that one read); the
 `build_weight_content_manifest` digests; and the read loop of
 `verify_safetensors_content_once` (`_read_safetensors_containers`). Containers
 and files hash in parallel, on at most as many workers as the process's CPU
-affinity allows. The engine is off by default. To use it, set
-`PQ_SHIPCARD_RS` to the binary's absolute path and `PQ_SHIPCARD_RS_SHA256` to
-its SHA-256 (`docs/design/runtime_flags.md` §6). `prismaquant/shipcard_rs.py`
+affinity allows. `rust_engines.locate_engine` finds the engine; `PQ_SHIPCARD_RS`
+(the binary's absolute path) and `PQ_SHIPCARD_RS_SHA256` (its SHA-256) override it
+(`docs/design/runtime_flags.md` §6). `prismaquant/shipcard_rs.py`
 is the bridge; it imports only the standard library, `contract_checks` (the
 strict JSON reader), `digests` and `io_buffers`. Each public entry point calls
 `shipcard_rs.shipcard_engine()` before it looks at its own input. On every call that
@@ -34071,7 +34076,8 @@ Both cache fills and the exporter use `native_render_codec.compute_nvfp4_joint_g
   `require_canonical_subfamily` and `format_subfamily` (a serving profile's
   `allow_tessera_families`). **Run-level hooks:** the pinned serving runtime's
   `serving_runtime_pin_path`, `load_serving_runtime_pin`,
-  `ServingRuntimePinError` and `serving_runtime_contract_path`, which
+  `ServingRuntimePinError`, `serving_runtime_contract_path` and
+  `require_exact_serving_runtime_pin`, which
   `serving_profiles._load_pinned_lane_tables` reads.
 - **What the DP receives (PQ #1552).** A family's name grammar is answered
   by its plugin through `format_registry`: `promotion_class_for` (what a

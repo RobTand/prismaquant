@@ -240,6 +240,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "long",
 )
 
@@ -3169,7 +3170,7 @@ pq_py_test(
     data = [
         "//:files/prismaquant/serving_profile_specs",
     ],
-    shard_count = 8,
+    shard_count = 4,
     timeout = "moderate",
 )
 
@@ -3252,7 +3253,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 3,
+    shard_count = 4,
     timeout = "long",
 )
 
@@ -3606,6 +3607,7 @@ pq_py_library(
         "//:prismaquant/full_engine_resource_report",
         "//:prismaquant/measured_runtime_prices",
         "//:prismaquant/resource_report_rs",
+        "//:prismaquant/rust_engines",
         ":full_engine_report_fixtures",
         "@pq_pip//pytest",
     ],
@@ -4981,6 +4983,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -5053,6 +5056,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/rust_engines",
         "//:prismaquant/tessera_formats",
         "//:prismaquant/tessera_rate_surface",
         "@pq_pip//pytest",
@@ -6157,7 +6161,6 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -6281,8 +6284,8 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 4,
-    timeout = "moderate",
+    shard_count = 8,
+    timeout = "long",
 )
 
 pq_py_library(
@@ -7128,6 +7131,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -7148,7 +7152,7 @@ pq_py_test(
     data = [
         "//:files/prismaquant/model_profiles/specs",
     ],
-    shard_count = 2,
+    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -7670,6 +7674,7 @@ pq_py_library(
         "//:prismaquant/full_engine_resource_report",
         "//:prismaquant/measured_runtime_prices",
         "//:prismaquant/runtime_provenance",
+        "//:prismaquant/transient_charge_boundary",
         ":test_full_engine_resource_report_lib",
         "@pq_pip//pytest",
     ],
@@ -7946,7 +7951,7 @@ pq_py_test(
         "tessera_serving_identity_snapshot.py",
         "tessera_withdrawn_v38.py",
     ],
-    shard_count = 2,
+    shard_count = 3,
     timeout = "long",
 )
 
@@ -10866,7 +10871,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 6,
     timeout = "long",
 )
 
@@ -11997,6 +12002,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -13446,7 +13452,6 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -13690,6 +13695,9 @@ pq_py_test(
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
+    ],
+    data = [
+        "//:files/rust/crates",
     ],
     timeout = "moderate",
 )
@@ -14530,7 +14538,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 7,
     timeout = "moderate",
 )
 
@@ -14984,6 +14992,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "long",
 )
 
@@ -15162,6 +15171,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -15272,7 +15282,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 4,
     timeout = "moderate",
 )
 
@@ -16101,7 +16111,6 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -16521,7 +16530,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 3,
+    shard_count = 4,
     timeout = "moderate",
 )
 
@@ -16989,6 +16998,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -17217,6 +17227,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -17717,7 +17728,7 @@ pq_py_test(
         "//:files/prismaquant/serving_profile_specs",
     ],
     shard_count = 8,
-    timeout = "long",
+    timeout = "moderate",
 )
 
 pq_py_library(
@@ -17864,7 +17875,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 5,
+    shard_count = 7,
     timeout = "long",
 )
 
@@ -18545,7 +18556,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 3,
     timeout = "long",
 )
 
@@ -18971,6 +18982,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -21867,6 +21879,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -22239,7 +22252,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -22310,6 +22323,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -22681,6 +22695,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -23109,6 +23124,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -23978,7 +23994,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 4,
+    shard_count = 5,
     timeout = "long",
 )
 
@@ -24928,6 +24944,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -25063,7 +25080,7 @@ pq_py_test(
     deps = [
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -26183,6 +26200,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 4,
     timeout = "moderate",
 )
 
@@ -26957,7 +26975,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 4,
+    shard_count = 8,
     timeout = "long",
 )
 
@@ -27206,6 +27224,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -27283,7 +27302,6 @@ pq_py_test(
     data = [
         "//:files/rust/crates",
     ],
-    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -28328,6 +28346,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -28550,7 +28569,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -29229,7 +29248,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 3,
+    shard_count = 5,
     timeout = "moderate",
 )
 
@@ -31572,6 +31591,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -32293,6 +32313,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -32677,6 +32698,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -32798,7 +32820,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 4,
     timeout = "moderate",
 )
 
@@ -33892,7 +33914,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 8,
     timeout = "moderate",
 )
 
@@ -34606,6 +34628,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "long",
 )
 
@@ -34750,7 +34773,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 3,
     timeout = "long",
 )
 
@@ -36263,6 +36286,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -37233,6 +37257,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -38251,7 +38276,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 4,
+    shard_count = 5,
     timeout = "long",
 )
 
@@ -38461,6 +38486,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -39161,7 +39187,6 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -40361,6 +40386,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -41453,7 +41479,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -41696,7 +41722,10 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 5,
+    data = [
+        "//:files/rust/crates",
+    ],
+    shard_count = 4,
     timeout = "moderate",
 )
 
@@ -41812,6 +41841,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "long",
 )
 
@@ -41916,7 +41946,6 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -42175,6 +42204,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -42355,6 +42385,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -42428,7 +42459,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -43732,6 +43763,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 2,
     timeout = "moderate",
 )
 
@@ -43821,7 +43853,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
-    shard_count = 2,
+    shard_count = 3,
     timeout = "moderate",
 )
 
@@ -44008,6 +44040,7 @@ pq_py_test(
         "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
+    shard_count = 5,
     timeout = "moderate",
 )
 
