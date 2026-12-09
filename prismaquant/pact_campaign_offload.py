@@ -306,6 +306,34 @@ def arm_view(spec, base, output):
     write(output, "mounts.json", codec.encoded({k:dict(source=v, read_only=True) for k,v in mounts.items()}))
 
 
+def _write_hessian_collection(directory: Path, references: list[tuple[Path, str]]) -> Path:
+    from tessera.hessian_capture import COLLECTION_SCHEMA, ReferenceHessians, capture_sha256_from_units
+    from .tessera_reuse_authority import CANONICAL_CAPTURE
+
+    ordered = sorted(((str(path.resolve()), digest) for path, digest in references), key=lambda item: item[0])
+    provenance = None
+    commitments = {}
+    for path_str, expected_sha in ordered:
+        with ReferenceHessians(path_str, canonical_capture=CANONICAL_CAPTURE) as child:
+            require(child.document_sha256 == expected_sha, f"Hessian collection child checksum differs: {path_str}")
+            if provenance is None:
+                provenance = child.provenance
+            else:
+                require(child.provenance == provenance, f"Hessian collection child calibration differs: {path_str}")
+            child_units = child.committed_units()
+            require(commitments.keys().isdisjoint(child_units), "Hessian collection children overlap on a unit")
+            commitments.update(child_units)
+    doc = {
+        "schema": COLLECTION_SCHEMA,
+        "references": [{"path": path_str, "sha256": digest} for path_str, digest in ordered],
+        "units": sorted(commitments),
+        "capture_sha256": capture_sha256_from_units(provenance, commitments),
+    }
+    dest = directory / "hessians.collection.references.json"
+    dest.write_bytes(codec.encoded(doc))
+    return dest
+
+
 def export_arm(spec, base, output):
     """Adopt the exact scored wires in a normal Tessera checkpoint export.
 
@@ -352,6 +380,26 @@ def export_arm(spec, base, output):
         assignment.update(dict.fromkeys(members, topology["fixed_wire_manifest"][module]))
     hessian = pin(base,spec["hessian_reference"])
     require(hessian.sha256 == table["hessian_reference"]["sha256"] == file_sha256hex(hessian.path), "different fit capture")
+    mtp_plan = plan.get("mtp_plan")
+    mtp_wires_bundle = None
+    mtp_hessian = None
+    if mtp_plan:
+        require("mtp_wires" in spec and "mtp_hessian_reference" in spec,
+                "export-arm with mtp_plan requires pinned mtp_wires and mtp_hessian_reference")
+        mtp_ref = pin(base, spec["mtp_wires"])
+        mtp_shard = read_pin(base, spec["mtp_wires"])
+        mtp_inputs = mtp_shard["inputs"]
+        for key in ("plan_inputs", "topology", "source_files", "mtp_hessian_reference"):
+            require(spec.get(key, {}).get("sha256") == mtp_inputs.get(key, {}).get("sha256"),
+                    f"MTP wires and export-arm differ on {key}")
+        require(spec.get("environment") == mtp_inputs.get("environment"),
+                "MTP wires and export-arm differ on environment")
+        mtp_hessian = pin(base, spec["mtp_hessian_reference"])
+        require(file_sha256hex(mtp_hessian.path) == mtp_hessian.sha256, "MTP fit Hessian reference differs from pin")
+        mtp_wires_bundle = (mtp_ref.path.resolve().parent, mtp_shard["catalog"])
+    else:
+        require("mtp_wires" not in spec and "mtp_hessian_reference" not in spec,
+                "unexpected mtp_wires or mtp_hessian_reference without mtp_plan")
     source = Path(spec["body_source"] if plan["shared_files"] else plan["model"])
     host_view = plan["shared_files"] and not container
     if host_view:
@@ -388,10 +436,37 @@ def export_arm(spec, base, output):
                 identity = row["identity"]
                 require(identity["unit"] not in units, "repeated producer unit")
                 units[identity["unit"]] = dict(file=target,blob_sha256=row["blob_sha256"],blob_bytes=row["blob_bytes"],identity=identity)
+        if mtp_wires_bundle is not None:
+            mtp_root, mtp_catalog = mtp_wires_bundle
+            for mod, fmt in sorted(mtp_plan["formats"].items()):
+                require(fmt in mtp_catalog, f"MTP wire catalog missing format {fmt} for {mod}")
+                for name in mtp_plan["members"][mod]:
+                    require(name in mtp_catalog[fmt], f"MTP wire catalog missing unit {name} at {fmt}")
+                    for row in wire_roles(mtp_catalog[fmt][name]):
+                        raw_path = Path(row["rel_path"])
+                        require(not raw_path.is_absolute(), f"MTP wire path must be relative: {raw_path}")
+                        path = (mtp_root / raw_path).resolve()
+                        require(path.is_relative_to(mtp_root), f"MTP wire path escapes shard root: {raw_path}")
+                        require(row.get("source_wire_sha256") == row["blob_sha256"],
+                                f"MTP wire source digest differs from blob digest at {name}")
+                        target = f"unit-{len(units)}.tessera"
+                        try:
+                            os.link(path, directory / target)
+                        except OSError as exc:
+                            if exc.errno != errno.EXDEV:
+                                raise
+                            copyfile(path, directory / target)
+                        identity = row["identity"]
+                        require(identity["unit"] not in units, "repeated producer unit")
+                        units[identity["unit"]] = dict(file=target, blob_sha256=row["blob_sha256"],
+                                                       blob_bytes=row["blob_bytes"], identity=identity)
+        hessian_arg = (_write_hessian_collection(directory, [(hessian.path, hessian.sha256),
+                                                             (mtp_hessian.path, mtp_hessian.sha256)])
+                       if mtp_hessian is not None else hessian.path)
         manifest = write(directory,"manifest.json",codec.encoded(dict(schema=CACHE_SCHEMA,source=source_id,units=units)))
         destination = directory / "part" if head_image else checkpoint
         cmd = [sys.executable,"-B","-m","tessera.export_serving",str(source),str(destination),"--plan-json",str(plan_path),
-               "--device","cpu","--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian.path),
+               "--device","cpu","--cached-units",str(directory/manifest["path"]),"--hessian",str(hessian_arg),
                "--producer-authority",str(AUTHORITY_PATH),"--source-digest-cache",str(cache_path)]
         if head_image:
             cmd.extend(("--partition", "0/1", "--partition-runtime-image", head_image,

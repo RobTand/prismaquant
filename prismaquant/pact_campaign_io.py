@@ -16,7 +16,7 @@ from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
 
 # Residency mapping and GPU/serving stages require a Spark (#5489); CPU-only solve and export-arm run on x86_64 too.
-SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "stage1", "wire-shard", "stage2", "stage4"}
+SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp", "stage2", "stage4"}
 SPARK_PLACEMENT = dict(placement="aarch64", flux_submit_args=["--requires=aarch64"],
                        allowed_hosts=["sparky", "sparklina"],
                        placement_reason="PrismaQuant #5489: the solver and residency mapping require a Spark.")

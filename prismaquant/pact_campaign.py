@@ -237,7 +237,8 @@ def _require_pinned_producer(stage):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("wire-shard", "capture-routes", "capture-hessians", "placements", "jobs",
+    parser.add_argument("stage", choices=("wire-shard", "wire-mtp", "capture-routes", "capture-hessians",
+                                          "capture-mtp-hessians", "placements", "jobs",
                                           "join-stage1", "join-stage2", "stage1", "stage2", "stage4", "plan",
                                           "export-plan", "export-arm", "body-source", "body-view", "arm-view", "price", "report",
                                           "solve", "select", "replay", "compare-variants", "package"))
@@ -265,6 +266,9 @@ def main(argv=None):
             if args.stage == "capture-hessians":
                 from .pact_campaign_hessian import capture_hessians
                 capture_hessians(spec, base, staged, final_output=output.resolve())
+            elif args.stage == "capture-mtp-hessians":
+                from .pact_campaign_hessian import capture_mtp_hessians
+                capture_mtp_hessians(spec, base, staged, final_output=output.resolve())
             elif args.stage == "placements":
                 from .pact_campaign_jobs import plan_placements
                 plan_placements(spec, base, staged)
@@ -283,6 +287,9 @@ def main(argv=None):
             elif args.stage == "wire-shard":
                 from .pact_campaign_wire import wire_shard
                 wire_shard(spec, base, staged)
+            elif args.stage == "wire-mtp":
+                from .pact_campaign_wire import wire_mtp
+                wire_mtp(spec, base, staged)
             elif args.stage == "stage1":
                 from .pact_campaign_probe import stage1
                 stage1(spec, base, staged)
@@ -327,7 +334,7 @@ def main(argv=None):
                 staged.rename(output)
                 try:
                     os.fsync(parent_fd)
-                    if args.stage == "capture-hessians":
+                    if args.stage in ("capture-hessians", "capture-mtp-hessians"):
                         from .tessera_calibration_cache import open_hessian_reference
                         with open_hessian_reference(output.resolve() / "hessian_capture.references.json"):
                             pass

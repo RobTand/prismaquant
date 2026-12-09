@@ -218,7 +218,7 @@ def _wire_mount_roots(wires, blocked):
 
 def jobs(spec, base, output, published):
     stage = spec["stage"]
-    capture_only = stage in ("capture-routes", "capture-hessians")
+    capture_only = stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians")
     capture = stage in PACT_CAPTURE_STAGES
     serving = stage in PACT_SERVING_STAGES
     root = Path(spec["work_dir"])
@@ -354,7 +354,7 @@ def jobs(spec, base, output, published):
         mounts = {}
         def mount(source, target, readonly=True):
             mounts[str(target)] = dict(source=str(source), target=str(target), readonly=readonly)
-        if capture or stage == "wire-shard" or (stage == "stage4" and payload.get("kind") == "teacher"):
+        if capture or stage in ("wire-shard", "wire-mtp") or (stage == "stage4" and payload.get("kind") == "teacher"):
             source = Path(plan["model"]).resolve(strict=True)
             mount(source, source)
         if (capture or stage in ("stage2", "stage4")) and plan["shared_files"]:
@@ -438,7 +438,9 @@ def jobs(spec, base, output, published):
         row = job_row(name, job, results, image=image, tensor_parallel=ranks)
         row["argv"] = ["python3", "-m", "tools.tessera_campaign_container", "--spec", launch_arg, "--", *row["argv"]]
         rows.append(row)
-    if stage in ("capture-routes", "capture-hessians"):
+    if stage in ("capture-routes", "capture-hessians", "capture-mtp-hessians", "wire-mtp"):
+        if stage in ("capture-mtp-hessians", "wire-mtp"):
+            require(plan.get("mtp_plan"), f"{stage} requires mtp_plan in plan_inputs")
         add(stage, {}, 1)
     elif stage in ("stage1", "wire-shard"):
         width = spec["experts_per_shard"]
