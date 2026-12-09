@@ -18,8 +18,6 @@ from prismaquant.shipcard import (
     load_shipcard,
     verify,
 )
-from prismaquant.shipcard_slots import make_record
-from prismaquant.tessera_shipcard import make_route_trace_record
 
 _MAX_RECEIPT_BYTES = 128 * 1024 * 1024
 
@@ -32,36 +30,22 @@ def _read_release_receipt(path: Path) -> dict:
     return dict(_strict_json_object(raw, where=str(path)))
 
 
-def _window_trace(window: dict, card: dict, model: Path) -> dict | None:
-    # The collector names the full-config phase explicitly. Never fall back to
-    # body_scope, a summarized AGREE flag, or an arbitrary successful phase.
+def _window_trace(window: dict) -> None:
+    """Refuse a U4 window's full-config trace: it carries no engine-load checkpoint identity (#5826).
+
+    A U4 window names its trace files but not the weights its serve loaded, so a
+    record built from it could carry another serve's trace under this artifact.
+    """
     full = window.get("route_trace_full_config") or {}
+    if not isinstance(full, dict):
+        raise ValueError("route_trace_full_config must be an object")
     phase = full.get("source_phase")
     if phase is None:
-        return None
+        return
     if not isinstance(phase, str):
         raise ValueError("full-config trace source_phase must be a string")
-    phases = window.get("phases") or {}
-    verdict = ((phases.get(phase) or {}).get("route_trace") or {}).get("verdict")
-    if not isinstance(verdict, dict) or full.get("verdict") != verdict:
-        raise ValueError("full-config trace must match its source phase verdict")
-    if verdict.get("schema") != "prismaquant.pact_u4.route_trace/1":
-        raise ValueError("unsupported U4 route-trace wrapper")
-    paths = verdict.get("traces")
-    if not isinstance(paths, dict) or set(paths) != {"rank0", "rank1"}:
-        raise ValueError("full-config TP2 trace requires rank0 and rank1 paths")
-    if not all(isinstance(p, str) and Path(p).is_absolute() for p in paths.values()):
-        raise ValueError("U4 trace paths must be explicit absolute paths")
-    if Path(paths["rank0"]).resolve() == Path(paths["rank1"]).resolve():
-        raise ValueError("TP2 trace paths must be distinct")
-    return make_route_trace_record(
-        make_record=make_record,
-        tool="prismaquant.release_receipts:U4-full-config-trace",
-        model_sha=card["model_sha"],
-        traces=[(rank, _read_release_receipt(Path(paths[rank]))) for rank in ("rank0", "rank1")],
-        expected_ranks=2, config_json=(model / "config.json").read_text(),
-        build=card.get("build"), platform=verdict.get("platform"),
-    )
+    raise ValueError("a U4 window carries no engine-load checkpoint identity; fill route.trace with "
+                     "fill-route-trace --serve-manifest from a serve manifest written with --source-checkpoint (#5826)")
 
 
 def ingest_receipts(
@@ -107,12 +91,8 @@ def ingest_receipts(
             )
         if "route.trace" not in records:
             try:
-                record = _window_trace(payload, card, model)
-                if record is not None:
-                    if "route.trace" not in card["slots"]:
-                        raise ValueError("card has no route.trace slot")
-                    records["route.trace"] = record
-            except (ValueError, OSError, KeyError, TypeError) as exc:
+                _window_trace(payload)
+            except ValueError as exc:
                 input_problems.append(f"route.trace: {exc}")
     candidate["slots"].update(records)
     # Do not parse verifier error strings or suppress global build/identity
