@@ -26092,6 +26092,12 @@ resident, placement and latency caps. Set each unconstrained cap to null.
 For a weighted decode workload, use `workload_ms` with `decode_only: true`
 and `[M, count]` phases. A case can set `max_loss_rel` to select a latency
 proposal within a relative loss tolerance. The report still includes every Pareto point.
+The `jobs` stage for `solve` writes one CPU job per case, each running `solve` on the spec
+narrowed to that case, and a `join-solve.json` spec. After every case job succeeds, run
+`python -m prismaquant.pact_campaign join-solve <jobs>/join-solve.json <out>`. It checks that
+each declared case has exactly one result solved from that narrowed spec, copies the pinned
+case files, and writes `stage3_frontier_summary.json` in the declared case order, byte for
+byte what one serial `solve` of the full spec writes (#5819).
 
 Each fresh `stage3_frontier_summary.json` lists a `pareto_curve` per case.
 `payload_bpp` uses only quantizable parameters. Whole-model disk bytes
