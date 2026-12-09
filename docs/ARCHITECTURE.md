@@ -8545,7 +8545,7 @@ copy. The dry run prints the execution plan's path and digest beside the
 sealed ones under `execution_plan`, and each state event records them. The dry
 run's stdout is that one JSON document; its log lines, `[DEV-MODE]` stamps
 included, go to stderr (PQ #1087). Gate:
-`tests/test_dispatch_execution_plan_1191.py`.
+`tests/test_dispatch_redeclared_plan_coverage_1147.py`.
 
 These still refuse in both modes:
 
