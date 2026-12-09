@@ -8545,7 +8545,7 @@ copy. The dry run prints the execution plan's path and digest beside the
 sealed ones under `execution_plan`, and each state event records them. The dry
 run's stdout is that one JSON document; its log lines, `[DEV-MODE]` stamps
 included, go to stderr (PQ #1087). Gate:
-`tests/test_dispatch_execution_plan_1191.py`.
+`tests/test_dispatch_redeclared_plan_coverage_1147.py`.
 
 These still refuse in both modes:
 
@@ -8948,7 +8948,7 @@ away from a producer's. Since PQ #1251 a producer writes its handoff's
 entries during its passes, so its tail holds only the handoff's finish (the
 entries not yet written, the settle and the record group), not the whole
 handoff write.
-Gate: `tests/test_compute_tail_grace_1190.py`, which also drives the real
+Gate: `tests/test_compute_phase_grace_1165.py`, which also drives the real
 quantum and checks that the `payload` span opens with the last declared
 phase in effect and that nothing commits after it. A dispatcher default (the
 last phase's grace) changes; no format, pipeline stage, record identity or
@@ -18743,7 +18743,7 @@ bit target and tolerance. Otherwise the binned search proceeds as before.
 The outer exact artifact/sidecar budget filter remains mandatory. This avoids
 rounding away a feasible zero-loss endpoint without a BF16-specific default,
 changing DP bin charges, re-probing or claiming global artifact optimality.
-Gate: `tests/test_allocator_quality_endpoint.py`.
+Gate: `tests/test_allocator_solver_bins.py`.
 
 Re-stamped (2026-09-07, `fix/joint-aura-validation-cost`) for allocator-local
 joint-AURA probe identity reuse. After loading a cost table, the allocator
@@ -19238,7 +19238,7 @@ Re-stamped (2026-09-07, `fix/glm-streaming-campaign`) for **GLM live KDA
 pin aliases**. Checkpoint conversion puts `f_a_proj` and `f_b_proj` under
 `self_attn.forget_gate`. The profile accepts both spellings. The current
 profile stores the recipe spelling and maps the live spelling before matching.
-Gate: `tests/test_glm5_next_pinned_names.py`.
+Gate: `tests/test_glm5_next_attention_fused_groups.py`.
 
 Re-stamped (2026-09-07, `perf/joint-prepare-single-read`) for **verified
 single-read PWC preparation**. Joint-anchor preparation performs complete
@@ -19616,7 +19616,7 @@ Re-stamped (2026-09-07, `codex/campaign-amax-residency-20260907`) for
 **resident calibration maxima**. Campaign collection keeps each unit's running
 maximum on the model device and reads it once after the full draw. The full-row
 scope and Python-max NaN behavior remain unchanged. Gate:
-`tests/test_campaign_amax_residency.py`. This changes no format or serving gate.
+`tests/test_calibration_split_row_consumer.py`. This changes no format or serving gate.
 
 Re-stamped (2026-09-07, `fix/lfm-streamed-parity`) for **AURA attention
 backend parity**. AURA explicitly requests eager attention in both resident
@@ -21638,7 +21638,7 @@ packed-expert component takes the uniform path -- the contract's
 `q256` collapses fused groups to one rung and re-stales the dev pin with the
 field named, and a component unioning a fused group with a packed one refuses
 rather than picking a side. Gates:
-`tests/test_allocator_family_licence.py` (packed lands on one rung, fused keeps
+`tests/test_allocator_sibling_aggregation.py` (packed lands on one rung, fused keeps
 its rates, shared/absent licence collapses both, mixed refuses, each shown
 failing before the fix); the pin-level refusal is #132's
 (`tests/test_tessera_menu.py::test_a_withdrawn_fused_module_licence_refuses_at_the_pin`).
@@ -22376,7 +22376,7 @@ consumer migrating onto the shared name-projection layer** (§8.8.1): `FisherAcc
 now builds one `NameProjection`, and the probe holds no private name mapping — the
 packed-expert shard-scope filter reads its block id through `NameProjection.block_id`
 (previously a positional `[:3]` qname slice of its own; value-identical on every qname
-shape reachable at that site, pinned by `tests/test_consumer_probe_name_projection.py`),
+shape reachable at that site, pinned by `tests/test_consumer_cost_name_projection.py`),
 and the Fisher skip set keys its embedding clause on the profile's declared
 `ModelProfile.embedding_name()` (previously a hardcoded `"model.embed_tokens"` substring
 test). Probe stats keys, inventories, and shard regexes are untouched, and the regression
@@ -33669,7 +33669,7 @@ green (4698 passed, 136 skipped, 3 xfailed, 21m20s). No repository secret
 exists or is wanted for this step (#175). Only PR runs cancel a superseded
 run: a push to `main` gets a concurrency group of its own and is never
 cancelled or replaced by the next merge, so every merged tree gets a complete
-hosted run (#962; `tests/test_ci_concurrency.py`). The test job is still not a
+hosted run (#962; `tests/test_ci_tessera_install.py`). The test job is still not a
 required check on `main`, which is branch protection rather than the workflow.
 §12 D11.
 

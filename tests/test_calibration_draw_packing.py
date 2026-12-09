@@ -1,8 +1,11 @@
 import json
+import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 
+from prismaquant import calibration_data
 from prismaquant.calibration_data import load_calibration
 
 
@@ -45,3 +48,22 @@ def test_windowed_text_sampling_keeps_eos_and_refuses_short_corpora():
         assert str(exc) == "only built 1 calibration windows; needed 2"
     else:
         raise AssertionError("short calibration corpus was accepted")
+
+
+# --- moved from test_calibration_prefix_scope.py --------------------------------------
+# Requested corpus limits can change a shuffled calibration prefix.
+
+def test_streaming_shuffle_does_not_preserve_a_smaller_requested_prefix(monkeypatch):
+    rows = [{'text': ','.join(str(100 * row + col) for col in range(4))}
+            for row in range(32)]
+    monkeypatch.setitem(sys.modules, 'datasets', SimpleNamespace(load_dataset=lambda *a, **k: rows))
+    tokenizer = PositionTokenizer()
+    fit = calibration_data.load_calibration(tokenizer, 'synthetic_corpus', 1, 4, calib_seed=7)
+    complete = calibration_data.load_calibration(tokenizer, 'synthetic_corpus', 3, 4, calib_seed=7)
+    assert not torch.equal(fit, complete[:1])
+    request = calibration_data.CalibrationRequest(
+        source='synthetic_corpus', n_samples=2, seqlen=4, repeats=1,
+        seed=7, skip_first=1, split='train', repeat_seed_stride=997,
+    )
+    with pytest.raises(ValueError, match='does not preserve the requested fit prefix'):
+        calibration_data.load_validation_calibration(tokenizer, request)

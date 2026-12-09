@@ -15391,11 +15391,6 @@ pq_py_library(
     ],
 )
 
-filegroup(
-    name = "files/examples",
-    srcs = glob(["examples/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
-)
-
 pq_py_library(
     name = "experiments/pq323_provenance_artifact_checks",
     srcs = [
@@ -16732,11 +16727,6 @@ pq_py_library(
         ":prismaquant/native_render_codec",
         "@pq_pip//torch",
     ],
-)
-
-filegroup(
-    name = "files/docs/archive",
-    srcs = glob(["docs/archive/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
 pq_py_library(
