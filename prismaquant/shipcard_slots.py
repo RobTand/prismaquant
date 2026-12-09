@@ -684,7 +684,7 @@ _SERVE_MANIFEST_FINGERPRINT_EXCLUDED = frozenset({
     "created", "launch_argv", "processes", "model", "container", "hostname",
     "serve_fingerprint", "schema", "served_model_name", "written_by",
     "attestation_phase", "measurement_parent_pid", "engine_descendant_pids",
-    "native_extension_status", "models_endpoint_session", "checkpoint_identity",
+    "native_extension_status", "native_library_status", "models_endpoint_session", "checkpoint_identity",
 })
 _TEACHER_EVIDENCE_PRIMARY_DIGEST_KEYS = ("dump_sha256", "teacher_sha256", "payload_sha256")
 _TEACHER_EVIDENCE_ALL_DIGEST_KEYS = _TEACHER_EVIDENCE_PRIMARY_DIGEST_KEYS + (
@@ -788,14 +788,18 @@ def _valid_teacher_evidence(value: Any) -> bool:
     )
 
 
-_CACHED_TESSERA_NATIVE_EXTENSIONS: tuple[dict[str, Any], ...] | None = None
+_CACHED_TESSERA_PIN_ROWS: dict[str, tuple[dict[str, Any], ...]] = {}
 
 
 def _tessera_native_extension_rows() -> tuple[dict[str, Any], ...]:
-    """Load pinned native-extension rows from the tracked pin JSON without importing tools/."""
-    global _CACHED_TESSERA_NATIVE_EXTENSIONS
-    if _CACHED_TESSERA_NATIVE_EXTENSIONS is not None:
-        return _CACHED_TESSERA_NATIVE_EXTENSIONS
+    """Pinned native-extension rows from the tracked pin JSON, without importing tools/."""
+    return _tessera_pin_rows("serving_native_extensions")
+
+
+def _tessera_pin_rows(key: str) -> tuple[dict[str, Any], ...]:
+    """One non-empty row table of the tracked pin JSON, read once."""
+    if key in _CACHED_TESSERA_PIN_ROWS:
+        return _CACHED_TESSERA_PIN_ROWS[key]
     from .schemas import strict_json_loads
 
     pin_path = (
@@ -808,11 +812,11 @@ def _tessera_native_extension_rows() -> tuple[dict[str, Any], ...]:
         duplicate=lambda key: ValueError(f"serving pin repeats JSON key {key!r}"),
         constant=lambda val: ValueError(f"serving pin has nonfinite constant {val!r}"),
     )
-    rows = payload.get("serving_native_extensions") if isinstance(payload, Mapping) else None
+    rows = payload.get(key) if isinstance(payload, Mapping) else None
     if not isinstance(rows, list) or not rows:
-        raise ValueError("serving pin carries no serving_native_extensions rows")
-    _CACHED_TESSERA_NATIVE_EXTENSIONS = tuple(dict(row) for row in rows)
-    return _CACHED_TESSERA_NATIVE_EXTENSIONS
+        raise ValueError(f"serving pin carries no {key} rows")
+    _CACHED_TESSERA_PIN_ROWS[key] = tuple(dict(row) for row in rows)
+    return _CACHED_TESSERA_PIN_ROWS[key]
 
 
 def _serve_manifest_fingerprint(manifest: Mapping[str, Any]) -> str:
@@ -877,6 +881,36 @@ def expected_native_extension_status(found: Sequence[str]) -> dict[str, dict[str
             },
         }
     return expected
+
+
+def expected_native_library_status(found: Sequence[str]) -> list[dict[str, Any]]:
+    """The pinned native-library rows (contract v84) projected through ``found``, as serve_fingerprint writes them."""
+    names = [Path(name).name for name in found]
+    return [
+        {
+            "name": entry["name"],
+            "filename_glob": entry["filename_glob"],
+            "match": entry["match"],
+            "resident": any(fnmatch.fnmatch(name, str(entry["filename_glob"])) for name in names),
+            "when_unavailable": dict(entry["when_unavailable"]),
+        }
+        for entry in _tessera_pin_rows("serving_native_libraries")
+    ]
+
+
+def _replay_native_library_status(manifest: Mapping[str, Any]) -> str | None:
+    """Replay ``native_library_status`` when carried; a manifest written before it (#6050) carries none."""
+    carried = manifest.get("native_library_status")
+    if carried is None:
+        return None
+    raw_exts = manifest.get("resident_extensions")
+    try:
+        expected = expected_native_library_status([str(name) for name in (raw_exts or ())])
+    except Exception as exc:
+        return f"native_library_status cannot be replayed: {exc}"
+    if carried != expected:
+        return "native_library_status disagrees with resident_extensions and the pinned library rows"
+    return None
 
 
 def _replay_native_extension_status(manifest: Mapping[str, Any]) -> str | None:
@@ -984,7 +1018,7 @@ def _validate_arm_serve_manifest(
                     f"{label}: {src_name} differs from embedded serve_manifest"
                 )
 
-    ext_problem = _replay_native_extension_status(manifest)
+    ext_problem = _replay_native_extension_status(manifest) or _replay_native_library_status(manifest)
     if ext_problem is not None:
         problems.append(f"{label}: {ext_problem}")
     if manifest.get("residency_readable") is not True:

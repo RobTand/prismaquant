@@ -52,6 +52,7 @@ try:  # package mode (`python -m tools.kl_ab`)
     from .serve_fingerprint import (
         fingerprint,
         native_extension_status,
+        native_library_status,
         performance_stack_fingerprint,
         performance_stack_payload,
     )
@@ -59,6 +60,7 @@ except ImportError:  # script mode (`python tools/kl_ab.py`)
     from serve_fingerprint import (  # type: ignore
         fingerprint,
         native_extension_status,
+        native_library_status,
         performance_stack_fingerprint,
         performance_stack_payload,
     )
@@ -164,7 +166,7 @@ def _validated_attestation(
         )
     if recorded_serve != expected_serve:
         return None, None, manifest, f"{label} serve_fingerprint is stale"
-    status_problem = _native_extension_status_problem(manifest)
+    status_problem = _native_extension_status_problem(manifest) or _native_library_status_problem(manifest)
     if status_problem is not None:
         return None, None, manifest, (
             f"{label} {status_problem}"
@@ -226,6 +228,25 @@ def _native_extension_status_problem(
     return None
 
 
+def _native_library_status_problem(manifest: Mapping[str, Any]) -> str | None:
+    """Replay the manifest's ``native_library_status`` block, if carried (#6050).
+
+    A manifest written before the block carries none and is legacy. A carried
+    block must equal the projection of ``resident_extensions`` through the
+    pinned library rows, row for row.
+    """
+    carried = manifest.get("native_library_status") if isinstance(manifest, Mapping) else None
+    if carried is None:
+        return None
+    try:
+        expected = native_library_status(manifest.get("resident_extensions"))
+    except Exception as exc:
+        return f"native_library_status cannot be replayed: {exc}"
+    if carried != expected:
+        return "native_library_status disagrees with resident_extensions and the pinned library rows"
+    return None
+
+
 def _substitute_decoder_notes(
     left: Mapping[str, Any] | None,
     right: Mapping[str, Any] | None,
@@ -250,14 +271,14 @@ def _substitute_decoder_notes(
     """
     blocks: dict[str, dict[str, Any]] = {}
     for label, manifest in ((label_a, left), (label_b, right)):
-        carried = (manifest.get("native_extension_status")
-                   if isinstance(manifest, Mapping) else None)
         rows: dict[str, Any] = {}
-        if isinstance(carried, list):
-            for row in carried:
-                if (isinstance(row, Mapping)
-                        and isinstance(row.get("module_name_prefix"), str)):
-                    rows[row["module_name_prefix"]] = row
+        # Library rows (#6050) carry one flat when_unavailable, not one per mode.
+        for key, field in (("native_extension_status", "module_name_prefix"),
+                           ("native_library_status", "name")):
+            carried = manifest.get(key) if isinstance(manifest, Mapping) else None
+            for row in carried if isinstance(carried, list) else ():
+                if isinstance(row, Mapping) and isinstance(row.get(field), str):
+                    rows[row[field]] = row
         blocks[label] = rows
     notes: list[str] = []
     for prefix in sorted(set(blocks[label_a]) | set(blocks[label_b])):
@@ -277,6 +298,8 @@ def _substitute_decoder_notes(
                       if isinstance(row, Mapping) else None)
         if not isinstance(behaviours, Mapping) or not behaviours:
             continue
+        if "status" in behaviours:
+            behaviours = {"library": behaviours}
         rendered = "; ".join(
             f"{mode} -> {behaviour.get('status')}"
             + (f" ({behaviour.get('decoder')})"
