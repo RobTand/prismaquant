@@ -17233,6 +17233,8 @@ pq_py_library(
         "prismaquant/kl_fisher.py",
     ],
     deps = [
+        ":prismaquant/__init__",
+        ":prismaquant/digests",
         "@pq_pip//torch",
     ],
 )
