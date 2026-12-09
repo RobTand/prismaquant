@@ -15784,6 +15784,7 @@ pq_py_library(
     ],
     deps = [
         ":prismaquant/__init__",
+        ":prismaquant/digests",
         ":prismaquant/shipcard",
         ":prismaquant/shipcard_slots",
         "@pq_pip//huggingface_hub",
@@ -17367,6 +17368,13 @@ pq_py_library(
     name = "tools/audit_existing_t4",
     srcs = [
         "tools/audit_existing_t4.py",
+    ],
+    data = [
+        "prismaquant/digests.py",
+        "tools/audit_existing_t4.py",
+    ],
+    deps = [
+        ":prismaquant/digests",
     ],
 )
 

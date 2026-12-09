@@ -54,7 +54,6 @@ from __future__ import annotations
 import argparse
 import copy
 import gzip
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -129,7 +128,7 @@ def load_round(output_root, chain_state_sha256, checkpoint_sha256) -> dict:
         raise SplitPackageRefused("the run has no sealed checkpoint to split from")
     boundary = min(sealed)
     path = Path(sealed[boundary][1]) / "checkpoint.json"
-    if hashlib.sha256(path.read_bytes()).hexdigest() != checkpoint_sha256:
+    if bytes_sha256hex(path.read_bytes()) != checkpoint_sha256:
         raise SplitPackageRefused(
             f"the lowest sealed checkpoint {path} does not have the pinned digest "
             f"{checkpoint_sha256}")
@@ -297,7 +296,7 @@ def source_bytes(manifest, prefix="chain-") -> int:
 
 def _describe(path, wire, manifest, stat, prefix="chain-") -> dict:
     phases = manifest["read_plan"]["phases"]
-    return {"data_manifest": {"path": str(path), "sha256": hashlib.sha256(wire).hexdigest()},
+    return {"data_manifest": {"path": str(path), "sha256": bytes_sha256hex(wire)},
             "phases": [{"name": phase["name"], "bytes": phase["bytes"],
                         "entries": len(phase["entry_indices"])} for phase in phases],
             "entry_count": manifest["entry_count"],

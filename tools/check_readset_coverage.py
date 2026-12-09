@@ -28,7 +28,6 @@ covered and 3 when it is not.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -37,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX_DEFAULT_STR  # noqa: E402
+from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX_DEFAULT_STR, bytes_sha256hex  # noqa: E402
 from prismaquant.readset_coverage import (  # noqa: E402
     gaps_report, load_manifest, load_source_plan, quantum_prefetch_targets,
     quantum_rows_gaps, source_read_gaps, stage_a_prefetch_targets,
@@ -49,7 +48,7 @@ EXIT_GAPS = 3
 
 def _load_json(path: str, sha256: str | None = None):
     raw = Path(path).read_bytes()
-    if sha256 is not None and hashlib.sha256(raw).hexdigest() != sha256:
+    if sha256 is not None and bytes_sha256hex(raw) != sha256:
         raise ValueError(f"{path} does not hash to {sha256}")
     return json.loads(raw)
 
