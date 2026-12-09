@@ -445,15 +445,24 @@ def first_packed_fill(tmp_path_factory):
         if key not in filled:
             src = tmp_path_factory.mktemp("packed-fill") / "weights"
             cache = _packed_only_cache(src)
+            lm = _tessera_packed_lm()
+            before = {k: v.clone() for k, v in lm.state_dict().items()}
             assert "mlp.experts.down_proj" in fill_packed_expert_cache_entries(
-                cache, _tessera_packed_lm(), torch.arange(32).reshape(2, 16),
+                cache, lm, torch.arange(32).reshape(2, 16),
                 render_assignment={"mlp.experts.down_proj": "TESSERA_E4M3_K1_R1024"}, levers=levers,
                 profile=None, cache_dir=src, progress=False, **kwargs)
+            after = lm.state_dict()
+            assert before.keys() == after.keys() and all(torch.equal(before[k], after[k]) for k in before)
+            assert not any(m._forward_hooks or m._forward_pre_hooks for m in lm.modules())
+            assert not [k for k in vars(cache) if k.startswith("_recipe_cache_")], vars(cache).keys()
+            print("VERIFY packed vars", sorted(vars(cache)), flush=True)
             filled[key] = src, pickle.dumps(cache), torch.get_rng_state()
         src, blob, state = filled[key]
         shutil.copytree(src, weights)
         cache, model = pickle.loads(blob), _tessera_packed_lm()
         cache.cache_dir = str(weights)
+        assert str(src) not in repr(vars(cache)) and str(src).encode() not in pickle.dumps(cache), repr(vars(cache))
+        print("VERIFY packed clone ok", key, flush=True)
         torch.set_rng_state(state)
         return cache, model
     return clone

@@ -588,6 +588,17 @@ def packaged(_packaged_goldens, monkeypatch):
             monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
             shutil.rmtree(work)
             _copy_linked(work.with_suffix(".golden"), work)
+            def shape(top):
+                groups = {}
+                for p in sorted(top.rglob("*")):
+                    st = p.lstat()
+                    groups.setdefault((st.st_dev, st.st_ino), []).append(
+                        (p.relative_to(top).as_posix(), st.st_mode, st.st_size,
+                         None if p.is_dir() else (st.st_mtime_ns, p.read_bytes())))
+                return sorted(groups.values())
+            assert shape(work) == shape(work.with_suffix(".golden"))
+            verify_revision_trees(work / "hf")
+            print("VERIFY catalog restore ok", key, flush=True)
         return work / "hf"
     return restore
 

@@ -4416,6 +4416,12 @@ def stage1_bundle(tmp_path, monkeypatch, put):
                             body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane,
                             window_bits=recipe.window_bits, window_seed=recipe.window_seed,
                             window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma)[0].blob
+                    else:
+                        assert _STAGE1_BLOBS[key] == encode_linear_planes(w.float(), grid=grid, q256=q256, name=unit,
+                            body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane,
+                            window_bits=recipe.window_bits, window_seed=recipe.window_seed,
+                            window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma)[0].blob
+                        print("VERIFY stage1 hit bit-identical", fmt, unit, flush=True)
                     blob = _STAGE1_BLOBS[key]
                     ref = write(tmp_path, filename, blob)
                     catalog[fmt][unit] = dict(file=Path(filename).name, blob_sha256=ref["sha256"],

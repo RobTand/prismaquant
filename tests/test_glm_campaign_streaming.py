@@ -637,7 +637,7 @@ def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
     if admit_head:  # Both snapshot policies encode the same lm_head anchors: reuse only an argument-identical encode.
         from copy import deepcopy
         from prismaquant import tessera_render
-        encode, seen = tessera_render.encode_tessera_unit, []
+        encode, seen, hits = tessera_render.encode_tessera_unit, [], []
 
         def same(a, b):
             if isinstance(a, torch.Tensor):
@@ -652,6 +652,10 @@ def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
         def memo(*args, **kwargs):
             hit = next((out for call, out in seen if same(call, (args, kwargs))), None)
             if hit is not None:
+                fresh = encode(*args, **kwargs)
+                assert fresh[1] == hit[1] and torch.equal(fresh[0], hit[0]) and fresh[0].dtype == hit[0].dtype
+                hits.append(args[1])
+                print("VERIFY glm hit bit-identical", args[1], flush=True)
                 return hit[0].clone(), hit[1]
             render, blob = encode(*args, **kwargs)
             seen.append((deepcopy((args, kwargs)), (render.clone(), blob)))
@@ -680,3 +684,5 @@ def test_streamed_glm_calibration_collects_the_admitted_terminal_head(
         assert preparation["resources"]["phases"]["source_preparation"]["source_window_bytes"] == 0
         if policy == "selected-tensors-v1":
             assert preparation["source_tensor_keys"] == ["lm_head.weight"]
+            assert len(hits) >= 2, hits
+            print("VERIFY glm hits", hits, flush=True)
