@@ -42,7 +42,7 @@ from prismaquant.cost_stage_checkpoint import (
     prepare_journal,
     write_unit,
 )
-from .digests import file_sha256hex
+from .digests import DIRECT_ASCII_INDENT2_STRICT, file_sha256hex
 
 
 # Re-exported, not redefined: the allocator's admission branch keys off these
@@ -104,9 +104,7 @@ def _write_allocator_identity(
     }
     atomic_write_bytes(
         output / _ALLOCATOR_IDENTITY_FILE,
-        json.dumps(
-            marker, indent=2, sort_keys=True, allow_nan=False,
-        ).encode(),
+        DIRECT_ASCII_INDENT2_STRICT.encoded(marker),
     )
 
 
@@ -1540,9 +1538,7 @@ def run_allocator_once(
     )
     atomic_write_bytes(
         output / _ALLOCATOR_RECEIPT_FILE,
-        json.dumps(
-            receipt, indent=2, sort_keys=True, allow_nan=False
-        ).encode(),
+        DIRECT_ASCII_INDENT2_STRICT.encoded(receipt),
     )
     return output
 
