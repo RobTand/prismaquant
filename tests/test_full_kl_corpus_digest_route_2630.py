@@ -78,16 +78,16 @@ _BASE_FILES = {
             "sha256": "c94302e61534b9afecf099f4e85c388f3eaf9c34bc2f70a26454f658134bb865",
         },
         "gold_engine_options.py": {
-            "bytes": 18871,
-            "sha256": "5d9f01103465e683b818a9fc494dce89d5bd346c9029a09cc717a3cd468d5660",
+            "bytes": 20915,
+            "sha256": "60f6172dae21f96ddc150871b8d3d30475aa902d5ed43ed6569fa5862b06a696",
         },
         "gold_measurement_fidelity.py": {
             "bytes": 5199,
             "sha256": "6535350be53bdc0e3243271cfc47d6236959f7b5b0d1f8b9b607f26653a29ef3",
         },
         "measure_vllm_full_kl.py": {
-            "bytes": 35436,
-            "sha256": "9ea4e7cbc25c08a6e15a971ea5a29f82283799bbf0e13fb0a37216cb0ae32c65",
+            "bytes": 35323,
+            "sha256": "1196e94bad33f696cc039ba3cab0b15c6c17f79bb32491da8efb5ac46845fd3b",
         },
         "prepare_dsv4_wikitext_inputs.py": {
             "bytes": 8347,
