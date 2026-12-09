@@ -45,11 +45,10 @@ from .nvfp4_activation_contract import (
 )
 from .io_buffers import MemoryViewReader
 from .activation_cache_io import (
-    SerializedEntryDigest, _acquire_bulk_window, _acquire_open_bulk_window,
-    _advise_activation_descriptor, _aligned_buffer, _enter_and_open_window, _preflight_pickle_opcodes,
-    _preflight_torch_pickle_storage, _preflight_torch_zip_directory, _record_served_bytes,
-    _verified_payload_storage, bounded_cpu_float32_isfinite, load_verified_activation_cache_entry,
-    release_activation_cache_file_pages, torch_archive_storage_bytes, write_activation_cache_entry,
+    SerializedEntryDigest, _acquire_bulk_window, _acquire_open_bulk_window, _aligned_buffer,
+    _enter_and_open_window, _record_served_bytes, bounded_cpu_float32_isfinite,
+    load_verified_activation_cache_entry, release_activation_cache_file_pages,
+    torch_archive_storage_bytes, write_activation_cache_entry,
 )
 from .digests import DIRECT_ASCII_STRICT
 from .file_identity import file_stat_signature
