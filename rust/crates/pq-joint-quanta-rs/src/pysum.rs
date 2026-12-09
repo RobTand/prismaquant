@@ -4,15 +4,8 @@
 
 /// Builtin `sum` of floats: improved Kahan-Babuska (Neumaier), as CPython's `builtin_sum`.
 pub fn py_sum(values: impl IntoIterator<Item = f64>) -> Option<f64> {
-    let mut iter = values.into_iter();
-    let Some(first) = iter.next() else {
-        return Some(0.0);
-    };
-    if !first.is_finite() {
-        return None;
-    }
-    let (mut total, mut comp) = (first, 0.0_f64);
-    for x in iter {
+    let (mut total, mut comp) = (0.0_f64, 0.0_f64);
+    for x in values {
         if !x.is_finite() {
             return None;
         }
