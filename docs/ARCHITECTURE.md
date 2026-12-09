@@ -26075,7 +26075,10 @@ launches against `(execution_mode, graph_mode)` cells and verifies a live
 `graph_whole` replay (`graph_replays == 1`). `validate_native_export.py` accepts
 optional Qwen4 engine flags (`--engram-config`, `--moe-backend`,
 `--language-model-only`, `--max-num-batched-tokens`, `--no-trust-remote-code`,
-and an identity-pinned `--tokenizer` directory).
+and an identity-pinned `--tokenizer` directory). Each arm records every non-default
+one in `metrics.engine_overrides` (an overridden tokenizer as its path and file-tree
+SHA-256, re-read after generation); the graph arm copies it into `serve_scope`, and
+the `native_export.graph` verifier refuses a scope that differs from it (#6007).
 
 **Stage 3 variants (#5792).** Set `price.allowed_formats` to the list of canonical
 format names for the edition. Use the same scope, receipt, catalog and B2 pins
@@ -26142,9 +26145,16 @@ held-out evidence from paired Stage 2 measurements (`samples_ab_ms` standalone,
 or exact Stage 2 `runtime`/`native_extensions`/`prime_cycles`/plan/phase/launch/
 rung-verified `{trials, census, module}` rank pins copied into Stage 2 output at
 `join-stage2`), enforcing strict held-out tuple and pin disjointness from
-control arms and recording unmodified `ticks`, `q`, and `projection_delta_ticks`
-on multi-class `class_controls` rows so `verify_controls` recomputes projection
-deltas independently.
+control arms and from each other held-out trial, and recording unmodified `ticks`,
+`q`, and `projection_delta_ticks` on multi-class `class_controls` rows so
+`verify_controls` recomputes projection deltas independently; it refuses a
+`class_count` row with k > 1 and no `q` (so a `samples_ab_ms` fit cannot price k > 1).
+Each Stage 2 fit arm must pin its `manifest` (copied under `routed_fit/manifest/`),
+whose digest equals the census `checkpoint_manifest_sha256` and, for a census naming
+a Stage 2 arm, that arm's manifest; its placement layout is `uniform` or `blocked`, a
+named `execution_order` digest is a SHA-256 (required when `blocked`), and it equals the
+measurement's `execution_order_sha256`; every rank of a TP fit arm shares one measurement,
+placement, order, arm and manifest before the per-repetition rank maximum pools them (#6014).
 
 **PACT checkpoint catalog (#5869).** Run
 `python -m prismaquant.pact_campaign package SPEC OUT` after the Stage 3 reports.

@@ -745,3 +745,130 @@ def test_native_export_qwen4_engine_options_and_pinned_tokenizer(native_graph, t
     args.engram_config = None; args.tokenizer = "   "
     bad_tok = native._run_arm(args, model, None, enforce_eager=True)
     assert not bad_tok["passed"] and "non-empty local directory path" in bad_tok["detail"]
+
+
+def test_native_export_records_engine_overrides_and_tokenizer_digest(native_graph, tmp_path, monkeypatch):
+    """Every non-default engine/tokenizer override reaches metrics, serve_scope and the shipcard (#6007)."""
+    from prismaquant.digests import provisioning_tree_sha256
+
+    native, args, model, config, _ranks, _calls = native_graph
+    compat_tok = tmp_path / "compat-tokenizer"
+    (compat_tok / "tokenizer").mkdir(parents=True)
+    (compat_tok / "tokenizer.json").write_bytes(b'{"version":"1.0"}')
+    (compat_tok / "tokenizer" / "extra.txt").write_bytes(b"<eos>")
+    args.max_num_batched_tokens = 2048; args.engram_config = '{"disk_offload":true}'
+    args.moe_backend = "triton"; args.language_model_only = True; args.no_trust_remote_code = True
+    args.tokenizer = str(compat_tok)
+    engine = sys.modules["vllm"].LLM
+
+    class TokEngine(engine):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            config.model_config.tokenizer = kwargs.get("tokenizer", kwargs["model"])
+
+    monkeypatch.setattr(sys.modules["vllm"], "LLM", TokEngine)
+    expected = {
+        "max_num_batched_tokens": 2048, "engram_config": {"disk_offload": True}, "moe_backend": "triton",
+        "language_model_only": True, "trust_remote_code": False,
+        # Path-string order: "tokenizer.json" sorts before "tokenizer/extra.txt" ('.' < '/').
+        "tokenizer": {"path": str(compat_tok.resolve()), "tree_sha256": provisioning_tree_sha256(
+            [("tokenizer.json", b'{"version":"1.0"}'), ("tokenizer/extra.txt", b"<eos>")])},
+    }
+    eager = native._run_arm(args, model, None, enforce_eager=True)
+    assert eager["passed"], eager
+    assert eager["metrics"]["engine_overrides"] == expected
+    assert native._record_arm(args, model, None, eager)
+    card = load_shipcard(args.shipcard)
+    recorded = card["slots"]["native_export.eager"]["metrics"]
+    assert recorded["engine_overrides"] == expected
+    assert not [p for p in verify(card, model_dir=model, required=["native_export.eager"]) if "engine_overrides" in p]
+    for damaged in (None, [], "bogus", {"tokenizer": {"path": "", "tree_sha256": "x"}}):
+        recorded["engine_overrides"] = damaged
+        assert any("engine_overrides" in p for p in verify(card, model_dir=model, required=["native_export.eager"]))
+
+    graph = native._run_arm(args, model, None, enforce_eager=False)
+    assert graph["passed"], graph
+    assert graph["metrics"]["serve_scope"]["engine_overrides"] == graph["metrics"]["engine_overrides"] == expected
+
+    for name in ("max_num_batched_tokens", "engram_config", "moe_backend", "tokenizer"):
+        setattr(args, name, None)
+    args.language_model_only = args.no_trust_remote_code = False
+    plain = native._run_arm(args, model, None, enforce_eager=False)
+    assert plain["passed"], plain
+    assert plain["metrics"]["engine_overrides"] == plain["metrics"]["serve_scope"]["engine_overrides"] == {}
+
+
+def test_native_export_refuses_a_tokenizer_changed_during_the_smoke(native_graph, tmp_path, monkeypatch):
+    native, args, model, config, _ranks, _calls = native_graph
+    compat_tok = tmp_path / "compat-tokenizer"
+    compat_tok.mkdir()
+    (compat_tok / "tokenizer.json").write_bytes(b"{}")
+    args.tokenizer = str(compat_tok)
+    engine = sys.modules["vllm"].LLM
+
+    class RewritingEngine(engine):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            config.model_config.tokenizer = kwargs["tokenizer"]
+
+        def generate(self, prompts, params):
+            (compat_tok / "tokenizer.json").write_bytes(b'{"changed":true}')
+            return super().generate(prompts, params)
+
+    monkeypatch.setattr(sys.modules["vllm"], "LLM", RewritingEngine)
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert not result["passed"] and "compatibility tokenizer changed during the smoke" in result["detail"]
+
+
+def _honor_tokenizer(monkeypatch, config, before_generate=lambda: None):
+    """Make the fake engine load the supplied tokenizer, as vLLM does, and run a hook before generation."""
+    engine = sys.modules["vllm"].LLM
+
+    class TokEngine(engine):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            config.model_config.tokenizer = kwargs.get("tokenizer", kwargs["model"])
+
+        def generate(self, prompts, params):
+            before_generate()
+            return super().generate(prompts, params)
+
+    monkeypatch.setattr(sys.modules["vllm"], "LLM", TokEngine)
+
+
+@pytest.mark.parametrize("entry", ["file-link", "dir-link", "dangling-link"])
+def test_native_export_refuses_a_linked_tokenizer_entry(native_graph, tmp_path, monkeypatch, entry):
+    native, args, model, config, _ranks, _calls = native_graph
+    compat_tok = tmp_path / "compat-tokenizer"
+    compat_tok.mkdir()
+    (compat_tok / "tokenizer.json").write_bytes(b"{}")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "vocab.txt").write_bytes(b"a")
+    target = {"file-link": outside / "vocab.txt", "dir-link": outside, "dangling-link": tmp_path / "missing"}[entry]
+    (compat_tok / "linked").symlink_to(target)
+    args.tokenizer = str(compat_tok)
+    _honor_tokenizer(monkeypatch, config)
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    assert not result["passed"] and "link or special entry: linked" in result["detail"], result["detail"]
+
+
+@pytest.mark.parametrize("change", ["swap", "delete-empty"])
+def test_native_export_refuses_a_tokenizer_directory_replaced_during_the_smoke(native_graph, tmp_path, monkeypatch, change):
+    native, args, model, config, _ranks, _calls = native_graph
+    compat_tok = tmp_path / "compat-tokenizer"
+    compat_tok.mkdir()
+    if change == "swap":
+        (compat_tok / "tokenizer.json").write_bytes(b"{}")
+    args.tokenizer = str(compat_tok)
+
+    def replace():
+        compat_tok.rename(tmp_path / "moved-tokenizer")
+        if change == "swap":
+            compat_tok.mkdir()
+            (compat_tok / "tokenizer.json").write_bytes(b"{}")
+
+    _honor_tokenizer(monkeypatch, config, replace)
+    result = native._run_arm(args, model, None, enforce_eager=True)
+    reason = "is not the pinned one" if change == "swap" else "FileNotFoundError"
+    assert not result["passed"] and reason in result["detail"], result["detail"]

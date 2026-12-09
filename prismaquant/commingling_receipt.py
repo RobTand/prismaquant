@@ -856,7 +856,8 @@ class RoutedClassAdditiveModel:
             key = row["group"], _positive_coordinate(row["coordinate"], "control coordinate")
             check.require(key not in observed, "duplicate routed control")
             raw_ticks = _duration(_tick_integer(row["ticks"]), scope.phases[self.phase])
-            if row["group"] == "class_count" and "q" in row:
+            if row["group"] == "class_count" and (key[1] > 1 or "q" in row):
+                check.require("q" in row, "routed class control with more than one class has no expert tuple q")
                 q_flat = _rungs(row["q"])
                 check.require(len(q_flat) == 2 * len(self.routing_histogram), "wrong routed class control expert count")
                 pairs = tuple(zip(q_flat[::2], q_flat[1::2], strict=True))
