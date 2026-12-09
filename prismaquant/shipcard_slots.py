@@ -20,6 +20,7 @@ import zlib
 from .checkpoint_identity import (
     CHECKPOINT_IDENTITY_FIELDS, parse_checkpoint_identity, snapshot_content_digests as _snapshot_digests,
 )
+from .digests import is_sha256hex
 from .shipcard_evidence import CHECKPOINT_SNAPSHOT_ATTR
 
 BOUNDARY_ENDPOINT = "/v1/chat/completions"
@@ -100,9 +101,7 @@ def verify_gold_record(
             f"{slot}: primary metric(s) {bad_primary} must be finite non-negative numbers"
         )
     fingerprint = record.get("serve_fingerprint")
-    if not isinstance(fingerprint, str) or re.fullmatch(
-        r"[0-9a-f]{64}", fingerprint
-    ) is None:
+    if not is_sha256hex(fingerprint):
         problems.append(f"{slot}: missing exact serve fingerprint")
     commit = record.get("git_commit")
     if not isinstance(commit, str) or re.fullmatch(
@@ -163,7 +162,7 @@ def _no_spec_decode_problems(slot, record):
 
 def _engine_override_problems(where: str, overrides: Any) -> list[str]:
     """A recorded ``engine_overrides`` is a JSON object; a tokenizer entry names its path and tree digest."""
-    from .digests import canonical_json, is_sha256hex
+    from .digests import canonical_json
 
     if not isinstance(overrides, Mapping):
         return [f"{where}.engine_overrides is not an object"]
@@ -284,7 +283,7 @@ def _verify_graph_receipt(
     digest = metrics.get("graph_receipt_sha256")
     if not isinstance(path, str) or not path:
         return [f"{slot}: missing graph_receipt_path"]
-    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+    if not is_sha256hex(digest):
         return [f"{slot}: missing or malformed graph_receipt_sha256"]
     try:
         with Path(path).open("rb") as handle:
@@ -310,7 +309,7 @@ def _verify_graph_receipt(
         return [f"{slot}: serve_scope does not name {missing}"]
     problems = []
     for name in ("model_config_sha256", "tessera_src_sha256"):
-        if not isinstance(scope[name], str) or re.fullmatch(r"[0-9a-f]{64}", scope[name]) is None:
+        if not is_sha256hex(scope[name]):
             problems.append(f"{slot}: malformed serve_scope.{name}")
     image = scope["image"]
     if not isinstance(image, str) or re.fullmatch(r".+@sha256:[0-9a-f]{64}", image) is None:
@@ -436,7 +435,7 @@ def _verify_graph_receipt(
 
     try:
         recorded_source = receipt["tessera"]["src_sha256"]
-        if not isinstance(recorded_source, str) or re.fullmatch(r"[0-9a-f]{64}", recorded_source) is None:
+        if not is_sha256hex(recorded_source):
             return [f"{slot}: malformed graph receipt source identity"]
         seal_check("tessera_src_sha256", recorded_source, scope["tessera_src_sha256"], where=slot)
         scope = {**scope, "tessera_src_sha256": recorded_source, "arm": arm_name}
@@ -757,10 +756,6 @@ def compute_kl_ratio(
     return None, "overflow", beat
 
 
-def _is_sha256_hex(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-
 def _nonempty_contract_value(value: Any) -> bool:
     if value is None or isinstance(value, bool):
         return False
@@ -780,10 +775,10 @@ def _valid_teacher_evidence(value: Any) -> bool:
         if not isinstance(schema, str) or not schema.strip():
             return False
     for key in _TEACHER_EVIDENCE_ALL_DIGEST_KEYS:
-        if key in value and not _is_sha256_hex(value.get(key)):
+        if key in value and not is_sha256hex(value.get(key)):
             return False
     return any(
-        _is_sha256_hex(value.get(key))
+        is_sha256hex(value.get(key))
         for key in _TEACHER_EVIDENCE_PRIMARY_DIGEST_KEYS
     )
 
@@ -980,7 +975,7 @@ def _validate_arm_serve_manifest(
             f"{label}: serve_manifest schema {manifest.get('schema')!r} != {_SERVE_MANIFEST_SCHEMA!r}"
         )
     recorded_serve = manifest.get("serve_fingerprint")
-    if not _is_sha256_hex(recorded_serve):
+    if not is_sha256hex(recorded_serve):
         problems.append(f"{label}: serve_manifest has no valid serve_fingerprint")
     else:
         try:
@@ -997,7 +992,7 @@ def _validate_arm_serve_manifest(
 
     recorded_perf = manifest.get("performance_stack_fingerprint")
     valid_perf: str | None = None
-    if not _is_sha256_hex(recorded_perf):
+    if not is_sha256hex(recorded_perf):
         problems.append(f"{label}: serve_manifest has no valid performance_stack_fingerprint")
     else:
         try:
@@ -1070,9 +1065,9 @@ def _replay_candidate_gold_kl(
         else card.get("model_sha")
     )
     gold_sha = gold.get("model_sha")
-    if not _is_sha256_hex(gold_sha):
+    if not is_sha256hex(gold_sha):
         problems.append(f"{slot}: candidate gold.kl carries no valid model_sha")
-    elif _is_sha256_hex(expected_sha) and gold_sha != expected_sha:
+    elif is_sha256hex(expected_sha) and gold_sha != expected_sha:
         problems.append(
             f"{slot}: candidate gold.kl model_sha {str(gold_sha)[:12]} != "
             f"artifact {str(expected_sha)[:12]}"
@@ -1355,9 +1350,7 @@ def _replay_control_arms(
         )
 
     arm_sha = arm.get("model_sha")
-    if not isinstance(arm_sha, str) or re.fullmatch(
-        r"[0-9a-f]{64}", arm_sha
-    ) is None:
+    if not is_sha256hex(arm_sha):
         problems.append(
             f"{slot}: control arm: model_sha is not one lowercase SHA-256 — "
             "the control is a checkpoint that was built and served, and it is "
@@ -1413,7 +1406,7 @@ def _replay_control_arms(
         want = gold_metrics.get(contract_key)
         got = arm_metrics.get(contract_key)
         if contract_key in UNIFORM_CONTROL_SHA256_CONTRACT_KEYS:
-            if not (in_gold and in_arm and _is_sha256_hex(want) and _is_sha256_hex(got) and got == want):
+            if not (in_gold and in_arm and is_sha256hex(want) and is_sha256hex(got) and got == want):
                 problems.append(
                     f"{slot}: control arm: missing, malformed, or different {contract_key}; "
                     "the arms did not run the same measurement contract"
@@ -1480,8 +1473,8 @@ def _replay_control_arms(
             and _valid_teacher_evidence(arm_metrics.get("teacher_evidence"))
         )
         or (
-            _is_sha256_hex(gold_metrics.get("teacher_payload_sha256"))
-            and _is_sha256_hex(arm_metrics.get("teacher_payload_sha256"))
+            is_sha256hex(gold_metrics.get("teacher_payload_sha256"))
+            and is_sha256hex(arm_metrics.get("teacher_payload_sha256"))
             and gold_metrics.get("teacher_payload_sha256") == arm_metrics.get("teacher_payload_sha256")
         )
     )
@@ -1492,13 +1485,13 @@ def _replay_control_arms(
         )
     has_calibration = (
         (
-            _is_sha256_hex(gold_metrics.get("calibration_contract_sha256"))
-            and _is_sha256_hex(arm_metrics.get("calibration_contract_sha256"))
+            is_sha256hex(gold_metrics.get("calibration_contract_sha256"))
+            and is_sha256hex(arm_metrics.get("calibration_contract_sha256"))
             and gold_metrics.get("calibration_contract_sha256") == arm_metrics.get("calibration_contract_sha256")
         )
         or (
-            _is_sha256_hex(gold_metrics.get("corpus_sha256"))
-            and _is_sha256_hex(arm_metrics.get("corpus_sha256"))
+            is_sha256hex(gold_metrics.get("corpus_sha256"))
+            and is_sha256hex(arm_metrics.get("corpus_sha256"))
             and gold_metrics.get("corpus_sha256") == arm_metrics.get("corpus_sha256")
         )
     )
@@ -1619,7 +1612,7 @@ def extract_receipt_checkpoint_binding(
         ("serve_manifest.artifact_binding.model_sha", artifact_binding.get("model_sha")),
     ):
         if raw_val is not None:
-            if not _is_sha256_hex(raw_val):
+            if not is_sha256hex(raw_val):
                 return None, None, None, f"malformed {src_name} ({raw_val!r})"
             model_shas.append(str(raw_val))
     for src_name, raw_val in (
@@ -1630,7 +1623,7 @@ def extract_receipt_checkpoint_binding(
         ("serve_manifest.extra.weight_content_sha256", extra.get("weight_content_sha256")),
     ):
         if raw_val is not None:
-            if not _is_sha256_hex(raw_val):
+            if not is_sha256hex(raw_val):
                 return None, None, None, f"malformed {src_name} ({raw_val!r})"
             weight_shas.append(str(raw_val))
     for src_name, raw_val in (
@@ -1641,7 +1634,7 @@ def extract_receipt_checkpoint_binding(
         ("serve_manifest.extra.tessera_serving_manifest_sha256", extra.get("tessera_serving_manifest_sha256")),
     ):
         if raw_val is not None:
-            if not _is_sha256_hex(raw_val):
+            if not is_sha256hex(raw_val):
                 return None, None, None, f"malformed {src_name} ({raw_val!r})"
             manifest_shas.append(str(raw_val))
     if len(set(model_shas)) > 1:
@@ -2233,14 +2226,14 @@ def _validate_manifest_binding(
         ("candidate_weight_content_sha256", cand_wsha),
         ("control_weight_content_sha256", ctrl_wsha),
     ):
-        if not _is_sha256_hex(val):
+        if not is_sha256hex(val):
             problems.append(f"{slot}: manifest_binding.{key} is not a 64-hex SHA-256")
-    if _is_sha256_hex(cand_sha) and cand_sha == ctrl_sha:
+    if is_sha256hex(cand_sha) and cand_sha == ctrl_sha:
         problems.append(
             f"{slot}: manifest_binding candidate and control manifests share the "
             "same SHA-256"
         )
-    if _is_sha256_hex(cand_wsha) and cand_wsha == ctrl_wsha:
+    if is_sha256hex(cand_wsha) and cand_wsha == ctrl_wsha:
         problems.append(
             f"{slot}: manifest_binding candidate and control weights share the "
             "same weight_content_sha256"
@@ -2309,7 +2302,7 @@ def _validate_manifest_binding(
         problems.append(str(exc))
 
     if ctrl_replayed is not None:
-        if _is_sha256_hex(ctrl_sha) and ctrl_replayed["manifest_sha256"] != ctrl_sha:
+        if is_sha256hex(ctrl_sha) and ctrl_replayed["manifest_sha256"] != ctrl_sha:
             problems.append(
                 f"{slot}: bound control manifest SHA-256 "
                 f"{ctrl_replayed['manifest_sha256'][:12]} != control_manifest_sha256 "
@@ -2414,12 +2407,12 @@ def build_uniform_control_manifest_binding(
             "control block match needs positive integer candidate_bits, "
             "control_bits and varying_params"
         )
-    if not _is_sha256_hex(candidate_weight_content_sha256):
+    if not is_sha256hex(candidate_weight_content_sha256):
         raise ValueError(
             "candidate checkpoint requires verified weight_content_sha256 "
             "for uniform_control manifest binding"
         )
-    if not _is_sha256_hex(control_weight_content_sha256):
+    if not is_sha256hex(control_weight_content_sha256):
         raise ValueError(
             "control checkpoint requires verified weight_content_sha256 "
             "for uniform_control manifest binding"
@@ -3730,8 +3723,7 @@ def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
     fingerprint = payload.get("serve_fingerprint")
     commit = payload.get("git_commit") or (payload.get("git") or {}).get("commit")
     valid = (primary is not None and primary >= 0 and count_ok
-             and isinstance(fingerprint, str) and len(fingerprint) == 64
-             and all(c in "0123456789abcdef" for c in fingerprint)
+             and is_sha256hex(fingerprint)
              and isinstance(commit, str) and len(commit) in {40, 64}
              and all(c in "0123456789abcdef" for c in commit))
 
@@ -3760,11 +3752,11 @@ def make_gold_record(payload, *, slot, model_sha, record_path, model_dir=None,
         carried.setdefault("tessera_serving_manifest_sha256", rec_manifest_sha)
     if "calibration_contract_sha256" not in carried:
         te = payload.get("teacher_evidence")
-        if isinstance(te, Mapping) and _is_sha256_hex(te.get("calibration_contract_sha256")):
+        if isinstance(te, Mapping) and is_sha256hex(te.get("calibration_contract_sha256")):
             carried["calibration_contract_sha256"] = te["calibration_contract_sha256"]
     if "corpus_sha256" not in carried:
         for container in (payload.get("corpus"), payload.get("calibration_contract")):
-            if isinstance(container, Mapping) and _is_sha256_hex(container.get("corpus_sha256")):
+            if isinstance(container, Mapping) and is_sha256hex(container.get("corpus_sha256")):
                 carried["corpus_sha256"] = container["corpus_sha256"]
                 break
     effective_passed = False if missing_crypto else (valid if passed is None else passed)

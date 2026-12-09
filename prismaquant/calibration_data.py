@@ -7,13 +7,12 @@ import json
 from math import prod
 import os
 from pathlib import Path
-import re
 import random
 import stat
 
 import torch
 
-from .digests import bytes_sha256hex, text_sha256hex
+from .digests import bytes_sha256hex, is_sha256hex, text_sha256hex
 from .source_read_plan import safetensors_prefix_length
 
 
@@ -34,7 +33,7 @@ def load_vision_calibration(path, *, expected_sha256):
 
     from .staged_tier_policy import policy_is_active
 
-    if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+    if not is_sha256hex(expected_sha256):
         raise ValueError("vision calibration requires its independent SHA256")
     path = Path(path)
     if policy_is_active():
@@ -145,7 +144,7 @@ def load_calibration_input(path, *, expected_sha256, n_samples, seqlen):
 
     from .staged_tier_policy import policy_is_active
 
-    if not isinstance(expected_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+    if not is_sha256hex(expected_sha256):
         raise ValueError("exact calibration input requires its independent SHA256")
     path = Path(path)
     if policy_is_active():
@@ -185,7 +184,7 @@ def load_calibration_corpus(path, *, expected_sha256: str) -> str:
     from .staged_tier_policy import policy_is_active
     from .staged_whole_file import read_staged_whole_file
 
-    if not isinstance(expected_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+    if not is_sha256hex(expected_sha256):
         raise ValueError("exact calibration corpus requires its provenance SHA256")
     path = Path(path)
     raw = (read_staged_whole_file(path, expected_sha256, label="calibration-corpus")

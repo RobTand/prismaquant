@@ -57,12 +57,11 @@ from prismaquant import joint_quantum_row as quantum_row
 import gzip
 import json
 import os
-import re
 from collections.abc import Callable, Mapping, Sequence
 
 from .cost_stage_checkpoint import canonical_json_bytes, canonical_json_sha256
 from .dev_mode import seal_check
-from .digests import DIRECT_ASCII_LAX, bytes_sha256hex
+from .digests import DIRECT_ASCII_LAX, bytes_sha256hex, is_sha256hex
 from .qnames import LAYER_QNAME as _QNAME_LAYER
 from .qname_layers import qname_layer  # noqa: F401 -- callers read it here
 from .source_read_plan import uncovered_spans
@@ -1305,7 +1304,7 @@ def _manifest_entry_from_exact(exact: Mapping, *, where: str) -> dict:
     size = exact.get("file_bytes")
     if type(path) is not str or not path:
         raise ValueError(f"{where} names no entry path: refusing")
-    if type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest):
+    if type(digest) is not str or not is_sha256hex(digest):
         raise ValueError(f"{where} carries no entry digest: refusing")
     if type(size) is not int or isinstance(size, bool) or size <= 0:
         raise ValueError(f"{where} carries no entry byte length: refusing")
@@ -1648,8 +1647,7 @@ def bind_quantum_boundary_readset(record: Mapping, receipt: Mapping, *,
     if not isinstance(adjoint, dict):
         raise ValueError("a quantum record carries no adjoint block: refusing")
     bound_slice = adjoint.get("slice_sha256")
-    if type(bound_slice) is not str or not re.fullmatch(
-            r"[0-9a-f]{64}", bound_slice):
+    if type(bound_slice) is not str or not is_sha256hex(bound_slice):
         raise ValueError(
             f"quantum {record.get('quantum_id')!r} is unbound (pre-A): "
             "re-seal against its stage-A slice before binding a readset, "
@@ -1751,8 +1749,7 @@ def check_prepared_input_windows(prepared: Mapping, *,
     for key in ("production_pkl_sha256", "unit_roster_sha256",
                 "prepared_sha256"):
         digest = prepared.get(key)
-        if type(digest) is not str or not re.fullmatch(
-                r"[0-9a-f]{64}", digest):
+        if type(digest) is not str or not is_sha256hex(digest):
             raise ValueError(f"{where} seals no {key}: refusing")
     windows = prepared.get("windows")
     if not isinstance(windows, list) or not windows:
@@ -1810,8 +1807,7 @@ def check_prepared_input_windows(prepared: Mapping, *,
                 raise ValueError(
                     f"{where} window {window_index!r} carries no render "
                     "byte length: refusing")
-            if type(digest) is not str or not re.fullmatch(
-                    r"[0-9a-f]{64}", digest):
+            if type(digest) is not str or not is_sha256hex(digest):
                 raise ValueError(
                     f"{where} window {window_index!r} carries no render "
                     "digest: refusing")
@@ -1975,7 +1971,7 @@ def check_head_slice_binding(head_slice: Mapping, *, layer: int,
             raise ValueError(f"{where} names no absolute path: refusing")
         if type(size) is not int or isinstance(size, bool) or size <= 0:
             raise ValueError(f"{where} carries no byte length: refusing")
-        if type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        if type(digest) is not str or not is_sha256hex(digest):
             raise ValueError(f"{where} carries no digest: refusing")
         return {"path": path, "sha256": digest, "bytes": size}
 
@@ -2331,8 +2327,7 @@ def build_quantum_executable_manifest(
             or calib_bytes <= 0:
         raise ValueError("the calibration entry carries no byte length: "
                          "refusing")
-    if type(calib_sha256) is not str or not re.fullmatch(
-            r"[0-9a-f]{64}", calib_sha256):
+    if type(calib_sha256) is not str or not is_sha256hex(calib_sha256):
         raise ValueError("the calibration entry carries no digest: refusing")
     if not isinstance(render_prerequisite, dict) or \
             render_prerequisite.get("scope") != "pb732" or \
@@ -2748,8 +2743,7 @@ def bind_quantum_executable(record: Mapping, receipt: Mapping,
     if not isinstance(adjoint, dict):
         raise ValueError("a quantum record carries no adjoint block: refusing")
     bound_slice = adjoint.get("slice_sha256")
-    if type(bound_slice) is not str or not re.fullmatch(
-            r"[0-9a-f]{64}", bound_slice):
+    if type(bound_slice) is not str or not is_sha256hex(bound_slice):
         raise ValueError(
             f"quantum {record.get('quantum_id')!r} is unbound (pre-A): "
             "re-seal against its stage-A slice before binding a readset, "

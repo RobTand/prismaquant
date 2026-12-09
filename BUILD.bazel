@@ -9201,6 +9201,7 @@ pq_py_library(
     deps = [
         ":prismaquant/__init__",
         ":prismaquant/activation_operators",
+        ":prismaquant/digests",
         ":prismaquant/frontier_trace_rs",
         ":prismaquant/model_profiles/__init__",
         ":prismaquant/model_profiles/registry",
