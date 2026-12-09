@@ -493,12 +493,15 @@ def test_one_cotangent_slot_per_sequence_and_the_propagating_pass_is_the_last():
     def run(layer, propagate):
         for _ in sweep.windows(layer, lambda s, observe: nullcontext(), propagate=propagate):
             pass
+    refusal = pytest.raises(RuntimeError, match=f"not of layer {sweep.count}")
+    with refusal:
+        run(sweep.count - 1, False)  # the head did not write its input cotangents yet
     layers = sweep.reverse()
     run(next(layers), True)
     layer = next(layers)
     run(layer, False)  # an earlier wave reads the layer's output cotangents and leaves them
     run(layer, True)
-    with pytest.raises(RuntimeError, match="propagated before this pass"):
+    with refusal:
         run(layer, False)
 
 

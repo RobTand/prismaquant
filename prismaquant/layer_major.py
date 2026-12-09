@@ -174,7 +174,7 @@ class LayerMajor:
         verify_boundary(model, fit[0])
         h0, _ = layer_calls(model, fit[0])
         rows = range(len(fit))
-        self.io, self.calls, self.spent = _Overlap(fit.device), {}, None
+        self.io, self.calls, self.holds = _Overlap(fit.device), {}, None
         # The hot cotangent plane takes the fastest tier first. Each layer's last pass writes the cotangents of
         # its input over those of its output, one group at a time, so one slot per sequence serves every layer.
         self.grads = place("cotangent", (probes, *h0.shape), h0.dtype, [(0, s) for s in rows])
@@ -250,10 +250,10 @@ class LayerMajor:
         import torch
         head = layer == self.count
         tokens = self.fit.shape[1]
-        if not head and self.spent == layer:
-            raise RuntimeError(f"layer {layer} propagated before this pass: its output cotangents are gone")
+        if not head and self.holds != layer + 1:
+            raise RuntimeError(f"the cotangent plane holds the input cotangents of layer {self.holds}, not of layer {layer + 1}")
         if propagate:
-            self.spent = layer
+            self.holds = layer
         for i, group in enumerate(self.groups):
             ids = self.fit[group.start:group.stop]
             h0, call = (None, None) if head else self._call(i, layer)
@@ -292,9 +292,10 @@ class LayerMajor:
                 pulled.append(dict(zip(outputs, grads)))
                 below.append(g)
             below = torch.stack(below)
-            if propagate:
-                self.io.put(self.grads, {(0, s): below[:, b:b + 1] for b, s in enumerate(group)})
             cotangents = {o: torch.stack([probe[o] for probe in pulled]) for o in outputs}
+            if propagate:
+                # After the copies above: a pulled gradient can be the device slot that this write replaces.
+                self.io.put(self.grads, {(0, s): below[:, b:b + 1] for b, s in enumerate(group)})
             # Release this group's graph before scoring its windows.
             windows = self._split(captured, cotangents, len(group), tokens, expected)
             del captured, outputs, pulled, below, grads, g, out, h0, h, call, draws, cotangents
