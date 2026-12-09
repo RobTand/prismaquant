@@ -1356,14 +1356,16 @@ def test_capture_mtp_hessians_collection_wire_mtp_and_export_arm(tmp_path, monke
     seen = {}
     def _fake_export(cmd, **kw):
         seen["hessian"] = cmd[cmd.index("--hessian") + 1]
+        seen["device"] = cmd[cmd.index("--device") + 1]
         man_path = Path(cmd[cmd.index("--cached-units") + 1])
         seen["manifest"] = campaign_json(man_path.read_bytes())
         seen["files"] = all((man_path.parent / v["file"]).is_file() for v in seen["manifest"]["units"].values())
         with open_hessian_reference(seen["hessian"]) as c_owner: seen["coll_units"] = set(c_owner)
         raise RuntimeError("stop-after-export-cmd")
     monkeypatch.setattr("subprocess.run", _fake_export)
+    monkeypatch.setattr("prismaquant.pact_campaign_io.require_spark_host", lambda: None)  # a cuda export runs on a Spark
     exp_ok = tmp_path / "exp-ok"; exp_ok.mkdir()
     with pytest.raises(RuntimeError, match="stop-after-export-cmd"):
-        offload.export_arm(exp_base | dict(mtp_wires=mtp_wire_pin, mtp_hessian_reference=mtp_h_pin), tmp_path, exp_ok)
-    assert seen["hessian"].endswith(".collection.references.json") and seen["files"] and set(seen["manifest"]["units"]) == {"mtp.layers.0.self_attn.o_proj", *exp_units}
+        offload.export_arm(exp_base | dict(mtp_wires=mtp_wire_pin, mtp_hessian_reference=mtp_h_pin, device="cuda"), tmp_path, exp_ok)
+    assert seen["device"] == "cuda" and seen["hessian"].endswith(".collection.references.json") and seen["files"] and set(seen["manifest"]["units"]) == {"mtp.layers.0.self_attn.o_proj", *exp_units}
     assert {"model.language_model.layers.0", "mtp.layers.0.self_attn.o_proj"} <= seen["coll_units"]

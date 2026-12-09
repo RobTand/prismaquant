@@ -3434,6 +3434,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_campaign_prices",
+        ":prismaquant/pact_checkpoint_files",
         ":prismaquant/pact_v2_promotion",
         ":prismaquant/select_validated_frontier",
     ],
@@ -6027,8 +6028,6 @@ pq_py_library(
         ":prismaquant/pact_checkpoint_files",
         ":prismaquant/tessera_serving_scope",
         "@pq_pip//numpy",
-        "@pq_pip//safetensors",
-        "@pq_pip//tessera_quant",
         "@pq_pip//torch",
     ],
 )
@@ -9621,6 +9620,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_io",
         ":prismaquant/pact_campaign_plan",
         ":prismaquant/pact_platform_tiers",
+        ":prismaquant/rust_engines",
         ":prismaquant/tessera_serving_runtime_pin",
     ],
 )
@@ -14499,6 +14499,7 @@ pq_py_library(
         ":prismaquant/pact_campaign_prices",
         ":prismaquant/pact_campaign_probe",
         ":prismaquant/pact_campaign_roles",
+        ":prismaquant/pact_checkpoint_files",
         ":prismaquant/tessera_serving_runtime_pin",
         ":tools/__init__",
         ":tools/pact_runtime_live",

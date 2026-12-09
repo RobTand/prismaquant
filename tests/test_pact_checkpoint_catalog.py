@@ -332,7 +332,7 @@ def _expert_scheme(roles, rates, scheme, tensors, module):
 def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_scale=False, fixed_head=False,
                    fixed_body=False, pure_text=False, text_mtp=False, mtp_residency=False, fixed_format=FORMATS[2], mixed=None,
                    body=BODY, planned=None, fixed_text=None, body_formats=None,
-                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None):
+                   embed_format=None, embed_resident_delta=0, mtp_wire_format=None, embed_price_digest=None):
     def put(name, value):
         return write(root, name, codec.encoded(value))
 
@@ -486,6 +486,9 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                 roles=[dict(tensor=FIXED, role="embed_tokens", rows=512, cols=256, q256=896, blob_bytes=len(eblob))])
             groups[emb_owner] = dict(format="TESSERA", targets=[emb_owner], scheme=dict(structure="embedding_gather", family="TESSERA_NVFP4",
                 grid="E2M1x2", q256=896, body="WINDOW", plane="LUT", rows=512, columns=256, roles=[["embed_tokens", 512]], wire_bytes=len(eframe)))
+            # Stage 2 prices a sidecar by its roles and its wire digest (sidecar_frame_identity).
+            frames[f"{embed_format}/{emb_owner}"] = dict(roles_sha256=codec.sha256(modules[emb_owner]["roles"]),
+                operative_scales=None, container_bytes=len(eframe), wire_digests={emb_owner + ".wire_bytes": embed_price_digest or bytes_sha256hex(eframe)})
         if mtp_wire_format:
             mblob = b"\x02\x02\x02"
             mframe = pack_fused([("o_proj", 256, mblob)])
@@ -495,6 +498,8 @@ def _make_campaign(root, monkeypatch, *, passthrough=False, tied=False, missing_
                 roles=[dict(tensor=mtp_tensor, role="o_proj", rows=256, cols=256, q256=1024, cached_blob_sha256=bytes_sha256hex(mblob))])
             groups[mtp_mod] = dict(format="TESSERA", targets=[mtp_mod], scheme=dict(structure="dense", family="TESSERA_FP8", grid="E4M3",
                 q256=1024, body="WINDOW", plane="CHANNEL", rows=256, columns=256, roles=[["o_proj", 256]], wire_bytes=len(mframe)))
+            frames[f"{mtp_wire_format}/{mtp_mod}"] = dict(roles_sha256=codec.sha256(modules[mtp_mod]["roles"]),
+                operative_scales=None, container_bytes=len(mframe), wire_digests={mtp_mod + ".wire_bytes": bytes_sha256hex(mframe)})
         tensors.update(fixed_text)
         save_file(tensors, dest / "model.safetensors")
         conf = put(f"arm-{i}/{CONFIG}", dict(**source_config,
@@ -2549,3 +2554,13 @@ def test_package_embedding_gather_and_quantized_mtp_exact_resident_budget(tmp_pa
     with pytest.raises(SystemExit, match="2"):
         _package(bad_dir, bad_spec)
     assert "Stage 2 fixed floor embedding resident bytes" in capsys.readouterr().err
+    # An export whose embedding bytes differ from the Stage 2 price fails closed, also at the same length
+    # (another device, say): Stage 2 priced other bytes than the export wrote.
+    other_dir = tmp_path / "other-device"
+    other_dir.mkdir()
+    priced = bytes_sha256hex(pack_fused([("embed_tokens", 512, bytes(reversed(range(16))))]))
+    other = _make_campaign(other_dir, monkeypatch, fixed_head=True, mtp_residency=True,
+                           embed_format=f"{FP4}_R896", embed_price_digest=priced)
+    with pytest.raises(SystemExit, match="2"):
+        _package(other_dir, other)
+    assert "served sidecar frame differs from priced wires at model.language_model.embed_tokens" in capsys.readouterr().err

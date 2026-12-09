@@ -26,8 +26,8 @@ from .pact_checkpoint_catalog import (
     tier_grid, verify_revision_trees,
 )
 from .pact_checkpoint_files import (
-    checked_tensor_header, frame_identity, frame_module_identity, frame_price_identity, freeze_file,
-    operative_frame_scales, require_fixed_source_bytes, require_fixed_source_identity, tensor_parts,
+    audit_wires, checked_tensor_header, frame_identity, frame_module_identity, frame_price_identity, freeze_file,
+    operative_frame_scales, require_fixed_source_bytes, require_fixed_source_identity, require_sidecar_frames, tensor_parts,
     verified_module_tensors,
 )
 
@@ -178,7 +178,7 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
     inputs_root = Path(priced["input_directory"])
     catalog = read_pin(inputs_root, inputs["catalog"])
     extra_blocks = {block for block, _ in extra_fixed}
-    shards, components, quantization, manifest, arms, extra_identities = {}, None, None, None, [], {}
+    shards, components, quantization, manifest, arms = {}, None, None, None, []
     for arm in sorted(spec["exports"], key=lambda item: item["binding"]["sha256"]):
         checkpoint = (base / arm["checkpoint"]).resolve(strict=True)
         binding = read_pin(base, arm["binding"])
@@ -204,9 +204,9 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
                     require(info.get("resident_bytes_by_rank") == expected_ranks
                             and info.get("resident_bytes_resident_mode") == expected_ranks[0],
                             f"export embedding resident bytes differ from plan at {block}/{fmt}")
-                ident = codec.encoded(frame_identity(info, operative_frame_scales(block, info)))
-                require(extra_identities.setdefault((block, fmt), ident) == ident,
-                        f"export frame identity differs across arms at {block}/{fmt}")
+                # As in Stage 4, the sidecar's roles and wire bytes must be the Stage 2 price: a CPU and a CUDA
+                # export of one campaign cannot both pass unless they wrote the same bytes.
+                require_sidecar_frames(priced, {block: info}, audit_wires(checkpoint, {block: info}, complete=False))
                 continue
             price = priced["frames"][f"{fmt}/{block}"]
             expected_frame = priced["fixed_frames"].get(block, price["container_bytes"])
