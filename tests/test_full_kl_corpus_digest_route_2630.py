@@ -82,8 +82,8 @@ _BASE_FILES = {
             "sha256": "5d9f01103465e683b818a9fc494dce89d5bd346c9029a09cc717a3cd468d5660",
         },
         "gold_measurement_fidelity.py": {
-            "bytes": 5216,
-            "sha256": "1827ff611c8126fee84e9d617ee87721877901d5e30c81fa4ad0a8d0c2a4ba89",
+            "bytes": 5199,
+            "sha256": "6535350be53bdc0e3243271cfc47d6236959f7b5b0d1f8b9b607f26653a29ef3",
         },
         "measure_vllm_full_kl.py": {
             "bytes": 35436,
