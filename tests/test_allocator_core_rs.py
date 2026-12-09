@@ -25,7 +25,16 @@ import pytest
 from prismaquant import allocator_core_rs as rs, rust_engines
 from prismaquant.allocator_solver import Candidate, _dp_options, solve_allocation
 
-CONFIGURED = bool(os.environ.get(rs.LIB_ENV))
+
+def _configured():
+    """True when an engine resolves: from its variables, this checkout's build or the fleet build."""
+    try:
+        return bool(rust_engines.locate_engine("pq-allocator-core-rs"))
+    except rust_engines.RustEnvError:
+        return False
+
+
+CONFIGURED = _configured()
 GOOD_PIN = "0" * 64
 _RUST_ENGINE = rs.allocator_core_engine
 

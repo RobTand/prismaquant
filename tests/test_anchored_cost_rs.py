@@ -30,7 +30,7 @@ def test_engine_selection_never_falls_back_silently(monkeypatch):
     monkeypatch.delenv(rs.LIB_ENV, raising=False)
     monkeypatch.delenv(rs.SHA_ENV, raising=False)
     for mode in (None, "rust"):
-        monkeypatch.setenv(rs.ENGINE_ENV, mode) if mode else monkeypatch.delenv(rs.ENGINE_ENV)
+        monkeypatch.setenv(rs.ENGINE_ENV, mode) if mode else monkeypatch.delenv(rs.ENGINE_ENV, raising=False)
         with pytest.raises(rust_engines.RustEnvError, match=f"no pq-anchored-cost-rs engine: set {rs.LIB_ENV}"):
             rs.engine()
     monkeypatch.setenv(rs.ENGINE_ENV, "rust")
