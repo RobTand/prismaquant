@@ -256,7 +256,9 @@ def test_load_pin_isolates_nested_when_unavailable_and_source_sha_respects_monke
     original = ext.when_unavailable[mode]["decoder"]
     ext.when_unavailable[mode]["decoder"] = "mutated-in-test"
 
+    first.serving_native_libraries[0].when_unavailable["decoder"] = "mutated-in-test"
     second = load_tessera_serving_runtime_pin()
+    assert second.native_library_rows() == _pin_payload()["serving_native_libraries"]
     assert second.serving_native_extensions[0].when_unavailable[mode]["decoder"] == original
 
     sentinel = "a" * 64

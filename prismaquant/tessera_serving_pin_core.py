@@ -720,6 +720,10 @@ def _clone_pin(pin: TesseraServingRuntimePin) -> TesseraServingRuntimePin:
             )
             for ext in pin.serving_native_extensions
         ),
+        serving_native_libraries=tuple(
+            replace(lib, when_unavailable=dict(lib.when_unavailable))
+            for lib in pin.serving_native_libraries
+        ),
     )
 
 
