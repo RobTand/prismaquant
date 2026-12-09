@@ -937,6 +937,22 @@ def block_owners(plan, topology, *, config=None, contract=None):
     return owners
 
 
+def sidecar_formats(plan):
+    """Return the fixed formats of the input embedding and the MTP modules.
+
+    These frames are outside the block roster. No measured forward dispatches them through a block operator:
+    the embedding dispatches its own gather, and a serve without a draft model does not build the MTP modules.
+    """
+    emb, mtp = plan.get("embedding"), plan.get("mtp_plan")
+    return ({emb["owner"]: emb["format"]} if emb else {}) | (mtp["formats"] if mtp else {})
+
+
+def dispatched_modules(plan, modules):
+    """Remove the embedding and MTP sidecars from a mapping that has module names as keys."""
+    sidecars = sidecar_formats(plan)
+    return {name: value for name, value in modules.items() if name not in sidecars}
+
+
 def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
     """Bind producer module and role names to profile units in producer order."""
 
@@ -960,11 +976,7 @@ def deployed(plan, topo, manifest, *, config=None, files=None, contract=None):
     expected = {b["module"]: b["members"] for b in topo["blocks"]} if topo is not None else {}
     fixed = {m: fmt for m, fmt in topo["fixed_wire_manifest"].items()
              if fmt not in ("BF16", "PASSTHROUGH")} if topo is not None else {}
-    extra_fixed = {}
-    if emb := plan.get("embedding"):
-        extra_fixed[emb["owner"]] = emb["format"]
-    if mtp := plan.get("mtp_plan"):
-        extra_fixed.update(mtp["formats"])
+    extra_fixed = sidecar_formats(plan)
     by_roster = {tuple(members): m for m, members in (
         expected
         | {m: plan["fixed_members"][m] for m in fixed}

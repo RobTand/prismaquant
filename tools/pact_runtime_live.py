@@ -12,7 +12,9 @@ class PrefixComplete(Exception):
 
 
 class LiveProbe:
-    def __init__(self, model, names, manifests, expected_rank_count, scratch, position_channels):
+    embedding = None
+
+    def __init__(self, model, names, manifests, expected_rank_count, scratch, position_channels, embedding=None):
         import torch
         from tessera.serving import telemetry
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
@@ -36,6 +38,10 @@ class LiveProbe:
                            callable(getattr(getattr(named[k], "quant_method", None), "resident_tensors", None))), None)
             require(module is not None and id(module) not in self.prefixes, f"missing or repeated CUDA owner {runtime}")
             self.prefixes[id(module)], self.live[name] = name, module
+        if embedding is not None:
+            require(embedding in named and id(named[embedding]) not in self.prefixes,
+                    f"missing or repeated embedding owner {embedding}")
+            self.embedding = named[embedding]
         self.head = {name for name, module in self.live.items() if isinstance(module, ParallelLMHead)}
         try:
             for name, module in self.live.items():
@@ -82,6 +88,9 @@ class LiveProbe:
 
     def record_dispatch(self, layer, record):
         if self.mode and self.mode != "graph_whole" and not self.cut:
+            if (layer is self.embedding and record["kind"] == "embedding_gather"
+                    and record["state"] == "served" and record["reason"] is None):
+                return  # The censused embedding owner dispatches its gather. No block operator owns this record.
             name = self.prefixes.get(id(layer))
             if not name or record["state"] != "served" or record["reason"] is not None:
                 self.unmatched += 1

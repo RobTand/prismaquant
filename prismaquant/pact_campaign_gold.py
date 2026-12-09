@@ -114,12 +114,15 @@ def score_window(probe, tokens, destination, teacher):
 def audit_wires(checkpoint, modules):
     from safetensors import safe_open
     from tessera.fused_frame import parse_fused
+    from .pact_checkpoint_files import role_blob_evidence
 
-    expected = defaultdict(list)
+    expected, readers = defaultdict(list), {}
     for info in modules.values():
+        field, read = role_blob_evidence(info)
         for role in info["roles"]:
             key = role["wire"] if "source_layout" in info else info["source_module"] + ".wire_bytes"
-            expected[key].append((role["role"],role["rows"],role["cached_blob_sha256"]))
+            expected[key].append((role["role"],role["rows"],role[field]))
+            readers[key] = read
     digests, size = {}, 0
     for shard in sorted(checkpoint.glob("*.safetensors")):
         with safe_open(shard, framework="pt",device="cpu") as f:
@@ -128,13 +131,25 @@ def audit_wires(checkpoint, modules):
                     require(not key.endswith((".wire",".wire_bytes")), f"undeclared exported wire {key}")
                     continue
                 data = f.get_tensor(key).numpy().tobytes()
-                require(key not in digests and [(v.name,v.rows,bytes_sha256hex(v.blob)) for v in parse_fused(data)] == expected[key],
+                require(key not in digests and [(v.name,v.rows,readers[key](v.blob)) for v in parse_fused(data)] == expected[key],
                         f"invalid exported frame {key}")
                 digests[key] = bytes_sha256hex(data)
                 size += len(data)
     require(digests.keys() == expected.keys() and size == sum(v["container_bytes"] for v in modules.values()),
             "exported wire or container roster differs")
     return digests
+
+
+def payload_accounting(plan, priced, containers):
+    """Return the wire bytes and the bits per quantizable parameter of an arm on the wire basis of the schedule.
+
+    The basis is the block and pinned frames. The embedding and MTP sidecars have no quantizable_params,
+    so their frames are in neither count.
+    """
+    from .pact_campaign_plan import dispatched_modules
+
+    wire = sum(dispatched_modules(plan, containers).values())
+    return wire, 8 * (wire - sum(priced["fixed_frames"].values())) / priced["quantizable_params"]
 
 
 def stage4_scope(spec, base):
@@ -365,8 +380,9 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
             require(frames[name] == frame_identity(info, scales.get(name),
                     modeled="reference_operators" in priced["frames"][f"{info['format']}/{name}"]),
                     f"served roles or activation scales differ from priced wires at {name}")
-        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope, modules, labels,
-                                           launches, forward, head=head_name)
+        from .pact_campaign_plan import dispatched_modules
+        coverage, platforms = run_workload(phases, protocol["gate_phases"], ids, dispatch_scope,
+                                           dispatched_modules(plan, modules), labels, launches, forward, head=head_name)
         native = sum(len(ops) for phase in coverage.values() for ops in phase["ranks"])
         head_dispatches = []
     graph_replay_ms = None
@@ -448,10 +464,10 @@ def served_arm(spec, base, output, plan, modules, assignment, runtime, call, for
     containers = {n:v["container_bytes"] for n,v in modules.items()}
     checkpoint = Path(spec["checkpoint"])
     digests = audit_wires(checkpoint,modules)
-    wire = sum(containers.values())
+    wire, bpp = payload_accounting(plan, priced, containers)
     from .pact_campaign_control import served_weight_digest
     artifact = dict(weight_content_sha256=served_weight_digest(checkpoint),quantizable_params=priced["quantizable_params"],wire_bytes=wire,container_bytes=containers,
-        payload_bpp=8*(wire-sum(priced["fixed_frames"].values()))/priced["quantizable_params"],
+        payload_bpp=bpp,
         wire_digests=digests, exported_wire_sha256=codec.sha256(digests), assignment_sha256=codec.sha256(assignment),
         manifest=manifest_ref)
     dispatch = dict(gate_ids_sha256=gate, manifest_sha256=manifest_ref["sha256"],

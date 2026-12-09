@@ -26285,6 +26285,20 @@ vocabulary sharing (Tessera `#2753`) on untied Qwen4 checkpoints with
 `mtp_use_dedicated_embeddings: false`, `pact_checkpoint_catalog.mtp_head_error`
 admits Tessera `lm_head` and `embed_tokens` wires on `-mtp` tiers, sets
 `components.mtp.shared_vocab: true`, and records zero `mtp_duplicate_bytes`.
+Stage 2 and Stage 4 treat the embedding and the MTP modules as sidecars
+(`sidecar_formats` in `pact_campaign_plan.py`). A sidecar has no block
+operator, launch record, isolated time or B2 price: the embedding dispatches
+its own gather, and a serve without a draft model does not build the MTP
+modules. The live probe accepts a served `embedding_gather` record only from
+the censused embedding owner. `prices.json` binds each sidecar frame by its
+role digest and container bytes in `frames` and `rank_wire_bytes`; the served
+arm and the selection compare each sidecar frame with that identity. The
+uniform endpoints, the schedule `fixed_wire`, the frontier points and the
+served `artifact.wire_bytes` use one wire basis: the block frames and the
+pinned `fixed_wire_manifest` frames (`payload_accounting` in
+`pact_campaign_gold.py`). The sidecar frames are in neither `wire_bytes` nor
+`quantizable_params`, so `payload_bpp` has neither; `artifact.container_bytes`
+lists them.
 The 70–90% card windows use the approved decimal GB steps. The grid clips
 at the first feasible and first minimum-loss point, deduplicates assignments,
 and prunes gains below epsilon. The card aliases use the best retained
