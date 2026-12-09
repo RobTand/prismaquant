@@ -382,10 +382,11 @@ def _dense_native_library(native, op):
     if native != TESSERA_FP8:
         return None
     launches = getattr(op, "launches", None) or {}
-    decoders = {pair[1] if isinstance(pair, (tuple, list)) and len(pair) == 2 else None for pair in launches.values()}
-    libraries = {_FP8_DENSE_LIBRARY.get(decoder) for decoder in decoders}
+    pairs = list(launches.values()) if isinstance(launches, dict) else [launches]
+    decoders = [pair[1] if isinstance(pair, (tuple, list)) and len(pair) == 2 else None for pair in pairs]
+    libraries = {_FP8_DENSE_LIBRARY.get(decoder) if isinstance(decoder, str) else None for decoder in decoders}
     coverage.require(decoders and None not in libraries and len(libraries) == 1,
-                     f"FP8 dense census names no single known native decoder: {sorted(map(str, decoders))}")
+                     f"FP8 dense census names no single known native decoder: {sorted(map(repr, decoders))}")
     library, = libraries
     return library
 
@@ -407,11 +408,14 @@ def _dense_window_bytes(op, rungs):
             native_roles=[dict(role, tile_rows=TILE_ROWS, arity=spec.arity, half=group) for role in roles],
             activation_contract=op.activation_contract,
         )
+    library = _dense_native_library(native, op)
+    # Every mapped FP8 decoder is a fused-window kernel: price LANE_FUSED, so a role that lane refuses
+    # raises instead of silently taking the Triton price (#6024).
     return parts.dense_resident_bytes_resident_mode(
         native, sum(op.role_rows), op.columns,
         native_roles=[dict(role, tile_rows=TILE_ROWS) for role in roles],
         activation_contract=op.activation_contract,
-        native_library=_dense_native_library(native, op),
+        native_library=library, lane="fused" if library in ("e4m3", "e4m3mma") else None,
     )
 
 
