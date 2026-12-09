@@ -928,9 +928,13 @@ def test_dense_bracket_residency_matches_exporter(family, contract, rungs, decod
     if family == FP8:
         for launches in ({}, {D: ["symbol", "triton_dense"]}, {D: ["symbol", decoder], "prefill": ["symbol", "unknown"]},
                          {D: ["symbol", "native_fused_window_dense"], "prefill": ["symbol", "native_fused_window_dense_e4m3mma"]},
-                         {D: ["symbol", []]}, [["symbol", decoder]]):
+                         {D: ["symbol", []]}, [["symbol", decoder]], ["symbol", decoder]):
             with pytest.raises(ValueError, match="no single known native decoder"):
                 _dense_window_bytes(SimpleNamespace(**{**vars(op), "launches": launches}), rungs)
+        # OperatorScope.parse keeps launches in a read-only MappingProxyType: priced like the dict (#6024).
+        from types import MappingProxyType
+        proxied = SimpleNamespace(**{**vars(op), "launches": MappingProxyType(dict(op.launches))})
+        assert _dense_window_bytes(proxied, rungs) == expected
         # One-term FP8 on a 513-row role: LANE_FUSED refuses that geometry, so the price refuses too
         # instead of falling back to the Triton lane's bytes (#6024).
         odd = SimpleNamespace(**{**vars(op), "activation_contract": "fp8_per_token_dynamic", "role_rows": (513,)})
