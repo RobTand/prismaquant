@@ -43,6 +43,7 @@ BASE_MANIFEST = {
     "quantization": "compressed-tensors",
     "package_versions": {"vllm": "0.21.0", "torch": "2.11.0"},
     "resident_extensions": ["prismaquant/kernels/nvfp4_fused.so"],
+    "residency_readable": True,
     "launch_flags": ["vllm", "serve", "<path>", "--enforce-eager"],
     # excluded from the fingerprint:
     "created": "2026-07-30T10:00:00",
@@ -366,6 +367,60 @@ def test_differing_git_commit_is_noted_but_not_refused():
     assert any("different git_commit" in line for line in lines)
 
 
+_UNOBSERVED = object()
+
+
+def _readability(value):
+    """BASE_MANIFEST with ``residency_readable`` set to ``value`` (omitted for _UNOBSERVED)."""
+    manifest = {k: v for k, v in BASE_MANIFEST.items() if k != "residency_readable"}
+    return manifest if value is _UNOBSERVED else dict(manifest, residency_readable=value)
+
+
+def test_observed_residency_on_both_arms_compares():
+    seen = _readability(True)
+    code, lines = compare(_result(0.0200, manifest=seen), _result(0.0100, manifest=seen),
+                          metric="kl_confident_mean")
+    assert code == 0 and "(matched, validated)" in "\n".join(lines)
+
+
+@pytest.mark.parametrize("entrypoint", ["strict", "cross", "cli"])
+def test_unobserved_residency_on_both_arms_is_refused(tmp_path, capsys, entrypoint):
+    """#6078: two host-side scans of root-owned servers both read ``[]`` and share a stack."""
+    blind = dict(_readability(False), resident_extensions=[])
+    a, b = _result(0.0200, manifest=blind), _result(0.0100, manifest=blind)
+    assert (a["serve_manifest"]["performance_stack_fingerprint"]
+            == b["serve_manifest"]["performance_stack_fingerprint"])
+    if entrypoint == "cli":
+        paths = [tmp_path / "a.json", tmp_path / "b.json"]
+        for path, record in zip(paths, (a, b)):
+            path.write_text(json.dumps(record))
+        code = kl_ab_cli([str(path) for path in paths] + ["--allow-cross-fingerprint"])
+        text = capsys.readouterr().out
+    else:
+        code, lines = compare(a, b, metric="kl_confident_mean",
+                              allow_cross_fingerprint=entrypoint == "cross")
+        text = "\n".join(lines)
+    assert code == 3, text
+    assert "INVALID ATTESTATION" in text and "residency_readable" in text, text
+    assert "(matched, validated)" not in text and "delta (" not in text, text
+
+
+@pytest.mark.parametrize("cross", [False, True], ids=["strict", "cross"])
+@pytest.mark.parametrize("arms", ["one", "both"])
+@pytest.mark.parametrize("value", [_UNOBSERVED, None, False, 1, "true"],
+                         ids=["missing", "none", "false", "int", "string"])
+def test_non_true_residency_is_refused(value, arms, cross):
+    first = _readability(value if arms == "both" else True)
+    code, lines = compare(_result(0.0200, manifest=first),
+                          _result(0.0100, manifest=_readability(value)),
+                          metric="kl_confident_mean", allow_cross_fingerprint=cross)
+    text = "\n".join(lines)
+    assert code == 3, text
+    assert "INVALID ATTESTATION" in text and "residency_readable" in text, text
+    for success in ("(matched, validated)", "delta (", "CROSS-STACK RANGE"):
+        assert success not in text, text
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -454,12 +509,12 @@ def records():
             serve_session_id=tag * 64, image="vllm-node:latest", gpu_name="NVIDIA GB10",
             driver_version="595.42", enforce_eager=True, quantization="compressed-tensors",
             package_versions={"vllm": "0.21.0", "torch": "2.11.0"},
-            resident_extensions=["prismaquant/kernels/nvfp4_fused.so"],
+            resident_extensions=["prismaquant/kernels/nvfp4_fused.so"], residency_readable=True,
             launch_flags=["vllm", "serve", "<path>", "--enforce-eager"],
             created="2026-07-30T10:00:00", model="/dqruns/a/exported",
             launch_argv=["vllm", "serve", "/dqruns/a/exported", "--enforce-eager"],
             processes=[{"pid": 1, "cmdline": "vllm serve"}],
-            performance_stack_fingerprint="79e1b26347a1cd5425a12958dc4eef2461684d4c324a183646f84f2273883375",
+            performance_stack_fingerprint="46bdeda2cfd1c5a3e9a763dc1b8968b17532c3aaf2dcb5b83530caee89b95e27",
             serve_fingerprint=fingerprint,
         )
         contract = dict(
@@ -485,8 +540,8 @@ def records():
             ),
         )
 
-    return (arm("a", 0.02, "6dbe51ff10e6afffc309770f6b58b1dec8270f8e7bd860be5ce68ffa7a63bb0e"),
-            arm("b", 0.01, "7180f09346e0dc2e1732189765e92f953913038e85bc86e161567be933c3648c"))
+    return (arm("a", 0.02, "ca3791fe060791138bedc30e488a4aa39bf64d8ffbbce0c59cff71429ad3c6b3"),
+            arm("b", 0.01, "c13e0faed8cb7150a8ddc56ff32338b9d228351492c25d616ed925e742cea650"))
 
 
 @pytest.mark.parametrize("entrypoint", ["compare", "cli"])
