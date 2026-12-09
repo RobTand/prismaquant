@@ -354,6 +354,25 @@ def test_recache_preserves_scales_the_replay_does_not_observe():
     assert delta["ratio_min"] == delta["ratio_max"] == 5.0 / 2.0
 
 
+def test_recache_drops_a_previous_alias_of_a_measured_owner():
+    # #6117: two spellings of one recipe owner must not both survive, or
+    # recipe_activation_max_abs refuses the duplicate canonical owner. The
+    # recache CLI does not bind the cache: the caller's profile decides.
+    from types import SimpleNamespace
+    profile = SimpleNamespace(
+        live_to_recipe_name=lambda n: n.replace("model.language_model.", "model."))
+    cache = _empty_cache()
+    cache.activation_max_abs = {
+        "model.language_model.layers.0.self_attn.q_proj": 2.0,
+        "mtp.fc": 1.5,
+    }
+    apply_activation_max_abs_to_cache(
+        cache, {"model.layers.0.self_attn.q_proj": 5.0}, profile=profile)
+    assert cache.activation_max_abs == {
+        "model.layers.0.self_attn.q_proj": 5.0, "mtp.fc": 1.5}
+    assert cache.recipe_activation_max_abs(profile) == cache.activation_max_abs
+
+
 INVALID_SCALES = [0.0, -1.0, float("nan"), float("inf"), -float("inf")]
 
 
