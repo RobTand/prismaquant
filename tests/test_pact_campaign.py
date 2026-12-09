@@ -2379,7 +2379,7 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
     source.mkdir()
     evidence, topo = put("input.json", {}), put("topology.json", {"blocks": []})
     plan = put("plan.json", dict(model=str(source), shared_files={}, tensor_parallel=1, topology_sha256=topo["sha256"]))
-    for stage, inputs in [("solve", {"receipt":evidence,"scope":evidence,"schedule":evidence,"cases":{}}),
+    for stage, inputs in [("solve", {"receipt":evidence,"scope":evidence,"schedule":evidence,"cases":{"c":{}}}),
                           ("select", {"fill_control":{"shipcard":evidence}}),
                           ("capture-routes", {"fit_ids":evidence,"gate_ids":evidence})]:
         out = tmp_path/stage
@@ -2403,7 +2403,8 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
             argv = argv[6:]
         else:
             assert row["gpus"] == 0
-        assert argv[:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/f"{stage}.json")]
+        spec_name = "solve-specs/c.json" if stage == "solve" else f"{stage}.json"  # one solve job per case (#5819)
+        assert argv[:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/spec_name)]
 
 
 @pytest.mark.parametrize("stage", ["replay", "stage1", "stage2"])
@@ -4753,6 +4754,115 @@ def test_legacy_case_named_balanced_selection(tmp_path, put, monkeypatch):
     ordinary = (output/"ordinary/frontier.json").read_bytes()
     assert campaign_json(ordinary)["caps"]["latency_ms"] == "5404319552844595/18014398509481984"
     assert ordinary == (output/"balanced_selection/frontier.json").read_bytes()
+
+
+def _solve_job_set(tmp_path, put, monkeypatch, cases, *, work_dir=None):
+    """Write a solve job set (cases in their declared order), run its case jobs in reverse, then the serial
+    solve and join-solve of the same pinned spec. Returns the published jobs directory and its rows."""
+    import json
+    from prismaquant import pact_campaign
+    from tests.pact_v2_fixtures import historical_frontier_inputs
+
+    monkeypatch.setattr(pact_campaign, "require_spark_host", lambda: None)
+    inputs = historical_frontier_inputs(tmp_path)
+    pins = {key: file_pin(inputs[key].path) for key in ("schedule", "receipt")}
+    case = dict(objective="decode_ms", caps=dict(wire=1, latency_ms=0.3, placement=None, resident=None),
+                workload=dict(unit="step", denominator=1, phases=[[1, 1]]))
+    published = tmp_path / "jobs"
+    solve = pins | dict(scope=put("scope.json", inputs["expected_scope"]), limits={}, goal="frontier",
+                        cases={name: case for name in cases})
+    # Hand-written, so the declared case order survives; the codec would sort the keys.
+    (tmp_path / "jobspec.json").write_text(json.dumps(
+        dict(stage="solve", work_dir=str(work_dir or tmp_path / "work"), measurement=solve)))
+    campaign_main(["jobs", str(tmp_path / "jobspec.json"), str(published)])
+    rows = campaign_json((published / "jobs.json").read_bytes())
+    for row in reversed(rows):  # the case jobs may finish in any order
+        campaign_main(row["argv"][3:])
+    campaign_main(["solve", str(published / "solve.json"), str(tmp_path / "serial")])
+    campaign_main(["join-solve", str(published / "join-solve.json"), str(tmp_path / "joined")])
+    return published, rows
+
+
+def _tree(root):
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def _drop_one_point(summary):
+    """The summary with one of alpha's points left out, its files still on disk."""
+    points = summary["cases"]["alpha"]["points"]
+    points.pop(next(iter(points)))
+    return summary
+
+
+def test_case_labels_that_share_a_prefix_do_not_collide(tmp_path, put, monkeypatch):
+    """Case specs and case results live apart, even when work_dir is the jobs directory (#5819)."""
+    published, rows = _solve_job_set(tmp_path, put, monkeypatch, ("alpha", "alpha.json"), work_dir=tmp_path / "jobs")
+    assert [row["name"] for row in rows] == ["solve-alpha", "solve-alpha.json"]
+    assert _tree(tmp_path / "joined") == _tree(tmp_path / "serial")
+
+
+def test_per_case_solve_jobs_join_to_the_serial_summary(tmp_path, put, monkeypatch):
+    """One CPU solve job per case, joined in the declared order, writes the serial solve's bytes (#5819).
+
+    The operator declares zeta before alpha, so the case jobs follow that order. The pinned solve.json,
+    join-solve.json and every summary are canonical JSON, whose keys are sorted: the serial solve and the
+    join both write the cases in that one canonical order.
+    """
+    from prismaquant import pact_campaign
+
+    published, rows = _solve_job_set(tmp_path, put, monkeypatch, ("zeta", "alpha"))
+    assert [(row["name"], row["gpus"]) for row in rows] == [("solve-zeta", 0), ("solve-alpha", 0)]
+    assert _tree(tmp_path / "joined") == _tree(tmp_path / "serial")
+    assert list(campaign_json((tmp_path / "joined/stage3_frontier_summary.json").read_bytes())["cases"]) == list(
+        campaign_json((published / "solve.json").read_bytes())["cases"]) == ["alpha", "zeta"]
+    join = campaign_json((published / "join-solve.json").read_bytes())
+    roots = join["case_results"]
+    empty = put("jobs/empty-solve.json", campaign_json((published / "solve.json").read_bytes()) | {"cases": {}})
+    for index, (damaged, message) in enumerate((
+        (dict(join, case_results=dict(reversed(roots.items()))), "in the declared order"),
+        (dict(join, case_results={"zeta": roots["zeta"]}), "one case result per declared case"),
+        (dict(join, case_results=roots | {"extra": roots["alpha"]}), "one case result per declared case"),
+        (dict(solve={"path": "empty-solve.json", "sha256": empty["sha256"]}, case_results={}),
+         "one case result per declared case"),
+        (dict(join, case_results=roots | {"alpha": str(tmp_path / "serial")}), "belongs to another solve"),
+        (dict(join, case_results=roots | {"alpha": "relative/dir"}), "normalized absolute directory"),
+        (dict(join, extra=1), "invalid join-solve spec"),
+    )):
+        with pytest.raises(ValueError, match=message):
+            pact_campaign.join_solve(damaged, published, tmp_path / f"join-{index}")
+
+    alpha = Path(roots["alpha"])
+    summary = alpha / "stage3_frontier_summary.json"
+    original = summary.read_bytes()
+    for index, (raw, message) in enumerate((
+        (b"null", "must be a JSON object"), (b"[]", "must be a JSON object"),
+        (codec.encoded(campaign_json(original) | {"inputs": None}), "cases are an object"),
+        (codec.encoded(campaign_json(original) | {"extra": 1}), "belongs to another solve"),
+        (original.replace(b'"alpha/frontier.json"', b'"alpha/./frontier.json"'), "at another path"),
+        (codec.encoded(_drop_one_point(campaign_json(original))), "points differ from its frontier"),
+    )):
+        summary.write_bytes(raw)
+        with pytest.raises(ValueError, match=message):
+            pact_campaign.join_solve(join, published, tmp_path / f"join-summary-{index}")
+    summary.write_bytes(original)
+
+    frontier = alpha / "alpha" / "frontier.json"
+    outside = tmp_path / "outside-frontier.json"
+    outside.write_bytes(frontier.read_bytes())
+    frontier.unlink()
+    frontier.symlink_to(outside)  # identical bytes, but outside the case result
+    with pytest.raises(OSError):
+        pact_campaign.join_solve(join, published, tmp_path / "join-file-link")
+    frontier.unlink()
+    frontier.write_bytes(outside.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="differs from its pin"):
+        pact_campaign.join_solve(join, published, tmp_path / "join-tampered")
+    frontier.write_bytes(outside.read_bytes())
+    moved = alpha.parent / "alpha-moved"
+    (alpha / "alpha").rename(moved)
+    (alpha / "alpha").symlink_to(moved, target_is_directory=True)
+    with pytest.raises(OSError):
+        pact_campaign.join_solve(join, published, tmp_path / "join-dir-link")
 
 
 @pytest.mark.parametrize("stage,section", [("solve", None), ("jobs", "measurement"), ("replay", "solve"), ("solved", "inputs")])
