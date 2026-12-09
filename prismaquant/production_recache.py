@@ -276,22 +276,32 @@ def apply_activation_max_abs_to_cache(
     layouts) are NOT preserved: each is its own module plan, so the replay
     capture is the correct per-projection tensor and the re-fit is the whole
     point of this stage.
+
+    Calibrated keys the replay does not measure (no positive value) are also
+    PRESERVED. The replay runs the base causal-LM ``forward()``, which never
+    executes the MTP head, so every ``mtp.*`` Linear is unobserved; deleting
+    its scale makes export ship ``UNCALIBRATED_INPUT_GLOBAL_SCALE`` (#6079).
     """
     from prismaquant.production_weight_cache import (
         is_packed_expert_param_qname,
     )
 
     previous = dict(getattr(production_weight_cache, "activation_max_abs", {}) or {})
-    values = {
+    measured = {
         str(k): float(v)
         for k, v in activation_max_abs.items()
         if v > 0 and not is_packed_expert_param_qname(str(k))
     }
-    preserved_expert_scales = 0
+    values = dict(measured)
+    preserved_expert_scales = preserved_unobserved_scales = 0
     for key, prev in previous.items():
-        if is_packed_expert_param_qname(str(key)):
-            values[str(key)] = float(prev)
+        key = str(key)
+        if is_packed_expert_param_qname(key):
+            values[key] = float(prev)
             preserved_expert_scales += 1
+        elif key not in measured and float(prev) > 0:
+            values[key] = float(prev)
+            preserved_unobserved_scales += 1
     production_weight_cache.activation_max_abs = values or None
     production_weight_cache.activation_scales = production_weight_cache.activation_max_abs
     meta = dict(getattr(production_weight_cache, "metadata", {}) or {})
@@ -301,17 +311,13 @@ def apply_activation_max_abs_to_cache(
     if preserved_expert_scales:
         recache_meta.setdefault(
             "n_packed_expert_scales_preserved", preserved_expert_scales)
-    # Delta over the RE-FITTED subset only — preserved packed-expert keys are
-    # identical by construction and would dilute the summary to ~1.0 ratios.
-    refit_prev = {
-        k: v for k, v in previous.items()
-        if not is_packed_expert_param_qname(str(k))
-    }
-    refit_new = {
-        k: v for k, v in values.items()
-        if not is_packed_expert_param_qname(str(k))
-    }
-    delta = activation_max_abs_delta_summary(refit_prev, refit_new)
+    if preserved_unobserved_scales:
+        recache_meta.setdefault(
+            "n_unobserved_scales_preserved", preserved_unobserved_scales)
+    # Delta over the RE-FITTED subset only: preserved keys are identical by
+    # construction and would dilute the summary to ~1.0 ratios.
+    refit_prev = {str(k): float(v) for k, v in previous.items() if str(k) in measured}
+    delta = activation_max_abs_delta_summary(refit_prev, measured)
     if delta:
         recache_meta.setdefault("activation_max_abs_delta", delta)
     meta["activation_recache"] = recache_meta
