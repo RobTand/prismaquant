@@ -118,7 +118,7 @@ def test_dry_run_stdout_uses_indent2_profile(tmp_path, monkeypatch, capsysbinary
 def test_real_metadata_dispatch_covers_source_once_and_plans_census(tmp_path, layout, capsys):
     source, plan, owners = source_fixture(tmp_path, layout)
     before = {str(p): p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
-    result = metadata_cli(source, plan, capsys=capsys if layout == "dense" else None)
+    result = metadata_cli(source, plan, capsys=capsys)
     assert result.returncode == 0, result.stderr
     setup = json.loads(result.stdout)
     assert {str(p): p.stat().st_mtime_ns for p in tmp_path.rglob("*")} == before
@@ -178,11 +178,8 @@ def test_real_plan_writer_publishes_the_same_metadata_setup(tmp_path):
                                       for n in owners if ".layers." in n}))
     plan = tmp_path / "written-plan.json"
     setup_path = tmp_path / "setup.json"
-    result = subprocess.run([sys.executable, "-m", tessera_plan_writer.__name__,
-                             str(assignment), str(source), str(plan), "--no-uniform-control",
-                             "--export-setup-json", str(setup_path)], cwd=ROOT,
-                            capture_output=True, text=True, timeout=120)
-    assert result.returncode == 0, result.stderr
+    assert tessera_plan_writer.main([str(assignment), str(source), str(plan), "--no-uniform-control",
+                                     "--export-setup-json", str(setup_path)]) == 0
     setup = json.loads(setup_path.read_text())
     assert setup["source_tensors"] == owners
     assert setup["construction_census"]["status"] == "not_run"
