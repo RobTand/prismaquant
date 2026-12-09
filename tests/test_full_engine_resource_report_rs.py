@@ -1,7 +1,6 @@
 """The Rust engine, differenced against the Python reader that stays its oracle.
 
-``PQ_RESOURCE_REPORT_RS`` names the built binary; without it the differential tests skip (the Bazel gate does
-not build the crate). Each case runs the public read/consume with and without the engine and demands the same
+The differential tests run the engine that ``rust_engines.locate_engine`` finds. Each case runs the public read/consume with and without the engine and demands the same
 verdict or refusal text; the sweep also counts what Rust decided, since a count padded with deferrals is a screen.
 """
 import collections
@@ -17,13 +16,13 @@ import pytest
 from prismaquant import full_engine_resource_report as consumer
 from prismaquant import resource_report_rs as bridge
 from prismaquant.measured_runtime_prices import RuntimePriceError
+from prismaquant.rust_engines import locate_engine
 from prismaquant.full_engine_resource_report import DOMAINS
 from tests.full_engine_report_fixtures import CLOSED_STEPS, NON_STEP_ROWS, closed_report, stepped, supplied, written
 
 PIN_ENV = "PQ_RESOURCE_REPORT_RS_SHA256"
-ENGINE, PIN = os.environ.get(bridge.ENV), os.environ.get(PIN_ENV)
+ENGINE, PIN = locate_engine("pq-resource-report-rs")
 _RR_ENGINE = bridge._rr_engine
-needs_engine = pytest.mark.skipif(not (ENGINE and PIN), reason=f"{bridge.ENV} and {PIN_ENV} name no built engine")
 
 
 def rank_report(rank):
@@ -167,7 +166,6 @@ def parity(monkeypatch, tmp_path, request):
         (Path(os.environ["PQ_PARITY_STATS"]) / f"{name}.json").write_text(json.dumps(tally, sort_keys=True))
 
 
-@needs_engine
 @pytest.mark.parametrize("name", sorted(fixtures()))
 def test_every_fixture_reads_and_consumes_identically(parity, name):
     doc = fixtures()[name]
@@ -178,7 +176,6 @@ def test_every_fixture_reads_and_consumes_identically(parity, name):
     parity.settle()
 
 
-@needs_engine
 @pytest.mark.parametrize("part", range(4))
 @pytest.mark.parametrize("name", sorted(fixtures()))
 def test_single_leaf_mutations_agree_with_the_oracle(parity, name, part):
@@ -190,7 +187,6 @@ def test_single_leaf_mutations_agree_with_the_oracle(parity, name, part):
     parity.settle()
 
 
-@needs_engine
 def test_perturbed_consistent_ledgers_reach_the_recomputation_and_agree(parity):
     rng = random.Random(2026)
     for number in range(400):
@@ -201,7 +197,6 @@ def test_perturbed_consistent_ledgers_reach_the_recomputation_and_agree(parity):
     assert sum(n for key, n in parity.settle().items() if "/decided/ok" in key) > 200
 
 
-@needs_engine
 @pytest.mark.parametrize("edit", [
     lambda t: t.replace('"device_id": 0', '"device_id": true', 1), lambda t: t.replace('"bytes": 4096', '"bytes": 4096.0', 1),
     lambda t: t.replace('"bytes": 4096', '"bytes": -0', 1), lambda t: t.replace('"bytes": 4096', '"bytes": NaN', 1),
@@ -216,7 +211,6 @@ def test_exotic_bytes_agree_or_defer(parity, edit):
     parity.settle(0)
 
 
-@needs_engine
 @pytest.mark.parametrize("mode", ["read", "consume"])
 def test_invalid_admission_domain_states_refuse_in_member_order(parity, mode):
     doc = as_v2(closed_report(steps=CLOSED_STEPS))
@@ -228,7 +222,6 @@ def test_invalid_admission_domain_states_refuse_in_member_order(parity, mode):
     parity.settle()
 
 
-@needs_engine
 def test_an_expected_string_of_surrogate_code_units_is_not_a_unicode_character(parity):
     doc = supplied()
     doc["identity"]["run"]["device_uuid"] = doc["partition"]["identity"]["device_uuid"] = "\U0001f600"
