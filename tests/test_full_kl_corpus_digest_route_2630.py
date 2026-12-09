@@ -86,8 +86,8 @@ _BASE_FILES = {
             "sha256": "6535350be53bdc0e3243271cfc47d6236959f7b5b0d1f8b9b607f26653a29ef3",
         },
         "measure_vllm_full_kl.py": {
-            "bytes": 35323,
-            "sha256": "1196e94bad33f696cc039ba3cab0b15c6c17f79bb32491da8efb5ac46845fd3b",
+            "bytes": 35436,
+            "sha256": "9ea4e7cbc25c08a6e15a971ea5a29f82283799bbf0e13fb0a37216cb0ae32c65",
         },
         "prepare_dsv4_wikitext_inputs.py": {
             "bytes": 8347,
