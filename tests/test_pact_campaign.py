@@ -2379,7 +2379,7 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
     source.mkdir()
     evidence, topo = put("input.json", {}), put("topology.json", {"blocks": []})
     plan = put("plan.json", dict(model=str(source), shared_files={}, tensor_parallel=1, topology_sha256=topo["sha256"]))
-    for stage, inputs in [("solve", {"receipt":evidence,"scope":evidence,"schedule":evidence,"cases":{}}),
+    for stage, inputs in [("solve", {"receipt":evidence,"scope":evidence,"schedule":evidence,"cases":{"c":{}}}),
                           ("select", {"fill_control":{"shipcard":evidence}}),
                           ("capture-routes", {"fit_ids":evidence,"gate_ids":evidence})]:
         out = tmp_path/stage
@@ -2403,7 +2403,8 @@ def test_solver_and_native_capture_specs_require_the_sparks(tmp_path, campaign_c
             argv = argv[6:]
         else:
             assert row["gpus"] == 0
-        assert argv[:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/f"{stage}.json")]
+        spec_name = "solve-c.json" if stage == "solve" else f"{stage}.json"  # one solve job per case (#5819)
+        assert argv[:5] == ["python3", "-m", "prismaquant.pact_campaign", stage, str(out/spec_name)]
 
 
 @pytest.mark.parametrize("stage", ["replay", "stage1", "stage2"])
