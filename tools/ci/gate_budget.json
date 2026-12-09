@@ -59,15 +59,15 @@
     "tests/test_tessera_menu.py::test_tp_degree_is_a_per_unit_legality_input_and_knows_the_direction": 80,
     "tests/test_tessera_menu_real_table.py::test_attested_is_contained_in_readable_is_contained_in_research": 51,
     "tests/test_tessera_menu_real_table.py::test_the_readable_menu_is_exactly_the_published_reader_ranges": 62,
-    "tests/test_tessera_per_unit_rates.py::test_allocator_fills_188331767_headroom_with_718_priced_upgrades": 450,
-    "tests/test_tessera_routed_e2m1_admission.py::test_readable_menu_spans_a4_a8_a16_on_a_routed_unit_and_stamps_the_gap": 164,
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_is_not_asked_without_a_cut[1-column]": 228,
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_is_not_asked_without_a_cut[2-none]": 200,
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_refuses_a_tp2_column_cut[False]": 290,
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_refuses_a_tp2_column_cut[True]": 142,
-    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_tp2_menu_drops_only_the_refused_cut": 400,
-    "tests/test_tessera_tp_exact_pin.py::test_menu_expansion_reads_tp_facts_from_its_one_capture": 183,
-    "tests/test_tessera_tp_exact_pin.py::test_tp2_menu_keeps_only_the_same_scoped_native_rungs": 251,
+    "tests/test_tessera_per_unit_rates.py::test_allocator_fills_188331767_headroom_with_718_priced_upgrades": 35,
+    "tests/test_tessera_routed_e2m1_admission.py::test_readable_menu_spans_a4_a8_a16_on_a_routed_unit_and_stamps_the_gap": 120,
+    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_is_not_asked_without_a_cut[1-column]": 35,
+    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_is_not_asked_without_a_cut[2-none]": 35,
+    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_refuses_a_tp2_column_cut[False]": 150,
+    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_refused_axis_refuses_a_tp2_column_cut[True]": 110,
+    "tests/test_tessera_tp_exact_pin.py::test_exact_pin_tp2_menu_drops_only_the_refused_cut": 45,
+    "tests/test_tessera_tp_exact_pin.py::test_menu_expansion_reads_tp_facts_from_its_one_capture": 35,
+    "tests/test_tessera_tp_exact_pin.py::test_tp2_menu_keeps_only_the_same_scoped_native_rungs": 120,
     "tests/test_tessera_tp_loader_axes.py::test_a_refused_cut_axis_refuses_the_rung_at_tp2": 61
   },
   "evidence": {
@@ -567,7 +567,7 @@
   "cost_owner_issue": 3200,
   "file_seconds": {
     "tests/test_duplication_baseline.py": 308,
-    "tests/test_tessera_legal_domain.py": 4927,
+    "tests/test_tessera_legal_domain.py": 1200,
     "tests/test_quality_prefill_dry_run.py": 446,
     "tests/test_tessera_campaign.py": 293
   },
