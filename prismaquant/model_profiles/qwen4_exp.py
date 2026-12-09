@@ -4,10 +4,29 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
+import torch
 from torch import nn
 
 from .base import ModelProfile, _read_config_value
 from .qwen3_5 import Qwen3_5Profile
+
+
+def select_visible_keys(model):
+    """Give each QSA indexer its key selection without the per-query loop where the loop changes nothing, bit for bit.
+
+    The loop keeps ``token_budget // compress_ratio`` blocks of visible keys and the tail of each query. A query that
+    sees at most ``token_budget`` keys keeps all of them: the selection is the visible mask, and no score has an effect.
+    A longer key axis runs the model's own loop. Only a build that has the loop in ``_select_tokens`` is changed.
+    """
+    for indexer in model.modules():
+        loop = getattr(indexer, "_select_tokens", None)
+        if loop is not None and type(indexer).__name__.endswith("TextQSAIndexer"):
+            def select(*args, loop=loop, budget=indexer.token_budget, **kwargs):
+                mask = args[-1]
+                if mask.shape[-1] > budget:
+                    return loop(*args, **kwargs)
+                return (mask if mask.dtype == torch.bool else mask == 0)[:, :1]
+            indexer._select_tokens = select
 
 
 class Qwen4ExpProfile(ModelProfile):

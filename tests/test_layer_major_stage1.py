@@ -177,6 +177,38 @@ def test_layer_major_keeps_one_decoder_layer_resident():
     assert b2 == full_b2
 
 
+@pytest.mark.parametrize("tokens", [3, 4, 5, 9])
+def test_key_selection_without_the_loop_equals_the_models_own_loop(tokens):
+    """Up to the token budget (4 here), the indexer's per-query loop selects the visible mask; past it, the loop runs."""
+    from prismaquant.model_profiles.qwen4_exp import select_visible_keys
+
+    model, _ = tiny("qwen4_exp")
+    indexer = model.model.layers[1].self_attn.indexer
+    seen = []
+    indexer.register_forward_hook(lambda _m, args, out: seen.append((args, out)))
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        torch.manual_seed(tokens)
+        ids = torch.randint(3, 64, (2, tokens))
+        model(input_ids=ids, attention_mask=torch.ones_like(ids).index_fill_(1, torch.tensor([0]), 0), use_cache=False)
+    (hidden, (cos, sin), mask, cache), stock = seen[-1]
+
+    class TextQSAIndexer(torch.nn.Module):
+        """The campaign image's build has the same loop in ``_select_tokens`` and returns the selection as booleans."""
+        token_budget, loops = indexer.token_budget, 0
+
+        def _select_tokens(self, hidden, q, raw_keys, full_cos, full_sin, mask):
+            self.loops += 1
+            return indexer(hidden, (full_cos, full_sin), mask, cache) == 0
+
+    image = TextQSAIndexer()
+    select_visible_keys(image)
+    selected = image._select_tokens(hidden, None, None, cos, sin, mask)
+    assert selected.dtype == torch.bool and torch.equal(selected, stock == 0) and (stock == 0).any() and not (stock == 0).all()
+    assert image.loops == (tokens > indexer.token_budget)
+    select_visible_keys(model)  # this build has its loop in forward: nothing to replace
+    assert "_select_tokens" not in vars(indexer)
+
+
 def test_layer_major_refuses_state_carried_across_layers():
     from prismaquant.layer_major import layer_call
 
