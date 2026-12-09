@@ -1114,7 +1114,7 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
               execution_mode="eager", decode_once="0", built_extensions_sha256="d" * 64,
               contract_sha256=snap.sha256, image_digest=QWEN4_IMAGE.split("@")[1])
     def make_arm(tag, profiles, ms, jitter=0.0, *, override_rt=None, override_ext=None, prime=2000,
-                 placement=dict(layout="uniform"), arm_name=None, measured_order=None):
+                 placement=dict(layout="uniform"), arm_name=None, measured_order=None, rank=0):
         measured = protocol if measured_order is None else protocol | measured_order
         rungs = [d if p == "down_proj" else g for g, d in profiles for p in projs]
         op_id = f"{fmt(profiles[0][0])}/{moe}" if len(set(rungs)) == 1 else f"{tag}/{moe}"
@@ -1123,14 +1123,14 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
                  for e, (g, d) in enumerate(profiles) for p in projs]
         man = put(f"rf_man_{tag}", dict(modules={moe: dict(source_layout="out_first_chunked", member_order=members, source_roles=roles, roles=roles,
                                                            container_bytes=96, contract=NVFP4_T2, format=fmt(profiles[0][0]))}, totals=dict(on_disk_bytes=96)))
-        op_d = dict(rank=0, modules=[moe], family=FP4, structure="routed_moe", quantizer=FP4, activation_contract=NVFP4_T2,
+        op_d = dict(rank=rank, modules=[moe], family=FP4, structure="routed_moe", quantizer=FP4, activation_contract=NVFP4_T2,
                     role_order=members, role_rows=[256] * 6, columns=256, reference_rungs=rungs, alias="h", launches={D: lane})
         stack_bytes = _routed_total(FP4, NVFP4_T2, None, 1, 256, 256, tuple(sorted(Counter(profiles).items())))
-        back = [dict(rank=0, backing="stock", byte_count=8, owners=[dict(operator="stock", module="norm", tensor="weight")]),
-                dict(rank=0, backing="stack", byte_count=stack_bytes, owners=[dict(operator=op_id, module=moe, tensor="stack")])]
+        back = [dict(rank=rank, backing="stock", byte_count=8, owners=[dict(operator="stock", module="norm", tensor="weight")]),
+                dict(rank=rank, backing="stack", byte_count=stack_bytes, owners=[dict(operator=op_id, module=moe, tensor="stack")])]
         lrec = dict(state="served", reason=None, symbol=lane[0], decoder=lane[1], contract=NVFP4_T2,
                     policy=f"{FP4}:resident", platform="sm_121", shape="M1:N256:K256")
-        cen = put(f"rf_cen_{tag}", dict(arm=arm_name or tag, rank=0, operators={op_id: op_d}, measurement=measured, fixed_modules=["norm"],
+        cen = put(f"rf_cen_{tag}", dict(arm=arm_name or tag, rank=rank, operators={op_id: op_d}, measurement=measured, fixed_modules=["norm"],
                   native_extensions=override_ext or {"fixture.so": "b" * 64}, checkpoint_manifest_sha256=man["sha256"],
                   placement=placement, isolated_stream_prime_cycles=prime, backings=back,
                   resident_cuda_bytes=sum(b["byte_count"] for b in back), launch_records={D: {moe: lrec}},
@@ -1171,6 +1171,21 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
     order = {"execution_order_sha256": "e" * 64}
     blocked_arm = make_arm("blocked", [(1024, 768), (1024, 768)], 103.0, measured_order=order,
                            placement=dict(layout="blocked", execution_order={"sha256": "e" * 64}))
+    # TP2: two rank files that each match their own measurement but name different execution orders are two
+    # runs, and pooling their per-repetition maximum would price a timing neither measured (#6014).
+    from dataclasses import replace as replace_scope
+    from prismaquant.pact_campaign_receipt import _read_paired_ab_ms
+    rank_read = dict(phase=D, lane=lane, op=parsed_s2.scope.operators[f"{fmt(768)}/{moe}"],
+                     scope=replace_scope(parsed_s2.scope, tensor_parallel=2), expected_runtime=rt)
+    def tp2_source(tag, digests):
+        arms = [make_arm(f"{tag}{r}", [(1024, 768), (1024, 768)], 103.0, rank=r, arm_name=tag,
+                         measured_order={"execution_order_sha256": d},
+                         placement=dict(layout="blocked", execution_order={"sha256": d}))
+                for r, d in enumerate(digests)]
+        return {"trials": [a["trials"][0] for a in arms], "census": [a["census"][0] for a in arms], "module": moe}
+    assert len(_read_paired_ab_ms(tp2_source("tp2same", ("a" * 64,) * 2), tmp_path, **rank_read)[0]) == 8
+    with pytest.raises(ValueError, match="ranks come from different runs"):
+        _read_paired_ab_ms(tp2_source("tp2mixed", ("a" * 64, "b" * 64)), tmp_path, **rank_read)
     blocked_pin = put("rf_blocked", {"schema": "prismaquant.routed_class_fit.v1",
                                      "models": [base_entry | {"w13_controls": {"1024": src(blocked_arm)}}]})
     assemble_stage2(stage2_spec | {"routed_class_fit": blocked_pin}, tmp_path, tmp_path / "rf_blocked_out")
