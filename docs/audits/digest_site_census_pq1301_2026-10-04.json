@@ -138263,7 +138263,7 @@
   "current_1301": {
     "scope": "This record covers the allocator calls from refresh_2540. The independent #2544 audit remains open.",
     "source_blobs": {
-      "prismaquant/allocator.py": {"git_blob":"b827448a5fcbb23cd11e91b2e6073681a4a6d845","sha256":"aaeb4ed15fdcbd6e89b9d40ad967d0a5b14cf8618d9ad572abe90d52fe9d406f"},
+      "prismaquant/allocator.py": {"git_blob":"0dd400e8d7b1a832b12002bbdc82920ffd851cd8","sha256":"26fe3a832bae6ab892fdc751b0f43b588b94c3715f11f840a4a54c1c359f6106"},
       "prismaquant/digests.py": {"git_blob":"46c531112a31b13d14ada9932c3bb4eb7039a872","sha256":"c0972548cf4196313282af8e2f28ce8c09840f4a380da48a4d8a34a33d9ae233"}
     },
     "location_format": "Each location gives the line and zero-based byte column in prismaquant/allocator.py.",
@@ -138274,20 +138274,20 @@
     "hash_fixture": "tests/fixtures/digest_1301/allocator_pareto_3038.json",
     "hash_fixture_check": "tests/test_live_byte_consumers_2646.py::test_allocator_pareto_record_3038",
     "completed_calls": {
-      "hashlib:prismaquant/allocator.py::main@5513:21": {"current_location":[4597,21],"owner_route":"prismaquant.digests.bytes_sha256hex","fixture_case":"normal","digest_indexes":[10,11],"consumer":"Seed filenames and manifest paths"},
-      "sorted-json:prismaquant/allocator.py::main@3801:8": {"current_location":[3110,8],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"normal","digest_indexes":[0],"consumer":"format_applicability.json"},
-      "sorted-json:prismaquant/allocator.py::main@5446:25": {"current_location":[4527,25],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"normal","digest_indexes":[2],"consumer":"pareto.knees.json"},
-      "sorted-json:prismaquant/allocator.py::main@5512:25": {"current_location":[4596,25],"owner_route":"prismaquant.digests.DIRECT_ASCII_LAX.text","fixture_case":"normal","digest_indexes":[10,11],"consumer":"Seed hash input"},
-      "sorted-json:prismaquant/allocator.py::main@5577:28": {"current_location":[4661,28],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"normal","digest_indexes":[5,6],"consumer":"Seed JSON files"},
-      "sorted-json:prismaquant/allocator.py::main@5604:47": {"current_location":[4688,47],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"normal","digest_indexes":[7],"consumer":"seeds/manifest.json"},
-      "sorted-json:prismaquant/allocator.py::main@6004:32": {"current_location":[5081,32],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"below-floor","digest_indexes":[12],"consumer":"selection.json"},
-      "sorted-json:prismaquant/allocator.py::main@6195:16": {"current_location":[5270,16],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"serve-refusal","digest_indexes":[17],"consumer":"selection.json"},
-      "sorted-json:prismaquant/allocator.py::main@6384:28": {"current_location":[5451,28],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"normal","digest_indexes":[3],"consumer":"selection.json"}
+      "hashlib:prismaquant/allocator.py::main@5513:21": {"current_location":[4574,21],"owner_route":"prismaquant.digests.bytes_sha256hex","fixture_case":"normal","digest_indexes":[10,11],"consumer":"Seed filenames and manifest paths"},
+      "sorted-json:prismaquant/allocator.py::main@3801:8": {"current_location":[3087,8],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"normal","digest_indexes":[0],"consumer":"format_applicability.json"},
+      "sorted-json:prismaquant/allocator.py::main@5446:25": {"current_location":[4504,25],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"normal","digest_indexes":[2],"consumer":"pareto.knees.json"},
+      "sorted-json:prismaquant/allocator.py::main@5512:25": {"current_location":[4573,25],"owner_route":"prismaquant.digests.DIRECT_ASCII_LAX.text","fixture_case":"normal","digest_indexes":[10,11],"consumer":"Seed hash input"},
+      "sorted-json:prismaquant/allocator.py::main@5577:28": {"current_location":[4638,28],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"normal","digest_indexes":[5,6],"consumer":"Seed JSON files"},
+      "sorted-json:prismaquant/allocator.py::main@5604:47": {"current_location":[4665,47],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"normal","digest_indexes":[7],"consumer":"seeds/manifest.json"},
+      "sorted-json:prismaquant/allocator.py::main@6004:32": {"current_location":[5058,32],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"below-floor","digest_indexes":[12],"consumer":"selection.json"},
+      "sorted-json:prismaquant/allocator.py::main@6195:16": {"current_location":[5247,16],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"serve-refusal","digest_indexes":[17],"consumer":"selection.json"},
+      "sorted-json:prismaquant/allocator.py::main@6384:28": {"current_location":[5428,28],"owner_route":"prismaquant.digests.DIRECT_ASCII_INDENT2_LAX.text","fixture_case":"normal","digest_indexes":[3],"consumer":"selection.json"}
     },
     "incomplete_supplemental_calls": {
-      "supplemental-json:prismaquant/allocator.py::_write_bit_attribution_reports@1273:24": {"current_location":[1203,24],"owner_route":"prismaquant.digests.INSERTION_ASCII_INDENT2_LAX.text"},
-      "supplemental-json:prismaquant/allocator.py::main._write_layer_config@4780:42": {"current_location":[3860,42],"owner_route":"prismaquant.digests.INSERTION_ASCII_INDENT2_LAX.text"},
-      "supplemental-json:prismaquant/allocator.py::main._write_layer_config@4784:16": {"current_location":[3864,24],"owner_route":"prismaquant.digests.INSERTION_ASCII_INDENT2_LAX.text"}
+      "supplemental-json:prismaquant/allocator.py::_write_bit_attribution_reports@1273:24": {"current_location":[1180,24],"owner_route":"prismaquant.digests.INSERTION_ASCII_INDENT2_LAX.text"},
+      "supplemental-json:prismaquant/allocator.py::main._write_layer_config@4780:42": {"current_location":[3837,42],"owner_route":"prismaquant.digests.INSERTION_ASCII_INDENT2_LAX.text"},
+      "supplemental-json:prismaquant/allocator.py::main._write_layer_config@4784:16": {"current_location":[3841,24],"owner_route":"prismaquant.digests.INSERTION_ASCII_INDENT2_LAX.text"}
     }
   }
 }
