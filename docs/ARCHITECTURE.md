@@ -19993,7 +19993,7 @@ counts all observed dense or routed input rows independently of the Hessian
 flag and scoring-row cap. Disabling H retains an empty Hessian result; it no
 longer reports zero observed rows after a real static-scale capture. Existing
 H-mode Gram accumulation and row counts are unchanged. Gate:
-`tests/test_tessera_capture_row_counts.py` (actual CPU torch tensors).
+`tests/test_tessera_calibration_forward.py` (actual CPU torch tensors).
 
 Re-stamped (2026-09-05, `codex/pq183-tessera-reader`) for saved Tessera
 campaign assignment intake (#183). The shared torch-free layer-config reader

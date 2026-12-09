@@ -3,6 +3,8 @@ from pathlib import Path
 import subprocess
 import sys
 import weakref
+
+import pytest
 import torch
 from prismaquant import tessera_calibration_forward as calibration_forward
 
@@ -83,3 +85,29 @@ def test_scoring_chunks_are_released_between_units(monkeypatch):
     assert torch.equal(hessians['0'],x.T@x) and torch.equal(hessians['1'],y.T@y)
     assert counts == {'0':3,'1':3}
     assert maxima == {'0':float(x.abs().max()),'1':float(y.abs().max())}
+
+
+# --- moved from test_tessera_capture_row_counts.py ----------------------------------------
+# Actual CPU tensor regression for calibration counts independent of H/score rows.
+
+@pytest.mark.parametrize('cap', [0, 2])
+def test_dense_capture_counts_all_rows_without_hessian_or_retained_rows(cap):
+    net = torch.nn.Sequential(torch.nn.Linear(4, 3, bias=False)).eval()
+    batches = [torch.arange(12, dtype=torch.float32).reshape(3, 4),
+               torch.arange(12, 24, dtype=torch.float32).reshape(3, 4)]
+    rows, hess, counts, maxima = calibration_forward.capture_activation_statistics(
+        net, ['0'], batches, max_rows=cap, device='cpu', want_hessian=False)
+    assert counts == {'0': 6}
+    assert hess == {}
+    assert maxima == {'0': 23.0}
+    assert (None if rows['0'] is None else rows['0'].shape[0]) == (None if cap == 0 else cap)
+
+
+def test_hessian_mode_keeps_full_gram_and_same_row_count():
+    net = torch.nn.Sequential(torch.nn.Linear(4, 3, bias=False)).eval()
+    batches = [torch.arange(24, dtype=torch.float32).reshape(6, 4)]
+    rows, hess, counts, maxima = calibration_forward.capture_activation_statistics(
+        net, ['0'], batches, max_rows=0, device='cpu', want_hessian=True)
+    assert counts == {'0': 6}
+    assert rows['0'] is None
+    torch.testing.assert_close(hess['0'], batches[0].T @ batches[0])
