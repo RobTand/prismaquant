@@ -6147,8 +6147,8 @@ def test_stage2_structural_edge_class_pooling_and_refusals(tmp_path, put, monkey
     assert {k: v for k, v in priced["frames"].items() if k not in plain["frames"]} == SIDECAR_FRAMES
     assert priced["quantizable_params"] == plain["quantizable_params"] == 4 * 1024 * 1024
     plan_doc = read_pin(tmp_path, s_plan)
-    modules, _ = deployed(plan_doc, read_pin(tmp_path, s_topo), read_pin(tmp_path, lo["manifest"]))
-    assert priced_frame_identities(priced, modules).keys() == {*order, EMB, MTP}
+    served, _ = deployed(plan_doc, read_pin(tmp_path, s_topo), read_pin(tmp_path, lo["manifest"]))
+    assert priced_frame_identities(priced, served).keys() == {*order, EMB, MTP}
     from prismaquant.pact_campaign_gold import payload_accounting
     containers = read_pin(tmp_path, lo["census"][0])["wire_container_bytes"]
     wire, bpp = payload_accounting(plan_doc, priced, containers)
