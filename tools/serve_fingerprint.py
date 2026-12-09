@@ -1073,10 +1073,8 @@ def _digest_owner():
 
 
 def _canonical_sha256(payload: object) -> str:
-    canonical = json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    return _digest_owner()["bytes_sha256hex"](canonical)
+    owner = _digest_owner()
+    return owner["bytes_sha256hex"](owner["DIRECT_ASCII_STRICT"].encoded(payload))
 
 
 def _read_process_environment(pid: str | int) -> dict[str, str] | None:
@@ -1139,8 +1137,7 @@ def server_environment_snapshot(
             }
         )
     distinct = {
-        json.dumps(row["values"], sort_keys=True, separators=(",", ":"))
-        for row in rows
+        _digest_owner()["DIRECT_ASCII_LAX"].text(row["values"]) for row in rows
     }
     consensus = dict(rows[0]["values"]) if rows and len(distinct) == 1 else None
     return {
@@ -2111,15 +2108,14 @@ def artifact_binding(
         "export_directory_bytes"
     ):
         raise ValueError("served artifact files differ from finalized inventory")
-    canonical = json.dumps(
-        inventory, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
+    owner = _digest_owner()
+    canonical = owner["DIRECT_ASCII_STRICT"].encoded(inventory)
     return {
         "schema": "prismaquant.served_artifact_binding/1",
         "resolved_path": str(resolved_root),
         "launch_model": str(launch_model) if launch_model is not None else None,
         "model_sha": compute_model_sha(resolved_root),
-        "artifact_inventory_sha256": _digest_owner()["bytes_sha256hex"](canonical),
+        "artifact_inventory_sha256": owner["bytes_sha256hex"](canonical),
         "artifact_bytes": sum(observed.values()),
     }
 
@@ -3318,9 +3314,8 @@ def fingerprint_payload(manifest: Mapping[str, Any]) -> dict[str, Any]:
 
 def fingerprint(manifest: Mapping[str, Any]) -> str:
     payload = fingerprint_payload(manifest)
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                           default=str)
-    return _digest_owner()["bytes_sha256hex"](canonical.encode("utf-8"))
+    owner = _digest_owner()
+    return owner["bytes_sha256hex"](owner["DIRECT_ASCII_LAX_DEFAULT_STR"].encoded(payload))
 
 
 def manifest_differences(

@@ -189,6 +189,8 @@ def test_serve_fingerprint_refuses_a_missing_digest_owner(tmp_path: Path) -> Non
     accepted = (
         "import hashlib\n"
         "assert mod._canonical_sha256({}) == hashlib.sha256(b'{}').hexdigest()\n"
+        "got = mod.fingerprint({'n': float('nan'), 'p': Path('p')})\n"
+        "assert got == hashlib.sha256(b'{\"n\":NaN,\"p\":\"p\"}').hexdigest(), got\n"
         "files = mod._GOLD_PRODUCER_TOOL_FILES['measure_served_gold']\n"
         "assert 'tools/measure_served_gold.py' in files\n"
         "assert all((Path(repo) / name).is_file() for name in files)\n"
@@ -232,6 +234,9 @@ def test_snapshot_closure_refuses_missing_digest_owner(tmp_path: Path) -> None:
     _run_isolated(root, tool, (
         "import hashlib\n"
         "assert mod._closure_sha256([]) == hashlib.sha256(b'[]').hexdigest()\n"
+        "owner = mod._closure_digest_owner()\n"
+        "assert owner['DIRECT_ASCII_SPACED_STRICT'].text({'b': [1], 'a': 2}) == '{\"a\": 2, \"b\": [1]}'\n"
+        "assert owner['DIRECT_ASCII_INDENT2_STRICT'].text({'a': 1}) == '{\\n  \"a\": 1\\n}'\n"
     ), owner)
     owner.unlink()
     _run_isolated(root, tool, (

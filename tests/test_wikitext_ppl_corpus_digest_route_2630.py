@@ -58,18 +58,18 @@ _BASE_FILES = {'prismaquant': {'loopback_http.py': {'bytes': 2285,
                                                'sha256': '98e3be45bd3495c7c727ef887524a3929ab228428bb37a45792c067f56b11f51'}},
  'prismaquant/tessera_runtime': {'tessera_serving_runtime_pin.json': {'bytes': 5359,
                                                                       'sha256': 'eacef6d02b58d029c36c2b02d7695c80379381f12a01a6c2efc2fa60d4be4150'}},
- 'tools': {'dsv4_wikitext_inputs.py': {'bytes': 23806,
-                                       'sha256': 'c11176b862278e5e8248f4c6e417c7b27317808e7e475632d9d1c3c300d0f774'},
+ 'tools': {'dsv4_wikitext_inputs.py': {'bytes': 23804,
+                                       'sha256': 'f5c9523a57a72fb1cebcb8e03e344197fb7eaebcd7c92f05c0f77cabe0e13f8a'},
            'full_kl_teacher_payload.py': {'bytes': 58965,
                                           'sha256': 'c94302e61534b9afecf099f4e85c388f3eaf9c34bc2f70a26454f658134bb865'},
-           'gold_engine_options.py': {'bytes': 20915,
-                                      'sha256': '60f6172dae21f96ddc150871b8d3d30475aa902d5ed43ed6569fa5862b06a696'},
+           'gold_engine_options.py': {'bytes': 20912,
+                                      'sha256': 'ef83274a607932b74f538370b59fa439f584299eacfb96455714d8807b7bcb05'},
            'gold_measurement_fidelity.py': {'bytes': 5199,
                                             'sha256': '6535350be53bdc0e3243271cfc47d6236959f7b5b0d1f8b9b607f26653a29ef3'},
            'measure_vllm_wikitext_ppl.py': {'bytes': 23899,
                                             'sha256': '4dc767ab5535432cc5a90ae05c3268476fed17c4caf2581de1f8b5637a606847'},
-           'prepare_dsv4_wikitext_inputs.py': {'bytes': 8347,
-                                               'sha256': 'cc3ff5c8772ed5855238efa6bb676b3807a0e61784e757c0019b22526a533013'},
+           'prepare_dsv4_wikitext_inputs.py': {'bytes': 8205,
+                                               'sha256': '17575d0ed58795ff970816aad8025276ca964b20985c3008f0773857e8e8e79e'},
            'prismaquant_source_bootstrap.py': {'bytes': 8458,
                                                'sha256': 'b571e52aa7586213781b8798c9f1f330ceed0e4b226fdb98ec9d128cc54230cb'},
            'serve_fingerprint.py': {'bytes': 150572,
@@ -171,5 +171,5 @@ def test_gold_producer_identity_tracks_tool_and_tessera_pin(monkeypatch):
     pin = "prismaquant/tessera_runtime/tessera_serving_runtime_pin.json"
     base[pin] = {"bytes": 5466, "sha256": "6131903c4aac96dab94f13744656f73a1c747e0e0f78f8083f34b38c25f3bfae"}
     fp = "tools/serve_fingerprint.py"
-    base[fp] = {"bytes": 156037, "sha256": "98cc5e3f096c906c644aab419662d78df439800f0ffffecf43b341bacf4db9d8"}
+    base[fp] = {"bytes": 155842, "sha256": "85a842e7f40647bd1a244e4e1c91e4e1df019a925702d66d9b647982a77389c2"}
     assert live == base

@@ -13,7 +13,6 @@ source execution remain authenticated separately from fitting-overlap claims.
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import sys
 import time
@@ -369,7 +368,8 @@ def main() -> int:
         elapsed_s=time.monotonic() - started,
     )
     _this.atomic_json_write(meta, meta_output)
-    print(json.dumps(meta, indent=2, sort_keys=True), flush=True)
+    from prismaquant.digests import DIRECT_ASCII_INDENT2_LAX
+    print(DIRECT_ASCII_INDENT2_LAX.text(meta), flush=True)
     return 0
 
 
