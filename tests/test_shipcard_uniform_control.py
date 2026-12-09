@@ -1785,3 +1785,28 @@ def test_round7_a_file_that_changes_between_scope_reads_refuses(tmp_path, monkey
     with pytest.raises(ValueError, match="tokenizer.json changed between identity scope reads"):
         with open_checkpoint_snapshot(tmp_path, compute_legacy_scopes=True):
             pass
+
+
+def test_arm_manifest_native_library_status_is_replayed_when_carried():
+    """#6050: a carried native_library_status must be the pinned library rows projected through
+    resident_extensions; a manifest written before the block carries none and still validates."""
+    from prismaquant.shipcard_slots import _validate_arm_serve_manifest
+
+    def problems(manifest):
+        return [p for p in _validate_arm_serve_manifest(
+            "candidate", {"serve_fingerprint": manifest["serve_fingerprint"], "serve_manifest": manifest})[2]
+            if "native_library_status" in p]
+
+    row = {"name": "tessera-wire-rs.so", "filename_glob": "memfd:tessera-wire-rs.so*",
+           "match": "basename_fnmatch",
+           "when_unavailable": {"status": "substituted", "decoder": "python_reference"}}
+    assert problems(_CAND_SM) == []
+    absent = [{**row, "resident": False}]
+    assert problems(_signed_serve_manifest("lib-absent", native_library_status=absent)) == []
+    found = ["tessera.so", "memfd:tessera-wire-rs.so"]
+    assert problems(_signed_serve_manifest(
+        "lib-found", resident_extensions=found, native_library_status=[{**row, "resident": True}])) == []
+    for bad in ([{**row, "resident": True}],
+                [{**row, "resident": False, "when_unavailable": {"status": "substituted", "decoder": None}}],
+                [], absent * 2, {"tessera-wire-rs.so": absent[0]}):
+        assert problems(_signed_serve_manifest("lib-bad", native_library_status=bad)), bad

@@ -397,3 +397,26 @@ def test_comparison_cli_refuses_non_object_results_without_a_report(tmp_path, ca
         assert exc.value.code == f"{first}: not a result object"
         assert capsys.readouterr().out == ""
         assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_native_library_status_is_replayed_when_carried():
+    """#6050: a carried native_library_status must equal the replay of resident_extensions."""
+    status = serve_fingerprint.TESSERA_NATIVE_LIBRARIES[0]
+    absent = [{**status, "resident": False}]
+    good = dict(BASE_MANIFEST, native_library_status=absent)
+    code, _ = compare(_result(0.0200, manifest=good), _result(0.0100, manifest=good),
+                      metric="kl_confident_mean")
+    assert code == 0
+    for bad in ([{**status, "resident": True}], [], "absent"):
+        tampered = dict(BASE_MANIFEST, native_library_status=bad)
+        code, lines = compare(_result(0.0200, manifest=tampered), _result(0.0100, manifest=good),
+                              metric="kl_confident_mean")
+        text = "\n".join(lines)
+        assert code == 3 and "INVALID ATTESTATION" in text and "native_library_status" in text, bad
+    # A one-sided missing library is named with its pinned substitute decoder.
+    found = dict(BASE_MANIFEST, resident_extensions=["memfd:tessera-wire-rs.so"],
+                 native_library_status=[{**status, "resident": True}])
+    _, lines = compare(_result(0.0200, manifest=found), _result(0.0100, manifest=good),
+                       metric="kl_confident_mean")
+    text = "\n".join(lines)
+    assert "is missing tessera-wire-rs.so" in text and "library -> substituted (python_reference)" in text
