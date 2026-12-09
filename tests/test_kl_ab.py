@@ -407,7 +407,8 @@ def test_native_library_status_is_replayed_when_carried():
     code, _ = compare(_result(0.0200, manifest=good), _result(0.0100, manifest=good),
                       metric="kl_confident_mean")
     assert code == 0
-    for bad in ([{**status, "resident": True}], [], "absent"):
+    for bad in ([{**status, "resident": True}], [], "absent", None,
+                [{**status, "resident": 0}], [{**status, "resident": 0.0}]):
         tampered = dict(BASE_MANIFEST, native_library_status=bad)
         code, lines = compare(_result(0.0200, manifest=tampered), _result(0.0100, manifest=good),
                               metric="kl_confident_mean")
@@ -420,3 +421,24 @@ def test_native_library_status_is_replayed_when_carried():
                        metric="kl_confident_mean")
     text = "\n".join(lines)
     assert "is missing tessera-wire-rs.so" in text and "library -> substituted (python_reference)" in text
+    for one in (1, 1.0):
+        coerced = dict(found, native_library_status=[{**status, "resident": one}])
+        code, lines = compare(_result(0.0200, manifest=coerced), _result(0.0100, manifest=good),
+                              metric="kl_confident_mean")
+        assert code == 3 and "INVALID ATTESTATION" in "\n".join(lines), one
+
+
+@pytest.mark.parametrize("bad", ["null", "int", "float"])
+def test_native_extension_status_tamper_is_refused(bad):
+    """Neon R1 (#6059): an explicit null, or ``resident: 0``/``1``, is not the replayed block."""
+    rows = serve_fingerprint.native_extension_status(BASE_MANIFEST["resident_extensions"])
+    good = dict(BASE_MANIFEST, native_extension_status=rows)
+    carried = None if bad == "null" else [
+        {**row, "resident": (int if bad == "int" else float)(row["resident"])} for row in rows]
+    tampered = dict(BASE_MANIFEST, native_extension_status=carried)
+    assert compare(_result(0.0200, manifest=good), _result(0.0100, manifest=good),
+                   metric="kl_confident_mean")[0] == 0
+    code, lines = compare(_result(0.0200, manifest=tampered), _result(0.0100, manifest=good),
+                          metric="kl_confident_mean")
+    text = "\n".join(lines)
+    assert code == 3 and "native_extension_status" in text
