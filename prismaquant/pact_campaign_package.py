@@ -155,8 +155,9 @@ def _arm_variants(spec, base, root, recipe, priced, plan, topology, expected, fi
         binding = read_pin(base, arm["binding"])
         require(binding["plan_inputs_sha256"] == inputs["plan_inputs"]["sha256"]
                 and binding["source_files_sha256"] == catalog["source_files"]["sha256"], "export source differs from wire catalog")
-        require_export_image(binding, plan, inputs.get("image"))  # the package holds exports for the image of the prices
         doc = read_pin(checkpoint, dict(path=MANIFEST, sha256=binding["manifest_sha256"]))
+        if "image" in inputs:  # the package holds exports for the image of the prices (#6184)
+            require_export_image(binding, plan, inputs["image"], doc)
         current = read_pin(checkpoint, dict(path=CONFIG, sha256=binding["config_sha256"]))
         quant = current.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(current), "export changed the source configuration")

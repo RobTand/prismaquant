@@ -371,11 +371,11 @@ def _measure_arm(stage, spec, base, output):
         require(binding["plan_inputs_sha256"] == spec["plan_inputs"]["sha256"]
                 and binding["source_files_sha256"] == spec["source_files"]["sha256"]
                 and binding["manifest_sha256"] == spec["manifest_sha256"], "different body export binding")
-        require_export_image(binding, plan, spec["image"])
         manifest_path = checkpoint / "tessera_serving_manifest.json"
         readonly_files([manifest_path])
         snapshot.watch(manifest_path)
         manifest, manifest_ref = measurement_manifest(checkpoint, spec["manifest_sha256"], output if stage == "stage4" else None)
+        require_export_image(binding, plan, spec["image"], manifest)
         config = read_pin(checkpoint, dict(path="config.json", sha256=binding["config_sha256"]))
         quantization = config.pop("quantization_config")
         require(codec.encoded(config) == codec.encoded(source_model_config(plan)),

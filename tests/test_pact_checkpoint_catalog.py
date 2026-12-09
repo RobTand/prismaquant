@@ -269,7 +269,7 @@ def _reports(root, put, plan, topology, source, members, frames, wires, fixed_me
         receipt["evidence"]["manifest/measured"] = put("measured-producer.json", _json(root / "arm-0" / MANIFEST))
     receipt["resident_inventory"] = [dict(row, evidence="resident_tensors") for row in records]
     shared = dict(scope=put("scope.json", scope), receipt=put("receipt.json", receipt),
-                  sensitivity=[put("b2.json", {"per_unit": b2})], plan_inputs=plan, topology=topology,
+                  sensitivity=[put("b2.json", {"per_unit": b2})], plan_inputs=plan, topology=topology, image=QWEN4_IMAGE,
                   catalog=put("wires.json", dict(catalog=wires, source_files=source, plan_inputs=plan)))
     editions, baseline = {}, None
     case = dict(workload=dict(unit="step", denominator=1, phases=[[1, 1]], decode_only=True),

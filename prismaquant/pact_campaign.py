@@ -324,14 +324,14 @@ def _require_pinned_producer(stage):
 
 def _cached_producer_tree(spec):
     """The tree of the Tessera that wrote the cached units: the launcher's mount in a container, the checked tree on a host."""
-    from .campaign_container_spec import TESSERA_CACHED_PRODUCER_TARGET, pinned_cached_producer_mount
+    from .campaign_container_spec import CACHED_PRODUCER_ENV, TESSERA_CACHED_PRODUCER_TARGET, pinned_cached_producer_mount
     from .pact_campaign_io import container_stage
 
-    if "cached_producer_commit" not in spec:
-        return None
-    if container_stage():
-        return TESSERA_CACHED_PRODUCER_TARGET
-    return Path(pinned_cached_producer_mount(Path(__file__).resolve().parents[1], spec["cached_producer_commit"])["source"])
+    commit = spec.get("cached_producer_commit")
+    if container_stage():  # the launcher checked its commit and its mount; the job file must name that commit or none
+        require(os.environ.get(CACHED_PRODUCER_ENV) == commit, "cached producer commit differs from the launcher")
+        return None if commit is None else TESSERA_CACHED_PRODUCER_TARGET
+    return None if commit is None else Path(pinned_cached_producer_mount(Path(__file__).resolve().parents[1], commit)["source"])
 
 
 def main(argv=None):

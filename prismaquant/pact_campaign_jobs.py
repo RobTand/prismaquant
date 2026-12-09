@@ -269,25 +269,34 @@ def jobs(spec, base, output, published):
     plan = read_pin(base, spec["plan_inputs"])
     topology = read_pin(base, spec["topology"])
     require(plan["topology_sha256"] == spec["topology"]["sha256"], "job topology differs")
+    tessera_mount = contract = None
+    if stage != "capture-routes":
+        tessera_pin = load_tessera_serving_runtime_pin()
+        require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
+        tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
+    # Only export-arm, Stage 2 and Stage 4 can serve an audited upgrade of the plan image (#6184). The audit reads
+    # the contract of the provisioned tree, and not the contract of the Tessera that this process installs.
+    upgrade = serving or stage == "export-arm"
+    if upgrade:
+        source = Path(tessera_mount["source"])
+        contract = pinned_campaign_contract((source if serving else source / "tessera/serving/runtime_contract.json").read_bytes())
     environment = plan.get("environment")
     if environment is not None:
         pins = read_pin(base, spec["environment"]) if "environment" in spec else environment
         for lane in (("capture",) if capture_only else ("capture", "serving")):
-            # Only export-arm, Stage 2 and Stage 4 can serve an audited upgrade of the plan image (#6184).
-            require(lane_bound(plan, pins, lane, upgrade=serving or stage == "export-arm"), "different campaign environment")
+            require(lane_bound(plan, pins, lane, upgrade=upgrade, contract=contract), "different campaign environment")
             if lane == "capture":
                 require(pins[lane].get("built_extensions") is None,
                         "built_extensions is only supported for serving stages (stage2, stage4)")
             require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", pins[lane]["image"] or ""),
                     f"missing {lane} image digest")
         if not (capture_only or serving):
-            require_plan_serving_image(plan, pins["serving"]["image"])
+            require_plan_serving_image(plan, pins["serving"]["image"], contract=contract)
         image = pins["capture" if capture else "serving"]["image"]
         require(spec.get("image", image) == image, "job override differs from campaign image")
     else:
         image = spec["image"]
         require(re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image), "pin the measurement image by digest")
-    tessera_mount = None
     built_mount = None
     cached_producer = spec.get("cached_producer_commit")
     require(cached_producer is None or stage == "export-arm", "cached_producer_commit is only supported for export-arm")
@@ -300,14 +309,9 @@ def jobs(spec, base, output, published):
         require(serving, "built_extensions is only supported for serving stages (stage2, stage4)")
         require(isinstance(built_extensions, dict) and set(built_extensions) == {"path", "build_json_sha256"},
                 "built_extensions must declare path and build_json_sha256 only")
-    if stage != "capture-routes":
-        tessera_pin = load_tessera_serving_runtime_pin()
-        require_exact_tessera_runtime_pin(tessera_pin, installed_contract_sha256=tessera_pin.contract_sha256)
-        tessera_mount = pact_tessera_mount(stage, tessera_pin.producer_commit, tessera_pin.contract_sha256)
     # The Tessera that wrote the cached units verifies them, and the pinned Tessera exports them (#6184).
     cached_mount = None if cached_producer is None else pact_cached_producer_mount(cached_producer, tessera_pin.producer_commit)
     if serving:
-        contract = pinned_campaign_contract(Path(tessera_mount["source"]).read_bytes())
         cells = require_plan_serving_image(plan, image, contract=contract)
         cell_commit, cell_source = serving_cell_code(cells)
         if built_extensions is not None:
@@ -334,7 +338,8 @@ def jobs(spec, base, output, published):
                 required_names=required_names,
             )
     common = {k: dict(spec[k], path=str(pin(base, spec[k]).path.resolve())) for k in ("plan_inputs", "topology")}
-    require(not common.keys() & spec["measurement"].keys(), "measurement overrides topology pins")
+    require(not (common.keys() | {"image", "environment", "built_extensions", "cached_producer_commit"}) & spec["measurement"].keys(),
+            "measurement overrides campaign or topology pins")
     common.update(spec["measurement"], image=image)
     if environment is not None:
         common["environment"] = pins
@@ -459,7 +464,7 @@ def jobs(spec, base, output, published):
             pact_stage=stage,
             container=dict(image=image, mounts=list(mounts.values())),
             checkout_mount=checkout,
-            env=pact_container_environment(stage, image, tiers and codec.text(tiers),
+            env=pact_container_environment(stage, image, tiers and codec.text(tiers), cached_producer=cached_producer,
                                            built_extensions=built_mount is not None),
         )
         if cached_mount:
