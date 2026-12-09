@@ -90,11 +90,11 @@ First-class profiles in `prismaquant/model_profiles/`:
 
 - **Qwen4 MoE (`qwen4_exp`)** — sparse MoE decoder + PLE n-gram embeddings + untied `lm_head` & MTP draft support
 - **Qwen3 / 3.5 / 3.6 (`qwen3`, `qwen3_5`, `qwen3_5_dense`)** — dense, routed MoE, packed-3D MoE, Gated-DeltaNet hybrids, and MTP heads
-- **LFM2.5 MoE (`lfm2_moe`)** — hybrid ShortConv + routed MoE with tied vocabulary support
-- **GLM-5.3-Flash (`glm5_next`)** — hybrid linear attention + sparse attention + routed MoE + MTP
-- **Tencent Hy3 (`hy_v3`)** — 295B/21B-active 192-expert MoE + MTP sidecar
-- **DeepSeek-V4-Flash (`deepseek_v4`)** — ~285B total (281,263,734,784 probe-measured quantizable parameters), per-expert-Linear MoE
-- **Gemma4 (`gemma4`)** — multi-layer-type RoPE, KV sharing, visual/text profiles
+- **LFM2.5** (`lfm2_moe`) — hybrid ShortConv + routed MoE with tied vocabulary support
+- **GLM-5.3-Flash** (`glm5_next`) — hybrid linear attention + sparse attention + routed MoE + MTP
+- **Tencent Hy3** (`hy_v3`) — 295B/21B-active 192-expert MoE + MTP sidecar
+- **DeepSeek-V4-Flash** (vendored transformer + `deepseek_v4` profile) — ~285B total (281,263,734,784 probe-measured quantizable parameters), per-expert-Linear MoE
+- **Gemma4** (`gemma4`) — multi-layer-type RoPE, KV sharing, visual/text profiles
 - **MiniMax M2 / M2.7 (`minimax_m2`)** — nested per-expert MoE, native-FP8 source
 - **poolside Laguna (`laguna`)** — 117B/256-expert sparse MoE with DFlash drafter
 
