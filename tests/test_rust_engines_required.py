@@ -1,0 +1,44 @@
+"""With no engine anywhere, every Rust bridge refuses; none of them answers in Python (#5975)."""
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from prismaquant import (
+    alloc_candidates_rs, allocator_core_rs, anchored_cost_rs, catalog_rs, frontier_trace_rs, io_rs, joint_quanta_rs,
+    measured_prices_rs, pact_solve_rs, resource_report_rs, rust_engines, shipcard_rs, tessera_allocator,
+    tessera_rate_surface,
+)
+
+ENTRY_POINTS = {
+    "pact-solve-rs": lambda: pact_solve_rs._pact_solve_exchange(None),
+    "pq-alloc-candidates-rs": alloc_candidates_rs.program,
+    "pq-allocator-core-rs": allocator_core_rs.allocator_core_engine,
+    "pq-anchored-cost-rs": anchored_cost_rs.engine,
+    "pq-catalog-rs": catalog_rs.catalog_rs_engine,
+    "pq-frontier-trace-rs": frontier_trace_rs._pinned_engine_config,
+    "pq-io-rs": io_rs.library,
+    "pq-joint-quanta-rs": joint_quanta_rs._jq_configuration,
+    "pq-measured-prices-rs": lambda: measured_prices_rs.kernel().__enter__(),
+    "pq-rate-surface-rs": tessera_rate_surface._rs_read,
+    "pq-resource-report-rs": resource_report_rs._rr_engine,
+    "pq-shipcard-rs": shipcard_rs.shipcard_engine,
+    "pq-tessera-allocator-rs": tessera_allocator._engine,
+}
+
+
+def test_every_python_bridge_is_listed():
+    assert ENTRY_POINTS.keys() == rust_engines.KNOWN_CRATES.keys() - {"pq-graph-rs"}
+
+
+@pytest.mark.parametrize("crate", sorted(ENTRY_POINTS))
+def test_a_missing_engine_is_refused(monkeypatch, crate):
+    for name in rust_engines.ALLOWED_ENV_KEYS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(rust_engines, "_manifest_docs", lambda: ())
+    monkeypatch.setattr(rust_engines, "_engines", {})
+    path_env = rust_engines.KNOWN_CRATES[crate][0]
+    with pytest.raises(rust_engines.RustEnvError, match="^" + re.escape(
+            f"no {crate} engine: set {path_env}, or build the engines with {rust_engines.BUILD_COMMAND}") + "$"):
+        ENTRY_POINTS[crate]()

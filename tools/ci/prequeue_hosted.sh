@@ -17,6 +17,17 @@ tessera=$(python tools/resolve_tessera_dev_pin.py)
 "$uv" pip install --no-deps "https://github.com/RobTand/tessera/archive/$tessera.tar.gz"
 "$uv" pip install torch --index-url https://download.pytorch.org/whl/cpu
 "$uv" pip install -c .github/ci-constraints.txt -e '.[test]' ninja
+if ! command -v cargo > /dev/null; then  # the Rust engines, as the hosted lane builds them
+  rustup=https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+  curl -fsSL "$rustup" -o "$scratch/rustup-init"
+  printf '20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  %s\n' "$scratch/rustup-init" | sha256sum -c
+  chmod +x "$scratch/rustup-init"
+  export RUSTUP_HOME="$scratch/rustup" CARGO_HOME="$scratch/cargo" PATH="$scratch/cargo/bin:$PATH"
+  "$scratch/rustup-init" -y -q --no-modify-path --profile minimal --default-toolchain 1.88.0
+fi
+python tools/build_rust_engines.py
+exports=$(python -m prismaquant.rust_env --shell rust/target/engines.json)
+eval "$exports"
 printf '%s\n' "$2" > "$scratch/plan.json"
 python tools/ci/gate_run.py --plan "$scratch/plan.json" --workers 4 \
   --result "$BUILDBUDDY_ARTIFACTS_DIRECTORY/hosted-result.json" --junitxml "$scratch/junit.xml"
