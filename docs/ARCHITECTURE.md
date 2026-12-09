@@ -21640,7 +21640,7 @@ packed-expert component takes the uniform path -- the contract's
 `q256` collapses fused groups to one rung and re-stales the dev pin with the
 field named, and a component unioning a fused group with a packed one refuses
 rather than picking a side. Gates:
-`tests/test_allocator_family_licence.py` (packed lands on one rung, fused keeps
+`tests/test_allocator_sibling_aggregation.py` (packed lands on one rung, fused keeps
 its rates, shared/absent licence collapses both, mixed refuses, each shown
 failing before the fix); the pin-level refusal is #132's
 (`tests/test_tessera_menu.py::test_a_withdrawn_fused_module_licence_refuses_at_the_pin`).
