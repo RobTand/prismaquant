@@ -1114,7 +1114,8 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
               execution_mode="eager", decode_once="0", built_extensions_sha256="d" * 64,
               contract_sha256=snap.sha256, image_digest=QWEN4_IMAGE.split("@")[1])
     def make_arm(tag, profiles, ms, jitter=0.0, *, override_rt=None, override_ext=None, prime=2000,
-                 placement=dict(layout="uniform"), arm_name=None):
+                 placement=dict(layout="uniform"), arm_name=None, measured_order=None):
+        measured = protocol if measured_order is None else protocol | measured_order
         rungs = [d if p == "down_proj" else g for g, d in profiles for p in projs]
         op_id = f"{fmt(profiles[0][0])}/{moe}" if len(set(rungs)) == 1 else f"{tag}/{moe}"
         roles = [dict(expert=e, group="w2" if p == "down_proj" else "w13", role=p, tensor=f"{moe}.{e}.{p}.weight",
@@ -1129,7 +1130,7 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
                 dict(rank=0, backing="stack", byte_count=stack_bytes, owners=[dict(operator=op_id, module=moe, tensor="stack")])]
         lrec = dict(state="served", reason=None, symbol=lane[0], decoder=lane[1], contract=NVFP4_T2,
                     policy=f"{FP4}:resident", platform="sm_121", shape="M1:N256:K256")
-        cen = put(f"rf_cen_{tag}", dict(arm=arm_name or tag, rank=0, operators={op_id: op_d}, measurement=protocol, fixed_modules=["norm"],
+        cen = put(f"rf_cen_{tag}", dict(arm=arm_name or tag, rank=0, operators={op_id: op_d}, measurement=measured, fixed_modules=["norm"],
                   native_extensions=override_ext or {"fixture.so": "b" * 64}, checkpoint_manifest_sha256=man["sha256"],
                   placement=placement, isolated_stream_prime_cycles=prime, backings=back,
                   resident_cuda_bytes=sum(b["byte_count"] for b in back), launch_records={D: {moe: lrec}},
@@ -1137,7 +1138,7 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
         rows = [dict(phase=D, rep=i, order=[moe],
                      A=dict(isolated={moe: ms - jitter if i % 2 == 0 else ms + jitter}, left={}, right={}, joined={}, whole=ms),
                      B=dict(isolated={moe: ms + jitter if i % 2 == 0 else ms - jitter}, left={}, right={}, joined={}, whole=ms)) for i in range(8)]
-        tri = put(f"rf_tri_{tag}", dict(census_sha256=cen["sha256"], prime_cycles=prime, measurement=protocol, rows=rows))
+        tri = put(f"rf_tri_{tag}", dict(census_sha256=cen["sha256"], prime_cycles=prime, measurement=measured, rows=rows))
         return dict(census=[cen], trials=[tri], manifest=man)
 
     lo_arm = make_arm("lo", [(768, 768), (768, 768)], 100.0)
@@ -1165,6 +1166,14 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
     assert len(parsed_s2.fused_models) == 1 and parsed_s2.fused_models[0].routing_histogram == (1, 3)
     assert parsed_s2.fused_models[0].class_overhead_ticks[2].delta_ticks == 5_000_000
     assert {"routed_fit", "routed_fit/spec"} <= set(rec["evidence"])
+    assert {f"routed_fit/manifest/{arm['manifest']['sha256'][:16]}" for arm in (lo_arm, w13_arm, w2_arm, k2_arm, held_arm)} <= set(rec["evidence"])
+    # A blocked fit arm whose census and measurement name one real order digest joins (#6014).
+    order = {"execution_order_sha256": "e" * 64}
+    blocked_arm = make_arm("blocked", [(1024, 768), (1024, 768)], 103.0, measured_order=order,
+                           placement=dict(layout="blocked", execution_order={"sha256": "e" * 64}))
+    blocked_pin = put("rf_blocked", {"schema": "prismaquant.routed_class_fit.v1",
+                                     "models": [base_entry | {"w13_controls": {"1024": src(blocked_arm)}}]})
+    assemble_stage2(stage2_spec | {"routed_class_fit": blocked_pin}, tmp_path, tmp_path / "rf_blocked_out")
     # Non-circular verify_controls: raw measured ticks + projection_delta_ticks recorded separately and re-derived.
     fit_ev = read_pin(out, rec["evidence"]["routed_fit"])
     k2_obs, = [r for r in fit_ev["routed_controls"][0]["observations"] if (r["group"], r["coordinate"]) == ("class_count", 2)]
@@ -1183,7 +1192,18 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
     bad_ext_arm = make_arm("badext", [(1024, 768), (1024, 768)], 103.0, override_ext={"fixture.so": "e" * 64})
     bad_prime_arm = make_arm("badpr", [(1024, 768), (1024, 768)], 103.0, prime=4000)
     order_arm = make_arm("order", [(1024, 768), (1024, 768)], 103.0,
-                         placement=dict(layout="bootstrap", execution_order={"sha256": "f" * 64}))
+                         placement=dict(layout="blocked", execution_order={"sha256": "f" * 64}))
+    # Each placement below names a layout or order digest that a fit arm must not carry.
+    bad_placements = {
+        "alternating": (dict(layout="alternating"), None), "no_layout": ({}, None),
+        "bad_layout": (dict(layout="Alternating"), None), "null_order": (dict(layout="uniform", execution_order=None), None),
+        "empty_order": (dict(layout="uniform", execution_order={}), None),
+        "short_order": (dict(layout="blocked", execution_order={"sha256": "f" * 63}), {"execution_order_sha256": "f" * 63}),
+        "blocked_unordered": (dict(layout="blocked"), None),
+        "null_measured": (dict(layout="uniform"), {"execution_order_sha256": None}),
+    }
+    placement_arms = {k: make_arm(f"pl_{k}", [(1024, 768), (1024, 768)], 103.0, placement=p, measured_order=m)
+                      for k, (p, m) in bad_placements.items()}
     other_hi_arm = make_arm("otherhi", [(1024, 768), (1024, 768)], 103.0, arm_name="hi")
     unpinned = {k: v for k, v in src(w13_arm).items() if k != "manifest"}
     held = base_entry["held_out"][0]
@@ -1196,6 +1216,8 @@ def test_fit_routed_class_models_and_join_stage2(tmp_path, monkeypatch):
         ("dup_q", {"held_out": [{"stratum": "corner", "q": [768, 768, 1024, 768], "measurement": src(k2_arm)}]}, "duplicates a control arm"),
         ("dup_pin", {"held_out": [{"stratum": "corner", "q": [1024, 768, 768, 1024], "measurement": src(k2_arm)}]}, "reuses a control arm"),
         ("order", {"w13_controls": {"1024": src(order_arm)}}, "execution order or Stage 2 arm manifest differs"),
+        *((f"placement_{k}", {"w13_controls": {"1024": src(arm)}}, "execution order or Stage 2 arm manifest differs")
+          for k, arm in placement_arms.items()),
         ("arm_manifest", {"w13_controls": {"1024": src(other_hi_arm)}}, "execution order or Stage 2 arm manifest differs"),
         ("no_manifest", {"w13_controls": {"1024": unpinned}}, "requires its manifest pin"),
         ("held_pins", {"held_out": [held, held | {"stratum": "tail"}]}, "reuses another held-out trial",
