@@ -48,4 +48,4 @@ def test_every_other_unnormalized_or_shell_path_is_refused(path, why):
 
 def test_a_bzlmod_path_does_not_relax_the_digest():
     with pytest.raises(RuntimeError, match="SHA256"):
-        _binding({"path": BZLMOD, "sha256": SHA.upper()}, "modeling source")
+        _binding({"path": BZLMOD, "sha256": "A" * 64}, "modeling source")
