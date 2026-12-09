@@ -4,8 +4,8 @@ The library is the engine that :func:`prismaquant.rust_engines.locate_engine` fi
 refuses. ``PQ_ALLOCATOR_CORE_ENGINE``, when set, must be ``rust`` (#6074). The library
 is a trusted binary: ``PQ_ALLOCATOR_CORE_RS_SHA256`` pins its bytes, and the bytes
 that were hashed are the bytes that run (copied once into a sealed memfd, then
-loaded from that descriptor). The configuration is checked on every call, in every
-mode, before any input is read, and a bad configuration raises.
+loaded from that descriptor). The configuration is checked on every call, before
+any input is read, and a bad configuration raises.
 
 A kernel answers only inputs it reproduces exactly; it returns ``DECLINED`` for
 every other input, and the caller runs its Python reference, which also words every
@@ -128,8 +128,8 @@ def _alloc_core_open_library(path: str, pin: str) -> ctypes.CDLL | AllocatorCore
 
 def allocator_core_engine() -> ctypes.CDLL:
     """The verified library."""
-    if os.environ.get(ENGINE_ENV, "rust") != "rust":
-        raise AllocatorCoreError(f"{ENGINE_ENV} must be rust, not {os.environ[ENGINE_ENV]!r}")
+    if (mode := os.environ.get(ENGINE_ENV, "rust")) != "rust":
+        raise AllocatorCoreError(f"{ENGINE_ENV} must be rust, not {mode!r}")
     path, pin = locate_engine("pq-allocator-core-rs")
     if not is_sha256hex(pin):
         raise AllocatorCoreError(f"{LIB_ENV} requires its lowercase SHA-256 in {SHA_ENV}")

@@ -862,7 +862,6 @@ def test_rank_detection_is_invariant_to_plugin_feature_units():
     assert fit.ratio("A2", "A0") == pytest.approx(0.25)
 
 
-needs_rust_lib = pytest.mark.skipif(not os.environ.get(rs.LIB_ENV), reason="no pq-anchored-cost-rs library")
 _RUST_ENGINE = rs.engine
 
 
@@ -871,7 +870,7 @@ def _use(monkeypatch, engine):
     monkeypatch.setattr(rs, "engine", (lambda: None) if engine == "python" else _RUST_ENGINE)
 
 
-@pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_rust_lib)])
+@pytest.mark.parametrize("engine", ["python", "rust"])
 def test_public_api_agrees_across_engines(monkeypatch, engine):
     units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
     requests = plan_anchor_requests(units, plugin)
@@ -886,7 +885,7 @@ def test_public_api_agrees_across_engines(monkeypatch, engine):
 
 
 
-@pytest.mark.parametrize("engine", ["python", pytest.param("rust", marks=needs_rust_lib)])
+@pytest.mark.parametrize("engine", ["python", "rust"])
 def test_blank_unit_label_refuses_before_a_later_bad_cell(monkeypatch, engine):
     _use(monkeypatch, engine)
     units, plugin = (_unit("unit.0"), _unit("unit.1")), _SyntheticPlugin()
@@ -929,7 +928,6 @@ def _fit_outcome(monkeypatch, engine, features, names, zero_last=False):
         return type(exc), str(exc)
 
 
-@needs_rust_lib
 @pytest.mark.parametrize("case", ["float_subclass", "bool", "huge_int", "none", "blank_key", "blank_key_then_zero"])
 def test_inputs_outside_the_exact_types_get_the_reference_answer(monkeypatch, case):
     plain, names = [(0.0,), (1.0,), (2.0,)], ("A0", "A1", "A2")

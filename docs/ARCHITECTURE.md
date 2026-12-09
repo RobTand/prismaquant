@@ -2735,9 +2735,9 @@ of `tessera_campaign_table`: the SHA-256 counter-mode draw of `draw_stack_sample
 (take-all fixed point, Fisher-Yates order, systematic pass).
 `prismaquant/joint_quanta_rs.py` is the bridge, a leaf module that imports only the
 standard library and `digests` (itself stdlib-only), so the import graph gains no
-cycle. The engine is off by default. `PQ_JOINT_QUANTA_RS` names the library by an
-absolute, normalized path and `PQ_JOINT_QUANTA_RS_SHA256` pins its bytes; they are set
-together. `PQ_JOINT_QUANTA_RS_MODE` is `auto` (the default) or `rust`; the `python`
+cycle. The engine is required: `rust_engines.locate_engine` finds it. `PQ_JOINT_QUANTA_RS`
+names the library by an absolute, normalized path and `PQ_JOINT_QUANTA_RS_SHA256` pins its
+bytes; they are set together. `PQ_JOINT_QUANTA_RS_MODE` is `auto` (the default) or `rust`; the `python`
 mode was removed in #6074.
 
 The configuration contract has two halves. Syntax is checked in every mode, before any
