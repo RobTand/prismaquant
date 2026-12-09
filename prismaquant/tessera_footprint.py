@@ -142,6 +142,11 @@ def _max_ratio_bytes() -> int:
     return len(_CanonicalWriter().ratio(Fraction((top - 1) // 2, top)).bytes)
 
 
+@lru_cache(maxsize=1)
+def _placeholder_ratio_bytes() -> int:
+    return len(_CanonicalWriter().ratio(Fraction(1)).bytes)
+
+
 def _container_side_bytes(
     *, spec, wire, rung, geometry, rates, arrangement, planes, record,
     plane, body, span, window_bits, unit_id,
@@ -166,7 +171,7 @@ def _container_side_bytes(
         else TerminalRecord(**vars(record), payload_digest=ZERO_DIGEST)
     )
     ratio = _max_ratio_bytes()
-    placeholder_ratio = len(_CanonicalWriter().ratio(Fraction(1)).bytes)
+    placeholder_ratio = _placeholder_ratio_bytes()
     slack = 0
     if plane == "s6b":
         scale_plane = ScalePlane.s6b()

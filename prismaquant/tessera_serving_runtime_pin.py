@@ -126,7 +126,7 @@ only once that cell was censused with the code fields stamped at
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fnmatch
 from functools import lru_cache
 import json
@@ -386,12 +386,16 @@ TESSERA_SERVING_RUNTIME_CONTRACT_SHA256_PENDING = "PENDING_TESSERA_CONTRACT_SHA2
 #: bare-metal ROCm gfx1151/gfx1201 (v72-v75), and marks fused_module
 #: activation_contract shared (v74). Native extension rows are unchanged.
 #: Contract v83 extends the Qwen4 rung ladders and records gfx1201 KL evidence.
+#: Re-pinned 2026-12-09 to d4cc54645c (contract v86, PQ #5774): publishes
+#: native_libraries (tessera-wire-rs.so; v84), moves routed fused window
+#: extensions to refused/class-launch decoders (v85), and adds the Qwen4ExpMTP
+#: draft construction census (v86).
 TESSERA_SERVING_RUNTIME_PINNED_COMMIT = (
-    "4313b26ba64b188c0c4d5dd30287507788f64b48"
+    "d4cc54645c7adee5cc89dcb1de49df25101d293f"
 )
 TESSERA_SERVING_RUNTIME_PINNED_VERSION = "0.1.0"
 TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
-    "0b5170be878c81e9482c279d42193a3b866c883017756eec2a3d51ef98226d06"
+    "04fa6ed23f6e547d4a34d38fbaaf08c3c5d39f96f004e89b93eea3e563c5090c"
 )
 #: The v3 split (#1561).  ``TESSERA_SERVING_RUNTIME_PINNED_COMMIT`` above is
 #: the SERVING commit; the producer commit and the serving code digest are
@@ -401,7 +405,7 @@ TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256 = (
 #: which names the venv; ``tests/test_tessera_serving_code_identity.py``
 #: enforces that, because this module imports nothing from the package.
 TESSERA_SERVING_RUNTIME_PINNED_PRODUCER_COMMIT = (
-    "4313b26ba64b188c0c4d5dd30287507788f64b48"
+    "d4cc54645c7adee5cc89dcb1de49df25101d293f"
 )
 TESSERA_SERVING_RUNTIME_PINNED_SERVING_SOURCE_SHA256: str | None = None
 
@@ -456,12 +460,22 @@ _MEMBERS_BY_SCHEMA = {
     TESSERA_SERVING_RUNTIME_PIN_SCHEMA: _REQUIRED_MEMBERS,
     TESSERA_SERVING_RUNTIME_PIN_SCHEMA_V3: _REQUIRED_MEMBERS_V3,
 }
-_OPTIONAL_MEMBERS = frozenset({"serving_stock_override_libraries"})
+_OPTIONAL_MEMBERS = frozenset({
+    "serving_stock_override_libraries",
+    "serving_native_libraries",
+})
 _OVERRIDE_LIBRARY_MEMBERS = frozenset({
     "module_name_prefix",
     "filename_glob",
     "match",
 })
+_NATIVE_LIBRARY_MEMBERS = frozenset({
+    "name",
+    "filename_glob",
+    "match",
+    "when_unavailable",
+})
+_NATIVE_LIBRARY_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
 
 def _split_fnmatch_atoms(pattern: str) -> tuple[str, ...]:
@@ -494,11 +508,8 @@ def _split_fnmatch_atoms(pattern: str) -> tuple[str, ...]:
     return tuple(atoms)
 
 
-def library_matchers_overlap(
-    prefix_a: str, glob_a: str, prefix_b: str, glob_b: str,
-) -> bool:
-    """Exact decidable check: True iff any basename matches both fnmatch globs."""
-    del prefix_a, prefix_b
+@lru_cache(maxsize=4096)
+def _globs_overlap(glob_a: str, glob_b: str) -> bool:
     atoms_a = _split_fnmatch_atoms(glob_a)
     atoms_b = _split_fnmatch_atoms(glob_b)
     # Endpoint-closure alphabet over Linux basename codepoints U = [1..0x10FFFF] \ {'/'}:
@@ -549,6 +560,18 @@ def library_matchers_overlap(
                 visited.add(nxt)
                 frontier.append(nxt)
     return False
+
+
+def library_matchers_overlap(
+    prefix_a: str, glob_a: str, prefix_b: str, glob_b: str,
+) -> bool:
+    """Exact decidable check: True iff any basename matches both fnmatch globs."""
+    del prefix_a, prefix_b
+    return (
+        _globs_overlap(glob_a, glob_b)
+        if glob_a <= glob_b
+        else _globs_overlap(glob_b, glob_a)
+    )
 _FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _VERSION_RE = re.compile(r"[0-9]+(?:[.][0-9]+)*(?:[A-Za-z0-9.+-]*)?")
@@ -668,6 +691,27 @@ class TesseraServingOverrideLibrary:
 
 
 @dataclass(frozen=True)
+class TesseraServingNativeLibrary:
+    """One pinned native shared-library matcher transcribed from contract ``native_libraries`` (v84)."""
+
+    name: str
+    filename_glob: str
+    match: str
+    when_unavailable: Mapping[str, str | None]
+
+    def as_contract_row(self) -> dict:
+        return {
+            "name": self.name,
+            "filename_glob": self.filename_glob,
+            "match": self.match,
+            "when_unavailable": {
+                "status": self.when_unavailable["status"],
+                "decoder": self.when_unavailable["decoder"],
+            },
+        }
+
+
+@dataclass(frozen=True)
 class TesseraServingRuntimePin:
     schema: str
     repository: str
@@ -718,6 +762,10 @@ class TesseraServingRuntimePin:
     serving_stock_override_libraries: tuple[
         TesseraServingOverrideLibrary, ...
     ] = ()
+    #: Pinned native cdylibs published under ``native_libraries[]`` (contract v84,
+    #: e.g. ``tessera-wire-rs.so`` mapped via sealed memfd) so ``serve_fingerprint``
+    #: distinguishes Rust-backed serves from Python-reference serves.
+    serving_native_libraries: tuple[TesseraServingNativeLibrary, ...] = ()
 
     @property
     def serving_commit(self) -> str:
@@ -732,6 +780,10 @@ class TesseraServingRuntimePin:
         """Every stock kernel/activation override library matcher, in pin order."""
         return [lib.as_contract_row()
                 for lib in self.serving_stock_override_libraries]
+
+    def native_library_rows(self) -> list[dict]:
+        """Every pinned native library matcher, in pin order."""
+        return [lib.as_contract_row() for lib in self.serving_native_libraries]
 
     @property
     def commit_is_resolved(self) -> bool:
@@ -1021,9 +1073,61 @@ def parse_tessera_serving_runtime_pin(
                 filename_glob=glob,
                 match=rule,
             ))
+    native_libraries: list[TesseraServingNativeLibrary] = []
+    if "serving_native_libraries" in payload:
+        lib_rows = payload["serving_native_libraries"]
+        if not isinstance(lib_rows, (list, tuple)):
+            raise TesseraServingRuntimePinError(
+                f"{where}: serving_native_libraries must be a list"
+            )
+        seen_libs: set[str] = set()
+        for i, row in enumerate(lib_rows):
+            at = f"{where}.serving_native_libraries[{i}]"
+            if not isinstance(row, Mapping) or set(row) != _NATIVE_LIBRARY_MEMBERS:
+                observed = sorted(row) if isinstance(row, Mapping) else []
+                raise TesseraServingRuntimePinError(
+                    f"{at}: expected exactly {sorted(_NATIVE_LIBRARY_MEMBERS)}, got {observed}"
+                )
+            name = row["name"]
+            if not isinstance(name, str) or _NATIVE_LIBRARY_NAME_RE.fullmatch(name) is None:
+                raise TesseraServingRuntimePinError(
+                    f"{at}.name must be a lowercase library basename, got {name!r}"
+                )
+            if name in seen_libs or name in seen or name in seen_ov:
+                raise TesseraServingRuntimePinError(f"{at}.name {name!r} is declared twice")
+            seen_libs.add(name)
+            glob = row["filename_glob"]
+            if not isinstance(glob, str) or not glob:
+                raise TesseraServingRuntimePinError(f"{at}.filename_glob must be a non-empty string")
+            if not (fnmatch.fnmatch(name, glob) or fnmatch.fnmatch(f"memfd:{name}", glob)):
+                raise TesseraServingRuntimePinError(
+                    f"{at}.filename_glob {glob!r} must match {name!r} or 'memfd:{name}'"
+                )
+            rule = row["match"]
+            if rule != MATCH_BASENAME_FNMATCH:
+                raise TesseraServingRuntimePinError(
+                    f"{at}.match is {rule!r}; expected {MATCH_BASENAME_FNMATCH!r}"
+                )
+            when = row["when_unavailable"]
+            if not isinstance(when, Mapping) or set(when) != {"status", "decoder"}:
+                raise TesseraServingRuntimePinError(
+                    f"{at}.when_unavailable must have exact keys ['decoder', 'status']"
+                )
+            status, decoder = when["status"], when["decoder"]
+            if not isinstance(status, str) or not status:
+                raise TesseraServingRuntimePinError(f"{at}.when_unavailable.status must be non-empty")
+            if decoder is not None and (not isinstance(decoder, str) or not decoder):
+                raise TesseraServingRuntimePinError(f"{at}.when_unavailable.decoder must be a non-empty string or null")
+            native_libraries.append(TesseraServingNativeLibrary(
+                name=name,
+                filename_glob=glob,
+                match=rule,
+                when_unavailable={"status": status, "decoder": decoder},
+            ))
     combined = [
-        (item.module_name_prefix, item.filename_glob)
-        for item in (*extensions, *override_libraries)
+        *((item.module_name_prefix, item.filename_glob)
+          for item in (*extensions, *override_libraries)),
+        *((item.name, item.filename_glob) for item in native_libraries),
     ]
     for i, (pa, ga) in enumerate(combined):
         for pb, gb in combined[i + 1:]:
@@ -1046,6 +1150,7 @@ def parse_tessera_serving_runtime_pin(
         producer_commit=producer_commit,
         serving_source_sha256=serving_source_sha256,
         serving_stock_override_libraries=tuple(override_libraries),
+        serving_native_libraries=tuple(native_libraries),
     )
 
 
@@ -1086,6 +1191,23 @@ def _load_tracked_pin() -> TesseraServingRuntimePin:
     return _read_pin(tessera_serving_runtime_pin_path())
 
 
+def _clone_pin(pin: TesseraServingRuntimePin) -> TesseraServingRuntimePin:
+    """Return a caller-owned copy isolating the nested ``when_unavailable`` dicts."""
+    return replace(
+        pin,
+        serving_native_extensions=tuple(
+            replace(
+                ext,
+                when_unavailable={
+                    mode: dict(behaviour)
+                    for mode, behaviour in ext.when_unavailable.items()
+                },
+            )
+            for ext in pin.serving_native_extensions
+        ),
+    )
+
+
 def load_tessera_serving_runtime_pin(
     path: Path | str | None = None,
 ) -> TesseraServingRuntimePin:
@@ -1096,10 +1218,11 @@ def load_tessera_serving_runtime_pin(
     immutable within a process.
     """
     if path is None:
-        from copy import deepcopy
-
-        return deepcopy(_load_tracked_pin())
+        return _clone_pin(_load_tracked_pin())
     return _read_pin(Path(path))
+
+
+_DEFAULT_LOAD_PIN = load_tessera_serving_runtime_pin
 
 
 def installed_tessera_contract_sha256() -> str:
@@ -1251,6 +1374,8 @@ def pinned_serving_source_sha256() -> str | None:
     to be the pinned one; :func:`require_pinned_tessera_runtime` does that,
     and an unreadable pin raises here, which no caller reads as a pass.
     """
+    if load_tessera_serving_runtime_pin is _DEFAULT_LOAD_PIN:
+        return _load_tracked_pin().serving_source_sha256
     return load_tessera_serving_runtime_pin().serving_source_sha256
 
 

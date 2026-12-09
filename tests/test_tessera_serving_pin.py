@@ -246,3 +246,30 @@ def test_pin_reader_refuses_duplicate_members_without_writes(tmp_path):
         load_tessera_serving_runtime_pin(path)
     assert list(tmp_path.iterdir()) == [path]
     assert path.read_bytes() == raw
+
+
+def test_load_pin_isolates_nested_when_unavailable_and_source_sha_respects_monkeypatch(monkeypatch):
+    """Cloning isolates mutable ``when_unavailable`` dicts and honors monkeypatched pin loaders."""
+    first = load_tessera_serving_runtime_pin()
+    ext = first.serving_native_extensions[0]
+    mode = next(iter(ext.when_unavailable))
+    original = ext.when_unavailable[mode]["decoder"]
+    ext.when_unavailable[mode]["decoder"] = "mutated-in-test"
+
+    second = load_tessera_serving_runtime_pin()
+    assert second.serving_native_extensions[0].when_unavailable[mode]["decoder"] == original
+
+    sentinel = "a" * 64
+    monkeypatch.setattr(
+        pin_module,
+        "load_tessera_serving_runtime_pin",
+        lambda: type("_StubPin", (), {"serving_source_sha256": sentinel})(),
+    )
+    assert pin_module.pinned_serving_source_sha256() == sentinel
+
+
+def test_library_matchers_overlap_is_symmetric_and_consistent():
+    assert pin_module.library_matchers_overlap("a_", "tessera_a_*.so", "b_", "tessera_b_*.so") is False
+    assert pin_module.library_matchers_overlap("b_", "tessera_b_*.so", "a_", "tessera_a_*.so") is False
+    assert pin_module.library_matchers_overlap("a_", "tessera_*.so", "b_", "tessera_b_*.so") is True
+    assert pin_module.library_matchers_overlap("b_", "tessera_b_*.so", "a_", "tessera_*.so") is True

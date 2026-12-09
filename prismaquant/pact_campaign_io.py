@@ -16,7 +16,7 @@ from .tessera_runtime_contract import evidence_admitted_cells, qualified_image
 
 
 # Residency mapping and GPU/serving stages require a Spark (#5489); CPU-only solve and export-arm run on x86_64 too.
-SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "stage1", "wire-shard", "stage2", "stage4"}
+SPARK_STAGES = {"replay", "capture-routes", "capture-hessians", "capture-mtp-hessians", "stage1", "wire-shard", "wire-mtp", "stage2", "stage4"}
 SPARK_PLACEMENT = dict(placement="aarch64", flux_submit_args=["--requires=aarch64"],
                        allowed_hosts=["sparky", "sparklina"],
                        placement_reason="PrismaQuant #5489: the solver and residency mapping require a Spark.")
@@ -73,16 +73,20 @@ def campaign_json(raw):
 def campaign_solve_json(raw, *, stage="solve"):
     """Retain decimal tokens only in the balanced policy of each solve case."""
     doc = campaign_json(raw)
+    require(isinstance(doc, dict), "campaign spec must be a JSON object")
     if stage == "jobs" and doc["stage"] != "solve":
         return doc
     section = {"jobs": "measurement", "replay": "solve", "solved": "inputs", "solve": None}[stage]
 
     def cases(document):
-        return (document[section] if section else document).get("cases", {})
+        container = document[section] if section else document
+        require(isinstance(container, dict) and isinstance(container.get("cases", {}), dict),
+                f"{section or 'solve spec'} must be an object whose cases are an object")
+        return container.get("cases", {})
 
     rows = cases(doc)
     fields = [(name, key) for name, case in rows.items()
-              if isinstance(policy := case.get("balanced_selection"), dict)
+              if isinstance(case, dict) and isinstance(policy := case.get("balanced_selection"), dict)
               for key, value in policy.items() if isinstance(value, float)]
     if fields:
         exact = cases(exact_receipt_json(raw))

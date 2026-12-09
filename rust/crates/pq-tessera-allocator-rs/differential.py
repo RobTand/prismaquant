@@ -100,9 +100,9 @@ def main():
                 minimum_q256_gap=gap, uncertainty_z=z),
         }
         for name, call in calls.items():
-            os.environ.pop("PQ_TESSERA_ALLOCATOR_RS", None)
+            engine, ta._engine = ta._engine, lambda: None
             expected = outcome(call)
-            os.environ["PQ_TESSERA_ALLOCATOR_RS"] = ENGINE
+            ta._engine = engine
             ta._rust_chosen, ta._refine_rust = counting_chosen, counting_refine
             before = sum(accepted.values())
             actual = outcome(call)
