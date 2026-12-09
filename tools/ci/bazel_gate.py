@@ -56,7 +56,9 @@ def cloud_shard(index, count):
 
 def pool_jobs(cloud, peers):
     """Concurrent shards of one pool share its task budget, with at most 16 jobs for each shard."""
-    return min(16, (CLOUD_TASK_BUDGET if cloud else AMD64_TASK_BUDGET) // peers)
+    if peers < 1:
+        raise GateError('a pool needs at least one shard')
+    return max(1, min(16, (CLOUD_TASK_BUDGET if cloud else AMD64_TASK_BUDGET) // peers))
 
 
 class GateError(RuntimeError):

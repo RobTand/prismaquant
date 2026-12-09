@@ -284,5 +284,12 @@ def test_concurrent_shards_share_their_pool_task_budget():
     jobs = [(cloud, int(next(flag for flag in command if flag.startswith('--jobs='))[7:]))
             for _, _, command, _, _, cloud in shards]
     assert jobs == [(True, 8)] * 2 + [(False, 9)] * 4
+    # bbrun accepts every planned shard command, with Remote.start's arguments.
+    from tools.ci import bbrun
+    for _, mode, command, _, _, cloud in shards:
+        args = bbrun.parse_args([mode, '--repo', prequeue.URL, '--commit', head, '--branch', 'b', '--timeout', '55',
+                                 '--detach', '--bazel-receipt', prequeue.PROGRAM, *(['--cloud'] if cloud else []),
+                                 '--', *command])
+        assert bbrun.build_run_request(args)['commit_sha'] == head
     assert sum(count for cloud, count in jobs if cloud) <= bazel_gate.CLOUD_TASK_BUDGET
     assert sum(count for cloud, count in jobs if not cloud) <= bazel_gate.AMD64_TASK_BUDGET

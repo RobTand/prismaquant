@@ -195,8 +195,8 @@ Mergify applies its separate 90-minute check timeout.
 `tools/ci/gate_durations.json` records the sum of executor seconds across test
 shards from amd64 post-merge records. The generator splits tests above 60 seconds
 into up to eight shards. Run `python tools/ci/record_durations.py LOG...` to update the file times.
-The planner assigns the longest tests first to the shard with the lowest total
-time. It uses the median for untimed tests and distributes build-only targets by
+The planner assigns the longest tests first to the shard that would finish them
+first. It uses the median for untimed tests and distributes build-only targets by
 count. Without matching file times, the planner uses test counts and distributes
 targets by count.
 
