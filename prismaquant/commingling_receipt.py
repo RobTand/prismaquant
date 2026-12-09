@@ -856,7 +856,8 @@ class RoutedClassAdditiveModel:
             key = row["group"], _positive_coordinate(row["coordinate"], "control coordinate")
             check.require(key not in observed, "duplicate routed control")
             raw_ticks = _duration(_tick_integer(row["ticks"]), scope.phases[self.phase])
-            if row["group"] == "class_count" and "q" in row:
+            if row["group"] == "class_count" and (key[1] > 1 or "q" in row):
+                check.require("q" in row, "routed class control with more than one class has no expert tuple q")
                 q_flat = _rungs(row["q"])
                 check.require(len(q_flat) == 2 * len(self.routing_histogram), "wrong routed class control expert count")
                 pairs = tuple(zip(q_flat[::2], q_flat[1::2], strict=True))
@@ -1100,7 +1101,10 @@ class ResidentInventoryRow:
 def _resident_inventory(raw, scope, basis, evidence):
     check.require(basis in ("resident_tensors", "decoded_copy_only"), "unknown resident inventory basis")
     decoded_ops = {}
-    if scope.tessera_e4m3_decode_once != "0" and scope.tessera_serve_mode == "resident" and not scope.forward_compiled:
+    # Tessera defaulted TESSERA_E4M3_DECODE_ONCE on only at _LAYOUT_COMMIT; every later commit defaults it off.
+    decode_once = scope.tessera_e4m3_decode_once == "1" or (
+        scope.tessera_e4m3_decode_once == "unset" and scope.tessera_commit == _LAYOUT_COMMIT)
+    if decode_once and scope.tessera_serve_mode == "resident" and not scope.forward_compiled:
         decoded_ops = {
             k: op for k, op in scope.operators.items()
             if op.structure == "dense" and op.family == _E4M3 and op.activation_contract != FP8_T2
