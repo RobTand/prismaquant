@@ -255,3 +255,49 @@ def test_legacy_profile_reports_only_legacy_activation_without_replay(monkeypatc
     refused = resolve(replace(cell, **changed))
     assert refused.route_status == ROUTE_STATUS_UNATTESTED
     assert refused.route_status_source.endswith(":no_cell")
+
+
+# ---------------------------------------------------------------------------
+# Only the exact reviewed pin attests (#6108)
+# ---------------------------------------------------------------------------
+def _serve_contract(tmp_path, monkeypatch, raw: bytes) -> str:
+    """Install ``raw`` as the packaged contract; return its SHA-256."""
+    import hashlib
+    from prismaquant import tessera_runtime_contract as trc
+
+    moved = tmp_path / "runtime_contract.json"
+    moved.write_bytes(raw)
+    monkeypatch.setattr(trc, "contract_path", lambda: moved)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _serve_pin(monkeypatch, **change) -> None:
+    pin = replace(pin_module.load_tessera_serving_runtime_pin(), **change)
+    monkeypatch.setattr(pin_module, "load_tessera_serving_runtime_pin", lambda: pin)
+
+
+def _pinned_bytes() -> bytes:
+    with as_file(contract_path()) as path:
+        return path.read_bytes()
+
+
+def test_a_pending_pin_attests_no_route(monkeypatch):
+    _serve_pin(monkeypatch, contract_sha256=pin_module.TESSERA_SERVING_RUNTIME_CONTRACT_SHA256_PENDING)
+    assert sp._load_pinned_lane_tables() == (
+        None, None, f"serving_runtime_contract:{_pin_version()}:installed_contract_not_pinned")
+
+
+def test_a_pin_rewritten_to_drifted_bytes_attests_no_route(monkeypatch, tmp_path):
+    drifted = _serve_contract(tmp_path, monkeypatch, _pinned_bytes() + b"\n")
+    _serve_pin(monkeypatch, contract_sha256=drifted)
+    assert drifted != pin_module.TESSERA_SERVING_RUNTIME_PINNED_CONTRACT_SHA256
+    assert sp._load_pinned_lane_tables() == (
+        None, None, f"serving_runtime_contract:{_pin_version()}:installed_contract_not_pinned")
+
+
+def test_the_exact_pin_and_a_verbatim_contract_attest(monkeypatch, tmp_path):
+    sha = _serve_contract(tmp_path, monkeypatch, _pinned_bytes())
+    table, formats, refusal = sp._load_pinned_lane_tables()
+    assert refusal == ""
+    assert table.present and table.contract_sha256 == sha
+    assert formats
