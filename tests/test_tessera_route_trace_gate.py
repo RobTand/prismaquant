@@ -269,20 +269,35 @@ def _trace_files(tmp_path, traces=None):
     return paths
 
 
-def _fill(path, model_dir, paths, *extra, serve_pids=None, identity=None):
-    """Fill against a serve manifest that lists the traces' own pids and the artifact's identity.
+def _serve_manifest(model_dir, paths, *, serve_pids=None, identity=None, **changes):
+    """A live serve manifest as ``serve_fingerprint write --source-checkpoint`` writes it.
 
-    ``serve_pids`` and ``identity`` replace either; ``identity={}`` writes a manifest without one.
+    It lists the traces' own pids and the artifact's engine-load identity; ``serve_pids``,
+    ``identity`` and ``changes`` replace fields, and a ``None`` change removes one.
     """
     if serve_pids is None:
         serve_pids = [json.loads(pathlib.Path(p).read_text())["pid"] for p in paths if pathlib.Path(p).exists()]
-    manifest = pathlib.Path(model_dir).parent / "serve-manifest.json"
-    manifest.write_text(json.dumps({
-        "schema": shipcard.SERVE_MANIFEST_SCHEMA, "processes": [{"pid": pid} for pid in serve_pids],
-        **({"checkpoint_identity": _artifact_identity(model_dir) if identity is None else identity}
-           if identity != {} else {})}))
+    from prismaquant.checkpoint_identity import ENGINE_LOAD_BINDING
+
+    manifest = {
+        "schema": shipcard.SERVE_MANIFEST_SCHEMA, "source": "server",
+        "processes": [{"pid": pid} for pid in serve_pids],
+        "checkpoint_identity": _artifact_identity(model_dir) if identity is None else identity,
+        "checkpoint_identity_source": ENGINE_LOAD_BINDING, "serve_session_id": "a" * 64,
+        "listener_binding": {"base_url": "http://127.0.0.1:8000"}, "models_endpoint_binding": {"models": ["kl-target"]},
+    }
+    manifest.update(changes)
+    return {key: value for key, value in manifest.items() if value is not None and value != {}}
+
+
+def _fill(path, model_dir, paths, *extra, manifest=None, **changes):
+    """Fill against ``manifest`` text, or a live serve manifest with ``changes`` (see ``_serve_manifest``)."""
+    target = pathlib.Path(model_dir).parent / "serve-manifest.json"
+    if not (isinstance(manifest, pathlib.Path) and manifest == target):
+        target.write_text(manifest if isinstance(manifest, str) else json.dumps(
+            _serve_manifest(model_dir, paths, **changes)))
     args = ["fill-route-trace", str(path), "--model-dir", str(model_dir),
-            "--expected-ranks", "2", "--platform", "sm_121", "--serve-manifest", str(manifest)]
+            "--expected-ranks", "2", "--platform", "sm_121", "--serve-manifest", str(target)]
     for trace in paths:
         args += ["--trace", trace]
     return shipcard_cli(args + list(extra))
@@ -961,4 +976,57 @@ def test_fill_refuses_a_trace_from_another_serve_process(tmp_path, contract, cap
     model_dir, path = _artifact(tmp_path)
     assert _fill(path, model_dir, _trace_files(tmp_path, _fixture_traces()), serve_pids=[1]) == 1
     assert "is not a process of the verified serve" in capsys.readouterr().err
+    assert shipcard.load_shipcard(path)["slots"]["route.trace"] is None
+
+
+@pytest.mark.parametrize("change", [
+    {"checkpoint_identity_source": None},  # bare write / --artifact-dir: identity hashed from disk
+    {"source": "in_process"}, {"serve_session_id": None}, {"listener_binding": None},
+    {"models_endpoint_binding": None},
+], ids=["disk-hashed", "in-process", "no-session", "no-listener", "no-models-endpoint"])
+def test_fill_refuses_a_manifest_without_a_live_engine_load_binding(tmp_path, contract, capsys, change):
+    model_dir, path = _artifact(tmp_path)
+    assert _fill(path, model_dir, _trace_files(tmp_path, _fixture_traces()), **change) == 2
+    assert "not written from a live serve" in capsys.readouterr().err
+    assert shipcard.load_shipcard(path)["slots"]["route.trace"] is None
+
+
+@pytest.mark.parametrize("processes", [None, "rank0", [], [{"pid": True}], [{"pid": 0}], [{"pid": -1}], [{}]],
+                         ids=["missing", "not-a-list", "empty", "bool-pid", "zero", "negative", "no-pid"])
+def test_fill_refuses_malformed_manifest_processes(tmp_path, contract, capsys, processes):
+    model_dir, path = _artifact(tmp_path)
+    paths = _trace_files(tmp_path, _fixture_traces())
+    manifest = _serve_manifest(model_dir, paths)
+    if processes is None:
+        del manifest["processes"]
+    else:
+        manifest["processes"] = processes
+    assert _fill(path, model_dir, paths, manifest=json.dumps(manifest)) == 2
+    assert "malformed PID entries" in capsys.readouterr().err
+    assert shipcard.load_shipcard(path)["slots"]["route.trace"] is None
+
+
+def test_fill_refuses_a_linked_or_duplicate_key_manifest(tmp_path, contract, capsys):
+    model_dir, path = _artifact(tmp_path)
+    paths = _trace_files(tmp_path, _fixture_traces())
+    text = json.dumps(_serve_manifest(model_dir, paths))
+    duplicate = text[:-1] + ', "source": "server"}'
+    assert _fill(path, model_dir, paths, manifest=duplicate) == 2
+    assert "duplicate JSON key" in capsys.readouterr().err
+    real = tmp_path / "real-manifest.json"
+    real.write_text(text)
+    target = model_dir.parent / "serve-manifest.json"
+    target.unlink()
+    target.symlink_to(real)
+    assert _fill(path, model_dir, paths, manifest=target) == 2
+    assert shipcard.load_shipcard(path)["slots"]["route.trace"] is None
+
+
+def test_fill_refuses_when_one_rank_trace_comes_from_another_process(tmp_path, contract, capsys):
+    model_dir, path = _artifact(tmp_path)
+    traces = copy.deepcopy(_fixture_traces())
+    rank0_pid = traces[0][1]["pid"]
+    traces[1][1]["pid"] = rank0_pid + 1
+    assert _fill(path, model_dir, _trace_files(tmp_path, traces), serve_pids=[rank0_pid]) == 1
+    assert "rank1" in capsys.readouterr().err
     assert shipcard.load_shipcard(path)["slots"]["route.trace"] is None
