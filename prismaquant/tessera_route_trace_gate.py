@@ -145,6 +145,7 @@ from collections import Counter
 from typing import Any, Mapping, Sequence
 
 from . import frontier_trace_rs
+from .digests import is_sha256hex
 
 ROUTE_TRACE_SCHEMA = "tessera.route_trace/1"
 VERDICT_SCHEMA = "prismaquant.tessera_route_trace_verdict/1"
@@ -759,7 +760,6 @@ def _module_difference(
 
 #: The header key Tessera v41 stamps with the serving tree's digest.
 SERVING_SOURCE_FIELD = "serving_source_sha256"
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 #: The default of :func:`compare_route_traces`' code check: the tracked pin.
 _TRACKED_PIN = object()
@@ -785,7 +785,7 @@ def serving_source_refusal(
         served[label] = value
         if value is None:
             absent.append(label)
-        elif not isinstance(value, str) or _SHA256.match(value) is None:
+        elif not is_sha256hex(value):
             conflicts.append(
                 f"rank {label} stamps a malformed {SERVING_SOURCE_FIELD} "
                 f"{value!r} (not 64 lowercase hex digits)")
@@ -869,7 +869,7 @@ def _compare_route_traces(
         pinned = tessera_serving_runtime_pin.pinned_serving_source_sha256()
     else:
         pinned = serving_source_sha256
-    if pinned is not None and (not isinstance(pinned, str) or _SHA256.match(pinned) is None):
+    if pinned is not None and not is_sha256hex(pinned):
         raise TesseraRouteTraceError(
             f"the pinned serving_source_sha256 must be 64 lowercase hex digits, got {pinned!r}")
     if type(expected_ranks) is not int or expected_ranks < 1:
