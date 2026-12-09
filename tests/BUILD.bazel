@@ -554,21 +554,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_test(
-    name = "test_tessera_dev_predicates",
-    path = "tests/test_tessera_dev_predicates.py",
-    library = ":test_tessera_dev_predicates_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "legacy_capture_fixtures",
     srcs = [
@@ -1631,38 +1616,6 @@ pq_py_library(
     ],
 )
 
-pq_py_test(
-    name = "test_tessera_per_unit_rates_workload",
-    path = "tests/test_tessera_per_unit_rates_workload.py",
-    library = ":test_tessera_per_unit_rates_workload_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/allocator",
-        "//:prismaquant/aura_additivity_gate",
-        "//:prismaquant/aura_cost",
-        "//:prismaquant/build_production_cache",
-        "//:prismaquant/expert_empirical_cost",
-        "//:prismaquant/export_gguf",
-        "//:prismaquant/export_native_compressed",
-        "//:prismaquant/incremental_measure_quant_cost",
-        "//:prismaquant/incremental_probe",
-        "//:prismaquant/lane_shipcard",
-        "//:prismaquant/pipeline",
-        "//:prismaquant/prepriced_cost",
-        "//:prismaquant/production_recache",
-        "//:prismaquant/select_validated_frontier",
-        "//:prismaquant/shipcard_cli",
-        "//:prismaquant/tessera_campaign",
-        "//:prismaquant/validate_assignments_kl",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_render_identity_once_1192_lib",
     srcs = [
@@ -1942,18 +1895,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_tessera_runtime_read_lib",
-    srcs = [
-        "test_tessera_runtime_read.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_runtime_contract",
-        "@pq_pip//pytest",
-    ],
-)
-
 pq_py_test(
     name = "test_campaign_partition_row_paths",
     path = "tests/test_campaign_partition_row_paths.py",
@@ -1999,21 +1940,6 @@ pq_py_test(
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
         "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_tessera_dev_pin_resolver",
-    path = "tests/test_tessera_dev_pin_resolver.py",
-    library = ":test_tessera_dev_pin_resolver_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/tessera_runtime_contract",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
         ":conftest",
@@ -2592,21 +2518,6 @@ pq_py_library(
         ":pq1317_bindings",
         "@pq_pip//pytest",
     ],
-)
-
-pq_py_test(
-    name = "test_validation_cache_source_binding_audit",
-    path = "tests/test_validation_cache_source_binding_audit.py",
-    library = ":test_validation_cache_source_binding_audit_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_test(
@@ -4445,7 +4356,9 @@ pq_py_library(
         "//:prismaquant/tessera_formats",
         "//:prismaquant/tessera_plan_writer",
         "@pq_pip//pytest",
+        "@pq_pip//safetensors",
         "@pq_pip//tessera_quant",
+        "@pq_pip//torch",
     ],
 )
 
@@ -5529,18 +5442,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "test_visual_allocator_units_1936_lib",
-    srcs = [
-        "test_visual_allocator_units_1936.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/allocator",
-        "//:prismaquant/layer_config",
-    ],
-)
-
-pq_py_library(
     name = "test_visual_shard_coverage_lib",
     srcs = [
         "test_visual_shard_coverage.py",
@@ -5605,21 +5506,6 @@ pq_py_library(
         ":delegation_recording",
         "@pq_pip//pytest",
     ],
-)
-
-pq_py_test(
-    name = "test_validation_price_diagnostic",
-    path = "tests/test_validation_price_diagnostic.py",
-    library = ":test_validation_price_diagnostic_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_library(
@@ -5839,21 +5725,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_tessera_campaign_layout_names_lib",
-    srcs = [
-        "test_tessera_campaign_layout_names.py",
-    ],
-    data = [
-        "//:prismaquant/tessera_campaign_table.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_campaign_table",
-        ":boundary_gate",
-    ],
-)
-
 pq_py_test(
     name = "test_produced_output_spool_real_pb",
     path = "tests/test_produced_output_spool_real_pb.py",
@@ -5920,21 +5791,6 @@ filegroup(
     srcs = glob(["fixtures/tessera_route_trace_1490/named/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", "gate-artifacts/**", "gate-output/**", "**/__pycache__/**", "**/*.pyc"]),
 )
 
-pq_py_test(
-    name = "test_visual_allocator_units_1936",
-    path = "tests/test_visual_allocator_units_1936.py",
-    library = ":test_visual_allocator_units_1936_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_native_strict_windows_lib",
     srcs = [
@@ -5971,19 +5827,6 @@ pq_py_library(
         "//:prismaquant/tessera_joint_aura",
         ":test_glm_joint_data_manifest_at_submit_lib",
         "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
-    name = "test_tessera_stack_driver_integration_lib",
-    srcs = [
-        "test_tessera_stack_driver_integration.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/cost_stage_checkpoint",
-        "//:prismaquant/tessera_campaign",
-        "//:prismaquant/tessera_campaign_wire",
     ],
 )
 
@@ -6370,38 +6213,6 @@ pq_py_library(
     ],
 )
 
-pq_py_test(
-    name = "test_tessera_packed_plan_handoff",
-    path = "tests/test_tessera_packed_plan_handoff.py",
-    library = ":test_tessera_packed_plan_handoff_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:prismaquant/allocator",
-        "//:prismaquant/aura_additivity_gate",
-        "//:prismaquant/aura_cost",
-        "//:prismaquant/build_production_cache",
-        "//:prismaquant/expert_empirical_cost",
-        "//:prismaquant/export_gguf",
-        "//:prismaquant/export_native_compressed",
-        "//:prismaquant/incremental_measure_quant_cost",
-        "//:prismaquant/incremental_probe",
-        "//:prismaquant/lane_shipcard",
-        "//:prismaquant/pipeline",
-        "//:prismaquant/prepriced_cost",
-        "//:prismaquant/production_recache",
-        "//:prismaquant/select_validated_frontier",
-        "//:prismaquant/shipcard_cli",
-        "//:prismaquant/tessera_campaign",
-        "//:prismaquant/validate_assignments_kl",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_stage_b_prepared_digest_dev_mode_lib",
     srcs = [
@@ -6742,21 +6553,6 @@ pq_py_library(
         "//:tools/dispatch_joint_quanta",
         ":stage_a_spool_spec",
     ],
-)
-
-pq_py_test(
-    name = "test_tessera_plan_broadcast_shape_audit",
-    path = "tests/test_tessera_plan_broadcast_shape_audit.py",
-    library = ":test_tessera_plan_broadcast_shape_audit_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_test(
@@ -7189,21 +6985,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_tessera_sampling_design_validation_lib",
-    srcs = [
-        "test_tessera_sampling_design_validation.py",
-    ],
-    data = [
-        "fixtures/tessera_stack_lfm_layer18.json",
-        "test_tessera_sampling_design_validation.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_campaign_table",
-    ],
-)
-
 pq_py_test(
     name = "test_coverage_containment",
     path = "tests/test_coverage_containment.py",
@@ -7362,21 +7143,6 @@ pq_py_library(
         "//:prismaquant/stock_anchored_cost",
         "@pq_pip//pytest",
     ],
-)
-
-pq_py_test(
-    name = "test_tessera_campaign_requests",
-    path = "tests/test_tessera_campaign_requests.py",
-    library = ":test_tessera_campaign_requests_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_test(
@@ -7579,21 +7345,6 @@ pq_py_test(
         ":fixtures/pq3017/run2/native_probe",
         ":fixtures/pq3017/run2/probe_selftest",
         ":fixtures/pq3017/run2/run_suite",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_tessera_table_digest_profiles",
-    path = "tests/test_tessera_table_digest_profiles.py",
-    library = ":test_tessera_table_digest_profiles_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
     ],
     timeout = "moderate",
 )
@@ -8067,21 +7818,6 @@ pq_py_test(
     path = "tests/test_collection_skip_exit_code.py",
     library = ":test_collection_skip_exit_code_lib",
     deps = [
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_tessera_cached_reader_mode",
-    path = "tests/test_tessera_cached_reader_mode.py",
-    library = ":test_tessera_cached_reader_mode_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -10552,21 +10288,6 @@ pq_py_library(
 )
 
 pq_py_test(
-    name = "test_tessera_campaign_pins",
-    path = "tests/test_tessera_campaign_pins.py",
-    library = ":test_tessera_campaign_pins_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
     name = "test_pilot_verified_result_1293",
     path = "tests/test_pilot_verified_result_1293.py",
     library = ":test_pilot_verified_result_1293_lib",
@@ -11021,21 +10742,6 @@ pq_py_library(
         "@pq_pip//safetensors",
         "@pq_pip//torch",
     ],
-)
-
-pq_py_test(
-    name = "test_tessera_cached_child_composition",
-    path = "tests/test_tessera_cached_child_composition.py",
-    library = ":test_tessera_cached_child_composition_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_test(
@@ -11732,18 +11438,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "test_tessera_capture_finalization_lib",
-    srcs = [
-        "test_tessera_capture_finalization.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_calibration_forward",
-        "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
     name = "test_student_t_lib",
     srcs = [
         "test_student_t.py",
@@ -11799,6 +11493,7 @@ pq_py_library(
     ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/cost_stage_checkpoint",
         "//:prismaquant/tessera_campaign_table",
         "//:prismaquant/tessera_expert_projection",
         ":test_tessera_campaign_fanout_lib",
@@ -12626,33 +12321,6 @@ pq_py_test(
 )
 
 pq_py_test(
-    name = "test_tessera_adaptive_serialization",
-    path = "tests/test_tessera_adaptive_serialization.py",
-    library = ":test_tessera_adaptive_serialization_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_tessera_dev_predicates_lib",
-    srcs = [
-        "test_tessera_dev_predicates.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_runtime_contract",
-        "@pq_pip//pytest",
-    ],
-)
-
-pq_py_test(
     name = "test_mtp_storage_numbers_1271",
     path = "tests/test_mtp_storage_numbers_1271.py",
     library = ":test_mtp_storage_numbers_1271_lib",
@@ -13172,6 +12840,7 @@ pq_py_library(
         "//:prismaquant/allocator_solver.py",
         "//:prismaquant/glm_mtp_capture.py",
         "//:prismaquant/joint_cost_quantum.py",
+        "//:prismaquant/tessera_campaign_table.py",
         "//:prismaquant/tessera_menu.py",
         "//:prismaquant/validate_native_export.py",
     ],
@@ -13182,6 +12851,7 @@ pq_py_library(
         "//:prismaquant/glm_mtp_capture",
         "//:prismaquant/joint_cost_quantum",
         "//:prismaquant/tessera_campaign",
+        "//:prismaquant/tessera_campaign_table",
         "//:prismaquant/tessera_formats",
         "//:prismaquant/tessera_menu",
         "//:prismaquant/tessera_render",
@@ -13925,21 +13595,6 @@ pq_py_library(
         "//:prismaquant/nvfp4_activation_contract",
         "@pq_pip//torch",
     ],
-)
-
-pq_py_test(
-    name = "test_tessera_sampling_design_validation",
-    path = "tests/test_tessera_sampling_design_validation.py",
-    library = ":test_tessera_sampling_design_validation_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_test(
@@ -14820,6 +14475,7 @@ pq_py_library(
         "//:prismaquant/format_registry",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/glm5_next",
+        "//:prismaquant/model_profiles/lfm2_moe",
         "//:prismaquant/nvfp4_activation_contract",
         "//:prismaquant/production_weight_cache",
         "//:prismaquant/tessera_calibration_forward",
@@ -15189,7 +14845,6 @@ pq_py_library(
         "//:prismaquant/layer_config",
         "//:prismaquant/model_profiles/__init__",
         "//:prismaquant/model_profiles/registry",
-        ":test_visual_allocator_units_1936_lib",
         ":test_visual_shard_coverage_lib",
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
@@ -17820,10 +17475,12 @@ pq_py_library(
         "//:prismaquant/model_profiles/structure/__init__",
         "//:prismaquant/serving_profiles",
         "//:prismaquant/tessera_export_lane",
+        "//:prismaquant/tessera_reuse_authority",
         "//:prismaquant/tessera_serving_runtime_pin",
         "//:prismaquant/tessera_serving_scope",
         ":lane_table_fixtures",
         "@pq_pip//pytest",
+        "@pq_pip//tessera_quant",
     ],
 )
 
@@ -18115,18 +17772,6 @@ pq_py_test(
 )
 
 pq_py_library(
-    name = "test_validation_price_diagnostic_lib",
-    srcs = [
-        "test_validation_price_diagnostic.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/validate_assignments_kl",
-        "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
     name = "test_cost_surrogate_calibration_anchors_lib",
     srcs = [
         "test_cost_surrogate_calibration_anchors.py",
@@ -18212,6 +17857,7 @@ pq_py_library(
     deps = [
         "//:prismaquant/__init__",
         "//:prismaquant/tessera_calibration_forward",
+        "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
 )
@@ -18434,19 +18080,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_tessera_table_digest_profiles_lib",
-    srcs = [
-        "test_tessera_table_digest_profiles.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/digests",
-        "//:prismaquant/tessera_campaign_table",
-        "@pq_pip//pytest",
-    ],
 )
 
 pq_py_library(
@@ -19111,23 +18744,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_tessera_merge_sampling_lib",
-    srcs = [
-        "test_tessera_merge_sampling.py",
-    ],
-    data = [
-        "test_tessera_merge_sampling.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/cost_stage_checkpoint",
-        "//:prismaquant/tessera_campaign_table",
-        ":test_tessera_campaign_fanout_lib",
-        "@pq_pip//pytest",
-    ],
 )
 
 pq_py_test(
@@ -20054,21 +19670,6 @@ pq_py_library(
     ],
 )
 
-pq_py_test(
-    name = "test_vision_alloc_failclosed_1921",
-    path = "tests/test_vision_alloc_failclosed_1921.py",
-    library = ":test_vision_alloc_failclosed_1921_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_assignment_json_profile_1988_lib",
     srcs = [
@@ -20640,18 +20241,6 @@ pq_py_library(
     ],
 )
 
-pq_py_library(
-    name = "test_tessera_adaptive_serialization_lib",
-    srcs = [
-        "test_tessera_adaptive_serialization.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_allocator",
-        "@pq_pip//pytest",
-    ],
-)
-
 pq_py_test(
     name = "test_packed_input_population_audit",
     path = "tests/test_packed_input_population_audit.py",
@@ -21026,19 +20615,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_tessera_packed_plan_handoff_lib",
-    srcs = [
-        "test_tessera_packed_plan_handoff.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_plan_writer",
-        ":test_tessera_export_projection_lib",
-        ":test_tessera_packed_export_scope_lib",
-    ],
 )
 
 pq_py_test(
@@ -22057,16 +21633,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_test(
-    name = "test_validated_frontier_holdout",
-    path = "tests/test_validated_frontier_holdout.py",
-    library = ":test_validated_frontier_holdout_lib",
-    deps = [
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_math_reunderwrite_pins_lib",
     srcs = [
@@ -22676,21 +22242,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_test(
-    name = "test_tessera_stack_sample_wire_admission",
-    path = "tests/test_tessera_stack_sample_wire_admission.py",
-    library = ":test_tessera_stack_sample_wire_admission_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_dsv4_layer_streaming_rename_lib",
     srcs = [
@@ -22851,21 +22402,6 @@ pq_py_library(
 )
 
 pq_py_test(
-    name = "test_tessera_capture_finalization",
-    path = "tests/test_tessera_capture_finalization.py",
-    library = ":test_tessera_capture_finalization_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
     name = "test_joint_operator_statistics",
     path = "tests/test_joint_operator_statistics.py",
     library = ":test_joint_operator_statistics_lib",
@@ -23023,21 +22559,6 @@ pq_py_test(
     path = "tests/test_bazel_budget_warnings.py",
     library = ":test_bazel_budget_warnings_lib",
     deps = [
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_tessera_runtime_read",
-    path = "tests/test_tessera_runtime_read.py",
-    library = ":test_tessera_runtime_read_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",
@@ -25597,8 +25118,13 @@ pq_py_library(
     srcs = [
         "test_tessera_sampling_math_validation.py",
     ],
+    data = [
+        "fixtures/tessera_stack_lfm_layer18.json",
+        "test_tessera_sampling_math_validation.py",
+    ],
     deps = [
         "//:prismaquant/__init__",
+        "//:prismaquant/digests",
         "//:prismaquant/tessera_campaign_table",
         "@pq_pip//pytest",
     ],
@@ -26002,20 +25528,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_tessera_cached_reader_mode_lib",
-    srcs = [
-        "test_tessera_cached_reader_mode.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_export_lane",
-        "//:prismaquant/tessera_reuse_authority",
-        "@pq_pip//pytest",
-        "@pq_pip//tessera_quant",
-    ],
 )
 
 filegroup(
@@ -26970,21 +26482,6 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
     ],
-)
-
-pq_py_test(
-    name = "test_tessera_campaign_layout_names",
-    path = "tests/test_tessera_campaign_layout_names.py",
-    library = ":test_tessera_campaign_layout_names_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_library(
@@ -28079,18 +27576,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_library(
-    name = "test_tessera_encoder_recipe_lib",
-    srcs = [
-        "test_tessera_encoder_recipe.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_hessian",
-        "@pq_pip//tessera_quant",
-    ],
-)
-
 pq_py_test(
     name = "test_output_head_integration",
     path = "tests/test_output_head_integration.py",
@@ -28211,21 +27696,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_tessera_compiled_allocation_lib",
-    srcs = [
-        "test_tessera_compiled_allocation.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/lane_eligibility",
-        "//:prismaquant/tessera_runtime_contract",
-        "//:prismaquant/tessera_serving_runtime_pin",
-        ":lane_table_fixtures",
-        "@pq_pip//pytest",
-    ],
 )
 
 pq_py_library(
@@ -28575,16 +28045,6 @@ pq_py_test(
         "//:tools/__init__",
         "//:tools/g3job/g3_pq_policy/__init__",
         "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_tessera_encoder_recipe",
-    path = "tests/test_tessera_encoder_recipe.py",
-    library = ":test_tessera_encoder_recipe_lib",
-    deps = [
         ":conftest",
     ],
     timeout = "moderate",
@@ -29083,23 +28543,6 @@ pq_py_library(
         "//:prismaquant/__init__",
         "//:prismaquant/adaptive_anchored_shape",
         "//:prismaquant/anchored_shape",
-        "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
-    name = "test_tessera_campaign_pins_lib",
-    srcs = [
-        "test_tessera_campaign_pins.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/format_registry",
-        "//:prismaquant/model_profiles/__init__",
-        "//:prismaquant/model_profiles/lfm2_moe",
-        "//:prismaquant/tessera_calibration_forward",
-        "//:prismaquant/tessera_campaign",
-        "//:prismaquant/tessera_render",
         "@pq_pip//pytest",
     ],
 )
@@ -30804,18 +30247,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_library(
-    name = "test_tp2_budget_numeric_domain_audit_lib",
-    srcs = [
-        "test_tp2_budget_numeric_domain_audit.py",
-    ],
-    deps = [
-        "//:tools/__init__",
-        "//:tools/tp2_budget_plan",
-        "@pq_pip//pytest",
-    ],
-)
-
 pq_py_test(
     name = "test_tessera_route_trace_gate_sentinel",
     path = "tests/test_tessera_route_trace_gate_sentinel.py",
@@ -31633,19 +31064,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_tessera_stack_sample_wire_admission_lib",
-    srcs = [
-        "test_tessera_stack_sample_wire_admission.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/model_profiles/__init__",
-        "//:prismaquant/model_profiles/lfm2_moe",
-        "//:prismaquant/tessera_campaign_table",
-    ],
 )
 
 pq_py_test(
@@ -32649,21 +32067,6 @@ pq_py_test(
 )
 
 pq_py_test(
-    name = "test_validator_threshold_domain_audit",
-    path = "tests/test_validator_threshold_domain_audit.py",
-    library = ":test_validator_threshold_domain_audit_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
     name = "test_native_panel_execution_scope",
     path = "tests/test_native_panel_execution_scope.py",
     library = ":test_native_panel_execution_scope_lib",
@@ -32790,20 +32193,6 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//torch",
         "@pq_pip//transformers",
-    ],
-)
-
-pq_py_library(
-    name = "test_tessera_campaign_requests_lib",
-    srcs = [
-        "test_tessera_campaign_requests.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_campaign",
-        "//:prismaquant/tessera_campaign_cli",
-        "//:prismaquant/tessera_campaign_requests",
-        "@pq_pip//pytest",
     ],
 )
 
@@ -33869,20 +33258,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_library(
-    name = "test_tessera_plan_broadcast_shape_audit_lib",
-    srcs = [
-        "test_tessera_plan_broadcast_shape_audit.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_plan_writer",
-        "@pq_pip//pytest",
-        "@pq_pip//safetensors",
-        "@pq_pip//torch",
-    ],
-)
-
 pq_py_test(
     name = "test_exposed_wait_1292",
     path = "tests/test_exposed_wait_1292.py",
@@ -34567,23 +33942,6 @@ pq_py_library(
         ":test_quantum_executable_readset_lib",
         "@pq_pip//pytest",
         "@pq_pip//torch",
-    ],
-)
-
-pq_py_library(
-    name = "test_tessera_canonical_census_lib",
-    srcs = [
-        "test_tessera_canonical_census.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/model_profiles/__init__",
-        "//:prismaquant/tessera_calibration_forward",
-        "//:prismaquant/tessera_campaign",
-        "//:prismaquant/tessera_render",
-        "@pq_pip//pytest",
-        "@pq_pip//torch",
-        "@pq_pip//transformers",
     ],
 )
 
@@ -35534,18 +34892,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_validator_threshold_domain_audit_lib",
-    srcs = [
-        "test_validator_threshold_domain_audit.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/validate_quantized_model",
-        "@pq_pip//pytest",
-    ],
 )
 
 pq_py_library(
@@ -37954,19 +37300,6 @@ pq_py_library(
 )
 
 pq_py_library(
-    name = "test_tessera_cached_child_composition_lib",
-    srcs = [
-        "test_tessera_cached_child_composition.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_export_lane",
-        "@pq_pip//pytest",
-        "@pq_pip//tessera_quant",
-    ],
-)
-
-pq_py_library(
     name = "own_process_samples/sample_passes",
     srcs = [
         "own_process_samples/sample_passes.py",
@@ -38242,23 +37575,6 @@ pq_py_library(
         ":test_tessera_expert_projection_lib",
         "@pq_pip//pytest",
     ],
-)
-
-pq_py_test(
-    name = "test_tessera_merge_sampling",
-    path = "tests/test_tessera_merge_sampling.py",
-    library = ":test_tessera_merge_sampling_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/pq_profile_child",
-        "//:tools/tessera_campaign_container",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
 )
 
 pq_py_test(
@@ -39490,24 +38806,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_validation_cache_source_binding_audit_lib",
-    srcs = [
-        "test_validation_cache_source_binding_audit.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/format_registry",
-        "//:prismaquant/model_runtime",
-        "//:prismaquant/production_weight_cache",
-        "//:prismaquant/streamed_model_identity",
-        "//:prismaquant/validation_harness",
-        "@pq_pip//pytest",
-        "@pq_pip//torch",
-        "@pq_pip//transformers",
-    ],
 )
 
 pq_py_library(
@@ -40889,23 +40187,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_library(
-    name = "test_vision_alloc_failclosed_1921_lib",
-    srcs = [
-        "test_vision_alloc_failclosed_1921.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/allocator",
-        "//:prismaquant/layer_config",
-        "//:prismaquant/model_profiles/__init__",
-        "//:prismaquant/model_profiles/registry",
-        "@pq_pip//pytest",
-        "@pq_pip//safetensors",
-        "@pq_pip//torch",
-    ],
-)
-
 pq_py_test(
     name = "test_streaming_visual_materialization_scope",
     path = "tests/test_streaming_visual_materialization_scope.py",
@@ -41211,16 +40492,6 @@ pq_py_test(
         "//:tools/pq_profile_child",
         "//:tools/tessera_campaign_container",
         "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_tp2_budget_numeric_domain_audit",
-    path = "tests/test_tp2_budget_numeric_domain_audit.py",
-    library = ":test_tp2_budget_numeric_domain_audit_lib",
-    deps = [
         ":conftest",
     ],
     timeout = "moderate",
@@ -42833,21 +42104,6 @@ pq_py_library(
     ],
 )
 
-pq_py_test(
-    name = "test_tessera_compiled_allocation",
-    path = "tests/test_tessera_compiled_allocation.py",
-    library = ":test_tessera_compiled_allocation_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
 pq_py_library(
     name = "test_full_engine_resource_report_lib",
     srcs = [
@@ -43676,17 +42932,6 @@ pq_py_test(
         ":conftest",
     ],
     timeout = "moderate",
-)
-
-pq_py_library(
-    name = "test_tessera_per_unit_rates_workload_lib",
-    srcs = [
-        "test_tessera_per_unit_rates_workload.py",
-    ],
-    deps = [
-        ":test_tessera_per_unit_rates_lib",
-        "@pq_pip//pytest",
-    ],
 )
 
 pq_py_library(
@@ -45321,21 +44566,6 @@ pq_py_library(
 )
 
 pq_py_test(
-    name = "test_tessera_capture_row_counts",
-    path = "tests/test_tessera_capture_row_counts.py",
-    library = ":test_tessera_capture_row_counts_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
     name = "test_pilot_counter_reference_1293",
     path = "tests/test_pilot_counter_reference_1293.py",
     library = ":test_pilot_counter_reference_1293_lib",
@@ -45418,22 +44648,6 @@ pq_py_test(
 )
 
 pq_py_library(
-    name = "test_tessera_dev_pin_resolver_lib",
-    srcs = [
-        "test_tessera_dev_pin_resolver.py",
-    ],
-    data = [
-        "//:tools/resolve_tessera_dev_pin.py",
-        "test_tessera_dev_pin_resolver.py",
-    ],
-    deps = [
-        "//:tools/__init__",
-        "//:tools/resolve_tessera_dev_pin",
-        "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
     name = "test_validation_production_cache_identity_audit_lib",
     srcs = [
         "test_validation_production_cache_identity_audit.py",
@@ -45448,6 +44662,7 @@ pq_py_library(
         "@pq_pip//pytest",
         "@pq_pip//safetensors",
         "@pq_pip//torch",
+        "@pq_pip//transformers",
     ],
 )
 
@@ -45566,21 +44781,6 @@ pq_py_test(
     name = "test_stage_text_only_shared",
     path = "tests/test_stage_text_only_shared.py",
     library = ":test_stage_text_only_shared_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_tessera_stack_driver_integration",
-    path = "tests/test_tessera_stack_driver_integration.py",
-    library = ":test_tessera_stack_driver_integration_lib",
     deps = [
         "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
         "//:pqtel/__init__",
@@ -45821,18 +45021,6 @@ pq_py_library(
         "//:prismaquant/build_production_cache",
         "//:prismaquant/production_weight_cache",
         "@pq_pip//pytest",
-    ],
-)
-
-pq_py_library(
-    name = "test_tessera_capture_row_counts_lib",
-    srcs = [
-        "test_tessera_capture_row_counts.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/tessera_calibration_forward",
-        "@pq_pip//torch",
     ],
 )
 
@@ -46292,19 +45480,6 @@ pq_py_test(
     timeout = "moderate",
 )
 
-pq_py_library(
-    name = "test_validated_frontier_holdout_lib",
-    srcs = [
-        "test_validated_frontier_holdout.py",
-    ],
-    deps = [
-        "//:prismaquant/__init__",
-        "//:prismaquant/calibration_data",
-        "@pq_pip//pytest",
-        "@pq_pip//torch",
-    ],
-)
-
 pq_py_test(
     name = "test_stage_a_head_progress",
     path = "tests/test_stage_a_head_progress.py",
@@ -46406,21 +45581,6 @@ pq_py_test(
     path = "tests/test_band_serial_handoff_gap_report.py",
     library = ":test_band_serial_handoff_gap_report_lib",
     deps = [
-        ":conftest",
-    ],
-    timeout = "moderate",
-)
-
-pq_py_test(
-    name = "test_tessera_canonical_census",
-    path = "tests/test_tessera_canonical_census.py",
-    library = ":test_tessera_canonical_census_lib",
-    deps = [
-        "//:archive/cross_layer_2026-05-09/prismaquant/research_components/__init__",
-        "//:pqtel/__init__",
-        "//:tools/__init__",
-        "//:tools/g3job/g3_pq_policy/__init__",
-        "//:tools/tessera_fleet/__init__",
         ":conftest",
     ],
     timeout = "moderate",

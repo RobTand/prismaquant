@@ -19610,7 +19610,7 @@ records that descriptor, actual backend, and Torch/CUDA/Transformers versions.
 An uninitialized model or backend mismatch refuses before calibration. Ordinary
 campaigns retain their library attention default unless explicitly configured.
 First-model calibration uses explicit eager attention. Gate:
-`tests/test_tessera_canonical_census.py`.
+`tests/test_tessera_campaign_pinned_roster.py`.
 
 Re-stamped (2026-09-07, `codex/campaign-amax-residency-20260907`) for
 **resident calibration maxima**. Campaign collection keeps each unit's running
@@ -19716,7 +19716,7 @@ both original and derived inputs. The pipeline passes only the derived view to
 Tessera's translator, verifies its digest before and after translation, and
 includes it in plan cache settings. The original packed allocation remains the
 allocation and serving-census identity. No format, wire recipe or cost changes.
-Gate: `tests/test_tessera_packed_plan_handoff.py` uses the pinned producer's real
+Gate: `tests/test_tessera_materialization.py` uses the pinned producer's real
 translator; `tests/test_tessera_plan_input_binding.py` executes the shell arm.
 
 Re-stamped (2026-09-06, `codex/campaign-review-20260906`) for **packed
@@ -19731,7 +19731,7 @@ through allocation's population member map and inherits each packed owner's
 serving context for its source members before the existing whole-stack geometry
 and wire checks. The serialized allocation remains packed. Contradictory source
 assignments or contexts, missing source ownership, wires or scales still refuse.
-Gates: `tests/test_tessera_merge_sampling.py`,
+Gates: `tests/test_tessera_campaign_merge_declared_coverage.py`,
 `tests/test_tessera_packed_export_scope.py`.
 
 Re-stamped (2026-09-06, `codex/campaign-review-20260906`) for **campaign
@@ -19761,7 +19761,7 @@ packed probe. Missing export wires or static scales remain refusals. CPU
 regressions use attributable LFM probe data to exercise the planner and
 supported Tessera shapes to exercise scoped `allocator.main()`; they make
 no served-quality or performance claim. Gate:
-`tests/test_tessera_stack_driver_integration.py`.
+`tests/test_tessera_row_head_parallel.py`.
 
 Re-stamped (2026-09-06, `review/pq-joint-evidence-20260906`) for **expert
 projection retries across different stack menus** (RobTand/prismaquant#295).
@@ -19991,7 +19991,7 @@ counts all observed dense or routed input rows independently of the Hessian
 flag and scoring-row cap. Disabling H retains an empty Hessian result; it no
 longer reports zero observed rows after a real static-scale capture. Existing
 H-mode Gram accumulation and row counts are unchanged. Gate:
-`tests/test_tessera_capture_row_counts.py` (actual CPU torch tensors).
+`tests/test_tessera_calibration_forward.py` (actual CPU torch tensors).
 
 Re-stamped (2026-09-05, `codex/pq183-tessera-reader`) for saved Tessera
 campaign assignment intake (#183). The shared torch-free layer-config reader
@@ -21195,7 +21195,7 @@ LFM's already-pinned router and short-convolution Linears cannot be priced as
 quantizable parameters. The profile still owns every pin; no new roster or
 default is introduced. Real main-entry regressions exercise both LFM's declared
 pins and a changed profile declaration, so the test cannot be satisfied by a
-private campaign pin list. Gate: `tests/test_tessera_campaign_pins.py`.
+private campaign pin list. Gate: `tests/test_tessera_campaign_pinned_roster.py`.
 
 Re-stamped (2026-09-04, `codex/pq183-packed-campaign`) for **packed
 source-unit capture** (§4.10; PrismaQuant #183). Shared routed-expert
@@ -21489,7 +21489,7 @@ from Tessera's `ActivationSource.config_block()`, excluding only Hessian
 capture identity and explanatory prose. It retains every producer setting,
 including an unset trailing refit objective, a disabled Gauss-Seidel sweep
 and producer-normalized per-plane maps. Encoder defaults and bytes do not
-change. Gate: `tests/test_tessera_encoder_recipe.py`; both completeness
+change. Gate: `tests/test_tessera_hessian_reference_handoff.py`; both completeness
 regressions failed before the fix on the omitted settings.
 
 Re-stamped (2026-09-04, `codex/pq-tessera-v5-scope`) for **legacy scope
@@ -21536,7 +21536,7 @@ predicates, but the shape-free development reader discarded them. It now
 refuses non-empty predicates before constructing an unconditional menu; the
 export resolver continues to evaluate predicates against unit facts. The
 reviewed contract has no predicated cells, so its current menu is unchanged.
-Test: `test_tessera_dev_predicates.py`.
+Test: `test_tessera_contract_v4.py`.
 
 Re-stamped (2026-09-04, `codex/pq-tessera-v4-consumer`) for **Tessera lane
 schema v4 consumption** (§5.7, §9.4). Development and export readers now share
