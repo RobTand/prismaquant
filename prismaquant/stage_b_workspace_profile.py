@@ -41,7 +41,7 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
-from .digests import bytes_sha256hex
+from .digests import DIRECT_ASCII_INDENT2_STRICT_DEFAULT_STR, bytes_sha256hex
 from .io_spans import MemAvailableFloor, PeriodicSampler, mem_available_bytes
 from .joint_stageb_resources import CAPTURE_WORKSPACE_SCHEMA as SCHEMA
 from .joint_stageb_resources import CHAIN_WORKSPACE_SCHEMA as CHAIN_SCHEMA
@@ -335,8 +335,7 @@ def run_ladder(items, *, run_group, observed, guard, declared_workspace_bytes,
 def write_profile(path, profile):
     from .cost_stage_checkpoint import atomic_write_bytes
 
-    raw = (json.dumps(profile, sort_keys=True, indent=2, allow_nan=False,
-                      default=str) + "\n").encode()
+    raw = (DIRECT_ASCII_INDENT2_STRICT_DEFAULT_STR.text(profile) + "\n").encode()
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(Path(path), raw)
     return bytes_sha256hex(raw)

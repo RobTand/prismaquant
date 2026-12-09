@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import hashlib
 import json
 import math
 import os
@@ -15,7 +14,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .digests import DIRECT_ASCII_INDENT2_LAX
+from .digests import DIRECT_ASCII_INDENT2_LAX, IncrementalSha256, blake2b_16_hex
 
 from .layer_config import is_layer_config_meta_key
 from .artifact_registry import (
@@ -266,10 +265,7 @@ def _compute_metrics(
         model.to(torch_device)
     model.eval()
 
-    cal_hash = hashlib.blake2b(
-        canonical_layer_config_json(layer_config).encode("utf-8"),
-        digest_size=16,
-    ).hexdigest()
+    cal_hash = blake2b_16_hex(canonical_layer_config_json(layer_config).encode("utf-8"))
 
     with torch.no_grad():
         with _perturbed_model(
@@ -917,7 +913,7 @@ def _optional_int(value: Any) -> int | None:
 
 def _sha256_model_reference(model_path: str) -> tuple[str, str]:
     path = Path(model_path)
-    h = hashlib.sha256()
+    h = IncrementalSha256()
     if path.is_file():
         _hash_file(h, path)
         return h.hexdigest(), "local_content"
@@ -932,7 +928,7 @@ def _sha256_model_reference(model_path: str) -> tuple[str, str]:
     return h.hexdigest(), "remote_identifier"
 
 
-def _hash_file(h: "hashlib._Hash", path: Path) -> None:
+def _hash_file(h: IncrementalSha256, path: Path) -> None:
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(16 * 1024 * 1024), b""):
             h.update(chunk)
